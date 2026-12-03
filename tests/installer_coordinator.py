@@ -1556,14 +1556,21 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertEqual(len(starts), 1)
         self.assertIsNone(starts[0]['workspace_candidate'])
 
-    def test_candidate_does_not_start_when_the_workspace_marker_probe_fails(self):
-        self.environment['FIXTURE_WORKSPACE_START_PROBE_FAILS'] = '1'
+    def test_candidate_starts_unmarked_when_the_workspace_marker_probe_fails(self):
+        self.environment.update(
+            FIXTURE_WORKSPACE_START_PROBE_FAILS='1',
+            CAGENTS_INSTALL_CANDIDATE_DAEMON='/stale/cagentsd',
+        )
 
         result = self.install()
 
-        self.assert_files_installed_for_login(result)
-        self.assertIn('cannot check whether the candidate supports managed startup', result.stderr)
-        self.assertNotIn('daemon-start-fixture', [event['event'] for event in self.events()])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        starts = [event for event in self.events() if event['event'] == 'daemon-start-fixture']
+        self.assertEqual(len(starts), 1)
+        self.assertIsNone(starts[0]['workspace_candidate'])
+        self.assertIn('managed daemon startup support check failed', result.stderr)
+        self.assertIn('usable', [event['state'] for event in self.events()
+                                 if event['event'] == 'census-verify'])
 
     def test_absent_source_install_keeps_files_and_login_autostart_when_daemon_start_fails(self):
         self.installed_cli(guarded=True)

@@ -70,12 +70,15 @@ installer_start_candidate() (
     [ "$start_cli" -ef "$NEW_VERSION_DIR/bin/cagents" ] \
         || fail 'the selected version changed before candidate startup'
     if [ "${CAGENTS_DAEMON_LEASE_FD:-}" != 3 ]; then
-        start_help=$(installer_tool "$start_cli" daemon start --help 2>/dev/null) \
-            || fail 'cannot check whether the candidate supports managed startup'
-        case "$start_help" in
-            *'Installer handoff: CAGENTS_INSTALL_CANDIDATE_DAEMON'*)
-                export CAGENTS_INSTALL_CANDIDATE_DAEMON="$NEW_VERSION_DIR/bin/cagentsd" ;;
-        esac
+        if start_help=$(installer_tool "$start_cli" daemon start --help 2>/dev/null); then
+            case "$start_help" in
+                *'Installer handoff: CAGENTS_INSTALL_CANDIDATE_DAEMON'*)
+                    export CAGENTS_INSTALL_CANDIDATE_DAEMON="$NEW_VERSION_DIR/bin/cagentsd" ;;
+            esac
+        else
+            printf '%s: managed daemon startup support check failed (exit %s). Starting without the optional workspace marker.\n' \
+                "$PROGRAM" "$?" >&2
+        fi
     fi
     exec "$start_cli" daemon start
 )

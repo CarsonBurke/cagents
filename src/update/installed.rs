@@ -505,9 +505,8 @@ pub(super) fn perform(
         .join("bin")
         .join(crate::companion::Product::Cli.file_name());
     #[cfg(target_os = "linux")]
-    let mark_workspace_candidate = !parks_successor
-        && confirmed.daemon.is_none()
-        && super::supports_workspace_candidate(&cli)?;
+    let mark_workspace_candidate =
+        !parks_successor && confirmed.daemon.is_none() && super::supports_workspace_candidate(&cli);
     let switch = if parks_successor {
         None
     } else {
