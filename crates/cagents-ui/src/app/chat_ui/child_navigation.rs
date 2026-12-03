@@ -68,13 +68,15 @@ fn rank(child: &chat::Subagent) -> u8 {
         chat::ToolStatus::Running if !child.waiting => 0,
         chat::ToolStatus::Waiting => 0,
         chat::ToolStatus::Running => 1,
-        chat::ToolStatus::Failed | chat::ToolStatus::Denied => 2,
-        _ => 3,
+        chat::ToolStatus::Failed => 2,
+        // A denied child is the reader's own settled answer, not something
+        // still asked of them, so it goes with the rest of the work that is over.
+        _ => FINISHED,
     }
 }
 
-/// The rank of a child that finished, stopped or ended. Finished children
-/// fold into one control on the strip rather than each keeping a tab.
+/// The rank of a child that finished, stopped, ended or was denied. Finished
+/// children fold into one control on the strip rather than each keeping a tab.
 const FINISHED: u8 = 3;
 const EARLIER: u8 = 4;
 
@@ -2055,6 +2057,49 @@ mod tests {
         assert_eq!(
             ids(picker.rows(&children, &Ordinals::default(), &Default::default())),
             ["asking", "waiting", "working"]
+        );
+    }
+
+    /// #3818: a subagent the person denied is their settled answer. It
+    /// keeps its neutral mark and goes with the finished work, folded into
+    /// the finished control, rather than asking for attention.
+    #[test]
+    fn a_denied_child_goes_with_finished_work_not_attention() {
+        use chat::ToolStatus::*;
+        let denied = child("denied", Denied, false);
+        assert_eq!(Section::of(&denied), Section::Finished);
+        assert!(!needs_attention(&denied));
+        assert!(finished(&denied));
+        assert_eq!(child_icon(&denied, Provider::Claude), Icon::Unavailable);
+
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![
+            named("denied", "Reviewer", Denied, false),
+            named("live", "Explore", Running, false),
+            named("broken", "Builder", Failed, false),
+        ];
+        assert_eq!(
+            ids(Picker::new(&runtime.snapshot.subagents).rows(
+                &runtime.snapshot.subagents,
+                &Ordinals::default(),
+                &Default::default(),
+            )),
+            ["broken", "live", "denied"],
+            "a failure asks for attention; a denial is listed with finished work"
+        );
+        let tabs = mounted_tabs(&runtime);
+        assert_eq!(
+            tabs.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["live", "broken"]
+        );
+        assert_eq!(
+            mounted_finished(&runtime).as_deref(),
+            Some("Choose from 1 finished subagent")
+        );
+        let toggle = mounted_buttons(&runtime, [("toggle", PICKER_TOGGLE.to_owned())]);
+        assert_eq!(
+            toggle.first().map(|(_, _, name)| name.as_str()),
+            Some("All subagents: 3 total, 1 working, 1 need attention")
         );
     }
 
