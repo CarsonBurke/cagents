@@ -621,6 +621,76 @@ class Provider(unittest.TestCase):
         self.assertEqual(after[1]["terminal_reason"], "aborted_streaming")
         self.assertEqual([frame["uuid"] for frame in after if frame.get("isReplay")], ["queued-a"])
 
+    def compacting_after_send_now(self, result="success", *, stop=False):
+        (self.config / "fixture-send-now").write_text("stopped\n0\n")
+        (self.config / "fixture-compaction").write_text(f"{result}\n")
+        provider = subprocess.Popen(
+            [str(SCRIPT)], cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+            env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
+                 "PATH": "/usr/local/bin:/usr/bin:/bin"})
+        self.addCleanup(provider.kill)
+
+        def send(*frames):
+            provider.stdin.write("".join(json.dumps(frame) + "\n" for frame in frames))
+            provider.stdin.flush()
+
+        def now(request_id, uuid):
+            return {"type": "control_request", "request_id": request_id,
+                    "request": {"subtype": "interrupt", "send_now": True, "message_uuid": uuid}}
+
+        send(prompt(1), dict(prompt(2), uuid="queued-a"), now("now-1", "queued-a"))
+        time.sleep(1)
+        # Queued and sent now while the turn that took the first one compacts.
+        send(dict(prompt(3), uuid="queued-b"), now("now-2", "queued-b"))
+        if stop:
+            send({"type": "control_request", "request_id": "stop",
+                  "request": {"subtype": "interrupt"}})
+        time.sleep(1)
+        (self.config / "fixture-release.compacted").touch()
+        time.sleep(1)
+        stdout, stderr = provider.communicate(timeout=HANG_GUARD)
+        self.assertEqual(provider.returncode, 0, stderr)
+        return [json.loads(line) for line in stdout.splitlines() if line.strip()]
+
+    def test_a_queued_turn_compacts_first_and_a_send_now_meanwhile_goes_in_after_it(self):
+        output = self.compacting_after_send_now()
+        answers = {frame["response"]["request_id"]: frame["response"]["response"]
+                   for frame in output if frame.get("type") == "control_response"}
+        self.assertEqual(answers["now-1"]["send_now"], "stopped")
+        self.assertEqual(answers["now-2"]["send_now"], "delivering")
+        statuses = [(frame.get("status"), frame.get("compact_result")) for frame in output
+                    if frame.get("subtype") == "status"]
+        self.assertEqual(statuses, [("compacting", None), (None, "success")])
+        boundary = next(index for index, frame in enumerate(output)
+                        if frame.get("subtype") == "compact_boundary")
+        self.assertEqual(output[boundary]["compact_metadata"]["trigger"], "auto")
+        answered = next(index for index, frame in enumerate(output)
+                        if frame.get("response", {}).get("request_id") == "now-2")
+        started = [index for index, frame in enumerate(output)
+                   if frame.get("type") == "command_lifecycle" and frame["state"] == "started"
+                   and frame["command_uuid"] in ("queued-a", "queued-b")]
+        # Both wait for the compaction, then start together.
+        self.assertTrue(answered < boundary < min(started), output)
+        self.assertEqual([output[index]["command_uuid"] for index in started],
+                         ["queued-a", "queued-b"])
+        self.assertEqual(output[-1]["terminal_reason"], "completed")
+
+    def test_a_failed_compaction_says_so_and_the_queue_still_starts(self):
+        output = self.compacting_after_send_now("failed")
+        self.assertEqual([frame.get("compact_result") for frame in output
+                          if frame.get("subtype") == "status"], [None, "failed"])
+        self.assertFalse(any(frame.get("subtype") == "compact_boundary" for frame in output))
+        self.assertEqual(output[-1]["terminal_reason"], "completed")
+
+    def test_a_stop_ends_a_compaction_and_the_queue_with_it(self):
+        output = self.compacting_after_send_now(stop=True)
+        self.assertEqual([frame.get("status") for frame in output
+                          if frame.get("subtype") == "status"], ["compacting"])
+        self.assertFalse(any(frame.get("isReplay") for frame in output))
+        self.assertEqual(output[-1]["type"], "result")
+        self.assertEqual(output[-1]["subtype"], "error_during_execution")
+
     def test_send_now_with_nothing_waiting_leaves_the_turn_running(self):
         _, answer, after = self.send_now("nothing_waiting")
         self.assertEqual(answer["send_now"], "nothing_waiting")

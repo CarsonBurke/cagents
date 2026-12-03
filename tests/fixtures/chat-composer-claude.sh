@@ -183,6 +183,58 @@ Summary:
         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
 }
 
+# Optional automatic compaction: while fixture-compaction exists, the turn
+# that starts the queued messages after a Send now first compacts the
+# conversation by itself, as Claude Code 2.1.325 does when the context is
+# over its limit. It reports the `compacting` status, holds until
+# fixture-release.compacted exists in the config directory (or for five
+# minutes), still reading controls and queued input, then writes the
+# boundary and summary and reports the status cleared with the file's first
+# line as `compact_result`: `success` (the default) or `failed`. A Send now
+# meanwhile is answered `delivering`, as Claude Code answers one over a
+# turn compacting by itself, and everything queued then starts together. A
+# Stop ends the turn there; its queued messages go with it.
+compacting=0
+compaction_result=success
+if [ -s "$config/fixture-compaction" ]; then
+    compaction_result=$(sed -n 1p "$config/fixture-compaction")
+fi
+case $compaction_result in
+    success | failed) ;;
+    *)
+        printf '%s\n' "fixture: fixture-compaction must say success or failed, not '$compaction_result'" >&2
+        exit 2
+        ;;
+esac
+auto_compact() {
+    local deadline boundary=fixture-auto-compact-$turn
+    compacting=1
+    busy=true
+    jq -cn --arg session "$session" \
+        '{type:"system",subtype:"status",status:"compacting",compact_output_chars:0,uuid:"fixture-compacting",session_id:$session}'
+    deadline=$((${EPOCHREALTIME/./} + 300000000))
+    while [ ! -e "$config/fixture-release.compacted" ] && [ "${EPOCHREALTIME/./}" -lt "$deadline" ]; do
+        if ! wait_stream_input 250000 cancel; then
+            compacting=0
+            return 1
+        fi
+    done
+    compacting=0
+    if [ "$compaction_result" = success ]; then
+        jq -cn --arg uuid "$boundary" --arg session "$session" \
+            '{type:"system",subtype:"compact_boundary",uuid:$uuid,session_id:$session,compact_metadata:{trigger:"auto",pre_tokens:180000}}'
+        jq -cn --arg uuid "$boundary" --arg session "$session" --arg cwd "$cwd" --arg previous "$parent" \
+            '{type:"system",subtype:"compact_boundary",uuid:$uuid,parentUuid:null,logicalParentUuid:(if $previous == "null" then null else $previous end),sessionId:$session,cwd:$cwd,content:"Conversation compacted",compactMetadata:{trigger:"auto",preTokens:180000}}' >> "$history"
+        parent=$boundary
+        emit_record "$(jq -cn --arg turn "$turn" '{type:"user",uuid:("fixture-auto-compact-summary-"+$turn),isSynthetic:true,message:{role:"user",content:"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n1. The submission logs were compared with the last successful run.\n2. The failure is in the scoring step; nothing has been changed yet."}}')"
+        jq -cn --arg session "$session" \
+            '{type:"system",subtype:"status",status:null,compact_result:"success",uuid:"fixture-compacted",session_id:$session}'
+    else
+        jq -cn --arg session "$session" \
+            '{type:"system",subtype:"status",status:null,compact_result:"failed",compact_error:"The summary request failed",uuid:"fixture-compacted",session_id:$session}'
+    fi
+}
+
 # A fixed live receipt precedes its launch acknowledgement, without a timer.
 # The main result ends the turn; only the receipt/ACK can settle its Agent.
 task_receipt_turn() {
@@ -826,6 +878,7 @@ handle_control() {
         [ "$(printf '%s' "$frame" | jq -r '.request.send_now // false')" = true ]; then
         subtype=send_now
         answer=$send_now_answer
+        if [ "$compacting" = 1 ]; then answer=delivering; fi
         if [ "$busy" = false ] || [ "${#queued_frames[@]}" -eq 0 ]; then answer=nothing_waiting; fi
         metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "$answer" \
             '{still_queued: map(select(type == "object") | .uuid), send_now: $answer}')
@@ -953,6 +1006,8 @@ handle_control() {
         send_now)
             # Subagents keep running: only the main turn makes way.
             [ "$answer" = nothing_waiting ] && return 0
+            # The compaction's end starts what is queued.
+            [ "$compacting" = 1 ] && return 0
             sleep "$send_now_delay"
             busy=false
             settle_at=
@@ -966,7 +1021,7 @@ handle_control() {
                       terminal_reason:"aborted_streaming",stop_reason:"tool_use",session_id:$session}'
                 session_idle
             fi
-            deliver_queued
+            deliver_queued send_now
             ;;
     esac
 }
@@ -1009,9 +1064,14 @@ forget_queued() {
 
 # The next turn takes every queued message at once, as Claude Code does after
 # a Send now: each is replayed and started, and one answer completes them.
+# Given send_now, the turn is the one a Send now made way for, which compacts
+# first while fixture-compaction exists.
 deliver_queued() {
     local queued uuid uuids=()
     turn=$((turn + 1))
+    if [ "${1:-}" = send_now ] && [ -e "$config/fixture-compaction" ] && ! auto_compact; then
+        return
+    fi
     log_turn started "$(printf '%s\n' "${queued_frames[@]}" | jq -sc 'map(select(type == "object"))')"
     for queued in "${queued_frames[@]}"; do
         uuid=$(printf '%s' "$queued" | jq -r '.uuid')
@@ -1033,6 +1093,8 @@ deliver_queued() {
     for uuid in "${uuids[@]}"; do
         jq -cn --arg uuid "$uuid" '{type:"command_lifecycle",command_uuid:$uuid,state:"completed"}'
     done
+    # A compaction marked the turn busy; its result ends it.
+    busy=false
     jq -cn --arg session "$session" --arg turn "$turn" \
         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,terminal_reason:"completed",session_id:$session}'
     log_turn succeeded

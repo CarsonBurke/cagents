@@ -15470,6 +15470,241 @@ fn stopped_and_settled() -> Claude {
     adapter
 }
 
+/// Claude Code names what a turn is doing as identifiers; the status says it
+/// in words, and a frame that only reports a permission mode leaves it be.
+#[test]
+fn claude_statuses_read_as_words() {
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        ..Claude::default()
+    };
+    for (frame, expected) in [
+        (
+            json!({"type":"system","subtype":"status","status":"compacting"}),
+            "Claude is compacting the conversation",
+        ),
+        // Nothing was reported before it, so the turn goes on working.
+        (
+            json!({"type":"system","subtype":"status","status":null,"compact_result":"success"}),
+            "Claude is working",
+        ),
+        (
+            json!({"type":"system","subtype":"status","status":"requesting"}),
+            "Claude is working",
+        ),
+        // A status a later version adds still reads as words.
+        (
+            json!({"type":"system","subtype":"status","status":"summarizing_tools"}),
+            "Claude is working",
+        ),
+        (
+            json!({"type":"system","subtype":"session_state_changed","state":"running"}),
+            "Claude is working",
+        ),
+    ] {
+        let step = adapter.receive(frame.clone()).unwrap();
+        assert_eq!(last_status(&step), Some((true, expected)), "{frame}");
+        assert!(!expected.starts_with("Claude: "));
+    }
+    let mode = adapter
+        .receive(json!({"type":"system","subtype":"status","status":null,"permissionMode":"plan"}))
+        .unwrap();
+    assert_eq!(last_status(&mode), None);
+    // A subagent's compaction is its own.
+    let child = adapter
+        .receive(
+            json!({"type":"system","subtype":"status","status":"compacting",
+            "parent_tool_use_id":"toolu_agent"}),
+        )
+        .unwrap();
+    assert_eq!(last_status(&child), None);
+    assert!(!adapter.compacting);
+
+    // Nor does one change how a stopped turn ended.
+    let mut adapter = stopped_and_settled();
+    for frame in [
+        json!({"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}),
+        json!({"type":"system","subtype":"status","status":"requesting"}),
+    ] {
+        let step = adapter.receive(frame.clone()).unwrap();
+        assert_eq!(last_status(&step), None, "{frame}");
+    }
+    let idle = adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+        .unwrap();
+    assert_eq!(last_status(&idle), Some((false, chat::TURN_INTERRUPTED)));
+}
+
+/// A turn Claude Code starts by itself after a stopped one, as for a
+/// background task's notice, says nothing of starting until its first model
+/// request, which a compaction holds up. The compaction is that turn at
+/// work, so the conversation no longer reads as the stopped turn.
+#[test]
+fn a_compaction_after_a_stopped_turn_reads_as_a_new_turn_at_work() {
+    let mut adapter = stopped_and_settled();
+    let compacting = adapter
+        .receive(json!({"type":"system","subtype":"status","status":"compacting"}))
+        .unwrap();
+    assert!(compacting.events.contains(&Event::TurnStartConfirmed));
+    assert_eq!(
+        last_status(&compacting),
+        Some((true, "Claude is compacting the conversation"))
+    );
+    let boundary = adapter
+        .receive(
+            json!({"type":"system","subtype":"compact_boundary","uuid":"auto-1",
+            "compact_metadata":{"trigger":"auto","pre_tokens":180000}}),
+        )
+        .unwrap();
+    assert_eq!(last_status(&boundary), Some((true, "Claude is working")));
+    let settled = adapter
+        .receive(json!({"type":"result","uuid":"after","subtype":"success","is_error":false}))
+        .unwrap();
+    assert_eq!(last_status(&settled), Some((false, "Claude turn complete")));
+    let idle = adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+        .unwrap();
+    assert_eq!(last_status(&idle), Some((false, "Claude is idle")));
+}
+
+/// A Stop Claude Code refuses while it compacts the conversation goes back
+/// to the compaction, and the compaction's end to what the turn last
+/// reported, whichever of the Stop, its refusal and the compaction's start
+/// and end comes first; neither leaves the other's status behind.
+#[test]
+fn a_refused_stop_and_a_compaction_each_end_on_the_turns_own_status() {
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.started_generation = Some(adapter.attention_generation);
+    let compacting = || json!({"type":"system","subtype":"status","status":"compacting"});
+    let compacted =
+        || json!({"type":"system","subtype":"status","status":null,"compact_result":"success"});
+    let progress = || json!({"type":"tool_progress","tool_name":"Bash","elapsed_time_seconds":3});
+    let refused = |stop: &Step| {
+        json!({"type":"control_response","response":{"subtype":"error",
+            "request_id":stop.writes[0]["request_id"],"error":"Not now"}})
+    };
+    const BASH: &str = "Bash running (3 seconds)";
+
+    // Stopped while compacting, refused, then the compaction ends.
+    adapter.receive(compacting()).unwrap();
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    assert_eq!(last_status(&stop), Some((true, chat::TURN_STOPPING)));
+    assert_eq!(
+        last_status(&adapter.receive(progress()).unwrap()),
+        Some((true, chat::TURN_STOPPING))
+    );
+    assert!(adapter.receive(compacting()).unwrap().events.is_empty());
+    assert_eq!(
+        last_status(&adapter.receive(refused(&stop)).unwrap()),
+        Some((true, COMPACTING))
+    );
+    assert_eq!(
+        last_status(&adapter.receive(compacted()).unwrap()),
+        Some((true, BASH))
+    );
+
+    // Stopped, then the compaction starts, then the Stop is refused.
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    assert_eq!(
+        last_status(&adapter.receive(compacting()).unwrap()),
+        Some((true, chat::TURN_STOPPING))
+    );
+    adapter.receive(progress()).unwrap();
+    assert_eq!(
+        last_status(&adapter.receive(refused(&stop)).unwrap()),
+        Some((true, COMPACTING))
+    );
+    assert_eq!(
+        last_status(&adapter.receive(compacted()).unwrap()),
+        Some((true, BASH))
+    );
+
+    // Stopped while compacting, the compaction ends, then the refusal.
+    adapter.receive(compacting()).unwrap();
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    adapter.receive(progress()).unwrap();
+    assert_eq!(
+        last_status(&adapter.receive(compacted()).unwrap()),
+        Some((true, chat::TURN_STOPPING))
+    );
+    assert_eq!(
+        last_status(&adapter.receive(refused(&stop)).unwrap()),
+        Some((true, BASH))
+    );
+
+    // What Claude Code reports beside the turn's work waits beneath a
+    // compaction, as the work's own progress does.
+    adapter.receive(compacting()).unwrap();
+    let auth = adapter
+        .receive(json!({"type":"auth_status","output":"Signed in"}))
+        .unwrap();
+    assert_eq!(last_status(&auth), Some((true, COMPACTING)));
+    assert_eq!(
+        last_status(&adapter.receive(compacted()).unwrap()),
+        Some((true, "Claude authentication: Signed in"))
+    );
+}
+
+/// Claude Code reports a change of permission mode with a `null` status
+/// of its own, which ends no compaction; a Stop refused after a compaction
+/// failed brings back the turn at work rather than the failure.
+#[test]
+fn a_compaction_ends_only_on_its_own_report() {
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.started_generation = Some(adapter.attention_generation);
+    let compacting = || json!({"type":"system","subtype":"status","status":"compacting"});
+    let failed = || {
+        json!({"type":"system","subtype":"status","status":null,
+            "compact_result":"failed","compact_error":"aborted"})
+    };
+
+    adapter.receive(compacting()).unwrap();
+    let mode = adapter
+        .receive(json!({"type":"system","subtype":"status","status":null,
+            "permissionMode":"plan"}))
+        .unwrap();
+    assert!(
+        mode.events
+            .iter()
+            .any(|event| matches!(event, Event::PermissionMode(Some(mode)) if mode == "plan"))
+    );
+    assert_eq!(last_status(&mode), None);
+    assert!(adapter.compacting);
+    assert_eq!(
+        last_status(&adapter.receive(failed()).unwrap()),
+        Some((true, COMPACTION_FAILED))
+    );
+
+    // Stopped while compacting; the compaction fails, then the Stop is
+    // refused.
+    adapter.receive(compacting()).unwrap();
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    assert_eq!(
+        last_status(&adapter.receive(failed()).unwrap()),
+        Some((true, chat::TURN_STOPPING))
+    );
+    let refused = adapter
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"error",
+            "request_id":stop.writes[0]["request_id"],"error":"Not now"}}),
+        )
+        .unwrap();
+    assert_eq!(last_status(&refused), Some((true, WORKING)));
+}
+
 fn last_status(step: &Step) -> Option<(bool, &str)> {
     step.events.iter().rev().find_map(|event| match event {
         Event::Status { busy, detail } => Some((*busy, detail.as_str())),

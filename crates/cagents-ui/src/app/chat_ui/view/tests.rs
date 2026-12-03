@@ -13454,6 +13454,157 @@ fn a_held_queue_row_has_its_own_glyph() {
     assert_eq!(glyph(QueueTiming::Leaving), None);
 }
 
+/// While a Send now is under way, each queued row says when its message
+/// goes as the heading does, rather than at the turn's end.
+#[test]
+fn queued_rows_follow_a_send_now_under_way() {
+    use chat::QueueDelivery::{NextStep, NextTurn};
+    use chat::SendNow::{Declined, Delivering, Requested, Stopped};
+    let timing = QueueTiming::of_provider_message;
+    for delivery in [NextStep, NextTurn] {
+        assert_eq!(
+            timing(delivery, false, false, Some(Delivering)),
+            QueueTiming::NextStep
+        );
+        for state in [Requested, Stopped] {
+            assert_eq!(
+                timing(delivery, false, false, Some(state)),
+                QueueTiming::Leaving
+            );
+        }
+        // One on its way back is leaving whatever Send now does.
+        assert_eq!(
+            timing(delivery, true, false, Some(Delivering)),
+            QueueTiming::Leaving
+        );
+    }
+    // Declined, or none asked for, leaves each as it was queued.
+    for send_now in [None, Some(Declined)] {
+        assert_eq!(
+            timing(NextTurn, false, false, send_now),
+            QueueTiming::NextTurn
+        );
+        assert_eq!(
+            timing(NextStep, false, false, send_now),
+            QueueTiming::NextStep
+        );
+        assert_eq!(timing(NextTurn, false, true, send_now), QueueTiming::Held);
+    }
+}
+
+/// Send now is disabled while one is under way, which a compaction can make
+/// last minutes; hovering it still says why, in the heading's terms. All of
+/// it comes from the snapshot, so a pane attached again mid-compaction reads
+/// the same.
+#[test]
+fn a_disabled_send_now_says_why_on_hover() {
+    use iced::advanced::{Layout, Shell, clipboard, mouse};
+    let mut runtime = Runtime::draft(
+        Target {
+            card: CardId::new(),
+            generation: 0,
+        },
+        chat::Session {
+            id: crate::model::TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                recipe: crate::model::LaunchRecipe::shell(PathBuf::from("/unused")).unwrap(),
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::NativeContinuity::ReconnectOnly,
+        },
+        Snapshot::default(),
+        true,
+        crate::settings::EditorSyntaxTheme::default(),
+    );
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "First".into())];
+    snapshot.busy = true;
+    snapshot.detail = "Claude is compacting the conversation".into();
+    snapshot.send_now = Some(chat::SendNow::Delivering);
+    let reason = "It goes in at Claude Code's next step, which can wait for work already under \
+                  way, such as compacting the conversation.";
+    let renderer = crate::app::tests::headless_renderer();
+    let size = iced::Size::new(900.0, 400.0);
+    let mut element = runtime.queue_view().unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, size);
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let send_now = a11y_nodes(&accessible)
+        .find(|node| node.node().label() == Some("Send the queued message now"))
+        .expect("Send now stays beside the heading while it is under way");
+    assert!(send_now.node().is_disabled());
+    assert_eq!(send_now.node().description(), Some(reason));
+
+    // Resting the pointer on it opens that reason, which a tooltip naming
+    // an enabled control would not on a disabled one.
+    let viewport = iced::Rectangle::with_size(size);
+    assert!(
+        element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                iced::Vector::ZERO
+            )
+            .is_none()
+    );
+    let bounds = button_bounds(&accessible, "Send the queued message now").unwrap();
+    let pointer = iced::Point::new(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    );
+    let mut messages = Vec::new();
+    for event in [
+        iced::Event::Mouse(mouse::Event::CursorMoved { position: pointer }),
+        iced::Event::Window(iced::window::Event::RedrawRequested(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )),
+    ] {
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(pointer),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+    }
+    assert!(
+        element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                iced::Vector::ZERO
+            )
+            .is_some(),
+        "hovering the disabled Send now opens its reason"
+    );
+    assert!(messages.is_empty(), "hovering sends nothing");
+    assert!(
+        texts(
+            &mut runtime.queue_view().unwrap(),
+            iced::Size::new(900.0, 400.0)
+        )
+        .iter()
+        .any(|text| text == "Queued · 1 · goes in at Claude Code's next step")
+    );
+}
+
 #[test]
 fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     let mut runtime = Runtime::draft(
@@ -13502,11 +13653,20 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert_eq!(runtime.send_now_count(), 1);
     runtime.taken_back.clear();
 
-    // One request at a time, and the heading says it is on its way.
-    for state in [chat::SendNow::Requested, chat::SendNow::Delivering] {
+    // One request at a time, and the heading says when the messages go:
+    // on their way until Claude answers, then at the turn's next step,
+    // which a compaction can hold up for minutes, so it never claims they
+    // are being sent now.
+    for (state, title) in [
+        (chat::SendNow::Requested, "Queued · 2 · sending now…"),
+        (
+            chat::SendNow::Delivering,
+            "Queued · 2 · goes in at Claude Code's next step",
+        ),
+    ] {
         Arc::make_mut(&mut runtime.snapshot).send_now = Some(state);
         assert!(!runtime.can_send_now());
-        assert_eq!(runtime.queue_title(2), "Queued · 2 · sending now…");
+        assert_eq!(runtime.queue_title(2), title);
     }
     Arc::make_mut(&mut runtime.snapshot).send_now = Some(chat::SendNow::Stopped);
     assert!(!runtime.can_send_now());
