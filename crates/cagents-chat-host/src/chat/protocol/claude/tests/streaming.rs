@@ -93,6 +93,30 @@ fn malformed_nested_discriminants_are_not_future_protocol_variants() {
     assert_eq!(adapter.ignored_blocks.len(), MAX_TOOLS);
 }
 
+fn message_with_blocks(count: usize, block: Value) -> Claude {
+    let mut adapter = Claude::default();
+    adapter
+        .receive(stream(json!({"type":"message_start","message":{"id":"m"}})))
+        .unwrap();
+    for index in 0..count {
+        adapter
+            .receive(stream(
+                json!({"type":"content_block_start","index":index,"content_block":block}),
+            ))
+            .unwrap();
+    }
+    adapter
+}
+
+fn known_block_start(index: usize, block_type: &str) -> Value {
+    let block = match block_type {
+        "text" => json!({"type":"text","text":""}),
+        "thinking" => json!({"type":"thinking","thinking":""}),
+        _ => json!({"type":block_type,"id":"tool","name":"Opaque"}),
+    };
+    stream(json!({"type":"content_block_start","index":index,"content_block":block}))
+}
+
 #[test]
 fn known_stream_tool_metadata_is_validated_before_the_block_budget() {
     for (retained_type, count) in [
@@ -101,6 +125,7 @@ fn known_stream_tool_metadata_is_validated_before_the_block_budget() {
         ("future_content", MAX_TOOLS),
         ("text", MAX_TOOLS),
     ] {
+        let mut adapter = message_with_blocks(count, json!({"type":retained_type,"text":""}));
         for block_type in ["tool_use", "server_tool_use"] {
             for field in ["id", "name"] {
                 for value in [
@@ -112,16 +137,6 @@ fn known_stream_tool_metadata_is_validated_before_the_block_budget() {
                     Some(json!([])),
                     Some(json!("")),
                 ] {
-                    let mut adapter = Claude::default();
-                    adapter
-                        .receive(stream(json!({"type":"message_start","message":{"id":"m"}})))
-                        .unwrap();
-                    for index in 0..count {
-                        adapter
-                            .receive(stream(json!({"type":"content_block_start","index":index,
-                                "content_block":{"type":retained_type,"text":""}})))
-                            .unwrap();
-                    }
                     let mut block = json!({"type":block_type,"id":"tool","name":"Bash"});
                     if let Some(value) = &value {
                         block[field] = value.clone();
@@ -149,16 +164,8 @@ fn valid_stream_tools_still_overflow_the_block_budget_nonfatally() {
     for retained_type in ["future_content", "text"] {
         for count in [MAX_TOOLS - 1, MAX_TOOLS] {
             for block_type in ["tool_use", "server_tool_use"] {
-                let mut adapter = Claude::default();
-                adapter
-                    .receive(stream(json!({"type":"message_start","message":{"id":"m"}})))
-                    .unwrap();
-                for index in 0..count {
-                    adapter
-                        .receive(stream(json!({"type":"content_block_start","index":index,
-                            "content_block":{"type":retained_type,"text":""}})))
-                        .unwrap();
-                }
+                let mut adapter =
+                    message_with_blocks(count, json!({"type":retained_type,"text":""}));
                 let mut events = Vec::new();
                 for index in count..MAX_TOOLS + 2 {
                     events.extend(
@@ -200,6 +207,11 @@ fn known_stream_delta_payloads_are_validated_before_the_block_budget() {
             ("tool_use", "input_json_delta", "partial_json"),
             ("server_tool_use", "input_json_delta", "partial_json"),
         ] {
+            let mut adapter = message_with_blocks(count, json!({"type":"future_content"}));
+            adapter
+                .receive(known_block_start(count, block_type))
+                .unwrap();
+            assert_eq!(adapter.streams[""].truncated, count == MAX_TOOLS);
             for payload in [
                 None,
                 Some(Value::Null),
@@ -208,26 +220,6 @@ fn known_stream_delta_payloads_are_validated_before_the_block_budget() {
                 Some(json!({})),
                 Some(json!([])),
             ] {
-                let mut adapter = Claude::default();
-                adapter
-                    .receive(stream(json!({"type":"message_start","message":{"id":"m"}})))
-                    .unwrap();
-                for index in 0..count {
-                    adapter
-                        .receive(stream(json!({"type":"content_block_start","index":index,
-                            "content_block":{"type":"future_content"}})))
-                        .unwrap();
-                }
-                let block = match block_type {
-                    "text" => json!({"type":"text","text":""}),
-                    "thinking" => json!({"type":"thinking","thinking":""}),
-                    _ => json!({"type":block_type,"id":"tool","name":"Opaque"}),
-                };
-                adapter
-                    .receive(stream(json!({"type":"content_block_start","index":count,
-                        "content_block":block})))
-                    .unwrap();
-                assert_eq!(adapter.streams[""].truncated, count == MAX_TOOLS);
                 let mut delta = json!({"type":delta_type});
                 if let Some(payload) = &payload {
                     delta[field] = payload.clone();
@@ -251,6 +243,7 @@ fn known_stream_delta_payloads_are_validated_before_the_block_budget() {
                     adapter.blocks.len() + adapter.ignored_blocks.len(),
                     MAX_TOOLS
                 );
+                assert_eq!(adapter.streams[""].truncated, count == MAX_TOOLS);
             }
         }
     }
@@ -265,24 +258,9 @@ fn valid_stream_delta_overflow_keeps_unknown_indices_and_next_text_usable() {
             ("tool_use", "input_json_delta", "partial_json", "{}"),
             ("server_tool_use", "input_json_delta", "partial_json", "{}"),
         ] {
-            let mut adapter = Claude::default();
-            adapter
-                .receive(stream(json!({"type":"message_start","message":{"id":"m"}})))
-                .unwrap();
-            for index in 0..count {
-                adapter
-                    .receive(stream(json!({"type":"content_block_start","index":index,
-                        "content_block":{"type":"future_content"}})))
-                    .unwrap();
-            }
-            let block = match block_type {
-                "text" => json!({"type":"text","text":""}),
-                "thinking" => json!({"type":"thinking","thinking":""}),
-                _ => json!({"type":block_type,"id":"tool","name":"Opaque"}),
-            };
+            let mut adapter = message_with_blocks(count, json!({"type":"future_content"}));
             let start = adapter
-                .receive(stream(json!({"type":"content_block_start","index":count,
-                    "content_block":block})))
+                .receive(known_block_start(count, block_type))
                 .unwrap();
             assert_eq!(errors(&start.events).len(), usize::from(count == MAX_TOOLS));
             for payload in ["", payload] {
