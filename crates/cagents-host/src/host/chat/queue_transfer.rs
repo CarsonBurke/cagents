@@ -305,7 +305,7 @@ mod tests {
         };
         let queue = ExitedQueue {
             messages: vec![message.clone()],
-            account_scope: None,
+            account_scope: Some([0x3a; 32]),
             confirmed_session: source.launch.session_id.clone(),
         };
         archive
@@ -392,17 +392,17 @@ mod tests {
         let native = ClientHandle::fixture_restore_on(window, source.clone(), move |wake| {
             if let Wake::CompletedQueue {
                 source,
-                messages,
+                queue,
                 current,
             } = wake
             {
-                let _ = send.try_send((*source, messages, current));
+                let _ = send.try_send((*source, queue, current));
             }
         })
         .unwrap();
         assert_eq!(
             receive.recv_timeout(Duration::from_secs(5)).unwrap(),
-            (source.clone(), vec![message.clone()], false)
+            (source.clone(), Arc::new(queue.clone()), false)
         );
 
         let (window, history_worker) = connect(93);

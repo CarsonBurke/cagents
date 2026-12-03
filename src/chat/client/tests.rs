@@ -1873,7 +1873,7 @@ fn exited_queue_fixture(source: &Session, count: usize, text: &str) -> crate::ch
                 attachments: Vec::new(),
             })
             .collect(),
-        account_scope: None,
+        account_scope: Some([0x3a; 32]),
         confirmed_session: source.launch.session_id.clone(),
     }
 }
@@ -1965,8 +1965,8 @@ fn direct_same_id_start_waits_for_the_exact_queue_and_keeps_it_on_start_refusal(
             None,
             None,
             move |wake| {
-                if let Wake::ExitedQueue(source, messages) = wake {
-                    let _ = send.send((source, messages));
+                if let Wake::ExitedQueue(source, queue) = wake {
+                    let _ = send.send((source, queue));
                 }
             },
         )
@@ -1979,7 +1979,9 @@ fn direct_same_id_start_waits_for_the_exact_queue_and_keeps_it_on_start_refusal(
             assert!(failure.message.contains("successor could not start"));
             let (source, queue) = received.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(source, id);
-            assert_eq!(queue[0].text, "x".repeat(20 * 1024));
+            assert_eq!(queue.messages[0].text, "x".repeat(20 * 1024));
+            assert_eq!(queue.account_scope, Some([0x3a; 32]));
+            assert_eq!(queue.confirmed_session.as_deref(), Some(CONVERSATION));
         }
         worker.join().unwrap();
     }
@@ -2145,30 +2147,27 @@ fn a_hidden_native_reader_finishes_the_prior_queue_before_reading_a_new_exit() {
         move |wake| {
             if let Wake::CompletedQueue {
                 source,
-                messages,
+                queue,
                 current,
             } = wake
             {
-                let _ = send.send((*source, messages, current));
+                let _ = send.send((*source, queue, current));
             }
         },
     )
     .unwrap();
     end_tx.send(()).unwrap();
-    let (source, messages, current) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (source, queue, current) = received.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(source, expected_prior);
     assert!(!current);
-    assert_eq!(messages.len(), 3);
-    assert!(
-        messages
-            .iter()
-            .all(|message| message.text == "ø".repeat(384 * 1024))
+    assert_eq!(
+        *queue,
+        exited_queue_fixture(&source, 3, &"ø".repeat(384 * 1024))
     );
-    let (source, messages, current) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (source, queue, current) = received.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(source, expected_replacement);
     assert!(current);
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].text, "replacement");
+    assert_eq!(*queue, exited_queue_fixture(&source, 1, "replacement"));
     assert!(
         !handle.snapshot().exited,
         "the hidden body supplied no exit presentation"
@@ -2304,11 +2303,11 @@ fn a_refused_completed_queue_page_allows_exact_recovery_after_reattach() {
             }
             Wake::CompletedQueue {
                 source: recovered,
-                messages,
+                queue: recovered_queue,
                 current: false,
             } if !refuse => {
                 assert_eq!(*recovered, source);
-                assert_eq!(messages, queue.messages);
+                assert_eq!(*recovered_queue, queue);
             }
             other => panic!(
                 "unexpected completed queue event {:?}",
@@ -2326,7 +2325,7 @@ fn a_retired_queue_larger_than_one_frame_arrives_complete_before_the_wake() {
     let source = stranded_claude(Some(CONVERSATION));
     let pending = exited_queue_fixture(&source, 9, &"é".repeat(480 * 1024));
     let bytes = postcard::to_allocvec(&pending).unwrap();
-    let expected = pending.messages;
+    let expected = pending;
     let complete = std::cell::Cell::new(false);
     assert!(bytes.len() > ipc::MAX_FRAME_BYTES);
     let receipt = uuid::Uuid::new_v4();
@@ -2362,9 +2361,9 @@ fn a_retired_queue_larger_than_one_frame_arrives_complete_before_the_wake() {
             }
         },
         &|wake| {
-            if let Wake::ExitedQueue(source, messages) = wake {
+            if let Wake::ExitedQueue(source, queue) = wake {
                 assert_eq!(source, id);
-                assert_eq!(messages, expected);
+                assert_eq!(*queue, expected);
                 assert!(!complete.replace(true));
             }
         },
@@ -2438,14 +2437,16 @@ fn an_exited_queue_reaches_the_window_even_when_resume_preparation_fails() {
             },
         },
         &|wake| {
-            if let Wake::ExitedQueue(source, messages) = wake {
-                *queued.borrow_mut() = Some((source, messages[0].text.clone()));
+            if let Wake::ExitedQueue(source, queue) = wake {
+                *queued.borrow_mut() = Some((source, queue));
             }
         },
     );
+    let mut expected_queue = exited_queue_fixture(&source, 1, "Check the migration");
+    expected_queue.messages[0].id = "held-final".into();
     assert_eq!(
         queued.into_inner(),
-        Some((source.id, "Check the migration".into()))
+        Some((source.id, Arc::new(expected_queue)))
     );
     assert_eq!(successor, None);
     assert!(
