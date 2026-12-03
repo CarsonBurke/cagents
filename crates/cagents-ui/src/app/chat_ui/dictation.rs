@@ -275,8 +275,7 @@ impl Runtime {
         ) else {
             return;
         };
-        self.attachment_inserts.track_edit(&change);
-        self.attachment_inserts.cancel_invalid();
+        self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
         self.scan_for_file_mentions = true;
         self.refresh_reference_counts();
         let undo_change = change.clone();
@@ -366,8 +365,7 @@ impl Runtime {
         );
         if let Some(change) = attachment_draft::edit(&mut self.composer, text_editor::Edit::Delete)
         {
-            self.attachment_inserts.track_edit(&change);
-            self.attachment_inserts.cancel_invalid();
+            self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
             // Discarding is a step too, so undo brings the words back.
             self.composer_undo.record(
                 change,

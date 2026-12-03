@@ -119,7 +119,7 @@ impl Runtime {
             && self.queued.is_none()
             && self.followups.is_empty()
             && self.recalling.is_empty()
-            && self.attachment_chooser_pending.is_none()
+            && !self.choosing_attachments()
             && self.attachment_inserts.count() == 0
             && self.attachment_inserts.image_saves() == 0
     }
@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(runtime(&app, target).unsent_text(), "still mine");
         app.chat_runtime_mut(target)
             .unwrap()
-            .cancel_attachment_insert(ticket.id, None);
+            .cancel_attachment_insert(ticket.id(), None);
         // Exercise the original ordering through actual start/Ready handlers:
         // the replacement is installed before the old canonical tombstone,
         // while its descriptor update has not been acknowledged.

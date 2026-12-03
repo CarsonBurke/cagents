@@ -17650,16 +17650,7 @@ impl Cagents {
                     project_ui::Action::EditorsLoaded(_) | project_ui::Action::AvatarLoaded { .. },
                 ) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
-                Message::ChatUi(
-                    chat_ui::Action::Attach(_)
-                    | chat_ui::Action::Attached(..)
-                    | chat_ui::Action::Dropped(..),
-                )
-                | Message::TerminalDropped { .. } => {
-                    // The refusal answers the `+` menu's choice as a chooser would.
-                    if let Message::ChatUi(chat_ui::Action::Attach(target)) = &message {
-                        self.close_composer_actions(*target);
-                    }
+                Message::ChatUi(chat_ui::Action::Dropped(..)) | Message::TerminalDropped { .. } => {
                     self.status = Some(TransientNotice::warning(
                         "File attachments require transfer to the selected device; use files already on that device",
                     ));

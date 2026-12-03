@@ -12,6 +12,7 @@ use crate::model::{
 use crate::performance::chat_stage::{self, Stage};
 use crate::update::in_flight::ResumePoint;
 use base64::Engine as _;
+use cagents_ui_composer::admission as draft_input;
 use cosmic::widget::text_editor;
 use std::sync::{
     Mutex, Weak,
@@ -519,27 +520,24 @@ pub enum Action {
     ComposerCursor(Target, text_editor::Cursor),
     Paste(Target),
     PastedImage(
-        Target,
-        attachment_draft::Ticket,
+        attachment_inserts::Work<draft_input::Clipboard>,
         Option<clipboard_image::Image>,
     ),
-    PastedText(Target, attachment_draft::Ticket, Option<String>),
+    PastedText(attachment_inserts::Work<draft_input::Text>, Option<String>),
     /// A clipboard image the chat cannot take, offered without any text to
     /// paste in its place.
-    PasteRefused(Target, attachment_draft::Ticket, &'static str),
+    PasteRefused(attachment_inserts::Work<draft_input::Text>, &'static str),
     ImageSaved(
-        Target,
-        attachment_draft::Ticket,
+        attachment_inserts::Work<draft_input::Image>,
         Result<Attachment, clipboard_image::StagingError>,
     ),
     AttachmentsPrepared(
-        Target,
-        attachment_draft::Ticket,
+        attachment_inserts::Work<draft_input::Files>,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
     /// How much of an attachment being sent to a device window's device has
     /// arrived there: bytes received, of how many.
-    AttachmentProgress(Target, uuid::Uuid, u64, u64),
+    AttachmentProgress(draft_input::InputId, u64, u64),
     Submit(Target, PromptMode),
     /// A press of one of the composer's send controls. It submits like
     /// [`Action::Submit`], then returns the keyboard to the draft: the control
@@ -781,8 +779,7 @@ pub enum Action {
     DropHover(Target, bool),
     Attach(Target),
     Attached(
-        Target,
-        attachment_draft::Ticket,
+        attachment_inserts::Work<draft_input::Chooser>,
         Result<Option<Vec<PathBuf>>, String>,
     ),
     /// Files or text dropped on the conversation.
@@ -1370,6 +1367,7 @@ impl Action {
                 | Self::DictationOverdue(..)
                 | Self::ImageSaved(..)
                 | Self::AttachmentsPrepared(..)
+                | Self::AttachmentProgress(..)
                 | Self::ImageLoaded(..)
                 | Self::LoadFigure(..)
                 | Self::FigureLoaded(..)
@@ -4218,8 +4216,6 @@ pub(super) struct Runtime {
     opening_attachment: Option<Attachment>,
     thumbnails: thumbnails::Cache,
     attachment_inserts: attachment_inserts::Pending,
-    submit_after_paste: Option<PromptMode>,
-    attachment_chooser_pending: Option<uuid::Uuid>,
     /// The composer revision at which carried-over unsent text may still
     /// repeat a message the conversation received, and which one. Cleared
     /// once the transcript settles it, or the reader edits the text.
@@ -4495,46 +4491,6 @@ fn slash_invocation(draft: &str, snapshot: &Snapshot) -> Option<SlashInvocation>
 }
 
 /// What the composer sends for `text`, or why it will not.
-/// What an attachment's staging worker reports: bytes the device holds of
-/// what it is sent, of how many. Called from the worker's own thread.
-type StagingProgress = Box<dyn Fn(u64, u64) + Send + Sync>;
-
-/// Runs the staging `stage` builds around a progress report. Each report
-/// reaches the composer as an [`Action::AttachmentProgress`], dropping any it
-/// can't keep up with, and the staging's own message follows the last one.
-fn staging_task<F>(
-    target: Target,
-    id: uuid::Uuid,
-    stage: impl FnOnce(StagingProgress) -> F + Send + 'static,
-) -> Task<Message>
-where
-    F: std::future::Future<Output = Message> + Send + 'static,
-{
-    use cosmic::iced::futures::SinkExt;
-    cosmic::task::stream(cosmic::iced::stream::channel(
-        4,
-        async move |mut output: cosmic::iced::futures::channel::mpsc::Sender<Message>| {
-            let (sender, receiver) = async_channel::bounded(2);
-            let work = stage(Box::new(move |received, total| {
-                let _ = sender.try_send((received, total));
-            }));
-            let mut reports = output.clone();
-            // The worker's report ends with the worker, which ends this.
-            let forward = async move {
-                while let Ok((received, total)) = receiver.recv().await {
-                    let _ = reports
-                        .send(Message::ChatUi(Action::AttachmentProgress(
-                            target, id, received, total,
-                        )))
-                        .await;
-                }
-            };
-            let (message, ()) = cosmic::iced::futures::future::join(work, forward).await;
-            let _ = output.send(message).await;
-        },
-    ))
-}
-
 fn submission(
     text: &str,
     snapshot: &Snapshot,
@@ -4683,7 +4639,7 @@ impl Runtime {
     /// history walk it came from, and leaves the tray marking the image the
     /// caret is now on.
     fn named_in_draft(&mut self) {
-        self.attachment_inserts.invalidate();
+        self.mutate_attachment_draft(draft_input::Mutation::Replace(self.target.into()));
         self.dictation_lost_place();
         self.completion = completion::State::default();
         self.revision = self.revision.wrapping_add(1);
@@ -4724,32 +4680,6 @@ impl Runtime {
         self.merge_attachments(paths.into_iter().map(Attachment::file));
     }
 
-    fn try_attachment_insert(&mut self) -> Option<attachment_draft::Ticket> {
-        let Some((ticket, lease)) = attachment_draft::admit() else {
-            self.composer_note = Some(
-                "Two attachments are already loading. Wait for them before attaching more.".into(),
-            );
-            return None;
-        };
-        self.attachment_inserts.register(
-            ticket.id,
-            lease,
-            attachment_draft::Bookmark::capture(&self.composer),
-        );
-        Some(ticket)
-    }
-
-    #[cfg(test)]
-    fn begin_attachment_insert(&mut self) -> attachment_draft::Ticket {
-        self.try_attachment_insert()
-            .expect("test attachment admission")
-    }
-
-    #[cfg(test)]
-    fn attachment_ticket(&self, id: uuid::Uuid) -> Option<attachment_draft::Ticket> {
-        self.attachment_inserts.ticket(id)
-    }
-
     /// Every edit is measured: the undo history records it, pending image
     /// insertions follow it, and the images whose references it touched
     /// follow the text.
@@ -4777,7 +4707,7 @@ impl Runtime {
                 if let Some(change) = attachment_draft::edit(&mut self.composer, edit) {
                     inserted_file_mention = self.files.is_none() && change.inserted.contains('@');
                     self.reconcile_changed_references(&change);
-                    self.attachment_inserts.track_edit(&change);
+                    self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
                     self.dictation_edited(&change);
                     self.composer_undo.record(
                         change,
@@ -4814,7 +4744,6 @@ impl Runtime {
                 }
             }
         }
-        self.attachment_inserts.cancel_invalid();
         self.settle_restored_notice();
         // Scrolling leaves the caret where it was.
         if !scrolled {
@@ -5020,9 +4949,27 @@ impl Runtime {
         // follow the step's text as they follow any edit; only one whose
         // place the step rewrote is given up.
         let capacity = self.attachment_capacity();
+        let track_inputs = self.attachment_inserts.has_jobs()
+            || self.attachment_inserts.admission.has_pending_send();
+        let mut edited = false;
+        let mut cleanup = draft_input::Cleanup::default();
+        let admission = &mut self.attachment_inserts.admission;
+        let mut observe = |change: &crate::editor_history::TextChange| {
+            edited = true;
+            let step = admission.mutate(
+                draft_input::Mutation::Text(change),
+                attachment_draft::mapped,
+            );
+            cleanup.cancelled.extend(step.cancelled);
+            cleanup.retry = cleanup.retry.take().or(step.retry);
+        };
         let mut draft = draft_images::Draft {
             text: draft_images::Buffer(&mut self.composer),
-            bookmarks: self.attachment_inserts.bookmarks_mut(),
+            observe_edit: if track_inputs {
+                Some(&mut observe)
+            } else {
+                None
+            },
             followers: self
                 .dictation
                 .as_mut()
@@ -5041,13 +4988,16 @@ impl Runtime {
             return false;
         }
         let (refused, changed) = (draft.refused, draft.changed);
+        if !edited {
+            self.mutate_attachment_draft(draft_input::Mutation::Attachments);
+        }
+        self.cleanup_attachment_input(cleanup);
         if let Some(note) = not_attached(refused, ATTACHMENT_LIMIT_REACHED) {
             self.composer_note = Some(note);
         }
         if changed {
             self.sync_thumbnails();
         }
-        self.attachment_inserts.cancel_invalid();
         self.reconcile_references(inline);
         self.completion.restart(true);
         self.revision = self.revision.wrapping_add(1);
@@ -5075,136 +5025,6 @@ impl Runtime {
             })
         {
             self.restored_waiting = None;
-        }
-    }
-
-    /// Insert at the captured, measured caret. Keep a user who moved elsewhere
-    /// at their own mapped caret; conflicting selection edits refuse insertion.
-    fn finish_attachment_insert(
-        &mut self,
-        id: uuid::Uuid,
-        text: &str,
-        attachments: Vec<Attachment>,
-    ) -> bool {
-        let Some((bookmark, earlier)) = self.attachment_inserts.finish(id) else {
-            return false;
-        };
-        if !bookmark.valid {
-            self.composer_note = Some("The image insertion point changed while loading. Attach the image again at the new caret.".into());
-            self.submit_after_paste = None;
-            return false;
-        }
-        // An empty clipboard completes the job without editing the draft.
-        // Its caller may still resume an explicitly deferred Submit.
-        if text.is_empty() && attachments.is_empty() {
-            return true;
-        }
-        let current = self.composer.selection_span();
-        attachment_draft::move_to(&mut self.composer, bookmark.cursor);
-        let mut insertion = text.to_owned();
-        if !attachments.is_empty()
-            && self
-                .composer
-                .line(bookmark.cursor.position.line)
-                .and_then(|line| {
-                    line.text
-                        .get(..bookmark.cursor.position.column)
-                        .map(str::to_owned)
-                })
-                .is_some_and(|left| left.chars().next_back().is_some_and(|c| !c.is_whitespace()))
-        {
-            insertion.push(' ');
-        }
-        for attachment in &attachments {
-            if let Some(reference) = &attachment.reference {
-                if !insertion.is_empty() && !insertion.ends_with(char::is_whitespace) {
-                    insertion.push(' ');
-                }
-                insertion.push_str(&reference.token());
-                insertion.push(' ');
-            }
-        }
-        if !insertion.is_empty() {
-            let inline = self.inline_references();
-            let edited = attachment_draft::edit(
-                &mut self.composer,
-                text_editor::Edit::Paste(Arc::new(insertion)),
-            );
-            if let Some(change) = edited {
-                let undo_change = change.clone();
-                self.attachment_inserts.track_insert(&change, &earlier);
-                self.dictation_edited(&change);
-                self.attachment_inserts.cancel_invalid();
-                if current != bookmark.cursor
-                    && let Some(mapped) = attachment_draft::mapped(current, &change)
-                {
-                    attachment_draft::move_to(&mut self.composer, mapped);
-                }
-                // The insertion is one step: undoing it takes its text and
-                // its images back out, and redo brings both.
-                self.composer_undo.record(
-                    undo_change,
-                    crate::editor_history::EditKind::Other,
-                    current,
-                    self.composer.cursor(),
-                    std::time::Instant::now(),
-                );
-            }
-            self.reconcile_references(inline);
-        }
-        if !attachments.is_empty() {
-            self.composer_note = None;
-        }
-        self.merge_attachments(attachments);
-        self.follow_caret_reference();
-        self.revision = self.revision.wrapping_add(1);
-        self.completion.restart(true);
-        self.end_history_walk();
-        true
-    }
-
-    /// What the composer says while attachments load: in a device window,
-    /// how much of the images being sent has reached the device.
-    fn attachment_loading_caption(&self) -> Option<String> {
-        if self.attachment_inserts.count() == 0 {
-            return None;
-        }
-        let Some(percent) = self.attachment_inserts.percent() else {
-            return Some("Pasting…".into());
-        };
-        let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
-        Some(if self.submit_after_paste.is_some() {
-            format!("Sending to {device}… {percent}%. Your message sends when it's done.")
-        } else {
-            format!("Sending to {device}… {percent}%")
-        })
-    }
-
-    fn cancel_attachment_insert(&mut self, id: uuid::Uuid, notice: Option<String>) {
-        if self.attachment_inserts.cancel(id) {
-            self.submit_after_paste = None;
-            if let Some(notice) = notice {
-                self.composer_note = Some(notice);
-            }
-        }
-    }
-
-    fn report_attachment_error(&mut self, error: clipboard_image::StagingError) {
-        match error {
-            clipboard_image::StagingError::Refused(notice) => self.composer_note = Some(notice),
-            clipboard_image::StagingError::Failed(error) => {
-                // The failure card now says what went wrong; an earlier
-                // refusal would read as a second, unrelated problem.
-                self.composer_note = None;
-                self.error = Some(error);
-            }
-        }
-    }
-
-    fn fail_attachment_insert(&mut self, id: uuid::Uuid, error: clipboard_image::StagingError) {
-        if self.attachment_inserts.bookmark(id).is_some() {
-            self.cancel_attachment_insert(id, None);
-            self.report_attachment_error(error);
         }
     }
 
@@ -5237,7 +5057,7 @@ impl Runtime {
                 &mut self.composer,
                 text_editor::Edit::Paste(Arc::new(String::new())),
             ) {
-                self.attachment_inserts.track_edit(&change);
+                self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
                 self.dictation_edited(&change);
                 if let Some(mapped) = attachment_draft::mapped(current, &change) {
                     attachment_draft::move_to(&mut self.composer, mapped);
@@ -5254,7 +5074,6 @@ impl Runtime {
             std::time::Instant::now(),
         );
         self.reconcile_references(inline);
-        self.attachment_inserts.cancel_invalid();
         self.end_history_walk();
         true
     }
@@ -5284,6 +5103,7 @@ impl Runtime {
             self.end_history_walk();
             self.forget_unused_reference_counts();
         }
+        self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         self.sync_thumbnails();
         self.revision = self.revision.wrapping_add(1);
         self.settle_restored_notice();
@@ -5305,6 +5125,9 @@ impl Runtime {
 
     fn replace_attachments(&mut self, attachments: Vec<Attachment>) -> Vec<Attachment> {
         let old = std::mem::replace(&mut self.attachments, attachments);
+        if old != self.attachments {
+            self.mutate_attachment_draft(draft_input::Mutation::Attachments);
+        }
         self.forget_unused_reference_counts();
         self.sync_thumbnails();
         old
@@ -5902,11 +5725,6 @@ impl Runtime {
         true
     }
 
-    fn cancel_attachment_jobs(&mut self) {
-        self.attachment_inserts = Default::default();
-        self.submit_after_paste = None;
-    }
-
     /// Callback targets are lifetime fences. Moving a retained runtime must
     /// retire old insert ownership before those callbacks become unreachable.
     fn retarget(&mut self, target: Target) {
@@ -5914,8 +5732,7 @@ impl Runtime {
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
-            self.cancel_attachment_jobs();
-            self.attachment_chooser_pending = None;
+            self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
                 // target. The old target's worker cannot answer it.
@@ -5928,7 +5745,7 @@ impl Runtime {
     /// Puts a whole new draft in the composer. Whatever the completion list
     /// was doing belonged to the old one.
     fn replace_draft(&mut self, composer: text_editor::Content<cosmic::Renderer>) {
-        self.cancel_attachment_jobs();
+        self.mutate_attachment_draft(draft_input::Mutation::Replace(self.target.into()));
         self.composer = composer;
         // Its history and the images it set aside describe the old text.
         self.composer_undo.clear();
@@ -6046,9 +5863,7 @@ impl Runtime {
             caret_reference: None,
             opening_attachment: None,
             thumbnails: thumbnails::Cache::default(),
-            attachment_inserts: Default::default(),
-            submit_after_paste: None,
-            attachment_chooser_pending: None,
+            attachment_inserts: attachment_inserts::Pending::new(target),
             draft_echo: None,
             draft_echo_settled: false,
             expanded: Revised::default(),
@@ -6422,7 +6237,7 @@ impl Runtime {
             && !self.closed_elsewhere
             && !self.disconnected
             && self.queued.is_none()
-            && self.attachment_chooser_pending.is_none();
+            && !self.choosing_attachments();
         [
             (
                 self.accepts_draft_attachments(),
@@ -6722,7 +6537,7 @@ impl Runtime {
     /// Whether this draft's provider, model and account can still change: it
     /// has not started, and its first message is not on its way.
     fn choosing(&self) -> bool {
-        self.is_draft() && self.queued.is_none() && self.attachment_chooser_pending.is_none()
+        self.is_draft() && self.queued.is_none() && !self.choosing_attachments()
     }
 
     fn inherits_antigravity_permissions(&self) -> bool {
@@ -6749,8 +6564,27 @@ impl Runtime {
         }
     }
 
+    fn composer_submit_available(&self) -> bool {
+        self.start_blocked.is_none()
+            && self.queued.is_none()
+            && (self.is_draft()
+                || (!self.disconnected
+                    && !self.provider_stopped()
+                    && self.snapshot.read_only_reason.is_none()
+                    && !self.provider_coming_up()))
+    }
+
+    fn holds_composer_prompt(&self, mode: PromptMode, held_for_update: bool) -> bool {
+        ((held_for_update || !self.followups.is_empty()) && mode != PromptMode::Steer
+            || mode == PromptMode::Queue
+                && !self.snapshot.capabilities.queue
+                && self.turn_under_way())
+            && !self.disconnected
+            && !self.snapshot.exited
+    }
+
     fn cancel_deferred_send(&mut self) {
-        self.submit_after_paste = None;
+        self.attachment_inserts.admission.cancel_send();
         self.cancel_deferred_dictation_send();
     }
     /// Reads pull request links as `labels` say from now on, and parses again
@@ -8699,7 +8533,7 @@ impl Runtime {
     /// image receipts are stashed alongside it. An image with a malformed
     /// receipt and half-entered request answers still need this runtime.
     pub(super) fn transition_blocker(&self) -> Option<&'static str> {
-        if self.attachment_chooser_pending.is_some() {
+        if self.choosing_attachments() {
             Some("Finish or cancel the file chooser before leaving the chat.")
         } else if self.attachment_inserts.count() != 0 {
             Some("Wait for the image attachment to finish before leaving the chat.")
@@ -11178,7 +11012,7 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime))
                 if runtime.is_draft()
                     && runtime.session.is_unstarted()
-                    && runtime.attachment_chooser_pending.is_none()
+                    && !runtime.choosing_attachments()
                     && runtime.attachment_inserts.count() == 0
         );
         if !draft_of_session {
@@ -11242,7 +11076,7 @@ impl Cagents {
             && matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
                 if runtime.is_draft()
                     && runtime.session.is_unstarted()
-                    && (runtime.attachment_chooser_pending.is_some() || runtime.attachment_inserts.count() != 0))
+                    && (runtime.choosing_attachments() || runtime.attachment_inserts.count() != 0))
     }
 
     /// The conversation this window's own first send from draft `card` has
@@ -12027,14 +11861,6 @@ impl Cagents {
             }
         }
         promoted
-    }
-
-    /// Closes one conversation's `+` menu, including its fork choices.
-    pub(super) fn close_composer_actions(&mut self, target: Target) {
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.composer_actions = false;
-            runtime.branch_picker = false;
-        }
     }
 
     /// Whether the focused chat shows one of the pickers
@@ -15839,12 +15665,22 @@ impl Cagents {
         step: Option<QueuedStep>,
         latest_reader: LatestReader,
     ) -> Task<Message> {
+        self.enqueue_chat_command(target, command, carrying, step, latest_reader)
+            .unwrap_or_else(Task::none)
+    }
+
+    fn enqueue_chat_command(
+        &mut self,
+        target: Target,
+        command: Command,
+        carrying: Carrying,
+        step: Option<QueuedStep>,
+        latest_reader: LatestReader,
+    ) -> Option<Task<Message>> {
         if self.chat_start_pending(target.card) || self.chat_closed_elsewhere(target.card) {
-            return Task::none();
+            return None;
         }
-        let Some(runtime) = self.chat_runtime_mut(target) else {
-            return Task::none();
-        };
+        let runtime = self.chat_runtime_mut(target)?;
         // The last snapshot can still advertise provider controls after a
         // failed resume. Keep local draft edits and history navigation
         // available without sending work to the stopped actor.
@@ -15864,7 +15700,7 @@ impl Cagents {
                     | Command::SendQueuedNow
             )
         {
-            return Task::none();
+            return None;
         }
         // A queued first message goes out ahead of anything else, and
         // nothing is sent past it while it waits. Anything else given while
@@ -15873,11 +15709,9 @@ impl Cagents {
             || (runtime.queued.is_some() != step.is_some())
             || (step.is_some() && !runtime.commands.is_idle())
         {
-            return Task::none();
+            return None;
         }
-        let Some(handle) = runtime.handle().cloned() else {
-            return Task::none();
-        };
+        let handle = runtime.handle().cloned()?;
         if let Command::Answer {
             request_id, action, ..
         } = &command
@@ -15886,10 +15720,10 @@ impl Cagents {
                     && request.actions.iter().any(|choice| &choice.id == action)
             })
         {
-            return Task::none();
+            return None;
         }
         if runtime.commands.repeats(&command) {
-            return Task::none();
+            return None;
         }
         if command == Command::LoadEarlier
             && (runtime.selected_subagent.is_some()
@@ -15897,7 +15731,7 @@ impl Cagents {
                 || runtime.snapshot.history_loading
                 || runtime.page_request.is_some())
         {
-            return Task::none();
+            return None;
         }
         if command == Command::LoadLater
             && (runtime.selected_subagent.is_some()
@@ -15905,7 +15739,7 @@ impl Cagents {
                 || runtime.snapshot.history_loading
                 || runtime.page_request.is_some())
         {
-            return Task::none();
+            return None;
         }
         // The ACK confirms dispatch, not arrival of the newest history.
         // Coalesce repeated gestures while that same navigation is in flight.
@@ -15914,7 +15748,7 @@ impl Cagents {
                 .page_request
                 .is_some_and(|(page, _)| page == view::Page::Latest)
         {
-            return Task::none();
+            return None;
         }
         runtime.next_command = runtime.next_command.wrapping_add(1);
         let id = runtime.next_command;
@@ -15978,10 +15812,15 @@ impl Cagents {
         runtime.error = None;
         runtime.composer_note = None;
         let snapshot = runtime.snapshot.clone();
-        match runtime.commands.push(pending, command, &snapshot) {
-            Some(dispatch) => run_chat_command(target, dispatch, Some(handle)),
-            None => Task::none(),
-        }
+        let effect = runtime
+            .commands
+            .push(pending, command, &snapshot)
+            .map_or_else(Task::none, |dispatch| {
+                run_chat_command(target, dispatch, Some(handle))
+            });
+        // The command queue owns `id` as soon as push returns, even when
+        // dispatch waits behind a command already in flight.
+        Some(effect)
     }
 
     /// Sends the next command waiting behind one the provider has answered.
@@ -16243,14 +16082,18 @@ impl Cagents {
             }
             _ => None,
         };
-        let insert_ended = match &action {
-            Action::PastedImage(target, ..)
-            | Action::PastedText(target, ..)
-            | Action::PasteRefused(target, ..)
-            | Action::ImageSaved(target, ..)
-            | Action::AttachmentsPrepared(target, ..) => Some(*target),
-            _ => None,
-        };
+        let insertion_before = match &action {
+            Action::PastedImage(job, ..) => Some(job.target()),
+            Action::PastedText(job, ..) | Action::PasteRefused(job, ..) => Some(job.target()),
+            Action::ImageSaved(job, ..) => Some(job.target()),
+            Action::AttachmentsPrepared(job, ..) => Some(job.target()),
+            Action::HistoryOlder(target) | Action::HistoryNewer(target) => Some(*target),
+            _ => action.mutation_target(),
+        }
+        .filter(|target| {
+            self.chat_runtime_mut(*target)
+                .is_some_and(|runtime| runtime.attachment_inserts.count() != 0)
+        });
         let failed_start_cleanup = match &action {
             Action::Ready(target, ready)
                 if self.chat_ui.completed_queues.contains_key(&target.card)
@@ -16288,7 +16131,7 @@ impl Cagents {
             ]),
             None => task,
         };
-        let task = match insert_ended {
+        let task = match insertion_before {
             Some(target)
                 if self
                     .chat_runtime_mut(target)
@@ -16336,82 +16179,6 @@ impl Cagents {
                 runtime.reconcile_failure_ui();
             }
         }
-    }
-
-    fn stage_chat_attachments(
-        &mut self,
-        target: Target,
-        id: attachment_draft::Ticket,
-        paths: Vec<PathBuf>,
-    ) -> Task<Message> {
-        let Some(runtime) = self.chat_runtime_mut(target) else {
-            return Task::none();
-        };
-        let Some(bookmark) = runtime.attachment_inserts.bookmark(id.id) else {
-            return Task::none();
-        };
-        if !bookmark.valid {
-            runtime.cancel_attachment_insert(id.id, Some("The image insertion point changed while loading. Attach the image again at the new caret.".into()));
-            return Task::none();
-        }
-        // A device can't read this computer's files: only images go to it.
-        if crate::device::is_remote()
-            && let Some(file) = paths.iter().find(|path| !chat::is_image_path(path))
-        {
-            let refusal = clipboard_image::remote_file_refusal(file);
-            runtime.cancel_attachment_insert(id.id, Some(refusal));
-            return Task::none();
-        }
-        let provider = runtime.session.launch.provider;
-        let rules = chat::AttachmentRules::for_provider(provider);
-        if rules
-            .max_count
-            .is_some_and(|limit| runtime.attachments.len() + paths.len() > limit)
-        {
-            runtime.cancel_attachment_insert(
-                id.id,
-                Some("This chat has reached its attachment limit.".into()),
-            );
-            return Task::none();
-        }
-        staging_task(target, id.id, move |progress| {
-            let worker_ticket = id.clone();
-            async move {
-                let result = images::run_staging(move || {
-                    worker_ticket
-                        .check()
-                        .map_err(clipboard_image::StagingError::Refused)?;
-                    // Each file reports its own transfer; together they read
-                    // as one, over the files' sizes as they were chosen.
-                    let chosen = paths
-                        .iter()
-                        .filter_map(|path| std::fs::metadata(path).ok())
-                        .map(|metadata| metadata.len())
-                        .sum::<u64>();
-                    let mut done = 0;
-                    let mut staged = Vec::new();
-                    for path in paths {
-                        let mut file_total = 0;
-                        staged.push(clipboard_image::stage_file_active(
-                            path,
-                            rules.max_image_bytes,
-                            provider,
-                            &mut |received, total| {
-                                file_total = total;
-                                progress(done + received, chosen.max(done + total));
-                            },
-                            &worker_ticket,
-                        )?);
-                        done += file_total;
-                    }
-                    Ok(staged)
-                })
-                .await
-                .map_err(clipboard_image::StagingError::Failed)
-                .and_then(|r| r);
-                Message::ChatUi(Action::AttachmentsPrepared(target, id, result))
-            }
-        })
     }
 
     fn handle_chat_ui_inner(&mut self, action: Action) -> Task<Message> {
@@ -16602,7 +16369,7 @@ impl Cagents {
                     // their way. Their Send keeps the mode it already showed.
                     let freeze = runtime.session.launch.provider == Provider::Antigravity
                         && (starting
-                            || runtime.submit_after_paste.is_some()
+                            || runtime.attachment_inserts.admission.has_pending_send()
                             || runtime.has_deferred_dictation_send());
                     if !freeze {
                         runtime.draft_permission.mode.clone_from(&mode);
@@ -18402,7 +18169,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                if runtime.attachment_chooser_pending.is_some() {
+                if runtime.choosing_attachments() {
                     runtime.composer_note = Some(
                         "Finish or cancel the file chooser before reconnecting the chat.".into(),
                     );
@@ -18449,7 +18216,7 @@ impl Cagents {
                 };
                 let session = runtime.session.clone();
                 if !runtime.commands.is_idle()
-                    || runtime.attachment_chooser_pending.is_some()
+                    || runtime.choosing_attachments()
                     || runtime.attachment_inserts.count() > 0
                 {
                     return Task::none();
@@ -18485,7 +18252,7 @@ impl Cagents {
                 if !runtime.is_saved_history_snapshot(&snapshot)
                     || snapshot.history_loading
                     || !runtime.commands.is_idle()
-                    || runtime.attachment_chooser_pending.is_some()
+                    || runtime.choosing_attachments()
                 {
                     return Task::none();
                 }
@@ -18605,7 +18372,9 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     if action.is_edit() {
                         // The reader has moved on from what it said.
-                        runtime.composer_note = None;
+                        if !runtime.has_attachment_send_retry_note() {
+                            runtime.composer_note = None;
+                        }
                         runtime.dismiss_suggestion();
                         runtime.revision = runtime.revision.wrapping_add(1);
                     }
@@ -18634,193 +18403,13 @@ impl Cagents {
                 }
                 return stop;
             }
-            Action::Paste(target) => {
-                let Some(runtime) = self.chat_runtime_mut(target) else {
-                    return Task::none();
-                };
-                if runtime.attachment_inserts.count() >= 2 {
-                    runtime.composer_note = Some(
-                        "Two attachments are already loading. Wait for them before pasting again."
-                            .into(),
-                    );
-                    return Task::none();
-                }
-                let Some(id) = runtime.try_attachment_insert() else {
-                    return Task::none();
-                };
-                return iced::clipboard::read_data::<clipboard_image::Image>().map(move |image| {
-                    cosmic::Action::App(Message::ChatUi(Action::PastedImage(
-                        target,
-                        id.clone(),
-                        image,
-                    )))
-                });
-            }
-            Action::PastedImage(target, id, Some(image)) => {
-                let Some(runtime) = self.chat_runtime_mut(target) else {
-                    return Task::none();
-                };
-                let Some(bookmark) = runtime.attachment_inserts.bookmark(id.id) else {
-                    return Task::none();
-                };
-                if !bookmark.valid {
-                    runtime.cancel_attachment_insert(id.id, Some("The image insertion point changed while loading. Attach the image again at the new caret.".into()));
-                    return Task::none();
-                }
-                let rules = chat::AttachmentRules::for_provider(runtime.session.launch.provider);
-                let refusal = if !runtime.accepts_draft_attachments() {
-                    Some("The current model cannot accept images.")
-                } else if rules.max_count.is_some_and(|limit| {
-                    runtime.attachments.len() + runtime.attachment_inserts.image_saves() >= limit
-                }) {
-                    Some("This chat has reached its attachment limit.")
-                } else {
-                    None
-                };
-                if let Some(refusal) = refusal {
-                    return iced::clipboard::read().map(move |text| {
-                        cosmic::Action::App(Message::ChatUi(match text {
-                            Some(text) => Action::PastedText(target, id.clone(), Some(text)),
-                            None => Action::PasteRefused(target, id.clone(), refusal),
-                        }))
-                    });
-                }
-                runtime.attachment_inserts.start_image_save();
-                let provider = runtime.session.launch.provider;
-                return staging_task(target, id.id, move |progress| {
-                    let worker_ticket = id.clone();
-                    async move {
-                        let result = images::run_staging(move || {
-                            clipboard_image::save_active(
-                                image,
-                                rules.max_image_bytes,
-                                provider,
-                                &mut |received, total| progress(received, total),
-                                &worker_ticket,
-                            )
-                        })
-                        .await
-                        .map_err(clipboard_image::StagingError::Failed)
-                        .and_then(|r| r);
-                        Message::ChatUi(Action::ImageSaved(target, id, result))
-                    }
-                });
-            }
-            Action::PastedImage(target, id, None) => {
-                let Some(runtime) = self.chat_runtime_mut(target) else {
-                    return Task::none();
-                };
-                if !id.active()
-                    || !runtime
-                        .attachment_inserts
-                        .bookmark(id.id)
-                        .is_some_and(|bookmark| bookmark.valid)
-                {
-                    runtime.cancel_attachment_insert(id.id, None);
-                    return Task::none();
-                }
-                return iced::clipboard::read().map(move |text| {
-                    cosmic::Action::App(Message::ChatUi(Action::PastedText(
-                        target,
-                        id.clone(),
-                        text,
-                    )))
-                });
-            }
-            Action::PastedText(target, id, text) => {
-                let text = text.unwrap_or_default();
-                let carried = self
-                    .chat_ui
-                    .copied_images
-                    .as_ref()
-                    .map(|copied| copied.carried(&text).to_vec())
-                    .unwrap_or_default();
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    let success = runtime.finish_attachment_insert(id.id, &text, Vec::new());
-                    if success {
-                        runtime.carry_images(&carried);
-                    }
-                    if success
-                        && runtime.attachment_inserts.count() == 0
-                        && let Some(mode) = runtime.submit_after_paste.take()
-                    {
-                        return self.handle_chat_ui(Action::Submit(target, mode));
-                    }
-                }
-            }
-            Action::PasteRefused(target, id, refusal) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.cancel_attachment_insert(id.id, Some(refusal.into()));
-                }
-            }
-            Action::ImageSaved(target, id, result) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    if !runtime.attachment_inserts.finish_image_save(id.id) {
-                        return Task::none();
-                    }
-                    let rules =
-                        chat::AttachmentRules::for_provider(runtime.session.launch.provider);
-                    let success = match result {
-                        Ok(attachment)
-                            if runtime.accepts_draft_attachments()
-                                && rules
-                                    .max_count
-                                    .is_none_or(|limit| runtime.attachments.len() < limit) =>
-                        {
-                            runtime.finish_attachment_insert(id.id, "", vec![attachment])
-                        }
-                        Ok(_) => {
-                            runtime.cancel_attachment_insert(
-                                id.id,
-                                Some(
-                                    if runtime.accepts_draft_attachments() {
-                                        "This chat has reached its attachment limit."
-                                    } else {
-                                        "The current model cannot accept images."
-                                    }
-                                    .into(),
-                                ),
-                            );
-                            false
-                        }
-                        Err(error) => {
-                            runtime.fail_attachment_insert(id.id, error);
-                            false
-                        }
-                    };
-                    if success
-                        && runtime.attachment_inserts.count() == 0
-                        && let Some(mode) = runtime.submit_after_paste.take()
-                    {
-                        return self.handle_chat_ui(Action::Submit(target, mode));
-                    }
-                }
-                // No direct unlink: a late/cancelled draft may be referenced
-                // by another view. The hard quota and explicit scoped cleanup
-                // bound storage without guessing persisted-draft liveness.
-            }
-            Action::AttachmentProgress(target, id, received, total) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.attachment_inserts.report(id, received, total);
-                }
-            }
-            Action::AttachmentsPrepared(target, id, result) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    let rules =
-                        chat::AttachmentRules::for_provider(runtime.session.launch.provider);
-                    match result {
-                        Ok(attachments) if runtime.accepts_draft_attachments()
-                            && rules.max_count.is_none_or(|limit| runtime.attachments.len() + attachments.len() <= limit) => {
-                            let success = runtime.finish_attachment_insert(id.id, "", attachments);
-                            if success && runtime.attachment_inserts.count() == 0 && let Some(mode) = runtime.submit_after_paste.take() {
-                                return self.handle_chat_ui(Action::Submit(target, mode));
-                            }
-                        }
-                        Ok(_) => runtime.cancel_attachment_insert(id.id, Some("The model or attachment limit changed while files loaded. Attach them again.".into())),
-                        Err(error) => runtime.fail_attachment_insert(id.id, error),
-                    }
-                }
-            }
+            action @ (Action::Paste(..)
+            | Action::PastedImage(..)
+            | Action::PastedText(..)
+            | Action::PasteRefused(..)
+            | Action::ImageSaved(..)
+            | Action::AttachmentProgress(..)
+            | Action::AttachmentsPrepared(..)) => return self.handle_attachment_action(action),
             Action::AppendProviderDraft(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(provided) = &runtime.snapshot.composer
@@ -18889,6 +18478,11 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.choosing_attachments() {
+                    runtime.composer_note =
+                        Some("Finish or cancel the file chooser before sending.".into());
+                    return Task::none();
+                }
                 // A side question goes beside whatever the conversation is
                 // doing: no account routing, queue or wait for the turn. It
                 // says itself why it can't be asked, where Send would only
@@ -18900,14 +18494,33 @@ impl Cagents {
                 // paste deferral or queue mutation can consume the draft.
                 // Nothing goes past a first message still on its way; the
                 // draft stays as written.
-                if runtime.start_blocked.is_some()
-                    || runtime.queued.is_some()
-                    || (!runtime.is_draft()
-                        && (runtime.disconnected
-                            || runtime.provider_stopped()
-                            || runtime.snapshot.read_only_reason.is_some()
-                            || runtime.provider_coming_up()))
-                {
+                if !runtime.composer_submit_available() {
+                    return Task::none();
+                }
+                if runtime.attachment_inserts.count() != 0 {
+                    match slash_invocation(&runtime.composer.text(), &runtime.snapshot) {
+                        Some(SlashInvocation::PermissionsArguments) => {
+                            runtime.composer_note = Some(
+                                "Use /permissions without arguments to open the permissions panel."
+                                    .into(),
+                            );
+                        }
+                        Some(SlashInvocation::Permissions) => {
+                            runtime.composer_note = Some(
+                                "Wait for the paste to finish, or use the permissions button."
+                                    .into(),
+                            );
+                        }
+                        _ => {
+                            let deferred = runtime
+                                .attachment_inserts
+                                .admission
+                                .defer_send(mode, runtime.snapshot.turn_generation);
+                            if deferred && runtime.has_attachment_send_retry_note() {
+                                runtime.composer_note = None;
+                            }
+                        }
+                    }
                     return Task::none();
                 }
                 // Routing an account writes the composer's conversation over
@@ -18975,12 +18588,6 @@ impl Cagents {
                     slash_invocation(&runtime.composer.text(), &runtime.snapshot),
                     Some(SlashInvocation::Permissions)
                 ) {
-                    if runtime.attachment_inserts.count() > 0 {
-                        runtime.composer_note = Some(
-                            "Wait for the paste to finish, or use the permissions button.".into(),
-                        );
-                        return Task::none();
-                    }
                     runtime.replace_draft(text_editor::Content::new());
                     runtime.error = None;
                     runtime.composer_note = None;
@@ -18990,10 +18597,6 @@ impl Cagents {
                         runtime.picker_opener = Some(card_control_id(target.card, "chat-composer"));
                     }
                     return task;
-                }
-                if runtime.attachment_inserts.count() > 0 {
-                    runtime.submit_after_paste = Some(mode);
-                    return Task::none();
                 }
                 if runtime.composer.text().trim().is_empty() && runtime.attachments.is_empty() {
                     return Task::none();
@@ -19020,13 +18623,7 @@ impl Cagents {
                 }
                 // A confirmed update holds new turns: the prompt waits in
                 // the queue like any other until the update is installed.
-                if ((held_for_update || !runtime.followups.is_empty()) && mode != PromptMode::Steer
-                    || mode == PromptMode::Queue
-                        && !runtime.snapshot.capabilities.queue
-                        && runtime.turn_under_way())
-                    && !runtime.disconnected
-                    && !runtime.snapshot.exited
-                {
+                if runtime.holds_composer_prompt(mode, held_for_update) {
                     // Held follow-ups go out as one prompt, so together they
                     // have to fit what one prompt may carry.
                     let (_, held) = runtime.combined_followups();
@@ -19086,7 +18683,21 @@ impl Cagents {
                     }
                 };
                 let continued = self.update_resume_continued(target.card);
-                return Task::batch([continued, self.chat_send(target, command, true)]);
+                let sent = self
+                    .enqueue_chat_command(
+                        target,
+                        command,
+                        Carrying::Draft,
+                        None,
+                        LatestReader::Follow,
+                    )
+                    .unwrap_or_else(|| {
+                        self.decline_send(
+                            target,
+                            "The conversation could not take this message. Send the draft again.",
+                        )
+                    });
+                return Task::batch([continued, sent]);
             }
             Action::TakeBackQueued(target, entry) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -20686,233 +20297,8 @@ impl Cagents {
                 )
                 .map(cosmic::Action::App);
             }
-            Action::Attach(target) => {
-                let Some(runtime) = self.chat_runtime_mut(target) else {
-                    return Task::none();
-                };
-                if !runtime.accepts_draft_attachments()
-                    || runtime.attachment_chooser_pending.is_some()
-                {
-                    return Task::none();
-                }
-                if runtime.attachment_inserts.count() >= 2 {
-                    runtime.composer_note = Some(
-                        "Two attachments are already loading. Wait for them before attaching more."
-                            .into(),
-                    );
-                    return Task::none();
-                }
-                let Some(id) = runtime.try_attachment_insert() else {
-                    return Task::none();
-                };
-                runtime.attachment_chooser_pending = Some(id.id);
-                // The chooser answers the `+` menu's choice; the menu has
-                // nothing left to offer while it is open.
-                runtime.composer_actions = false;
-                runtime.branch_picker = false;
-                // A device window's conversation works in a folder on the
-                // device; the chooser shows this computer, whose images are
-                // what it can send there.
-                let dialog = if crate::device::is_remote() {
-                    // The XDG portal filters by MIME type; macOS's native
-                    // panel only by extension.
-                    #[cfg(not(target_os = "macos"))]
-                    let images = ["image/png", "image/jpeg", "image/gif", "image/webp"]
-                        .into_iter()
-                        .fold(file_chooser::FileFilter::new("Images"), |filter, mime| {
-                            filter.mimetype(mime)
-                        });
-                    #[cfg(target_os = "macos")]
-                    let images = ["png", "jpg", "jpeg", "gif", "webp"].into_iter().fold(
-                        file_chooser::FileFilter::new("Images"),
-                        |filter, extension| filter.extension(extension),
-                    );
-                    file_chooser::open::Dialog::new()
-                        .title("Attach images from this computer")
-                        .filter(images)
-                } else {
-                    file_chooser::open::Dialog::new()
-                        .title("Attach files to chat")
-                        .directory(runtime.session.launch.recipe.working_directory.clone())
-                };
-                return cosmic::task::future(async move {
-                    let result = match dialog.open_files().await {
-                        Ok(response) => Ok(Some(
-                            response
-                                .urls()
-                                .iter()
-                                .filter_map(|url| url.to_file_path().ok())
-                                .collect(),
-                        )),
-                        Err(file_chooser::Error::Cancelled) => Ok(None),
-                        Err(error) => Err(error.to_string()),
-                    };
-                    Message::ChatUi(Action::Attached(target, id, result))
-                });
-            }
-            Action::Attached(target, id, result) => {
-                // The draft takes up what another window chose while its
-                // chooser was open only once the choice has ended, so the
-                // files are judged by the provider it is about to adopt.
-                let provider = self
-                    .card_state(target.card)
-                    .and_then(|state| match &state.kind {
-                        CardKind::Chat(session) => Some(session.launch.provider),
-                        _ => None,
-                    });
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    if runtime.attachment_chooser_pending != Some(id.id) {
-                        return Task::none();
-                    }
-                    runtime.attachment_chooser_pending = None;
-                    // Why the choice attached nothing, told once the draft
-                    // has caught up below.
-                    let mut failure = None;
-                    let staged = if !runtime.attachment_inserts.bookmark(id.id).is_some() {
-                        Task::none()
-                    } else {
-                        match result {
-                            Ok(Some(paths)) => {
-                                let rules = chat::AttachmentRules::for_provider(
-                                    provider.unwrap_or(runtime.session.launch.provider),
-                                );
-                                if rules.images_only
-                                    && paths.iter().any(|path| !chat::is_image_path(path))
-                                {
-                                    runtime.cancel_attachment_insert(id.id, None);
-                                    failure = Some(clipboard_image::StagingError::Refused(
-                                        "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead.".to_owned(),
-                                    ));
-                                    Task::none()
-                                } else {
-                                    self.stage_chat_attachments(target, id, paths)
-                                }
-                            }
-                            Ok(None) => {
-                                runtime.cancel_attachment_insert(id.id, None);
-                                Task::none()
-                            }
-                            Err(error) => {
-                                runtime.cancel_attachment_insert(id.id, None);
-                                failure = Some(clipboard_image::StagingError::Failed(error));
-                                Task::none()
-                            }
-                        }
-                    };
-                    // With the choice settled the draft can catch up, which
-                    // may attach it to a conversation another window started.
-                    let adopted = self.adopt_stored_draft_session(target.card);
-                    // Adopting another account clears its failed start's
-                    // reason, but this one is about the files just chosen.
-                    // A draft that gave way to the conversation another
-                    // window started has no composer here to say it in.
-                    if let Some(failure) = failure {
-                        match self.chat_runtime_mut(target) {
-                            Some(runtime) => runtime.report_attachment_error(failure),
-                            None => {
-                                self.status = Some(TransientNotice::warning(failure.to_string()))
-                            }
-                        }
-                    }
-                    return Task::batch([staged, adopted]);
-                }
-            }
-            Action::Dropped(target, payload) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.drop_hover = false;
-                }
-                let Some(runtime) = self.chat_runtime_mut(target) else {
-                    return Task::none();
-                };
-                // Dropped files become attachments where the provider takes
-                // them, as they would from the chooser. A file it would refuse
-                // at send - a document for Codex, a ninth file for Claude, a
-                // folder for any - is written into the draft as its path
-                // instead, with web addresses and dropped text, as they are.
-                let mut staged = None;
-                // Said once the drop's own text is in, which as an edit would
-                // otherwise put it away.
-                let mut note = None;
-                let dropped = match payload.decode() {
-                    file_drop::Dropped::Items(items) if runtime.accepts_draft_attachments() => {
-                        let rules =
-                            chat::AttachmentRules::for_provider(runtime.session.launch.provider);
-                        let mut room = rules.max_count.map_or(usize::MAX, |limit| {
-                            limit.saturating_sub(runtime.attachments.len())
-                        });
-                        let mut files = Vec::new();
-                        let mut rest = Vec::new();
-                        for item in items {
-                            match item {
-                                file_drop::Item::File(path)
-                                    if files.contains(&path)
-                                        || runtime
-                                            .attachments
-                                            .iter()
-                                            .any(|attachment| attachment.path == path) => {}
-                                file_drop::Item::File(path) if room > 0 && rules.accepts(&path) => {
-                                    room -= 1;
-                                    files.push(path);
-                                }
-                                other => rest.push(other),
-                            }
-                        }
-                        if !files.is_empty() {
-                            if runtime.attachment_inserts.count() >= 2 {
-                                note = Some(
-                                    "Two attachments are already loading. Dropped files were inserted as paths; wait before attaching more.",
-                                );
-                                rest.extend(files.into_iter().map(file_drop::Item::File));
-                            } else if let Some((id, lease)) = attachment_draft::admit() {
-                                staged = Some((id, files, lease));
-                            } else {
-                                note = Some(
-                                    "Two attachments are already loading. Dropped files were inserted as paths; wait before attaching more.",
-                                );
-                                rest.extend(files.into_iter().map(file_drop::Item::File));
-                            }
-                        }
-                        file_drop::Dropped::Items(rest)
-                    }
-                    dropped => dropped,
-                };
-                let insertion = dropped.insertion(file_drop::Spelling::Plain);
-                if let Some(refusal) = insertion.refusal() {
-                    self.status = Some(TransientNotice::warning(refusal));
-                }
-                let has_dropped_text = !insertion.text.is_empty();
-                let edited = if !has_dropped_text {
-                    Task::none()
-                } else {
-                    self.handle_chat_ui(Action::Composer(
-                        target,
-                        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
-                            insertion.text,
-                        ))),
-                    ))
-                };
-                if let Some(note) = note
-                    && let Some(runtime) = self.chat_runtime_mut(target)
-                {
-                    runtime.composer_note = Some(note.into());
-                }
-                return Task::batch([
-                    edited,
-                    staged.map_or_else(Task::none, |(id, files, lease)| {
-                        let Some(runtime) = self.chat_runtime_mut(target) else {
-                            return Task::none();
-                        };
-                        // The same synchronous drop has already inserted its
-                        // prose. Capture its resulting caret before any IO.
-                        runtime.attachment_inserts.register(
-                            id.id,
-                            lease,
-                            attachment_draft::Bookmark::capture(&runtime.composer),
-                        );
-                        self.stage_chat_attachments(target, id, files)
-                    }),
-                    cosmic::task::message(Message::FocusCard(target.card)),
-                ]);
+            action @ (Action::Attach(..) | Action::Attached(..) | Action::Dropped(..)) => {
+                return self.handle_attachment_action(action);
             }
             Action::RemoveAttachment(target, index, removal) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -21776,11 +21162,9 @@ pub(super) fn with_attachment_chooser_open_for_test(
     let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
         panic!("a draft has a chat runtime");
     };
-    let target = runtime.target;
-    let ticket = runtime.begin_attachment_insert();
-    runtime.attachment_chooser_pending = Some(ticket.id);
+    let ticket = runtime.begin_attachment_choice().unwrap();
     during(app);
-    drop(app.update(Message::ChatUi(Action::Attached(target, ticket, Ok(None)))));
+    drop(app.update(Message::ChatUi(Action::Attached(ticket, Ok(None)))));
 }
 
 /// Sends draft `card`'s first message through its save, returning the launch it starts.

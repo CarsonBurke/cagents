@@ -11145,7 +11145,7 @@ fn draft_default_effort_stays_hidden_while_attachment_choice_is_pending() {
     snapshot.models = models;
     snapshot.selected_model = Some("offline-mini".into());
     snapshot.reasoning = Some("medium".into());
-    runtime.attachment_chooser_pending = Some(uuid::Uuid::new_v4());
+    let _chooser = runtime.begin_attachment_choice().unwrap();
     assert!(runtime.is_draft());
     assert!(!runtime.choosing());
     let texts = texts(&mut app.chat_view(card), iced::Size::new(900.0, 900.0));
