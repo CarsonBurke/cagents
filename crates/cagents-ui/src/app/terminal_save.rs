@@ -78,6 +78,7 @@ impl State {
 /// daemon proves it still hosts this exact launch and the accepted pane is
 /// unchanged. Inventory never grants permission to save a changed source.
 pub(super) fn complete(
+    _admission: &super::workspace_model_sync::WorkspaceWriteAdmission,
     client: &mut ControlClient,
     reservation: Reservation,
     session: &TerminalSession,
@@ -1089,7 +1090,9 @@ mod tests {
                 requests
             });
             let mut client = ControlClient::from_stream(client).unwrap();
+            let app = crate::app::tests::context_inspector_test_app(false);
             let result = complete(
+                &app.workspace_write_admission().unwrap(),
                 &mut client,
                 reservation,
                 &accepted,
