@@ -3106,7 +3106,7 @@ impl UiUpdateGuard {
         if can_overlap_window_recovery(slots) {
             // Bound simultaneous UI starts, and wait for each window to take
             // its lease and load saved state before starting the next one.
-            for batch in slots.chunks(3) {
+            for batch in slots.chunks(2) {
                 std::thread::scope(|scope| {
                     let mut attempts = Vec::with_capacity(batch.len());
                     for &slot in batch {
@@ -6337,14 +6337,17 @@ if [ "$CAGENTS_TEST_RELAUNCH_MODE" = recovery ]; then
     : > "$2.started"
     if [ "$2" = primary ]; then
         remaining=100
-        until [ -f window-2.started ] && [ -f window-3.started ]; do
+        until [ -f window-2.started ]; do
             if [ "$remaining" -eq 0 ]; then
-                printf 'error: later windows did not start during primary recovery\n'
+                printf 'error: second window did not start during primary recovery\n'
                 exit 0
             fi
             remaining=$((remaining - 1))
             sleep 0.05
         done
+    elif [ "$2" = window-3 ] && { [ ! -f primary.finished ] || [ ! -f window-2.finished ]; }; then
+        printf 'error: third window started before the first batch finished\n'
+        exit 0
     fi
 else
     if [ -n "$previous" ] && [ ! -f "$previous.finished" ]; then
