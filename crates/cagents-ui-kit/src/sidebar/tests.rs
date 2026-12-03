@@ -374,6 +374,120 @@ fn compact_attention_projection_counts_open_logical_conversations_once_and_reuse
     assert_eq!(state.project_attention(project.id).unread, 0);
 }
 
+/// A project header shows the news none of its drawn rows does. A channel
+/// can show a conversation its project does not count, one also open in
+/// another project, and taking that off the project's count hid the
+/// project's own news, here an unread reply in no row at all (#3558).
+#[test]
+fn a_channels_news_from_elsewhere_does_not_hide_its_projects_own_on_the_header() {
+    let project = project();
+    let mut other = project.clone();
+    other.id = project_id(99);
+    other.worktrees = vec![worktree(4, "elsewhere", false)];
+    let root = compact_attention_terminal(CardId::new());
+    let shared = compact_attention_terminal(CardId::new());
+    let mut alias = shared.clone();
+    alias.id = CardId::new();
+    let channel = |project: ProjectId, card: CardId| crate::model::ProjectChannel {
+        title_source: Default::default(),
+        id: ChannelId::new(),
+        project_id: project,
+        title: "Shared".into(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![card],
+        focused: None,
+        checkout: None,
+    };
+    let here = channel(project.id, shared.id);
+    let durable = Arc::new(crate::model::WorkspaceState {
+        cards: vec![root.clone(), shared.clone(), alias.clone()].into(),
+        card_scopes: std::collections::HashMap::from([(
+            root.id,
+            project.worktrees[0].path.clone(),
+        )])
+        .into(),
+        channels: vec![here.clone(), channel(other.id, alias.id)],
+        ..Default::default()
+    });
+    let mut state = SidebarState::default();
+    for card in [root.id, shared.id, alias.id] {
+        state.observe_card_update(card);
+    }
+    state.refresh_attention_projection(&durable, &[project.clone(), other]);
+    assert_eq!(
+        state.project_attention(project.id).unread,
+        1,
+        "the root's own"
+    );
+    // The channel's row shows the conversation it holds, as the app builds it.
+    let row = SidebarChannel::new(here.id, here.title, false, None, true, 1, true, 0)
+        .with_attention(AttentionSummary::card(None, true, false));
+    assert_eq!(
+        undrawn_attention(
+            &state,
+            project.id,
+            std::iter::once(&row),
+            std::iter::empty()
+        )
+        .unread,
+        1
+    );
+}
+
+/// A conversation open in two of a project's channels shows on both rows
+/// but counts once for the project, so it comes off the header once and
+/// leaves the project's own news there (#3558).
+#[test]
+fn a_conversation_in_two_channels_comes_off_its_projects_header_once() {
+    let project = project();
+    let root = compact_attention_terminal(CardId::new());
+    let shared = compact_attention_terminal(CardId::new());
+    let mut alias = shared.clone();
+    alias.id = CardId::new();
+    let channel = |card: CardId| crate::model::ProjectChannel {
+        title_source: Default::default(),
+        id: ChannelId::new(),
+        project_id: project.id,
+        title: "Shared".into(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![card],
+        focused: None,
+        checkout: None,
+    };
+    let (first, second) = (channel(shared.id), channel(alias.id));
+    let durable = Arc::new(crate::model::WorkspaceState {
+        cards: vec![root.clone(), shared.clone(), alias.clone()].into(),
+        card_scopes: std::collections::HashMap::from([(
+            root.id,
+            project.worktrees[0].path.clone(),
+        )])
+        .into(),
+        channels: vec![first.clone(), second.clone()],
+        ..Default::default()
+    });
+    let mut state = SidebarState::default();
+    for card in [root.id, shared.id, alias.id] {
+        state.observe_card_update(card);
+    }
+    state.refresh_attention_projection(&durable, std::slice::from_ref(&project));
+    assert_eq!(
+        state.project_attention(project.id).unread,
+        2,
+        "the root's and the shared conversation's"
+    );
+    let rows = [first, second].map(|channel| {
+        SidebarChannel::new(channel.id, channel.title, false, None, true, 1, true, 0)
+            .with_attention(AttentionSummary::card(None, true, false))
+    });
+    assert_eq!(
+        undrawn_attention(&state, project.id, rows.iter(), std::iter::empty()).unread,
+        1,
+        "the root's own"
+    );
+}
+
 #[test]
 fn attention_cache_survives_workspace_edits_the_fold_does_not_read() {
     let projects = vec![project()];
