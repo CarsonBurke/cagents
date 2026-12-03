@@ -93,6 +93,13 @@ Environment:
                        rather than the shared jobserver's
 """
 HERE = os.path.dirname(os.path.realpath(__file__))
+LEASE_PHASES = os.environ.get("CAGENTS_BUILD_LEASE_PHASES")
+lease_timing = None
+if LEASE_PHASES:
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, HERE)
+    with contextlib.suppress(ImportError):
+        import cargo_lease_timing as lease_timing
 SHARE = 4 * 2**30
 # Shares beyond the host's count of them, taken only while there is memory
 # for the build: builds' peaks rarely coincide, and with every share held,
@@ -1147,6 +1154,19 @@ class Build:
         self.shares, self.deadline, self.runner = shares, deadline, runner
         self.probe = None
         self.retry_links = False
+        self.build_event = "build_ms"
+
+    def mark(self, event, value):
+        if lease_timing is not None:
+            lease_timing.record(LEASE_PHASES, event, value)
+
+    @contextlib.contextmanager
+    def measure(self, event):
+        started = time.monotonic_ns()
+        try:
+            yield
+        finally:
+            self.mark(event, (time.monotonic_ns() - started) // 1_000_000)
 
     def complete(self, steps, probed=False):
         """Runs `steps`, which build with `run`, and returns what they return.
@@ -1164,11 +1184,13 @@ class Build:
                     with tempfile.TemporaryDirectory(prefix="cagents-probe-") as directory:
                         self.probe = Probe(directory, self.deadline)
                         try:
-                            result = steps()
+                            with self.measure("probe_ms"):
+                                result = steps()
                         except Stale:
                             pass
                         else:
                             self.probe.show()
+                            self.mark("share_wait_ms", 0)
                             return result
                         finally:
                             self.probe = None
@@ -1178,10 +1200,13 @@ class Build:
     @contextlib.contextmanager
     def admitted(self, queue_up=True):
         started = time.monotonic()
+        acquired = False
         try:
             # None for a command within the shares of a build that started it.
             with shares(self.shares, self.deadline, queue_up) if self.shares else contextlib.nullcontext():
+                acquired = True
                 waited = time.monotonic() - started
+                self.mark("share_wait_ms", round(waited * 1000) if queue_up else 0)
                 if waited >= 2:
                     say(f"admitted after {waited:.0f}s")
                 # A build that another build-host started, such as Cargo
@@ -1209,16 +1234,23 @@ class Build:
         except Expired:
             say("build admission timed out")
             raise SystemExit(124)
+        finally:
+            if queue_up and not acquired:
+                self.mark("share_wait_ms", round((time.monotonic() - started) * 1000))
 
     def run(self, command, capture=False):
         environment = os.environ
         if self.retry_links:
             environment = dict(environment, RUSTC_WRAPPER=RETRY_WRAPPER)
+        if lease_timing is not None and self.build_event == "combined_ms":
+            environment = dict(environment)
+            environment.pop(lease_timing.ENV, None)
         if self.probe:
             return self.probe.run(command, build_environment(environment, None), capture)
         auth = self.jobserver.auth if self.jobserver else None
-        return run(command, build_environment(environment, auth), self.scoped,
-                   group=not self.nested, capture=capture, idle=idle())
+        with self.measure(self.build_event):
+            return run(command, build_environment(environment, auth), self.scoped,
+                       group=not self.nested, capture=capture, idle=idle())
 
 
 def separate(arguments):
@@ -1328,6 +1360,8 @@ def cargo_command(build, cargo, arguments):
         arguments = [*arguments[:index + 1], "--config", build.runner, *arguments[index + 1:]]
     build.retry_links = retry_links(arguments)
     index = separate(arguments)
+    if tests and index is None:
+        build.build_event = "combined_ms"
 
     def steps():
         """The build, which returns its status, or None when what it built
@@ -1359,6 +1393,9 @@ def cargo_command(build, cargo, arguments):
     command = [cargo, *arguments]
     if tests:
         command = under_test_limit(command)
+    if LEASE_PHASES:
+        os.environ.pop("CAGENTS_BUILD_LEASE_PHASES", None)
+    build.mark("run_started_ns", time.monotonic_ns())
     os.execvp(command[0], command)
 
 

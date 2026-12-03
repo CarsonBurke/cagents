@@ -984,7 +984,7 @@ class StandInHost(unittest.TestCase):
         (python_tools / "python3").symlink_to(Path(sys.executable).resolve())
         for name in ("build-host", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard",
                      "cargo-incremental-retry.py", "cargo-offload", "offload_client.py", "native_slots.py",
-                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py"):
+                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py"):
             shutil.copy2(ROOT / "scripts" / name, tools / name)
         (tools / "ssh").write_text(STAND_IN_SSH)
         (tools / "ssh").chmod(0o755)
@@ -2451,7 +2451,7 @@ def incremental_session(slot, crate, *, age, size=64 * 1024, profile="debug"):
 
 # What a gate sends the build host to run each command with.
 TOOLS = {name: (ROOT / "scripts" / name).read_text()
-         for name in ("build-host", "memory-capped", "cargo-gate-rustc-guard", "cargo-incremental-retry.py")}
+         for name in offload.TOOLS}
 
 
 def wait_until(condition, timeout=HANG_GUARD):
@@ -2882,6 +2882,38 @@ class RemoteRun(unittest.TestCase):
         self.addCleanup(lock.close)
         fcntl.flock(lock, fcntl.LOCK_EX)
         return lock
+
+    def test_test_lease_records_the_build_and_run_phases_on_release(self):
+        for kind, subcommand, expected in (("test:2:run", "test", True),
+                                           ("clippy:2", "clippy", False)):
+            with self.subTest(kind=kind), self.slots() as base:
+                lease, lines = self.lease(base, slots=1, kind=kind)
+                slot = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+                command = self.agent(self.scope, "run-client", slot["path"], ".", "/bin/true",
+                                     subcommand, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                self.assertEqual(offload.Lines(command.stdout).next(HANG_GUARD), "cargo-offload-ready")
+                phase_path = agent_scope()["timing"].path_for(slot["path"], slot["generation"])
+                self.assertEqual(phase_path.exists(), expected)
+                request = {"environment": {}, "tools": {name: body for name, body in TOOLS.items()
+                                                          if name != "memory-capped"},
+                           "generation": slot["generation"], "shares": 2, "phase_sync_ms": 123}
+                command.stdin.write(json.dumps(request) + "\n")
+                command.stdin.flush()
+                self.assertEqual(command.wait(timeout=HANG_GUARD), 0)
+                command.stdin.close()
+                self.assertFalse(Path(base, "holds.log").exists())
+                lease.stdin.close()
+                self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+                row = json.loads(Path(base, "holds.log").read_text())
+                self.assertEqual(row["kind"], kind)
+                self.assertFalse(phase_path.exists())
+                if expected:
+                    phases = row["phases"]
+                    self.assertEqual((phases["version"], phases["sync_ms"], phases["status"]), (1, 123, 0))
+                    for name in ("prepare_ms", "share_wait_ms", "build_ms", "run_ms"):
+                        self.assertGreaterEqual(phases[name], 0)
+                else:
+                    self.assertNotIn("phases", row)
 
     def test_a_lease_trims_its_slot_before_the_build_and_keeps_what_a_rustc_holds(self):
         with self.slots() as base:

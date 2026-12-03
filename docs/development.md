@@ -1355,7 +1355,29 @@ with recent leases of its kind that had lasted as long. It starts waiting
 only when another worktree's slot is free, and otherwise keeps its place in
 line. It says so, and until the record has enough of both it does not wait.
 `leases.log` records each lease, whether it found the worktree's own slot,
-how long it waited for it and how far the slot was by that measure. A slot's checkout path never changes,
+how long it waited for it and how far the slot was by that measure.
+
+For a direct offloaded `test:2:run` lease, `holds.log` can also carry
+`phases`. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
+covers host preparation before the command, including the wait for a slot
+trim. `share_wait_ms` is memory admission after the lease and is independent
+of the own-slot wait in `leases.log`. `probe_ms` covers a freshness probe
+when used. `build_ms` covers the admitted Cargo build and any matched helper.
+`run_ms` covers the subsequent Cargo test phase, including its freshness
+check. An explicit doctest request records `combined_ms` because Cargo builds
+and runs it in one command. The total hold includes transport, setup and
+cleanup outside those phases. An interrupted or older command can leave fields
+absent.
+
+`phases.compiler` aggregates workspace units observed through the gate's
+default incremental wrapper, including compiler retries. The `rustc_ms`
+figures include linking and may overlap between units. A separate
+`link_sample_lower_bound_ms` appears where Linux process samples observed
+the same live linker between polls. Short links and external wrappers can
+leave compiler or linker measurements absent. Each hold keeps a bounded
+list of the longest recorded package and target-kind groups.
+
+A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only
 what differs. Files are copied when their content differs, and a copied file
 gets the time it arrives: Cargo judges the checkout's crates, including the

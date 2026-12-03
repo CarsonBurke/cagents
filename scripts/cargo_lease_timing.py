@@ -21,7 +21,7 @@ RECORD_BYTES = 512
 SUMMARY_BYTES = 8 * 1024
 MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000
 DURATIONS = {"sync_ms", "prepare_ms", "build_ms", "probe_ms", "share_wait_ms", "combined_ms"}
-REPEATED = {"probe_ms", "share_wait_ms"}
+REPEATED = {"build_ms", "combined_ms", "probe_ms", "share_wait_ms"}
 RUN_MARKERS = {"run_started_ns", "run_finished_ns"}
 PACKAGE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}")
 VERSION = re.compile(r"[0-9][a-zA-Z0-9.+-]{0,47}")
@@ -315,7 +315,9 @@ def compiler_unit(path, process, arguments, started_ns):
         ended_ns = time.monotonic_ns()
         stop.set()
         if sampler is not None:
-            sampler.join(timeout=0.03)
+            # A retry can fork with preexec_fn. Finish the bounded procfs
+            # scan before leaving any thread in the compiler wrapper.
+            sampler.join()
         if process.returncode is not None:
             elapsed = (ended_ns - started_ns) // 1_000_000
             link = min(elapsed, sample[0] // 1_000_000) or None
