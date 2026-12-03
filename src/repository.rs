@@ -37,8 +37,7 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 mod branch_census;
@@ -8896,7 +8895,7 @@ fn repository_warning(program: &Path, error: RepositoryError) -> ProcessFailure 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{ffi::OsStr, sync::Mutex};
+    use std::{ffi::OsStr, sync::Mutex, thread};
 
     /// Markers open and close a block at a line's start, in every style and
     /// line ending Git writes; a setext heading's `=======` or a longer run

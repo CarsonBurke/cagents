@@ -2,6 +2,8 @@ use super::*;
 use std::{
     process::{Command, Output},
     sync::Mutex,
+    thread,
+    time::Instant,
 };
 
 type Interceptor = Box<dyn FnMut(&CommandSpec) + Send>;

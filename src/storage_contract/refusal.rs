@@ -40,11 +40,7 @@ impl Violation {
     /// A violation of a rule shared by several kinds of record, whose check
     /// names the kind: `{kind}` in `check` reads as `kind`, which is static
     /// text like the rest of the check.
-    pub(crate) fn of_kind(
-        check: &'static str,
-        kind: &'static str,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn of_kind(check: &'static str, kind: &'static str, message: impl Into<String>) -> Self {
         Self {
             check,
             kind: Some(kind),
