@@ -7,8 +7,8 @@ pub fn add_saved_owners(
     ownership: &mut ProjectSessionOwnership,
     repository: &Path,
     paths: std::io::Result<Vec<PathBuf>>,
-    mut was_removed: impl FnMut(ChannelId) -> Result<bool, String>,
-) -> Result<(), String> {
+    mut was_removed: impl FnMut(ChannelId) -> std::result::Result<bool, String>,
+) -> std::result::Result<(), String> {
     let paths = paths.map_err(|error| {
         format!("Could not locate other windows before closing sessions: {error}")
     })?;

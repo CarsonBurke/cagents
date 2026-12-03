@@ -1422,7 +1422,8 @@ impl ChannelTitleSource {
 
 /// Repair navigation references without deleting any durable card. First
 /// ownership wins for malformed imports; empty channels remain usable scopes.
-pub(crate) fn normalize_project_channels(
+#[doc(hidden)]
+pub fn normalize_project_channels(
     channels: &mut Vec<ProjectChannel>,
     active: &mut Option<ChannelId>,
     open_cards: &HashSet<CardId>,
