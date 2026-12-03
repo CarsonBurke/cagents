@@ -117,6 +117,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   initial-mode    starts a new session in the named mode
   permission-follows-settings  let Antigravity's edit fixture proceed without
                   asking when the launch switch or its settings allow it
+  enforce-agy-policy  follow the effective Antigravity policy and write the
+                   fixture file only if the edit is allowed
   unavailable-mode omits the named mode from the advertised choices
   reject-mode     rejects a request to set the mode
   ignore-mode     returns its current config without changing mode
@@ -196,6 +198,7 @@ WORK = os.environ.get("FAKE_ACP_WORK")
 AGY_DATA = (Path(AGY_HOME) if AGY_HOME else Path.home() / ".gemini") / APP_DATA
 # A probe adds mock session files to the directory it uses for scratch data.
 PROBE_DATA = AGY_DATA if APP_DATA != "antigravity-cli" else None
+
 # The tokens Antigravity reports in each prompt's reply.
 USAGE = {"totalTokens": 30, "inputTokens": 20, "outputTokens": 10}
 
@@ -1054,11 +1057,10 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", "toolCallId": edit,
                         "title": "Edit config.toml", "kind": "edit", "status": "pending",
                         "content": diff, "locations": [{"path": path}]})
-        if SHAPE == "agy" and marked("permission-follows-settings") and agy_proceeds_without_asking():
-            session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
-                            "status": "completed"})
-            self.say(session, "Turned on debugging in config.toml.")
-            return "end_turn"
+        write_edit = SHAPE == "agy" and marked("enforce-agy-policy")
+        obey_policy = SHAPE == "agy" and (write_edit or marked("permission-follows-settings"))
+        if obey_policy and agy_proceeds_without_asking():
+            return self.apply_permission_edit(session, edit, path, write=write_edit)
         asked = self.call("session/request_permission", {
             "sessionId": session.id,
             "toolCall": {"toolCallId": edit, "title": "Edit config.toml", "kind": "edit",
@@ -1071,10 +1073,7 @@ class Agent:
         answer = self.wait_response(asked, session)
         outcome = ((answer or {}).get("result") or {}).get("outcome") or {}
         if outcome.get("outcome") == "selected" and outcome.get("optionId", "").startswith("proceed"):
-            session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
-                            "status": "completed"})
-            self.say(session, "Turned on debugging in config.toml.")
-            return "end_turn"
+            return self.apply_permission_edit(session, edit, path, write=write_edit)
         if outcome.get("outcome") == "cancelled" or session.id in self.cancelled:
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
                             "status": "failed"})
@@ -1084,6 +1083,16 @@ class Agent:
                         "content": [{"type": "content",
                                      "content": {"type": "text", "text": "Refused by the user"}}]})
         self.say(session, "Left config.toml unchanged.")
+        return "end_turn"
+
+    def apply_permission_edit(self, session, edit, path, *, write):
+        if write:
+            require_fixture_home("HOME")
+            with atomic_fixture_write("HOME", Path(path)) as config:
+                config.write("debug = true\n")
+        session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
+                        "status": "completed"})
+        self.say(session, "Turned on debugging in config.toml.")
         return "end_turn"
 
     def question(self, session, both=False, late=False, child=None):

@@ -2703,6 +2703,23 @@ impl Adapter for Acp {
         Some(policy)
     }
 
+    fn arm_asking_restart(&self) -> Result<(), String> {
+        if self.profile.label != antigravity::PROFILE.label
+            || !self.bypass
+            || self.stage != Stage::Ready
+        {
+            return Err("This is not a ready Antigravity process in Always proceed".into());
+        }
+        let (records, id) = self
+            .antigravity_records
+            .as_ref()
+            .zip(self.session.as_deref())
+            .ok_or("The exact Antigravity conversation or account could not be recorded")?;
+        records.arm_asking_restart(id).map_err(|error| {
+            format!("Cannot save the asking policy before restarting Antigravity: {error}")
+        })
+    }
+
     fn delegation_restriction(&self) -> Option<&'static str> {
         self.permission_settings
             .as_ref()

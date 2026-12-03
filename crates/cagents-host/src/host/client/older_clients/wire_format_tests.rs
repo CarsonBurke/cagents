@@ -26,6 +26,44 @@ const RETIRED_CHANNEL_WORK: [(&str, &[&str]); 3] = [
 ];
 
 #[test]
+fn asking_restart_is_refused_by_every_older_peer() {
+    use crate::{
+        agent::Provider,
+        chat::{Launch, Session},
+        model::{LaunchRecipe, TerminalId},
+    };
+
+    let source = Session {
+        id: TerminalId::new(),
+        launch: Launch {
+            provider: Provider::Antigravity,
+            recipe: LaunchRecipe {
+                program: "agy".into(),
+                arguments: Vec::new(),
+                working_directory: "/work".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: Some("fixture-conversation".into()),
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    };
+    let restart = ClientRequest::ChatRestartAntigravityAsking {
+        source: Box::new(source),
+        idle_generation: 41,
+    };
+    assert!(older_client(266).is_none());
+    for peer in OLDER_CLIENTS {
+        assert!(!peer.admits_request(&restart), "protocol {}", peer.protocol);
+        assert_eq!(peer.refusal().code, ProtocolErrorCode::UnsupportedVersion);
+    }
+}
+
+#[test]
 fn every_older_client_is_proven_against_its_recorded_format() {
     let current = traced();
     for client in OLDER_CLIENTS {

@@ -3,6 +3,7 @@ use super::state::{ClientId, HostLock, HostState, SharedHost};
 mod account_isolation_tests;
 #[cfg(test)]
 mod account_recovery_target_tests;
+mod asking_restart;
 pub(super) mod background_close;
 pub(super) mod capacity;
 mod codex_owners;
@@ -3016,6 +3017,9 @@ fn start_publishing(
                 "The stopped conversation's permission mode cannot be restored.",
             ));
         }
+        if launch.provider == Provider::Antigravity && mode == "default" {
+            asking_restart::retain_model(&mut launch.recipe, &original.handle);
+        }
         // Use the stopped provider's environment on the device that ran it.
         // Do not put execution credentials or late policy in the pane descriptor.
         let mut environment = original.handle.recovery_environment();
@@ -3818,6 +3822,13 @@ fn start_publishing(
                         {
                             return Err(retryable_unavailable(
                                 "The provider did not confirm the stopped conversation's permission mode",
+                            ));
+                        }
+                        if resume.asking_restart
+                            && handle.permission_mode().as_deref() != Some("default")
+                        {
+                            return Err(retryable_unavailable(
+                                "Antigravity reopened without confirming that it asks. The replacement was stopped.",
                             ));
                         }
                         Ok(())
@@ -4784,6 +4795,7 @@ pub(super) struct DirectResume {
     /// The last policy confirmed by the stopped ACP provider, when known.
     permission_mode: Option<String>,
     login_refusal: bool,
+    asking_restart: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4993,6 +5005,7 @@ fn recover_account(
                         execution: ResumeExecution::Stopped(original.instance),
                         permission_mode: None,
                         login_refusal: false,
+                        asking_restart: false,
                     },
                 );
             }
@@ -5200,6 +5213,11 @@ pub(in crate::host) fn resume_direct(
                 .require_stopped_pair(record.paired_terminal.as_ref())?;
         }
         if matches!(execution, ResumeExecution::Reopened(_)) {
+            if state.direct_chat_resumes[&source.id].asking_restart
+                && record.handle.permission_mode().as_deref() != Some("default")
+            {
+                return Err(changed());
+            }
             let record = state.chats.get_mut(&source.id).expect("checked exact chat");
             let (session, handle, instance) = record.subscribe(client);
             drop(state);
@@ -6280,6 +6298,10 @@ fn process_inner(
             idle_generation,
             execution_environment,
         ),
+        ClientRequest::ChatRestartAntigravityAsking {
+            source,
+            idle_generation,
+        } => asking_restart::restart(host, client, *source, idle_generation),
         ClientRequest::ChatResumeDirect {
             source,
             execution_environment,
@@ -6603,7 +6625,8 @@ fn process_inner(
                     .direct_chat_resumes
                     .get(&chat_id)
                     .is_some_and(|resume| {
-                        resume.permission_mode.is_some()
+                        !resume.asking_restart
+                            && resume.permission_mode.is_some()
                             && resume.execution
                                 == ResumeExecution::Stopped(record.execution_instance)
                     })
@@ -6757,6 +6780,7 @@ fn process_inner(
                             execution: ResumeExecution::Stopped(owners.target.instance),
                             permission_mode: Some(mode.clone()),
                             login_refusal: false,
+                            asking_restart: false,
                         });
                     let can_resume = resume.is_some();
                     if let Some(resume) = resume {

@@ -575,6 +575,18 @@ impl Handle {
             Owner::Remote(remote) => remote.close_if_idle_for_resume(generation, detached),
         }
     }
+    pub fn close_if_idle_for_asking_restart(
+        &self,
+        generation: u64,
+        detached: crate::daemon::owned_children::DetachedWork,
+    ) -> Result<(), String> {
+        match &self.0 {
+            Owner::Local(local) => local.close_if_idle_for_asking_restart(generation, detached),
+            Owner::Remote(_) => {
+                Err("Only a local Antigravity actor can restart in asking mode".into())
+            }
+        }
+    }
     pub fn check_update_readiness(&self) -> Result<UpdateReadiness, String> {
         match &self.0 {
             Owner::Local(local) => local.check_update_readiness(),

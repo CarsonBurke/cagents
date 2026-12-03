@@ -52,6 +52,26 @@ impl saved::Fact for PermissionRecord {
     }
 }
 
+/// A user reduced a saved conversation from process-wide bypass. Keep this
+/// independently of the last reported mode, so an old launch recipe cannot
+/// turn bypass back on, even if the daemon died before replacing the actor.
+#[derive(Deserialize, Serialize)]
+struct AskingRestart {}
+
+impl saved::Fact for AskingRestart {
+    const KIND: &'static str = PermissionRecord::KIND;
+    const LABEL: &'static str = "Antigravity permission downgrade";
+    const MAX_BYTES: u64 = 256;
+
+    fn validate_scope(scope: &str) -> Result<(), String> {
+        validate_scope(scope)
+    }
+
+    fn identity(&self) -> String {
+        "return-to-asking".into()
+    }
+}
+
 fn validate_scope(scope: &str) -> Result<(), String> {
     if scope.len() == 64 && scope.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(())
@@ -111,6 +131,21 @@ impl Records {
 
     fn scope(&self, session: &str) -> Option<String> {
         self.permission_scope(session).ok().flatten()
+    }
+
+    pub(super) fn arm_asking_restart(&self, session: &str) -> io::Result<()> {
+        let scope = self.permission_scope(session)?.ok_or_else(|| {
+            io::Error::other("The exact Antigravity account state is unavailable")
+        })?;
+        saved::replace(&self.root, &scope, &AskingRestart {})
+    }
+
+    pub(super) fn asking_restart(&self, session: &str) -> io::Result<bool> {
+        let Some(scope) = self.permission_scope(session)? else {
+            return Ok(false);
+        };
+        saved::find::<AskingRestart>(&self.root, &scope, "return-to-asking")
+            .map(|mark| mark.is_some())
     }
 
     pub fn permission_mode(&self, session: &str) -> Option<String> {

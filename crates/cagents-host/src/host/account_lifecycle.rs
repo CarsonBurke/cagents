@@ -1609,7 +1609,8 @@ pub(super) fn admit(
         | ClientRequest::ChatRelease { .. }
         | ClientRequest::ChatReturnTerminal { .. }
         | ClientRequest::ChatRecoverAccount { .. }
-        | ClientRequest::ChatResumeDirect { .. } => ensure_idle(host)?,
+        | ClientRequest::ChatResumeDirect { .. }
+        | ClientRequest::ChatRestartAntigravityAsking { .. } => ensure_idle(host)?,
         ClientRequest::PrepareUpgrade { .. }
         | ClientRequest::PrepareConfirmedUpgrade { .. }
         | ClientRequest::Shutdown

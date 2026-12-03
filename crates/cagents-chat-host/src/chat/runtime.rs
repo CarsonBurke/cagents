@@ -20,7 +20,7 @@ use std::{
     },
     process::{Child, Command as Process, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -168,13 +168,16 @@ enum IdleClose {
     Default,
     Capacity(DetachedWork),
     AccountSwitch(DetachedWork),
+    AskingRestart(DetachedWork),
 }
 
 impl IdleClose {
     fn detached_work(self) -> Option<DetachedWork> {
         match self {
             Self::Default => None,
-            Self::Capacity(detached) | Self::AccountSwitch(detached) => Some(detached),
+            Self::Capacity(detached)
+            | Self::AccountSwitch(detached)
+            | Self::AskingRestart(detached) => Some(detached),
         }
     }
 }
@@ -617,6 +620,7 @@ struct Inner {
     preserve_native: Arc<AtomicBool>,
     release_native: Arc<AtomicBool>,
     retain_cleanup_receipt: Arc<AtomicBool>,
+    asking_restart_armed: Arc<OnceLock<u64>>,
     /// What closing does with the work the provider already detached, once
     /// its owner decides. See [`DetachedDecision`].
     detached_work: Arc<DetachedDecision>,
@@ -1016,6 +1020,7 @@ impl LocalHandle {
         let preserve_native = Arc::new(AtomicBool::new(false));
         let release_native = Arc::new(AtomicBool::new(false));
         let retain_cleanup_receipt = Arc::new(AtomicBool::new(false));
+        let asking_restart_armed = Arc::new(OnceLock::new());
         let detached_work = Arc::new(DetachedDecision::default());
         #[cfg(target_os = "macos")]
         let completed_descendants = Arc::new(Mutex::new(None));
@@ -1051,6 +1056,7 @@ impl LocalHandle {
             preserve_native: preserve_native.clone(),
             release_native: release_native.clone(),
             retain_cleanup_receipt: retain_cleanup_receipt.clone(),
+            asking_restart_armed: asking_restart_armed.clone(),
             detached_work: detached_work.clone(),
             #[cfg(target_os = "macos")]
             completed_descendants: completed_descendants.clone(),
@@ -1112,6 +1118,7 @@ impl LocalHandle {
                     stop,
                     detached_work: detached_work.clone(),
                     retain_cleanup_receipt: retain_cleanup_receipt.clone(),
+                    asking_restart_armed,
                     incoming,
                     wake: reader,
                     notify,
@@ -1800,6 +1807,24 @@ impl LocalHandle {
             return Err("Provider state changed before conditional idle close".into());
         }
         self.close()
+    }
+
+    pub(crate) fn close_if_idle_for_asking_restart(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+    ) -> Result<(), String> {
+        // The exact actor may have recorded the downgrade and begun
+        // stopping before its acknowledgement reached the daemon.
+        if self.0.asking_restart_armed.get() == Some(&generation) {
+            return self.close();
+        }
+        match self.claim_idle_close(generation, IdleClose::AskingRestart(detached)) {
+            Ok(true) => self.close(),
+            Ok(false) => Err("Antigravity changed before the permission restart".into()),
+            Err(_) if self.0.asking_restart_armed.get() == Some(&generation) => self.close(),
+            Err(error) => Err(error),
+        }
     }
 
     /// Checks readiness on the actor after all previously queued commands.
@@ -3393,6 +3418,7 @@ struct Actor {
     /// What teardown leaves running; see [`ActorCommand::CloseIfIdle`].
     detached_work: Arc<DetachedDecision>,
     retain_cleanup_receipt: Arc<AtomicBool>,
+    asking_restart_armed: Arc<OnceLock<u64>>,
     incoming: crossbeam_channel::Receiver<CommandRequest>,
     wake: UnixStream,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
@@ -4559,26 +4585,48 @@ impl Actor {
                         let _ = refuse(idle_close_refusal(readiness, &state));
                         continue;
                     }
-                    if matches!(mode, IdleClose::Capacity(_)) && state.background_tasks != 0 {
+                    if matches!(mode, IdleClose::Capacity(_) | IdleClose::AskingRestart(_))
+                        && state.background_tasks != 0
+                    {
                         let _ = refuse(
                             "The provider reports background tasks that closing would end".into(),
                         );
                         continue;
                     }
+                    if matches!(mode, IdleClose::AskingRestart(_))
+                        && !state.queued_messages.is_empty()
+                    {
+                        let _ = refuse(
+                            "Recall or send the queued input before changing the asking policy"
+                                .into(),
+                        );
+                        continue;
+                    }
                     let unchanged = state.generation == generation;
+                    let durable = matches!(
+                        state.native_continuity,
+                        super::NativeContinuity::Durable { .. }
+                    );
+                    drop(state);
                     if unchanged {
+                        // Provider commands and frames are reduced on this
+                        // worker. Persist the downgrade before stopping so a
+                        // daemon loss cannot revive a confirmed bypass.
+                        let asking_restart = matches!(mode, IdleClose::AskingRestart(_));
+                        if asking_restart && let Err(error) = self.adapter.arm_asking_restart() {
+                            let _ = refuse(error);
+                            continue;
+                        }
                         if let Some(detached) = mode.detached_work() {
                             self.detached_work.decide(detached);
                         }
-                        if matches!(mode, IdleClose::AccountSwitch(_))
-                            && matches!(
-                                state.native_continuity,
-                                super::NativeContinuity::Durable { .. }
-                            )
-                        {
+                        if matches!(mode, IdleClose::AccountSwitch(_)) && durable {
                             self.retain_cleanup_receipt.store(true, Ordering::Release);
                         }
                         self.stop.store(true, Ordering::Release);
+                        if asking_restart {
+                            let _ = self.asking_restart_armed.set(generation);
+                        }
                     }
                     let _ = closed.send(unchanged);
                     let _ = reply.send(Ok(()));

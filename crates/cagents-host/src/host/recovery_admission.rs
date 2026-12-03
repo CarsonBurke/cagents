@@ -198,6 +198,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         R::ChatStart { .. }
         | R::ChatPreview { .. }
         | R::ChatStartSelected { .. }
+        | R::ChatRestartAntigravityAsking { .. }
         | R::ResolveUpgradeChat { .. }
         | R::CompletePendingTerminal { .. }
         | R::SpawnTerminalRetry { .. }

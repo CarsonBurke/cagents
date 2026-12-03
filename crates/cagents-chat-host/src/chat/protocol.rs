@@ -622,6 +622,12 @@ impl MetadataWake<'_> {
 /// An adapter is confined to one daemon worker. No UI state, subprocesses,
 /// unbounded transcript storage, credentials, or global mutable state live here.
 pub trait Adapter: Send {
+    /// Record the asking policy before retiring an exact bypassing process.
+    /// The local actor calls this only after its idle admission check.
+    fn arm_asking_restart(&self) -> Result<(), String> {
+        Err("This provider does not support restarting with an asking policy".into())
+    }
+
     fn needs_private_temp(&self) -> bool {
         false
     }
