@@ -215,6 +215,101 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
 }
 
 #[test]
+fn a_strict_antigravity_lead_cannot_delegate_to_another_account() {
+    if isolated("host::agent_execution::tests::acp_mode::a_strict_antigravity_lead_cannot_delegate_to_another_account").is_some() {
+        return;
+    }
+    use crate::agent_execution::permission::Tier;
+
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "agy", "agy");
+    let provider = Provider::Antigravity;
+    let system_settings = crate::agent::antigravity::settings_path(None, &root.join("home"));
+    std::fs::create_dir_all(system_settings.parent().unwrap()).unwrap();
+    std::fs::write(&system_settings, r#"{"toolPermission":"strict"}"#).unwrap();
+
+    let key = uuid::Uuid::new_v4();
+    let linked_home = root.join("linked-agy");
+    let token = crate::agent::antigravity::oauth_token(&linked_home);
+    std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+    std::fs::write(token, "fixture sign-in").unwrap();
+    std::fs::create_dir(linked_home.join("fixture")).unwrap();
+    Store::installation()
+        .unwrap()
+        .update(|accounts| {
+            accounts
+                .register(
+                    crate::account::registry::Registered {
+                        key,
+                        provider,
+                        linked_home: Some(linked_home.clone()),
+                        label: Some("Other fixture account".into()),
+                        email: None,
+                        organization: None,
+                        added_at: 0,
+                    },
+                    &[],
+                )
+                .unwrap();
+        })
+        .unwrap();
+    let system = Account::system(provider).id();
+    let linked = Account::linked(provider, key, linked_home).id();
+    let auto = |id, account| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.provider = provider;
+        spec.account = Some(account);
+        spec.permission_mode = Some("auto".into());
+        request.idempotency_key = String::from(id);
+        request
+    };
+    let person = Authority::default();
+    let strict = submit(&host, &person, auto("strict-lead", system.clone())).unwrap();
+    assert_eq!(settled(&host, strict.run.id).state, State::Succeeded);
+    let strict_authority = agent_authority(&host, strict.agent.id);
+
+    // A later account settings edit doesn't change the strict policy this
+    // lead runs with, even though its ACP mode itself is Auto.
+    std::fs::write(&system_settings, r#"{"toolPermission":"request-review"}"#).unwrap();
+    assert!(caller_ceiling(&host, &strict_authority).is_err());
+    for mode in ["auto", "default"] {
+        let mut child = auto(mode, linked.clone());
+        let Destination::New(spec) = &mut child.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        let failure = submit(&host, &strict_authority, child).unwrap_err();
+        assert!(String::from(failure).contains("with strict review"));
+    }
+
+    let ordinary = submit(&host, &person, auto("ordinary-lead", system)).unwrap();
+    assert_eq!(settled(&host, ordinary.run.id).state, State::Succeeded);
+    let ordinary_authority = agent_authority(&host, ordinary.agent.id);
+    assert_eq!(
+        caller_ceiling(&host, &ordinary_authority)
+            .unwrap()
+            .unwrap()
+            .tier(),
+        Tier::AutoRun
+    );
+    let child = submit(&host, &ordinary_authority, auto("allowed-child", linked)).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+
+    assert!(
+        close(&host, &ordinary_authority, child.agent.id)
+            .unwrap()
+            .closed
+    );
+    assert!(close(&host, &person, ordinary.agent.id).unwrap().closed);
+    assert!(close(&host, &person, strict.agent.id).unwrap().closed);
+}
+
+#[test]
 fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
     if isolated("host::agent_execution::tests::acp_mode::a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running").is_some() {
         return;

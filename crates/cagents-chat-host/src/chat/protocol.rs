@@ -626,6 +626,12 @@ pub trait Adapter: Send {
         false
     }
 
+    /// An enforced launch restriction the provider's mode does not report.
+    /// A conversation with one cannot give a child a mode above Ask.
+    fn delegation_restriction(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
     fn prepared_launch_identity(&self) -> Option<claude::PreparedIdentity> {

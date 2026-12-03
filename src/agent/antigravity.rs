@@ -273,6 +273,10 @@ pub fn bypass_options(argv: &[String]) -> impl Iterator<Item = Range<usize>> + '
     options(argv, &[BYPASS_SWITCH]).filter_map(|(range, value)| value.is_none().then_some(range))
 }
 
+pub fn names_sandbox(argv: &[String]) -> bool {
+    options(argv, &["--sandbox"]).any(|(_, value)| value != Some("false"))
+}
+
 pub fn remove_bypass_options(argv: &mut Vec<String>) {
     let ranges = bypass_options(argv).collect::<Vec<_>>();
     for range in ranges.into_iter().rev() {

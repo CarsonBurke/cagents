@@ -229,7 +229,7 @@ pub(super) fn create_antigravity_for_start(
     let startup = antigravity::startup_for_chat(launch, records.as_ref(), restore_confirmed)?;
     let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
     if !adapter.bypass {
-        adapter._permission_settings = Some(antigravity::pin_permission_settings(
+        adapter.permission_settings = Some(antigravity::pin_permission_settings(
             launch,
             &mut spec.arguments,
         )?);
@@ -519,7 +519,7 @@ struct Acp {
     replay: Option<history::Replay>,
     antigravity_records: Option<antigravity_records::Records>,
     last_saved_antigravity_mode: Option<String>,
-    _permission_settings: Option<tempfile::TempDir>,
+    permission_settings: Option<antigravity::PermissionSettings>,
     /// Whether the agent approves every tool request itself, which it shows
     /// no sign of: its mode stays the one it started in.
     bypass: bool,
@@ -570,7 +570,7 @@ impl Acp {
             replay: None,
             antigravity_records: None,
             last_saved_antigravity_mode: None,
-            _permission_settings: None,
+            permission_settings: None,
             bypass: false,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
@@ -2585,6 +2585,12 @@ fn tool_item(id: String, content: ItemContent) -> Item {
 }
 
 impl Adapter for Acp {
+    fn delegation_restriction(&self) -> Option<&'static str> {
+        self.permission_settings
+            .as_ref()
+            .and_then(|settings| settings.delegation_restriction)
+    }
+
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         // ACP's queue lives here. A successor prompt cannot reach the
         // provider before this actor processes the current turn's result.

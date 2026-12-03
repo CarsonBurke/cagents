@@ -178,6 +178,11 @@ fn within_original_mode(mode: &str, startup: &Startup) -> bool {
     tier(mode) <= tier(original)
 }
 
+pub(super) struct PermissionSettings {
+    _directory: tempfile::TempDir,
+    pub delegation_restriction: Option<&'static str>,
+}
+
 /// ACP's Default mode can still follow a looser `toolPermission` from the
 /// account. Give the process a private settings document with the permission
 /// policy pinned for its whole lifetime. `--cli_dir_name` changes settings
@@ -186,7 +191,7 @@ fn within_original_mode(mode: &str, startup: &Startup) -> bool {
 pub(super) fn pin_permission_settings(
     launch: &Launch,
     arguments: &mut Vec<String>,
-) -> Result<tempfile::TempDir, String> {
+) -> Result<PermissionSettings, String> {
     let root = Provider::Antigravity
         .session_root(&launch.recipe)
         .filter(|path| path.is_absolute())
@@ -210,6 +215,27 @@ pub(super) fn pin_permission_settings(
     };
     settings.insert("toolPermission".into(), permission.into());
     settings.insert("agentMode".into(), "".into());
+    let delegation_restriction = if permission == "strict" {
+        Some("with strict review")
+    } else if crate::agent::antigravity::names_sandbox(arguments)
+        || settings
+            .get("enableTerminalSandbox")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        Some("inside a sandbox")
+    } else if let Some(rules) = settings.get("permissions")
+        && ["ask", "deny"].into_iter().any(|kind| {
+            rules
+                .get(kind)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|rules| !rules.is_empty())
+        })
+    {
+        Some("with additional permission restrictions")
+    } else {
+        None
+    };
 
     let create_overlay = || -> std::io::Result<_> {
         let mut builder = tempfile::Builder::new();
@@ -238,7 +264,10 @@ pub(super) fn pin_permission_settings(
         format!("Cannot preserve Antigravity's chosen permission mode: {error}. The conversation was not started.")
     })?;
     arguments.extend(["--cli_dir_name".into(), name]);
-    Ok(directory)
+    Ok(PermissionSettings {
+        _directory: directory,
+        delegation_restriction,
+    })
 }
 
 fn settings_directory_argument(account_root: &Path, directory: &Path) -> PathBuf {
@@ -434,7 +463,18 @@ mod tests {
             let original = json!({"toolPermission": ambient, "permissions":{"deny":["command(example)"]}, "agentMode":"auto", "modelProvider":"gemini"});
             std::fs::write(&source, original.to_string()).unwrap();
             let mut arguments = vec!["acp".into()];
-            let keeper = pin_permission_settings(&launch, &mut arguments).unwrap();
+            let PermissionSettings {
+                _directory: keeper,
+                delegation_restriction,
+            } = pin_permission_settings(&launch, &mut arguments).unwrap();
+            assert_eq!(
+                delegation_restriction,
+                Some(if ambient == "strict" {
+                    "with strict review"
+                } else {
+                    "with additional permission restrictions"
+                })
+            );
             let local = keeper.path().join("settings.json");
             let mut pinned = original.clone();
             pinned["toolPermission"] = expected.into();

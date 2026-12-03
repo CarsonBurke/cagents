@@ -397,17 +397,11 @@ impl Ceiling {
         recipe: &crate::model::LaunchRecipe,
     ) -> Self {
         let confirmed = Self::confirmed(provider, confirmed);
-        if let Some(mode) = confirmed.mode {
-            if mode.tier() > Tier::Ask
-                && let Some(limited) = tool_restriction(provider, &recipe.arguments)
-            {
-                return Self {
-                    mode: None,
-                    reported: Some(format!("{} mode {limited}", mode.name())),
-                    ..confirmed
-                };
-            }
-            return confirmed;
+        if confirmed.mode.is_some() {
+            return match tool_restriction(provider, &recipe.arguments) {
+                Some(restriction) => confirmed.with_review_cap(restriction),
+                None => confirmed,
+            };
         }
         let launched = Self {
             provider: Some(provider),
@@ -419,6 +413,17 @@ impl Ceiling {
         } else {
             confirmed
         }
+    }
+
+    /// The provider's reported mode omits an enforced execution restriction.
+    /// Keep any stricter known mode and otherwise cap delegation at Ask.
+    #[cfg(feature = "host")]
+    fn with_review_cap(mut self, restriction: &str) -> Self {
+        if let Some(mode) = self.mode.filter(|mode| mode.tier() > Tier::Ask) {
+            self.mode = None;
+            self.reported = Some(format!("{} mode {restriction}", mode.name()));
+        }
+        self
     }
 
     pub fn tier(&self) -> Tier {
@@ -619,10 +624,7 @@ fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<&'static
     if withholds_tools(provider, arguments) {
         Some("with writes or the shell withheld")
     } else if provider == Provider::Antigravity
-        && arguments
-            .iter()
-            .take_while(|argument| *argument != "--")
-            .any(|argument| argument == "--sandbox")
+        && crate::agent::antigravity::names_sandbox(arguments)
     {
         Some("inside a sandbox")
     } else if provider == Provider::Antigravity

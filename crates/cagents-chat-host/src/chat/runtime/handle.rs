@@ -1027,6 +1027,15 @@ impl Handle {
                 .and_then(|snapshot| snapshot.permission_mode),
         }
     }
+    /// Launch-time restrictions on a local conversation's delegation, which
+    /// do not change with later account settings edits or provider mode events.
+    pub fn delegation_restriction(&self) -> Option<&'static str> {
+        match &self.0 {
+            Owner::Local(local) => local.0.delegation_restriction,
+            // Retained remote actors currently run only Claude.
+            Owner::Remote(_) => None,
+        }
+    }
     pub fn requests(&self) -> Vec<chat::Request> {
         match &self.0 {
             Owner::Local(local) => local.requests(),
