@@ -6458,7 +6458,8 @@ fn process_inner(
                         .permission_mode
                         .as_ref()
                         .filter(|mode| {
-                            ((session.launch.provider == Provider::Muse && mode == "dontAsk")
+                            ((session.launch.provider == Provider::Muse
+                                && mode.as_str() == "dontAsk")
                                 || (session.launch.provider == Provider::Antigravity
                                     && Provider::Antigravity
                                         .permission_modes()

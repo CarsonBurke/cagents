@@ -319,6 +319,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::AccountsRefresh
         | O::AccountsCache { .. }
         | O::Skills { .. }
+        | O::AntigravityDraftBypass { .. }
         | O::AccountLogin { .. }
         | O::AccountProbe { .. }
         | O::AccountProbeAfterLogin { .. }
