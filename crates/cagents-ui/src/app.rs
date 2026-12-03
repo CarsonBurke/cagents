@@ -17,6 +17,7 @@ mod chrome_popup;
 #[cfg(feature = "integrated-browser")]
 mod chrome_tip;
 mod chrome_ui;
+mod close_queue;
 use cagents_terminal_client::{HostedTerminalHandle, TerminalSurface};
 use cagents_ui_terminal::TerminalWidget;
 use cagents_ui_transcript::command_text;
@@ -5097,7 +5098,7 @@ pub struct Cagents {
     transient_work_close: Option<window::Id>,
     automation_close_generation: u64,
     terminal_close: Option<terminal_close::CloseIntent>,
-    queued_card_closes: VecDeque<terminal_close::QueuedCardClose>,
+    queued_card_closes: close_queue::State,
     /// The ended pane whose terminal the daemon is being asked to release.
     completed_release: Option<CardId>,
     /// Terminal panes hidden from the strip while the daemon is asked to
@@ -5111,10 +5112,6 @@ pub struct Cagents {
     /// The strip's change in bringing hidden panes back, applied at the end
     /// of the update.
     kept_panes: Vec<crate::workspace::ViewportUpdate>,
-    close_queue_advancing: bool,
-    /// The pending removal whose commit has been delivered, so anything still
-    /// holding it is one of the closes the commit started.
-    close_commit_delivered: Option<CardId>,
     terminal_close_attempts: HashSet<TerminalId>,
     terminal_close_generation: u64,
     closed_terminal_cards: HashSet<CardId>,
@@ -16959,9 +16956,7 @@ impl Application for Cagents {
             transient_work_close: None,
             automation_close_generation: 0,
             terminal_close: None,
-            queued_card_closes: VecDeque::new(),
-            close_queue_advancing: false,
-            close_commit_delivered: None,
+            queued_card_closes: close_queue::State::default(),
             terminal_close_attempts: HashSet::new(),
             completed_release: None,
             hidden_closes: HashSet::new(),
@@ -19271,13 +19266,10 @@ impl Cagents {
                     }
                     self.commit_card_removal(id, None).unwrap_or_else(Task::none)
                 } else {
-                    if self
-                        .workspace
-                        .pending_close()
-                        .is_some_and(|pending| pending.unmounting == id)
-                    {
-                        self.close_commit_delivered = Some(id);
-                    }
+                    self.queued_card_closes.update(close_queue::Transition::CommitDelivered {
+                        card: id,
+                        reserved: self.workspace.pending_close().map(|pending| pending.unmounting),
+                    });
                     self.commit_requested_close(id)
                 }
             }

@@ -1,3 +1,4 @@
+use super::close_queue::{Effect, QueuedCardClose, Transition};
 use super::daemon_recovery::KeptPane;
 use super::*;
 use crate::{
@@ -99,13 +100,6 @@ pub enum CompletedCloseOutcome {
     SourceChanged,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct QueuedCardClose {
-    card: CardId,
-    unasked: bool,
-    preserve_source: bool,
-}
-
 #[cfg(test)]
 impl CloseIntent {
     pub(super) fn is_probe_only(&self) -> bool {
@@ -150,7 +144,7 @@ impl Cagents {
             .workspace
             .pending_close()
             .map(|pending| pending.unmounting)
-            && self.close_commit_delivered == Some(card)
+            && self.queued_card_closes.commit_delivered_for(card)
             && !self.removal_owner_running(card)
         {
             self.abandon_removal(card);
@@ -229,9 +223,8 @@ impl Cagents {
             let _ = self.workspace.cancel_close(card);
         }
         self.bring_back_closing_pane(card);
-        if self.close_commit_delivered == Some(card) {
-            self.close_commit_delivered = None;
-        }
+        self.queued_card_closes
+            .update(Transition::RemovalAbandoned(card));
         self.closed_terminal_cards.remove(&card);
         self.proven_gone_cards.remove(&card);
         // Asked for again while it was closing, the pane is still here: once
@@ -462,9 +455,7 @@ impl Cagents {
     /// it says what it waits for, or stops waiting on a stranded removal. A
     /// chat's close has its own question and queue, so it is left out.
     pub(super) fn close_waiting_its_turn(&self, card: CardId) -> bool {
-        self.queued_card_closes
-            .iter()
-            .any(|queued| queued.card == card)
+        self.queued_card_closes.contains(card)
             && !self.closes_under_way().any(|running| running == card)
             && !self.chat_close_owned(card)
             && !self.chat_has_parked_runtime(card)
@@ -485,37 +476,28 @@ impl Cagents {
 
     pub(super) fn queue_card_close(&mut self, card: CardId, unasked: bool) {
         let preserve_source = self.shared_views.removals.contains_key(&card);
-        if let Some(queued) = self
-            .queued_card_closes
-            .iter_mut()
-            .find(|queued| queued.card == card)
-        {
-            queued.unasked |= unasked;
-            queued.preserve_source |= preserve_source;
-        } else {
-            self.queued_card_closes.push_back(QueuedCardClose {
+        self.queued_card_closes
+            .update(Transition::Enqueue(QueuedCardClose {
                 card,
                 unasked,
                 preserve_source,
-            });
-        }
+            }));
     }
 
     pub(super) fn next_queued_card_close(&mut self) -> Task<Message> {
         // Starting a pane runs a whole update, which comes back here. This loop
         // already moves on from whatever that update settles.
-        if self.close_queue_advancing {
+        if self.queued_card_closes.update(Transition::BeginDrain) != Effect::DrainQueue {
             return Task::none();
         }
-        self.close_queue_advancing = true;
         let mut tasks = Vec::new();
         let mut kept = 0;
         while !self.close_queue_held() {
-            let Some(QueuedCardClose {
+            let Effect::ClosePane(QueuedCardClose {
                 card,
                 unasked,
                 preserve_source,
-            }) = self.queued_card_closes.pop_front()
+            }) = self.queued_card_closes.update(Transition::TakeNext)
             else {
                 break;
             };
@@ -562,7 +544,7 @@ impl Cagents {
                 kept += 1;
             }
         }
-        self.close_queue_advancing = false;
+        self.queued_card_closes.update(Transition::EndDrain);
         // Each turned-away pane's own reason, if it has one, is already a notice.
         if kept > 0 {
             let notice = TransientNotice::warning(if kept == 1 {
@@ -584,10 +566,7 @@ impl Cagents {
         self.terminal_close.as_ref().is_some_and(|intent| {
             intent.card == card && intent.pending && !intent.active && intent.detail.is_none()
         }) || self.completed_release == Some(card)
-            || self
-                .queued_card_closes
-                .iter()
-                .any(|queued| queued.card == card)
+            || self.queued_card_closes.contains(card)
     }
 
     pub(super) fn terminal_close_dialog_visible(&self) -> bool {
@@ -614,10 +593,7 @@ impl Cagents {
     pub(super) fn pane_close_owned(&self, card: CardId) -> bool {
         self.closes_under_way().any(|running| running == card)
             || self.chat_close_owned(card)
-            || self
-                .queued_card_closes
-                .iter()
-                .any(|queued| queued.card == card)
+            || self.queued_card_closes.contains(card)
             || self.chat_close_asked(card)
     }
 
@@ -743,10 +719,7 @@ impl Cagents {
             // Asked again while it waits on a reservation nothing will
             // commit, the reader is told they may stop waiting: the stranded
             // pane stays open and this close goes ahead.
-            let asked_again = self
-                .queued_card_closes
-                .iter()
-                .any(|queued| queued.card == card);
+            let asked_again = self.queued_card_closes.contains(card);
             if asked_again && self.removal_stranded(blocker) {
                 tracing::warn!(%blocker, "gave up a pane removal that was never committed");
                 self.abandon_removal(blocker);
@@ -758,7 +731,7 @@ impl Cagents {
         }
         // Starting now, it no longer waits its turn: the queue must not start
         // it a second time.
-        self.queued_card_closes.retain(|queued| queued.card != card);
+        self.queued_card_closes.update(Transition::Withdraw(card));
         self.resolve_notice(NoticeKey::CloseWaiting(card));
         // This pane's own close is already running or asking, or the daemon has
         // answered and only its removal is left.
@@ -1061,7 +1034,7 @@ impl Cagents {
         match reservation {
             Ok(handoff) => {
                 // A fresh commit is on its way to this reservation.
-                self.close_commit_delivered = None;
+                self.queued_card_closes.update(Transition::RemovalScheduled);
                 self.card_removal(handoff)
             }
             Err(error) => {
@@ -2431,18 +2404,8 @@ pub(in crate::app) mod tests {
         let moving = queued_terminal(&mut app, first);
         let next = queued_terminal(&mut app, first);
         app.mark_pane_moving(moving);
-        app.queued_card_closes.extend([
-            QueuedCardClose {
-                card: moving,
-                unasked: true,
-                preserve_source: false,
-            },
-            QueuedCardClose {
-                card: next,
-                unasked: true,
-                preserve_source: false,
-            },
-        ]);
+        app.queue_card_close(moving, true);
+        app.queue_card_close(next, true);
         drop(app.next_queued_card_close());
         assert!(!app.terminal_close_in_progress(moving));
         assert!(!app.pane_close_owned(moving));
@@ -2462,18 +2425,8 @@ pub(in crate::app) mod tests {
         let (mut app, first) = retry_close_fixture();
         let turn = queued_terminal(&mut app, first);
         let behind = queued_terminal(&mut app, first);
-        app.queued_card_closes.extend([
-            QueuedCardClose {
-                card: turn,
-                unasked: true,
-                preserve_source: false,
-            },
-            QueuedCardClose {
-                card: behind,
-                unasked: true,
-                preserve_source: false,
-            },
-        ]);
+        app.queue_card_close(turn, true);
+        app.queue_card_close(behind, true);
         drop(app.next_queued_card_close());
         assert!(app.terminal_close_pending(turn));
 
@@ -2494,18 +2447,8 @@ pub(in crate::app) mod tests {
         let (mut app, first) = retry_close_fixture();
         let turn = queued_terminal(&mut app, first);
         let behind = queued_terminal(&mut app, first);
-        app.queued_card_closes.extend([
-            QueuedCardClose {
-                card: turn,
-                unasked: true,
-                preserve_source: false,
-            },
-            QueuedCardClose {
-                card: behind,
-                unasked: true,
-                preserve_source: false,
-            },
-        ]);
+        app.queue_card_close(turn, true);
+        app.queue_card_close(behind, true);
         drop(app.next_queued_card_close());
         let intent = app.terminal_close.clone().expect("the turn is running");
         assert_eq!(intent.card, turn);
@@ -2855,9 +2798,7 @@ pub(in crate::app) mod tests {
         assert!(app.workspace.card(chat).is_none(), "the chat left at once");
         assert!(!app.card_state(chat).unwrap().existence.is_open());
         assert!(
-            app.queued_card_closes
-                .iter()
-                .all(|queued| queued.card != chat),
+            !app.queued_card_closes.contains(chat),
             "nothing waits for the terminal"
         );
         assert!(!in_sight(&app, terminal), "the terminal is still hidden");
@@ -3196,11 +3137,7 @@ pub(in crate::app) mod tests {
     fn an_open_dialog_holds_the_queue_instead_of_turning_panes_away() {
         let (mut app, first) = retry_close_fixture();
         let behind = queued_terminal(&mut app, first);
-        app.queued_card_closes.push_back(QueuedCardClose {
-            card: behind,
-            unasked: false,
-            preserve_source: false,
-        });
+        app.queue_card_close(behind, false);
         app.device_ui.open = true;
         drop(app.next_queued_card_close());
         assert_eq!(app.queued_card_closes.len(), 1);
@@ -3274,7 +3211,10 @@ pub(in crate::app) mod tests {
     fn a_delivered_commit_is_given_up_only_once_nothing_is_closing_the_pane() {
         let (mut app, first) = retry_close_fixture();
         app.workspace.request_close(first).unwrap();
-        app.close_commit_delivered = Some(first);
+        app.queued_card_closes.update(Transition::CommitDelivered {
+            card: first,
+            reserved: Some(first),
+        });
         app.completed_release = Some(first);
         drop(app.settle_close_queue());
         assert!(app.workspace.pending_close().is_some());
@@ -3282,7 +3222,7 @@ pub(in crate::app) mod tests {
         app.completed_release = None;
         drop(app.settle_close_queue());
         assert!(app.workspace.pending_close().is_none());
-        assert!(app.close_commit_delivered.is_none());
+        assert!(!app.queued_card_closes.commit_delivered_for(first));
     }
 
     /// A close finishing after its first commit sends another, which the first
@@ -3291,7 +3231,10 @@ pub(in crate::app) mod tests {
     fn a_fresh_commit_is_not_mistaken_for_the_delivered_one() {
         let (mut app, first) = retry_close_fixture();
         app.workspace.request_close(first).unwrap();
-        app.close_commit_delivered = Some(first);
+        app.queued_card_closes.update(Transition::CommitDelivered {
+            card: first,
+            reserved: Some(first),
+        });
         drop(app.request_card_removal(first));
         drop(app.settle_close_queue());
         assert!(app.workspace.pending_close().is_some());
@@ -3325,11 +3268,7 @@ pub(in crate::app) mod tests {
             first,
             CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(first))),
         );
-        app.queued_card_closes.push_back(QueuedCardClose {
-            card: behind,
-            unasked: true,
-            preserve_source: false,
-        });
+        app.queue_card_close(behind, true);
         drop(app.update(Message::CloseCard(first)));
         assert!(app.dirty_repository_close.is_some());
         drop(app.update(Message::DiscardAndCloseRepository(first)));
@@ -3354,11 +3293,7 @@ pub(in crate::app) mod tests {
         ];
         for card in moving {
             app.mark_pane_moving(card);
-            app.queued_card_closes.push_back(QueuedCardClose {
-                card,
-                unasked: true,
-                preserve_source: false,
-            });
+            app.queue_card_close(card, true);
         }
         drop(app.next_queued_card_close());
         assert!(app.queued_card_closes.is_empty());
@@ -3385,17 +3320,9 @@ pub(in crate::app) mod tests {
         let next = queued_terminal(&mut app, first);
         for card in moving {
             app.mark_pane_moving(card);
-            app.queued_card_closes.push_back(QueuedCardClose {
-                card,
-                unasked: true,
-                preserve_source: false,
-            });
+            app.queue_card_close(card, true);
         }
-        app.queued_card_closes.push_back(QueuedCardClose {
-            card: next,
-            unasked: true,
-            preserve_source: false,
-        });
+        app.queue_card_close(next, true);
         drop(app.next_queued_card_close());
         assert!(app.pane_close_owned(next));
         assert!(
@@ -3420,11 +3347,7 @@ pub(in crate::app) mod tests {
             generation: intent.generation,
             outcome: CloseOutcome::Kept("The pane was kept.".into()),
         }));
-        app.queued_card_closes.push_back(QueuedCardClose {
-            card: next,
-            unasked: true,
-            preserve_source: false,
-        });
+        app.queue_card_close(next, true);
         drop(app.next_queued_card_close());
         assert_eq!(app.queued_card_closes.len(), 1);
         assert!(app.status.is_none());
@@ -3439,11 +3362,7 @@ pub(in crate::app) mod tests {
         let next = queued_terminal(&mut app, first);
         let unknown = CardId::new();
         app.closed_terminal_cards.insert(unknown);
-        app.queued_card_closes.push_back(QueuedCardClose {
-            card: next,
-            unasked: true,
-            preserve_source: false,
-        });
+        app.queue_card_close(next, true);
         drop(app.request_card_removal(unknown));
         assert!(!app.closed_terminal_cards.contains(&unknown));
         assert!(app.status.is_some());
@@ -3455,11 +3374,7 @@ pub(in crate::app) mod tests {
         let next = queued_terminal(&mut app, first);
         let mut replaced = terminal_source(&app, first);
         replaced.id = TerminalId::new();
-        app.queued_card_closes.push_back(QueuedCardClose {
-            card: next,
-            unasked: true,
-            preserve_source: false,
-        });
+        app.queue_card_close(next, true);
         drop(app.completed_terminal_closed(
             first,
             replaced.clone(),
@@ -3472,11 +3387,7 @@ pub(in crate::app) mod tests {
         let (mut app, first) = retry_close_fixture();
         let next = queued_terminal(&mut app, first);
         let current = terminal_source(&app, first);
-        app.queued_card_closes.push_back(QueuedCardClose {
-            card: next,
-            unasked: true,
-            preserve_source: false,
-        });
+        app.queue_card_close(next, true);
         drop(app.completed_terminal_closed(first, current, Err("daemon went away".into())));
         assert!(app.card_state(first).unwrap().existence.is_open());
         assert!(app.status.is_some());
@@ -3489,11 +3400,7 @@ pub(in crate::app) mod tests {
         let (mut app, first) = retry_close_fixture();
         let next = queued_terminal(&mut app, first);
         app.closed_terminal_cards.insert(first);
-        app.queued_card_closes.push_back(QueuedCardClose {
-            card: next,
-            unasked: true,
-            preserve_source: false,
-        });
+        app.queue_card_close(next, true);
         // Nothing reserved this removal, so the workspace turns it down.
         drop(app.update(Message::CommitClose(first)));
         assert!(app.card_state(first).unwrap().existence.is_open());
