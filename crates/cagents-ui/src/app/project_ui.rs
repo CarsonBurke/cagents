@@ -2333,19 +2333,26 @@ impl Cagents {
     /// Refuses, and says so, to start anything in `directory` while the
     /// worktree it is in is being deleted.
     pub(super) fn refuse_in_deleting_worktree(&mut self, directory: &Path) -> bool {
+        let Some(reason) = self.deleting_worktree_reason(directory) else {
+            return false;
+        };
+        self.status = Some(TransientNotice::warning(reason));
+        true
+    }
+
+    /// Why nothing may start in `directory`: the project or worktree it is
+    /// in is being removed.
+    pub(super) fn deleting_worktree_reason(&self, directory: &Path) -> Option<&'static str> {
         if self.sidebar_model.projects.iter().any(|project| {
             (self.project_ui.removing.contains_key(&project.repository)
                 || self.project_ui.closing.contains_key(&project.id))
                 && self.project_session_scope(project.id).contains(directory)
         }) {
-            self.status = Some(TransientNotice::warning("That project is being removed."));
-            return true;
+            return Some("That project is being removed.");
         }
-        if !self.project_ui.deleting_directory(directory) {
-            return false;
-        }
-        self.status = Some(TransientNotice::warning("That worktree is being deleted."));
-        true
+        self.project_ui
+            .deleting_directory(directory)
+            .then_some("That worktree is being deleted.")
     }
 
     /// Refuses, and says so, to start a session for `card` while the

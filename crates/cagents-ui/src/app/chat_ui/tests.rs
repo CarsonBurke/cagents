@@ -18618,7 +18618,12 @@ fn a_draft_in_a_worktree_being_deleted_does_not_start() {
     let runtime = chat_runtime(&app, card);
     assert!(runtime.queued.is_none());
     assert_eq!(runtime.composer.text().trim(), "hello");
+    // Said where Send was pressed, not in the status bar.
     assert_eq!(
+        runtime.composer_note(),
+        Some("That worktree is being deleted. This conversation can't start there.")
+    );
+    assert_ne!(
         app.notices
             .entries
             .back()
@@ -18676,7 +18681,8 @@ fn a_restart_under_way_never_starts_its_replacement_in_a_worktree_being_deleted(
         app.sidebar_state.card_activity(card).is_none(),
         "the closed conversation still shows as active"
     );
-    assert_eq!(
+    // The pane's error says it; the status bar does not repeat it.
+    assert_ne!(
         app.notices
             .entries
             .back()

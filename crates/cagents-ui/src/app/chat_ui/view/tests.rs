@@ -261,6 +261,65 @@ fn draft_send_shares_the_workspace_hold_between_the_view_and_dispatch() {
     );
 }
 
+/// While the shared workspace is held, a control that would start or change
+/// a conversation says so in its pane, where it was pressed, rather than in
+/// the status bar.
+#[test]
+fn a_workspace_hold_answers_session_controls_in_the_pane() {
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    app.chat_runtime_mut(target).unwrap().disconnected = true;
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    for action in [Action::Reconnect(target), Action::SendAgain(target)] {
+        app.status = None;
+        drop(app.handle_chat_ui(action));
+        assert_eq!(
+            chat_runtime(&app, target.card).composer_note(),
+            Some(WORKSPACE_HOLDS_START)
+        );
+        assert!(app.status.is_none());
+    }
+
+    let session = chat::Session {
+        id: crate::model::TerminalId::new(),
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell(PathBuf::from("/project")).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: chat::NativeContinuity::ReconnectOnly,
+    };
+    let draft = Runtime::draft(
+        Target {
+            card: CardId::new(),
+            generation: 0,
+        },
+        session,
+        Snapshot::default(),
+        true,
+        crate::settings::EditorSyntaxTheme::default(),
+    );
+    let target = mount_focused(&mut app, draft);
+    // A draft another window may host is the workspace's to change.
+    app.shared_views.attached.insert(target.card);
+    app.status = None;
+    drop(app.handle_chat_ui(Action::DraftModel(
+        target,
+        Provider::Claude,
+        Some("opus".into()),
+    )));
+    assert_eq!(
+        chat_runtime(&app, target.card).composer_note(),
+        Some(WORKSPACE_HOLDS_CHANGE)
+    );
+    assert!(app.status.is_none());
+}
+
 #[test]
 fn an_admitted_chat_start_receipt_waits_for_the_workspace_to_settle_once() {
     let (mut app, target, _handle) = mounted_chat(&[]);

@@ -4053,7 +4053,8 @@ impl Runtime {
         let target = self.target;
         // Nothing is sent past a first message still waiting to go.
         let available = self.composer_available(transitioning);
-        let can_copy_draft = available && provider_available;
+        // A new chat can't be made while the shared workspace is held.
+        let can_copy_draft = available && provider_available && !waiting_for_workspace;
         let snapshot = &self.snapshot;
         // One theme lookup and one settings value per frame, rather than one
         // per rendered message.
