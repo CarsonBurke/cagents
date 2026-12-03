@@ -44,6 +44,7 @@ struct GatedAdapter {
     steer_pending: bool,
     /// The steer a provider that holds its answer has received.
     held_steer: Option<String>,
+    held_steer_received: Sender<()>,
     /// The answer given before the held steer reached the provider: whether
     /// it refuses it.
     held_answer: Option<bool>,
@@ -299,6 +300,9 @@ impl Adapter for GatedAdapter {
             if self.holds_answer {
                 self.held_steer = Some(text.into());
                 self.answer_held_steer();
+                if self.held_steer.is_some() {
+                    let _ = self.held_steer_received.try_send(());
+                }
                 return Ok(Step::default());
             }
             self.steer_pending = false;
@@ -351,6 +355,7 @@ pub struct RequestRaceFixture {
     pub handle: Handle,
     entered: Receiver<()>,
     release: Sender<()>,
+    held_steer_received: Receiver<()>,
     request: Option<JoinHandle<Result<(), String>>>,
     attempts: Vec<JoinHandle<()>>,
     observed: Arc<Observed>,
@@ -491,6 +496,7 @@ impl RequestRaceFixture {
         };
         let (entered_tx, entered) = crossbeam_channel::bounded(1);
         let (release, release_rx) = crossbeam_channel::bounded(1);
+        let (held_steer_tx, held_steer_received) = crossbeam_channel::bounded(1);
         let observed = Arc::new(Observed::default());
         let mut adapter = GatedAdapter {
             entered: entered_tx,
@@ -505,6 +511,7 @@ impl RequestRaceFixture {
             holds_answer: false,
             steer_pending: false,
             held_steer: None,
+            held_steer_received: held_steer_tx,
             held_answer: None,
             steer_outcome: None,
             unrun_at_close,
@@ -534,6 +541,7 @@ impl RequestRaceFixture {
             handle,
             entered,
             release,
+            held_steer_received,
             request: None,
             attempts: Vec::new(),
             observed,
@@ -649,6 +657,14 @@ impl RequestRaceFixture {
 
     pub fn steered_texts(&self) -> Vec<String> {
         self.observed.steered.lock().unwrap().clone()
+    }
+
+    /// Wait for the steer to reach the fixture provider and echo through its
+    /// real pipe while the adapter holds the provider's answer.
+    pub fn wait_for_held_steer(&self) {
+        self.held_steer_received
+            .recv_timeout(TIMEOUT)
+            .expect("the provider did not receive the held steer");
     }
 
     /// Sets the fixture's state as the provider would report it: `busy`,
