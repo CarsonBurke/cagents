@@ -358,9 +358,32 @@ fn settle_agents(host: &SharedHost, retained_runs: &super::model::Retained) -> R
         return Ok(());
     };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    settle_in_registry(&mut registry, &boot, retained_runs)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn settle_reopened_model(
+    host: &SharedHost,
+    registry: &mut super::model::Registry,
+) -> Result<(), String> {
+    let boot = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .boot_id
+        .clone();
+    let retained = chat::retained_actor::retained_runs(host);
+    settle_in_registry(registry, &boot, &retained)
+}
+
+fn settle_in_registry(
+    registry: &mut super::model::Registry,
+    boot: &crate::model::BootId,
+    retained_runs: &super::model::Retained,
+) -> Result<(), String> {
     registry
         .interrupt_unproven_agent_runs_except(crate::chat::now_ms().unwrap_or(0), retained_runs)?;
-    match registry.adopt_reopened_panes(&boot) {
+    match registry.adopt_reopened_panes(boot) {
         Ok(0) => {}
         Ok(adopted) => {
             tracing::info!(

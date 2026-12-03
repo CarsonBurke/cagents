@@ -152,6 +152,8 @@ struct PendingPublication {
     pane: Option<crate::model::CardId>,
     original: PublicationSource,
     reservation: Option<super::workspace::PendingTerminal>,
+    #[cfg(target_os = "linux")]
+    deferred_workspace: bool,
 }
 
 enum PublicationSource {
@@ -170,6 +172,71 @@ struct MobileSubscription {
 struct ClientPeer {
     pid: Option<u32>,
     requires_session_authority: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct DeferredTerminalAuthority {
+    worker: TerminalHandle,
+    source: TerminalSession,
+    previous: Vec<TerminalSession>,
+}
+
+/// Open the workspace connections before making any of them visible to callers.
+pub(super) struct WorkspaceConnections {
+    model: super::model::Registry,
+    workspace: Option<Arc<Mutex<super::model::Registry>>>,
+    execution: Option<Arc<Mutex<super::model::Registry>>>,
+    mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
+    delivered_frames: Option<Arc<super::model::DeliveredFrames>>,
+}
+
+impl WorkspaceConnections {
+    pub(super) fn open(model: super::model::Registry) -> Self {
+        let mailbox_seal = match model.mailbox_key() {
+            Ok(key) => Some(Arc::new(crate::agent_execution::mailbox::Seal::new(key))),
+            Err(error) => {
+                tracing::error!(%error, "cannot read the mailbox key; messages are unavailable");
+                None
+            }
+        };
+        let delivered_frames = match model.open_delivered_frames() {
+            Ok(frames) => Some(Arc::new(frames)),
+            Err(error) => {
+                tracing::error!(%error, "cannot open delivered mailbox frames");
+                None
+            }
+        };
+        let open = |writer| match model.execution_connection() {
+            Ok(connection) => Some(Arc::new(Mutex::new(connection))),
+            Err(error) => {
+                tracing::error!(%error, writer, "cannot open the workspace registry writer");
+                None
+            }
+        };
+        let execution = open("agent execution");
+        let workspace = open("workspace model");
+        Self {
+            model,
+            workspace,
+            execution,
+            mailbox_seal,
+            delivered_frames,
+        }
+    }
+
+    pub(super) fn writers_available(&self) -> bool {
+        self.execution.is_some() && self.workspace.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn execution_writer(&mut self) -> Option<&mut super::model::Registry> {
+        let connection = Arc::get_mut(self.execution.as_mut()?)?;
+        Some(connection.get_mut().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    pub(super) fn durable(&self) -> bool {
+        self.mailbox_seal.is_some() && self.writers_available()
+    }
 }
 
 pub(crate) struct HostState {
@@ -234,6 +301,16 @@ pub(crate) struct HostState {
     /// would invite every window to re-seed on every connection. A failure is
     /// reported instead, and terminals keep working meanwhile.
     model: Option<super::model::Registry>,
+    /// A managed replacement serves its adopted owners while reopening the
+    /// workspace. This is separate from the startup custody hold.
+    #[cfg(target_os = "linux")]
+    pub(super) workspace_reopening: bool,
+    #[cfg(target_os = "linux")]
+    workspace_deferred_terminals: BTreeMap<TerminalId, DeferredTerminalAuthority>,
+    #[cfg(target_os = "linux")]
+    pub(super) workspace_deferred_native: BTreeMap<TerminalId, uuid::Uuid>,
+    #[cfg(target_os = "linux")]
+    pub(super) workspace_deferred_interaction: BTreeMap<TerminalId, uuid::Uuid>,
     /// Layout persistence and hydration never borrow the global terminal lock.
     pub(super) workspace_registry: Option<Arc<Mutex<super::model::Registry>>>,
     pub(super) channel_titles: Option<super::workspace::titles::Updates>,
@@ -506,6 +583,14 @@ impl HostState {
             clients: BTreeMap::new(),
             watchers: BTreeSet::new(),
             model: None,
+            #[cfg(target_os = "linux")]
+            workspace_reopening: false,
+            #[cfg(target_os = "linux")]
+            workspace_deferred_terminals: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            workspace_deferred_native: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            workspace_deferred_interaction: BTreeMap::new(),
             workspace_registry: None,
             channel_titles: None,
             execution_registry: None,
@@ -663,47 +748,19 @@ impl HostState {
     /// The daemon's entry point opens the store, not [`HostState::new`]: a host
     /// constructed for a test must not reach into the user's data directory, and
     /// a daemon that cannot open the store still has terminals to host.
+    #[cfg(test)]
     pub(crate) fn install_model(&mut self, registry: super::model::Registry) -> bool {
-        self.mailbox_seal = match registry.mailbox_key() {
-            Ok(key) => Some(Arc::new(crate::agent_execution::mailbox::Seal::new(key))),
-            Err(error) => {
-                tracing::error!(%error, "cannot read the mailbox key; messages are unavailable");
-                None
-            }
-        };
-        self.delivered_frames = match registry.open_delivered_frames() {
-            Ok(frames) => Some(Arc::new(frames)),
-            Err(error) => {
-                tracing::error!(%error, "cannot open delivered mailbox frames");
-                None
-            }
-        };
-        self.execution_registry = match registry.execution_connection() {
-            Ok(connection) => Some(Arc::new(Mutex::new(connection))),
-            Err(error) => {
-                tracing::error!(%error, "cannot open the agent execution registry");
-                None
-            }
-        };
-        self.workspace_registry = match registry.execution_connection() {
-            Ok(connection) => Some(Arc::new(Mutex::new(connection))),
-            Err(error) => {
-                tracing::error!(%error, "cannot open the workspace model writer");
-                None
-            }
-        };
-        self.model = Some(registry);
-        self.mailbox_seal.is_some()
-            && self.execution_registry.is_some()
-            && self.workspace_registry.is_some()
+        self.install_workspace(WorkspaceConnections::open(registry))
     }
 
-    /// Another connection to the shared-model store, for work that must not
-    /// hold the host lock while it writes.
-    pub(super) fn independent_model(&self) -> Option<Result<super::model::Registry, String>> {
-        self.model
-            .as_ref()
-            .map(super::model::Registry::execution_connection)
+    pub(super) fn install_workspace(&mut self, workspace: WorkspaceConnections) -> bool {
+        let durable = workspace.durable();
+        self.model = Some(workspace.model);
+        self.workspace_registry = workspace.workspace;
+        self.execution_registry = workspace.execution;
+        self.mailbox_seal = workspace.mailbox_seal;
+        self.delivered_frames = workspace.delivered_frames;
+        durable
     }
 
     pub(super) fn model_path(&self) -> Option<&std::path::Path> {
@@ -4174,6 +4231,23 @@ fn restore_terminal_execution_authority(
     // dispatch to it. Its agent stays on the previous descriptor, so a later
     // prompt is refused, as for a relaunch whose authority could not move.
     let Ok(registry) = super::agent_execution::registry(host) else {
+        #[cfg(target_os = "linux")]
+        {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.workspace_reopening
+                && let Some(record) = state.terminals.get(&source.id)
+            {
+                let worker = record.handle.clone();
+                state.workspace_deferred_terminals.insert(
+                    source.id,
+                    DeferredTerminalAuthority {
+                        worker,
+                        source: source.clone(),
+                        previous: previous.to_vec(),
+                    },
+                );
+            }
+        }
         return Ok(());
     };
     let authority = registry
@@ -4212,6 +4286,78 @@ fn restore_terminal_execution_authority(
         .unwrap_or_else(|p| p.into_inner())
         .adopt_authenticated_agent_session(&retained, &HostedSession::Terminal(successor))?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn reconcile_reopened_terminal_authority(host: &SharedHost) -> Result<(), String> {
+    let (gate, publications) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let publications = state
+            .publication_pending
+            .iter()
+            .filter(|(_, pending)| pending.deferred_workspace)
+            .filter_map(|(&id, pending)| {
+                let record = state.terminals.get(&id)?;
+                Some((id, pending.handle.clone(), record.options.clone()))
+            })
+            .collect::<Vec<_>>();
+        if state.is_shutting_down()
+            || (state.workspace_deferred_terminals.is_empty() && publications.is_empty())
+        {
+            return Ok(());
+        }
+        (Arc::clone(&state.control_gate), publications)
+    };
+    let Some(_admission) = gate.try_shared() else {
+        return Err("Control admission is busy while reopening terminal authority".into());
+    };
+    let mut failure = None;
+    for (id, worker, options) in publications {
+        if let Err(error) = publish_installed_terminal(host, None, id, &worker, &options) {
+            match error.code {
+                ProtocolErrorCode::TerminalNotFound => (),
+                ProtocolErrorCode::ViewConflict => {
+                    // This saved binding was removed or superseded. Retrying
+                    // its old generation would block current pane edits.
+                    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                    if state.publication_pending.get(&id).is_some_and(|pending| {
+                        pending.deferred_workspace && pending.handle.same_worker(&worker)
+                    }) {
+                        state.publication_pending.remove(&id);
+                    }
+                    tracing::warn!(%id, "the carried terminal's previous workspace binding changed before publication");
+                }
+                _ => {
+                    failure.get_or_insert(error.message);
+                }
+            }
+        }
+    }
+    let pending = std::mem::take(
+        &mut host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .workspace_deferred_terminals,
+    );
+    for (id, authority) in pending {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.is_shutting_down() || crate::daemon::termination_requested() {
+            break;
+        }
+        let current = state.terminals.get(&id).is_some_and(|record| {
+            record.handle.same_worker(&authority.worker) && !record.handle.is_completed()
+        });
+        drop(state);
+        if current
+            && let Err(error) =
+                restore_terminal_execution_authority(host, &authority.source, &authority.previous)
+        {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state.workspace_deferred_terminals.insert(id, authority);
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// An agent row names the exact descriptor its provider was issued, and
@@ -6410,6 +6556,17 @@ fn start_terminal_view_owned_reserved(
     let install_session = previous
         .as_ref()
         .map_or_else(|| session.clone(), |previous| previous.source.clone());
+    #[cfg(target_os = "linux")]
+    let may_defer_publication = client_id == 0
+        && adoption.is_some()
+        && previous.is_some()
+        && pending_pane.is_none()
+        && retry.is_none()
+        && owner.is_none()
+        && shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .workspace_reopening;
     // Pane reservations are read on the workspace writer, which is always
     // locked before HostState and never while holding it.
     let pending_writer = if parked {
@@ -6421,10 +6578,29 @@ fn start_terminal_view_owned_reserved(
     } else {
         match super::workspace::writer(shared) {
             Ok(writer) => Some(writer),
+            #[cfg(target_os = "linux")]
+            Err(_) if may_defer_publication => None,
             #[cfg(test)]
             Err(_) if pending_pane.is_none() && retry.is_none() => None,
             Err(error) => return Err(error),
         }
+    };
+    #[cfg(target_os = "linux")]
+    let deferred_workspace = may_defer_publication && pending_writer.is_none();
+    #[cfg(target_os = "linux")]
+    let deferred_source = if deferred_workspace {
+        // Take the same publication basis from the last committed model. If
+        // even that read is unavailable, publication must compare the exact
+        // saved descriptor before it can change an existing binding.
+        super::model::Registry::read_reopening_workspace(|registry| {
+            registry.terminal_publication_source(terminal_id)
+        })
+        .unwrap_or_else(|error| {
+            tracing::debug!(%terminal_id, %error, "cannot read the carried terminal's workspace binding");
+            None
+        })
+    } else {
+        None
     };
     let (holder_recovery, publication_source, pending_reservation) = {
         let mut registry = pending_writer
@@ -6441,6 +6617,8 @@ fn start_terminal_view_owned_reserved(
             .transpose()
             .map_err(model_unavailable)?
             .flatten();
+        #[cfg(target_os = "linux")]
+        let publication_source = publication_source.or(deferred_source);
         // Close and Retry serialize on this pane's canonical source. Keep
         // SQL admission until HostState exposes the replacement reservation:
         // a Close that commits first removes the source, and a Close that
@@ -6908,6 +7086,8 @@ fn start_terminal_view_owned_reserved(
                     PublicationSource::Observed(publication_source)
                 },
                 reservation: pending_reservation,
+                #[cfg(target_os = "linux")]
+                deferred_workspace,
             },
         );
     }
@@ -6938,6 +7118,15 @@ fn start_terminal_view_owned_reserved(
             drop(promotion);
             unreachable!("only installed Darwin updates park terminal adoption");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    if deferred_workspace {
+        let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
+        // The exact holder committed adoption. SQL is only needed to publish
+        // its new binding; it cannot grant or revoke this worker's custody.
+        state.settle_startup_custody(&terminal_id);
+        return Ok((state.descriptor(0, terminal_id)?, redraw_handle));
     }
 
     let descriptor = match publish_installed_terminal(

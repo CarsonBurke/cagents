@@ -501,6 +501,12 @@ pub(super) fn perform(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let parks_successor = false;
+    let cli = root
+        .join("bin")
+        .join(crate::companion::Product::Cli.file_name());
+    #[cfg(target_os = "linux")]
+    let mark_workspace_candidate =
+        !parks_successor && confirmed.daemon.is_none() && super::supports_workspace_candidate(&cli);
     let switch = if parks_successor {
         None
     } else {
@@ -691,12 +697,13 @@ pub(super) fn perform(
         if stamp(root)? != before {
             return Err(invalid("The installed application changed before startup"));
         }
-        let mut command = Command::new(
-            root.join("bin")
-                .join(crate::companion::Product::Cli.file_name()),
-        );
+        let mut command = Command::new(&cli);
         command.args(["--json", "daemon", "start"]);
         crate::install_guard::sanitize_child_environment(&mut command);
+        #[cfg(target_os = "linux")]
+        if mark_workspace_candidate {
+            command.env(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV, &daemon);
+        }
         unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
         let output = StartupOutput::create(state)?;
         output.attach(&mut command)?;

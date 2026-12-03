@@ -45,6 +45,11 @@ pub(crate) fn preflight_source_panes(
 
 const RESULT_FD_ENV: &str = "CAGENTS_INSTALL_RESULT_FD";
 const OWNER_CLI_ENV: &str = "CAGENTS_INSTALL_OWNER_CLI";
+/// Names the Linux daemon the installer is starting while it holds the launch fence.
+pub const INSTALL_CANDIDATE_DAEMON_ENV: &str = "CAGENTS_INSTALL_CANDIDATE_DAEMON";
+#[cfg(target_os = "linux")]
+pub(crate) const INSTALL_CANDIDATE_DAEMON_HELP: &str =
+    "Installer handoff: CAGENTS_INSTALL_CANDIDATE_DAEMON";
 pub(crate) const PUBLICATION_FD_ENV: &str = "CAGENTS_INSTALL_PUBLICATION_FD";
 const DEFERRED_RECEIPT: &[u8] = b"{\"version\":1,\"preserve_previous_ui\":true}\n";
 
@@ -138,6 +143,7 @@ impl ResultPipe {
 pub fn sanitize_child_environment(command: &mut Command) {
     for name in [
         crate::instance::INSTALL_GUARD_ENV,
+        INSTALL_CANDIDATE_DAEMON_ENV,
         crate::instance::DAEMON_FENCE_ENV,
         crate::daemon::lease_handoff::DAEMON_LEASE_ENV,
         crate::upgrade::recovery::RECOVERY_FD_ENV,

@@ -1412,6 +1412,21 @@ fn interactive_work_claims_automation_agent_before_cleanup_or_reuse() {
     if isolated("interactive_work_claims_automation_agent_before_cleanup_or_reuse").is_some() {
         return;
     }
+    exercise_automation_takeover(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn deferred_interactive_work_keeps_the_automation_actor_and_never_replays_input() {
+    if isolated("deferred_interactive_work_keeps_the_automation_actor_and_never_replays_input")
+        .is_some()
+    {
+        return;
+    }
+    exercise_automation_takeover(true);
+}
+
+fn exercise_automation_takeover(deferred: bool) {
     let (host, request, path) = fixture();
     let Destination::New(spec) = request.destination.clone() else {
         unreachable!()
@@ -1476,8 +1491,24 @@ fn interactive_work_claims_automation_agent_before_cleanup_or_reuse() {
         Reconciliation::Idle,
         "presentation alone is not takeover"
     );
+    #[cfg(target_os = "linux")]
+    if deferred {
+        release_fixture(&host, &done);
+        // The host contract exercises actual lock/reopen and holder adoption.
+        // Keep this fixture focused on the adopted agent's deferred policy.
+        let mut state = host.lock().unwrap();
+        let instance = state.chats[&session.id].execution_instance;
+        state.workspace_deferred_native.insert(session.id, instance);
+        state.upgrade_chats.insert(
+            session.id,
+            vec![crate::upgrade::handoff::ChatSource {
+                launch: session.launch.clone(),
+                source: session.clone(),
+            }],
+        );
+    }
     let gate = agent_gate(&host, accepted.agent.id);
-    let held = gate.lock().unwrap();
+    let mut held = Some(gate.lock().unwrap());
     let other = host.clone();
     let (sent, received) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
@@ -1495,15 +1526,18 @@ fn interactive_work_claims_automation_agent_before_cleanup_or_reuse() {
         ))
         .unwrap();
     });
-    assert!(
-        received.recv_timeout(Duration::from_millis(50)).is_err(),
-        "UI commands share the cleanup gate"
-    );
-    drop(held);
+    if !deferred {
+        assert!(
+            received.recv_timeout(Duration::from_millis(50)).is_err(),
+            "UI commands share the cleanup gate"
+        );
+        drop(held.take());
+    }
     received
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
         .unwrap();
+    drop(held);
     thread.join().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap()
@@ -1514,6 +1548,58 @@ fn interactive_work_claims_automation_agent_before_cleanup_or_reuse() {
             "interactive prompt was not received"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+    #[cfg(target_os = "linux")]
+    if deferred {
+        let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+        eventually(|| handle.is_idle(), "the interactive turn stayed busy");
+        assert!(
+            !registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .agent_is_interactive(accepted.agent.id)
+                .unwrap(),
+            "deferred input must not need the authority writer"
+        );
+        assert_eq!(
+            reconcile_agent_run(&host, &done, true).unwrap(),
+            Reconciliation::Busy,
+            "automatic cleanup must wait for the deferred takeover"
+        );
+        // The agent's current descriptor is already durably visible here,
+        // as when rebind succeeds before the interactive policy write.
+        let next = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: uuid::Uuid::new_v4(),
+                },
+                None,
+                true,
+                now(),
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        assert_eq!(next.agent.id, accepted.agent.id);
+        dispatch_accepted(&host, next.clone()).unwrap();
+        let refused = settled(&host, next.run.id);
+        assert_eq!(refused.state, State::Failed);
+        assert!(
+            refused
+                .result
+                .diagnostic
+                .as_deref()
+                .is_some_and(|diagnostic| diagnostic.contains("automatic dispatch was cancelled")),
+            "{refused:?}"
+        );
+        super::super::chat::reconcile_reopened_authority(&host).unwrap();
     }
     assert_eq!(
         reconcile_agent_run(&host, &done, true).unwrap(),

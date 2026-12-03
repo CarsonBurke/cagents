@@ -256,6 +256,7 @@ pub(super) fn synthetic_user_admission(owner: u32, cli: &Path) -> super::DaemonA
         _guard: cagents::instance::DaemonAdmissionGuard::acquire().unwrap(),
         lease: None,
         retirement_owned_by_updater: false,
+        workspace_candidate: None,
         standby: None,
         fixture_provider_scheduler: false,
         fixture_user: Some(Arc::new(move |peer| {
