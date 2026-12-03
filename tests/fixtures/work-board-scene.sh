@@ -30,44 +30,62 @@ evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/scripts/native-evidence}" "$@"; }
 : "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 frames=$fixture/home/.claude/fixture-frames.jsonl
+turns=$fixture/home/.claude/fixture-turns.jsonl
 . "$here/tests/fixtures/lib/fixture-home.sh"
 require_fixture_home CLAUDE_CONFIG_DIR "$frames"
+require_fixture_home CLAUDE_CONFIG_DIR "$turns"
 
+# frames_for STATE: the frames the next agent's first turn plays. They replace
+# the last agent's by renaming, so a turn that has opened those keeps them.
 frames_for() {
     case $1 in
-        working) rm -f -- "$frames" ;;
+        working) printf '%s\n' '{"_sleep":3600}' ;;
         finished)
             printf '%s\n' \
                 '{"type":"result","uuid":"scene-result-@TURN@","subtype":"success","is_error":false,"result":"Done."}' \
-                '{"_end":true}' >"$frames"
+                '{"_end":true}'
             ;;
         permission)
             printf '%s\n' \
                 '{"type":"control_request","request_id":"permission-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-@TURN@","input":{"command":"cargo test --workspace","description":"Run the tests"}}}' \
-                '{"_sleep":3600}' >"$frames"
+                '{"_sleep":3600}'
             ;;
         question)
             printf '%s\n' \
                 '{"type":"control_request","request_id":"question-@TURN@","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"tool-@TURN@","input":{"questions":[{"question":"Should recency outweigh click-through?","header":"Ranking","multiSelect":false,"options":[{"label":"Recency","description":"Newest first"},{"label":"Click-through","description":"Most opened first"}]}]}}}' \
-                '{"_sleep":3600}' >"$frames"
+                '{"_sleep":3600}'
             ;;
-    esac
+    esac >"$frames.next"
+    mv -f -- "$frames.next" "$frames"
+}
+
+# opened: how many turns of the synthetic agents have opened their frames.
+opened() {
+    grep -c '"event":"frames"' "$turns" 2>/dev/null || :
 }
 
 # agent STATE WORKTREE: a synthetic Claude among the worktree's panes.
 agent() {
-    local state=$1 worktree=$2
+    local state=$1 worktree=$2 before
+    before=$(opened)
     frames_for "$state"
     evidence cli agent spawn --provider claude --model haiku --surface chat \
         --repository "${worktree%/.worktrees/*}" --worktree "$worktree" \
         --prompt "Fixture: $state" >/dev/null
-    # Each agent reads the frames as its first turn starts; give it that turn
-    # before the next state replaces them.
-    sleep 4
+    # The next state replaces the frames once this agent's first turn has
+    # opened them, which its turn log records.
+    for _ in $(seq 60); do
+        [ "$(opened)" -gt "$before" ] && return
+        sleep 0.5
+    done
+    echo "the $state agent in $worktree did not start its turn" >&2
+    return 1
 }
 
 cmd_live() {
     local project
+    # The turn log must exist before the agents start.
+    : >>"$turns"
     while read -r project; do
         evidence cli project open "$project" >/dev/null
     done < <(evidence env python3 -I "$here/tests/fixtures/work-board.py")
