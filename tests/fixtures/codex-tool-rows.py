@@ -64,6 +64,13 @@ them, waits for both to report, then answers. The thread listing names each
 child, with its agent path, once its turn has started.
 With CODEX_HOME/fixture-running-child-past-window present, thread/list exposes
 33 active children, with the oldest on the second page. Their turns stay open.
+With CODEX_HOME/fixture-command-pid present, the socket server starts one
+sleeping command and writes its PID there for the native memory-stop fixture.
+With CODEX_HOME/fixture-many-settled-children present, the conversation opens
+as a new server reopens one whose only turn started 100 children, all long
+settled: its history names each, and thread/list reports them as notLoaded,
+newest first in pages of 32. Reading one finds it idle; Task 4's turn was cut
+off, so its history has it interrupted.
 """
 
 import sys
@@ -88,6 +95,7 @@ import importlib.util
 import json
 import os
 import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -687,6 +695,37 @@ class Scenario:
             "nextCursor": None if params.get("cursor") == "older" else "older",
         }
 
+    def _settled_children(self):
+        """100 children whose server is gone, oldest first."""
+        return [{"id": f"00000000-0000-4000-8000-{index:012d}", "parentThreadId": self.thread,
+                 "agentNickname": f"Reviewer {index}", "agentPath": f"/root/task_{index}",
+                 "status": {"type": "notLoaded"}} for index in range(1, 101)]
+
+    def _many_settled(self, method, params):
+        """The reply of a conversation with many settled children, where it differs."""
+        children = self._settled_children()
+        if method == "thread/list" and params.get("ancestorThreadId"):
+            start, limit = int(params.get("cursor") or 0), params.get("limit", 32)
+            end = start + limit
+            return {"data": children[::-1][start:end],
+                    "nextCursor": str(end) if end < len(children) else None}
+        child = next((child for child in children if child["id"] == params.get("threadId")), None)
+        if child is None or method not in ("thread/resume", "thread/read"):
+            return None
+        status = "interrupted" if child["agentPath"] == "/root/task_4" else "completed"
+        return {"thread": {**child, "status": {"type": "idle"}}, "model": self.model,
+                "initialTurnsPage": {"data": [
+                    {"id": f"{child['id']}-turn", "status": status, "itemsView": "full", "items": [
+                        {"id": "answer", "type": "agentMessage", "text": "Nothing to change."}]}],
+                    "nextCursor": None}}
+
+    def _spawning_turn(self):
+        """The finished turn that started the settled children."""
+        return {"id": "settled-children", "status": "completed", "itemsView": "full", "items": [
+            {"id": f"spawn-{child['id']}", "type": "subAgentActivity", "kind": "started",
+             "agentThreadId": child["id"], "agentPath": child["agentPath"]}
+            for child in self._settled_children()]}
+
     def request(self, frame, codex_home):
         with self._changed:
             return self._request(frame, codex_home)
@@ -718,8 +757,15 @@ class Scenario:
             (child for child in self.large_children if child["id"] == params.get("threadId")),
             None,
         ) if large_listing else None
+        settled = (Path(codex_home) / "fixture-many-settled-children").is_file()
+        settled_reply = self._many_settled(method, params) if settled else None
         if method == "initialize":
-            result = {"userAgent": "cagents-offline-tool-rows", "codexHome": codex_home}
+            user_agent = "cagents-offline-tool-rows"
+            if (Path(codex_home) / "fixture-command-pid").is_file():
+                user_agent = "cagents/0.162.0 offline memory-stop fixture"
+            result = {"userAgent": user_agent, "codexHome": codex_home}
+        elif settled_reply is not None:
+            result = settled_reply
         elif large_child is not None and method in ("thread/resume", "thread/read"):
             result = {
                 "thread": large_child,
@@ -757,6 +803,8 @@ class Scenario:
                          "is not loaded; resume the parent first"}}]
             self.loaded.add(thread)
             latest = self._latest(thread)
+            if settled and latest is None and thread == self.thread:
+                latest = self._spawning_turn()
             if method == "thread/start":
                 catalog = self.models(codex_home)["data"]
                 default = next((model for model in catalog if model.get("isDefault")), catalog[0])
@@ -1081,6 +1129,11 @@ def main():
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
     listener.listen()
+    command_pid = home / "fixture-command-pid"
+    if command_pid.is_file():
+        with atomic_fixture_write("CODEX_HOME", command_pid) as output:
+            command = subprocess.Popen(["/bin/sleep", "300"])
+            output.write(f"{command.pid}\n")
     scenario, request_lock = Scenario(), threading.Lock()
     while True:
         connection, _ = listener.accept()

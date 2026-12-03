@@ -112,6 +112,10 @@ pub enum Check {
     Update {
         protocol: Option<u16>,
     },
+    /// Its live daemon must be stopped before updating.
+    UpdateWhenStopped {
+        protocol: u16,
+    },
     /// It has no cagents.
     Install,
     /// It has a newer cagents, which is never replaced.
@@ -129,6 +133,11 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
     let daemon = daemon_state(super::existing_socket_path());
     if let Some(protocol) = newer(&remote, &daemon) {
         return Ok((Check::Newer { protocol }, None));
+    }
+    if let Daemon::Speaks(protocol) = daemon
+        && super::requires_offline_update(protocol)
+    {
+        return Ok((Check::UpdateWhenStopped { protocol }, None));
     }
     let plan = plan(device, &local, &remote, &daemon)?;
     verify_mac_release(device, &local.version, &plan.action)?;

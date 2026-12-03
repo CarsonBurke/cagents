@@ -1,4 +1,4 @@
-//! One native watcher per process, shared by open documents. No scans or timer.
+//! One watch subscription for open documents. No scans or timer.
 //! Parent/ancestor watches survive atomic saves and missing path components.
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::{
@@ -201,7 +201,7 @@ fn run(commands: mpsc::Receiver<Command>, wake: mpsc::Sender<Command>) {
         // Reads of a watched directory's other files, by Git status or a
         // build, would otherwise wake this thread only to be discarded: ask
         // the kernel for changes and completed writes alone.
-        notify::RecommendedWatcher::new(
+        cagents::path_watch::PathWatcher::new(
             move |event: notify::Result<Event>| {
                 if event.as_ref().is_ok_and(|event| {
                     !event.need_rescan()
@@ -290,8 +290,7 @@ fn run(commands: mpsc::Receiver<Command>, wake: mpsc::Sender<Command>) {
             pending.overflow || pending.events.iter().any(Event::need_rescan)
         });
         if watcher.is_err() || fault.is_some() || lost {
-            // Release the old instance first: opening a replacement while
-            // still holding it can itself exceed the native instance quota.
+            // Release the old watches before trying to register a new set.
             drop(watcher);
             watcher = create();
             registered.clear();

@@ -1,8 +1,9 @@
 //! Wake an update follower when the worker publishes a new snapshot.
 
 use super::{UpdateError, cancellation, invalid, running_installation, validate_lock};
+use crate::path_watch::PathWatcher;
 use notify::event::{ModifyKind, RenameMode};
-use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKind, EventKindMask, RecursiveMode, Watcher};
 use std::{
     fs::OpenOptions,
     io,
@@ -27,7 +28,7 @@ pub(super) enum Edge {
 
 #[cfg(feature = "ui")]
 pub struct Changes {
-    _watcher: RecommendedWatcher,
+    _watcher: PathWatcher,
     pending: async_channel::Receiver<()>,
 }
 
@@ -76,7 +77,7 @@ impl Changes {
 }
 
 pub(super) struct TerminalChanges {
-    _watcher: RecommendedWatcher,
+    _watcher: PathWatcher,
     receiver: UnixDatagram,
     sender: Arc<UnixDatagram>,
     available: Arc<AtomicBool>,
@@ -296,7 +297,7 @@ fn watch_file(
     snapshot: PathBuf,
     lease: Option<&Path>,
     report: impl Fn(Edge) + Clone + Send + 'static,
-) -> Result<RecommendedWatcher, UpdateError> {
+) -> Result<PathWatcher, UpdateError> {
     let directory = snapshot.parent().expect("snapshot has a parent").to_owned();
     let watcher = watch_paths(vec![snapshot], &[directory], report.clone())?;
     if let Some(path) = lease {
@@ -305,33 +306,45 @@ fn watch_file(
     Ok(watcher)
 }
 
+fn watch_edge(
+    event: notify::Result<Event>,
+    paths: &[PathBuf],
+    watched: &[PathBuf],
+) -> Option<Edge> {
+    match event {
+        // The shared inotify queue may have lost a removal of our root.
+        // Resume through the caller's watch-unavailable recovery.
+        #[cfg(target_os = "linux")]
+        Ok(event) if event.need_rescan() && event.paths.is_empty() => Some(Edge::Unavailable),
+        Ok(event)
+            if event.paths.iter().any(|path| watched.contains(path))
+                && matches!(
+                    event.kind,
+                    EventKind::Remove(_)
+                        | EventKind::Modify(ModifyKind::Name(RenameMode::From | RenameMode::Any))
+                ) =>
+        {
+            Some(Edge::Unavailable)
+        }
+        Ok(event) if event.need_rescan() || event.paths.iter().any(|path| paths.contains(path)) => {
+            Some(Edge::Changed)
+        }
+        Err(_) => Some(Edge::Unavailable),
+        _ => None,
+    }
+}
+
 pub(super) fn watch_paths(
     paths: Vec<PathBuf>,
     directories: &[PathBuf],
     report: impl Fn(Edge) + Send + 'static,
-) -> Result<RecommendedWatcher, UpdateError> {
+) -> Result<PathWatcher, UpdateError> {
     let watched = directories.to_vec();
-    let mut watcher = RecommendedWatcher::new(
-        move |event: notify::Result<Event>| match event {
-            Ok(event)
-                if event.paths.iter().any(|path| watched.contains(path))
-                    && matches!(
-                        event.kind,
-                        EventKind::Remove(_)
-                            | EventKind::Modify(ModifyKind::Name(
-                                RenameMode::From | RenameMode::Any
-                            ))
-                    ) =>
-            {
-                report(Edge::Unavailable)
+    let mut watcher = PathWatcher::new(
+        move |event| {
+            if let Some(edge) = watch_edge(event, &paths, &watched) {
+                report(edge);
             }
-            Ok(event)
-                if event.need_rescan() || event.paths.iter().any(|path| paths.contains(path)) =>
-            {
-                report(Edge::Changed);
-            }
-            Err(_) => report(Edge::Unavailable),
-            _ => (),
         },
         Config::default().with_event_kinds(EventKindMask::CORE),
     )
@@ -372,6 +385,16 @@ pub(super) fn watch_lease(
 #[cfg(all(test, any(target_os = "linux", feature = "ui")))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn queue_overflow_marks_the_progress_watch_unavailable() {
+        let overflow = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(matches!(
+            watch_edge(Ok(overflow), &[], &[]),
+            Some(Edge::Unavailable)
+        ));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

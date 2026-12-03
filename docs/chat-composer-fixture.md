@@ -374,7 +374,10 @@ initialize response and each turn's `init` omit the active model while keeping
 the catalog and normal turn activity. Remove it to report the resolved model
 on the next turn. To give the account check figures, write a
 `get_usage` control response's inner `response` to `fixture-usage.json`; the
-account check and each conversation read it whenever they ask. For reset
+account check and each conversation read it whenever they ask. To see the
+app while a check runs, write a number of seconds, such as `5`, to
+`fixture-usage-seconds` as well: the fixture answers that much later, reading
+nothing else meanwhile. For reset
 consumption evidence, use the [usage reset scene](fixtures.md#usage-reset-evidence),
 which keeps these reports and subsequent turn frames in step with its fake
 reset state. A live usage change is a
@@ -416,6 +419,11 @@ ends successfully, and the next turn then starts every message queued during
 it, as Claude Code does. Anything else makes the provider exit with status 2
 and say so. Use this to check what happens to prompts and messages that wait
 behind an agent's run once that run ends.
+
+Create `fixture-stop-before-queued-turn` to pause after a timed turn ends
+with messages queued. A Stop in that gap is acknowledged with the messages
+still queued. The fixture then starts the queued turn and keeps it running
+so a second Stop can end it.
 
 To have every turn take time, the first included, write a whole number of
 seconds to `home/.claude/fixture-turn-seconds`. Each turn then stays busy that

@@ -68,6 +68,13 @@ if [ "$shape" = muse ]; then
 fi
 if [ "$shape" = agy ]; then
     for argument in "$@"; do
+        case "$argument" in
+            --gemini_dir|--gemini-dir|--gemini_dir=*|--gemini-dir=*)
+                exec python3 "$fixture/libexec/acp/fake-acp-agent.py" "$@"
+                ;;
+        esac
+    done
+    for argument in "$@"; do
         if [ "$argument" = --login ]; then
             rm -f -- "$FAKE_ACP_STATE/signed-out"
             if [ -n "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" ]; then

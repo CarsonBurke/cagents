@@ -1200,7 +1200,10 @@ fn a_restart_blocked_draft_is_saved_and_returns_with_the_restore() {
 fn a_pending_paste_disables_fresh_in_place() {
     let (mut app, card) = blocked_app(true, true, true);
     let target = chat_runtime(&app, card).target;
-    app.chat_runtime_mut(target).unwrap().pastes_pending = 1;
+    let _ticket = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .begin_attachment_insert();
     assert!(app.chat_offers_fresh_conversation(card));
     let stopped = chat_runtime(&app, card).stopped(false, false);
     assert!(matches!(

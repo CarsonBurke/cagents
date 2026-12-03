@@ -26,6 +26,8 @@ mod floor;
 mod floor_display;
 mod floor_prediction;
 mod handoff;
+#[cfg(feature = "ui")]
+pub mod held_prompt_history;
 pub mod in_flight;
 mod installed;
 #[cfg(target_os = "linux")]
@@ -2978,12 +2980,16 @@ fn perform_update(
     // The launch fence now holds new work, as the drain did until here.
     drop(drain);
     confirmation::check_cancelled(state, job)?;
+    #[cfg(target_os = "linux")]
+    guard.capture_window_displays()?;
     let native_startup_verified = windows::verify_candidate(
         state,
         job,
         guard.has_running_windows()?,
         &cancellation,
         || candidate::archive_binary(&release, &archive, "cagents-ui", &cancellation),
+        #[cfg(target_os = "linux")]
+        guard.window_displays(),
     )?;
     set_phase(
         state,
@@ -3001,6 +3007,8 @@ fn perform_update(
             job,
             prepared_slots,
             recovery.retained_source(confirmed.replaces_daemon),
+            #[cfg(target_os = "linux")]
+            guard.window_displays().cloned(),
         )?;
     }
     // The build these windows run, to return to if the new one cannot open.
@@ -3161,6 +3169,8 @@ fn perform_update(
                 &candidate,
                 &previous,
                 &slots,
+                #[cfg(target_os = "linux")]
+                (state, job),
             ))
         }
         _ => None,
@@ -3263,6 +3273,7 @@ fn restore_previous_build(
     candidate: &Path,
     previous: &Path,
     slots: &[String],
+    #[cfg(target_os = "linux")] (state, job): (&Path, &UpdateJob),
 ) -> Result<io::Result<()>, UpdateError> {
     // A window or daemon starting this moment holds the launch fence briefly.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -3280,6 +3291,10 @@ fn restore_previous_build(
     if guard.has_running_windows()? {
         return Err(invalid("a window of the new build is open"));
     }
+    #[cfg(target_os = "linux")]
+    let mut guard = guard;
+    #[cfg(target_os = "linux")]
+    windows::restore_displays(&mut guard, state, job, slots)?;
     installed::restore_current(prefix, &candidate.canonicalize()?, previous)?;
     Ok(guard.relaunch_windows(slots, &previous.join("bin/cagents-ui")))
 }

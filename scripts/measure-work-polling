@@ -54,8 +54,9 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 }
 checkout=$(cd "$(dirname "$0")/.." && pwd)
 . "$checkout/tests/fixtures/lib/fixture-home.sh"
-budget=$(sed -n 's/^const MAX_DIRECTORIES: usize = \([0-9]*\);$/\1/p' "$checkout/src/git_watch.rs")
-[ -n "$budget" ] || { printf '%s\n' 'The watcher budget was not found in src/git_watch.rs' >&2; exit 2; }
+watcher=crates/cagents-git-watch/src/lib.rs
+budget=$(sed -n 's/^const MAX_DIRECTORIES: usize = \([0-9]*\);$/\1/p' "$checkout/$watcher")
+[ -n "$budget" ] || { printf '%s\n' "The watcher budget was not found in $watcher" >&2; exit 2; }
 root=$(mktemp -d "$HOME/.local/state/work-polling.XXXXXX")
 # Unix socket paths are short: keep the runtime beneath the real one.
 runtime=$(mktemp -d "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wp.XXXXXX")

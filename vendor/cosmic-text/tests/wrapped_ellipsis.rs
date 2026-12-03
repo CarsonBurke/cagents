@@ -33,6 +33,33 @@ fn layout(line: &ShapeLine, width: f32, wrap: Wrap, ellipsize: Ellipsize) -> Vec
 }
 
 #[test]
+fn long_ascii_wrap_keeps_a_single_span_without_reserving_one_per_byte() {
+    let mut fonts = font_system();
+    let attrs = AttrsList::new(&Attrs::new().family(Family::Name("Open Sans")));
+    let text = "\t123 {\"status\":\"ready\",\"value\":\"a-b_c\"}".repeat(512);
+    let shaped = ShapeLine::new(&mut fonts, &text, &attrs, Shaping::Advanced, 8);
+    assert!(!shaped.rtl);
+    assert_eq!(shaped.spans.len(), 1);
+    assert!(
+        shaped.spans.capacity() < text.len(),
+        "a single text run should not reserve a span per source byte"
+    );
+
+    let lines = layout(&shaped, 180.0, Wrap::WordOrGlyph, Ellipsize::None);
+    assert!(lines.len() > 100);
+    let glyphs = lines.iter().flat_map(|line| &line.glyphs);
+    assert_eq!(
+        glyphs
+            .filter(|glyph| glyph.start != glyph.end)
+            .last()
+            .unwrap()
+            .end,
+        text.len(),
+        "wrapping preserves the final source byte"
+    );
+}
+
+#[test]
 fn last_ellipsized_line_starts_where_ordinary_wrapping_starts() {
     let mut fonts = font_system();
     let attrs = AttrsList::new(&Attrs::new().family(Family::Name("Open Sans")));

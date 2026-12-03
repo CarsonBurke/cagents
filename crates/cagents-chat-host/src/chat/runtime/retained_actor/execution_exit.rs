@@ -250,6 +250,19 @@ pub(super) fn observe(expected: &Process) -> Result<Observation, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(in crate::chat) fn wait_for_exact_exit(
+    expected: &Process,
+    timeout: std::time::Duration,
+) -> Result<bool, String> {
+    match observe(expected)? {
+        Observation::Exited(_) => Ok(true),
+        Observation::Running { pin } => pin
+            .wait_for_exit(timeout)
+            .map_err(|error| error.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +291,8 @@ mod tests {
             observe(&identity).unwrap(),
             Observation::Running { .. }
         ));
+        #[cfg(target_os = "linux")]
+        assert!(!wait_for_exact_exit(&identity, Duration::ZERO).unwrap());
         let mut old = identity.clone();
         old.start += 1;
         assert!(matches!(observe(&old).unwrap(), Observation::Exited(_)));
@@ -286,6 +301,8 @@ mod tests {
             Observation::Running { .. }
         ));
         owner.0.kill().unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(wait_for_exact_exit(&identity, Duration::from_secs(5)).unwrap());
         let deadline = Instant::now() + Duration::from_secs(5);
         while matches!(observe(&identity).unwrap(), Observation::Running { .. }) {
             assert!(Instant::now() < deadline);

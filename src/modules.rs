@@ -33,6 +33,7 @@ pub mod agent_execution;
 pub mod automations;
 pub mod browser_agent;
 pub mod chat;
+pub mod close_proof;
 pub mod companion;
 pub mod control;
 #[doc(hidden)]
@@ -78,9 +79,8 @@ pub mod fs_safety;
 pub mod fs_watch;
 pub mod git_marker;
 #[cfg(any(feature = "ui", feature = "host"))]
-pub mod git_watch;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod github;
+pub(crate) mod github_failure;
 pub mod github_identity;
 pub(crate) mod github_rate_limit;
 pub mod github_status;
@@ -98,6 +98,8 @@ pub mod location;
 pub mod mobile;
 pub mod model;
 pub mod notifications;
+#[doc(hidden)]
+pub mod path_watch;
 pub mod performance;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod persistence;
@@ -118,6 +120,8 @@ pub mod secure_file;
 mod selected_file_path;
 #[cfg(feature = "ui")]
 mod separator;
+#[cfg(feature = "host")]
+pub mod session_environment;
 pub mod settings;
 #[cfg(feature = "ui")]
 pub mod splitter;

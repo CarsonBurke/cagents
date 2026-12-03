@@ -482,6 +482,15 @@ the reset in its headers and a `RATE_LIMITED` error in its body, and
 and those headers on stderr. REST, a quota of its own, still answers, as does
 `gh auth status`. Remove the file, or let the time pass, to give it back.
 
+To fail only the Work board's authored listing, write what gh should say to
+`home/.config/fixture-forge-listing-error`. Every other read still answers;
+remove the file for the listing to recover.
+
+To leave the daemon behind its windows, write what gh should say to
+`home/.config/fixture-forge-daemon-error`. Every read the daemon makes then
+fails, so the Work board and conversation lists keep what they last read, while
+the windows' polls still answer; remove the file for the daemon to recover.
+
 For polling evidence, create `home/.config/fixture-forge-trace`. The forge then
 appends epoch time, parent PID and operation label to
 `home/.config/fixture-forge-requests.tsv` for every command it answers. GraphQL
@@ -1676,7 +1685,7 @@ The first of these words a prompt contains chooses what it does:
 | `permission` | asks to edit `config.toml` with allow once, allow always and reject options, then acts on the answer |
 | `hold` | runs a long step and thinks until stopped |
 | `background` | starts a build in the background, says it is waiting, and stays silent until the build ends after `FAKE_ACP_BACKGROUND_SECONDS` (default 20); Stop fails the build |
-| `subagent` | starts a Release Checker subagent as Antigravity 1.5.17 does, whose `make check` asks for approval under its own session ID. Once allowed, it runs for two seconds and reports. Deny leaves the checks unrun. Stop fails them. A loaded conversation replays only the call that started it. Add `parallel` to start two roles and have the one whose prompt gives no command ask first. Add `late` to start two roles and have only Release Checker stream steps, with its command first appearing in the approval request |
+| `subagent` | starts a Release Checker subagent as Antigravity 1.5.17 does, whose `make check` asks for approval under its own session ID. Once allowed, it runs for two seconds and reports. Deny leaves the checks unrun. Stop fails them. A loaded conversation replays only the call that started it. Add `parallel` to start two roles and have the one whose prompt gives no command ask first. Add `late` to start two roles and have only Release Checker stream steps, with its command first appearing in the approval request. Add `recorded` to give the two roles no matching command in their prompts, with Release Checker identifiable by its saved invocation result. Add `idle approval` or `idle question` for a Release Checker request after the parent prompt has replied |
 | `long` | runs `FAKE_ACP_LONG_STEPS` rounds (default 160) as Antigravity's long turns do, each a streamed thought and two commands, so the transcript grows past its window while the reader scrolls; Stop ends it, and a steer is answered between rounds |
 | `garbage` | writes a line that is not JSON between two parts of its answer |
 | `files` | asks the client to read a file and reports the error it got |

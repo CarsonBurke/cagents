@@ -1217,7 +1217,7 @@ fn authorized_project(app: &mut Cagents, key: &GitHubRepoKey) -> ProjectId {
         GitHubAvailability::Ready {
             repository_key: key.clone(),
             pull_requests: Vec::new(),
-            refreshed_at: 1,
+            read: None,
         },
     );
     project
@@ -1327,7 +1327,7 @@ fn a_refresh_confirming_the_same_repository_leaves_an_open_draft_submittable() {
         GitHubAvailability::Ready {
             repository_key: key,
             pull_requests: Vec::new(),
-            refreshed_at: 2,
+            read: None,
         },
     );
     // Not polled, so no gh process runs: taking the dialog is the whole
@@ -1346,7 +1346,7 @@ fn a_refresh_confirming_the_same_repository_leaves_an_open_draft_submittable() {
         GitHubAvailability::Ready {
             repository_key: GitHubRepoKey::new("github.com", None, "owner", "fork").unwrap(),
             pull_requests: Vec::new(),
-            refreshed_at: 3,
+            read: None,
         },
     );
     let _ = app.update(Message::SubmitPullRequest);

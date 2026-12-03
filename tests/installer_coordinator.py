@@ -54,6 +54,9 @@ if forbidden and pathlib.Path(sys.argv[0]).resolve() == pathlib.Path(forbidden):
 # serving socket. Census/receipt envelopes still use the production schema.
 fixture_proof = {'host_session_id': 'fixture-daemon', 'boot_id': 'fixture-boot',
                  'host_incarnation': 'fixture-incarnation'}
+replacement_proof = dict(fixture_proof, host_session_id='fixture-replacement',
+                         host_incarnation='fixture-replacement-incarnation')
+replace_after_compatibility = os.environ.get('FIXTURE_REPLACE_AFTER_COMPATIBLE_STATUS')
 commands = ('coordinate-install', 'verify-install-guard', 'record-deferred-install', 'select-install')
 if len(args) == 2 and args[0] in commands and args[1] == '--help':
     print('Options:\n  --stage-only  Preserve the running application')
@@ -118,9 +121,12 @@ elif args[0] == 'settle-editor-install':
 elif args[:2] == ['daemon', 'capture-update-census']:
     assert args[2] == '--output' and args[4] == '--candidate-cli' and len(args) == 6
     assert pathlib.Path(args[5]).is_file()
+    if replace_after_compatibility:
+        assert pathlib.Path(os.environ['FIXTURE_DAEMON_STATE']).read_text() == 'original\n'
     record('census-capture')
     pathlib.Path(args[3]).write_text(json.dumps({'version': 1, 'transaction': '00000000-0000-4000-8000-000000000001',
-                                               'source': None, 'terminals': [], 'chats': [],
+                                               'source': fixture_proof if replace_after_compatibility else None,
+                                               'terminals': [], 'chats': [],
                                                'checkpoint_before': os.environ.get('FIXTURE_CHECKPOINT_BEFORE')}, separators=(',', ':')))
 elif args[:2] == ['daemon', 'inspect-pending-update-recovery']:
     assert args[2] == '--candidate-cli' and len(args) in (4, 6)
@@ -135,7 +141,8 @@ elif args[:2] in (['daemon', 'verify-update-census'], ['daemon', 'inspect-update
     assert args[2] == '--census' and args[4] == '--outcome'
     census_path, outcome_path = pathlib.Path(args[3]), pathlib.Path(args[5])
     census = json.loads(census_path.read_text())
-    assert census == {'version': 1, 'transaction': '00000000-0000-4000-8000-000000000001', 'source': None, 'terminals': [], 'chats': [],
+    assert census == {'version': 1, 'transaction': '00000000-0000-4000-8000-000000000001',
+                      'source': fixture_proof if replace_after_compatibility else None, 'terminals': [], 'chats': [],
                       'checkpoint_before': os.environ.get('FIXTURE_CHECKPOINT_BEFORE')}
     assert not census_path.stat().st_mode & 0o077
     if args[1] == 'inspect-update-recovery':
@@ -148,6 +155,9 @@ elif args[:2] in (['daemon', 'verify-update-census'], ['daemon', 'inspect-update
     if args[1] == 'verify-update-census' and not flags and os.environ.get('FIXTURE_EXIT_BEFORE_FINAL_CENSUS'):
         daemon_state.unlink(missing_ok=True)
     ready = daemon_state.exists()
+    serving = fixture_proof if ready else None
+    if ready and replace_after_compatibility and daemon_state.read_text() == 'replacement\n':
+        serving = replacement_proof
     if '--require-absent' in flags:
         state, accepted = ('no_source', True) if not ready and census['checkpoint_before'] is None else ('unverified', False)
     elif args[1] == 'inspect-update-recovery':
@@ -155,7 +165,7 @@ elif args[:2] in (['daemon', 'verify-update-census'], ['daemon', 'inspect-update
     elif '--validate-only' in flags:
         state, accepted = 'unverified', True
     elif '--require-original' in flags:
-        if ready and os.environ.get('FIXTURE_COMPATIBLE_WORKER'):
+        if ready and (census['source'] == serving or os.environ.get('FIXTURE_COMPATIBLE_WORKER')):
             state, accepted = 'usable', True
         else:
             state, accepted = ('no_source', True) if not ready and '--allow-absent' in flags else ('unverified', False)
@@ -168,9 +178,9 @@ elif args[:2] in (['daemon', 'verify-update-census'], ['daemon', 'inspect-update
     record('census-inspect' if args[1] == 'inspect-update-recovery' else 'census-verify', state=state)
     outcome = {'state': state}
     if state == 'usable':
-        outcome.update(serving=fixture_proof, terminals=0, chats=0)
+        outcome.update(serving=serving, terminals=0, chats=0)
     elif state == 'unverified':
-        outcome.update(serving=fixture_proof if ready else None,
+        outcome.update(serving=serving,
                        readiness='ready' if ready else None,
                        surviving_terminals=0, expected_terminals=0,
                        missing=[], unexpected=[], changed=[],
@@ -195,7 +205,18 @@ elif args == ['--json', 'daemon', 'status']:
         path.unlink()
         path.write_text('written during the installation\n')
         rewritten.write_text('done\n')
-    print(json.dumps({'ok': True, 'command': 'daemon.status', 'data': {'running': pathlib.Path(os.environ['FIXTURE_DAEMON_STATE']).exists()}},
+    daemon_state = pathlib.Path(os.environ['FIXTURE_DAEMON_STATE'])
+    data = {'running': daemon_state.exists()}
+    if data['running'] and os.environ.get('FIXTURE_EXIT_AFTER_COMPATIBLE_STATUS'):
+        data['daemon_version'] = 'old'
+        daemon_state.unlink()
+        record('compatible-daemon-exited')
+    elif data['running'] and replace_after_compatibility:
+        data['daemon_version'] = 'old'
+        if daemon_state.read_text() == 'original\n':
+            daemon_state.write_text('replacement\n')
+            record('compatible-daemon-replaced')
+    print(json.dumps({'ok': True, 'command': 'daemon.status', 'data': data},
                      separators=(',', ':')))
 elif args == ['daemon', 'stop', '--require-empty']:
     record('daemon-stop')
@@ -1411,6 +1432,38 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertEqual(conversion, [("stored-schema", "candidate", None), ("daemon-start-fixture", None, None),
                                       ("downgrade-store", "candidate", "34")])
         self.assertEqual(os.readlink(self.prefix / "current"), "versions/old")
+
+    def test_compatible_upgrade_does_not_start_a_replacement_if_the_daemon_exits(self):
+        self.installed_cli(guarded=True)
+        Path(self.environment["FIXTURE_DAEMON_STATE"]).touch()
+        self.environment.update(FIXTURE_EXIT_AFTER_COMPATIBLE_STATUS="1",
+                                FIXTURE_EXIT_BEFORE_FINAL_CENSUS="1")
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("the installation did not prove that the terminal service", result.stderr)
+        events = [event["event"] for event in self.events()]
+        self.assertEqual(events.count("compatible-daemon-exited"), 1)
+        self.assertNotIn("daemon-start-fixture", events)
+        self.assertEqual(os.readlink(self.prefix / "current"), "versions/old")
+
+    def test_compatible_upgrade_rejects_a_different_ready_daemon(self):
+        self.installed_cli(guarded=True)
+        daemon_state = Path(self.environment['FIXTURE_DAEMON_STATE'])
+        daemon_state.write_text('original\n')
+        self.environment['FIXTURE_REPLACE_AFTER_COMPATIBLE_STATUS'] = '1'
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('the installation did not prove that the terminal service', result.stderr)
+        self.assertIn('the original terminal service could not be verified', result.stderr)
+        events = [event['event'] for event in self.events()]
+        self.assertEqual(events.count('compatible-daemon-replaced'), 1)
+        self.assertNotIn('daemon-start-fixture', events)
+        self.assertEqual(daemon_state.read_text(), 'replacement\n')
+        self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
 
     def test_failed_update_converts_a_store_the_replacement_created_back_to_the_oldest_schema(self):
         _, conversion = self.failed_update(FIXTURE_STORED_SCHEMA="")

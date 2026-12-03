@@ -50,6 +50,9 @@ pub(super) struct Receipt {
 impl saved::Fact for Receipt {
     const KIND: &'static str = "claude-stop-markers";
     const LABEL: &'static str = "Claude stop marker";
+    fn validate_scope(scope: &str) -> Result<(), String> {
+        super::validate_id(scope)
+    }
     fn identity(&self) -> String {
         self.id.clone()
     }

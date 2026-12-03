@@ -16,7 +16,7 @@ and its type and UUID after it.
   the last record it could read, and appended its next prompt to the cut line.
 - A subagent's records written into the main transcript, as older Claude Code
   did, just before a tool result over the 30 MiB a record is read at.
-- A last record still being written, which a reader must leave for later.
+- An old transcript's last record, cut before the writer added its newline.
 """
 
 import sys
@@ -127,12 +127,12 @@ records.append(json.dumps({"type": "custom-title", "customTitle": "Theme flicker
 lines = list(records)
 lines[cut + 1] = lines[cut][: len(lines[cut]) // 3] + lines[cut + 1]
 del lines[cut]
-pending = json.dumps({"parentUuid": parent, "isSidechain": False, "type": "user", "message": {"role": "user", "content": "Still being written"}})
+tail = json.dumps({"parentUuid": parent, "isSidechain": False, "type": "user", "message": {"role": "user", "content": "Cut while being written"}})
 
 directory = os.path.join(config, "projects", re.sub(r"[^A-Za-z0-9]", "-", project))
 path = require_fixture_home("CLAUDE_CONFIG_DIR", os.path.join(directory, f"{session}.jsonl"))
 path.parent.mkdir(parents=True, exist_ok=True)
 with path.open("w") as transcript:
-    transcript.write("\n".join(lines) + "\n" + pending[: len(pending) // 2])
+    transcript.write("\n".join(lines) + "\n" + tail[: len(tail) // 2])
 os.utime(path, (ended, ended))
 print(path)

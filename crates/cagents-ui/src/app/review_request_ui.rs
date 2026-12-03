@@ -446,7 +446,7 @@ mod tests {
         let availability = GitHubAvailability::Ready {
             repository_key: key.clone(),
             pull_requests: Vec::new(),
-            refreshed_at: 1,
+            read: None,
         };
         app.update_review_binding(
             project,
@@ -541,7 +541,7 @@ mod tests {
                 availability: GitHubAvailability::Ready {
                     repository_key: replacement.clone(),
                     pull_requests: Vec::new(),
-                    refreshed_at: 2,
+                    read: None,
                 },
                 archived: Default::default(),
                 binding: Some(Box::new(binding(

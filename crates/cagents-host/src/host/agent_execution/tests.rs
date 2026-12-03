@@ -152,7 +152,7 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
     Some(directory)
 }
 
-fn install_claude(path: &Path) {
+pub(in crate::host) fn install_claude(path: &Path) {
     std::fs::write(path, r#"#!/bin/sh
 set -eu
 printf 'spawn\n' >> "$HOME/../spawns"
@@ -217,6 +217,8 @@ while IFS= read -r frame; do
     *'"type":"user"'*)
       n=$((n + 1))
       printf 'prompt\n' >> "$HOME/../prompts"
+      # Read the prompt, then exit cleanly without a result.
+      [ ! -e "$HOME/../exit-before-result" ] || exit 0
       case "$frame" in
         # Records the order queued work reaches the provider; carrying on
         # a turn an update stopped comes first, as 0.
@@ -1796,6 +1798,41 @@ fn only_an_unattended_agent_stops_its_detached_work_on_close() {
     );
     let automation = automation_fixture(&host, &request);
     let accepted = claim_fixture(&host, &automation);
+    let mut private = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        accepted.agent.spec.target.directory.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    private.proof = Some(host.lock().unwrap().proof().clone());
+    let launch = (accepted.agent.id, HostedSession::Chat(private.clone()));
+    private.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    private.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let projected = HostedSession::Chat(private);
+    {
+        let registry = registry(&host).unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .reserve_agent_launch(launch.0, &launch.1)
+            .unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .adopt_authenticated_agent_session(std::slice::from_ref(&launch.1), &projected)
+            .unwrap();
+        assert_eq!(
+            detached_work_on_startup_close(&host, launch.1.id(), Some(&launch)),
+            DetachedWork::Stop,
+            "the updated private launch still belongs to the unattended agent",
+        );
+        registry
+            .lock()
+            .unwrap()
+            .clear_quiescent_agent_launch(launch.0, &projected)
+            .unwrap();
+    }
     dispatch_accepted(&host, accepted.clone()).unwrap();
     settled(&host, accepted.run.id);
     let unattended = session(accepted.agent.id);
@@ -7075,7 +7112,7 @@ fn startup_readiness_retries_an_unanswered_snapshot_within_its_budget() {
     // asking until its own budget ends, then preserves ownership as before.
     let (handle, _) = chat::runtime::Handle::fixture_remote_attachment_pair();
     let start = Instant::now();
-    let result = await_provider_ready_until(&handle, start + Duration::from_millis(300));
+    let result = await_provider_ready_until(&handle, start + Duration::from_millis(300), || false);
     assert!(start.elapsed() >= Duration::from_millis(300));
     assert!(
         matches!(&result, Err((State::Interrupted, reason)) if reason.contains("ownership was preserved")),
@@ -7087,7 +7124,7 @@ fn startup_readiness_retries_an_unanswered_snapshot_within_its_budget() {
     // budget.
     let failed = chat::runtime::Handle::fixture_failed_remote();
     let start = Instant::now();
-    let result = await_provider_ready_until(&failed, start + Duration::from_secs(30));
+    let result = await_provider_ready_until(&failed, start + Duration::from_secs(30), || false);
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(
         matches!(&result, Err((State::Interrupted, _))),
@@ -7746,6 +7783,35 @@ pub(super) fn before_dispatch_input() {
     if let Some(action) = BEFORE_DISPATCH_INPUT.with(|slot| slot.borrow_mut().take()) {
         action();
     }
+}
+
+#[test]
+fn ordinary_shutdown_before_first_input_leaves_the_prompt_unsent() {
+    if isolated("ordinary_shutdown_before_first_input_leaves_the_prompt_unsent").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let registry = registry(&host).unwrap();
+    let accepted = {
+        let mut registry = registry.lock().unwrap();
+        let accepted = registry
+            .submit_agent(&Origin::User, &request, now())
+            .unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, now()).unwrap());
+        accepted
+    };
+    let shutdown = host.clone();
+    BEFORE_DISPATCH_INPUT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            shutdown.lock().unwrap().request_shutdown()
+        }));
+    });
+    assert!(matches!(
+        dispatch(&host, &accepted, None),
+        Err((State::Interrupted, _))
+    ));
+    assert_eq!(prompts(path.parent().unwrap()), 0);
+    super::super::finish_chat_shutdown(&host).unwrap();
 }
 
 fn settled_agent_before_resume(
@@ -9362,12 +9428,15 @@ fn a_message_to_a_stopped_agent_that_cannot_reopen_waits_and_says_why() {
     }
 }
 
-/// `cagents send` hands a message to an agent as a run, and another starter
-/// takes that run first, just as the agent's provider crashes: the run fails
-/// before reaching the provider, and the send's own start finds it ended.
-/// When `read`, the agent's session reads the message with `cagents inbox
-/// --all` while the send waits.
-fn crashed_start_receipt(read: bool) -> CrashedStart {
+enum MailboxStart {
+    CrashBeforePrompt,
+    ExitBeforeResult,
+}
+
+/// Another starter takes the message's run while Send waits for the agent's
+/// start gate. When `read`, the agent reads it with Inbox --all before the
+/// competing run ends and Send reports how it was handed over.
+fn mailbox_start_receipt(start: MailboxStart, read: bool) -> MailboxStartReceipt {
     use crate::agent_execution::mailbox::{Inbox, Outgoing, To};
     let (host, request, path) = fixture();
     let root = path.parent().unwrap();
@@ -9384,8 +9453,8 @@ fn crashed_start_receipt(read: bool) -> CrashedStart {
     // A starter that holds the agent's start gate goes first: the send's own
     // start waits behind it.
     let gate = start_gate(&host, agent);
-    let starting = gate.lock().unwrap();
     let (handed, run, inbox) = std::thread::scope(|scope| {
+        let starting = gate.lock().unwrap();
         let sending = scope.spawn(|| {
             let Reply::Handed(handed) = process(
                 &host,
@@ -9432,25 +9501,36 @@ fn crashed_start_receipt(read: bool) -> CrashedStart {
             assert_eq!(read.len(), 1, "{read:?}");
             inbox = Some(read[0].id);
         }
-        // The provider crashes, and the other starter's run fails on it.
-        let handle = host.lock().unwrap().chats[&session].handle.clone();
-        let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        // SAFETY: the PID names the fixture's own provider, which is still
-        // running until this signal ends it.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-        eventually(|| handle.is_completed(), "the provider never exited");
+        match start {
+            MailboxStart::CrashBeforePrompt => {
+                // Lose the provider before the competing dispatch writes.
+                let handle = host.lock().unwrap().chats[&session].handle.clone();
+                let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                // SAFETY: the PID names the fixture's own provider, which is
+                // still running until this signal ends it.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                eventually(|| handle.is_completed(), "the provider never exited");
+            }
+            MailboxStart::ExitBeforeResult => {
+                std::fs::write(root.join("exit-before-result"), "").unwrap();
+            }
+        }
         dispatch_accepted(&host, accepted.clone()).unwrap();
         let ended = settled(&host, accepted.run.id);
+        let (state, provider_key, prompt_count) = match start {
+            MailboxStart::CrashBeforePrompt => (State::Failed, false, 1),
+            MailboxStart::ExitBeforeResult => (State::Interrupted, true, 2),
+        };
         assert_eq!(
-            (ended.state, ended.provider_key.as_deref()),
-            (State::Failed, None),
+            (ended.state, ended.provider_key.is_some()),
+            (state, provider_key),
             "{ended:?}"
         );
-        assert_eq!(prompts(root), 1, "only the first run reached the provider");
+        assert_eq!(prompts(root), prompt_count);
         drop(starting);
         (sending.join().unwrap(), accepted.run.id, inbox)
     });
@@ -9462,7 +9542,7 @@ fn crashed_start_receipt(read: bool) -> CrashedStart {
         .unwrap()
         .unwrap();
     close(&host, &Authority::default(), agent).unwrap();
-    CrashedStart {
+    MailboxStartReceipt {
         handed,
         run,
         session,
@@ -9471,10 +9551,10 @@ fn crashed_start_receipt(read: bool) -> CrashedStart {
     }
 }
 
-/// What [`crashed_start_receipt`] observed: the send's receipt, the run it
+/// What [`mailbox_start_receipt`] observed: the send's receipt, the run it
 /// gave the message to, the agent's session, the message its inbox read and
 /// the message as stored once the send returned.
-struct CrashedStart {
+struct MailboxStartReceipt {
     handed: crate::agent_execution::mailbox::Handed,
     run: RunId,
     session: TerminalId,
@@ -9491,13 +9571,13 @@ fn a_message_read_before_its_run_fails_unsent_is_sent_as_read() {
     if isolated("a_message_read_before_its_run_fails_unsent_is_sent_as_read").is_some() {
         return;
     }
-    let CrashedStart {
+    let MailboxStartReceipt {
         handed,
         run,
         session,
         inbox,
         ..
-    } = crashed_start_receipt(true);
+    } = mailbox_start_receipt(MailboxStart::CrashBeforePrompt, true);
     assert!(
         matches!(&handed.agent, Some(Handoff::Unknown { run: ended, .. }) if *ended == run),
         "{handed:?}"
@@ -9516,12 +9596,37 @@ fn an_unread_message_whose_run_fails_unsent_is_held_again() {
     if isolated("an_unread_message_whose_run_fails_unsent_is_held_again").is_some() {
         return;
     }
-    let CrashedStart { handed, stored, .. } = crashed_start_receipt(false);
+    let MailboxStartReceipt { handed, stored, .. } =
+        mailbox_start_receipt(MailboxStart::CrashBeforePrompt, false);
     assert!(
         matches!(&handed.agent, Some(Handoff::Held { .. })),
         "{handed:?}"
     );
     assert_eq!(stored.state, Delivery::Pending, "it waits to arrive again");
+}
+
+#[test]
+fn a_message_read_before_its_claude_run_is_interrupted_is_sent_as_read() {
+    use crate::agent_execution::mailbox::{Handoff, State as Delivery};
+    if isolated("a_message_read_before_its_claude_run_is_interrupted_is_sent_as_read").is_some() {
+        return;
+    }
+    let MailboxStartReceipt {
+        handed,
+        run,
+        session,
+        inbox,
+        stored,
+    } = mailbox_start_receipt(MailboxStart::ExitBeforeResult, true);
+    assert!(
+        matches!(&handed.agent, Some(Handoff::Unknown { run: ended, .. }) if *ended == run),
+        "{handed:?}"
+    );
+    let sent = &handed.delivery.sent.message;
+    assert_eq!(Some(sent.id), inbox, "the receipt is for the message read");
+    assert_eq!(sent.state, Delivery::Read, "{handed:?}");
+    assert_eq!(sent.to.session, Some(session));
+    assert_eq!(stored.state, Delivery::Read);
 }
 
 #[test]

@@ -1532,9 +1532,7 @@ impl Handle {
                         accounts
                             .get_or_insert_with(|| super::account_info::Accounts::load(now))
                             .as_ref()
-                            .and_then(|accounts| {
-                                accounts.of(*provider, &handle.execution_environment().0)
-                            })
+                            .and_then(|accounts| accounts.of(*provider, handle))
                     },
                     now,
                 )
@@ -3140,11 +3138,21 @@ mod tests {
         // Private reads of the account registry repeat its chmod.
         std::fs::set_permissions(&account, std::fs::metadata(&account).unwrap().permissions())
             .unwrap();
-        handle.0.wait.until(super::super::now() + 50).unwrap();
-        assert_eq!(handle.0.state.lock().unwrap().generation, 0);
+        let deadline = super::super::now() + 50;
+        handle.0.wait.until(deadline).unwrap();
+        assert!(
+            super::super::now() >= deadline,
+            "a metadata change woke the courier"
+        );
+
+        let _busy = handle.0.state.lock().unwrap();
         std::fs::rename(sibling, account).unwrap();
-        handle.0.wait.until(super::super::now() + 5_000).unwrap();
-        assert!(handle.0.state.lock().unwrap().generation > 0);
+        let deadline = super::super::now() + 5_000;
+        handle.0.wait.until(deadline).unwrap();
+        assert!(
+            super::super::now() < deadline,
+            "the watcher waited for courier state"
+        );
     }
 
     #[test]

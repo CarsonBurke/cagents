@@ -1625,6 +1625,9 @@ enum BackgroundState<'a> {
     Denied,
     Ended,
     Finished,
+    /// Known only from a listing: neither working here nor known to have
+    /// finished.
+    Unloaded(&'static str),
 }
 
 impl BackgroundState<'_> {
@@ -1639,6 +1642,7 @@ impl BackgroundState<'_> {
             Self::Denied => "Denied",
             Self::Ended => "Ended",
             Self::Finished => "Finished",
+            Self::Unloaded(caption) => caption,
         })
     }
 
@@ -1661,6 +1665,7 @@ impl BackgroundState<'_> {
             Self::Stopped | Self::Ended => RowStatus::plain(caption).marked(Mark::Stopped).quiet(),
             Self::Denied => RowStatus::plain(caption).marked(Mark::Denied).quiet(),
             Self::Finished => RowStatus::plain(caption).marked(Mark::Finished).quiet(),
+            Self::Unloaded(_) => RowStatus::plain(caption),
         }
     }
 }
@@ -2289,12 +2294,12 @@ impl Runtime {
         if spawn.waits || coordinated.reading.cli {
             return None;
         }
-        let agents: Vec<&chat::Subagent> = self
+        let (agents, unloaded): (Vec<&chat::Subagent>, Vec<_>) = self
             .listed_subagents(coordinated)
-            .filter(|agent| !agent.last_seen_running())
-            .collect();
+            .partition(|agent| agent.unloaded().is_none());
+        let unloaded = unloaded.first().and_then(|agent| agent.unloaded());
         let any = |wanted: ToolStatus| agents.iter().any(|agent| agent.status == wanted);
-        if agents.is_empty() {
+        if agents.is_empty() && unloaded.is_none() {
             None
         } else if agents
             .iter()
@@ -2322,6 +2327,8 @@ impl Runtime {
             Some(BackgroundState::Denied)
         } else if any(ToolStatus::Ended) {
             Some(BackgroundState::Ended)
+        } else if let Some(unloaded) = unloaded {
+            Some(BackgroundState::Unloaded(unloaded))
         } else {
             Some(BackgroundState::Finished)
         }
@@ -2928,6 +2935,21 @@ mod identity_tests {
         assert_eq!(row(&runtime).state.text, "Waiting on background work");
         // Work it does not name is told by the mark alone.
         assert_eq!(row(&runtime).state.trailing(None).detail, None);
+        // Known only from a listing, it is neither working nor finished.
+        for (status, detail) in [
+            (ToolStatus::Running, chat::UNLOADED_CHILD_RUNNING),
+            (ToolStatus::Succeeded, chat::UNLOADED_CHILD),
+        ] {
+            let agent = &mut std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0];
+            agent.status = status;
+            agent.detail = detail.into();
+            observe(&mut runtime);
+            assert_eq!(row(&runtime).state.text, detail);
+            assert_eq!(row(&runtime).state.trailing(None).mark, None);
+        }
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0]
+            .detail
+            .clear();
         // Settled, it names no work.
         std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0].status = ToolStatus::Succeeded;
         observe(&mut runtime);

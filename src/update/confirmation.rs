@@ -1053,17 +1053,21 @@ fn interruption_preserves_review(previous: &impact::Preview, current: &impact::P
 /// Destructive consent is separate from the ordinary review, and bound to the
 /// source proof, candidate and exact displayed items. A refreshed capability
 /// alone is harmless; a different process or command needs another typed word.
+/// If the refreshed inventory no longer needs a stop, return to ordinary review.
 pub(super) fn wait_stop(
     state: &Path,
     job: &mut UpdateJob,
     terminal: bool,
-    mut observe: impl FnMut() -> Result<(impact::Preview, floor_display::StopList), UpdateError>,
-) -> Result<(impact::Preview, floor_display::StopList), UpdateError> {
+    mut observe: impl FnMut() -> Result<(impact::Preview, Option<floor_display::StopList>), UpdateError>,
+) -> Result<(impact::Preview, Option<floor_display::StopList>), UpdateError> {
     let deadline = Instant::now() + CONFIRMATION_LIFETIME;
     let expires = now_ms().saturating_add(CONFIRMATION_LIFETIME.as_millis() as u64);
     check_review_closed(state, job)?;
-    let (mut preview, mut list) = observe()?;
+    let (mut preview, initial_list) = observe()?;
     check_review_closed(state, job)?;
+    let Some(mut list) = initial_list else {
+        return Ok((preview, None));
+    };
     if !terminal {
         return Err(invalid(format!(
             "{} Details: {}",
@@ -1131,12 +1135,15 @@ pub(super) fn wait_stop(
         };
         let (current, current_list) = observe()?;
         check_review_closed(state, job)?;
+        let Some(current_list) = current_list else {
+            return Ok((current, None));
+        };
         let unchanged =
             preview.preserves_stop_consent(&current) && list.digest() == current_list.digest();
         if unchanged && approved {
             // Keep this nonce cancellable through snapshot capture and the
             // final inventory checks. Only prepared() closes admission.
-            return Ok((current, current_list));
+            return Ok((current, Some(current_list)));
         }
         if !unchanged {
             nonce = uuid::Uuid::new_v4().to_string();
@@ -2141,7 +2148,7 @@ mod tests {
                 // the nonce on every poll and race the decision below.
                 let list = stop_list();
                 wait_stop(&path, &mut job, true, || {
-                    Ok((reviewed.clone(), list.clone()))
+                    Ok((reviewed.clone(), Some(list.clone())))
                 })
             });
             let current = published(directory.path(), None);
@@ -2587,7 +2594,7 @@ mod tests {
             let mut job = job(&path);
             wait_stop(&path, &mut job, true, || {
                 worker_observations.fetch_add(1, Ordering::Release);
-                Ok((preview(false), list.clone()))
+                Ok((preview(false), Some(list.clone())))
             })
         });
         let current = published(directory.path(), None);
@@ -2630,7 +2637,9 @@ mod tests {
         let expected = list.clone();
         let worker = thread::spawn(move || {
             let mut job = job(&path);
-            let result = wait_stop(&path, &mut job, true, || Ok((preview(false), list.clone())));
+            let result = wait_stop(&path, &mut job, true, || {
+                Ok((preview(false), Some(list.clone())))
+            });
             assert!(
                 job.confirmation
                     .as_ref()
@@ -2657,7 +2666,7 @@ mod tests {
         )
         .unwrap();
         let (confirmed, returned) = worker.join().unwrap().unwrap();
-        assert_eq!(returned, expected);
+        assert_eq!(returned, Some(expected));
         assert_eq!(confirmed, preview(false));
     }
 
@@ -2679,7 +2688,7 @@ mod tests {
                     current.items[0].running = "shell running `cargo publish` (since 13:41)".into();
                     current.items[0].identity = "a replacement foreground owner".into();
                 }
-                Ok((preview(false), current))
+                Ok((preview(false), Some(current)))
             })
         });
         let first = published(directory.path(), None);
@@ -2720,6 +2729,7 @@ mod tests {
         )
         .unwrap();
         let (_, returned) = worker.join().unwrap().unwrap();
+        let returned = returned.unwrap();
         assert_eq!(returned.digest(), current_digest);
         assert_eq!(returned.items[0].identity, "a replacement foreground owner");
     }
@@ -2731,7 +2741,10 @@ mod tests {
             let mut job = job(&path);
             initialize(&path, &job.id).unwrap();
             let list = stop_list();
-            wait_stop(&path, &mut job, true, || Ok((preview(false), list.clone()))).unwrap();
+            wait_stop(&path, &mut job, true, || {
+                Ok((preview(false), Some(list.clone())))
+            })
+            .unwrap();
             job
         });
         let current = published(directory.path(), None);
@@ -2768,7 +2781,7 @@ mod tests {
             wait_stop(&path, &mut job, true, || {
                 if first {
                     first = false;
-                    Ok((preview(false), list.clone()))
+                    Ok((preview(false), Some(list.clone())))
                 } else {
                     observing.send(()).unwrap();
                     resume.recv().unwrap();
@@ -2776,7 +2789,7 @@ mod tests {
                     changed.items[0]
                         .identity
                         .push_str(" changed foreground owner");
-                    Ok((preview(true), changed))
+                    Ok((preview(true), Some(changed)))
                 }
             })
         });

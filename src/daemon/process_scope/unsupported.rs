@@ -6,9 +6,10 @@
 //! with its commands, and no command is reported as stopped for memory.
 //! Ending the commands a force-stopped provider left behind belongs to
 //! process ownership, not to this backend.
-use std::{io, os::unix::net::UnixStream};
+use std::{fs::File, io, os::fd::BorrowedFd};
 
-use super::{CommandStop, Killer};
+use super::{CommandStop, CommandStopReporter, Killer};
+use crate::daemon::{PinnedProcess, holder_registry::Process};
 
 /// A provider's OOM selection unit, which this system never gives: no value
 /// exists, so each method is unreachable.
@@ -17,15 +18,23 @@ pub enum ProviderScope {}
 impl ProviderScope {
     pub fn keep_commands_apart(
         &mut self,
-        _root: u32,
-        _kept: Vec<u32>,
-        _wake: Option<UnixStream>,
+        _root: &PinnedProcess,
+        _kept: &[Process],
+        _reporter: CommandStopReporter,
     ) -> io::Result<()> {
         match *self {}
     }
 
     pub fn provider_killer(&self) -> Option<Killer> {
         match *self {}
+    }
+
+    pub fn provider_directory(&self) -> BorrowedFd<'_> {
+        match *self {}
+    }
+
+    pub fn provider_oomd_marked(_directory: &File) -> bool {
+        false
     }
 
     pub fn reports_activity(&self) {

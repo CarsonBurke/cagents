@@ -60,7 +60,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 262,
+    proven_at: 265,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -243,6 +243,15 @@ pub fn before_conversation_taking<T>(_: &T) -> bool {
 /// for permission, as it was before.
 pub const PLAN_WAITS: u16 = 262;
 
+/// The first protocol whose pull requests say when and as whom GitHub was
+/// read. A client before it is sent them without.
+pub const PULL_REQUEST_READS: u16 = 263;
+
+/// Omit the trailing read from older wire layouts.
+pub fn before_pull_request_reads<T>(_: &T) -> bool {
+    encoding_before(PULL_REQUEST_READS)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -354,6 +363,7 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         &["side_questions"],
         SIDE_QUESTIONS,
     ),
+    ("cagents::work::PullRequest", &["read"], PULL_REQUEST_READS),
     ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
     (
         "cagents::workspace_model::WorkspaceModel",

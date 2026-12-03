@@ -19,12 +19,12 @@ use cosmic::{
 
 use crate::{
     design::{self, InspectorLayout, space},
+    editor_assistance::AttachmentState,
     lsp::{
         LocationKind, LspCoordinates, LspDiagnostic, LspLocation, LspPosition, LspSeverity,
         LspStatus, LspTarget,
     },
     model::CardId,
-    repository_widget::CompletionTarget,
     ui_controls::Icon,
 };
 
@@ -403,9 +403,7 @@ impl Section {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LspInspectorContext {
     pub status: Option<LspStatus>,
-    pub diagnostics: Vec<LspDiagnostic>,
-    pub locations: Option<(LocationKind, Vec<LspLocation>)>,
-    pub completions: Vec<CompletionTarget>,
+    pub attachment: AttachmentState,
     pub notice: Option<LspNotice>,
     /// Whether the user unfolded the Problems section's status lines to read
     /// their whole reason and the server's last output.
@@ -416,6 +414,13 @@ pub struct LspInspectorContext {
 }
 
 impl LspInspectorContext {
+    pub fn clear_server_status(&mut self) {
+        self.status = None;
+        self.notice = None;
+        self.details_open = false;
+        self.restarting = false;
+    }
+
     /// Records the server's state; a settled one ends a restart, and a
     /// different kind of state folds the details read about the last one.
     pub fn set_status(&mut self, status: LspStatus) {
@@ -517,7 +522,7 @@ pub fn withheld_diagnostics_label(withheld: usize) -> String {
 /// start or died. A healthy server with nothing to report, like a file type
 /// with none configured, draws no section saying so.
 pub fn has_problems(lsp: &LspInspectorContext) -> bool {
-    !lsp.diagnostics.is_empty()
+    !lsp.attachment.results.diagnostics.is_empty()
         || lsp.notice.is_some()
         || lsp.status.as_ref().is_some_and(|status| match status {
             LspStatus::Missing { .. }
@@ -533,7 +538,9 @@ pub fn has_problems(lsp: &LspInspectorContext) -> bool {
 
 /// The Problems section's tone: the worst severity reported.
 pub fn worst_severity(lsp: &LspInspectorContext) -> Option<LspSeverity> {
-    lsp.diagnostics
+    lsp.attachment
+        .results
+        .diagnostics
         .iter()
         .map(|diagnostic| diagnostic.severity)
         .min_by_key(|severity| match severity {
@@ -708,7 +715,7 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
 /// Whether the Problems section ends with its empty state: a running server
 /// that reports nothing for this file and is not busy.
 fn says_no_problems(lsp: &LspInspectorContext) -> bool {
-    lsp.diagnostics.is_empty()
+    lsp.attachment.results.diagnostics.is_empty()
         && matches!(lsp.status, Some(LspStatus::Ready))
         && !matches!(lsp.notice, Some(LspNotice::Progress(_)))
 }
@@ -722,7 +729,7 @@ fn says_no_problems(lsp: &LspInspectorContext) -> bool {
 /// share of the panel; the shell caps the result and the body scrolls past
 /// it.
 pub fn problems_status_height(card: CardId, lsp: &LspInspectorContext, width: f32) -> Option<f32> {
-    if !lsp.diagnostics.is_empty() {
+    if !lsp.attachment.results.diagnostics.is_empty() {
         return None;
     }
     let lines = status_lines(card, lsp);
@@ -790,7 +797,14 @@ pub fn problems_view(card: CardId, lsp: &LspInspectorContext) -> Element<'static
             .into(),
         );
     }
-    let mut rows = Vec::with_capacity(1 + lsp.diagnostics.len().min(LSP_ROW_LIMIT + 1));
+    let mut rows = Vec::with_capacity(
+        1 + lsp
+            .attachment
+            .results
+            .diagnostics
+            .len()
+            .min(LSP_ROW_LIMIT + 1),
+    );
     if !status.is_empty() {
         rows.push(
             widget::column::with_children(status)
@@ -798,7 +812,7 @@ pub fn problems_view(card: CardId, lsp: &LspInspectorContext) -> Element<'static
                 .into(),
         );
     }
-    if let Some(section) = diagnostics_section(card, &lsp.diagnostics) {
+    if let Some(section) = diagnostics_section(card, &lsp.attachment.results.diagnostics) {
         rows.extend(section.facts.into_iter().map(fact_element));
     }
     section_scroll(rows)
@@ -1579,10 +1593,12 @@ mod tests {
 
     /// The section a Problems or Locations pane draws `title` from.
     fn lsp_section(card: CardId, lsp: &LspInspectorContext, title: &str) -> Section {
-        diagnostics_section(card, &lsp.diagnostics)
+        diagnostics_section(card, &lsp.attachment.results.diagnostics)
             .into_iter()
             .chain(
-                lsp.locations
+                lsp.attachment
+                    .results
+                    .locations
                     .as_ref()
                     .map(|(kind, locations)| locations_section(card, *kind, locations)),
             )
@@ -1616,11 +1632,14 @@ mod tests {
     #[test]
     fn the_worst_reported_severity_tones_the_problems_count() {
         let lsp = LspInspectorContext {
-            diagnostics: vec![
-                diagnostic(0, LspSeverity::Hint, "hint"),
-                diagnostic(1, LspSeverity::Warning, "warning"),
-                diagnostic(2, LspSeverity::Information, "info"),
-            ],
+            attachment: AttachmentState::with_results(crate::editor_assistance::Results {
+                diagnostics: vec![
+                    diagnostic(0, LspSeverity::Hint, "hint"),
+                    diagnostic(1, LspSeverity::Warning, "warning"),
+                    diagnostic(2, LspSeverity::Information, "info"),
+                ],
+                ..Default::default()
+            }),
             ..LspInspectorContext::default()
         };
         assert_eq!(worst_severity(&lsp), Some(LspSeverity::Warning));
@@ -1639,7 +1658,10 @@ mod tests {
             Some("κ".repeat(crate::lsp::DIAGNOSTIC_PREVIEW_BYTES)),
         );
         let lsp = LspInspectorContext {
-            diagnostics: vec![item.clone()],
+            attachment: AttachmentState::with_results(crate::editor_assistance::Results {
+                diagnostics: vec![item.clone()],
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let section = lsp_section(card, &lsp, "Diagnostics");
@@ -1664,10 +1686,13 @@ mod tests {
     fn an_activatable_fact_carries_exactly_its_own_action() {
         let card = CardId::new();
         let lsp = LspInspectorContext {
-            diagnostics: vec![
-                diagnostic(0, LspSeverity::Error, "first"),
-                diagnostic(1, LspSeverity::Warning, "second"),
-            ],
+            attachment: AttachmentState::with_results(crate::editor_assistance::Results {
+                diagnostics: vec![
+                    diagnostic(0, LspSeverity::Error, "first"),
+                    diagnostic(1, LspSeverity::Warning, "second"),
+                ],
+                ..Default::default()
+            }),
             ..LspInspectorContext::default()
         };
         let section = lsp_section(card, &lsp, "Diagnostics");
@@ -1767,7 +1792,7 @@ mod tests {
         assert!(problems_status_height(card, &lsp, 240.0).unwrap() > open);
         // Diagnostics scroll in a share of the panel.
         lsp.details_open = false;
-        lsp.diagnostics = vec![diagnostic(0, LspSeverity::Error, "e")];
+        lsp.attachment.results.diagnostics = vec![diagnostic(0, LspSeverity::Error, "e")];
         assert_eq!(problems_status_height(card, &lsp, WIDTH), None);
         let _view = problems_view(card, &lsp);
     }
@@ -1916,7 +1941,10 @@ mod tests {
         assert!(status_lines(card, &ready).is_empty());
         assert!(says_no_problems(&ready));
         assert!(!says_no_problems(&LspInspectorContext {
-            diagnostics: vec![diagnostic(0, LspSeverity::Hint, "h")],
+            attachment: AttachmentState::with_results(crate::editor_assistance::Results {
+                diagnostics: vec![diagnostic(0, LspSeverity::Hint, "h")],
+                ..Default::default()
+            }),
             ..ready.clone()
         }));
         // An unconfigured file type has no restart, line or empty state.
@@ -1948,15 +1976,18 @@ mod tests {
         let card = CardId::new();
         let total = LSP_ROW_LIMIT + 5;
         let lsp = LspInspectorContext {
-            diagnostics: (0..total)
-                .map(|line| {
-                    diagnostic(
-                        u32::try_from(line).unwrap(),
-                        LspSeverity::Error,
-                        &format!("problem {line}"),
-                    )
-                })
-                .collect(),
+            attachment: AttachmentState::with_results(crate::editor_assistance::Results {
+                diagnostics: (0..total)
+                    .map(|line| {
+                        diagnostic(
+                            u32::try_from(line).unwrap(),
+                            LspSeverity::Error,
+                            &format!("problem {line}"),
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
             ..LspInspectorContext::default()
         };
         let section = lsp_section(card, &lsp, "Diagnostics");
@@ -1976,10 +2007,13 @@ mod tests {
     fn diagnostics_read_in_file_order_and_carry_their_own_position() {
         let card = CardId::new();
         let lsp = LspInspectorContext {
-            diagnostics: vec![
-                diagnostic(9, LspSeverity::Warning, "later"),
-                diagnostic(2, LspSeverity::Error, "earlier"),
-            ],
+            attachment: AttachmentState::with_results(crate::editor_assistance::Results {
+                diagnostics: vec![
+                    diagnostic(9, LspSeverity::Warning, "later"),
+                    diagnostic(2, LspSeverity::Error, "earlier"),
+                ],
+                ..Default::default()
+            }),
             ..LspInspectorContext::default()
         };
         let section = lsp_section(card, &lsp, "Diagnostics");
@@ -2014,15 +2048,18 @@ mod tests {
     fn a_location_outside_the_worktree_states_a_reason_instead_of_a_jump() {
         let card = CardId::new();
         let lsp = LspInspectorContext {
-            locations: Some((
-                LocationKind::Definition,
-                vec![location(
-                    LspTarget::External {
-                        path: PathBuf::from("/usr/lib/std.rs"),
-                    },
-                    LspCoordinates::Scalar,
-                )],
-            )),
+            attachment: AttachmentState::with_results(crate::editor_assistance::Results {
+                locations: Some((
+                    LocationKind::Definition,
+                    vec![location(
+                        LspTarget::External {
+                            path: PathBuf::from("/usr/lib/std.rs"),
+                        },
+                        LspCoordinates::Scalar,
+                    )],
+                )),
+                ..Default::default()
+            }),
             ..LspInspectorContext::default()
         };
         let section = lsp_section(card, &lsp, "Definition");
@@ -2037,29 +2074,32 @@ mod tests {
     fn an_unconverted_location_offers_its_line_without_claiming_a_column() {
         let card = CardId::new();
         let lsp = LspInspectorContext {
-            locations: Some((
-                LocationKind::References,
-                vec![
-                    location(
-                        LspTarget::Workspace {
-                            path: PathBuf::from("/repo/src/lib.rs"),
-                        },
-                        LspCoordinates::Utf16,
-                    ),
-                    location(
-                        LspTarget::Workspace {
-                            path: PathBuf::from("/repo/src/main.rs"),
-                        },
-                        LspCoordinates::Scalar,
-                    ),
-                    location(
-                        LspTarget::Uri {
-                            uri: "jdt://contents".into(),
-                        },
-                        LspCoordinates::Scalar,
-                    ),
-                ],
-            )),
+            attachment: AttachmentState::with_results(crate::editor_assistance::Results {
+                locations: Some((
+                    LocationKind::References,
+                    vec![
+                        location(
+                            LspTarget::Workspace {
+                                path: PathBuf::from("/repo/src/lib.rs"),
+                            },
+                            LspCoordinates::Utf16,
+                        ),
+                        location(
+                            LspTarget::Workspace {
+                                path: PathBuf::from("/repo/src/main.rs"),
+                            },
+                            LspCoordinates::Scalar,
+                        ),
+                        location(
+                            LspTarget::Uri {
+                                uri: "jdt://contents".into(),
+                            },
+                            LspCoordinates::Scalar,
+                        ),
+                    ],
+                )),
+                ..Default::default()
+            }),
             ..LspInspectorContext::default()
         };
         let section = lsp_section(card, &lsp, "References");
@@ -2113,19 +2153,22 @@ mod tests {
         let card = CardId::new();
         let extra = 3;
         let lsp = LspInspectorContext {
-            locations: Some((
-                LocationKind::References,
-                (0..LSP_ROW_LIMIT + extra)
-                    .map(|index| {
-                        location(
-                            LspTarget::Workspace {
-                                path: PathBuf::from(format!("/repo/src/{index}.rs")),
-                            },
-                            LspCoordinates::Scalar,
-                        )
-                    })
-                    .collect(),
-            )),
+            attachment: AttachmentState::with_results(crate::editor_assistance::Results {
+                locations: Some((
+                    LocationKind::References,
+                    (0..LSP_ROW_LIMIT + extra)
+                        .map(|index| {
+                            location(
+                                LspTarget::Workspace {
+                                    path: PathBuf::from(format!("/repo/src/{index}.rs")),
+                                },
+                                LspCoordinates::Scalar,
+                            )
+                        })
+                        .collect(),
+                )),
+                ..Default::default()
+            }),
             ..LspInspectorContext::default()
         };
         let section = lsp_section(card, &lsp, "References");

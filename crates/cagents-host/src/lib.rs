@@ -10,6 +10,7 @@
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 use cagents::*;
+use cagents_git_watch as git_watch;
 
 /// The shared library's terminal module with the terminal host's worker.
 pub use cagents_terminal_host::terminal;

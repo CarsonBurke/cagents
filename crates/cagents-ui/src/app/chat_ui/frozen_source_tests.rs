@@ -130,9 +130,11 @@ fn in_place_resume_keeps_one_frozen_projection_without_old_source_owners() {
                     );
                 }
                 let state = app.chat_runtime_mut(target).unwrap();
-                state.history = vec!["inactive recall body".repeat(4096)];
-                state.history_images = vec![vec![Attachment::file("inactive-history-image.png")]];
-                state.history_cursor = None;
+                state.history = Default::default();
+                state.remember_with_attachments(
+                    "inactive recall body".repeat(4096),
+                    vec![Attachment::file("inactive-history-image.png")],
+                );
                 // Exercise repeated hiding even when presentation caches are
                 // already empty; logical-only owners must be released too.
                 for _ in 0..3 {
@@ -146,8 +148,7 @@ fn in_place_resume_keeps_one_frozen_projection_without_old_source_owners() {
                     assert!(state.child_cache.is_empty());
                     assert!(state.selection_document.borrow().is_empty());
                     assert!(state.failure_ui.incidents.is_empty());
-                    assert!(state.history.is_empty());
-                    assert!(state.history_images.is_empty());
+                    assert!(state.history.entries().is_empty());
                     assert_eq!(state.snapshot.items, frozen.items);
                     assert_eq!(state.snapshot.error, frozen.error);
                     assert_eq!(format!("{:?}", state.source_clock), clock);
@@ -270,8 +271,11 @@ fn a_frozen_window_preserves_active_recall_until_the_draft_is_restored() {
     drop(app.start_chat(card, session, chat::Intent::Resume, None, false));
     let state = app.chat_runtime_mut(target).unwrap();
     state.set_visible(false).unwrap();
-    assert_eq!(state.history, ["Previously accepted prompt"]);
-    assert_eq!(state.history_images.len(), 1);
+    assert_eq!(state.history.texts(), ["Previously accepted prompt"]);
+    assert_eq!(
+        state.history.entries()[0].attachments,
+        [Attachment::file("recalled-note.txt")],
+    );
     state.set_visible(true).unwrap();
     state.recall(false);
     assert_eq!(state.composer.text(), DRAFT);
@@ -279,8 +283,7 @@ fn a_frozen_window_preserves_active_recall_until_the_draft_is_restored() {
     state.set_visible(false).unwrap();
     assert!(state.warm_stamp().is_some());
     state.cool();
-    assert!(state.history.is_empty());
-    assert!(state.history_images.is_empty());
+    assert!(state.history.entries().is_empty());
 }
 
 /// Apply the real app budget after each newer hide, as channel switches do.
@@ -365,8 +368,11 @@ fn the_warm_budget_cools_frozen_resume_rendering_without_losing_the_source() {
             drop(app.start_chat(card, session, chat::Intent::Resume, None, false));
             let attempt = tests::chat_runtime_attempt(&app, card);
             let state = app.chat_runtime_mut(target).unwrap();
-            state.history = vec!["inactive recall".repeat(4096)];
-            state.history_images = vec![vec![Attachment::file("old-history-image.png")]];
+            state.history = Default::default();
+            state.remember_with_attachments(
+                "inactive recall".repeat(4096),
+                vec![Attachment::file("old-history-image.png")],
+            );
             // Hide the workspace as a covering surface does.
             app.set_workspace_surfaces_visible(false);
             let state = app.chat_runtime_mut(target).unwrap();
@@ -404,8 +410,7 @@ fn the_warm_budget_cools_frozen_resume_rendering_without_losing_the_source() {
             assert!(state.child_cache.is_empty());
             assert!(state.selection_document.borrow().is_empty());
             assert!(state.failure_ui.incidents.is_empty());
-            assert!(state.history.is_empty());
-            assert!(state.history_images.is_empty());
+            assert!(state.history.entries().is_empty());
             assert_frozen_window(state, &frozen, &clock, &old);
 
             tests::answer_start(

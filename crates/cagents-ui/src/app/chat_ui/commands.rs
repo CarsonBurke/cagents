@@ -1286,7 +1286,7 @@ mod tests {
                 let card = live_chat(&mut app, Some(KNOWN_THREAD));
                 let target = sending(&mut app, card, "outgoing message");
                 let runtime = app.chat_runtime_mut(target).unwrap();
-                runtime.history = vec!["earlier prompt".into()];
+                runtime.history.seed_texts(&["earlier prompt"]);
                 runtime.replace_draft(text_editor::Content::with_text("newer unsent draft"));
                 if echoed {
                     let mut snapshot = (*runtime.snapshot).clone();
@@ -1335,13 +1335,13 @@ mod tests {
             let card = live_chat(&mut app, Some(KNOWN_THREAD));
             let target = sending(&mut app, card, "earlier prompt");
             let runtime = app.chat_runtime_mut(target).unwrap();
-            runtime.history = vec!["earlier prompt".into()];
+            runtime.history.seed_texts(&["earlier prompt"]);
             runtime.replace_draft(text_editor::Content::with_text("newer unsent draft"));
             drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
             settle(&mut app, card, Ok(()));
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.unsent_text(), "newer unsent draft");
-            assert_eq!(runtime.history, ["earlier prompt"]);
+            assert_eq!(runtime.history.texts(), ["earlier prompt"]);
             drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
             assert_eq!(
                 chat_runtime(&app, card).composer.text(),
@@ -1376,7 +1376,7 @@ mod tests {
                         image.reference.as_ref().unwrap().token()
                     );
                     let runtime = app.chat_runtime_mut(target).unwrap();
-                    runtime.history = vec!["earlier prompt".into()];
+                    runtime.history.seed_texts(&["earlier prompt"]);
                     runtime.replace_draft(text_editor::Content::with_text(&draft));
                     runtime.replace_attachments(vec![image.clone()]);
                     let cursor = runtime.composer.cursor();
@@ -1420,35 +1420,28 @@ mod tests {
             let target = chat_runtime(app, card).target;
             let runtime = app.chat_runtime_mut(target).unwrap();
             runtime.show(true);
-            runtime.history = vec!["earlier prompt".into()];
+            runtime.history.seed_texts(&["earlier prompt"]);
             runtime.replace_draft(text_editor::Content::with_text(draft));
             runtime.replace_attachments(attachments);
             drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
             let runtime = chat_runtime(app, card);
             assert_eq!(runtime.composer.text(), "earlier prompt");
             assert_eq!(runtime.unsent_text(), draft);
-            assert_eq!(runtime.history_cursor, Some(0));
-            assert!(runtime.history_stash.is_some());
+            assert_eq!(runtime.history.index(), Some(0));
             target
         }
 
         fn assert_restored_draft(runtime: &Runtime, draft: &str, attachments: &[Attachment]) {
             assert_eq!(runtime.attachments.as_slice(), attachments);
             assert_eq!(runtime.composer.text(), draft);
-            assert!(runtime.history_cursor.is_none());
-            assert!(runtime.history_stash.is_none());
+            assert!(!runtime.history.is_browsing());
         }
 
         fn send_recalled_prompt(draft: &str, attachments: Vec<Attachment>) {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card = live_chat(&mut app, Some(KNOWN_THREAD));
             let target = recall_prompt(&mut app, card, draft, attachments.clone());
-            let cursor = chat_runtime(&app, card)
-                .history_stash
-                .as_ref()
-                .unwrap()
-                .composer
-                .cursor();
+            let cursor = chat_runtime(&app, card).unsent_composer().cursor();
 
             drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
             let runtime = chat_runtime(&app, card);
@@ -1466,12 +1459,12 @@ mod tests {
             settle(&mut app, card, Ok(()));
             let runtime = chat_runtime(&app, card);
             assert_restored_draft(runtime, draft, &attachments);
-            assert_eq!(runtime.history, ["earlier prompt"]);
+            assert_eq!(runtime.history.texts(), ["earlier prompt"]);
             assert_eq!(app.persistent_workspace().chat_drafts[&card], draft);
 
             drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
             assert_eq!(chat_runtime(&app, card).composer.text(), "earlier prompt");
-            assert_eq!(chat_runtime(&app, card).history_cursor, Some(0));
+            assert_eq!(chat_runtime(&app, card).history.index(), Some(0));
             drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
             let runtime = chat_runtime(&app, card);
             assert_restored_draft(runtime, draft, &attachments);
@@ -1542,7 +1535,7 @@ mod tests {
                 "earlier prompt\ndraft before recall"
             );
             assert_eq!(runtime.attachments, [file]);
-            assert!(runtime.history_cursor.is_none());
+            assert!(!runtime.history.is_browsing());
             assert_eq!(runtime.error.as_deref(), Some("Codex is not answering"));
         }
 
@@ -1561,8 +1554,8 @@ mod tests {
                 );
                 let recalled = Attachment::file("/tmp/recalled.rs");
                 let runtime = app.chat_runtime_mut(target).unwrap();
-                runtime.history = vec!["earlier prompt".into()];
-                runtime.history_images = vec![vec![recalled.clone()]];
+                runtime.history = Default::default();
+                runtime.remember_with_attachments("earlier prompt".into(), vec![recalled.clone()]);
                 runtime.replace_draft(text_editor::Content::with_text(&draft));
                 runtime.replace_attachments(vec![image.clone()]);
                 drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
@@ -1575,7 +1568,7 @@ mod tests {
                     format!("outgoing message\n{draft}")
                 );
                 assert_eq!(runtime.attachments, [image.clone()]);
-                assert!(runtime.history_cursor.is_none());
+                assert!(!runtime.history.is_browsing());
             });
         }
 
@@ -1610,12 +1603,12 @@ mod tests {
             let runtime = chat_runtime(&app, card);
             assert_restored_draft(runtime, draft, &[]);
             assert!(runtime.followups.is_empty());
-            assert_eq!(runtime.history, ["earlier prompt"]);
+            assert_eq!(runtime.history.texts(), ["earlier prompt"]);
             assert_eq!(app.persistent_workspace().chat_drafts[&card], draft);
 
             drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
             assert_eq!(chat_runtime(&app, card).composer.text(), "earlier prompt");
-            assert_eq!(chat_runtime(&app, card).history_cursor, Some(0));
+            assert_eq!(chat_runtime(&app, card).history.index(), Some(0));
             drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
             let runtime = chat_runtime(&app, card);
             assert_restored_draft(runtime, draft, &[]);

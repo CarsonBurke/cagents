@@ -12,6 +12,7 @@ pub(super) type ToolIdentities = HashMap<(u64, usize), String>;
 pub(super) struct Index {
     pub chain: Vec<(u64, u64, usize)>,
     pub result_calls: ResultCalls,
+    pub unavailable_results: HashMap<u64, HashSet<usize>>,
     pub tool_identities: ToolIdentities,
     pub ambiguous: HashSet<String>,
 }
@@ -113,6 +114,49 @@ impl<'a> Parents<'a> {
             self.resolved.insert(index, resolved);
         }
         resolved
+    }
+
+    /// Only recorded UUID links can settle a call. The approximate position
+    /// of a history gap carries no evidence of its tool's branch.
+    fn call_for_oversized_result(&self, result: &Skipped) -> Option<(u64, usize)> {
+        let tool = result.oversized_tool_result.as_deref()?;
+        let mut parent = result.parent.as_ref()?.as_deref()?;
+        let mut before = result.at;
+        loop {
+            if let Some(node) = self.nodes.get(parent) {
+                if !node.main || node.first_order >= before {
+                    return None;
+                }
+                if let Some((_, block, _)) = node
+                    .tool_refs
+                    .iter()
+                    .rev()
+                    .find(|(id, _, result)| !*result && id == tool)
+                {
+                    return Some((node.range.0, *block));
+                }
+                before = node.first_order;
+                parent = node
+                    .original_parent()
+                    .or_else(|| node.compaction.as_ref()?.logical_parent.as_deref())?;
+            } else {
+                let skipped = &self.skipped[*self.by_uuid.get(parent)?];
+                if skipped.sidechain || skipped.team || skipped.at >= before {
+                    return None;
+                }
+                before = skipped.at;
+                parent = skipped
+                    .parent
+                    .as_ref()
+                    .and_then(Option::as_deref)
+                    .or_else(|| {
+                        skipped
+                            .compaction()
+                            .then_some(skipped.logical_parent.as_deref())
+                            .flatten()
+                    })?;
+            }
+        }
     }
 }
 
@@ -216,7 +260,6 @@ pub(super) fn index<'a>(
                         undo.push((id.as_str(), calls.insert(id.as_str(), call)));
                     }
                 }
-
                 visits.push(Visit::Leave(checkpoint));
                 visits.extend(children[index].iter().rev().copied().map(Visit::Enter));
             }
@@ -267,9 +310,22 @@ pub(super) fn index<'a>(
         }
         index += 1;
     }
+    let mut unavailable_results = HashMap::<u64, HashSet<usize>>::new();
+    for (index, record) in parents.skipped.iter().enumerate() {
+        if record
+            .uuid
+            .as_ref()
+            .and_then(|uuid| parents.by_uuid.get(uuid.as_str()))
+            == Some(&index)
+            && let Some((offset, block)) = parents.call_for_oversized_result(record)
+        {
+            unavailable_results.entry(offset).or_default().insert(block);
+        }
+    }
     Ok(Index {
         chain: visible.into_iter().map(|node| node.range).collect(),
         result_calls,
+        unavailable_results,
         tool_identities,
         ambiguous: counts
             .into_iter()

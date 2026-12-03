@@ -269,12 +269,12 @@ impl RuntimePaths {
 
 /// Serializes recovery discovery through confirmed attachment across all UIs.
 /// The file is never unlinked; only its owning guard releases the flock.
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub struct RecoveryLease {
     lock: File,
 }
 
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 impl RecoveryLease {
     pub fn acquire(socket: &Path, timeout: std::time::Duration) -> Result<Self, PlatformError> {
         let directory_path = socket.parent().ok_or_else(|| {
@@ -337,7 +337,7 @@ impl RecoveryLease {
     }
 }
 
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 impl Drop for RecoveryLease {
     fn drop(&mut self) {
         // A concurrently spawned child can inherit this open-file description

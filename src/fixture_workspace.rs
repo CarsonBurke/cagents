@@ -240,25 +240,23 @@ const FIXTURE_HOMES: [&str; 7] = [
 ];
 
 /// What else the app's own environment may carry that reaches the person's
-/// accounts or desktop: forge tokens, the SSH agent, askpass helpers, the
-/// display and the session bus.
-const PERSONAL: [&str; 11] = [
+/// accounts or desktop: forge tokens, the SSH agent, askpass helpers and the
+/// session bus, beside the graphical session's display, desktop and agent
+/// variables ([`crate::instance::GRAPHICAL_SESSION_VARIABLES`]).
+const PERSONAL: [&str; 8] = [
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "GH_ENTERPRISE_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
-    "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",
     "SSH_ASKPASS",
     "GIT_ASKPASS",
-    "DISPLAY",
-    "WAYLAND_DISPLAY",
     "DBUS_SESSION_BUS_ADDRESS",
 ];
 
 /// What a seeded launch removes from the environments the app layers under
 /// it: the credentials a provider would prefer over its (fixture) login, and
-/// [`PERSONAL`].
+/// [`PERSONAL`] and the graphical session's.
 fn unset_personal() -> std::collections::BTreeSet<String> {
     [
         crate::agent::Provider::Claude,
@@ -267,6 +265,7 @@ fn unset_personal() -> std::collections::BTreeSet<String> {
     .into_iter()
     .flat_map(crate::account::credential_overrides)
     .chain(PERSONAL.iter())
+    .chain(crate::instance::GRAPHICAL_SESSION_VARIABLES.iter())
     .map(|variable| (*variable).to_owned())
     .collect()
 }

@@ -15,9 +15,8 @@ use cagents::{
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     editor::language::DocumentLanguage,
-    lsp::{
-        LspDiagnostic, LspDocumentId, LspEvent, LspManager, LspPosition, LspRequestId, LspStatus,
-    },
+    editor_assistance::{self, AttachmentState, DocumentUpdate, OpenDocument, RoutedEvent},
+    lsp::{LspDocumentId, LspEvent, LspManager, LspPosition, LspStatus},
     pull_request_review::{self, ReviewSource},
     repository_widget::{
         self, ClipboardOp, CompletionTarget, EditorAction, EditorEdit, HunkStaging, LspIntent,
@@ -186,14 +185,7 @@ struct Tab {
     next_open: u64,
     files_loaded: bool,
     git: bool,
-    diagnostics: Vec<LspDiagnostic>,
-    /// The manager version these diagnostics currently describe. Exact local
-    /// edits rebase the standing set to the manager's new version; publishes
-    /// replace it only when their version still matches that manager state.
-    diagnostics_version: Option<i32>,
-    completions: Vec<CompletionTarget>,
-    completion_request: Option<(LspRequestId, LspPosition)>,
-    completion_intent: u64,
+    attachment: AttachmentState,
     hover: Option<String>,
     lsp_error: Option<String>,
     mutation: Option<MutationKind>,
@@ -206,11 +198,16 @@ struct Tab {
 }
 
 impl Tab {
-    /// The diagnostics list and native editor marks/navigation share one set.
-    fn set_diagnostics(&mut self, items: Vec<LspDiagnostic>, version: Option<i32>) {
-        self.runtime.set_editor_diagnostics(items.clone());
-        self.diagnostics = items;
-        self.diagnostics_version = version;
+    #[cfg(test)]
+    fn set_lsp_document(&mut self, document: Option<LspDocumentId>) {
+        self.attachment.document = document;
+        self.runtime.set_lsp_document(document);
+    }
+
+    /// Share the standing diagnostics with native editor marks and navigation.
+    fn refresh_editor_diagnostics(&mut self) {
+        self.runtime
+            .set_editor_diagnostics(self.attachment.results.diagnostics.clone());
     }
 }
 
@@ -1736,11 +1733,7 @@ impl Editor {
             next_open: 1,
             files_loaded: false,
             git,
-            diagnostics: Vec::new(),
-            diagnostics_version: None,
-            completions: Vec::new(),
-            completion_request: None,
-            completion_intent: 0,
+            attachment: AttachmentState::default(),
             hover: None,
             lsp_error: None,
             mutation,
@@ -2164,17 +2157,60 @@ impl Editor {
         cosmic::task::future(async move { Message::Lsp(generation, events.recv().await.ok()) })
     }
 
+    fn apply_lsp_event(&mut self, event: LspEvent) {
+        let document = event.document();
+        let Some(id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.attachment.document == Some(document))
+            .map(|tab| tab.id)
+        else {
+            return;
+        };
+        self.reconcile_completion_intent(id);
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        let update = tab
+            .attachment
+            .apply_event(&self.lsp, event, || tab.runtime.cursor_position());
+        match update {
+            Some(DocumentUpdate::Diagnostics) => tab.refresh_editor_diagnostics(),
+            Some(DocumentUpdate::Completions(items)) => {
+                tab.runtime.set_editor_completion_list(items);
+                tab.attachment.results.completions = tab.runtime.editor_completion_targets(tab.id);
+            }
+            Some(DocumentUpdate::Other(event)) => match event {
+                LspEvent::Hover { markdown, .. } => tab.hover = markdown,
+                LspEvent::Status { status, .. } => {
+                    if let Some(error) = language_server_failure(status) {
+                        tab.lsp_error = Some(error);
+                    }
+                }
+                LspEvent::RequestFailed { error, .. }
+                    if !matches!(error, cagents_ui_kit::lsp::LspError::Cancelled) =>
+                {
+                    tab.lsp_error = Some(error.to_string())
+                }
+                LspEvent::DocumentDesynced { error, .. } => {
+                    tab.attachment.results.completions.clear();
+                    tab.hover = None;
+                    tab.attachment.clear_diagnostics();
+                    tab.refresh_editor_diagnostics();
+                    tab.lsp_error = Some(error.to_string());
+                }
+                _ => {}
+            },
+            None => {}
+        }
+    }
+
     fn reconcile_completion_intent(&mut self, id: CardId) {
         let pending = self.tab_mut(id).and_then(|tab| {
             let intent = tab.runtime.editor_completion_intent();
-            if tab.completion_intent == intent {
-                return None;
-            }
-            tab.completion_intent = intent;
-            tab.completions.clear();
-            tab.completion_request.take()
+            tab.attachment.reconcile_completion_intent(intent)
         });
-        if let Some((request, _)) = pending {
+        if let Some(request) = pending {
             self.lsp.cancel(request);
         }
     }
@@ -2184,8 +2220,7 @@ impl Editor {
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
-        let intents = tab.runtime.take_lsp_intents();
-        let edits = tab.runtime.take_lsp_edits();
+        let (intents, edits) = editor_assistance::take_updates(&mut tab.runtime);
         let autosave = repository_task(tab.runtime.auto_save_task(id));
         let working_diff = repository_task(tab.runtime.working_diff_task(id));
         for intent in intents {
@@ -2205,27 +2240,18 @@ impl Editor {
                     if let Some(language) = self.lsp.language_for(&absolute_path) {
                         let doc = LspDocumentId(self.next_document);
                         self.next_document += 1;
-                        let status = match text {
-                            repository_widget::LspChangeText::Text(text) => self.lsp.open(
-                                doc,
-                                &absolute_path,
-                                &worktree,
-                                language,
-                                version,
-                                &text,
-                            ),
-                            repository_widget::LspChangeText::Snapshot(source) => {
-                                self.lsp.open_snapshot(
-                                    doc,
-                                    &absolute_path,
-                                    &worktree,
+                        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                            let status = tab.attachment.open_document(
+                                &mut self.lsp,
+                                OpenDocument {
+                                    id: doc,
+                                    path: &absolute_path,
+                                    worktree: &worktree,
                                     language,
                                     version,
-                                    source,
-                                )
-                            }
-                        };
-                        if let Some(tab) = self.tab_mut(id) {
+                                    text: &text,
+                                },
+                            );
                             tab.runtime.set_lsp_document(Some(doc));
                             if let Some(error) = language_server_failure(status) {
                                 tab.lsp_error = Some(error);
@@ -2234,49 +2260,20 @@ impl Editor {
                     }
                 }
                 LspIntent::Change { version, text } => {
-                    let previous_version = self
-                        .tab(id)
-                        .and_then(|tab| tab.runtime.lsp_document())
-                        .and_then(|doc| self.lsp.document_version(doc));
-                    if let Some(doc) = self.tab(id).and_then(|tab| tab.runtime.lsp_document()) {
-                        match text {
-                            cagents_ui_kit::repository_widget::LspChangeText::Text(text) => {
-                                self.lsp.change(doc, version, &edits, &text)
-                            }
-                            cagents_ui_kit::repository_widget::LspChangeText::Snapshot(source) => {
-                                self.lsp.change_snapshot(doc, version, &edits, source)
-                            }
-                        }
-                    }
-                    let synchronized_version = self
-                        .tab(id)
-                        .and_then(|tab| tab.runtime.lsp_document())
-                        .and_then(|doc| self.lsp.document_version(doc));
-                    let pending = if let Some(tab) = self.tab_mut(id) {
-                        tab.completions.clear();
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
                         tab.hover = None;
-                        if !edits.is_empty()
-                            && previous_version.is_some()
-                            && tab.diagnostics_version == previous_version
-                        {
-                            cagents_ui_kit::lsp::shift_diagnostics(&mut tab.diagnostics, &edits);
-                            tab.set_diagnostics(tab.diagnostics.clone(), synchronized_version);
-                        } else {
-                            // Unknown ranges cannot preserve either current diagnostics
-                            // or the native marks used by F8 navigation.
-                            tab.set_diagnostics(Vec::new(), None);
+                        let pending =
+                            tab.attachment
+                                .synchronize_change(&mut self.lsp, version, &edits, text);
+                        tab.refresh_editor_diagnostics();
+                        if let Some(request) = pending {
+                            self.lsp.cancel(request);
                         }
-                        tab.completion_request.take()
-                    } else {
-                        None
-                    };
-                    if let Some((request, _)) = pending {
-                        self.lsp.cancel(request);
                     }
                 }
                 LspIntent::Save { text } => {
-                    if let Some(doc) = self.tab(id).and_then(|tab| tab.runtime.lsp_document()) {
-                        self.lsp.save(doc, &text);
+                    if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) {
+                        tab.attachment.save_document(&mut self.lsp, &text);
                     }
                 }
                 LspIntent::Close => self.close_document(id),
@@ -2286,14 +2283,11 @@ impl Editor {
     }
 
     fn close_document(&mut self, id: CardId) {
-        if let Some(doc) = self.tab(id).and_then(|tab| tab.runtime.lsp_document()) {
-            self.lsp.close(doc);
-        }
-        if let Some(tab) = self.tab_mut(id) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.attachment.close_document(&mut self.lsp);
             tab.runtime.set_lsp_document(None);
-            tab.set_diagnostics(Vec::new(), None);
-            tab.completions.clear();
-            tab.completion_request = None;
+            tab.attachment.invalidate_answers();
+            tab.refresh_editor_diagnostics();
             tab.hover = None;
         }
     }
@@ -2308,15 +2302,11 @@ impl Editor {
         let Some(tab) = self.tab(id) else {
             return false;
         };
-        match (
-            tab.diagnostics_version,
-            tab.runtime
-                .lsp_document()
-                .and_then(|doc| self.lsp.document_version(doc)),
-        ) {
-            (Some(published), Some(current)) => published == current,
-            _ => false,
-        }
+        let document_version = tab
+            .attachment
+            .document
+            .and_then(|doc| self.lsp.document_version(doc));
+        tab.attachment.diagnostics_are_current(document_version)
     }
 
     /// The control a close prompt for `id` focuses, or nothing when the tab
@@ -5005,89 +4995,24 @@ impl Application for Editor {
                     if generation != self.lsp.generation() {
                         return Task::none();
                     }
-                    if let Some(event) = event {
-                        if !self.lsp.event_is_current(&event) {
-                            return self.lsp_next();
-                        }
-                        if let LspEvent::RootDiscovered { doc, ticket, root } = event {
-                            if let Some(status) = self.lsp.finish_discovery(doc, ticket, root)
-                                && let Some(error) = language_server_failure(status)
+                    let Some(event) = event else {
+                        return Task::none();
+                    };
+                    match editor_assistance::route_event(&mut self.lsp, event) {
+                        Some(RoutedEvent::Discovery { document, status }) => {
+                            if let Some(error) = language_server_failure(status)
                                 && let Some(tab) = self
                                     .tabs
                                     .iter_mut()
-                                    .find(|tab| tab.runtime.lsp_document() == Some(doc))
+                                    .find(|tab| tab.attachment.document == Some(document))
                             {
                                 tab.lsp_error = Some(error);
                             }
-                            return self.lsp_next();
                         }
-                        let doc = match &event {
-                            LspEvent::RootDiscovered { doc, .. }
-                            | LspEvent::Resources { doc }
-                            | LspEvent::Diagnostics { doc, .. }
-                            | LspEvent::Completion { doc, .. }
-                            | LspEvent::Hover { doc, .. }
-                            | LspEvent::Locations { doc, .. }
-                            | LspEvent::Status { doc, .. }
-                            | LspEvent::Progress { doc, .. }
-                            | LspEvent::RequestFailed { doc, .. }
-                            | LspEvent::DocumentDesynced { doc, .. } => *doc,
-                        };
-                        let current_version = self.lsp.document_version(doc);
-                        if let Some(id) = self
-                            .tabs
-                            .iter()
-                            .find(|tab| tab.runtime.lsp_document() == Some(doc))
-                            .map(|tab| tab.id)
-                        {
-                            self.reconcile_completion_intent(id);
-                        }
-                        if let Some(tab) = self
-                            .tabs
-                            .iter_mut()
-                            .find(|tab| tab.runtime.lsp_document() == Some(doc))
-                        {
-                            match event {
-                                LspEvent::Diagnostics { items, version, .. }
-                                    if current_version == Some(version) =>
-                                {
-                                    tab.set_diagnostics(items, Some(version));
-                                }
-                                LspEvent::Completion { request, items, .. } => {
-                                    if tab.completion_request.is_some_and(|(expected, at)| {
-                                        request == expected
-                                            && tab.runtime.cursor_position() == Some(at)
-                                    }) {
-                                        tab.completion_request = None;
-                                        tab.runtime.set_editor_completion_list(items);
-                                        tab.completions =
-                                            tab.runtime.editor_completion_targets(tab.id);
-                                    }
-                                }
-                                LspEvent::Hover { markdown, .. } => tab.hover = markdown,
-                                LspEvent::Status { status, .. } => {
-                                    if let Some(error) = language_server_failure(status) {
-                                        tab.lsp_error = Some(error);
-                                    }
-                                }
-                                LspEvent::RequestFailed { error, .. }
-                                    if !matches!(error, cagents_ui_kit::lsp::LspError::Cancelled) =>
-                                {
-                                    tab.lsp_error = Some(error.to_string())
-                                }
-                                LspEvent::DocumentDesynced { error, .. } => {
-                                    tab.completions.clear();
-                                    tab.hover = None;
-                                    tab.set_diagnostics(Vec::new(), None);
-                                    tab.lsp_error = Some(error.to_string());
-                                }
-                                _ => {}
-                            }
-                        }
-                        self.lsp_next()
-                    } else {
-                        Task::none()
+                        Some(RoutedEvent::Document(event)) => self.apply_lsp_event(event),
+                        None => {}
                     }
+                    self.lsp_next()
                 }
                 Message::Complete | Message::Hover => {
                     if self.modal_open() {
@@ -5096,7 +5021,7 @@ impl Application for Editor {
                     let target = self.current().and_then(|tab| {
                         Some((
                             tab.id,
-                            tab.runtime.lsp_document()?,
+                            tab.attachment.document?,
                             tab.runtime.cursor_position()?,
                         ))
                     });
@@ -5105,7 +5030,7 @@ impl Application for Editor {
                         if matches!(message, Message::Complete) {
                             let request = self.lsp.request_completion(doc, at);
                             if let Some(tab) = self.tab_mut(id) {
-                                tab.completion_request = Some((request, at));
+                                tab.attachment.completion_requested(request, at);
                             }
                         } else {
                             self.lsp.request_hover(doc, at);
@@ -5118,10 +5043,10 @@ impl Application for Editor {
                         return Task::none();
                     }
                     if let Some(tab) = self.tab_mut(id)
-                        && tab.completions.get(index) == Some(&target)
+                        && tab.attachment.results.completions.get(index) == Some(&target)
                         && tab.runtime.apply_completion_target(id, &target)
                     {
-                        tab.completions.clear();
+                        tab.attachment.results.completions.clear();
                         let focus = tab.runtime.focus_editor(id).map(cosmic::Action::App);
                         return Task::batch([self.drain(id), focus]);
                     }
@@ -5343,7 +5268,7 @@ impl Application for Editor {
                         .map(move |action| Message::PullRequestReview(tab.id, action)),
                 );
             }
-            if tab.runtime.lsp_document().is_some() {
+            if tab.attachment.document.is_some() {
                 toolbar_controls.push(toolbar_actions(vec![
                     // Completion is a fixed chord; see `is_completion_chord`.
                     icon_button(Icon::InsertText, "Complete")
@@ -5386,9 +5311,12 @@ impl Application for Editor {
                 )
                 .map(Message::Repository),
             );
-            if !tab.completions.is_empty() || !tab.diagnostics.is_empty() || tab.hover.is_some() {
+            if !tab.attachment.results.completions.is_empty()
+                || !tab.attachment.results.diagnostics.is_empty()
+                || tab.hover.is_some()
+            {
                 let mut results = Vec::new();
-                for index in 0..tab.completions.len() {
+                for index in 0..tab.attachment.results.completions.len() {
                     if let Some(row) = completion_row(tab, index) {
                         results.push(row);
                     }
@@ -5397,7 +5325,7 @@ impl Application for Editor {
                     results.push(widget::text::body(hover).into());
                 }
                 let presented = cagents_ui_kit::inspector::diagnostic_rows(
-                    &tab.diagnostics,
+                    &tab.attachment.results.diagnostics,
                     cagents_ui_kit::inspector::LSP_ROW_LIMIT,
                 );
                 let stale = !presented.rows.is_empty() && !self.diagnostics_are_current(tab.id);
@@ -6066,7 +5994,7 @@ impl Editor {
 }
 
 fn completion_row(tab: &Tab, index: usize) -> Option<Element<'_, Message>> {
-    let target = tab.completions.get(index)?;
+    let target = tab.attachment.results.completions.get(index)?;
     let row = widget::button::text(&target.item().label).on_press(Message::Completion(
         tab.id,
         index,
@@ -6082,7 +6010,10 @@ fn completion_row(tab: &Tab, index: usize) -> Option<Element<'_, Message>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cagents_ui_kit::repository_widget::AsyncIdentity;
+    use cagents_ui_kit::{
+        lsp::{LspDiagnostic, LspRequestId},
+        repository_widget::AsyncIdentity,
+    };
 
     // Kept byte-identical to the separately pinned native Find fixture by its
     // offline preflight. This is tracked test data, never an external include.
@@ -6193,12 +6124,12 @@ mod tests {
             };
             let install = |app: &mut Editor, item| {
                 let tab = app.tab_mut(id).unwrap();
-                tab.runtime.set_lsp_document(Some(LspDocumentId(41)));
+                tab.set_lsp_document(Some(LspDocumentId(41)));
                 tab.runtime.set_editor_completion_list(vec![item]);
-                tab.completions = tab.runtime.editor_completion_targets(id);
+                tab.attachment.results.completions = tab.runtime.editor_completion_targets(id);
             };
             install(&mut app, item.clone());
-            let held = app.tab(id).unwrap().completions[0].clone();
+            let held = app.tab(id).unwrap().attachment.results.completions[0].clone();
             let row = completion_row(app.tab(id).unwrap(), 0).unwrap();
             let mut tree = Tree::new(row.as_widget());
             drop(row);
@@ -6260,7 +6191,14 @@ mod tests {
                     "old\n"
                 })
             );
-            assert!(app.tab(id).unwrap().completions.is_empty());
+            assert!(
+                app.tab(id)
+                    .unwrap()
+                    .attachment
+                    .results
+                    .completions
+                    .is_empty()
+            );
         }
     }
 
@@ -7991,7 +7929,11 @@ mod tests {
 
     fn request_completion_for_find(app: &mut Editor, card: CardId) -> (LspRequestId, LspPosition) {
         drop(app.update(Message::Complete));
-        app.tab(card).unwrap().completion_request.unwrap()
+        app.tab(card)
+            .unwrap()
+            .attachment
+            .completion_request()
+            .unwrap()
     }
 
     fn completion_reply_for_find(
@@ -8048,11 +7990,14 @@ mod tests {
         drop(app.update(Message::Select(card)));
         let request = request_completion_for_find(&mut app, card);
         completion_reply_for_find(&mut app, doc, request.0, "queued");
-        let target = app.tab(card).unwrap().completions[0].clone();
+        let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
         let version = app.lsp.document_version(doc);
         drop(app.update(Message::Select(other)));
         assert_eq!(app.active, Some(other));
-        assert_eq!(app.tab(card).unwrap().completions, vec![target.clone()]);
+        assert_eq!(
+            app.tab(card).unwrap().attachment.results.completions,
+            vec![target.clone()]
+        );
         drop(app.update(Message::Completion(card, 0, target.clone())));
         assert_eq!(app.active, Some(other));
         assert_eq!(
@@ -8066,13 +8011,16 @@ mod tests {
         assert!(!app.tab(card).unwrap().runtime.is_dirty());
         assert!(!app.tab(other).unwrap().runtime.is_dirty());
         assert_eq!(app.lsp.document_version(doc), version);
-        assert_eq!(app.tab(card).unwrap().completions, vec![target]);
+        assert_eq!(
+            app.tab(card).unwrap().attachment.results.completions,
+            vec![target]
+        );
 
         // Returning to A and requesting a fresh answer still applies normally.
         drop(app.update(Message::Select(card)));
         let fresh = request_completion_for_find(&mut app, card);
         completion_reply_for_find(&mut app, doc, fresh.0, "fresh");
-        let target = app.tab(card).unwrap().completions[0].clone();
+        let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
         drop(app.update(Message::Completion(card, 0, target)));
         assert_eq!(app.active, Some(card));
         assert_eq!(
@@ -8102,7 +8050,7 @@ mod tests {
         );
         let shown = request_completion_for_find(&mut app, card);
         completion_reply_for_find(&mut app, doc, shown.0, "shown");
-        let target = app.tab(card).unwrap().completions[0].clone();
+        let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
         let old = request_completion_for_find(&mut app, card);
         let version = app.lsp.document_version(doc);
         navigate_find_key(&mut app, false);
@@ -8110,8 +8058,21 @@ mod tests {
             app.tab(card).unwrap().runtime.cursor_position(),
             Some(old.1)
         );
-        assert!(app.tab(card).unwrap().completion_request.is_none());
-        assert!(app.tab(card).unwrap().completions.is_empty());
+        assert!(
+            app.tab(card)
+                .unwrap()
+                .attachment
+                .completion_request()
+                .is_none()
+        );
+        assert!(
+            app.tab(card)
+                .unwrap()
+                .attachment
+                .results
+                .completions
+                .is_empty()
+        );
         navigate_find_key(&mut app, true);
         assert_eq!(
             app.tab(card).unwrap().runtime.cursor_position(),
@@ -8124,28 +8085,44 @@ mod tests {
             app.tab(card).unwrap().runtime.editor_text().as_deref(),
             Some("tail tail\n")
         );
-        assert!(app.tab(card).unwrap().completions.is_empty());
+        assert!(
+            app.tab(card)
+                .unwrap()
+                .attachment
+                .results
+                .completions
+                .is_empty()
+        );
 
         let superseded = request_completion_for_find(&mut app, card);
         let fresh = request_completion_for_find(&mut app, card);
         completion_reply_for_find(&mut app, doc, superseded.0, "older");
-        assert_eq!(app.tab(card).unwrap().completion_request, Some(fresh));
+        assert_eq!(
+            app.tab(card).unwrap().attachment.completion_request(),
+            Some(fresh)
+        );
         drop(
             app.update(Message::Repository(RepositoryAction::EditorAction {
                 card,
                 action: EditorAction::Scroll { lines: 2 },
             })),
         );
-        assert_eq!(app.tab(card).unwrap().completion_request, Some(fresh));
+        assert_eq!(
+            app.tab(card).unwrap().attachment.completion_request(),
+            Some(fresh)
+        );
         completion_reply_for_find(&mut app, doc, fresh.0, "fresh");
-        let target = app.tab(card).unwrap().completions[0].clone();
+        let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
         drop(
             app.update(Message::Repository(RepositoryAction::EditorAction {
                 card,
                 action: EditorAction::Scroll { lines: 2 },
             })),
         );
-        assert_eq!(app.tab(card).unwrap().completions, vec![target.clone()]);
+        assert_eq!(
+            app.tab(card).unwrap().attachment.results.completions,
+            vec![target.clone()]
+        );
         drop(app.update(Message::Completion(card, 0, target)));
         assert_eq!(
             app.tab(card).unwrap().runtime.editor_text().as_deref(),
@@ -8208,9 +8185,16 @@ mod tests {
             assert_eq!(tab.runtime.is_dirty(), dirty);
             assert_eq!(tab.runtime.editor_completion_intent(), intent);
             assert!(app.lsp.document_version(doc) > version);
-            assert!(tab.completion_request.is_none());
+            assert!(tab.attachment.completion_request().is_none());
             drop(app.update(queued));
-            assert!(app.tab(card).unwrap().completions.is_empty());
+            assert!(
+                app.tab(card)
+                    .unwrap()
+                    .attachment
+                    .results
+                    .completions
+                    .is_empty()
+            );
             assert_eq!(
                 app.tab(card).unwrap().runtime.editor_text().as_deref(),
                 Some(text)
@@ -8218,7 +8202,7 @@ mod tests {
         }
         let fresh = request_completion_for_find(&mut app, card);
         completion_reply_for_find(&mut app, doc, fresh.0, "fresh");
-        let target = app.tab(card).unwrap().completions[0].clone();
+        let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
         drop(app.update(Message::Completion(card, 0, target)));
         assert_eq!(
             app.tab(card).unwrap().runtime.editor_text().as_deref(),
@@ -8247,14 +8231,23 @@ mod tests {
             );
             let shown = request_completion_for_find(&mut app, card);
             completion_reply_for_find(&mut app, doc, shown.0, "shown");
-            let targets = app.tab(card).unwrap().completions.clone();
+            let targets = app
+                .tab(card)
+                .unwrap()
+                .attachment
+                .results
+                .completions
+                .clone();
             let pending = request_completion_for_find(&mut app, card);
             let version = app.lsp.document_version(doc);
             app.settings_open = true;
             assert!(app.modal_open());
             drop(app.update(Message::Repository(RepositoryAction::FindNext { card })));
             app.settings_open = false;
-            assert_eq!(app.tab(card).unwrap().completion_request, Some(pending));
+            assert_eq!(
+                app.tab(card).unwrap().attachment.completion_request(),
+                Some(pending)
+            );
             let task =
                 app.tab_mut(card)
                     .unwrap()
@@ -8293,8 +8286,14 @@ mod tests {
             };
             *foreign_card = CardId::new();
             drop(app.update(Message::Repository(foreign)));
-            assert_eq!(app.tab(card).unwrap().completions, targets);
-            assert_eq!(app.tab(card).unwrap().completion_request, Some(pending));
+            assert_eq!(
+                app.tab(card).unwrap().attachment.results.completions,
+                targets
+            );
+            assert_eq!(
+                app.tab(card).unwrap().attachment.completion_request(),
+                Some(pending)
+            );
             if hidden {
                 drop(app.tab_mut(card).unwrap().runtime.update(
                     RepositoryAction::ApplyMarkdownMode {
@@ -8321,17 +8320,43 @@ mod tests {
                     app.tab(card).unwrap().runtime.cursor_position(),
                     Some(pending.1)
                 );
-                assert_eq!(app.tab(card).unwrap().completion_request, Some(pending));
-                assert_eq!(app.tab(card).unwrap().completions, targets);
+                assert_eq!(
+                    app.tab(card).unwrap().attachment.completion_request(),
+                    Some(pending)
+                );
+                assert_eq!(
+                    app.tab(card).unwrap().attachment.results.completions,
+                    targets
+                );
             } else {
                 assert_ne!(
                     app.tab(card).unwrap().runtime.cursor_position(),
                     Some(pending.1)
                 );
-                assert!(app.tab(card).unwrap().completion_request.is_none());
-                assert!(app.tab(card).unwrap().completions.is_empty());
+                assert!(
+                    app.tab(card)
+                        .unwrap()
+                        .attachment
+                        .completion_request()
+                        .is_none()
+                );
+                assert!(
+                    app.tab(card)
+                        .unwrap()
+                        .attachment
+                        .results
+                        .completions
+                        .is_empty()
+                );
                 completion_reply_for_find(&mut app, doc, pending.0, "late");
-                assert!(app.tab(card).unwrap().completions.is_empty());
+                assert!(
+                    app.tab(card)
+                        .unwrap()
+                        .attachment
+                        .results
+                        .completions
+                        .is_empty()
+                );
             }
         }
     }
@@ -8901,7 +8926,9 @@ mod tests {
         );
         assert_eq!(app.lsp.document_version(doc), Some(2));
         assert_eq!(
-            app.tab(id).unwrap().diagnostics[0].range.start,
+            app.tab(id).unwrap().attachment.results.diagnostics[0]
+                .range
+                .start,
             LspPosition::new(3, 0)
         );
         drop(app.update(next()));
@@ -8912,7 +8939,9 @@ mod tests {
 
         drop(app.update(publish(1, 0)));
         assert_eq!(
-            app.tab(id).unwrap().diagnostics[0].range.start,
+            app.tab(id).unwrap().attachment.results.diagnostics[0]
+                .range
+                .start,
             LspPosition::new(3, 0)
         );
         drop(app.update(publish(2, 1)));
@@ -8929,7 +8958,14 @@ mod tests {
                 error: LspError::InconsistentEdits,
             }),
         )));
-        assert!(app.tab(id).unwrap().diagnostics.is_empty());
+        assert!(
+            app.tab(id)
+                .unwrap()
+                .attachment
+                .results
+                .diagnostics
+                .is_empty()
+        );
         assert!(
             !app.tab(id)
                 .unwrap()
@@ -8944,7 +8980,14 @@ mod tests {
                 .diagnostic_navigation_available()
         );
         app.close_document(id);
-        assert!(app.tab(id).unwrap().diagnostics.is_empty());
+        assert!(
+            app.tab(id)
+                .unwrap()
+                .attachment
+                .results
+                .diagnostics
+                .is_empty()
+        );
         assert!(
             !app.tab(id)
                 .unwrap()
@@ -8992,7 +9035,12 @@ mod tests {
                 )
             };
             drop(app.update(publish(1)));
-            app.tab_mut(id).unwrap().diagnostics_version = Some(published_version);
+            let attachment = &mut app.tab_mut(id).unwrap().attachment;
+            assert!(attachment.accept_diagnostics(
+                attachment.results.diagnostics.clone(),
+                published_version,
+                Some(published_version),
+            ));
             app.tab_mut(id)
                 .unwrap()
                 .runtime
@@ -9006,14 +9054,24 @@ mod tests {
                 })),
             );
             assert_eq!(app.lsp.document_version(doc), Some(2));
-            assert_eq!(app.tab(id).unwrap().diagnostics.is_empty(), !preserves);
             assert_eq!(
-                app.tab(id).unwrap().diagnostics_version,
+                app.tab(id)
+                    .unwrap()
+                    .attachment
+                    .results
+                    .diagnostics
+                    .is_empty(),
+                !preserves
+            );
+            assert_eq!(
+                app.tab(id).unwrap().attachment.diagnostics_version(),
                 preserves.then_some(2)
             );
             if preserves {
                 assert_eq!(
-                    app.tab(id).unwrap().diagnostics[0].range.start,
+                    app.tab(id).unwrap().attachment.results.diagnostics[0]
+                        .range
+                        .start,
                     LspPosition::new(2, 0)
                 );
             }
@@ -9025,7 +9083,15 @@ mod tests {
                 preserves
             );
             drop(app.update(publish(1)));
-            assert_eq!(app.tab(id).unwrap().diagnostics.is_empty(), !preserves);
+            assert_eq!(
+                app.tab(id)
+                    .unwrap()
+                    .attachment
+                    .results
+                    .diagnostics
+                    .is_empty(),
+                !preserves
+            );
             drop(app.update(publish(2)));
             assert!(
                 app.tab(id)
@@ -9043,9 +9109,13 @@ mod tests {
         let id = add(&mut app, "/workspace", Some("a.rs"));
         app.tab_mut(id)
             .unwrap()
-            .runtime
             .set_lsp_document(Some(LspDocumentId(1)));
-        app.tab_mut(id).unwrap().diagnostics_version = Some(3);
+        assert!(
+            app.tab_mut(id)
+                .unwrap()
+                .attachment
+                .accept_diagnostics(Vec::new(), 3, Some(3))
+        );
         // The manager holds no version for that document, so nothing on
         // screen can be vouched for and the caret must not move.
         assert!(!app.diagnostics_are_current(id));
@@ -9221,7 +9291,7 @@ mod tests {
         let mut app = editor();
         let id = add(&mut app, "/workspace", Some("a.rs"));
         let doc = LspDocumentId(1);
-        app.tab_mut(id).unwrap().runtime.set_lsp_document(Some(doc));
+        app.tab_mut(id).unwrap().set_lsp_document(Some(doc));
         app.lsp = LspManager::new(cagents::settings::AppSettings::default().language_servers);
         let language = app.lsp.language_for(Path::new("/workspace/a.rs")).unwrap();
         // With no async runtime, the real manager refuses registration. Its

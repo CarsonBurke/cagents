@@ -13,6 +13,41 @@ use crate::{
 use std::os::unix::fs::MetadataExt;
 
 #[test]
+fn antigravity_sign_in_uses_the_account_home_on_the_selected_device() {
+    let provider = Provider::Antigravity;
+    for account in [
+        Account::managed(
+            provider,
+            uuid::Uuid::new_v4(),
+            "/fixture/agy account".into(),
+        ),
+        Account::linked(
+            provider,
+            uuid::Uuid::new_v4(),
+            "/fixture/agy account".into(),
+        ),
+    ] {
+        let recipe = login_recipe_with_path(&account, "/fixtures/bin/agy".into(), None).unwrap();
+        assert_eq!(
+            recipe.arguments,
+            [
+                "acp",
+                "--gemini_dir",
+                "/fixture/agy account",
+                "--login",
+                "--disable-telemetry"
+            ]
+        );
+        assert!(!recipe.environment.contains_key("HOME"));
+        assert!(recipe.unset_environment.contains("GEMINI_API_KEY"));
+    }
+    let system =
+        login_recipe_with_path(&Account::system(provider), "/fixtures/bin/agy".into(), None)
+            .unwrap();
+    assert_eq!(system.arguments, ["acp", "--login", "--disable-telemetry"]);
+}
+
+#[test]
 fn host_lifecycle_never_deletes_managed_or_linked_files_without_a_permit() {
     let root = tempfile::tempdir().unwrap();
     let homes = Homes::at(root.path().join("homes"));

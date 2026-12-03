@@ -2298,8 +2298,8 @@ fn delivery_report_outcome<'a>(from: &str, heading: &'a str) -> Option<(&'a str,
 /// How `agent` stands, given what it waits on if it waits on work of its
 /// own that its transcript names; see [`Runtime::native_child_status`].
 fn agent_caption<'a>(agent: &chat::Subagent, work: Option<&'a str>) -> &'a str {
-    if agent.last_seen_running() {
-        return chat::UNLOADED_CHILD_RUNNING;
+    if let Some(unloaded) = agent.unloaded() {
+        return unloaded;
     }
     match agent.status {
         chat::ToolStatus::Running if agent.waiting => "Waiting",
@@ -2321,8 +2321,8 @@ pub(super) fn agent_mark(
     work: Option<&str>,
 ) -> (Option<disclosure::Mark>, Option<String>) {
     use disclosure::Mark;
-    if agent.last_seen_running() {
-        return (None, Some(chat::UNLOADED_CHILD_RUNNING.into()));
+    if let Some(unloaded) = agent.unloaded() {
+        return (None, Some(unloaded.into()));
     }
     let mark = match agent.status {
         chat::ToolStatus::Running if agent.waiting => Mark::Attention,
@@ -2344,7 +2344,7 @@ pub(super) fn agent_mark(
 /// How long `agent` has worked: from its first step to its last, or to now
 /// while it has yet to end. `None` where its transcript carries no times.
 pub(super) fn agent_elapsed_ms(agent: &chat::Subagent, now: Option<u64>) -> Option<u64> {
-    if agent.last_seen_running() {
+    if agent.unloaded().is_some() {
         return None;
     }
     let first = agent.items.first()?;
@@ -2736,7 +2736,7 @@ impl Runtime {
         // for copying; the tab says what it means. A finished child's detail
         // is its own report, whose prose may merely mention such words.
         let detail = agent.detail.trim();
-        if !detail.is_empty() && !agent.last_seen_running() {
+        if !detail.is_empty() && agent.unloaded().is_none() {
             identity.push_str(" · ");
             let failure = (agent.waiting
                 || agent.status == chat::ToolStatus::Failed
@@ -7355,7 +7355,7 @@ impl Runtime {
         (
             agent.status,
             agent.waiting,
-            agent.last_seen_running(),
+            agent.unloaded(),
             self.agent_work.get(&agent.id),
         )
             .hash(hasher);

@@ -29,20 +29,22 @@ APPLICATION = {"cagents-ui": "the application"}
 DAEMON = {"cagents-host": "the daemon", "cagents-chat-host": "the daemon's native chat",
           "cagents-terminal-host": "the daemon's terminal worker"}
 CLI = {"cagents-cli": "CLI execution"}
+GIT_WATCH = {"cagents-git-watch": "the repository watcher"}
 # Chromium's runtime links only into the CEF browser host; the application
 # talks to that host over a socket through the same crate without it.
 CEF = {"cef-dll-sys": "CEF"}
 FORBIDDEN = {
-    "cli": {**UI, **GHOSTTY, **SQLITE, **SERVO, **CEF, **DAEMON},
+    "cli": {**UI, **GHOSTTY, **SQLITE, **SERVO, **CEF, **DAEMON, **GIT_WATCH},
     "host": {**UI, **SERVO, **CEF, **CLI},
     "ui": {**GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI},
     "browser": {**GHOSTTY, **CEF, **DAEMON, **CLI},
     # ceditor builds on the UI kit, never on the application above it.
-    "editor": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI},
+    "editor": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH},
+    "settings": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH},
     # The transcript's leaves build and test beneath the application.
-    "transcript": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI},
-    "dictate": {**UI, **GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI},
-    "cef": {**UI, **GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI},
+    "transcript": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH},
+    "dictate": {**UI, **GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI, **GIT_WATCH},
+    "cef": {**UI, **GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH},
 }
 
 

@@ -8,6 +8,7 @@
 //! reads each fragment once and keeps its place between them.
 
 use serde_json::{Map, Value};
+use std::str::Chars;
 
 /// A tool call's input, read as far as it has arrived.
 ///
@@ -75,7 +76,25 @@ enum Read {
     Invalid,
 }
 
+enum StringProgress {
+    Pending,
+    Closed,
+    Invalid,
+}
+
 impl Unescape {
+    fn read_fragment(&mut self, fragment: &mut Chars<'_>, text: &mut String) -> StringProgress {
+        for next in fragment {
+            match self.read(next) {
+                Read::Char(next) => text.push(next),
+                Read::Pending => {}
+                Read::Close => return StringProgress::Closed,
+                Read::Invalid => return StringProgress::Invalid,
+            }
+        }
+        StringProgress::Pending
+    }
+
     fn read(&mut self, next: char) -> Read {
         match self.escape {
             None if next == '\\' => {
@@ -141,28 +160,29 @@ impl Unescape {
 struct Raw {
     text: String,
     depth: usize,
-    string: bool,
-    escaped: bool,
+    quote: RawQuote,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum RawQuote {
+    #[default]
+    Outside,
+    Inside,
+    Escaped,
 }
 
 impl Raw {
     /// Whether `next` ends the value rather than belonging to it.
     fn ends_at(&mut self, next: char) -> bool {
-        if self.string {
-            match (self.escaped, next) {
-                (true, _) => self.escaped = false,
-                (false, '\\') => self.escaped = true,
-                (false, '"') => self.string = false,
-                _ => {}
-            }
-        } else {
-            match next {
-                '"' => self.string = true,
-                '{' | '[' => self.depth += 1,
-                '}' | ']' if self.depth > 0 => self.depth -= 1,
-                ',' | '}' if self.depth == 0 => return true,
-                _ => {}
-            }
+        match (self.quote, next) {
+            (RawQuote::Outside, '"') => self.quote = RawQuote::Inside,
+            (RawQuote::Outside, '{' | '[') => self.depth += 1,
+            (RawQuote::Outside, '}' | ']') if self.depth > 0 => self.depth -= 1,
+            (RawQuote::Outside, ',' | '}') if self.depth == 0 => return true,
+            (RawQuote::Inside, '\\') => self.quote = RawQuote::Escaped,
+            (RawQuote::Inside, '"') => self.quote = RawQuote::Outside,
+            (RawQuote::Escaped, _) => self.quote = RawQuote::Inside,
+            _ => {}
         }
         self.text.push(next);
         false
@@ -185,8 +205,17 @@ impl StreamedInput {
 
     /// Read the next fragment of the input.
     pub(super) fn push(&mut self, fragment: &str) {
-        for next in fragment.chars() {
-            self.at = self.step(next);
+        let mut fragment = fragment.chars();
+        while !fragment.as_str().is_empty() {
+            self.at = match self.at {
+                At::Key => match self.string.read_fragment(&mut fragment, &mut self.key) {
+                    StringProgress::Pending => At::Key,
+                    StringProgress::Closed => At::AfterKey,
+                    StringProgress::Invalid => At::Unreadable,
+                },
+                At::StringValue => self.read_value_string(&mut fragment),
+                _ => self.step(fragment.next().unwrap()),
+            };
             if self.at == At::Unreadable {
                 self.value = Value::Null;
                 return;
@@ -217,15 +246,6 @@ impl StreamedInput {
                 At::Key
             }
             At::BeforeKey | At::AfterValue if next == '}' => At::End,
-            At::Key => match self.string.read(next) {
-                Read::Char(next) => {
-                    self.key.push(next);
-                    At::Key
-                }
-                Read::Pending => At::Key,
-                Read::Close => At::AfterKey,
-                Read::Invalid => At::Unreadable,
-            },
             At::AfterKey if next == ':' => At::BeforeValue,
             At::BeforeValue if next == '"' => {
                 // The key stays set while its value arrives, to extend it.
@@ -238,22 +258,20 @@ impl StreamedInput {
                 self.raw = Raw::default();
                 self.read_other(next)
             }
-            At::StringValue => match self.string.read(next) {
-                Read::Char(next) => {
-                    if let Value::Object(members) = &mut self.value
-                        && let Some(Value::String(value)) = members.get_mut(&self.key)
-                    {
-                        value.push(next);
-                    }
-                    At::StringValue
-                }
-                Read::Pending => At::StringValue,
-                Read::Close => At::AfterValue,
-                Read::Invalid => At::Unreadable,
-            },
             At::OtherValue => self.read_other(next),
             At::AfterValue if next == ',' => At::BeforeKey,
             _ => At::Unreadable,
+        }
+    }
+
+    fn read_value_string(&mut self, fragment: &mut Chars<'_>) -> At {
+        let Some(Value::String(value)) = self.value.get_mut(self.key.as_str()) else {
+            return At::Unreadable;
+        };
+        match self.string.read_fragment(fragment, value) {
+            StringProgress::Pending => At::StringValue,
+            StringProgress::Closed => At::AfterValue,
+            StringProgress::Invalid => At::Unreadable,
         }
     }
 
@@ -333,6 +351,7 @@ mod tests {
             (" \n{ \"a\" : \"b\" } ", json!({"a": "b"})),
             ("[\"not an object\"", Value::Null),
             ("{\"a\":\"b\"}x", Value::Null),
+            ("{\"a\":\"b\",\"a\":\"updat", json!({"a": "updat"})),
             ("{\"a\":\"b\" \"c\"", Value::Null),
             ("{\"a\":\"\\q\"", Value::Null),
             ("{\"a\":nul}", Value::Null),
@@ -350,7 +369,7 @@ mod tests {
             "description": "Write \"quoted\" text",
             "timeout": 120000,
             "run_in_background": false,
-            "nested": {"a": [1, {"b": "}],"}]},
+            "nested": {"a": [1, {"b": "\\\"}],"}]},
         })
         .to_string();
         let expected = read(&whole);

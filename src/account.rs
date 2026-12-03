@@ -74,8 +74,8 @@ fn fraction(value: f64) -> f32 {
 /// home cagents selected for the launch cagents was started from, which is
 /// that account's and never the system's (see [`inherited_selections`]). It
 /// is never moved or rewritten. A managed home is a directory cagents created for a
-/// further login of the same provider; the CLI is pointed at it through the
-/// same variable, so two accounts never share a credential store.
+/// further login of the same provider. The CLI selects it through its own
+/// home variable or option.
 ///
 /// A managed home is named by the key cagents gave it, and its path is kept
 /// beside the key only so nothing has to recompute it: the key alone decides
@@ -238,8 +238,6 @@ pub fn home_variable(provider: Provider) -> Option<&'static str> {
     match provider {
         Provider::Claude => Some("CLAUDE_CONFIG_DIR"),
         Provider::Codex => Some("CODEX_HOME"),
-        // None of these has a home variable of its own: cagents uses only
-        // their system account.
         Provider::Omp | Provider::Antigravity | Provider::Muse => None,
     }
 }
@@ -306,9 +304,14 @@ pub fn credential_overrides(provider: Provider) -> &'static [&'static str] {
             "OPENAI_IDENTITY_TOKEN_FILE",
             "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
         ],
-        // Only their system account exists, so no credential outranks one
-        // cagents selected.
-        Provider::Omp | Provider::Antigravity | Provider::Muse => &[],
+        Provider::Antigravity => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ],
+        Provider::Omp | Provider::Muse => &[],
     }
 }
 
@@ -357,23 +360,31 @@ pub fn pin_credential_storage(
     }
 }
 
-/// Whether two environments a process was or would be started with differ
-/// only in [`credential_storage`] variables. Every process cagents starts
-/// has its provider's pinned, and a terminal every provider's, so one a
-/// daemon started before cagents pinned them resumes the same as one
-/// started since.
-pub fn same_but_credential_storage(
+/// Whether two environments a process was or would be started with run it
+/// with the same settings, telling apart neither [`credential_storage`] nor
+/// the graphical session's variables.
+///
+/// Every process cagents starts has its provider's credential storage pinned,
+/// and a terminal every provider's, so one a daemon started before cagents
+/// pinned them resumes the same as one started since. The display, desktop
+/// and agent variables ([`crate::instance::GRAPHICAL_SESSION_VARIABLES`])
+/// belong to the login a process runs in, not to its account or
+/// configuration: a successor takes the login current when it starts.
+pub fn same_execution_settings(
     left: &std::collections::BTreeMap<String, String>,
     right: &std::collections::BTreeMap<String, String>,
 ) -> bool {
-    let pinned = |environment: &std::collections::BTreeMap<String, String>| {
+    let settings = |environment: &std::collections::BTreeMap<String, String>| {
         let mut environment = environment.clone();
+        environment.retain(|name, _| {
+            !crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name.as_str())
+        });
         for (name, value) in all_credential_storage() {
             environment.insert(name.to_owned(), value.to_owned());
         }
         environment
     };
-    pinned(left) == pinned(right)
+    settings(left) == settings(right)
 }
 
 /// Recognize only the canonical home namespace owned by this installation.
@@ -381,7 +392,7 @@ pub fn same_but_credential_storage(
 pub fn managed_home_identity(root: &Path, path: &Path) -> Option<(Provider, uuid::Uuid)> {
     let mut components = path.strip_prefix(root).ok()?.components();
     let provider = components.next()?.as_os_str().to_str()?;
-    let provider = Account::PROVIDERS
+    let provider = Account::ISOLATED_PROVIDERS
         .into_iter()
         .find(|candidate| candidate.executable() == provider)?;
     let key = uuid::Uuid::parse_str(components.next()?.as_os_str().to_str()?).ok()?;
@@ -544,6 +555,16 @@ pub fn launch_credential_overrides(
     recipe: &crate::model::LaunchRecipe,
 ) -> std::collections::BTreeSet<String> {
     let mut names = recipe.unset_environment.clone();
+    if Provider::from_program(&recipe.program) == Some(Provider::Antigravity)
+        && crate::agent::antigravity::selected_home(&recipe.arguments)
+            .is_ok_and(|home| home.is_some())
+    {
+        names.extend(
+            credential_overrides(Provider::Antigravity)
+                .iter()
+                .map(|name| (*name).into()),
+        );
+    }
     if let Some(dirs) = crate::instance::project_dirs() {
         let root = dirs.data_dir().join("accounts");
         for provider in Account::PROVIDERS {
@@ -615,7 +636,7 @@ impl Account {
     /// The system accounts, which every installation reports on whether or
     /// not it added any account of its own. Omp brokers its own accounts,
     /// which are found in its usage record rather than listed here.
-    /// Antigravity and Muse have only their system sign-ins.
+    /// Muse has only its system sign-in.
     pub fn system_accounts() -> [Self; 4] {
         [
             Self::system(Provider::Claude),
@@ -625,9 +646,13 @@ impl Account {
         ]
     }
 
-    /// The providers cagents can add accounts for, in the order they are
-    /// listed.
+    /// The providers with additional sign-ins in the Accounts interface.
     pub const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
+
+    /// Providers with a separate home per additional sign-in. Accounts UI
+    /// enrollment remains on `PROVIDERS` until it supports the argv binding.
+    pub const ISOLATED_PROVIDERS: [Provider; 3] =
+        [Provider::Claude, Provider::Codex, Provider::Antigravity];
 
     /// The providers whose usage is reported, in the order they are listed.
     pub const REPORTED: [Provider; 5] = [
@@ -747,8 +772,8 @@ impl Account {
     }
 
     /// The home a conversation, terminal or sign-in on this account exports
-    /// through its provider's home variable, or `None` when it exports none
-    /// and the CLI resolves its own default.
+    /// through its provider's home variable or option, or `None` when the
+    /// CLI should resolve its own default.
     ///
     /// A managed, linked or selected device's home is always exported, as is
     /// the system account's when cagents itself was started with one, unless
@@ -767,6 +792,9 @@ impl Account {
 
     /// [`Self::launch_home`] against `environment`.
     pub fn launch_home_in(&self, environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        if self.provider == Provider::Antigravity && self.is_system() {
+            return None;
+        }
         let home = self.home_directory(environment)?;
         if !matches!(self.home, AccountHome::System) || self.provider != Provider::Claude {
             return Some(home);
@@ -778,7 +806,8 @@ impl Account {
     }
 
     /// Binds `recipe`'s provider home to this account, replacing whatever
-    /// binding it had: exports [`Self::launch_home`], or, where that is
+    /// binding it had. Antigravity uses an argument and leaves the process
+    /// home alone. For environment-based bindings, exports [`Self::launch_home`], or, where that is
     /// `None` for the system Claude login, unsets the variable, so the CLI
     /// resolves its default as the reader's own `claude` and this account's
     /// probe do, whatever the process that spawns it inherited. A daemon
@@ -795,6 +824,13 @@ impl Account {
         recipe: &mut crate::model::LaunchRecipe,
         environment: &dyn Fn(&str) -> Option<String>,
     ) -> Result<(), String> {
+        if self.provider == Provider::Antigravity {
+            return crate::agent::antigravity::bind_home(
+                &mut recipe.arguments,
+                self.launch_home_in(environment).as_deref(),
+            )
+            .map_err(str::to_owned);
+        }
         let Some(variable) = home_variable(self.provider) else {
             return Ok(());
         };
@@ -1606,18 +1642,36 @@ mod tests {
         let mut pinned = recorded.clone();
         pin_credential_storage(Provider::Antigravity, &mut pinned, &mut Default::default());
         assert_ne!(pinned, recorded);
-        assert!(same_but_credential_storage(&recorded, &pinned));
+        assert!(same_execution_settings(&recorded, &pinned));
         // A recipe that turned it off is overruled, so it resumes pinned too.
         let mut refused = recorded.clone();
         refused.insert(
             crate::agent::antigravity::FILE_TOKEN_STORAGE.into(),
             "0".into(),
         );
-        assert!(same_but_credential_storage(&refused, &pinned));
+        assert!(same_execution_settings(&refused, &pinned));
         // Anything else still counts.
         let mut changed = pinned.clone();
         changed.insert("AGY_SETTING".into(), "other".into());
-        assert!(!same_but_credential_storage(&recorded, &changed));
+        assert!(!same_execution_settings(&recorded, &changed));
+    }
+
+    #[test]
+    fn a_successor_takes_the_login_current_when_it_starts() {
+        let recorded: std::collections::BTreeMap<String, String> = [
+            ("AGY_SETTING".to_owned(), "chosen".to_owned()),
+            ("XDG_SESSION_TYPE".to_owned(), "wayland".to_owned()),
+            (
+                "NIRI_SOCKET".to_owned(),
+                "/run/user/1000/niri.1.sock".to_owned(),
+            ),
+        ]
+        .into();
+        // A daemon started at boot has no session; a later login another socket.
+        let mut restored = recorded.clone();
+        restored.remove("XDG_SESSION_TYPE");
+        restored.insert("NIRI_SOCKET".into(), "/run/user/1000/niri.2.sock".into());
+        assert!(same_execution_settings(&recorded, &restored));
     }
 
     #[test]
@@ -1875,11 +1929,10 @@ mod tests {
             antigravity.home_directory(&environment(&[("HOME", "/home/a")])),
             Some(PathBuf::from("/home/a/.gemini"))
         );
-        // Its launches resolve that home on their own; with no variable to
-        // export, binding a recipe to it leaves the recipe unchanged.
+        // Its system launches resolve that home without a selector.
         assert_eq!(
             antigravity.launch_home_in(&environment(&[("HOME", "/home/a")])),
-            Some(PathBuf::from("/home/a/.gemini"))
+            None
         );
         // Muse keeps its login in its XDG configuration, which it too
         // resolves on its own.

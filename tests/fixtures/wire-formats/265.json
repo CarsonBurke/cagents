@@ -7301,6 +7301,113 @@
         ]
       ]
     },
+    "cagents::close_proof::CloseProofReply": {
+      "Enum": [
+        [
+          "Proven",
+          {
+            "Newtype": {
+              "Container": "cagents::workspace_model::views::TerminalRemovalBasis"
+            }
+          }
+        ],
+        [
+          "Kept",
+          {
+            "Newtype": {
+              "Container": "cagents::close_proof::KeptPane"
+            }
+          }
+        ],
+        [
+          "Retained",
+          {
+            "Struct": [
+              [
+                "basis",
+                {
+                  "Container": "cagents::workspace_model::views::TerminalRemovalBasis"
+                }
+              ],
+              [
+                "conversation",
+                {
+                  "Container": "cagents::chat::Session"
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::close_proof::CloseProofRequest": {
+      "Struct": [
+        [
+          "session",
+          {
+            "Container": "cagents::model::TerminalSession"
+          }
+        ],
+        [
+          "leave",
+          {
+            "Seq": {
+              "Container": "cagents::upgrade::UnreadableProcess"
+            }
+          }
+        ],
+        [
+          "authority",
+          {
+            "Container": "cagents::workspace_model::removal::TerminalCleanupAuthority"
+          }
+        ]
+      ]
+    },
+    "cagents::close_proof::KeptPane": {
+      "Struct": [
+        [
+          "reason",
+          "Str"
+        ],
+        [
+          "unreadable",
+          {
+            "Seq": {
+              "Container": "cagents::upgrade::UnreadableProcess"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::close_proof::RetainedCloseRequest": {
+      "Struct": [
+        [
+          "source",
+          {
+            "Container": "cagents::model::TerminalSession"
+          }
+        ],
+        [
+          "authority",
+          {
+            "Container": "cagents::workspace_model::removal::TerminalCleanupAuthority"
+          }
+        ],
+        [
+          "basis",
+          {
+            "Container": "cagents::workspace_model::views::TerminalRemovalBasis"
+          }
+        ],
+        [
+          "conversation",
+          {
+            "Container": "cagents::chat::Session"
+          }
+        ]
+      ]
+    },
     "cagents::device_service::Entry": {
       "Struct": [
         [
@@ -7809,6 +7916,22 @@
               "Container": "cagents::device_service::image_upload::ImagePart"
             }
           }
+        ],
+        [
+          "CloseTerminalProof",
+          {
+            "Newtype": {
+              "Container": "cagents::close_proof::CloseProofRequest"
+            }
+          }
+        ],
+        [
+          "CloseTerminalRetained",
+          {
+            "Newtype": {
+              "Container": "cagents::close_proof::RetainedCloseRequest"
+            }
+          }
         ]
       ]
     },
@@ -8025,6 +8148,18 @@
               ]
             ]
           }
+        ],
+        [
+          "TerminalCloseProof",
+          {
+            "Newtype": {
+              "Container": "cagents::close_proof::CloseProofReply"
+            }
+          }
+        ],
+        [
+          "TerminalRetainedClosed",
+          "Unit"
         ]
       ]
     },
@@ -11305,6 +11440,31 @@
               "Container": "cagents::browser_agent::Request"
             }
           }
+        ],
+        [
+          "SpawnTerminalRetry",
+          {
+            "Struct": [
+              [
+                "capture",
+                {
+                  "Container": "cagents::workspace_model::views::CapturedTerminalSource"
+                }
+              ],
+              [
+                "session",
+                {
+                  "Container": "cagents::model::TerminalSession"
+                }
+              ],
+              [
+                "options",
+                {
+                  "Container": "cagents::terminal::ipc::TerminalSpawnOptions"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -14553,6 +14713,36 @@
         ]
       ]
     },
+    "cagents::upgrade::UnreadableProcess": {
+      "Struct": [
+        [
+          "pid",
+          "U32"
+        ],
+        [
+          "start",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "boot",
+          "Str"
+        ],
+        [
+          "name",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "cgroup",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
     "cagents::work::Activity": {
       "Struct": [
         [
@@ -15228,6 +15418,14 @@
         [
           "updated_at",
           "Str"
+        ],
+        [
+          "read",
+          {
+            "Option": {
+              "Container": "cagents::work::Read"
+            }
+          }
         ]
       ]
     },
@@ -15244,6 +15442,18 @@
         [
           "merged",
           "Unit"
+        ]
+      ]
+    },
+    "cagents::work::Read": {
+      "Struct": [
+        [
+          "at_unix_ms",
+          "U64"
+        ],
+        [
+          "reader",
+          "U64"
         ]
       ]
     },
@@ -16533,6 +16743,37 @@
                       "Bytes",
                       "Str"
                     ]
+                  }
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::workspace_model::removal::TerminalCleanupAuthority": {
+      "Enum": [
+        [
+          "Local",
+          "Unit"
+        ],
+        [
+          "Shared",
+          {
+            "Struct": [
+              [
+                "basis",
+                {
+                  "Option": {
+                    "Container": "cagents::workspace_model::views::TerminalRemovalBasis"
+                  }
+                }
+              ],
+              [
+                "capture",
+                {
+                  "Option": {
+                    "Container": "cagents::workspace_model::views::CapturedTerminalSource"
                   }
                 }
               ]

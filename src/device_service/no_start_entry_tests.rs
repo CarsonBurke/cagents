@@ -313,3 +313,86 @@ fn public_device_request_honors_inherited_no_start_without_cli_policy_setup() {
         child(&selector, role, "TRUE");
     }
 }
+
+// The viewer normally has permission to start the selected daemon. A Close
+// proof must ask through the existing-only bridge, including on an old SSH
+// bridge that falls back from multiplexed to per-connection transport.
+#[cfg(feature = "ui")]
+#[test]
+fn terminal_close_proof_never_starts_the_selected_daemon() {
+    let Some(_) = std::env::var_os(ROLE) else {
+        let selector = thread::current().name().unwrap().to_owned();
+        child(&selector, "user", "absent");
+        return;
+    };
+    use crate::{
+        close_proof::CloseProofRequest,
+        model::{LaunchRecipe, TerminalContinuity, TerminalExit, TerminalId, TerminalSession},
+        workspace_model::removal::TerminalCleanupAuthority,
+    };
+    assert!(!crate::control::daemon_autostart_disabled());
+    let configuration = crate::device::configuration_path().unwrap();
+    fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    fs::write(
+        configuration,
+        r#"{"devices":[{"name":"fixture","host":"fixture.invalid","executable":"/fixture/cagents"}]}"#,
+    )
+    .unwrap();
+    let ssh = root().join("bin/ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+for argument do
+    remote="$argument"
+done
+printf '%s\n' "$remote" >> "$CAGENTS_TEST_DEVICE_NO_START_ENTRY_ROOT/ssh-commands"
+case "$remote" in
+    *--multiplex)
+        printf "error: unexpected argument '--multiplex' found\n" >&2
+        exit 2
+        ;;
+esac
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::device::select(Some("fixture")).unwrap();
+    let cleanup = crate::device::Cleanup;
+    let refusal = super::prove_terminal_gone(CloseProofRequest {
+        session: TerminalSession {
+            id: TerminalId::new(),
+            launch: LaunchRecipe::shell(root()).unwrap(),
+            transcript_path: None,
+            resume_hint: None,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            continuity: TerminalContinuity::Exited {
+                last_exit: TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 1,
+                },
+            },
+        },
+        leave: Vec::new(),
+        authority: TerminalCleanupAuthority::Local,
+    })
+    .unwrap_err();
+    drop(cleanup);
+    assert!(refusal.contains("the pane was kept"), "{refusal}");
+    let commands = fs::read_to_string(root().join("ssh-commands")).unwrap();
+    let mut commands = commands.lines();
+    assert!(
+        commands.next().is_some_and(|command| {
+            command.ends_with("'/fixture/cagents' --no-start daemon bridge --multiplex")
+        }),
+        "the multiplexed probe must start with existing-only admission"
+    );
+    assert_eq!(
+        commands.next(),
+        Some("'/fixture/cagents' --no-start daemon bridge")
+    );
+    assert_eq!(commands.next(), None);
+}

@@ -71,6 +71,8 @@ fn facts(directory: &str) -> Facts {
                 remotes: vec![repo("me"), repo("upstream")],
                 pull_requests: vec![listed(1, "feat", "OPEN"), listed(2, "old", "MERGED")],
                 others: BTreeMap::new(),
+                read: None,
+                others_read: BTreeMap::new(),
             })),
             local: Some(Arc::new(local)),
             forge_error: None,
@@ -225,7 +227,10 @@ fn the_list_ranks_worked_on_first_and_marks_the_current_branch() {
         (branch(None, "feat"), Relation::Pushed, false),
     ]);
     let mut observed = BTreeMap::new();
-    observed.insert(key("other", 7), observed_now(&listed(7, "x", "OPEN")));
+    observed.insert(
+        key("other", 7),
+        observed_now(&listed(7, "x", "OPEN"), now_unix_ms(), None),
+    );
     let list = assemble(&watched, Some(&facts), &observed, &BTreeMap::new(), None);
     assert_eq!(list.repository, Some(repo("me")));
     assert_eq!(
@@ -347,7 +352,10 @@ fn numbers_appear_only_once_github_says_they_are_pull_requests() {
         ),
     ]);
     let mut observed = BTreeMap::new();
-    observed.insert(key("me", 40), observed_now(&listed(40, "x", "OPEN")));
+    observed.insert(
+        key("me", 40),
+        observed_now(&listed(40, "x", "OPEN"), now_unix_ms(), None),
+    );
     observed.insert(
         key("me", 41),
         Observed {
@@ -416,7 +424,7 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
     for number in [339, 40, 41, 42, 50, 60] {
         observed.insert(
             key("me", number),
-            observed_now(&listed(number, "x", "OPEN")),
+            observed_now(&listed(number, "x", "OPEN"), now_unix_ms(), None),
         );
     }
     observed.insert(
@@ -1618,7 +1626,7 @@ fn a_recorded_chat_added_while_the_loop_waits_is_read_without_anything_showing_i
     host.lock().unwrap().work = Some(work.clone());
     let signal = &work.0.conversations.signal;
 
-    let mut files = files::Watches::new(|_| {});
+    let mut files = files::Watches::new(|| {});
     // Nothing to read: the loop would wait for input.
     let observed = signal.observe().unwrap();
     assert_eq!(
@@ -1722,7 +1730,7 @@ fn an_inspected_claude_chat_finds_its_first_transcript_when_a_turn_starts() {
     let queue = Arc::new(crate::host::delivery::DeliveryQueue::new(1, 16));
     work.watch_conversation(&host, 1, id, Arc::downgrade(&queue))
         .unwrap();
-    let mut files = files::Watches::new(|_| {});
+    let mut files = files::Watches::new(|| {});
 
     // Opened before its first prompt: Claude has written no transcript.
     // The inspector has been waiting long enough to back off far.
@@ -1820,4 +1828,239 @@ fn invalid_branch_identity_is_displayed_with_escapes_without_a_forge_query() {
     assert_eq!(worktrees.len(), 1);
     assert_eq!(worktrees[0].branch.as_deref(), Some(r"legacy-\xFF"));
     assert!(worktrees[0].pull_request.is_none());
+}
+
+/// The conversation's row for #1, which it pushed.
+fn pushed_row(
+    facts: &Facts,
+    observed: &BTreeMap<PullRequestKeyOrd, Observed>,
+) -> ConversationPullRequest {
+    let watched = watched(&[(
+        Reference::PullRequest(key("me", 1)),
+        Relation::Pushed,
+        false,
+    )]);
+    assemble(&watched, Some(facts), observed, &BTreeMap::new(), None)
+        .pull_requests
+        .into_iter()
+        .find(|row| row.number == 1)
+        .unwrap()
+}
+
+/// #1 as `state`, updated at `updated`, read at `at`.
+fn observation(state: &str, updated: &str, at: u64) -> BTreeMap<PullRequestKeyOrd, Observed> {
+    let mut found = listed(1, "feat", state);
+    found.updated_at = updated.into();
+    let mut read = observed_now(&found, now_unix_ms(), None);
+    read.observed_at_unix_ms = Some(at);
+    BTreeMap::from([(key("me", 1), read)])
+}
+
+#[test]
+fn a_newer_observation_outranks_the_board_s_stale_listing() {
+    let facts = facts("/w/app");
+    let merged = observation("MERGED", "2026-11-02T00:00:00Z", 2_000);
+    let row = pushed_row(&facts, &merged);
+    assert_eq!(row.pull_request.unwrap().state, PullRequestState::Merged);
+    assert_eq!(row.observed_at_unix_ms, Some(2_000));
+}
+
+#[test]
+fn the_board_s_newer_listing_outranks_an_older_observation() {
+    // GitHub's own date decides, though the observation was read later.
+    let facts = facts("/w/app");
+    let older = observation("CLOSED", "2026-10-31T00:00:00Z", 2_000);
+    let row = pushed_row(&facts, &older);
+    assert_eq!(row.pull_request.unwrap().state, PullRequestState::Open);
+    assert_eq!(row.observed_at_unix_ms, Some(1_000));
+}
+
+#[test]
+fn an_observation_by_another_account_shows_only_while_it_is_the_later_read() {
+    let mut facts = facts("/w/app");
+    let project = facts.project.as_mut().unwrap();
+    Arc::make_mut(project.snapshot.as_mut().unwrap()).read = Some(Read::new("second", 1_000));
+    let by = |account: &str, at| {
+        // GitHub dates it later, whoever read it.
+        let mut observed = observation("MERGED", "2026-11-02T00:00:00Z", at);
+        let read = observed.get_mut(&key("me", 1)).unwrap();
+        read.pull_request.as_mut().unwrap().read = Some(Read::new(account, at));
+        observed
+    };
+    let state = |observed: &_| pushed_row(&facts, observed).pull_request.unwrap();
+    assert_eq!(state(&by("second", 500)).state, PullRequestState::Merged);
+    let listed = state(&by("first", 500));
+    assert_eq!(listed.state, PullRequestState::Open);
+    assert_eq!(listed.read, Some(Read::new("second", 1_000)));
+    let looked_up = state(&by("first", 2_000));
+    assert_eq!(looked_up.state, PullRequestState::Merged);
+    assert_eq!(looked_up.read, Some(Read::new("first", 2_000)));
+}
+
+#[test]
+fn of_two_reads_of_the_same_update_the_later_shows() {
+    let facts = facts("/w/app");
+    // Checks move without moving `updatedAt`, so each read has its own.
+    let reread = |at| {
+        let mut observed = observation("OPEN", "2026-11-01T00:00:00Z", at);
+        observed
+            .get_mut(&key("me", 1))
+            .unwrap()
+            .detail
+            .checks
+            .push(Check {
+                name: "build".into(),
+                workflow: "ci".into(),
+                state: CheckState::Passed,
+                url: String::new(),
+            });
+        observed
+    };
+    let row = pushed_row(&facts, &reread(2_000));
+    assert_eq!(row.checks.len(), 1);
+    assert_eq!(row.observed_at_unix_ms, Some(2_000));
+    let row = pushed_row(&facts, &reread(500));
+    assert!(row.checks.is_empty());
+    assert_eq!(row.observed_at_unix_ms, Some(1_000));
+}
+
+#[test]
+fn a_pull_request_looked_up_by_its_branch_is_as_old_as_that_lookup() {
+    let mut facts = facts("/w/app");
+    let project = facts.project.as_mut().unwrap();
+    let snapshot = Arc::make_mut(project.snapshot.as_mut().unwrap());
+    snapshot
+        .others
+        .insert("theirs".into(), listed(7, "theirs", "OPEN"));
+    snapshot
+        .others_read
+        .insert("theirs".into(), Read::new("me", 400));
+    let watched = watched(&[(
+        Reference::PullRequest(key("me", 7)),
+        Relation::Mentioned,
+        false,
+    )]);
+    let list = assemble(
+        &watched,
+        Some(&facts),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+    );
+    let row = list
+        .pull_requests
+        .iter()
+        .find(|row| row.number == 7)
+        .unwrap();
+    // The sync at 1 000 ms reused it.
+    assert_eq!(row.observed_at_unix_ms, Some(400));
+}
+
+#[test]
+fn a_missing_answer_does_not_bring_back_a_stale_listed_row() {
+    let facts = facts("/w/app");
+    let mut observed = observation("MERGED", "2026-11-02T00:00:00Z", 2_000);
+    observed.get_mut(&key("me", 1)).unwrap().missing = true;
+    let row = pushed_row(&facts, &observed);
+    assert_eq!(row.pull_request.unwrap().state, PullRequestState::Merged);
+}
+
+#[test]
+fn a_lookup_that_failed_goes_after_one_that_has_not() {
+    let conversation = TerminalId::new();
+    let mut state = State::default();
+    state.watched.insert(
+        conversation,
+        watched(&[
+            (
+                Reference::PullRequest(key("me", 8)),
+                Relation::Created,
+                false,
+            ),
+            (
+                Reference::PullRequest(key("me", 9)),
+                Relation::Mentioned,
+                false,
+            ),
+        ]),
+    );
+    let due = |state: &State| {
+        state
+            .due_lookups(
+                &[conversation],
+                &BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]),
+            )
+            .0
+            .into_iter()
+            .filter_map(|(_, lookup)| match lookup {
+                Lookup::PullRequest(key) => Some(key.number),
+                Lookup::Branch { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(due(&state), [8, 9]);
+    state.observed.insert(
+        key("me", 8),
+        Observed {
+            failures: 1,
+            checked: Instant::now().checked_sub(backoff(1)),
+            ..Observed::default()
+        },
+    );
+    assert_eq!(due(&state), [9, 8]);
+}
+
+#[test]
+fn a_recovered_listing_ends_the_lookups_backoff() {
+    let work = Handle::idle(Weak::new());
+    work.conversations()
+        .failed(&GitHubError::NoActiveAccount("github.com".into()));
+    assert!(work.conversations().lookup_retry().is_some());
+    work.listing_recovered();
+    let state = work.conversations();
+    assert!(state.lookup_retry().is_none());
+    assert!(state.forge_error.is_none());
+}
+
+#[test]
+fn an_open_pull_request_is_asked_about_itself_only_while_its_listing_fails() {
+    let conversation = TerminalId::new();
+    let mut state = State::default();
+    state.watched.insert(
+        conversation,
+        watched(&[
+            (
+                Reference::PullRequest(key("me", 1)),
+                Relation::Pushed,
+                false,
+            ),
+            (
+                Reference::PullRequest(key("me", 2)),
+                Relation::Pushed,
+                false,
+            ),
+        ]),
+    );
+    let due = |state: &State, error: Option<&str>| {
+        let mut facts = facts("/w/app");
+        facts.project.as_mut().unwrap().forge_error = error.map(str::to_owned);
+        state
+            .due_lookups(
+                &[conversation],
+                &BTreeMap::from([(conversation, Some(Arc::new(facts)))]),
+            )
+            .0
+            .into_iter()
+            .filter_map(|(_, lookup)| match lookup {
+                Lookup::PullRequest(key) => Some(key.number),
+                Lookup::Branch { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(due(&state, None).is_empty(), "the listing keeps it current");
+    // The merged #2 can wait for the listing.
+    assert_eq!(due(&state, Some("gh: failed")), [1]);
+    // A read just made answers until it is due again.
+    state.observed = observation("MERGED", "2026-11-02T00:00:00Z", 2_000);
+    assert!(due(&state, Some("gh: failed")).is_empty());
 }

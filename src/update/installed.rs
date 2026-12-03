@@ -433,12 +433,16 @@ pub(super) fn perform(
     if let Some(expected) = window_owner_bin {
         verify_installed_window_owner(&layout, expected, &guard.verified_windows()?)?;
     }
+    #[cfg(target_os = "linux")]
+    guard.capture_window_displays()?;
     let native_startup_verified = windows::verify_candidate(
         state,
         job,
         guard.has_running_windows()?,
         &cancellation,
         || before.open_ui(root),
+        #[cfg(target_os = "linux")]
+        guard.window_displays(),
     )?;
     set_phase(
         state,
@@ -456,6 +460,8 @@ pub(super) fn perform(
             job,
             prepared_slots,
             recovery.retained_source(confirmed.replaces_daemon),
+            #[cfg(target_os = "linux")]
+            guard.window_displays().cloned(),
         )?;
     }
     {

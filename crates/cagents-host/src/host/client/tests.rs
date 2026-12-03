@@ -1174,7 +1174,7 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
             assert!(!state.ordinary_exit_cleanup_blocked());
             let deliveries = state.close_ordinary_exit_registration();
             assert_eq!(
-                state.begin_checked_close_reply(99).unwrap_err().code,
+                state.begin_custody_reply(99).unwrap_err().code,
                 ProtocolErrorCode::TerminalUnavailable
             );
             deliveries
@@ -1337,7 +1337,7 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
             assert!(!state.ordinary_exit_cleanup_blocked());
             let deliveries = state.close_ordinary_exit_registration();
             assert_eq!(
-                state.begin_checked_close_reply(99).unwrap_err().code,
+                state.begin_custody_reply(99).unwrap_err().code,
                 ProtocolErrorCode::TerminalUnavailable,
             );
             deliveries

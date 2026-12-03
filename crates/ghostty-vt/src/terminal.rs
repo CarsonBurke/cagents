@@ -26,6 +26,7 @@ pub struct Terminal<'cb> {
     /// so the library's userdata copy of it stays valid when the terminal
     /// moves.
     effects: Option<NonNull<Effects<'cb>>>,
+    resize_failed: bool,
     _effects: PhantomData<Box<Effects<'cb>>>,
 }
 
@@ -52,6 +53,7 @@ impl<'cb> Terminal<'cb> {
         let terminal = Self {
             inner,
             effects: Some(effects),
+            resize_failed: false,
             _effects: PhantomData,
         };
         terminal.set(Opt::SCROLLBACK_MAX_BYTES, &options.max_scrollback)?;
@@ -100,7 +102,17 @@ impl<'cb> Terminal<'cb> {
     /// answers size reports.
     pub fn resize(&mut self, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32) -> Result<()> {
         // SAFETY: the terminal is live.
-        from_result(unsafe { ffi::ghostty_terminal_resize(self.as_raw(), cols, rows, cell_width_px, cell_height_px) })
+        let result = from_result(unsafe {
+            ffi::ghostty_terminal_resize(self.as_raw(), cols, rows, cell_width_px, cell_height_px)
+        });
+        self.resize_failed |= result.is_err();
+        result
+    }
+
+    /// Whether a call to [`Self::resize`] has failed. Some storage pages
+    /// can remain at a different width after a partially completed reflow.
+    pub fn has_failed_resize(&self) -> bool {
+        self.resize_failed
     }
 
     /// Moves the viewport through the scrollback.
@@ -501,6 +513,7 @@ unsafe fn dispatch<'cb, R>(
     let view = ManuallyDrop::new(Terminal {
         inner: NonNull::new(terminal).expect("libghostty-vt passed an effect a null terminal"),
         effects: None,
+        resize_failed: false,
         _effects: PhantomData,
     });
     run(effects, &view)

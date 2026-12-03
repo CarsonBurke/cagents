@@ -13,7 +13,9 @@ use crate::workspace_model::{
     views::{self, Change, Pane, PendingPaneClose, Scope, View},
 };
 mod removal;
-pub(super) use removal::{TerminalCleanupAuthority, TerminalRemovalReceipt};
+pub(super) use crate::workspace_model::removal::{
+    TerminalCleanupAuthority, TerminalRemovalReceipt,
+};
 
 /// One immutable projection for a publication pass. Scope discovery includes
 /// historical directories, but their cards never become open shared panes.

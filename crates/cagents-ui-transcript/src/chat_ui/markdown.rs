@@ -1537,6 +1537,9 @@ impl SpanBuffer {
 /// A reference such as `#20` in plain text, outside code and links, is shown
 /// by the same glyph and label, linked to the pull request, once the labels
 /// know it, and copies as the reference the author wrote.
+///
+/// Either one named again straight after, as in `#20 (https://…/pull/20)`,
+/// is one label that copies as both.
 fn labelled(
     text: String,
     runs: Vec<Run>,
@@ -1573,28 +1576,80 @@ fn labelled(
         copies: Vec::new(),
         tips: Vec::new(),
     };
+    // Where a second naming of `key`, styled as the label ending at `at`,
+    // ends when it is in brackets straight after.
+    let echoed = |at: usize, key: &crate::github_identity::PullRequestKey, style: Attributes| {
+        let run_at = |at: usize| {
+            let index = runs.partition_point(|run| run.end <= at);
+            let start = index.checked_sub(1).map_or(0, |before| runs[before].end);
+            runs.get(index).map(|run| (start, run))
+        };
+        // The brackets are the sentence's own plain text.
+        let apart = |from: usize, to: usize| {
+            run_at(from)
+                .is_some_and(|(_, run)| plain(run) && run.attributes == style && run.end >= to)
+        };
+        let target = |target: usize| {
+            let target = at + target;
+            let (start, run) = run_at(target)?;
+            if run.attributes != style {
+                return None;
+            }
+            let (other, length) = if plain(run) {
+                // The first reference from here is this one or none is: the
+                // rest of a long run is not read again for each reference.
+                let (range, reference) =
+                    pull_request_links::references(&text, target..run.end).next()?;
+                if range.start != target {
+                    return None;
+                }
+                (labels.resolve(&reference, scope)?.0, range.len())
+            } else {
+                let destination = run.link.as_deref()?;
+                let shown = &text[start..run.end];
+                if start != target
+                    || shown.trim_end_matches('/') != destination.trim_end_matches('/')
+                {
+                    return None;
+                }
+                (pull_request_links::pull_request(destination)?, shown.len())
+            };
+            pull_request_links::same(key, &other).then_some(length)
+        };
+        let (target, end) = pull_request_links::echo(&text[at..], &[' '], target)?;
+        (apart(at, at + target) && apart(at + end - 1, at + end)).then_some(at + end)
+    };
     let mut start = 0;
     let mut index = 0;
     while index < runs.len() {
         let run = &runs[index];
+        // Already shown, as part of the label before it.
+        if run.end <= start {
+            index += 1;
+            continue;
+        }
         if plain(run) {
             let mut from = start;
             for (range, reference) in pull_request_links::references(&text, start..run.end) {
+                if range.start < from {
+                    continue;
+                }
                 let Some((key, address)) = labels.resolve(&reference, scope) else {
                     continue;
                 };
                 if from < range.start {
                     shown.push(&text[from..range.start], run);
                 }
-                let copy = Uri::from(&text[range.clone()]);
-                let label = labels.reference_label(&key, &text[range.end..]);
+                let end = echoed(range.end, &key, run.attributes).unwrap_or(range.end);
+                let copy = Uri::from(&text[range.start..end]);
+                let label = labels.reference_label(&key, &text[end..]);
                 shown.label(&label, address, run.attributes, copy);
-                from = range.end;
+                from = end;
             }
             if from < run.end || from == start {
                 shown.push(&text[from..run.end], run);
             }
-            start = run.end;
+            start = run.end.max(from);
             index += 1;
             continue;
         }
@@ -1616,11 +1671,19 @@ fn labelled(
             index += 1;
             continue;
         };
-        let end = runs[last].end;
+        let mut end = runs[last].end;
         let destination = run.link.clone().expect("a pull request link");
         let label = labels.label(&key);
         if text[start..end].trim_end_matches('/') == destination.trim_end_matches('/') {
-            shown.label(&label, destination.clone(), run.attributes, destination);
+            let copy = match echoed(end, &key, run.attributes) {
+                Some(echo) => {
+                    let copy = format!("{destination}{}", &text[end..echo]);
+                    end = echo;
+                    Uri::from(copy.as_str())
+                }
+                None => destination.clone(),
+            };
+            shown.label(&label, destination, run.attributes, copy);
         } else {
             let first = shown.runs.len();
             let glyph_start = shown.text.len();

@@ -577,6 +577,8 @@ impl Reservation {
                             .unwrap_or_else(|| launch.environment.clone()),
                         crate::account::launch_credential_overrides(launch),
                         record.execution_environment.is_none(),
+                        crate::agent::antigravity::launch_home(launch)
+                            .map(|path| path.map(Path::to_path_buf)),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -593,12 +595,15 @@ impl Reservation {
                                 &record.session.launch.recipe,
                             ),
                             false,
+                            crate::agent::antigravity::launch_home(&record.session.launch.recipe)
+                                .map(|path| path.map(Path::to_path_buf)),
                         )
                     }),
             );
             owners
         };
-        for (cwd, environment, unset, inherit) in owners {
+        for (cwd, environment, unset, inherit, antigravity_home) in owners {
+            ensure_paths(host, antigravity_home.map_err(refusal)?)?;
             require_absolute_roots(&environment, &unset, inherit)?;
             ensure_credential_roots(host, &cwd, &environment, &unset, inherit)?;
         }
@@ -1353,6 +1358,14 @@ pub(super) fn ensure_paths(
     Ok(())
 }
 
+pub(super) fn ensure_antigravity_launch(
+    host: &SharedHost,
+    recipe: &crate::model::LaunchRecipe,
+) -> Result<(), ProtocolError> {
+    let selected = crate::agent::antigravity::launch_home(recipe).map_err(refusal)?;
+    ensure_paths(host, selected.map(Path::to_path_buf))
+}
+
 /// Admits a launch at `cwd`: outside any worktree being removed, and with
 /// credential roots clear of pending account operations.
 pub(super) fn ensure_launch(
@@ -1571,10 +1584,13 @@ pub(super) fn ensure_terminal(
                 environment,
                 crate::account::launch_credential_overrides(launch),
                 record.execution_environment.is_none(),
+                crate::agent::antigravity::launch_home(launch)
+                    .map(|path| path.map(Path::to_path_buf)),
             )
         })
     };
-    if let Some((cwd, environment, unset, inherit)) = selected {
+    if let Some((cwd, environment, unset, inherit, antigravity_home)) = selected {
+        ensure_paths(host, antigravity_home.map_err(refusal)?)?;
         ensure_terminal_adoption(host, (!inherit).then_some(&environment), &unset)?;
         ensure_launch(host, &cwd, &environment, &unset, inherit)?;
     }

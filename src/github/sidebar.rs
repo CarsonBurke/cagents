@@ -20,7 +20,15 @@ struct Listing {
     at: Instant,
     etag: Option<String>,
     settling: bool,
-    pull_requests: Vec<PullRequest>,
+    listed: SidebarListing,
+}
+
+/// A repository's pull requests as the sidebar reads them.
+#[derive(Debug, Clone)]
+pub struct SidebarListing {
+    pub pull_requests: Vec<PullRequest>,
+    /// When and as whom they were read, unless the account changed meanwhile.
+    pub read: Option<crate::work::Read>,
 }
 
 #[derive(Default)]
@@ -38,7 +46,7 @@ static REPOSITORIES: LazyLock<Mutex<HashMap<PathBuf, Resolution>>> =
 /// Whether the sidebar's listing of a repository is still current.
 pub enum SidebarProbe {
     /// GitHub says nothing changed and nothing is settling.
-    Unchanged(Vec<PullRequest>),
+    Unchanged(SidebarListing),
     /// Read it, and keep the validator with what was read.
     Read(SidebarValidator),
 }
@@ -110,7 +118,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 Some(listing) => (
                     listing.etag.clone(),
                     (reuse && listing.at.elapsed() < RELIST_AFTER && !listing.settling)
-                        .then(|| listing.pull_requests.clone()),
+                        .then(|| listing.listed.clone()),
                 ),
                 None => (None, None),
             }
@@ -118,7 +126,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let path = repository_probe_path(repository);
         let etag = match self.revalidate(repository, &path, validator.as_deref(), cancellation) {
             Ok(Revalidation::NotModified) => match current {
-                Some(pull_requests) => return SidebarProbe::Unchanged(pull_requests),
+                Some(listed) => return SidebarProbe::Unchanged(listed),
                 None => validator,
             },
             Ok(Revalidation::Modified { etag, .. }) => etag,
@@ -141,8 +149,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
         validator: SidebarValidator,
         limit: u16,
         cancellation: &CancellationToken,
-    ) -> Result<Vec<PullRequest>, GitHubError> {
+    ) -> Result<SidebarListing, GitHubError> {
         let at = Instant::now();
+        let at_unix_ms = unix_ms();
         let mut pull_requests = self.sidebar_open(repository, limit, cancellation)?;
         let settling = checks_settling(&pull_requests);
         // Closed history must not consume the open-PR page. Its failure also
@@ -152,6 +161,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let history = self.recent_history(repository, limit, cancellation);
         // Read as another account than it would be kept for.
         let switched = crate::github_status::credential_fingerprint().ok() != validator.key.0;
+        let read = (validator.key.0.as_deref().filter(|_| !switched))
+            .map(|credential| crate::work::Read::new(credential, at_unix_ms));
         let mut listings = lock(&LISTINGS);
         listings
             .read
@@ -166,12 +177,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         at,
                         etag: validator.etag,
                         settling,
-                        pull_requests: pull_requests.clone(),
+                        listed: SidebarListing {
+                            pull_requests: pull_requests.clone(),
+                            read,
+                        },
                     },
                 );
             }
         }
-        Ok(pull_requests)
+        Ok(SidebarListing {
+            pull_requests,
+            read,
+        })
     }
 
     /// The sidebar shows aggregate check state. Individual check runs are
@@ -247,6 +264,14 @@ pub(super) fn repository_probe_path(repository: &GitHubRepoKey) -> String {
         "repos/{}/{}/issues?state=all&sort=updated&direction=desc&per_page=1",
         repository.owner, repository.name
     )
+}
+
+pub(super) fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -373,12 +398,13 @@ mod tests {
         let cancellation = CancellationToken::new();
         let read = |reuse| {
             let listed = match service.sidebar_probe(&repository, reuse, &cancellation) {
-                SidebarProbe::Unchanged(pull_requests) => pull_requests,
+                SidebarProbe::Unchanged(listed) => listed,
                 SidebarProbe::Read(validator) => service
                     .sidebar_listing(&repository, validator, 50, &cancellation)
                     .unwrap(),
             };
-            assert_eq!(listed.len(), 1);
+            assert_eq!(listed.pull_requests.len(), 1);
+            assert!(listed.read.is_some());
             std::mem::take(&mut *forge.calls.lock().unwrap())
         };
 

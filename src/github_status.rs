@@ -2,7 +2,10 @@
 use crate::{
     github_identity::PullRequestKey,
     github_rate_limit::{RateLimit, now},
-    process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
+    process::{
+        CancellationToken, CommandSpec, FAILURE_DETAIL_LIMIT, ProcessExecutor,
+        SystemProcessExecutor,
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -211,6 +214,18 @@ impl StatusError {
     }
 }
 
+/// A failure as this reports and keeps it: its first line, bounded, without
+/// any credential `gh` or GitHub quoted.
+fn reported(detail: &str) -> String {
+    let line = detail.lines().map(str::trim).find(|line| !line.is_empty());
+    let line = line.unwrap_or_default();
+    let line = crate::github_failure::without_credentials(line);
+    match line.char_indices().nth(FAILURE_DETAIL_LIMIT) {
+        Some((index, _)) => format!("{}\u{2026}", &line[..index]),
+        None => line,
+    }
+}
+
 fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<RateLimit> {
     let body = response_body(stdout);
     let headers = String::from_utf8_lossy(&stdout[..stdout.len() - body.len()]);
@@ -268,6 +283,9 @@ fn gh_command(gh: &Path) -> CommandSpec {
         .env("NO_COLOR", "1")
         .env("GH_SPINNER_DISABLED", "1")
         .env("CAGENTS_GH_NONBLOCKING", "1")
+        // Its traces would come before the reason on stderr.
+        .env_remove("GH_DEBUG")
+        .env_remove("DEBUG")
         .env_remove("GH_FORCE_TTY")
         .env_remove("GH_REPO")
         .env_remove("GH_HOST")
@@ -497,7 +515,8 @@ impl Cached {
             source,
             snapshot: self.snapshot.map(ReportedSnapshot::new),
             limitations,
-            error: self.error,
+            // One an earlier CLI kept may be as gh wrote it.
+            error: self.error.as_deref().map(reported),
             retry_at: (self.next_attempt > now).then_some(self.next_attempt),
             outcome: if failed { "failed" } else { "succeeded" },
         }
@@ -862,7 +881,7 @@ fn read_with<E: ProcessExecutor>(
             cached.fetched_at = Some(completed);
             cached.error = None;
         }
-        Err(error) => cached.error = Some(error.to_string()),
+        Err(error) => cached.error = Some(reported(&error.to_string())),
     }
     store(&path, &cached).map_err(|error| error.to_string())?;
     Ok(cached.report(key, "network", completed))
@@ -2075,6 +2094,62 @@ mod tests {
         assert!(paused.stale);
         assert!(paused.snapshot.is_none());
         assert_eq!(fixture.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_reported_failure_is_bounded_and_quotes_no_credential() {
+        let failed = |stderr: &str| ProcessOutput {
+            success: false,
+            exit_code: Some(1),
+            signal: None,
+            stdout: vec![],
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let read = |output| {
+            let root = private_tempdir();
+            let service = StatusService::new("gh", Fixture::new(vec![output]));
+            let token = CancellationToken::new();
+            let shown = read_fixture(root.path(), "account", &key(), &service, &token).error;
+            let path = root
+                .path()
+                .join(format!("{}.json", target_name("account", &key())));
+            assert_eq!(load::<Cached>(&path).unwrap().unwrap().error, shown);
+            shown.unwrap()
+        };
+        assert_eq!(
+            read(failed("\ngh: HTTP 502 for gho_secret\nmore")),
+            "gh: HTTP 502 for [redacted]"
+        );
+        let long = read(failed(&"x".repeat(FAILURE_DETAIL_LIMIT + 50)));
+        assert_eq!(long.chars().count(), FAILURE_DETAIL_LIMIT + 1);
+        let mut refused = response(serde_json::Value::Null);
+        refused.stdout = format!(
+            "HTTP/2.0 200 OK\r\n\r\n{}",
+            serde_json::json!({"errors": [{"message": "ghp_secret refused"}]})
+        )
+        .into_bytes();
+        assert_eq!(read(refused), "GitHub GraphQL error: [redacted] refused");
+        let mut refused = response(serde_json::Value::Null);
+        let message = format!("ghp_secret {}\nmore", "x".repeat(FAILURE_DETAIL_LIMIT));
+        refused.stdout = format!(
+            "HTTP/2.0 200 OK\r\n\r\n{}",
+            serde_json::json!({"errors": [{"message": message}]})
+        )
+        .into_bytes();
+        let shown = read(refused);
+        assert!(shown.starts_with("GitHub GraphQL error: [redacted] xx"));
+        assert!(shown.ends_with("x\u{2026}"));
+        assert_eq!(shown.chars().count(), FAILURE_DETAIL_LIMIT + 1);
+        let kept = Cached {
+            fetched_at: None,
+            snapshot: None,
+            error: Some("fatal: https://me:secret@example.invalid/a".into()),
+            next_attempt: 0,
+        };
+        assert_eq!(
+            kept.report(&key(), "cache", now()).error.unwrap(),
+            "fatal: https://[redacted]@example.invalid/a"
+        );
     }
 
     #[test]

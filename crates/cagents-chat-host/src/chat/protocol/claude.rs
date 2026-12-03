@@ -13,14 +13,16 @@ use crate::chat::{
     CommandAction, DeliveryKind, Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode,
     Request, Role, Skill, SkillReach, SlashCommand, ToolStatus, Usage, clock_label,
 };
+use crate::fs_watch::{FileWatch, FileWatches};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom},
+    os::fd::AsFd,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use stop_markers::Receipt as StopReceipt;
 use streamed_input::StreamedInput;
@@ -55,6 +57,8 @@ const MAX_IMAGE: u64 = ATTACHMENTS.max_image_bytes;
 const MAX_DOCUMENT: u64 = ATTACHMENTS.max_file_bytes.unwrap();
 const MAX_PAYLOAD: usize = 30 * 1024 * 1024;
 const HISTORY_PAGE: u64 = 4 * 1024 * 1024;
+const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
+const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How much of each recorded background task's summary a restored history
 /// keeps; a summary quotes a command that has no description.
 const RECORDED_SUMMARY_BYTES: usize = 4 * 1024;
@@ -1078,6 +1082,9 @@ struct Claude {
     /// no further one, which the courier delivers after it instead.
     courier_refused_turn: Option<u64>,
     interruption: Option<bool>,
+    /// Recent Stops sent while a peer message was waiting for its next turn,
+    /// including controls already retired by the other attempt's answer.
+    courier_gap_stops: VecDeque<CourierGapStop>,
     /// What Claude Code last reported of a turn being stopped, which it
     /// goes back to should Claude Code refuse the Stop.
     stopped_detail: String,
@@ -1404,11 +1411,8 @@ impl Claude {
         wire.remove("_cagents_automatic");
         wire.remove("_cagents_side");
         Ok(Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
             writes: vec![json!({"type":"control_request","request_id":id,"request":request})],
-            events: vec![],
+            ..Step::default()
         })
     }
     /// Ask `/btw` the way the CLI does: a control request beside the
@@ -1800,12 +1804,18 @@ impl Claude {
     /// the turn or being folded into it), so it is not coming later: the
     /// courier counts it delivered rather than wait on a start that may not
     /// be reported, and never gives it again.
-    fn release_courier_steers(&mut self, still_queued: &Value, step: &mut Step) {
+    fn release_courier_steers(
+        &mut self,
+        still_queued: &Value,
+        only: Option<&str>,
+        step: &mut Step,
+    ) {
         let Some(held) = still_queued.as_array() else {
             return;
         };
         for (id, submission) in &mut self.submissions {
-            if submission.courier
+            if only.is_none_or(|wanted| wanted == id.as_str())
+                && submission.courier
                 && submission.admitted
                 && !submission.released
                 && !held.iter().any(|uuid| uuid.as_str() == Some(id))
@@ -1845,6 +1855,15 @@ impl Claude {
     fn start_turn(&mut self, step: &mut Step) {
         self.ended_interrupted = false;
         if self.started_generation != Some(self.attention_generation) {
+            if self
+                .courier_gap_stops
+                .iter()
+                .any(|stop| stop.generation == self.attention_generation)
+            {
+                // The previous turn had ended and Claude was holding a peer
+                // message. A Stop sent in that gap belongs to neither turn.
+                self.clear_between_turn_interrupts();
+            }
             // A stop's marker still held for an answer that never came
             // belongs to the turn before.
             self.publish_held_stop_notice(step, false);
@@ -1922,14 +1941,7 @@ impl Claude {
         // request or active turn remains, forget between-turn interruption:
         // this idle generation also identifies the next prompt.
         if self.pending.is_empty() && self.started_generation != Some(self.attention_generation) {
-            self.interruption = None;
-            // This idle generation will also identify the next prompt. Forget
-            // its between-turn interrupts before a late reply can be mistaken
-            // for that prompt's own interrupt or deferred result.
-            self.controls.retain(|_, request| {
-                string(request, "subtype") != "interrupt"
-                    || request["_cagents_turn"].as_u64() != Some(self.attention_generation)
-            });
+            self.clear_between_turn_interrupts();
             // A courier message Claude Code holds for its next turn still
             // keeps the conversation at work.
             let detail = if self.awaiting_courier {
@@ -1945,6 +1957,12 @@ impl Claude {
         if self.retired.len() > 512 {
             self.retired.pop_front();
         }
+    }
+    fn clear_between_turn_interrupts(&mut self) {
+        self.interruption = None;
+        // The same generation identifies the next turn and its own controls.
+        self.controls
+            .retain(|_, request| interrupt_generation(request) != Some(self.attention_generation));
     }
     fn save_stop(&self, session: Option<&str>, stop: &StopReceipt) {
         if let (Some(root), Some(session)) = (&self.saved_root, session)
@@ -2488,13 +2506,10 @@ impl Claude {
             return Err("Claude permission response must be smaller than 30 MiB".into());
         }
         let mut step = Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
             writes: vec![
                 json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":response}}),
             ],
-            events: vec![],
+            ..Step::default()
         };
         if action == "deny" && string(request, "tool_name") == "AskUserQuestion" {
             let call = request["tool_use_id"].as_str().map(str::to_owned);
@@ -2502,18 +2517,20 @@ impl Claude {
         } else if action == "deny"
             && let Some(tool_use_id) = request["tool_use_id"].as_str()
         {
-            self.permission_denied(
-                None,
-                &json!({
-                    "tool_use_id": tool_use_id,
-                    "tool_name": request["tool_name"],
-                    "tool_input": request["input"],
-                    "decision_reason_type": "userDenied",
-                    "decision_reason": "You denied this request",
-                    "agent_id": request["agent_id"],
-                }),
-                &mut step,
-            )?;
+            let parent = request["parent_tool_use_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .or_else(|| raw["parent_tool_use_id"].as_str());
+            let denial = json!({
+                "tool_use_id": tool_use_id,
+                "tool_name": request["tool_name"],
+                "tool_input": request["input"],
+                "decision_reason_type": "userDenied",
+                "decision_reason": "You denied this request",
+                "agent_id": request["agent_id"],
+                "parent_tool_use_id": parent,
+            });
+            self.permission_denied(denial["parent_tool_use_id"].as_str(), &denial, &mut step)?;
         }
         self.retire(id, &mut step);
         Ok(step)
@@ -2583,9 +2600,6 @@ impl Claude {
                 string(request, "subtype")
             );
             return Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
                 writes: vec![
                     json!({"type":"control_response", "response":{"subtype":"error", "request_id":id, "error":error}}),
                 ],
@@ -2593,6 +2607,7 @@ impl Claude {
                     message: error,
                     fatal: false,
                 }],
+                ..Step::default()
             });
         }
         let name = required(request, "tool_name")?;
@@ -2952,7 +2967,9 @@ impl Claude {
         }
         // Capture provenance before retractions. A replayed answer is not
         // evidence that a blocked child resumed.
-        let fresh_live_carrier = !history && !self.carrier_items.contains_key(carrier);
+        let fresh_live_carrier = !history
+            && !self.carrier_items.contains_key(carrier)
+            && self.recovered_tail_base(carrier).is_none();
         self.retract(&frame["supersedes"], step)?;
         let message = PreparedMessage::prepare(frame, carrier, None, history, &mut HashMap::new())?;
         self.apply_message(message, step, history, fresh_live_carrier);
@@ -3169,19 +3186,34 @@ impl Claude {
         } = content
         {
             let message_key = ScopedId::new(child, id);
+            let recovered_base = self.recovered_tail_base(carrier);
             let base = frame["_cagents_block_base"]
                 .as_u64()
                 .map(|v| v as usize)
+                .or(recovered_base)
                 .or_else(|| self.carrier_offsets.get(carrier).copied())
-                .unwrap_or_else(|| self.message_offsets.get(&message_key).copied().unwrap_or(0));
+                .unwrap_or_else(|| {
+                    let pending = (!history && child.is_none())
+                        .then(|| self.pending_tail_base(id))
+                        .flatten();
+                    pending
+                        .max(self.message_offsets.get(&message_key).copied())
+                        .unwrap_or(0)
+                });
             // Carrier offsets age out with `carrier_order`. A message's carriers
             // arrive together, so evicting the message first seen longest ago
             // leaves any message still arriving with its offset.
             if !self.carrier_offsets.contains_key(carrier) {
                 self.carrier_offsets.insert(carrier.into(), base);
+                let mut end = base + content.len();
+                if (indexed.is_some() || recovered_base.is_some())
+                    && let Some(current) = self.message_offsets.get(&message_key)
+                {
+                    end = end.max(*current);
+                }
                 if self
                     .message_offsets
-                    .insert(message_key.clone(), base + content.len())
+                    .insert(message_key.clone(), end)
                     .is_none()
                 {
                     self.message_order.push_back(message_key.clone());
@@ -3327,10 +3359,14 @@ impl Claude {
                         {
                             outcome.settle(&mut item.content);
                         }
-                        if stopped
-                            && let Some(status @ ToolStatus::Running) = item.content.status_mut()
-                        {
-                            *status = ToolStatus::Stopped;
+                        if let Some(status @ ToolStatus::Running) = item.content.status_mut() {
+                            if indexed.is_some_and(|record| {
+                                record.unavailable_results.contains(&position)
+                            }) {
+                                *status = ToolStatus::Ended;
+                            } else if stopped {
+                                *status = ToolStatus::Stopped;
+                            }
                         }
                         // Replayed assistant envelopes must not reset a completed tool result.
                         if !self.completed_tool(child, &item.id) {
@@ -5013,7 +5049,7 @@ impl Adapter for Claude {
         if let Some(held) = &self.held_stop_notice
             && !held.shown
         {
-            return Some(super::MetadataWake::RetryAt(
+            return Some(super::MetadataWake::retry(
                 held.since + HELD_STOP_NOTICE_WAIT,
             ));
         }
@@ -5022,7 +5058,24 @@ impl Adapter for Claude {
         if self.busy {
             return None;
         }
-        self.titles.as_ref()?.metadata_wake()
+        let mut title = self
+            .titles
+            .as_ref()
+            .and_then(|titles| titles.metadata_wake());
+        if let Some(history) = &self.history
+            && self
+                .session_id
+                .as_ref()
+                .is_none_or(|id| id == &history.session_id)
+            && let Some(tail) = &history.tail
+        {
+            // The path may name a new title inode while the old writer
+            // still holds the incomplete transcript open.
+            let wake = title.get_or_insert_with(Default::default);
+            wake.watches[1] = tail.watch.as_ref().map(AsFd::as_fd);
+            wake.retry_at = wake.retry_at.into_iter().chain(tail.retry_at).min();
+        }
+        title
     }
     fn refresh_metadata(&mut self) -> Option<Step> {
         if self
@@ -5034,16 +5087,26 @@ impl Adapter for Claude {
             self.show_held_stop_notice(&mut step);
             return Some(step);
         }
-        let id = self.session_id.as_ref()?;
-        let title = self.titles.as_mut()?.refresh(id)?;
-        Some(Step {
-            events: vec![Event::Session {
-                id: id.clone(),
+        if self.busy {
+            return None;
+        }
+        // Re-arm the watches before reading any bytes that could race them.
+        let title = self.session_id.as_ref().and_then(|id| {
+            self.titles
+                .as_mut()?
+                .refresh(id)
+                .map(|title| (id.clone(), title))
+        });
+        let mut step = self.refresh_history_tail();
+        if let Some((id, title)) = title {
+            step.events.push(Event::Session {
+                id,
                 title: Some(title),
-            }],
-            ..Step::default()
-        })
+            });
+        }
+        (!step.events.is_empty() || step.history_append.is_some()).then_some(step)
     }
+
     fn initialize(&mut self) -> Result<Step, String> {
         self.initialize_for_start()
             .map_err(|error| error.to_string())
@@ -5243,6 +5306,12 @@ impl Adapter for Claude {
             });
             let mut items = settled(rows);
             self.stop_earlier_steps(&mut items);
+            if let Some(tail) = &mut history.tail {
+                tail.after = items.last().map(|item| item.id.clone());
+                if tail.shown {
+                    items.push(tail.item());
+                }
+            }
             step.events.push(Event::History {
                 unfetched: Some(history.unfetched(from - history.offset, items.len())),
                 items,
@@ -5346,6 +5415,21 @@ impl Adapter for Claude {
                 }
                 let mut step =
                     self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
+                if self.awaiting_courier && self.started_generation != Some(generation) {
+                    let held_message = self
+                        .submissions
+                        .iter()
+                        .find(|(_, submission)| submission.courier && !submission.released)
+                        .map(|(id, _)| id.clone());
+                    self.courier_gap_stops.push_back(CourierGapStop {
+                        request_id: string(&step.writes[0], "request_id").to_owned(),
+                        generation,
+                        held_message,
+                    });
+                    if self.courier_gap_stops.len() > MAX_PENDING {
+                        self.courier_gap_stops.pop_front();
+                    }
+                }
                 self.interruption = self.busy.then_some(false);
                 // Until the turn ends it takes nothing more: what is written
                 // meanwhile waits rather than steer into a turn being stopped.
@@ -5849,6 +5933,26 @@ impl Claude {
             "control_response" => {
                 let response = &frame["response"];
                 let id = required(response, "request_id")?;
+                if let Some(stop) = self.courier_gap_stops.iter().find(|stop| {
+                    stop.request_id == id
+                        && (stop.generation != self.attention_generation
+                            || self.started_generation == Some(stop.generation))
+                }) {
+                    // The late answer can settle the message held when Stop
+                    // was pressed. The current turn's Stop has its own answer.
+                    if string(response, "subtype") == "success"
+                        && let Some(held) = stop.held_message.clone()
+                    {
+                        self.release_courier_steers(
+                            &response["response"]["still_queued"],
+                            Some(&held),
+                            &mut step,
+                        );
+                        self.settle_awaiting_courier(&mut step);
+                    }
+                    self.controls.remove(id);
+                    return Ok(step);
+                }
                 let Some(request) = self.controls.remove(id) else {
                     // The turn's end can settle a Stop and forget its
                     // requests first; the answer still says what Claude Code
@@ -5856,7 +5960,7 @@ impl Claude {
                     let still_queued = &response["response"]["still_queued"];
                     let shown = step.events.len();
                     if self.awaiting_courier {
-                        self.release_courier_steers(still_queued, &mut step);
+                        self.release_courier_steers(still_queued, None, &mut step);
                     }
                     // Only a Stop's answer says what Claude Code holds; a
                     // late answer to any other request leaves the notice held.
@@ -5878,6 +5982,7 @@ impl Claude {
                             let shown = step.events.len();
                             self.release_courier_steers(
                                 &response["response"]["still_queued"],
+                                None,
                                 &mut step,
                             );
                             let moved = step.events.len() > shown;
@@ -8752,6 +8857,12 @@ struct HeldStopNotice {
     shown: bool,
 }
 
+struct CourierGapStop {
+    request_id: String,
+    generation: u64,
+    held_message: Option<String>,
+}
+
 fn interrupt_generation(request: &Value) -> Option<u64> {
     if request["subtype"] == "interrupt" {
         request["_cagents_turn"].as_u64()
@@ -9425,28 +9536,35 @@ impl Claude {
             return Ok(());
         }
         let name = required(frame, "tool_name")?;
-        let call = ScopedId::new(parent, id);
-        if !self.blocked_calls.contains(&call) {
+        let agent = frame["agent_id"].as_str().filter(|id| !id.is_empty());
+        let owner = if parent.is_none() {
+            agent.and_then(|agent| self.task_agent(agent, None, false).ok().flatten())
+        } else {
+            None
+        };
+        let parent = parent.or(owner.as_deref());
+        // An unidentified child can report a denial, but cannot mark a
+        // top-level call with the same ID as blocked.
+        let call = (parent.is_some() || agent.is_none()).then(|| ScopedId::new(parent, id));
+        if let Some(call) = &call
+            && !self.blocked_calls.contains(call)
+        {
             // The transcript keeps only the result, which may be just the
             // reason, so the conversation read back later needs this too.
             if let (Some(root), Some(session)) = (&self.saved_root, &self.session_id)
-                && let Err(error) = blocked_calls::save(root, session, &call)
+                && let Err(error) = blocked_calls::save(root, session, call)
             {
                 tracing::warn!(%error, "Cannot save a Claude blocked call");
             }
-            self.blocked_calls.push_back(call);
+            self.blocked_calls.push_back(call.clone());
             if self.blocked_calls.len() > MAX_TOOLS {
                 self.blocked_calls.pop_front();
             }
         }
         let input = if frame["tool_input"].is_object() {
             Some(frame["tool_input"].to_string())
-        } else if parent.is_some() || string(frame, "agent_id").is_empty() {
-            self.tool_inputs.get(&ScopedId::new(parent, id)).cloned()
         } else {
-            // An agent UUID is not a parent tool-use ID. Without the latter,
-            // no cached input can safely be attributed to this advisory.
-            None
+            call.and_then(|call| self.tool_inputs.get(&call).cloned())
         }
         .filter(|input| input.len() <= chat::PermissionDenial::INPUT_LIMIT);
         let bounded = |value: &str| {
@@ -10022,6 +10140,10 @@ fn sidecar_meta(path: &Path) -> Option<Value> {
 // index rather than retaining the full transcript. Never scan other sessions.
 struct History {
     file: File,
+    /// An incomplete final write can still finish on this open descriptor.
+    tail: Option<PendingTail>,
+    /// One completed tail can still arrive live after ordinary carriers age out.
+    recovered_tail: Option<(String, usize)>,
     chain: Vec<Link>,
     offset: usize,
     session_id: String,
@@ -10058,6 +10180,7 @@ struct History {
     result_calls: history_branches::ResultCalls,
     stop_markers: HashMap<u64, Vec<String>>,
     stopped_tools: HashMap<u64, HashMap<usize, u64>>,
+    unavailable_results: HashMap<u64, HashSet<usize>>,
     tool_identities: history_branches::ToolIdentities,
     /// Messages in this conversation that were skipped because they were
     /// damaged, such as cut short by a crash.
@@ -10107,6 +10230,39 @@ impl Gap {
         self.damaged + self.oversized == 0
     }
 }
+
+struct PendingTail {
+    at: u64,
+    end: u64,
+    after: Option<String>,
+    /// The logical message ID and its next block at the saved boundary.
+    message: Option<(String, usize)>,
+    visible: bool,
+    shown: bool,
+    retry_at: Option<Instant>,
+    retry_delay: Duration,
+    watch: Option<FileWatch>,
+}
+
+impl PendingTail {
+    fn arm(&mut self, file: &File) {
+        self.watch = None;
+        self.watch = FileWatches::shared().and_then(|watches| watches.watch(file));
+    }
+
+    fn retry_with_backoff(&mut self) {
+        self.retry_at = Some(Instant::now() + self.retry_delay);
+        self.retry_delay = (self.retry_delay * 2).min(TRANSCRIPT_RETRY_MAX);
+    }
+
+    fn item(&self) -> Item {
+        gap_item(Gap {
+            at: self.at,
+            damaged: 1,
+            oversized: 0,
+        })
+    }
+}
 /// A record that could not be read, with what its start still says. Claude
 /// Code writes a record's parent, branch and kind before its content, so a
 /// record cut short, or one too large to read, usually still names them.
@@ -10115,6 +10271,7 @@ struct Skipped {
     /// Where the record started.
     at: usize,
     uuid: Option<String>,
+    message_id: Option<String>,
     /// The record's parent, `Some(None)` when it recorded none.
     parent: Option<Option<String>>,
     logical_parent: Option<String>,
@@ -10125,6 +10282,7 @@ struct Skipped {
     sidechain: bool,
     team: bool,
     oversized: bool,
+    oversized_tool_result: Option<String>,
 }
 impl Skipped {
     /// Whether the record could have been a message shown in this
@@ -10146,6 +10304,21 @@ impl Skipped {
                 || self.logical_parent.is_some())
     }
 }
+
+fn old_unterminated_tail(file: &File, end: u64, read_started: SystemTime) -> bool {
+    // A recent write or a size change may leave a record incomplete in this
+    // read. Report damage once the observed end is old and still present.
+    let Ok(current) = file.metadata() else {
+        return false;
+    };
+    current.len() == end
+        && current
+            .modified()
+            .ok()
+            .and_then(|modified| read_started.duration_since(modified).ok())
+            .is_some_and(|age| age >= TRANSCRIPT_WRITE_GRACE)
+}
+
 /// Reads what the start of a record that could not be read still says.
 fn skipped_record(bytes: &[u8], at: usize, oversized: bool) -> Skipped {
     struct Record<'a>(&'a mut Skipped);
@@ -10180,7 +10353,7 @@ fn skipped_record(bytes: &[u8], at: usize, oversized: bool) -> Skipped {
                             .next_value::<Option<String>>()?
                             .is_some_and(|team| !team.is_empty());
                     }
-                    "message" => map.next_value_seed(Message(&mut record.kind))?,
+                    "message" => map.next_value_seed(Message(record))?,
                     // An attachment's or progress record's body comes before
                     // its type, and only those records have one, so a record
                     // cut inside it is known not to be a message.
@@ -10200,7 +10373,7 @@ fn skipped_record(bytes: &[u8], at: usize, oversized: bool) -> Skipped {
             Ok(())
         }
     }
-    struct Message<'a>(&'a mut Option<String>);
+    struct Message<'a>(&'a mut Skipped);
     impl<'de> serde::de::DeserializeSeed<'de> for Message<'_> {
         type Value = ();
         fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -10214,14 +10387,22 @@ fn skipped_record(bytes: &[u8], at: usize, oversized: bool) -> Skipped {
         }
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                if key == "role" {
-                    let role = map.next_value::<Option<String>>()?;
-                    // The record's own type, when it came first, decides.
-                    if self.0.is_none() {
-                        *self.0 = role;
+                match key.as_ref() {
+                    "role" => {
+                        let role = map.next_value::<Option<String>>()?;
+                        // The record's own type, when it came first, decides.
+                        if self.0.kind.is_none() {
+                            self.0.kind = role;
+                        }
                     }
-                } else {
-                    map.next_value::<serde::de::IgnoredAny>()?;
+                    "id" => {
+                        let id = map.next_value::<Option<std::borrow::Cow<'de, str>>>()?;
+                        self.0.message_id =
+                            id.filter(|id| id.len() <= 1024).map(|id| id.into_owned());
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
                 }
             }
             Ok(())
@@ -10293,6 +10474,7 @@ struct HistoryRecord {
     frame: Value,
     stop_markers: Vec<String>,
     stopped_tools: HashSet<usize>,
+    unavailable_results: HashSet<usize>,
     tool_calls: HistoryCalls,
     /// Messages that could not be shown at this point, in place of a record.
     gap: Option<Gap>,
@@ -10663,20 +10845,38 @@ impl History {
             .map_err(|error| error.to_string())
     }
     fn index_for_start(
-        mut file: File,
+        file: File,
         id: &str,
         tool_bytes_limit: usize,
         tool_count_limit: usize,
         stops: Vec<StopReceipt>,
     ) -> Result<Self, super::SetupError> {
+        Self::index_through(file, id, tool_bytes_limit, tool_count_limit, stops, None)
+    }
+
+    fn index_through(
+        mut file: File,
+        id: &str,
+        tool_bytes_limit: usize,
+        tool_count_limit: usize,
+        stops: Vec<StopReceipt>,
+        through: Option<u64>,
+    ) -> Result<Self, super::SetupError> {
         use std::io::BufRead as _;
+        let read_started = SystemTime::now();
         let metadata = file
             .metadata()
             .map_err(|e| super::SetupError::Unavailable(e.to_string()))?;
         if !metadata.is_file() || metadata.len() > 256 * 1024 * 1024 {
             return Err("Claude transcript must be a regular file smaller than 256 MiB".into());
         }
-        let mut reader = std::io::BufReader::new(&mut file);
+        if through.is_some_and(|end| end > metadata.len()) {
+            return Err(super::SetupError::Unavailable(
+                "Claude transcript changed while rereading its final record".into(),
+            ));
+        }
+        let end = through.unwrap_or(metadata.len());
+        let mut reader = std::io::BufReader::new((&mut file).take(end));
         let mut nodes = HashMap::<String, HistoryNode>::new();
         let mut parents = std::collections::HashSet::new();
         let mut message_offsets = HashMap::<String, usize>::new();
@@ -10691,7 +10891,8 @@ impl History {
         let mut tool_ref_bytes = 0_usize;
         let mut tool_ref_count = 0_usize;
         let mut skipped = Vec::<Skipped>::new();
-        while position < metadata.len() {
+        let mut tail = None;
+        while position < end {
             line.clear();
             let count = std::io::Read::by_ref(&mut reader)
                 .take(MAX_PAYLOAD as u64 + 1)
@@ -10703,19 +10904,35 @@ impl History {
             if count > MAX_PAYLOAD {
                 // An oversized record is a tool's output or an attachment;
                 // skip the rest of it and keep the conversation readable.
-                skipped.push(skipped_record(&line, position as usize, true));
+                let mut record = skipped_record(&line, position as usize, true);
                 let mut length = count as u64;
-                while line.last() != Some(&b'\n') {
-                    line.clear();
-                    let more = std::io::Read::by_ref(&mut reader)
-                        .take(MAX_PAYLOAD as u64)
-                        .read_until(b'\n', &mut line)
+                if record.kind.as_deref() == Some("user")
+                    && record.shown()
+                    && record.parent.as_ref().and_then(Option::as_ref).is_some()
+                    && oversized_result::has_header(&line)
+                {
+                    let (result, remaining) = oversized_result::read(&line, &mut reader, id)
                         .map_err(|e| super::SetupError::Unavailable(e.to_string()))?;
-                    if more == 0 {
-                        break;
+                    if let Some(result) = result {
+                        record.uuid = Some(result.carrier);
+                        record.parent = Some(Some(result.parent));
+                        record.oversized_tool_result = Some(result.tool);
                     }
-                    length += more as u64;
+                    length += remaining;
+                } else {
+                    while line.last() != Some(&b'\n') {
+                        line.clear();
+                        let more = std::io::Read::by_ref(&mut reader)
+                            .take(MAX_PAYLOAD as u64)
+                            .read_until(b'\n', &mut line)
+                            .map_err(|e| super::SetupError::Unavailable(e.to_string()))?;
+                        if more == 0 {
+                            break;
+                        }
+                        length += more as u64;
+                    }
                 }
+                skipped.push(record);
                 position += length;
                 continue;
             }
@@ -10726,10 +10943,14 @@ impl History {
             }
             let (value, count) = match serde_json::from_slice::<Value>(&line) {
                 Ok(value) => (value, count),
-                // The last record, still being written by a conversation open
-                // elsewhere, is not damage: it is read whole next time.
-                Err(_) if position >= metadata.len() && line.last() != Some(&b'\n') => continue,
                 Err(_) => {
+                    if line.last() != Some(&b'\n') && through.is_none() {
+                        tail = Some((
+                            skipped_record(&line, record_offset as usize, false),
+                            position,
+                        ));
+                        break;
+                    }
                     // A record a crash cut short holds nothing that can be
                     // shown. Claude Code appends its next record to the same
                     // line, and that one is whole.
@@ -10969,8 +11190,8 @@ impl History {
                 },
             );
         }
-        for id in retracted {
-            if let Some(node) = nodes.get_mut(&id) {
+        for id in &retracted {
+            if let Some(node) = nodes.get_mut(id) {
                 node.visible = false;
                 node.tool_refs.clear();
                 node.agents.clear();
@@ -11003,11 +11224,14 @@ impl History {
         }
         leaf = leaf.or(fallback);
         // A skipped record whose later copy was read lost nothing.
-        skipped.retain(|record| {
-            record
-                .uuid
-                .as_ref()
-                .is_none_or(|uuid| !nodes.contains_key(uuid))
+        skipped.retain_mut(|record| {
+            let Some(uuid) = &record.uuid else {
+                return true;
+            };
+            if retracted.contains(uuid) {
+                record.oversized_tool_result = None;
+            }
+            !nodes.contains_key(uuid)
         });
         // The main conversation's messages in file order, to find the one a
         // skipped record followed when its parent could not be read.
@@ -11152,6 +11376,44 @@ impl History {
         let mut unplaced = Gap::default();
         let mut gaps = Vec::new();
         let mut parents = history_branches::Parents::new(&nodes, &skipped, &written);
+        let tail = tail.as_ref().map(|(record, end)| {
+            let end = *end;
+            let visible = record.shown()
+                && record
+                    .parent
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_none_or(|parent| parents.resolve(parent, record.at).is_some());
+            let mut tail = PendingTail {
+                at: record.at as u64,
+                end,
+                after: None,
+                message: record
+                    .message_id
+                    .as_ref()
+                    .and_then(|id| Some((id.clone(), *message_offsets.get(id)?))),
+                visible,
+                shown: false,
+                retry_at: None,
+                retry_delay: TRANSCRIPT_WRITE_GRACE,
+                watch: None,
+            };
+            // Watch before sampling the end, so an append after the sample
+            // can wake the adapter even if it happens before its first poll.
+            tail.arm(&file);
+            let now = Instant::now();
+            if file.metadata().is_ok_and(|metadata| metadata.len() != end) {
+                tail.retry_at = Some(now);
+            } else if old_unterminated_tail(&file, end, read_started) {
+                tail.shown = visible;
+                if tail.watch.is_none() {
+                    tail.retry_with_backoff();
+                }
+            } else {
+                tail.retry_at = Some(now + TRANSCRIPT_WRITE_GRACE);
+            }
+            tail
+        });
         for (record, crossed) in skipped
             .iter()
             .zip(&crossed)
@@ -11178,6 +11440,7 @@ impl History {
         let history_branches::Index {
             chain: records,
             result_calls,
+            unavailable_results,
             tool_identities,
             ambiguous,
         } = history_branches::index(&nodes, &seen, &mut parents)
@@ -11224,6 +11487,8 @@ impl History {
         let offset = chain.len();
         let mut history = Self {
             file,
+            tail,
+            recovered_tail: None,
             chain,
             offset,
             session_id: id.into(),
@@ -11242,6 +11507,7 @@ impl History {
             result_calls,
             stop_markers,
             stopped_tools,
+            unavailable_results,
             tool_identities,
             damaged,
             oversized,
@@ -11534,6 +11800,121 @@ impl History {
         object.remove("supersedes");
         Ok(frame)
     }
+
+    fn refresh_tail(
+        &mut self,
+        saved_root: Option<&Path>,
+        step: &mut Step,
+        append: &mut super::HistoryAppend,
+    ) -> Result<Option<HistoryRecord>, super::SetupError> {
+        use super::SetupError;
+        use std::io::BufRead as _;
+
+        let Some(tail) = &mut self.tail else {
+            return Ok(None);
+        };
+        let unavailable = |error: std::io::Error| SetupError::Unavailable(error.to_string());
+        // Re-arm before reading so a write racing this check wakes us again.
+        tail.arm(&self.file);
+        let retry_at = tail.retry_at.take();
+        let read_started = SystemTime::now();
+        let len = self.file.metadata().map_err(unavailable)?.len();
+        let mut line = Vec::new();
+        if len != tail.end && len > tail.at {
+            self.file
+                .seek(SeekFrom::Start(tail.at))
+                .map_err(unavailable)?;
+            std::io::BufReader::new(&mut self.file)
+                .take(MAX_PAYLOAD as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .map_err(unavailable)?;
+        }
+        let recovered_at = if line.is_empty() || line.len() > MAX_PAYLOAD {
+            None
+        } else if serde_json::from_slice::<Value>(&line).is_ok_and(|value| value.is_object()) {
+            Some(tail.at)
+        } else if line.last() == Some(&b'\n') {
+            trailing_record(&line).map(|(at, _)| tail.at + at as u64)
+        } else {
+            None
+        };
+        if recovered_at.is_none() && len > tail.at {
+            if !line.is_empty() {
+                tail.end = tail.at + line.len() as u64;
+                tail.retry_delay = TRANSCRIPT_WRITE_GRACE;
+            }
+            let damaged = line.len() > MAX_PAYLOAD || line.last() == Some(&b'\n');
+            if tail.visible
+                && !tail.shown
+                && (damaged || old_unterminated_tail(&self.file, tail.end, read_started))
+            {
+                append.items.push(tail.item());
+                tail.shown = true;
+            }
+            if damaged {
+                self.tail = None;
+            } else if tail.visible && !tail.shown {
+                let now = Instant::now();
+                tail.retry_at = Some(
+                    retry_at
+                        .filter(|at| line.is_empty() && *at > now)
+                        .unwrap_or(now + TRANSCRIPT_WRITE_GRACE),
+                );
+            } else if tail.watch.is_none() {
+                if let Some(at) = retry_at.filter(|at| *at > Instant::now()) {
+                    tail.retry_at = Some(at);
+                } else {
+                    tail.retry_with_backoff();
+                }
+            }
+            return Ok(None);
+        }
+
+        let record = if let Some(recovered_at) = recovered_at {
+            // Use the normal index for this record's block identities and
+            // tool dependencies. Stop at this line and leave earlier pages
+            // on their original index.
+            let mut file = self.file.try_clone().map_err(unavailable)?;
+            file.rewind().map_err(unavailable)?;
+            let stops = saved_root
+                .and_then(|root| stop_markers::load(root, &self.session_id).ok())
+                .unwrap_or_default();
+            let mut indexed = Self::index_through(
+                file,
+                &self.session_id,
+                32 * 1024 * 1024,
+                200_000,
+                stops,
+                Some(tail.at + line.len() as u64),
+            )?;
+            if let Some(at) = indexed
+                .chain
+                .iter()
+                .position(|link| link.offset() == Some(recovered_at))
+            {
+                indexed.offset = at + 1;
+                indexed.page_for_start()?.pop()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if recovered_at.is_some_and(|at| at != tail.at) {
+            // Claude can recover after a crash by appending a new record to
+            // the broken line. The earlier record is still unreadable.
+            if !tail.shown && tail.visible {
+                append.items.push(tail.item());
+            }
+        } else if tail.shown {
+            step.events.push(Event::ItemsRemoved {
+                ids: vec![tail.item().id],
+            });
+        }
+        self.tail = None;
+        Ok(record)
+    }
+
     fn page(&mut self) -> Result<Vec<HistoryRecord>, String> {
         self.page_for_start().map_err(|error| error.to_string())
     }
@@ -11592,6 +11973,11 @@ impl History {
                             .stopped_tools
                             .get(&offset)
                             .map_or_else(HashSet::new, |blocks| blocks.keys().copied().collect()),
+                        unavailable_results: self
+                            .unavailable_results
+                            .get(&offset)
+                            .cloned()
+                            .unwrap_or_default(),
                         tool_calls: HashMap::new(),
                         gap: None,
                     }
@@ -11600,6 +11986,7 @@ impl History {
                     frame: Value::Null,
                     stop_markers: Vec::new(),
                     stopped_tools: HashSet::new(),
+                    unavailable_results: HashSet::new(),
                     tool_calls: HashMap::new(),
                     gap: Some(gap),
                 },
@@ -11741,6 +12128,117 @@ impl History {
 }
 
 impl Claude {
+    fn history_for_session(&self) -> Option<&History> {
+        self.history.as_ref().filter(|history| {
+            self.session_id
+                .as_ref()
+                .is_none_or(|id| id == &history.session_id)
+        })
+    }
+
+    fn pending_tail_base(&self, message: &str) -> Option<usize> {
+        let (saved, base) = self
+            .history_for_session()?
+            .tail
+            .as_ref()?
+            .message
+            .as_ref()?;
+        (saved == message).then_some(*base)
+    }
+
+    fn recovered_tail_base(&self, carrier: &str) -> Option<usize> {
+        let (saved, base) = self.history_for_session()?.recovered_tail.as_ref()?;
+        (saved == carrier).then_some(*base)
+    }
+
+    fn refresh_history_tail(&mut self) -> Step {
+        let mut step = Step::default();
+        let Some(history) = self.history.as_mut().filter(|history| {
+            !self.busy
+                && self
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|id| id == &history.session_id)
+        }) else {
+            return step;
+        };
+        let Some(tail) = history.tail.as_ref() else {
+            return step;
+        };
+        let mut append = super::HistoryAppend {
+            after: tail
+                .shown
+                .then(|| tail.item().id)
+                .or_else(|| tail.after.clone()),
+            items: Vec::new(),
+            settles_tools: false,
+            relocate: Vec::new(),
+        };
+        match history.refresh_tail(self.saved_root.as_deref(), &mut step, &mut append) {
+            Ok(Some(record)) => {
+                let carrier = string(&record.frame, "uuid").to_owned();
+                let base = record["_cagents_block_base"]
+                    .as_u64()
+                    .map(|base| base as usize);
+                let completed = if let Some(ids) = self.carrier_items.get(&carrier) {
+                    // Live supplied the row bodies. The saved record now
+                    // tells us where they belong, even if a new turn began
+                    // before that carrier reached stdout.
+                    if !self.carrier_parent.contains_key(&carrier) {
+                        append.relocate.clone_from(ids);
+                    }
+                    self.carrier_offsets.get(&carrier).copied().or(base)
+                } else {
+                    let settles_tools =
+                        record["message"]["content"]
+                            .as_array()
+                            .is_some_and(|blocks| {
+                                blocks
+                                    .iter()
+                                    .any(|block| string(block, "type") == "tool_result")
+                            });
+                    match self.replay_history_page(&[record]) {
+                        Ok(replay) => {
+                            append.settles_tools = settles_tools;
+                            for event in replay.events {
+                                match event {
+                                    Event::Item(item) => append.items.push(item),
+                                    event => step.events.push(event),
+                                }
+                            }
+                            base
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "Cannot replay a completed Claude transcript record");
+                            None
+                        }
+                    }
+                };
+                if let Some(base) = completed
+                    && let Some(history) = &mut self.history
+                {
+                    history.recovered_tail = Some((carrier, base));
+                }
+            }
+            Err(error) => {
+                if matches!(error, super::SetupError::Unavailable(_)) {
+                    if let Some(tail) = history.tail.as_mut() {
+                        tail.retry_with_backoff();
+                    }
+                } else {
+                    history.tail = None;
+                }
+                tracing::warn!(%error, "Cannot reread a Claude transcript tail");
+            }
+            Ok(None) => {}
+        }
+        if !append.items.is_empty() || !append.relocate.is_empty() {
+            self.stop_earlier_steps(&mut append.items);
+            step.history_append = Some(append);
+        }
+        step
+    }
+
     fn elicitation(&mut self, raw: Value) -> Result<Step, String> {
         let id = required(&raw, "request_id")?.to_owned();
         let request = &raw["request"];
@@ -11831,13 +12329,10 @@ impl Claude {
             return Err("Claude elicitation response must be smaller than 30 MiB".into());
         }
         let mut step = Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
             writes: vec![
                 json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":response}}),
             ],
-            events: vec![],
+            ..Step::default()
         };
         self.retire(id, &mut step);
         Ok(step)
@@ -11849,8 +12344,9 @@ mod history_branches;
 #[cfg(test)]
 mod history_tests;
 mod narration;
+mod oversized_result;
 mod plan;
-mod saved;
+use super::saved;
 mod stop_markers;
 mod streamed_input;
 mod tool_bodies;

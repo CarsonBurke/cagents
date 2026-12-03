@@ -15,6 +15,9 @@ struct Blocked {
 impl saved::Fact for Blocked {
     const KIND: &'static str = "claude-blocked-calls";
     const LABEL: &'static str = "Claude blocked call";
+    fn validate_scope(scope: &str) -> Result<(), String> {
+        super::validate_id(scope)
+    }
     fn identity(&self) -> String {
         serde_json::json!([self.parent, self.id]).to_string()
     }

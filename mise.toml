@@ -13,17 +13,18 @@ zig = "0.17.1"
 # cagents-terminal-host, its terminal worker, and
 # cagents-host, the daemon built on both. The UI lanes select
 # the cagents-ui package, which holds the application, cagents-ui-kit, its
-# widgets and views, and cagents-ui-transcript, the chat pane's rendering
-# leaves; `ui` also selects the shared library, so one invocation covers every
+# widgets and views, cagents-ui-settings, the Settings pane, and
+# cagents-ui-transcript, the chat pane's rendering leaves; `ui` also selects the shared library, so one invocation covers every
 # package's targets in that graph.
 [vars]
 cli = "--locked --no-default-features --package cagents --package cagents-cli"
-host = "--locked --no-default-features --package cagents --package cagents-chat-host --package cagents-terminal-host --package cagents-host --package ghostty-vt --features cagents/host"
-ui = "--locked --no-default-features --package cagents --package cagents-ui --package cagents-ui-kit --package cagents-ui-transcript --features cagents/ui"
+host = "--locked --no-default-features --package cagents --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-host --package ghostty-vt --features cagents/host"
+ui = "--locked --no-default-features --package cagents --package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --features cagents/ui"
 # The integrated browser with its Wayland registry test server, which the
 # browser tests use, as main's build check selects it.
-browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-kit --package cagents-ui-transcript --features cagents-ui/browser-protocol-fixture"
+browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --features cagents-ui/browser-protocol-fixture"
 editor = "--locked --package ceditor"
+settings = "--locked --no-default-features --package cagents-ui-settings"
 # The chat pane's rendering leaves alone, without the application above them,
 # as `scripts/test-lib ui-transcript --clippy` checks them once their tests pass.
 transcript = "--locked --no-default-features --package cagents-ui-transcript"
@@ -102,6 +103,11 @@ run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set 
 description = "Type-check and lint the browserless UI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements ;; esac; exec scripts/cargo-lane clippy {{vars.ui}} "$@"'
+
+[tasks."check:settings"]
+description = "Type-check and lint the Settings pane without building the application"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.settings}} "$@"'
 
 [tasks."check:browser"]
 description = "Type-check and lint the integrated-browser UI lane"

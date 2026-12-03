@@ -279,7 +279,7 @@ impl From<PlatformError> for HostError {
 
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.
-pub fn run_retained_actor_helper() -> Option<Result<(), String>> {
+pub fn run_retained_actor_helper() -> Option<Result<std::process::ExitCode, String>> {
     crate::chat::runtime::run_retained_helper_if_requested()
 }
 
@@ -1053,6 +1053,7 @@ fn initialize_serving_host(
         state.chat_deliveries = chat_deliveries;
         state.prompt_cache = prompt_cache;
         state.enable_holder_recovery();
+        state.recovery_socket = Some(paths.socket.clone());
     }
     // A daemon that cannot open the shared-model store still hosts terminals.
     // The model is reported unavailable to the clients that ask for it, which is
@@ -1698,7 +1699,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
 
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
-    let mut ordinary_cleanup_started = false;
+    let mut ordinary_cleanup = None;
+    let mut ordinary_cleanup_finished = false;
     let mut sealed_deliveries = None;
     let mut lifecycle = lifecycle::Lifecycle::new();
     tracing::info!(
@@ -1783,16 +1785,55 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .unwrap_or_else(|p| p.into_inner())
             .is_shutting_down();
         if let Some(drain) = &ordinary_exit_drain {
-            if !ordinary_cleanup_started {
-                ordinary_cleanup_started = finish_shutdown_owners(&host, &mut runtime_error, false);
+            if let Some(receive) = &ordinary_cleanup {
+                match std::sync::mpsc::Receiver::try_recv(receive) {
+                    Ok((finished, result)) => {
+                        ordinary_cleanup = None;
+                        ordinary_cleanup_finished = finished;
+                        if let Some(error) = result {
+                            runtime_error = Some(error);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        runtime_error = Some(io::Error::other("Ordinary owner cleanup stopped"));
+                    }
+                }
+            }
+            if !ordinary_cleanup_finished
+                && ordinary_cleanup.is_none()
+                && !host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .ordinary_exit_cleanup_blocked()
+            {
+                let owner = Arc::clone(&host);
+                let (send, receive) = std::sync::mpsc::sync_channel(1);
+                match thread::Builder::new()
+                    .name("cagents-shutdown-owners".into())
+                    .spawn(move || {
+                        chat::retained_actor::settle_startups_for_exit(&owner);
+                        let mut error = None;
+                        let finished = finish_shutdown_owners(&owner, &mut error, false);
+                        let _ = send.send((finished, error));
+                        daemon::wake();
+                    }) {
+                    Ok(_) => ordinary_cleanup = Some(receive),
+                    Err(error) => {
+                        runtime_error = Some(error);
+                        thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                }
             }
             // Restored originals can lack a local reaper credit. Their
             // independent parent/startup proof must settle before either
             // ordinary teardown or the terminal-child absence seal authorizes
             // returning from the daemon.
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if ordinary_cleanup_started
+            if ordinary_cleanup_finished
                 && !state.ordinary_exit_cleanup_blocked()
+                && chat::retained_actor::startups_settled_for_exit(&state)
                 && drain.try_seal_absence()
             {
                 // The startup/reply guard, core seal and registration/reply
@@ -1814,8 +1855,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     drop(courier.take());
                     host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
                     drop(work_board.take());
-                    ordinary_cleanup_started =
-                        finish_shutdown_owners(&host, &mut runtime_error, false);
                     tracing::info!(pending = %ordinary_exit_drain.as_ref().unwrap().pending_description(),
                         "ordinary daemon exit retains its listener and lease until exact child absence is sealed");
                     continue;
@@ -1866,11 +1905,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             Err(error) => Some(error),
         };
         if let Some(error) = fatal {
-            if host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .ordinary_exit_cleanup_blocked()
-            {
+            let cleanup_blocked = {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                state.ordinary_exit_cleanup_blocked()
+                    || (ordinary_exit_drain.is_some() && !ordinary_cleanup_finished)
+            };
+            if cleanup_blocked {
                 // Preserve 1204's same-listener recovery on a broken socket.
                 // A restored owner may have no reaper epoch to wait for.
                 tracing::error!(%error, "recovery listener failed while original ownership remains retained");
@@ -1942,6 +1982,7 @@ fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryE
             return OrdinaryExit::CommittedUpgrade;
         }
         state.begin_ordinary_exit_control();
+        chat::retained_actor::cancel_startups_for_exit(&state);
         Arc::clone(&state.control_gate)
     };
     let Some(_control) = gate.exit_exclusive(listener_available) else {

@@ -126,7 +126,13 @@ fn completed_shared_close_cannot_adopt_a_replacement_worker_receipt() {
     // The current inventory may name B, even though the saved pane still
     // describes A. Neither a completion nor Active/Confirm grants B to Close.
     let authority = app.terminal_cleanup_authority(pane.id);
-    assert!(authority.requires_absence());
+    assert!(matches!(
+        &authority,
+        TerminalCleanupAuthority::Shared {
+            basis: None | Some(TerminalRemovalBasis::Absent { .. }),
+            ..
+        }
+    ));
     assert!(!authority.permits(&replacement));
     assert!(!app.shared_removal_terminal_basis(pane.id, replacement));
     assert!(!app.shared_removal_ready(pane.id));

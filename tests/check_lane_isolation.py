@@ -19,6 +19,7 @@ VARS = {
     "browser": "--no-default-features --package cagents-ui --features browser",
     "editor": "--package editor",
     "transcript": "--no-default-features --package transcript",
+    "settings": "--no-default-features --package settings",
     "dictate": "--no-default-features --package dictate",
     "cef": "--no-default-features --package browser-host --features engine",
 }
@@ -73,6 +74,9 @@ class LaneIsolationTests(unittest.TestCase):
         self.package("crates/browser-host", "browser-host", features={"engine": ["dep:cef-dll-sys"]}, dependencies={
             "cef-dll-sys": '{ path = "../../markers/cef-dll-sys", optional = true }',
         })
+        self.package("crates/settings", "settings", dependencies={
+            "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
+        })
         self.package("crates/transcript", "transcript", dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
         })
@@ -84,7 +88,7 @@ class LaneIsolationTests(unittest.TestCase):
         (path / "src/lib.rs").write_text("")
         manifest = ""
         if workspace:
-            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/transcript", "crates/browser-host"]\n'
+            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/transcript", "crates/browser-host"]\n'
                          'resolver = "3"\n\n')
         manifest += f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
         if features is not None:
@@ -112,7 +116,7 @@ class LaneIsolationTests(unittest.TestCase):
     def test_lanes_that_resolve_only_their_own_graphs_pass(self):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("8 lanes resolve only their own graphs", result.stdout)
+        self.assertIn("9 lanes resolve only their own graphs", result.stdout)
 
     def test_a_ui_lane_that_resolves_ghostty_fails_and_says_through_what(self):
         # A crate split that reunifies the host's graph with the UI's.
@@ -171,14 +175,19 @@ class LaneIsolationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("the editor lane resolves the application (cagents-ui)", result.stderr)
 
-    def test_the_transcript_must_not_test_through_the_application(self):
-        # Cargo accepts a dev-dependency back on a crate that depends on this
-        # one, which would compile the application for the transcript's tests.
-        manifest = self.root / "crates/transcript/Cargo.toml"
-        manifest.write_text(manifest.read_text() + '\n[dev-dependencies]\ncagents-ui = { path = "../cagents-ui" }\n')
-        result = self.run_check()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("the transcript lane resolves the application (cagents-ui)", result.stderr)
+    def test_isolated_ui_packages_must_not_test_through_the_application(self):
+        # A dev-dependency can pull the application into a narrow test lane.
+        for lane in ("settings", "transcript"):
+            with self.subTest(lane=lane):
+                manifest = self.root / f"crates/{lane}/Cargo.toml"
+                original = manifest.read_text()
+                try:
+                    manifest.write_text(original + '\n[dev-dependencies]\ncagents-ui = { path = "../cagents-ui" }\n')
+                    result = self.run_check()
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"the {lane} lane resolves the application (cagents-ui)", result.stderr)
+                finally:
+                    manifest.write_text(original)
 
     def test_a_selection_cargo_cannot_resolve_fails_with_its_error(self):
         self.write_vars(dict(VARS, dictate="--package no-such-package"))

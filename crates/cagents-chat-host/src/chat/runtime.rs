@@ -1,12 +1,10 @@
 //! Daemon-owned, non-PTY provider actor. Detaching never stops its transport.
+use super::native_holder::Holder;
 #[cfg(target_os = "linux")]
 use super::native_holder::NativeExit;
 use super::{
     AgentAddress, Command, Event, Item, ItemContent, Phase, Snapshot, Subagent, ToolStatus,
-    protocol::{
-        Adapter, EmbeddedFrame, HeldStop, MetadataWake, ProcessSpec, SetupError, Step,
-        TransportSpec,
-    },
+    protocol::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, SetupError, Step, TransportSpec},
 };
 use crate::account::LiveReport;
 use crate::agent::ActivityState;
@@ -49,12 +47,14 @@ pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
 pub(super) use retained_actor::execution_exit::codex_owner_abandoned;
 #[cfg(target_os = "linux")]
-pub(super) use retained_actor::execution_exit::native_holder_exit;
+pub(super) use retained_actor::execution_exit::{native_holder_exit, wait_for_exact_exit};
 #[cfg(any(test, feature = "test-support"))]
 pub use retained_actor::journal::ContinuityLoss;
 pub use retained_actor::journal::OutboxEntry;
 #[cfg(any(test, feature = "test-support"))]
 pub use retained_actor::transport::scripted_helper::{Script, ScriptedHelper};
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub use retained_actor::transport::startup_observation;
 pub use retained_actor::transport::{ActorIdentity, RetirementInspection, VerifiedRetirement};
 mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
@@ -64,6 +64,8 @@ mod store;
 pub use store::Unread;
 mod websocket;
 pub use store::Store;
+#[cfg(test)]
+pub(crate) use store::history_test;
 
 /// The refusal to interrupt a run that has already stopped being the
 /// provider's active turn, so a caller can tell a turn that ended first
@@ -113,7 +115,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_LIMIT: Duration = Duration::from_secs(300);
 // Pipe EOF may precede the kernel's child-exit publication. Do not turn that
 // short interval into an uncertain provider owner, or wait for a live writer.
-const PROTOCOL_EXIT_GRACE: Duration = Duration::from_millis(100);
+pub(super) const PROTOCOL_EXIT_GRACE: Duration = Duration::from_millis(100);
 const PRESENT_INTERVAL: Duration = Duration::from_millis(50);
 /// Frames parsed per poll iteration: bounded so a provider flood cannot starve
 /// the stdin writer or queued UI commands.
@@ -825,6 +827,7 @@ impl LocalHandle {
         let scope = crate::account::scope::LaunchAccountScope::resolve(
             source.launch.provider,
             &spec.working_directory,
+            &spec.arguments,
             |name| spec.environment.get(name).map(std::ffi::OsString::from),
         )?;
         super::protocol::claude::apply_spawn_attribution(&mut spec, store.directory());
@@ -923,14 +926,16 @@ impl LocalHandle {
                     if matches!(
                         spec.transport,
                         TransportSpec::JsonLines | TransportSpec::OwnedUnixWebSocket { .. }
-                    ) && (source.launch.provider == crate::agent::Provider::Muse
-                        || source
-                            .launch
-                            .recipe
-                            .environment
-                            .get(crate::account::routing::AUTOMATIC_MARKER)
-                            .map(String::as_str)
-                            == Some("1")) =>
+                    ) && (matches!(
+                        source.launch.provider,
+                        crate::agent::Provider::Muse | crate::agent::Provider::Antigravity
+                    ) || source
+                        .launch
+                        .recipe
+                        .environment
+                        .get(crate::account::routing::AUTOMATIC_MARKER)
+                        .map(String::as_str)
+                        == Some("1")) =>
                 {
                     Some(source.launch.provider)
                 }
@@ -942,6 +947,7 @@ impl LocalHandle {
                     crate::account::scope::LaunchAccountScope::resolve(
                         provider,
                         &spec.working_directory,
+                        &spec.arguments,
                         |name| spec.environment.get(name).map(std::ffi::OsString::from),
                     )
                 })
@@ -1052,6 +1058,10 @@ impl LocalHandle {
             idle_frame_buffer_capacity: idle_frame_buffer_capacity.clone(),
         });
         let launch_context = spec.execution.clone();
+        let scoped_antigravity = crate::agent::Provider::from_program(&spec.program)
+            == Some(crate::agent::Provider::Antigravity)
+            && crate::agent::antigravity::selected_home(&spec.arguments)
+                .is_ok_and(|home| home.is_some());
         let (begin, ready_to_begin) = crossbeam_channel::bounded(1);
         let (started, startup) = crossbeam_channel::bounded(1);
         let worker = thread::Builder::new()
@@ -1187,6 +1197,21 @@ impl LocalHandle {
                 // exited instead of waiting out an acknowledgement nobody will send.
                 let cancelled = actor.stop.load(Ordering::Acquire);
                 draining.store(true, Ordering::Release);
+                let result = if !cancelled
+                    && actor.native_holder.as_ref().is_some_and(Holder::memory_exit)
+                {
+                    let detail = result
+                        .as_ref()
+                        .err()
+                        .map_or("The Codex app-server exited.", String::as_str);
+                    Err(memory_exit_report(
+                        crate::daemon::process_scope::Killer::Oomd,
+                        false,
+                        detail,
+                    ))
+                } else {
+                    result
+                };
                 let unexpected_loss = result.is_err() && !cancelled;
                 // Only a run that ended in order left its output consistent,
                 // and only a courier still waiting needs what followed it.
@@ -1225,10 +1250,17 @@ impl LocalHandle {
                             kind: crate::notifications::Kind::Interrupted,
                         }
                     });
+                    let stderr = String::from_utf8_lossy(actor.stderr.make_contiguous());
+                    let unsupported = scoped_antigravity
+                        && (crate::agent::antigravity::rejects_home_option(&stderr)
+                            || crate::agent::antigravity::rejects_home_option(&error));
+                    let error = if unsupported {
+                        crate::agent::antigravity::ACCOUNT_HOME_UNSUPPORTED.to_owned()
+                    } else {
+                        error
+                    };
                     *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
-                    let stderr =
-                        String::from_utf8_lossy(actor.stderr.make_contiguous()).into_owned();
-                    let message = if stderr.is_empty() {
+                    let message = if unsupported || stderr.is_empty() {
                         error
                     } else {
                         format!("{error}\nProvider stderr (last 16 KiB): {stderr}")
@@ -2999,7 +3031,11 @@ fn spawn_provider(
             .map_err(|error| format!("Cannot start {}: {error}", spec.program))?;
         child.stop_detached = false;
         if let Some(scope) = &mut child.scope
-            && let Err(error) = scope.keep_commands_apart(pid, Vec::new(), wake)
+            && let Err(error) = scope.keep_commands_apart(
+                child.identity.process(),
+                &[],
+                crate::daemon::process_scope::CommandStopReporter::Local(wake),
+            )
         {
             tracing::warn!(%error, pid, "cannot monitor provider command cgroups");
         }
@@ -3464,7 +3500,6 @@ thread_local! {
 /// A provider that exited without being asked to, naming memory exhaustion
 /// when the provider's cgroup shows the system ended it for that.
 fn exit_report(child: &ChildGuard, status: std::process::ExitStatus) -> String {
-    use crate::daemon::process_scope::Killer;
     use std::os::unix::process::ExitStatusExt;
     let exited = format!("{}{status}", super::failure::PROVIDER_EXITED);
     let Some(scope) = child.scope.as_ref() else {
@@ -3473,20 +3508,27 @@ fn exit_report(child: &ChildGuard, status: std::process::ExitStatus) -> String {
     let killer = (status.signal() == Some(libc::SIGKILL))
         .then(|| scope.provider_killer())
         .flatten();
-    let out_of_memory = super::failure::PROVIDER_OUT_OF_MEMORY;
     match killer {
-        // A shared cgroup is killed whole.
-        Some(Killer::Oomd) if scope.keeps_commands_apart() => {
-            format!("{out_of_memory} systemd-oomd ended it. {exited}")
-        }
-        Some(Killer::Oomd) => format!(
-            "{out_of_memory} systemd-oomd ended it and the commands it was running. {exited}"
-        ),
-        Some(Killer::Kernel) => {
-            format!("{out_of_memory} The kernel's out-of-memory killer ended it. {exited}")
-        }
+        Some(killer) => memory_exit_report(killer, !scope.keeps_commands_apart(), &exited),
         None => exited,
     }
+}
+
+fn memory_exit_report(
+    killer: crate::daemon::process_scope::Killer,
+    shared_scope: bool,
+    detail: &str,
+) -> String {
+    use crate::daemon::process_scope::Killer;
+    let reason = match killer {
+        Killer::Oomd if shared_scope => "systemd-oomd ended it and the commands it was running.",
+        Killer::Oomd => "systemd-oomd ended it.",
+        Killer::Kernel => "The kernel's out-of-memory killer ended it.",
+    };
+    format!(
+        "{} {reason} {detail}",
+        super::failure::PROVIDER_OUT_OF_MEMORY
+    )
 }
 
 /// One notice for the commands memory exhaustion stopped since the last
@@ -3662,35 +3704,30 @@ fn accepts_courier_steer(state: &Snapshot) -> bool {
 }
 
 impl Actor {
-    fn metadata_poll(&self, timeout: i32) -> (libc::pollfd, i32) {
-        let mut watch = libc::pollfd {
-            fd: -1,
+    fn metadata_poll(&self, timeout: i32) -> ([libc::pollfd; 2], i32) {
+        let wake = self.adapter.metadata_wake().unwrap_or_default();
+        let watches = wake.watches.map(|watch| libc::pollfd {
+            fd: watch.map_or(-1, |fd| fd.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
-        };
-        match self.adapter.metadata_wake() {
-            Some(MetadataWake::Changed(fd)) => watch.fd = fd.as_raw_fd(),
-            Some(MetadataWake::RetryAt(at)) => {
-                let delay = at.saturating_duration_since(Instant::now());
-                let millis = delay.as_nanos().div_ceil(1_000_000);
-                let retry = i32::try_from(millis).unwrap_or(i32::MAX);
-                return (
-                    watch,
-                    if timeout < 0 {
-                        retry
-                    } else {
-                        timeout.min(retry)
-                    },
-                );
-            }
-            None => {}
+        });
+        let mut timeout = timeout;
+        if let Some(at) = wake.retry_at {
+            let delay = at.saturating_duration_since(Instant::now());
+            let millis = delay.as_nanos().div_ceil(1_000_000);
+            let retry = i32::try_from(millis).unwrap_or(i32::MAX);
+            timeout = if timeout < 0 {
+                retry
+            } else {
+                timeout.min(retry)
+            };
         }
-        (watch, timeout)
+        (watches, timeout)
     }
 
     fn refresh_metadata(&mut self, changed: bool) -> Result<(), String> {
-        if (changed
-            || matches!(self.adapter.metadata_wake(), Some(MetadataWake::RetryAt(at)) if at <= Instant::now()))
+        if let Some(wake) = self.adapter.metadata_wake()
+            && (changed || wake.retry_at.is_some_and(|at| at <= Instant::now()))
             && let Some(step) = self.adapter.refresh_metadata()
         {
             self.step(step)?;
@@ -3721,14 +3758,15 @@ impl Actor {
             if !self.incoming.is_empty() {
                 continue;
             }
-            let (watch, timeout) = self.metadata_poll(-1);
+            let ([first, second], timeout) = self.metadata_poll(-1);
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
-                watch,
+                first,
+                second,
             ];
             // SAFETY: poll receives initialized entries held by this actor.
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } < 0 {
@@ -3739,7 +3777,7 @@ impl Actor {
             }
             let mut buffer = [0; 64];
             while self.wake.read(&mut buffer).is_ok_and(|n| n != 0) {}
-            self.refresh_metadata(fds[1].revents != 0)?;
+            self.refresh_metadata(fds[1..].iter().any(|fd| fd.revents != 0))?;
         }
         Ok(())
     }
@@ -3794,6 +3832,7 @@ impl Actor {
         let mut garbage_total = 0u64;
         let mut last_ignored = None;
         let mut startup_progress = self.started;
+        let mut metadata_changed = false;
         loop {
             if self.stop.load(Ordering::Acquire) {
                 if closing.is_none() {
@@ -3941,6 +3980,11 @@ impl Actor {
             if self.output.len() > FRAME_LIMIT {
                 return Err("Provider stdout frame exceeds 32 MiB".into());
             }
+            // A command or provider frame from the same poll can start a
+            // turn or carry the very record the metadata watch discovered.
+            if !frames_ready {
+                self.refresh_metadata(std::mem::take(&mut metadata_changed))?;
+            }
             // Only a genuinely incomplete line is on the framing deadline.
             if frames_ready || self.output.is_empty() {
                 partial_started = None;
@@ -4061,7 +4105,7 @@ impl Actor {
             } else {
                 -1
             };
-            let (watch, poll_timeout) = self.metadata_poll(timeout);
+            let ([first, second], poll_timeout) = self.metadata_poll(timeout);
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
@@ -4091,7 +4135,8 @@ impl Actor {
                     events: libc::POLLOUT,
                     revents: 0,
                 },
-                watch,
+                first,
+                second,
                 #[cfg(target_os = "macos")]
                 libc::pollfd {
                     fd: self
@@ -4117,7 +4162,7 @@ impl Actor {
             }
             let mut buffer = [0u8; 8192];
             #[cfg(target_os = "macos")]
-            if fds[5].revents != 0
+            if fds[6].revents != 0
                 && let Some(tracker) = self
                     .child
                     .as_mut()
@@ -4195,7 +4240,7 @@ impl Actor {
                     Err(e) => return Err(format!("Provider stderr: {e}")),
                 }
             }
-            self.refresh_metadata(fds[4].revents != 0)?;
+            metadata_changed |= fds[4..6].iter().any(|fd| fd.revents != 0);
         }
     }
     /// Forgets the queued writes the provider can no longer read and nobody
@@ -4234,10 +4279,14 @@ impl Actor {
             Some(scope) => scope.take_command_stops(),
             None => return,
         };
+        self.publish_command_stops(&stops);
+    }
+
+    fn publish_command_stops(&mut self, stops: &[crate::daemon::process_scope::CommandStop]) {
         if stops.is_empty() {
             return;
         }
-        let message = command_stop_report(&stops, self.command_stops);
+        let message = command_stop_report(stops, self.command_stops);
         self.command_stops += stops.len();
         self.apply(Event::Error {
             message,
@@ -5068,6 +5117,24 @@ impl Actor {
         // Stop further Store writes, then report the original error after
         // this bounded frame's semantic proof has been published.
         let mut frame_error = None;
+        if let Some(append) = step.history_append {
+            let result = self
+                .store
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .append_history(append);
+            match result {
+                Ok(warnings) => {
+                    self.touch();
+                    step.events
+                        .extend(warnings.into_iter().map(|message| Event::Error {
+                            message,
+                            fatal: false,
+                        }));
+                }
+                Err(error) => frame_error = Some(error),
+            }
+        }
         for event in step.events {
             if matches!(event, Event::TurnStartConfirmed) {
                 if !suppress_current_notification {
@@ -6345,18 +6412,20 @@ fn stop_running_steps(items: &mut [Arc<Item>]) {
 /// available for status and selective Stop.
 fn trim_subagents(state: &mut Snapshot) {
     const RICH_HISTORY: usize = 32;
-    // The provider bounds its unloaded listing separately. A catalog row
-    // does not buy history by evicting a followed child's transcript.
+    // The provider bounds its unloaded listing separately. A catalog row,
+    // running or settled, neither evicts a followed child's transcript nor
+    // is itself retired: its notice would then recreate it as a nameless
+    // child that only looks like it is working.
     let mut followed = state
         .subagents
         .iter()
-        .filter(|agent| !agent.last_seen_running())
+        .filter(|agent| !agent.listed_only())
         .count();
     while followed > RICH_HISTORY {
         let Some(finished) = state
             .subagents
             .iter()
-            .position(|agent| !agent.last_seen_running() && !agent.is_live())
+            .position(|agent| !agent.listed_only() && !agent.is_live())
         else {
             break;
         };
@@ -6367,7 +6436,7 @@ fn trim_subagents(state: &mut Snapshot) {
         .subagents
         .iter_mut()
         .rev()
-        .filter(|agent| !agent.last_seen_running())
+        .filter(|agent| !agent.listed_only())
         .skip(RICH_HISTORY)
     {
         agent.items.clear();
@@ -6619,6 +6688,6 @@ pub(crate) fn notification_frames_with_probe_for_test<R>(
 mod tests;
 
 /// Explicit retained-helper dispatch after Rust runtime initialization.
-pub fn run_retained_helper_if_requested() -> Option<Result<(), String>> {
+pub fn run_retained_helper_if_requested() -> Option<Result<std::process::ExitCode, String>> {
     retained_actor::transport::run_helper_if_requested()
 }

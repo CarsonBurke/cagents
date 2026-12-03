@@ -1411,12 +1411,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-git-watch"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "notify",
+ "tempfile",
+]
+
+[[package]]
 name = "cagents-host"
 version = "0.2.7"
 dependencies = [
  "ashpd 0.12.3",
  "cagents",
  "cagents-chat-host",
+ "cagents-git-watch",
  "cagents-terminal-host",
  "clap",
  "crossbeam-channel",
@@ -1507,7 +1517,9 @@ dependencies = [
  "cagents-browser",
  "cagents-browser-import",
  "cagents-dictate",
+ "cagents-git-watch",
  "cagents-ui-kit",
+ "cagents-ui-settings",
  "cagents-ui-transcript",
  "cookie 0.18.2",
  "crossbeam-channel",
@@ -1606,6 +1618,18 @@ dependencies = [
  "url",
  "uuid",
  "yaml-rust",
+]
+
+[[package]]
+name = "cagents-ui-settings"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-dictate",
+ "cagents-ui-kit",
+ "libcosmic",
+ "serde",
+ "tokio",
 ]
 
 [[package]]

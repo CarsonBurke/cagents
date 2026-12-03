@@ -1757,22 +1757,45 @@ fn notification_early_completion_buffer_is_bounded_and_replay_replaces_in_place(
     for _ in 0..32 {
         adapter.receive(frame("same-old-turn")).unwrap();
     }
-    let (count, bytes) = adapter
+    let mut full = frame("same-old-turn");
+    let turn = &mut full["params"]["turn"];
+    let text = "\"café\"\n";
+    // Keep each item within its own limit while filling the turn budget.
+    turn["items"] = json!([
+        {"id":"first","type":"agentMessage","text":text},
+        {"id":"second","type":"agentMessage","text":text},
+        {"id":"third","type":"agentMessage","text":text},
+    ]);
+    let padding = crate::agent_execution::MAX_RESULT_BYTES - turn.to_string().len();
+    for (index, item) in turn["items"].as_array_mut().unwrap().iter_mut().enumerate() {
+        let bytes = padding / 3 + usize::from(index < padding % 3);
+        item["text"] = json!(format!("{text}{}", "x".repeat(bytes)));
+    }
+    adapter.receive(full.clone()).unwrap();
+    let early = adapter
         .pending
         .values()
         .find_map(|pending| match pending {
-            Pending::Turn {
-                early, early_bytes, ..
-            } => Some((early.len(), *early_bytes)),
+            Pending::Turn { early, .. } => Some(early),
             _ => None,
         })
         .unwrap();
-    assert_eq!(count, 1);
-    let raw = frame("same-old-turn");
+    assert_eq!(early.len(), 1);
+    let completed = early["same-old-turn"].completed.as_ref().unwrap();
     assert_eq!(
-        bytes,
-        serde_json::to_vec(&raw["params"]["turn"]).unwrap().len()
+        completed.encoded_bytes,
+        crate::agent_execution::MAX_RESULT_BYTES
     );
+    assert_eq!(completed.turn, full["params"]["turn"]);
+    assert!(
+        adapter
+            .receive(frame("over-byte-budget"))
+            .unwrap_err()
+            .contains("correlation capacity")
+    );
+
+    // Replacing the large result with a smaller one releases its byte charge.
+    adapter.receive(frame("same-old-turn")).unwrap();
     for index in 0..7 {
         adapter
             .receive(frame(&format!("unrelated-{index}")))
@@ -2415,6 +2438,13 @@ fn adapter() -> Codex {
     }
 }
 
+fn assert_retry_notice(item: &Item, expected: &str) {
+    assert_eq!(item.role, Role::System);
+    assert!(item.id.starts_with("codex-retry:"));
+    assert!(chat::failure::provider_error_text(Provider::Codex, item).is_none());
+    assert!(matches!(&item.content, ItemContent::Text { text, .. } if text == expected));
+}
+
 #[test]
 fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
     let mut adapter = adapter();
@@ -2424,20 +2454,12 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
     let [Event::Item(item)] = first.events.as_slice() else {
         panic!("{:?}", first.events)
     };
-    assert_eq!(item.role, Role::System);
-    assert_eq!(
-        chat::failure::provider_error_text(Provider::Codex, item),
-        Some("Reconnecting... 1/2")
-    );
-    assert!(chat::failure::provider_error_text(Provider::Claude, item).is_none());
+    assert_retry_notice(item, "Reconnecting... 1/2");
     let [Event::Item(next)] = second.events.as_slice() else {
         panic!("{:?}", second.events)
     };
     assert_ne!(item.id, next.id);
-    assert_eq!(
-        chat::failure::provider_error_text(Provider::Codex, next),
-        Some("Reconnecting... 1/2")
-    );
+    assert_retry_notice(next, "Reconnecting... 1/2");
     for (cause, expected_kind) in [
         (
             "You've hit your limit · resets 1:30pm (America/Los_Angeles)",
@@ -2459,12 +2481,8 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
         let [Event::Item(error)] = retry.events.as_slice() else {
             panic!("retry must remain only a timeline item");
         };
-        assert!(error.id.starts_with("codex-notice:"));
+        assert_retry_notice(error, &raw);
         assert_ne!(error.id, item.id);
-        assert_eq!(
-            chat::failure::provider_error_text(Provider::Codex, error),
-            Some(raw.as_str())
-        );
         assert_eq!(
             chat::failure::Failure::parse(Provider::Codex, &raw)
                 .unwrap()
@@ -2494,26 +2512,34 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
 }
 
 #[test]
-fn child_retry_is_recorded_in_the_child_timeline() {
-    let mut parent = adapter();
-    let mut child = adapter();
-    child.thread = Some("child-thread".into());
-    child.is_child = true;
-    parent
-        .children
-        .insert("child-thread".into(), Box::new(child));
-    let step = parent.receive(json!({"method":"error","params":{"threadId":"child-thread","turnId":"child-turn","willRetry":true,"error":{"message":"Reconnecting... 1/2"}}})).unwrap();
-    let [Event::SubagentItem { id, item }] = step.events.as_slice() else {
-        panic!("A child retry must remain only in its exact child timeline");
-    };
-    assert_eq!(id, "child-thread");
-    assert_eq!(item.role, Role::System);
-    assert!(item.id.starts_with("codex-notice:"));
-    assert_eq!(
-        chat::failure::provider_error_text(Provider::Codex, item),
-        Some("Reconnecting... 1/2")
-    );
-    assert!(chat::failure::provider_error_text(Provider::Claude, item).is_none());
+fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
+    let retry = "Reconnecting... 1/2";
+    for (outcome, status, detail) in [
+        ("completed", ToolStatus::Succeeded, ""),
+        ("failed", ToolStatus::Failed, "Turn failed"),
+    ] {
+        let (parent, mut frames) = child_error_runtime_fixture();
+        frames.push(json!({"method":"error","params":{"threadId":"child-thread","turnId":"child-turn","willRetry":true,"error":{"message":retry}}}));
+        frames.push(json!({"method":"turn/completed","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":outcome,"items":[]}}}));
+        frames.push(parent_question_after_child_error());
+        let (receipts, state) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+            Box::new(parent),
+            frames,
+            false,
+        );
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].0.kind, crate::notifications::Kind::Waiting);
+        assert_child_error_parent_and_sibling(&state);
+        let child = state
+            .subagents
+            .iter()
+            .find(|child| child.id == "child-thread")
+            .unwrap();
+        assert_eq!(child.status, status);
+        assert_eq!(child.detail, detail);
+        assert_eq!(child.items.len(), 2);
+        assert_retry_notice(&child.items[1], retry);
+    }
 }
 
 #[test]
@@ -2779,13 +2805,13 @@ fn terminal_child_error_originals_survive_actor_store_without_parent_contaminati
         .iter()
         .filter(|item| chat::failure::provider_error_text(Provider::Codex, item).is_some())
         .collect();
-    assert_eq!(notices.len(), 4);
+    assert_eq!(notices.len(), 3);
     assert_eq!(
         notices
             .iter()
             .map(|item| chat::failure::provider_error_text(Provider::Codex, item).unwrap())
             .collect::<Vec<_>>(),
-        [first.as_str(), second, first.as_str(), retry]
+        [first.as_str(), second, first.as_str()]
     );
     assert_eq!(
         notices
@@ -2793,7 +2819,7 @@ fn terminal_child_error_originals_survive_actor_store_without_parent_contaminati
             .map(|item| &item.id)
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        4
+        3
     );
     assert!(
         notices
@@ -2805,11 +2831,12 @@ fn terminal_child_error_originals_survive_actor_store_without_parent_contaminati
     assert_eq!(
         child.items.len(),
         6,
-        "Original answer, four failures and unmarked advisory all remain"
+        "Original answer, three failures, retry and warning all remain"
     );
     assert!(
         matches!(&child.items[0].content, ItemContent::Text {text,..} if text == "Original child work")
     );
+    assert_retry_notice(&child.items[4], retry);
     assert!(matches!(&child.items[5].content, ItemContent::Text {text,..} if text == &first));
 }
 
@@ -3005,10 +3032,15 @@ fn sparse_child_diagnostic_shapes_preserve_exact_fallback_without_lifecycle_clai
                 panic!("only an exact child diagnostic is allowed");
             };
             assert_eq!(id, "child-thread");
-            assert_eq!(
-                chat::failure::provider_error_text(Provider::Codex, item),
-                Some(error.to_string().as_str())
-            );
+            let message = error.to_string();
+            if flag == true {
+                assert_retry_notice(item, &message);
+            } else {
+                assert_eq!(
+                    chat::failure::provider_error_text(Provider::Codex, item),
+                    Some(message.as_str())
+                );
+            }
             assert!(observed.writes.is_empty());
             assert!(!parent.busy && !parent.children["child-thread"].busy);
         }
@@ -3718,6 +3750,77 @@ fn child_hydration_buffers_live_output_and_routes_unique_rpc_ids() {
     assert!(foreign.events.is_empty());
 }
 
+fn child_delta(text: &str) -> Value {
+    json!({"method":"item/agentMessage/delta","params":{
+        "threadId":"child-exact","turnId":"turn","itemId":"answer","delta":text
+    }})
+}
+
+#[test]
+fn child_hydration_overflow_replays_live_frames_in_order() {
+    for (limit, snippets, byte_limit) in [
+        (
+            "frame count",
+            (0..128).map(|index| format!("delta {index}\n")).collect(),
+            None,
+        ),
+        (
+            "encoded bytes",
+            vec!["first: \"café\"\n".into(), "second".into()],
+            Some(512 * 1024),
+        ),
+    ] {
+        let mut parent = adapter();
+        let mut discovered = Step::default();
+        parent
+            .discover_child("child-exact", &json!({"status":"running"}), &mut discovered)
+            .unwrap();
+
+        let mut frames: Vec<_> = snippets.iter().map(|text| child_delta(text)).collect();
+        if let Some(byte_limit) = byte_limit {
+            // Include escaped and multibyte characters in the counted JSON.
+            frames[1]["params"]["padding"] = json!("");
+            let encoded: usize = frames.iter().map(|frame| frame.to_string().len()).sum();
+            frames[1]["params"]["padding"] = json!("x".repeat(byte_limit - encoded));
+        }
+        for frame in frames {
+            assert!(parent.receive(frame).unwrap().events.is_empty(), "{limit}");
+        }
+
+        let overflow = parent.receive(child_delta("overflow")).unwrap();
+        let deltas: Vec<_> = overflow
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentTextDelta { id, delta, .. } if id == "child-exact" => {
+                    Some(delta.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut expected: Vec<_> = snippets.iter().map(String::as_str).collect();
+        expected.push("overflow");
+        assert_eq!(deltas, expected, "{limit}");
+        assert!(!parent.child_buffer.contains_key("child-exact"));
+
+        let late = parent
+            .receive(json!({"id":discovered.writes[0]["id"],"result":{
+                "thread":{"id":"child-exact","status":{"type":"idle"}},
+                "initialTurnsPage":{"data":[{"id":"old","status":"completed",
+                    "items":[{"id":"stale","type":"agentMessage","text":"stale history"}]
+                }],"nextCursor":null}
+            }}))
+            .unwrap();
+        assert!(
+            !late.events.iter().any(|event| matches!(
+                event,
+                Event::SubagentItem { .. } | Event::SubagentTextDelta { .. }
+            )),
+            "{limit}"
+        );
+    }
+}
+
 #[test]
 fn a_queue_removal_is_answered_as_removed_or_refused() {
     for (answer, removed) in [
@@ -4234,6 +4337,161 @@ fn a_subagent_listing_pages_past_32_children_and_keeps_the_newest_live() {
             "data":(0..32).map(child).collect::<Vec<_>>(),"nextCursor":"more"}}))
         .unwrap();
     assert!(listing(&last).is_none());
+}
+
+#[test]
+fn a_reopened_conversation_lists_its_many_settled_subagents_without_working_ones() {
+    let mut parent = adapter();
+    let mut state = chat::Snapshot::default();
+    let project = crate::chat::runtime::project_events_for_test;
+    let id = |index: usize| format!("child-{index:03}");
+    // A new app-server has loaded no child. The conversation's own history
+    // names the oldest ones before the listing is answered, so every live
+    // place is taken by a child nothing has yet said the state of.
+    let items: Vec<Value> = (0..100)
+        .map(|index| {
+            json!({"type":"subAgentActivity","id":format!("spawn-{index}"),"kind":"started",
+                "agentThreadId":id(index),"agentPath":format!("/root/task_{index}")})
+        })
+        .collect();
+    let mut opened = Step::default();
+    parent
+        .page(
+            &json!({"data":[{"id":"turn","status":"completed","itemsView":"full","items":items}],
+                "nextCursor":null}),
+            &mut opened,
+            false,
+        )
+        .unwrap();
+    assert_eq!(resumes(&opened).len(), MAX_LIVE_CHILDREN);
+    let reads = resumes(&opened);
+    project(&mut state, std::mem::take(&mut opened.events));
+
+    // Newest first, a few pages, every child not loaded.
+    let mut request = Step::default();
+    parent
+        .list_children(&mut request, None, 0, Vec::new())
+        .unwrap();
+    let mut next = request.writes[0].clone();
+    let threads: Vec<Value> = (0..100)
+        .rev()
+        .map(|index| {
+            json!({"id":id(index),"parentThreadId":"thread-exact",
+            "status":{"type":if index == 60 { "systemError" } else { "notLoaded" }},
+            "source":{"subAgent":{"thread_spawn":{"parent_thread_id":"thread-exact",
+                "agent_nickname":format!("Nick {index}"),
+                "agent_path":format!("/root/task_{index}")}}}})
+        })
+        .collect();
+    let pages = threads.chunks(32).count();
+    for (page, data) in threads.chunks(32).enumerate() {
+        let cursor = (page + 1 < pages).then(|| format!("page-{}", page + 1));
+        let step = parent
+            .receive(json!({"id":next["id"],"result":{"data":data,"nextCursor":cursor}}))
+            .unwrap();
+        if cursor.is_some() {
+            next = listing(&step).expect("the next page").clone();
+        }
+        project(&mut state, step.events);
+    }
+    // Last, the live children's own reads.
+    for (read, child) in reads {
+        // Two were cut off mid-turn; Codex reports one of them as failed.
+        let cut_off = child == id(3) || child == id(5);
+        let status = if cut_off { "inProgress" } else { "completed" };
+        let thread = if child == id(5) {
+            "systemError"
+        } else {
+            "idle"
+        };
+        let step = parent
+            .receive(json!({"id":read,"result":{
+                "thread":{"id":child,"status":{"type":thread}},
+                "initialTurnsPage":{"data":[{"id":"turn","status":status,"itemsView":"full",
+                    "items":[]}],"nextCursor":null}}}))
+            .unwrap();
+        project(&mut state, step.events);
+    }
+
+    assert_eq!(state.subagent_activity().working, 0);
+    assert!(!state.is_working());
+    assert_eq!(
+        state.subagents.len(),
+        100,
+        "every listed child stays listed"
+    );
+    let find = |index: usize| {
+        state
+            .subagents
+            .iter()
+            .find(|agent| agent.id == id(index))
+            .unwrap()
+    };
+    for index in 0..100 {
+        let agent = find(index);
+        assert_eq!(agent.kind, format!("Nick {index}"));
+        assert_eq!(agent.description, format!("Task {index}"));
+        assert_eq!(agent.listed_only(), index >= 32);
+        assert_eq!(
+            agent.unloaded(),
+            (index >= 32 && index != 60).then_some(chat::UNLOADED_CHILD)
+        );
+        assert_eq!(
+            agent
+                .items
+                .iter()
+                .any(|item| item.id == unloaded_notice_id(&agent.id)),
+            index >= 32
+        );
+    }
+    assert_eq!(find(3).status, ToolStatus::Stopped);
+    assert_eq!(find(4).status, ToolStatus::Succeeded);
+    assert_eq!(find(5).status, ToolStatus::Failed);
+    assert_eq!(find(60).status, ToolStatus::Failed);
+
+    // One that really starts again is working, under its own name.
+    let live = parent
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"turn-2",
+            "item":{"type":"subAgentActivity","id":"again","kind":"interacted",
+                "agentThreadId":id(90),"agentPath":"/root/task_90"}}}),
+        )
+        .unwrap();
+    project(&mut state, live.events);
+    let working: Vec<_> = state
+        .subagents
+        .iter()
+        .filter(|agent| agent.is_running())
+        .map(|agent| agent.id.as_str())
+        .collect();
+    assert_eq!(working, [id(90)]);
+    let started = state
+        .subagents
+        .iter()
+        .find(|agent| agent.id == id(90))
+        .unwrap();
+    assert_eq!(started.kind, "Nick 90");
+    assert!(!started.listed_only() && started.items.is_empty());
+}
+
+#[test]
+fn a_listed_unread_subagent_of_unknown_status_is_not_shown_working() {
+    let mut parent = adapter();
+    let mut step = Step::default();
+    parent
+        .discover_child_as(
+            "unread",
+            &json!({"parentThreadId":"thread-exact"}),
+            ChildName::Listed,
+            false,
+            false,
+            &mut step,
+        )
+        .unwrap();
+    let mut state = chat::Snapshot::default();
+    crate::chat::runtime::project_events_for_test(&mut state, step.events);
+    assert_eq!(state.subagents[0].status, ToolStatus::Ended);
+    assert!(!state.is_working());
 }
 
 #[test]
@@ -6157,6 +6415,80 @@ fn command_output_reaches_the_transcript_without_terminal_escapes() {
         Event::Item(Item { content: ItemContent::Command { output, .. }, .. })
         if output == "Start\n   Compiling a\n 2/2\n")));
     assert!(adapter.output_streams.is_empty());
+}
+
+#[test]
+fn paired_live_and_saved_history_preserves_command_and_answer_through_store() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+
+    let command = json!({"id":"paired-command","type":"commandExecution",
+        "command":"printf hello","cwd":"/work/project","status":"completed",
+        "aggregatedOutput":"hello","exitCode":0});
+    let answer = json!({"id":"paired-answer","type":"agentMessage","text":"Hello"});
+    let mut live_adapter = adapter();
+    let mut live = HistoryHarness::default();
+    for frame in [
+        json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":"paired-turn","status":"inProgress","items":[]}}}),
+        json!({"method":"item/started","params":{"threadId":"thread-exact",
+            "turnId":"paired-turn","item":{"id":"paired-command",
+                "type":"commandExecution","command":"printf hello","cwd":"/work/project",
+                "status":"inProgress","aggregatedOutput":""}}}),
+        json!({"method":"item/commandExecution/outputDelta","params":{
+            "threadId":"thread-exact","turnId":"paired-turn",
+            "itemId":"paired-command","delta":"hello"}}),
+        json!({"method":"item/completed","params":{"threadId":"thread-exact",
+            "turnId":"paired-turn","item":command.clone()}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread-exact",
+            "turnId":"paired-turn","itemId":"paired-answer","delta":"Hel"}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread-exact",
+            "turnId":"paired-turn","itemId":"paired-answer","delta":"lo"}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+            "turn":{"id":"paired-turn","status":"completed",
+                "items":[command.clone(),answer.clone()]}}}),
+    ] {
+        live.apply(live_adapter.receive(frame).unwrap().events);
+    }
+
+    let mut saved_adapter = adapter();
+    let mut saved_step = Step::default();
+    saved_adapter
+        .page(
+            &json!({"data":[{"id":"paired-turn","status":"completed",
+                "items":[command,answer]}],"nextCursor":null}),
+            &mut saved_step,
+            false,
+        )
+        .unwrap();
+    let mut saved = HistoryHarness::default();
+    saved.apply(saved_step.events);
+
+    // Loading a completed turn restores its transcript without announcing a
+    // fresh completion. Live observation times are the only item difference.
+    assert!(matches!(
+        live.completions.as_slice(),
+        [Event::TurnFinished {
+            outcome: crate::notifications::Kind::Succeeded,
+            ..
+        }]
+    ));
+    live.assert_matches(&mut saved);
+    assert_eq!(live.snapshot.items.len(), 2);
+    assert_eq!(live.snapshot.items[0].id, "paired-turn/paired-command");
+    assert_eq!(live.snapshot.items[0].role, Role::Assistant);
+    assert!(
+        matches!(&live.snapshot.items[0].content, ItemContent::Command {
+        command, action: CommandAction::Run, status: ToolStatus::Succeeded,
+        output, exit_code: Some(0), working_directory, ..
+    } if command == "printf hello" && output == "hello" && working_directory == "/work/project")
+    );
+    assert_eq!(live.snapshot.items[1].id, "paired-turn/paired-answer");
+    assert_eq!(live.snapshot.items[1].role, Role::Assistant);
+    assert!(
+        matches!(&live.snapshot.items[1].content, ItemContent::Text {
+        text, thinking: false, phase: Phase::Final,
+    } if text == "Hello")
+    );
 }
 
 #[test]

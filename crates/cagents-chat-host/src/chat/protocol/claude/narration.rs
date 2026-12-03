@@ -13,6 +13,7 @@
 //! narration would put the model's private working in the transcript's prose;
 //! narration drawn as reasoning is only folded away.
 
+use super::super::protobuf::field;
 use base64::Engine as _;
 use serde_json::Value;
 
@@ -60,66 +61,4 @@ fn signed_as_narration(signature: &str) -> bool {
         .and_then(|envelope| field(envelope, 1))
         .and_then(|header| field(header, 8))
         == Some(NARRATION)
-}
-
-/// The payload of the one length-delimited field `number` in `message`.
-///
-/// `None` when the field is absent, repeated, not length-delimited, or when
-/// anything in the message fails to parse.
-fn field(message: &[u8], number: u64) -> Option<&[u8]> {
-    let mut rest = message;
-    let mut found = None;
-    while !rest.is_empty() {
-        let tag = varint(&mut rest)?;
-        if tag >> 3 == 0 {
-            return None;
-        }
-        let payload = match tag & 7 {
-            0 => {
-                varint(&mut rest)?;
-                None
-            }
-            1 => Some(take(&mut rest, 8)?),
-            2 => {
-                let len = usize::try_from(varint(&mut rest)?).ok()?;
-                Some(take(&mut rest, len)?)
-            }
-            5 => Some(take(&mut rest, 4)?),
-            // Groups (3 and 4) are long deprecated, and 6 and 7 don't exist.
-            _ => return None,
-        };
-        if tag >> 3 == number {
-            if found.is_some() || tag & 7 != 2 {
-                return None;
-            }
-            found = payload;
-        }
-    }
-    found
-}
-
-fn take<'a>(rest: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
-    if rest.len() < len {
-        return None;
-    }
-    let (taken, after) = rest.split_at(len);
-    *rest = after;
-    Some(taken)
-}
-
-/// A base-128 varint of at most ten bytes that fits in 64 bits.
-fn varint(rest: &mut &[u8]) -> Option<u64> {
-    let mut value = 0u64;
-    for (index, &byte) in rest.iter().enumerate().take(10) {
-        let bits = u64::from(byte & 0x7f);
-        if index == 9 && bits > 1 {
-            return None;
-        }
-        value |= bits << (7 * index);
-        if byte & 0x80 == 0 {
-            *rest = &rest[index + 1..];
-            return Some(value);
-        }
-    }
-    None
 }

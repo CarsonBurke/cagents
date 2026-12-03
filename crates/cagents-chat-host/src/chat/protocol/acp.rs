@@ -27,13 +27,14 @@
 //! Antigravity's subagents are listed apart from the parent, with the steps
 //! of theirs that reach its session; see [`subagents`].
 use super::{Adapter, MetadataWake, ProcessSpec, QueuedInput, Step};
+use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Capabilities, Choice, Command, Event, Item, ItemContent, Launch, PlanState, PlanStep,
     PromptMode, Request, RequestKind, Role, SkillReach, SlashCommand, ToolStatus,
 };
 use crate::notifications::Kind;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 pub mod antigravity;
@@ -42,7 +43,9 @@ use super::elicitation;
 mod history;
 pub mod muse;
 mod prompt;
+mod question_records;
 mod rpc;
+mod subagent_records;
 mod subagents;
 #[cfg(test)]
 mod tests;
@@ -247,12 +250,24 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
         Some(model) => Some(Setting::Model { model, reasoning }),
         None => reasoning.map(Setting::Reasoning),
     };
+    let question_records = if launch.provider == crate::agent::Provider::Antigravity {
+        question_records::Records::for_launch(&launch.recipe)
+    } else {
+        None
+    };
+    let subagent_records = (launch.provider == crate::agent::Provider::Antigravity)
+        .then(|| subagent_records::Records::for_launch(&launch.recipe))
+        .flatten();
     Ok((
         spec,
         Acp {
             profile,
             cwd,
             resume: launch.session_id.clone(),
+            question_records,
+            subagents: subagents::Subagents::new(subagent_records),
+            separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
+                && crate::agent::antigravity::selected_home(&launch.recipe.arguments)?.is_some(),
             settings: [selection, mode.map(Setting::Mode)]
                 .into_iter()
                 .flatten()
@@ -382,6 +397,8 @@ struct Permission {
     call: String,
     /// The subagent that asks, where it is not the parent.
     subagent: Option<String>,
+    /// The child is asking outside the turn that started it.
+    background: bool,
 }
 
 /// What an open request asks the reader for.
@@ -415,6 +432,7 @@ impl Asks {
             return None;
         };
         Some(match (outcome, form) {
+            (Outcome::Answered(_), _) if fields.iter().any(|field| field.secret) => return None,
             (Outcome::Answered(content), Some(form)) if !fields.is_empty() => {
                 form.summary(content, fields)
             }
@@ -436,6 +454,7 @@ impl Permission {
 }
 
 struct Acp {
+    separate_antigravity_home: bool,
     profile: &'static Profile,
     cwd: String,
     resume: Option<String>,
@@ -462,6 +481,7 @@ struct Acp {
     first_run_mode: Option<ConfirmedChoice>,
     commands: Vec<SlashCommand>,
     replay: Option<history::Replay>,
+    question_records: Option<question_records::Records>,
     calls: tools::Calls,
     subagents: subagents::Subagents,
     segment: Option<Segment>,
@@ -485,6 +505,7 @@ struct Acp {
 impl Acp {
     fn new(profile: &'static Profile) -> Self {
         Self {
+            separate_antigravity_home: false,
             profile,
             cwd: String::new(),
             resume: None,
@@ -506,6 +527,7 @@ impl Acp {
             first_run_mode: None,
             commands: Vec::new(),
             replay: None,
+            question_records: None,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
             segment: None,
@@ -1071,7 +1093,7 @@ impl Acp {
         if !self.profile.backgrounds_commands {
             return;
         }
-        let waits = self.permissions.is_empty()
+        let waits = self.permissions.values().all(|request| request.background)
             && !self.subagents.working()
             && self.calls.only_background_live();
         if let Some(turn) = self.turn.as_mut().filter(|turn| !turn.cancelling)
@@ -1096,7 +1118,7 @@ impl Acp {
     ) -> Result<Step, String> {
         let bytes = blocks
             .iter()
-            .map(|block| serde_json::to_vec(block).map_or(0, |encoded| encoded.len()))
+            .map(|block| encoded_len(block, usize::MAX).unwrap_or_default())
             .sum::<usize>();
         let held = self.queued.iter().map(|queued| queued.bytes).sum::<usize>();
         if self.queued.len() >= MAX_QUEUED || held + bytes > MAX_QUEUED_BYTES {
@@ -1286,23 +1308,12 @@ impl Acp {
         for (id, content) in self.calls.stop_running() {
             step.events.push(Event::Item(tool_item(id, content)));
         }
-        // An agent that ended its turn can no longer act on an answer.
-        if !self.permissions.is_empty() {
-            let unanswered = std::mem::take(&mut self.permissions);
-            for (id, permission) in &unanswered {
-                step.writes
-                    .push(rpc::result(&permission.rpc, permission.cancelled()));
-                self.unanswered(
-                    permission,
-                    "The turn ended before it was answered",
-                    &mut step.events,
-                );
-                step.events.push(Event::RequestResolved { id: id.clone() });
-            }
-            self.released(unanswered.into_values(), &mut step.events);
-            step.events.push(Event::Waiting(false));
-        }
-        step.events.extend(self.subagents.settle(kind));
+        self.cancel_requests("The turn ended before it was answered", false, step);
+        step.events.extend(self.subagents.settle(
+            kind,
+            self.session.as_deref(),
+            turn.cancelling && self.profile.cancel_stops_background,
+        ));
         if let Some(message) = notice {
             step.events.push(Event::Error {
                 message,
@@ -1449,6 +1460,17 @@ impl Acp {
             .as_str()
             .filter(|version| version.len() <= 64)
             .map(str::to_owned);
+        if self.separate_antigravity_home
+            && !self
+                .agent_version
+                .as_deref()
+                .is_some_and(crate::agent::antigravity::supports_account_home)
+        {
+            return self.fail(
+                crate::agent::antigravity::ACCOUNT_HOME_UNSUPPORTED.into(),
+                step,
+            );
+        }
         let capabilities = &result["agentCapabilities"];
         self.images = capabilities["promptCapabilities"]["image"].as_bool() == Some(true);
         self.list_titles = capabilities["sessionCapabilities"]["list"].is_object();
@@ -1540,22 +1562,29 @@ impl Acp {
         let call_id = call["toolCallId"].as_str().unwrap_or_default().to_owned();
         let known_parent_call = self.calls.contains(&call_id);
         let live = self.turn.is_some() && self.replay.is_none();
+        let session = self.session.as_deref().filter(|_| self.replay.is_none());
         let child = if self.profile.subagents {
-            self.subagents.step(call, live)
+            self.subagents.step(call, live, session, None)
         } else {
             None
         };
         let subagent = match child {
             Some(events) => {
                 step.events.extend(events);
-                self.at_work(&mut step.events);
-                self.subagents.owner(&call_id).map(str::to_owned)
+                let owner = self.subagents.owner(&call_id).map(str::to_owned);
+                if owner
+                    .as_deref()
+                    .is_some_and(|id| self.subagents.is_live(id))
+                {
+                    self.at_work(&mut step.events);
+                }
+                owner
             }
             None => {
                 if self.profile.subagents {
                     step.events.extend(self.subagents.invoked(call, live));
                 }
-                if let Some((id, content)) = self.calls.merge(call) {
+                if let Some((id, content)) = self.calls.merge(call, None) {
                     self.segment = None;
                     step.events.push(Event::Item(tool_item(id, content)));
                 }
@@ -1576,17 +1605,27 @@ impl Acp {
             })
             .take(16)
             .collect::<Vec<_>>();
-        // A request that cannot be answered, that arrives after the reader
-        // stopped the turn, or beyond what a reader could work through, is
-        // cancelled as the protocol requires.
+        let background = self.background_request(subagent.as_deref());
+        // Explicit Stop takes background requests with it when the
+        // profile's session cancellation also stops background work.
         let stopping = self.turn.as_ref().is_some_and(|turn| turn.cancelling);
-        if options.is_empty() || stopping || self.permissions.len() >= MAX_PERMISSIONS {
+        if options.is_empty()
+            || (stopping && (!background || self.profile.cancel_stops_background))
+            || self.permissions.len() >= MAX_PERMISSIONS
+        {
             step.writes.push(rpc::result(
                 rpc,
                 json!({"outcome": {"outcome": "cancelled"}}),
             ));
             self.declined(&call_id, ToolStatus::Stopped, &mut step.events);
+            if background && !self.has_request(&call_id) {
+                step.events
+                    .extend(self.subagents.settle_request(&call_id, ToolStatus::Stopped));
+            }
             return;
+        }
+        if background {
+            step.events.extend(self.subagents.reopen_request(&call_id));
         }
         if live
             && !call_id.is_empty()
@@ -1635,14 +1674,11 @@ impl Acp {
             actions,
         }));
         step.events.push(Event::Waiting(true));
-        // A subagent that has ended, such as one asking after its turn, is
-        // not shown waiting again.
-        if let Some(subagent) = subagent
-            .as_ref()
-            .filter(|subagent| self.subagents.is_live(subagent))
-        {
-            step.events.push(subagents::waiting(subagent.clone(), true));
+        if let Some(subagent) = &subagent {
+            step.events
+                .push(subagents::waiting(subagent.clone(), true, background));
         }
+        self.subagents.request_open(&call_id, true);
         self.permissions.insert(
             id,
             Permission {
@@ -1655,6 +1691,7 @@ impl Acp {
                 ),
                 call: call_id,
                 subagent,
+                background,
             },
         );
     }
@@ -1676,13 +1713,37 @@ impl Acp {
             ));
             return;
         }
-        if stopping || self.turn.is_none() || self.permissions.len() >= MAX_PERMISSIONS {
+        let child = self.profile.subagents && subagents::child_of(&call).is_some();
+        if self.permissions.len() >= MAX_PERMISSIONS
+            || (self.turn.is_none() && (!child || self.stage != Stage::Ready))
+        {
             step.writes
                 .push(rpc::result(rpc, json!({"action": "cancel"})));
             return;
         }
-        // Asking is work of the turn's, not a wait on background commands.
-        self.at_work(&mut step.events);
+        // A child can ask before its tool call update. Give the question a
+        // transcript step so its answer has a place to go.
+        if child
+            && !self
+                .subagents
+                .calls(&call)
+                .is_some_and(|calls| !calls.needs_question_title(&call))
+        {
+            let update =
+                json!({"toolCallId": call, "title": "Run ask_question", "status": "pending"});
+            let questions = self.question_records.as_ref().zip(self.session.as_deref());
+            step.events.extend(
+                self.subagents
+                    .step(
+                        &update,
+                        self.turn.is_some(),
+                        self.session.as_deref(),
+                        questions,
+                    )
+                    .into_iter()
+                    .flatten(),
+            );
+        }
         let message = params["message"].as_str().unwrap_or_default().trim();
         let (asks, fields, actions, description) =
             match elicitation::form(&params["requestedSchema"], elicitation::Dialect::Acp) {
@@ -1749,10 +1810,35 @@ impl Acp {
                     )
                 }
             };
+        let subagent = self.subagents.owner(&call).map(str::to_owned);
+        let background = self.background_request(subagent.as_deref());
+        let permission = Permission {
+            rpc: rpc.clone(),
+            asks,
+            call,
+            subagent,
+            background,
+        };
+        if stopping && (!background || self.profile.cancel_stops_background) {
+            step.writes.push(rpc::result(rpc, permission.cancelled()));
+            self.unanswered(
+                &permission,
+                "Stopped before it was answered",
+                &mut step.events,
+            );
+            return;
+        }
+        if background {
+            step.events
+                .extend(self.subagents.reopen_request(&permission.call));
+        }
+        if !background {
+            self.at_work(&mut step.events);
+        }
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);
-        let subagent = self.subagents.owner(&call).map(str::to_owned);
-        let who = match &subagent {
+        let subagent = &permission.subagent;
+        let who = match subagent {
             Some(subagent) => self.subagents.name(subagent).to_string(),
             None => self.profile.label.to_owned(),
         };
@@ -1765,21 +1851,12 @@ impl Acp {
             actions,
         }));
         step.events.push(Event::Waiting(true));
-        if let Some(subagent) = subagent
-            .as_ref()
-            .filter(|subagent| self.subagents.is_live(subagent))
-        {
-            step.events.push(subagents::waiting(subagent.clone(), true));
+        if let Some(subagent) = subagent {
+            step.events
+                .push(subagents::waiting(subagent.clone(), true, background));
         }
-        self.permissions.insert(
-            id,
-            Permission {
-                rpc: rpc.clone(),
-                asks,
-                call,
-                subagent,
-            },
-        );
+        self.subagents.request_open(&permission.call, true);
+        self.permissions.insert(id, permission);
     }
 
     /// Keeps `record`, what became of a form's questions, as the output of
@@ -1787,9 +1864,11 @@ impl Acp {
     /// card is gone.
     fn record(&mut self, permission: &Permission, record: String, events: &mut Vec<Event>) {
         // A subagent's call is kept with the subagent's own steps.
+        let questions = self.question_records.as_ref().zip(self.session.as_deref());
         if permission.subagent.is_some() {
-            events.extend(self.subagents.answered(&permission.call, record));
-        } else if let Some((id, content)) = self.calls.answered(&permission.call, record) {
+            events.extend(self.subagents.answered(&permission.call, record, questions));
+        } else if let Some((id, content)) = self.calls.answered(&permission.call, record, questions)
+        {
             events.push(Event::Item(tool_item(id, content)));
         }
     }
@@ -1811,21 +1890,74 @@ impl Acp {
         }
     }
 
+    fn background_request(&self, subagent: Option<&str>) -> bool {
+        self.stage == Stage::Ready && subagent.is_some_and(|id| !self.subagents.is_live(id))
+    }
+
+    fn has_request(&self, call: &str) -> bool {
+        self.permissions.values().any(|open| open.call == call)
+    }
+
     /// The subagents of `answered` requests no longer wait, unless another
     /// of theirs is still open.
-    fn released(&self, answered: impl IntoIterator<Item = Permission>, events: &mut Vec<Event>) {
-        let asked: BTreeSet<_> = answered
-            .into_iter()
-            .filter_map(|permission| permission.subagent)
-            .collect();
-        for subagent in asked {
+    fn released(
+        &mut self,
+        answered: impl IntoIterator<Item = Permission>,
+        events: &mut Vec<Event>,
+    ) {
+        let mut asked = BTreeMap::new();
+        for permission in answered {
+            let Some(subagent) = permission.subagent else {
+                continue;
+            };
+            if !self.has_request(&permission.call) {
+                self.subagents.request_open(&permission.call, false);
+            }
+            asked.insert(subagent, permission.background);
+        }
+        for (subagent, background) in asked {
             if !self
                 .permissions
                 .values()
                 .any(|open| open.subagent.as_ref() == Some(&subagent))
             {
-                events.push(subagents::waiting(subagent, false));
+                events.push(subagents::waiting(subagent, false, background));
             }
+        }
+    }
+
+    fn cancel_requests(&mut self, why: &str, include_background: bool, step: &mut Step) {
+        let cancelled: Vec<_> = self
+            .permissions
+            .extract_if(.., |_, request| include_background || !request.background)
+            .collect();
+        if cancelled.is_empty() {
+            return;
+        }
+        for (id, permission) in &cancelled {
+            step.writes
+                .push(rpc::result(&permission.rpc, permission.cancelled()));
+            self.unanswered(permission, why, &mut step.events);
+            self.settle_background_request(permission, ToolStatus::Stopped, &mut step.events);
+            step.events.push(Event::RequestResolved { id: id.clone() });
+        }
+        self.released(
+            cancelled.into_iter().map(|(_, permission)| permission),
+            &mut step.events,
+        );
+        if self.permissions.is_empty() {
+            step.events.push(Event::Waiting(false));
+        }
+    }
+
+    fn settle_background_request(
+        &mut self,
+        permission: &Permission,
+        status: ToolStatus,
+        events: &mut Vec<Event>,
+    ) {
+        if permission.background && !self.has_request(&permission.call) {
+            events.extend(self.subagents.settle_request(&permission.call, status));
         }
     }
 
@@ -1846,6 +1978,7 @@ impl Acp {
                 "Withdrawn before it was answered",
                 &mut step.events,
             );
+            self.settle_background_request(permission, ToolStatus::Stopped, &mut step.events);
         }
         step.writes
             .push(rpc::error(rpc, rpc::REQUEST_CANCELLED, "Request cancelled"));
@@ -1897,16 +2030,23 @@ impl Acp {
                 }
             }
             "tool_call" | "tool_call_update" => {
+                let questions = self.question_records.as_ref().zip(self.session.as_deref());
                 // A subagent's step is its own, not the parent's, though the
                 // turn is at work on it.
                 let child = if self.profile.subagents {
-                    self.subagents.step(update, live)
+                    let session = self.session.as_deref().filter(|_| self.replay.is_none());
+                    self.subagents.step(update, live, session, questions)
                 } else {
                     None
                 };
                 if let Some(child) = child {
                     events.extend(child);
-                    if live {
+                    if live
+                        && update["toolCallId"]
+                            .as_str()
+                            .and_then(|call| self.subagents.owner(call))
+                            .is_some_and(|owner| self.subagents.is_live(owner))
+                    {
                         self.at_work(&mut events);
                     }
                 } else {
@@ -1924,7 +2064,7 @@ impl Acp {
                     if self.profile.subagents {
                         events.extend(self.subagents.invoked(update, live));
                     }
-                    if let Some((id, content)) = self.calls.merge(update) {
+                    if let Some((id, content)) = self.calls.merge(update, questions) {
                         self.segment = None;
                         events.push(Event::Item(tool_item(id, content)));
                     }
@@ -2280,7 +2420,7 @@ impl Adapter for Acp {
     }
 
     fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
-        self.first_model_deadline.map(MetadataWake::RetryAt)
+        self.first_model_deadline.map(MetadataWake::retry)
     }
 
     fn refresh_metadata(&mut self) -> Option<Step> {
@@ -2491,23 +2631,11 @@ impl Adapter for Acp {
                     "session/cancel",
                     json!({"sessionId": self.session.as_deref().unwrap_or_default()}),
                 ));
-                // The protocol requires every open approval to be answered
-                // as cancelled once the turn is.
-                if !self.permissions.is_empty() {
-                    let cancelled = std::mem::take(&mut self.permissions);
-                    for (id, permission) in &cancelled {
-                        step.writes
-                            .push(rpc::result(&permission.rpc, permission.cancelled()));
-                        self.unanswered(
-                            permission,
-                            "Stopped before it was answered",
-                            &mut step.events,
-                        );
-                        step.events.push(Event::RequestResolved { id: id.clone() });
-                    }
-                    self.released(cancelled.into_values(), &mut step.events);
-                    step.events.push(Event::Waiting(false));
-                }
+                self.cancel_requests(
+                    "Stopped before it was answered",
+                    self.profile.cancel_stops_background,
+                    &mut step,
+                );
                 step.events.push(Event::Status {
                     busy: true,
                     detail: chat::TURN_STOPPING.into(),
@@ -2555,6 +2683,11 @@ impl Adapter for Acp {
                 // A call refused is over, whether or not the agent says so.
                 if declined && matches!(permission.asks, Asks::Approval(_)) {
                     self.declined(&permission.call, ToolStatus::Denied, &mut step.events);
+                    self.settle_background_request(
+                        &permission,
+                        ToolStatus::Denied,
+                        &mut step.events,
+                    );
                 }
                 // The question goes with its card; its call keeps what was
                 // asked and answered.

@@ -198,6 +198,110 @@ fn pending_close_can_retire_its_reservation_but_not_a_started_or_replaced_one() 
 }
 
 #[test]
+fn a_shared_absence_cannot_commit_during_retry_discovery() {
+    let (directory, host, _worker, pane, mut removal) = prepared();
+    let source = terminal(&pane);
+    let socket = directory.path().join("fixture.sock");
+    let ModelEdit::ChangeView {
+        change: Change::RemoveSource { terminal, .. },
+        ..
+    } = &mut removal
+    else {
+        unreachable!()
+    };
+    {
+        let mut state = host.lock().unwrap();
+        state.recovery_socket = Some(socket.clone());
+        state.retire_terminal(source.id).unwrap();
+        *terminal = Some(state.terminal_removal_basis(&source).unwrap());
+    }
+    let retry = crate::daemon::RecoveryLease::acquire(&socket, Duration::ZERO).unwrap();
+    assert_refused(&host, &removal);
+    drop(retry);
+
+    assert!(edit(&host, 1, removal).unwrap().views[0].panes.is_empty());
+}
+
+#[test]
+fn shared_close_and_canonical_retry_serialize_before_worker_start() {
+    use crate::host::state::AFTER_SPAWN_RESERVATION;
+
+    for close_first in [true, false] {
+        let (directory, host, _worker, pane, mut removal) = prepared();
+        let source = terminal(&pane);
+        let ModelEdit::ChangeView {
+            change: Change::RemoveSource {
+                terminal, capture, ..
+            },
+            ..
+        } = &mut removal
+        else {
+            unreachable!()
+        };
+        let capture = Box::new(capture.clone().unwrap());
+        {
+            let mut state = host.lock().unwrap();
+            state.retire_terminal(source.id).unwrap();
+            *terminal = Some(state.terminal_removal_basis(&source).unwrap());
+        }
+
+        let launch = LaunchRecipe {
+            program: directory.path().join("never-starts").display().to_string(),
+            ..source.launch.clone()
+        };
+        let replacement = TerminalSession {
+            id: TerminalId::new(),
+            predecessor: Some(source.id),
+            recovery_origin: Some(source.recovery_origin.unwrap_or(source.id)),
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: launch.clone(),
+                last_exit: None,
+            },
+            launch,
+            ..source
+        };
+        let request = ClientRequest::SpawnTerminalRetry {
+            capture,
+            session: replacement,
+            options: Default::default(),
+        };
+
+        if close_first {
+            assert!(edit(&host, 1, removal).unwrap().views[0].panes.is_empty());
+            AFTER_SPAWN_RESERVATION.with(|slot| {
+                slot.replace(Some(Box::new(|| {
+                    panic!("Retry reached spawn after its shared pane closed");
+                })));
+            });
+        } else {
+            let closing_host = Arc::clone(&host);
+            AFTER_SPAWN_RESERVATION.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    assert_refused(&closing_host, &removal);
+                })));
+            });
+        }
+        let result = process_request(&host, 2, request);
+        let hook = AFTER_SPAWN_RESERVATION.with(|slot| slot.take());
+
+        if close_first {
+            let refusal = result.unwrap_err();
+            assert_eq!(
+                refusal.code,
+                crate::terminal_ipc::ProtocolErrorCode::ViewConflict
+            );
+            assert!(hook.is_some());
+        } else {
+            assert!(
+                hook.is_none(),
+                "Retry must reach the actual host reservation"
+            );
+            assert_eq!(snapshot(&host, None).unwrap().views[0].panes, [pane]);
+        }
+    }
+}
+
+#[test]
 fn shared_close_fences_same_id_worker_replacement_even_after_retirement() {
     let (_directory, host, _original, pane, removal) = prepared();
     let replacement = RenderStreamFixture::new(|_| {});

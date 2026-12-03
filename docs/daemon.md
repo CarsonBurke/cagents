@@ -71,10 +71,12 @@ When you later log in to a desktop that exports its environment to the systemd
 user manager, as GNOME, KDE Plasma and most Wayland compositors do, each
 terminal the daemon launches takes `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
 `SSH_AUTH_SOCK`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`,
-`XDG_SESSION_DESKTOP` and `DESKTOP_SESSION` from the user manager as they are
-at that moment. A variable the user manager doesn't have keeps the daemon's
-own value, and one a session's launch sets itself is never replaced. Terminals
-already running keep the environment they started with. Every daemon that
+`XDG_SESSION_DESKTOP`, `DESKTOP_SESSION` and the compositor's IPC socket
+(`NIRI_SOCKET`, `SWAYSOCK`, `I3SOCK` or `HYPRLAND_INSTANCE_SIGNATURE`) from
+the user manager as they are at that moment. A variable the user manager
+doesn't have keeps the daemon's own value, and one a session's launch sets
+itself is never replaced. Terminals already running keep the environment they
+started with. Every daemon that
 replaces it does the same, such as one an update starts, even when
 `cagents daemon stop` and a new `daemon start` come between, until the user
 manager stops: the next boot with lingering, or your last logout without it.
@@ -84,6 +86,13 @@ unit takes effect from the next boot. A desktop that does not export these
 variables leaves terminals without them;
 `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY SSH_AUTH_SOCK` in
 its startup exports them.
+
+Native agents receive the same variables, first from the app that starts or
+resumes one, then, for a daemon started at boot, from the user manager as
+terminals do, then from the daemon's own environment. A variable the conversation's launch sets or
+unsets itself is never replaced, and one started from a terminal keeps that
+terminal's. A conversation never saves them: resumed, it takes the session
+current then, so a socket from an earlier login is not handed on.
 
 The unit runs the installation's stable `cagents`: an `install.sh`
 installation's `current/bin/cagents`, whatever its `--prefix`, which every
@@ -129,7 +138,7 @@ What a later protocol only added detail to is sent as the CLI knew it: on
 protocols before 166, a subagent waiting on its own background work reads as
 running, on protocols before 199, an agent waiting for approval or for
 an answer reads as waiting, and on protocols before 201, a conversation's
-usage leaves out where it auto-compacts. On protocols before 258, a plan an agent proposes is sent as an approval with the same actions. On protocols before 261, a sent message's receipt leaves out how the live conversation it was handed to took it, which that CLI tells by the message's state and the recipient's: it is sent a steer as delivered to a working recipient, a prompt as delivered to an idle one, and a hand-over the conversation has yet to confirm as still waiting. On protocols before 262, an agent waiting for its plan to be reviewed reads as waiting for approval, and so does its notification. A snapshot sent before protocol 225 also
+usage leaves out where it auto-compacts. On protocols before 258, a plan an agent proposes is sent as an approval with the same actions. On protocols before 261, a sent message's receipt leaves out how the live conversation it was handed to took it, which that CLI tells by the message's state and the recipient's: it is sent a steer as delivered to a working recipient, a prompt as delivered to an idle one, and a hand-over the conversation has yet to confirm as still waiting. On protocols before 262, an agent waiting for its plan to be reviewed reads as waiting for approval, and so does its notification. On protocols before 263, a pull request leaves out when and as whom GitHub was read. A snapshot sent before protocol 225 also
 leaves out its count of the history outside the loaded window.
 An admitted CLI from before protocol 179 receives store contention as a
 retryable `Internal` error so it can decode the reply. One from before protocol 188

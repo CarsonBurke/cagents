@@ -667,6 +667,11 @@ impl Launch {
                 }
             } else {
                 arguments.push(argument.clone());
+                if inline.is_none()
+                    && (self.provider.is_cwd_option(flag) || self.provider.is_value_option(flag))
+                {
+                    arguments.push(original.next()?.clone());
+                }
             }
         }
         self.provider.append_resume(&mut arguments, id.into());
@@ -1285,9 +1290,6 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     {
         return false;
     }
-    let Some(home) = crate::account::home_variable(source.launch.provider) else {
-        return false;
-    };
     let names = crate::account::credential_overrides(source.launch.provider);
     if replacement
         .launch
@@ -1304,13 +1306,34 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     candidate.reset_owned_codex_listener();
     let original = &mut original.launch.recipe;
     let candidate = &mut candidate.launch.recipe;
-    if original.environment.get(home) == candidate.environment.get(home) {
+    if source.launch.provider == Provider::Antigravity {
+        use crate::agent::antigravity::{bind_home, selected_home};
+
+        let (Ok(old_home), Ok(new_home)) = (
+            selected_home(&original.arguments),
+            selected_home(&candidate.arguments),
+        ) else {
+            return false;
+        };
+        if old_home == new_home
+            || bind_home(&mut original.arguments, None).is_err()
+            || bind_home(&mut candidate.arguments, None).is_err()
+        {
+            return false;
+        }
+    } else if let Some(home) = crate::account::home_variable(source.launch.provider) {
+        if original.environment.get(home) == candidate.environment.get(home) {
+            return false;
+        }
+        for recipe in [&mut *original, &mut *candidate] {
+            recipe.environment.remove(home);
+            // The system Claude login binds its home by leaving it unset.
+            recipe.unset_environment.remove(home);
+        }
+    } else {
         return false;
     }
     for recipe in [&mut *original, &mut *candidate] {
-        recipe.environment.remove(home);
-        // The system Claude login binds its home by leaving it unset.
-        recipe.unset_environment.remove(home);
         recipe
             .environment
             .retain(|name, _| !names.contains(&name.as_str()));
@@ -2429,7 +2452,28 @@ pub fn codex_agent_task(path: &str) -> Option<String> {
 /// status changes aren't subscribed. It travels in the existing detail field.
 pub const UNLOADED_CHILD_RUNNING: &str = "Last seen running · transcript not loaded";
 
+/// As [`UNLOADED_CHILD_RUNNING`], for a child the listing reported not to be
+/// running. Nothing has read how its last turn ended.
+pub const UNLOADED_CHILD: &str = "Transcript not loaded";
+
 impl Subagent {
+    /// What stands in for the state of a child known only from its provider's
+    /// thread listing, whose transcript this connection doesn't follow. A
+    /// failure is an outcome the listing itself reports, so it is shown.
+    pub fn unloaded(&self) -> Option<&'static str> {
+        match self.status {
+            ToolStatus::Running => self.last_seen_running().then_some(UNLOADED_CHILD_RUNNING),
+            ToolStatus::Failed => None,
+            _ => self.listed_only().then_some(UNLOADED_CHILD),
+        }
+    }
+
+    /// Whether the child is known only from its provider's thread listing.
+    pub fn listed_only(&self) -> bool {
+        self.last_seen_running()
+            || self.status != ToolStatus::Running && self.detail == UNLOADED_CHILD
+    }
+
     pub fn last_seen_running(&self) -> bool {
         self.status == ToolStatus::Running && self.detail == UNLOADED_CHILD_RUNNING
     }
@@ -5581,6 +5625,31 @@ mod tests {
         assert!(is_account_recovery(&on_linked, &moved(&on_linked, &system)));
         // Staying on the same home changes no account.
         assert!(!is_account_recovery(&source, &moved(&source, &system)));
+    }
+
+    #[test]
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn antigravity_recovery_changes_only_the_selected_home() {
+        let provider = Provider::Antigravity;
+        let account = crate::account::Account::system(provider);
+        let mut source = fresh_session(
+            provider,
+            crate::model::TerminalId::new(),
+            "/work".into(),
+            &account,
+        )
+        .unwrap();
+        source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        source.launch.recipe.arguments = vec!["--model".into(), "gemini".into()];
+        let mut replacement = source.clone();
+        replacement.id = crate::model::TerminalId::new();
+        let account =
+            crate::account::Account::linked(provider, uuid::Uuid::new_v4(), "/linked".into());
+        account.bind_home(&mut replacement.launch.recipe).unwrap();
+        assert!(is_account_recovery(&source, &replacement));
+        assert!(is_account_recovery(&replacement, &source));
+        replacement.launch.recipe.arguments.push("--sandbox".into());
+        assert!(!is_account_recovery(&source, &replacement));
     }
 
     /// A conversation on the system login exports the home its sign-in

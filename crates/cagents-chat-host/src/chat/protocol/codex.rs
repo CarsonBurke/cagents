@@ -5,6 +5,7 @@
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
 use super::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, ServerIdentity, Step, TransportSpec};
 use crate::account::{self, LiveReport};
+use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Answer, Attachment, Capabilities, ChangeKind, Choice, Command, CommandAction, Event,
     Field, FileChange, Item, ItemContent, Launch, Model, Phase, PlanState, PlanStep, PromptMode,
@@ -59,8 +60,11 @@ fn skill_source<'a>(path: &str, others: impl Iterator<Item = &'a str>) -> String
 }
 
 const MAX_PENDING: usize = 128;
+const MAX_EARLY_TURNS: usize = 8;
 const MAX_MODELS: usize = 512;
 const MAX_ACTIVE_ITEMS: usize = 128;
+const MAX_CHILD_HYDRATION_FRAMES: usize = 128;
+const MAX_CHILD_HYDRATION_BYTES: usize = 512 * 1024;
 const MAX_ITEM_BYTES: usize = 512 * 1024;
 // Reserve for every possible byte count, leaving the rest for real output.
 const OUTPUT_MARKER_BYTES: usize =
@@ -727,7 +731,6 @@ enum Pending {
         /// Completion can precede this exact request's acknowledgement.
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
-        early_bytes: usize,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
@@ -992,7 +995,7 @@ struct Codex {
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,
-    child_buffer: BTreeMap<String, Vec<Value>>,
+    child_buffer: BTreeMap<String, ChildFrameBuffer>,
     /// Children whose thread read waits for their parent child's, by parent.
     waiting_child_resumes: BTreeMap<String, Vec<String>>,
     /// The children a subagent listing published without reading them,
@@ -1014,6 +1017,26 @@ struct Codex {
     /// The repository the session's directory is in, which a turn diff's
     /// paths are relative to, once looked up.
     repo_root: Option<Option<PathBuf>>,
+}
+
+/// Live frames awaiting a child's initial history. The byte budget measures
+/// compact JSON, including syntax and escaping.
+#[derive(Default)]
+struct ChildFrameBuffer {
+    frames: Vec<Value>,
+    encoded_bytes: usize,
+}
+
+impl ChildFrameBuffer {
+    fn encoded_bytes_after(&self, frame: &Value) -> Option<usize> {
+        if self.frames.len() >= MAX_CHILD_HYDRATION_FRAMES {
+            return None;
+        }
+
+        let available = MAX_CHILD_HYDRATION_BYTES - self.encoded_bytes;
+        let bytes = encoded_len(frame, available).ok()?;
+        Some(self.encoded_bytes + bytes)
+    }
 }
 
 /// Where the nickname shown for a child was learned, from oldest to newest.
@@ -1052,9 +1075,15 @@ struct TurnDiff {
     shown: bool,
 }
 
+#[derive(Clone)]
+struct EarlyCompletion {
+    turn: Value,
+    encoded_bytes: usize,
+}
+
 #[derive(Clone, Default)]
 struct EarlyNotification {
-    completed: Option<Value>,
+    completed: Option<EarlyCompletion>,
     /// Later activity cannot be undone by an old RPC reply after scalar idle.
     superseded: bool,
     preview: crate::chat::notification::Preview,
@@ -1297,6 +1326,11 @@ impl Codex {
         let status = agent_status(&metadata["status"]);
         let only_listed_running =
             origin == ChildName::Listed && status == Some(ToolStatus::Running);
+        // A listing that says nothing of an unread child, not last seen
+        // running, must not leave the runtime to take it for a working one.
+        let status = status.or_else(|| {
+            (!load && self.listed_unloaded.get(id) != Some(&true)).then_some(ToolStatus::Ended)
+        });
         let mut newly_loaded = false;
         if discovered && load {
             if self.children.len() >= MAX_LIVE_CHILDREN {
@@ -1369,7 +1403,8 @@ impl Codex {
             child.unloaded_notice_pending = previous.is_some();
             self.children.insert(id.into(), Box::new(child));
             newly_loaded = previous.is_some() && !awaiting_observation;
-            self.child_buffer.insert(id.into(), Vec::new());
+            self.child_buffer
+                .insert(id.into(), ChildFrameBuffer::default());
             // Codex resumes a nested child only through its loaded parent and
             // refuses it while that parent's own read is still outstanding,
             // as it is when one listing discovers both.
@@ -1410,6 +1445,8 @@ impl Codex {
             .is_some_and(|child| child.subagent_detail == chat::UNLOADED_CHILD_RUNNING);
         let detail = if projecting_unloaded || (!load && status == Some(ToolStatus::Running)) {
             Some(chat::UNLOADED_CHILD_RUNNING.into())
+        } else if !load && status.is_some() {
+            Some(chat::UNLOADED_CHILD.into())
         } else {
             newly_loaded.then(String::new)
         };
@@ -1540,7 +1577,7 @@ impl Codex {
         if let Some(child) = self.children.get_mut(id) {
             child.ready = true;
         }
-        let buffered = self.child_buffer.remove(id).unwrap_or_default();
+        let buffered = self.child_buffer.remove(id).unwrap_or_default().frames;
         let quiet = buffered.is_empty();
         for frame in buffered {
             if let Some(child) = self.children.get_mut(id) {
@@ -1712,10 +1749,8 @@ impl Codex {
         };
         let id = string(turn, "id")?;
         if execution.turn.is_none() {
-            let bytes = serde_json::to_vec(turn)
-                .map_err(|error| error.to_string())?
-                .len();
-            if execution.early.len() >= 8
+            let bytes = encoded_len(turn, usize::MAX).map_err(|error| error.to_string())?;
+            if execution.early.len() >= MAX_EARLY_TURNS
                 || execution.early_bytes.saturating_add(bytes)
                     > crate::agent_execution::MAX_RESULT_BYTES
             {
@@ -2237,22 +2272,26 @@ impl Codex {
         if !self.is_child || self.busy || self.subagent_detail == chat::UNLOADED_CHILD_RUNNING {
             return;
         }
-        let Some(status) = turn.and_then(|turn| agent_status(&turn["status"])) else {
+        let Some(turn) = turn else {
             return;
         };
-        if status == ToolStatus::Running || self.subagent_status == Some(status) {
+        let (status, detail) = match agent_status(&turn["status"]) {
+            // A turn a thread at rest never ended: the server running it
+            // went away first.
+            Some(ToolStatus::Running) if self.subagent_status == Some(ToolStatus::Failed) => return,
+            Some(ToolStatus::Running) => (ToolStatus::Stopped, String::new()),
+            Some(status) => (status, turn_detail(&turn["status"])),
+            None => return,
+        };
+        if self.subagent_status == Some(status) {
             return;
         }
         self.subagent_status = Some(status);
         self.subagent_waiting = false;
-        self.subagent_detail = turn
-            .map(|turn| turn_detail(&turn["status"]))
-            .unwrap_or_default();
+        self.subagent_detail = detail.clone();
         step.events.push(Event::Status {
             busy: false,
-            detail: turn
-                .map(|turn| turn_detail(&turn["status"]))
-                .unwrap_or_default(),
+            detail,
         });
     }
 
@@ -2948,7 +2987,7 @@ impl Adapter for Codex {
                         let mut params = json!({"threadId":self.thread,"input":input});
                         if self.selection_dirty { params["model"] = json!(self.selected); params["effort"] = json!(self.reasoning); }
                         self.notification_revision = self.notification_revision.wrapping_add(1);
-                        self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new(), early_bytes: 0 })?;
+                        self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new() })?;
                         self.notification_turn = None;
                         step.notification_preview = Some(Default::default());
                         self.suggestion_turn = None;
@@ -3227,7 +3266,7 @@ impl Codex {
                     .get(id)
                     .is_some_and(|child| !child.history_loading)
                 {
-                    for buffered in self.child_buffer.remove(id).unwrap_or_default() {
+                    for buffered in self.child_buffer.remove(id).unwrap_or_default().frames {
                         let content = self.children.get_mut(id).unwrap().receive(buffered)?;
                         self.child_step(id, content, &mut step)?;
                     }
@@ -3986,7 +4025,7 @@ impl Codex {
                             self.turn = Some(id.to_owned());
                             self.notification_turn = Some(id.to_owned());
                             let completion = self.receive(json!({"method":"turn/completed",
-                            "params":{"threadId":self.thread,"turn":completed}}))?;
+                            "params":{"threadId":self.thread,"turn":completed.turn}}))?;
                             step.events.extend(completion.events);
                             step.writes.extend(completion.writes);
                         }
@@ -4223,7 +4262,7 @@ impl Codex {
                     {
                         Vec::new()
                     } else {
-                        self.child_buffer.remove(&id).unwrap_or_default()
+                        self.child_buffer.remove(&id).unwrap_or_default().frames
                     };
                     for frame in buffered {
                         if let Some(child) = self.children.get_mut(&id) {
@@ -4351,18 +4390,12 @@ impl Codex {
                     )?;
                 }
                 if let Some(buffer) = self.child_buffer.get_mut(id) {
-                    if buffer.len() < 128
-                        && buffer
-                            .iter()
-                            .map(|frame| frame.to_string().len())
-                            .sum::<usize>()
-                            + frame.to_string().len()
-                            <= 512 * 1024
-                    {
-                        buffer.push(frame.clone());
+                    if let Some(encoded_bytes) = buffer.encoded_bytes_after(&frame) {
+                        buffer.frames.push(frame);
+                        buffer.encoded_bytes = encoded_bytes;
                         return Ok(step);
                     }
-                    for buffered in self.child_buffer.remove(id).unwrap_or_default() {
+                    for buffered in self.child_buffer.remove(id).unwrap_or_default().frames {
                         let content = self.children.get_mut(id).unwrap().receive(buffered)?;
                         self.child_step(id, content, &mut step)?;
                     }
@@ -4526,21 +4559,26 @@ impl Codex {
                     method == "turn/started" || self.notification_turn.as_deref() == Some(turn_id);
                 if !current {
                     step.suppress_current_notification = true;
-                    if let Some(Pending::Turn { early, early_bytes, .. }) =
+                    if let Some(Pending::Turn { early, .. }) =
                         self.pending.values_mut().find(|pending| matches!(pending,
                             Pending::Turn { notification_revision, .. } if *notification_revision == self.notification_revision))
                     {
-                        let bytes = serde_json::to_vec(turn).map_err(|error| error.to_string())?.len();
-                        let previous = early.get(turn_id).and_then(|entry| entry.completed.as_ref()).map(serde_json::to_vec)
-                            .transpose().map_err(|error| error.to_string())?.map_or(0, |value| value.len());
-                        let next_bytes = early_bytes.saturating_sub(previous).saturating_add(bytes);
-                        if (!early.contains_key(turn_id) && early.len() >= 8)
-                            || next_bytes > crate::agent_execution::MAX_RESULT_BYTES
-                        {
-                            return Err("Codex notification completion exceeded pending request correlation capacity".into());
+                        let limit_error = "Codex notification completion exceeded pending request correlation capacity";
+                        if early.len() >= MAX_EARLY_TURNS && !early.contains_key(turn_id) {
+                            return Err(limit_error.into());
                         }
-                        *early_bytes = next_bytes;
-                        early.entry(turn_id.to_owned()).or_default().completed = Some(turn.clone());
+                        let retained_bytes: usize = early
+                            .iter()
+                            .filter(|(id, _)| id.as_str() != turn_id)
+                            .filter_map(|(_, entry)| entry.completed.as_ref())
+                            .map(|completed| completed.encoded_bytes)
+                            .sum();
+                        let available = crate::agent_execution::MAX_RESULT_BYTES - retained_bytes;
+                        let encoded_bytes = encoded_len(turn, available).map_err(|_| limit_error.to_owned())?;
+                        early.entry(turn_id.to_owned()).or_default().completed = Some(EarlyCompletion {
+                            turn: turn.clone(),
+                            encoded_bytes,
+                        });
                     }
                 }
                 if method == "turn/started" {
@@ -5020,15 +5058,14 @@ impl Codex {
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| params["error"].to_string());
-                // A retry describes work still in progress. Putting it in
-                // Snapshot.error leaves a recovered turn marked as failed.
-                // Child diagnostics must likewise stay in their own timeline
-                // before generic child routing discards parent error state.
-                if params["willRetry"] == true || self.is_child {
-                    if self.is_child
-                        && params["willRetry"] != true
-                        && let Some(turn) = params["turnId"].as_str()
-                    {
+                if params["willRetry"] == true {
+                    // Work is still in progress. Keep the advisory in the
+                    // timeline without giving it terminal error provenance.
+                    step.events.push(transcript_notice("codex-retry", message));
+                } else if self.is_child {
+                    // Child errors stay in the child timeline. Remember an
+                    // explicit error so its later completion can restate it.
+                    if let Some(turn) = params["turnId"].as_str() {
                         self.child_failure = Some((turn.to_owned(), message.clone()));
                     }
                     step.events.push(provider_error_notice(message));
@@ -5105,7 +5142,7 @@ impl Codex {
                 && let Some(Pending::Turn { early, .. }) = self.pending.values_mut().find(|pending|
                     matches!(pending, Pending::Turn { notification_revision, .. } if *notification_revision == self.notification_revision))
                 {
-                    if !early.contains_key(&turn) && early.len() >= 8 {
+                    if !early.contains_key(&turn) && early.len() >= MAX_EARLY_TURNS {
                         return Err("Codex notification context exceeded pending request correlation capacity".into());
                     }
                     let context = early.entry(turn).or_default();
@@ -5125,8 +5162,12 @@ fn unloaded_notice_id(child: &str) -> String {
 /// position. Each occurrence has its own identity so later work and retries
 /// cannot move an old notice to the end or overwrite a previous one.
 fn session_notice(text: String) -> Event {
+    transcript_notice("codex-notice", text)
+}
+
+fn transcript_notice(id_prefix: &str, text: String) -> Event {
     Event::Item(Item {
-        id: format!("codex-notice:{}", uuid::Uuid::new_v4()),
+        id: format!("{id_prefix}:{}", uuid::Uuid::new_v4()),
         role: Role::System,
         content: ItemContent::Text {
             text,
@@ -5241,6 +5282,7 @@ fn agent_task(metadata: &Value) -> Option<String> {
 fn agent_nickname(metadata: &Value) -> Option<&str> {
     metadata["agentNickname"]
         .as_str()
+        .or_else(|| metadata["source"]["subAgent"]["thread_spawn"]["agent_nickname"].as_str())
         .map(str::trim)
         .filter(|name| !name.is_empty())
 }

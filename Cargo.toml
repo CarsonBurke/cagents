@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-ui-transcript", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt"]
+members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-git-watch", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -215,6 +215,9 @@ codegen-units = 16
 [profile.release.package.cagents-ui-kit]
 codegen-units = 16
 
+[profile.release.package.cagents-ui-settings]
+codegen-units = 16
+
 [profile.release.package.cagents-ui-transcript]
 codegen-units = 16
 
@@ -248,6 +251,9 @@ codegen-units = 256
 codegen-units = 256
 
 [profile.local.package.cagents-ui-kit]
+codegen-units = 256
+
+[profile.local.package.cagents-ui-settings]
 codegen-units = 256
 
 [profile.local.package.cagents-ui-transcript]

@@ -47,6 +47,7 @@ pub struct IconButton<'a, Message> {
     label: TipBody<'a>,
     scale: Scale,
     selected: bool,
+    focus_stop: bool,
     tone: Option<Tone>,
     on_press: Option<Message>,
     id: Option<widget::Id>,
@@ -61,6 +62,7 @@ pub fn icon_button<'a, Message>(
         label: label.into(),
         scale: Scale::default(),
         selected: false,
+        focus_stop: false,
         tone: None,
         on_press: None,
         id: None,
@@ -77,6 +79,14 @@ impl<'a, Message> IconButton<'a, Message> {
 
     pub fn on_press_maybe(mut self, message: Option<Message>) -> Self {
         self.on_press = message;
+        self
+    }
+
+    /// Keeps the control a Tab stop while it has no press message, for one
+    /// disabled for a moment, such as while its action runs: the keyboard
+    /// can land on it, read why from its tooltip, and stay until it is back.
+    pub fn focus_stop(mut self) -> Self {
+        self.focus_stop = true;
         self
     }
 
@@ -133,6 +143,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             label,
             scale,
             selected,
+            focus_stop,
             tone,
             on_press,
             id,
@@ -145,6 +156,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         let mut button = widget::button::custom(content)
             .name(label.title().to_owned())
             .selected(selected)
+            .focus_stop(focus_stop)
             .class(control_style(selected, tone))
             .width(scale.target())
             .height(scale.target())
@@ -156,12 +168,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         if let Some(id) = id {
             button = button.id(id);
         }
-        let button: Element<'a, Message> = if enabled {
-            crate::interaction::hover(button)
-        } else {
-            button.into()
-        };
-        tooltip(button, label)
+        tooltip(crate::interaction::hover_while(button, enabled), label)
     }
 }
 
@@ -388,6 +395,121 @@ mod tests {
             assert!(focused.outline_width > 0.0, "selected: {selected}");
             assert_eq!(focused.outline_color, design::accent_color(&theme));
         }
+    }
+
+    /// A control pressed from the keyboard that goes disabled, as Refresh
+    /// does while its check runs, has the keyboard when it is back.
+    #[test]
+    fn a_control_keeps_the_keyboard_as_it_is_disabled_and_enabled() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{
+            Layout, layout,
+            widget::{
+                Operation, Tree,
+                operation::{self, Outcome, focusable},
+            },
+        };
+        use std::sync::{Arc, Mutex};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let id = widget::Id::new("refresh");
+        let control = |enabled: bool| -> Element<'static, ()> {
+            icon_button(crate::ui_controls::Icon::Refresh, "Check now")
+                .id(id.clone())
+                .focus_stop()
+                .on_press_maybe(enabled.then_some(()))
+                .into()
+        };
+        let run = |element: &mut Element<'static, ()>,
+                   tree: &mut Tree,
+                   mut operation: Box<dyn Operation>| {
+            let node = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(100.0, 100.0)),
+            );
+            loop {
+                element.as_widget_mut().operate(
+                    tree,
+                    Layout::new(&node),
+                    &renderer,
+                    operation.as_mut(),
+                );
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        };
+        let mut element = control(true);
+        let mut tree = Tree::new(&element);
+        run(
+            &mut element,
+            &mut tree,
+            Box::new(focusable::focus(id.clone())),
+        );
+        for enabled in [false, true] {
+            let mut element = control(enabled);
+            tree.diff(element.as_widget_mut());
+            let found: Arc<Mutex<Option<widget::Id>>> = Arc::default();
+            let sink = Arc::clone(&found);
+            run(
+                &mut element,
+                &mut tree,
+                Box::new(operation::map(focusable::find_focused(), move |id| {
+                    *sink.lock().unwrap() = Some(id);
+                })),
+            );
+            assert_eq!(
+                *found.lock().unwrap(),
+                Some(id.clone()),
+                "enabled: {enabled}"
+            );
+        }
+    }
+
+    /// Disabled between a press and its release, a control forgets the
+    /// press: a later release over it, of a press elsewhere, isn't its own.
+    #[test]
+    fn a_control_disabled_while_pressed_forgets_the_press() {
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
+        use cosmic::iced::{Event, Point, Rectangle, Size};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let mut tree: Option<Tree> = None;
+        let mut send = |enabled: bool, event: mouse::Event| {
+            let mut element: Element<'_, ()> =
+                icon_button(crate::ui_controls::Icon::Refresh, "Check now")
+                    .on_press_maybe(enabled.then_some(()))
+                    .into();
+            let tree = tree.get_or_insert_with(|| Tree::new(&element));
+            tree.diff(element.as_widget_mut());
+            let node = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let cursor = mouse::Cursor::Available(node.bounds().center());
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                &Event::Mouse(event),
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages.len()
+        };
+        let pressed = mouse::Event::ButtonPressed(mouse::Button::Left);
+        let released = mouse::Event::ButtonReleased(mouse::Button::Left);
+        assert_eq!(send(true, pressed), 0);
+        assert_eq!(send(false, released), 0);
+        assert_eq!(send(true, released), 0);
+        assert_eq!(send(true, pressed) + send(true, released), 1);
     }
 
     #[test]

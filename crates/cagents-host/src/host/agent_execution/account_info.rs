@@ -51,10 +51,10 @@ pub(super) fn read(
     // filesystem/probe work happen after releasing HostState.
     let caller = resident.map(|(id, resident)| {
         let terminal = matches!(&resident, Resident::Terminal(_));
-        let (provider, environment, usage) = match resident {
+        let (provider, selected, usage) = match resident {
             Resident::Chat(provider, handle) => (
                 Some(provider),
-                Some(handle.execution_environment().0),
+                select_running(&all, provider, &handle),
                 Some(handle.usage()),
             ),
             // Foreground provider activity does not prove its account home.
@@ -67,11 +67,6 @@ pub(super) fn read(
             ),
             Resident::Missing => (None, None, None),
         };
-        let selected = provider.and_then(|provider| {
-            environment
-                .as_ref()
-                .and_then(|environment| select(&all, provider, environment))
-        });
         let detail = if terminal {
             Some("Terminal account selection and context usage are unknown: foreground provider activity does not verify its current account environment".into())
         } else if selected.is_none() {
@@ -364,14 +359,13 @@ impl Accounts {
         })
     }
 
-    /// The account a chat's provider runs on, by the environment it was
-    /// started with, and its last observed allowance.
+    /// The running chat's account and its last observed allowance.
     pub(super) fn of(
         &self,
         provider: crate::agent::Provider,
-        environment: &std::collections::BTreeMap<String, String>,
+        handle: &crate::chat::runtime::Handle,
     ) -> Option<SessionAccount> {
-        let account = select(&self.all, provider, environment)?;
+        let account = select_running(&self.all, provider, handle)?;
         let usage = account
             .cache_key()
             .and_then(|key| self.cached.get(&key))
@@ -392,12 +386,34 @@ impl Accounts {
     }
 }
 
+fn select_running(
+    accounts: &[Account],
+    provider: crate::agent::Provider,
+    handle: &crate::chat::runtime::Handle,
+) -> Option<Account> {
+    let environment = handle.execution_environment().0;
+    let scope = if provider == crate::agent::Provider::Antigravity {
+        let scope = handle.launch_account_scope().ok()?;
+        scope.revalidate().ok()?;
+        Some(scope)
+    } else {
+        None
+    };
+    select(
+        accounts,
+        provider,
+        &environment,
+        scope.map(|scope| scope.canonical_home.as_path()),
+    )
+}
+
 /// Match the effective environment captured by the executing host. Durable
 /// recipes omit inherited/transient values and cannot identify a running login.
 fn select(
     accounts: &[Account],
     provider: crate::agent::Provider,
     environment: &std::collections::BTreeMap<String, String>,
+    scoped_home: Option<&std::path::Path>,
 ) -> Option<Account> {
     // API credentials override subscription homes. Never label plan allowance
     // as the current execution budget; no credential values leave this helper.
@@ -411,28 +427,29 @@ fn select(
     {
         return None;
     }
-    let variable = crate::account::home_variable(provider)?;
-    if environment
-        .get(variable)
-        .is_some_and(|value| value.is_empty())
-    {
-        return None;
-    }
-    let home = environment
-        .get(variable)
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            let home = environment.get("HOME").filter(|home| !home.is_empty())?;
-            Some(std::path::Path::new(home).join(match provider {
-                crate::agent::Provider::Claude => ".claude",
-                crate::agent::Provider::Codex => ".codex",
-                crate::agent::Provider::Omp
-                | crate::agent::Provider::Antigravity
-                | crate::agent::Provider::Muse => return None,
-            }))
-        })?;
-    let home = canonical_home(home)?;
+    let home = if provider == crate::agent::Provider::Antigravity {
+        scoped_home?.to_path_buf()
+    } else {
+        let variable = crate::account::home_variable(provider)?;
+        if environment
+            .get(variable)
+            .is_some_and(|value| value.is_empty())
+        {
+            return None;
+        }
+        let home = environment
+            .get(variable)
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let home = environment.get("HOME").filter(|home| !home.is_empty())?;
+                Some(std::path::Path::new(home).join(match provider {
+                    crate::agent::Provider::Claude => ".claude",
+                    crate::agent::Provider::Codex => ".codex",
+                    _ => return None,
+                }))
+            })?;
+        canonical_home(home)?
+    };
     let mut matching = accounts.iter().filter(|account| {
         account.provider == provider
             && account.resolved_home().and_then(canonical_home).as_ref() == Some(&home)
@@ -448,8 +465,35 @@ fn canonical_home(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{select as select_with_scope, *};
+
+    fn select(
+        accounts: &[Account],
+        provider: Provider,
+        environment: &std::collections::BTreeMap<String, String>,
+    ) -> Option<Account> {
+        select_with_scope(accounts, provider, environment, None)
+    }
     use crate::agent::Provider;
+    #[test]
+    fn antigravity_attribution_requires_a_captured_home() {
+        let provider = Provider::Antigravity;
+        let system = Account::system(provider);
+        let managed = Account::managed(provider, uuid::Uuid::new_v4(), "/fixture/agy".into());
+        let accounts = [system, managed.clone()];
+        let environment = [("HOME".into(), "/fixture".into())].into();
+        assert_eq!(select(&accounts, provider, &environment), None);
+        assert_eq!(
+            select_with_scope(
+                &accounts,
+                provider,
+                &environment,
+                Some(std::path::Path::new("/fixture/agy"))
+            ),
+            Some(managed),
+        );
+    }
+
     #[test]
     fn launch_selection_is_not_default_or_email_and_ambiguity_is_unknown() {
         let system = Account::system(Provider::Codex);

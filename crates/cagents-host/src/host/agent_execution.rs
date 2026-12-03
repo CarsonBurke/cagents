@@ -203,7 +203,7 @@ pub(super) fn selected_account(spec: &Spec) -> Result<Account, String> {
                 .as_millis()
                 .min(u64::MAX as u128) as u64;
             let entries = crate::account::cache::Cache::installation()
-                .map(|cache| cache.load(now))
+                .map(|cache| cache.load_for_routing(now))
                 .unwrap_or_default();
             Ok(crate::account::routing::select_cached(
                 &accounts,
@@ -211,6 +211,8 @@ pub(super) fn selected_account(spec: &Spec) -> Result<Account, String> {
                 preferred,
                 &entries,
                 now,
+                spec.model.as_deref(),
+                spec.reasoning_effort.as_deref(),
             ))
         }
     }
@@ -867,10 +869,7 @@ fn usage_limit(
     Ok(directory::chat_limit(
         provider,
         &handle,
-        || {
-            account_info::Accounts::load(now)
-                .and_then(|accounts| accounts.of(provider, &handle.execution_environment().0))
-        },
+        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, &handle)),
         now,
     ))
 }
@@ -1069,18 +1068,26 @@ const WITHDRAWN: &str = "Withdrawn by an interrupt before it was sent";
 
 /// Waits, without the agent's gate, until a bound provider can take its
 /// first prompt.
+#[cfg(test)]
 pub(in crate::host) fn await_provider_ready(
     handle: &chat::runtime::Handle,
 ) -> Result<(), (State, String)> {
-    await_provider_ready_until(handle, Instant::now() + Duration::from_secs(30))
+    await_provider_ready_until(handle, Instant::now() + Duration::from_secs(30), || false)
 }
 
 fn await_provider_ready_until(
     handle: &chat::runtime::Handle,
     deadline: Instant,
+    stopping: impl Fn() -> bool,
 ) -> Result<(), (State, String)> {
     let before = |message| (State::Failed, message);
     loop {
+        if stopping() {
+            return Err((
+                State::Interrupted,
+                "Daemon shutdown cancelled the first prompt".into(),
+            ));
+        }
         // A retained snapshot is a helper RPC, and one call can miss its
         // deadline on a busy host while the helper stays healthy. Reading a
         // snapshot sends no prompt, so keep polling within the launch budget.
@@ -1313,9 +1320,19 @@ fn dispatch(
         let intent = HostedSession::Chat(session.clone());
         let response = super::chat::start_execution(host, EXECUTION_CLIENT, session, context.clone())
             .map_err(|error| {
+                let cleanup = (!context.startup_cancel_requested())
+                    .then(|| super::chat::retained_actor::reconcile_startup_cleanup(host, &context));
+                if context.startup_cancel_requested() {
+                    // Ordinary exit owns the exact cleanup wait and commits
+                    // the launch-intent update once the helper settles.
+                    host.lock().unwrap_or_else(|p| p.into_inner()).execution_startups
+                        .insert(accepted.agent.id, (intent.clone(), context.clone()));
+                    finish_failure(host, accepted.run.id, State::Interrupted, error.message.clone());
+                    return (State::Interrupted, error.message);
+                }
                 // The retained owner joins startup or receives an explicit
                 // helper teardown receipt. A timed-out caller is not proof.
-                let cleanup = context.reconcile_cleanup();
+                let cleanup = cleanup.expect("a start without shutdown cancellation checks custody");
                 if matches!(cleanup, Ok(chat::protocol::LaunchOutcome::NoProvider | chat::protocol::LaunchOutcome::TeardownProved)) {
                     let cleared = registry.lock().unwrap_or_else(|p| p.into_inner())
                         .clear_quiescent_agent_launch(accepted.agent.id, &intent);
@@ -1415,7 +1432,9 @@ fn dispatch(
             gate: &gate,
             run: accepted.run.id,
         };
-        await_provider_ready(&handle)
+        await_provider_ready_until(&handle, Instant::now() + Duration::from_secs(30), || {
+            host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+        })
     };
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let claim = dispatch.take_if(|claim| claim.run == accepted.run.id);
@@ -1488,6 +1507,8 @@ fn dispatch(
     // Only the adapter's exact correlated result may declare success.
     #[cfg(test)]
     tests::before_dispatch_input();
+    super::client::ensure_control_open(host)
+        .map_err(|error| (State::Interrupted, error.message))?;
     let run = accepted.run.id;
     // A run carrying on the turn an update stopped asks its conversation to
     // go on: the provider already has its prompt, or its message.
@@ -2263,12 +2284,40 @@ pub(super) fn detached_work_on_close(
     host: &SharedHost,
     session: TerminalId,
 ) -> crate::daemon::owned_children::DetachedWork {
+    detached_work_on_startup_close(host, session, None)
+}
+
+pub(super) fn detached_work_on_startup_close(
+    host: &SharedHost,
+    session: TerminalId,
+    pending: Option<&(AgentId, HostedSession)>,
+) -> crate::daemon::owned_children::DetachedWork {
     use crate::daemon::owned_children::DetachedWork;
     let Ok(registry) = registry(host) else {
-        return DetachedWork::Spare;
+        return if pending.is_some() {
+            DetachedWork::Stop
+        } else {
+            DetachedWork::Spare
+        };
     };
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let unattended = registry.agent_for_session(session).and_then(|agent| {
+    let agent = registry.agent_for_session(session).and_then(|agent| {
+        if agent.is_none()
+            && let Some((id, source)) = pending
+        {
+            let durable = registry.pending_agent_launch(*id)?;
+            if !source.has_complete_proof()
+                || !durable
+                    .as_ref()
+                    .is_some_and(|durable| durable.same_process(source))
+            {
+                return Err("The pending managed launch changed its exact process".into());
+            }
+            return registry.agent(*id).map(Some);
+        }
+        Ok(agent)
+    });
+    let unattended = agent.and_then(|agent| {
         agent.map_or(Ok(false), |agent| {
             if matches!(agent.origin, Origin::User) {
                 Ok(false)
@@ -2460,7 +2509,9 @@ fn close_with_condition(
                                     .into(),
                             );
                         }
-                        match context.reconcile_cleanup()? {
+                        match super::chat::retained_actor::reconcile_startup_cleanup(
+                            host, &context,
+                        )? {
                             chat::protocol::LaunchOutcome::NoProvider
                             | chat::protocol::LaunchOutcome::TeardownProved => {
                                 registry

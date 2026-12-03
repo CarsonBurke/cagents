@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::ChannelId;
 use crate::update::{UpdateJob, UpdatePhase, UpdateState};
+use cagents_ui_settings::UpdateSummary;
 use cosmic::iced::futures::SinkExt;
 
 #[derive(Default)]
@@ -105,23 +106,6 @@ fn next_check_label(failures: u32) -> String {
     )
 }
 
-/// What the About settings page shows about updates.
-pub(super) struct UpdateSummary {
-    pub status: String,
-    /// Whether `status` reports a failed check or update.
-    pub failed: bool,
-    /// Whether "Check for updates" can run now.
-    pub can_check: bool,
-    /// A newer release: its version and release notes.
-    pub available: Option<(String, String)>,
-    /// A newer release installed by running its installer in a terminal:
-    /// its release notes and the command to copy.
-    pub installer: Option<(String, String)>,
-    /// Why this window would refuse to apply `available` right now.
-    pub apply_blocker: Option<&'static str>,
-    pub detail: String,
-}
-
 #[derive(Clone, Debug)]
 pub enum Action {
     /// A background check, which stays quiet when it cannot reach the
@@ -213,7 +197,7 @@ fn confirm_id() -> widget::Id {
 }
 
 /// Opens a release's notes in the system browser.
-pub(super) fn release_notes_button<'a>(url: &str) -> Element<'a, Message> {
+fn release_notes_button<'a>(url: &str) -> Element<'a, Message> {
     crate::ui_controls::button::quiet("Release notes")
         .on_press(Message::UpdateUi(Action::OpenReleaseNotes(url.to_owned())))
         .into()
@@ -1296,11 +1280,7 @@ impl Cagents {
         .padding([0.0, space::S])
         .id(widget::Id::new(WAITING_CONTROL_ID))
         .on_press_maybe(enabled.then_some(Message::ChromeUi(chrome_ui::Action::ToggleUpdate)));
-        let button: Element<'_, Message> = if enabled {
-            crate::interaction::hover(button)
-        } else {
-            button.into()
-        };
+        let button = crate::interaction::hover_while(button, enabled);
         let anchor = if open {
             button
         } else {

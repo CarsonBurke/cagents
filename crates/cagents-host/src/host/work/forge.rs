@@ -19,6 +19,7 @@ use crate::{
         remote_repository_key,
     },
     repository::{CancellationToken, RemoteRecord, RepositoryService},
+    work::Read,
 };
 
 /// The user's most recently updated pull requests, in any state.
@@ -62,9 +63,44 @@ pub(super) struct Snapshot {
     pub pull_requests: Vec<PullRequest>,
     /// Pull requests for checked-out branches that someone else opened.
     pub others: BTreeMap<String, PullRequest>,
+    /// When and as whom `pull_requests` was read.
+    #[serde(default)]
+    pub read: Option<Read>,
+    /// When and as whom each of `others` was.
+    #[serde(default)]
+    pub others_read: BTreeMap<String, Read>,
 }
 
 impl Snapshot {
+    /// One of these pull requests, as a board or list shows it.
+    pub fn to_work(
+        &self,
+        pull_request: &PullRequest,
+        contains_local_head: bool,
+    ) -> crate::work::PullRequest {
+        crate::work::PullRequest {
+            read: self.read_of(pull_request),
+            ..pull_request.to_work(contains_local_head)
+        }
+    }
+
+    /// When and as whom one of these pull requests was read.
+    pub fn read_of(&self, pull_request: &PullRequest) -> Option<Read> {
+        if self.is_other(pull_request) {
+            self.others_read.get(&pull_request.head_ref_name).copied()
+        } else {
+            self.read
+        }
+    }
+
+    /// Whether one of these pull requests was looked up by its branch rather
+    /// than listed, so a later listing that skips the lookup doesn't confirm it.
+    pub fn is_other(&self, pull_request: &PullRequest) -> bool {
+        self.others
+            .get(&pull_request.head_ref_name)
+            .is_some_and(|other| std::ptr::eq(other, pull_request))
+    }
+
     /// The pull request a local branch is for: the one at its exact commit,
     /// else an open one, else the most recently updated.
     pub fn for_branch(&self, branch: &str, local_oid: Option<&str>) -> Option<&PullRequest> {
@@ -149,6 +185,10 @@ pub(super) struct Target {
     pub checked_out: Vec<(PathBuf, String, String)>,
 }
 
+/// When a branch's pull request was looked up, at which head, and what was
+/// found, with the read that found it.
+type OtherLookup = (Instant, String, Option<(PullRequest, Option<Read>)>);
+
 /// Facts a poll reuses from earlier ones.
 #[derive(Debug, Clone)]
 pub(super) struct Memory {
@@ -156,7 +196,7 @@ pub(super) struct Memory {
     repository: Option<(GitHubRepoKey, Vec<RemoteRecord>, Instant)>,
     /// Branch to when someone else's pull request was last looked up, at
     /// which head, and what was found.
-    others: BTreeMap<String, (Instant, String, Option<PullRequest>)>,
+    others: BTreeMap<String, OtherLookup>,
     listings: Listings,
 }
 
@@ -262,6 +302,13 @@ struct Listing {
     /// Why that revalidation failed, which a project sharing the listing in
     /// the same cadence reports too rather than showing it as current.
     failed: Option<Failure>,
+}
+
+impl Listing {
+    fn read(&self, key: &ListingKey) -> Read {
+        let at = u64::try_from(self.read_at.as_millisecond()).unwrap_or(0);
+        Read::new(&key.credential, at)
+    }
 }
 
 impl Listing {
@@ -395,7 +442,7 @@ impl From<GitHubError> for Failure {
     fn from(error: GitHubError) -> Self {
         Self {
             retry_at: error.rate_limit().map(|limit| limit.retry_at),
-            message: error.to_string(),
+            message: error.reported_detail(),
         }
     }
 }
@@ -460,13 +507,15 @@ fn read(
         keys.push(repository.clone());
     }
 
-    let pull_requests = listing(&gh, &repository, memory, freshness, cancellation)?;
+    let (pull_requests, read) = listing(&gh, &repository, memory, freshness, cancellation)?;
 
     let mut snapshot = Snapshot {
         repository: repository.clone(),
         remotes: keys,
         pull_requests,
         others: BTreeMap::new(),
+        read,
+        others_read: BTreeMap::new(),
     };
     let mut looked_up = 0;
     memory
@@ -498,12 +547,14 @@ fn read(
                         .insert(branch.clone(), (Instant::now(), oid.clone(), None));
                     continue;
                 };
+                let reading = crate::github::Reading::start();
                 // A lookup that fails is retried next poll; the cards stand.
                 let Ok(found) =
                     gh.resolve_branch_head(&repository, &head, branch, oid, cancellation)
                 else {
                     continue;
                 };
+                let found = found.map(|found| (found, reading.finish()));
                 memory
                     .others
                     .insert(branch.clone(), (Instant::now(), oid.clone(), found.clone()));
@@ -511,8 +562,11 @@ fn read(
             }
             None => continue,
         };
-        if let Some(found) = found {
+        if let Some((found, read)) = found {
             snapshot.others.insert(branch.clone(), found);
+            if let Some(read) = read {
+                snapshot.others_read.insert(branch.clone(), read);
+            }
         }
     }
     Ok(Some(snapshot))
@@ -529,13 +583,13 @@ fn listing<E: crate::repository::ProcessExecutor>(
     memory: &mut Memory,
     freshness: Freshness,
     cancellation: &CancellationToken,
-) -> Result<Vec<PullRequest>, Failure> {
+) -> Result<(Vec<PullRequest>, Option<Read>), Failure> {
     use crate::github_status::credential_fingerprint;
 
     let Ok(credential) = credential_fingerprint() else {
         // Without a credential identity the response cannot be shared.
         return read_listing(gh, repository, Probe::Unknown, cancellation)
-            .map(|listing| listing.pull_requests);
+            .map(|listing| (listing.pull_requests, None));
     };
     let key = ListingKey {
         repository: repository.clone(),
@@ -560,9 +614,13 @@ fn listing<E: crate::repository::ProcessExecutor>(
                         error: error.clone(),
                     },
                 };
-                memory.listings.put(key, cached);
+                memory.listings.put(key.clone(), cached);
             }
-            return result.map(|listing| listing.pull_requests);
+            return result.map(|listing| {
+                let same = credential_fingerprint().is_ok_and(|current| current == key.credential);
+                let read = same.then(|| listing.read(&key));
+                (listing.pull_requests, read)
+            });
         }
     };
     if freshness != Freshness::Fresh
@@ -574,7 +632,10 @@ fn listing<E: crate::repository::ProcessExecutor>(
     {
         return match previous.failed {
             Some(error) => Err(error),
-            None => Ok(previous.pull_requests),
+            None => {
+                let read = previous.read(&key);
+                Ok((previous.pull_requests, Some(read)))
+            }
         };
     }
     // Asked before the listing is read, so a change landing between the two
@@ -591,8 +652,9 @@ fn listing<E: crate::repository::ProcessExecutor>(
     {
         previous.probe = probe.clone();
         let pull_requests = previous.pull_requests.clone();
+        let read = previous.read(&key);
         memory.listings.put(key, CachedListing::Ready(previous));
-        return Ok(pull_requests);
+        return Ok((pull_requests, Some(read)));
     }
     let (probe, recent) = match answer {
         Answer::Current(probe) | Answer::Unknown(probe) => {
@@ -608,7 +670,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
     match read_listing(gh, repository, probe, cancellation) {
         // Read as another account than it would be kept for.
         Ok(read) if !credential_fingerprint().is_ok_and(|current| current == key.credential) => {
-            Ok(read.pull_requests)
+            Ok((read.pull_requests, None))
         }
         Ok(mut read) => {
             // A validator is for one viewer's pull requests, and one read
@@ -619,8 +681,9 @@ fn listing<E: crate::repository::ProcessExecutor>(
                 read.probe = Probe::Unknown;
             }
             let pull_requests = read.pull_requests.clone();
+            let dated = read.read(&key);
             memory.listings.put(key, CachedListing::Ready(read));
-            Ok(pull_requests)
+            Ok((pull_requests, Some(dated)))
         }
         Err(error) => {
             if !cancellation.is_cancelled()
@@ -686,6 +749,11 @@ fn read_listing<E: crate::repository::ProcessExecutor>(
 ) -> Result<Listing, Failure> {
     let read_at = jiff::Timestamp::now();
     let read = gh.authored_pull_requests(repository, OPEN, AUTHORED, cancellation)?;
+    // Check pagination can stop at the first page on cancellation. The
+    // daemon must keep its last completed listing in that case.
+    if cancellation.is_cancelled() {
+        return Err("GitHub listing was cancelled".to_owned().into());
+    }
     Ok(Listing {
         at: Instant::now(),
         read_at,
@@ -811,6 +879,8 @@ mod tests {
                 pull_request(1, "elsewhere", "a", "CLOSED", "2026-10-01T00:00:00Z"),
             ],
             others: BTreeMap::new(),
+            read: None,
+            others_read: BTreeMap::new(),
         };
         assert_eq!(snapshot.for_branch("feature", Some("b")).unwrap().number, 2);
         assert_eq!(snapshot.for_branch("feature", Some("z")).unwrap().number, 3);
@@ -880,6 +950,7 @@ mod tests {
         /// How the probe fails, if it does: a status line.
         probe_fails: std::sync::Mutex<Option<&'static str>>,
         listing_fails: std::sync::atomic::AtomicBool,
+        cancel_after_listing: std::sync::atomic::AtomicBool,
         listing_failed_at: std::sync::Mutex<Option<Instant>>,
         /// When the listing's GraphQL quota resets, while it is spent.
         graphql_exhausted_until: std::sync::Mutex<Option<u64>>,
@@ -900,6 +971,7 @@ mod tests {
                 pending: false.into(),
                 probe_fails: Default::default(),
                 listing_fails: false.into(),
+                cancel_after_listing: false.into(),
                 listing_failed_at: Default::default(),
                 graphql_exhausted_until: Default::default(),
                 listed: std::sync::Mutex::new(FIRST.into()),
@@ -922,7 +994,7 @@ mod tests {
         fn execute(
             &self,
             command: &CommandSpec,
-            _: &CancellationToken,
+            cancellation: &CancellationToken,
         ) -> Result<ProcessOutput, ProcessFailure> {
             use std::sync::atomic::Ordering;
             let arguments = command
@@ -943,7 +1015,12 @@ mod tests {
                 self.calls.lock().unwrap().push("listing");
                 if self.listing_fails.load(Ordering::SeqCst) {
                     *self.listing_failed_at.lock().unwrap() = Some(Instant::now());
-                    return output(false, "HTTP/2.0 502 Bad Gateway\r\n\r\n".into());
+                    return output(false, "HTTP/2.0 502 Bad Gateway\r\n\r\n".into()).map(
+                        |mut failed: ProcessOutput| {
+                            failed.stderr = b"\ngh: HTTP 502 for gho_secret\nmore".to_vec();
+                            failed
+                        },
+                    );
                 }
                 if let Some(reset) = *self.graphql_exhausted_until.lock().unwrap() {
                     return output(
@@ -964,9 +1041,18 @@ mod tests {
                 let listed = self.listed.lock().unwrap().clone();
                 let mut open =
                     serde_json::to_value(pull_request(1, "feature", "a", "OPEN", &listed)).unwrap();
-                open["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
+                let mut contexts = serde_json::json!({"nodes": [
                     {"__typename": "CheckRun", "name": "ci", "status": checks, "conclusion": "SUCCESS"}
-                ]}}}}]});
+                ]});
+                if self.cancel_after_listing.load(Ordering::SeqCst) {
+                    contexts["totalCount"] = 2.into();
+                    contexts["pageInfo"] =
+                        serde_json::json!({"hasNextPage": true, "endCursor": "remaining-checks"});
+                    cancellation.cancel();
+                }
+                open["commits"] = serde_json::json!({"nodes": [
+                    {"commit": {"statusCheckRollup": {"contexts": contexts}}}
+                ]});
                 let body = serde_json::json!({"data": {
                     "viewer": {"login": "me"},
                     "open": {"nodes": [open]},
@@ -1000,6 +1086,20 @@ mod tests {
                 ),
             )
         }
+    }
+
+    #[test]
+    fn cancelled_listing_is_discarded() {
+        let forge = Forge::new();
+        forge
+            .cancel_after_listing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let gh = GitHubService::new("gh", forge.clone());
+        let cancellation = CancellationToken::new();
+        let result = read_listing(&gh, &key("me"), Probe::Unknown, &cancellation);
+        assert!(cancellation.is_cancelled());
+        assert_eq!(forge.take(), ["listing"]);
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1174,6 +1274,8 @@ mod tests {
         let mut second = Memory::with_listings(listings.clone());
 
         let error = poll(&mut first, Freshness::Watched).unwrap_err();
+        // What gh said, which an exit status alone would hide.
+        assert_eq!(error.message, "gh: HTTP 502 for [redacted]");
         assert_eq!(poll(&mut second, Freshness::Watched).unwrap_err(), error);
         assert_eq!(forge.take(), ["listing"]);
 
@@ -1201,8 +1303,8 @@ mod tests {
                     },
                 },
             );
-            assert_eq!(poll(&mut first, Freshness::Watched).unwrap().len(), 1);
-            assert_eq!(poll(&mut second, Freshness::Watched).unwrap().len(), 1);
+            assert_eq!(poll(&mut first, Freshness::Watched).unwrap().0.len(), 1);
+            assert_eq!(poll(&mut second, Freshness::Watched).unwrap().0.len(), 1);
             assert_eq!(forge.take(), ["listing"]);
         }
     }
@@ -1246,8 +1348,10 @@ mod tests {
         poll(&mut first).unwrap();
         let shared = poll(&mut second).unwrap();
         assert_eq!(forge.take(), ["listing"]);
-        assert_eq!(shared.len(), 1);
-        assert_eq!(shared[0].number, 1);
+        assert_eq!(shared.0.len(), 1);
+        assert_eq!(shared.0[0].number, 1);
+        assert_eq!(shared, poll(&mut first).unwrap());
+        assert!(shared.1.is_some());
 
         for _ in 0..2 {
             due(&listings);
@@ -1342,12 +1446,9 @@ mod tests {
             (
                 Instant::now(),
                 "a".repeat(40),
-                Some(pull_request(
-                    1,
-                    "feature",
-                    "a",
-                    "OPEN",
-                    "2026-10-01T00:00:00Z",
+                Some((
+                    pull_request(1, "feature", "a", "OPEN", "2026-10-01T00:00:00Z"),
+                    None,
                 )),
             ),
         );

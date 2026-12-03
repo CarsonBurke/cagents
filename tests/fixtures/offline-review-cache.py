@@ -407,6 +407,25 @@ def main():
     if live:
         pr = seed_live_review(fixture, project, config, oids, entries,
                               {"docs/caching.md", "src/handler.rs"} if website else ())
+        if not website:
+            pr["fixtureReviewThreads"] = [{
+                "id": "PRRT_fixture57",
+                "path": "src/cache.rs",
+                "line": None,
+                "originalLine": None,
+                "isOutdated": False,
+                "isResolved": False,
+                "comments": {
+                    "nodes": [{
+                        "id": "PRRC_fixture57",
+                        "author": {"login": "fixture-reviewer"},
+                        "body": "Please keep the locale in the cache key.",
+                        "createdAt": pr["updatedAt"],
+                        "url": pr["url"] + "#discussion_r57",
+                    }],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                },
+            }]
     else:
         pr = pull_request(oids)
         write_cache(database, oids, entries)

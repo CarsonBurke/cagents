@@ -81,13 +81,6 @@ pub(super) fn fingerprint(
     )
 }
 
-/// Where Antigravity, kept to file storage, records its sign-in in `home`,
-/// its `~/.gemini`. Only the file's metadata is part of the fingerprint;
-/// its contents are never read.
-pub(super) fn antigravity_sign_in(home: &Path) -> PathBuf {
-    home.join("antigravity-cli").join(ANTIGRAVITY_SIGN_IN)
-}
-
 /// The name of the file in which Antigravity, kept to file storage, records
 /// its sign-in in its data directory: `antigravity-cli`, or whichever one
 /// `agy acp --app-data-dir` names. Checked against Antigravity 1.5.18, which

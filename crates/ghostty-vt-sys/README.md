@@ -61,7 +61,7 @@ it starts and passes their count to `zig build -j`.
 | `GHOSTTY_VT_SYSTEM` | `1` or `dynamic` links an installed `libghostty-vt` found by pkg-config, `static` links `libghostty-vt-static`; either must be at least the pinned minor release and of the same major version. Unset builds the pinned release. |
 | `GHOSTTY_VT_ARCHIVE_DIR` | A directory holding the two tarballs, to build without network access. They are still checked. |
 | `GHOSTTY_VT_CACHE_DIR` | Replaces `CACHE` above. |
-| `GHOSTTY_VT_OPTIMIZE` | Zig's optimization mode; `ReleaseFast` by default for every Cargo profile, as releases ship it. |
+| `GHOSTTY_VT_OPTIMIZE` | Zig's optimization mode for local and offloaded builds. Every Cargo profile defaults to `ReleaseFast`, as releases ship it. Set `ReleaseSafe` to enable Zig's runtime safety checks. |
 | `ZIG` | The Zig executable; `zig` on `PATH` by default, the version `mise.toml` pins. |
 
 With `CARGO_NET_OFFLINE=true` and no cached tarballs, the build fails and says

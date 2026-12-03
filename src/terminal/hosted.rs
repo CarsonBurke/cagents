@@ -1054,7 +1054,34 @@ impl HostedTerminalHandle {
         Self::start(
             socket.into(),
             terminal_id,
-            ConnectionIntent::Spawn(Box::new(SpawnIntent { session, options })),
+            ConnectionIntent::Spawn(Box::new(SpawnIntent {
+                session,
+                options,
+                retry_source: None,
+            })),
+            expected_host,
+            Arc::new(wake),
+        )
+    }
+
+    /// A shared pane may be closed by another window while Retry plans its
+    /// replacement. Carry the original pane through daemon spawn admission.
+    pub fn retry_shared_at(
+        socket: impl Into<PathBuf>,
+        session: TerminalSession,
+        options: impl Into<TerminalSpawnOptions>,
+        expected_host: Option<HostSessionProof>,
+        capture: crate::workspace_model::views::CapturedTerminalSource,
+        wake: impl Fn(TerminalWake) + Send + Sync + 'static,
+    ) -> Result<Self, HostedTerminalStartError> {
+        Self::start(
+            socket.into(),
+            session.id,
+            ConnectionIntent::Spawn(Box::new(SpawnIntent {
+                session,
+                options: options.into(),
+                retry_source: Some(capture),
+            })),
             expected_host,
             Arc::new(wake),
         )
@@ -1079,6 +1106,7 @@ impl HostedTerminalHandle {
                 spawn: Box::new(SpawnIntent {
                     session,
                     options: options.into(),
+                    retry_source: None,
                 }),
                 authority,
             },
@@ -1467,6 +1495,7 @@ enum ConnectionIntent {
 struct SpawnIntent {
     session: TerminalSession,
     options: TerminalSpawnOptions,
+    retry_source: Option<crate::workspace_model::views::CapturedTerminalSource>,
 }
 
 impl SpawnIntent {
@@ -2791,13 +2820,16 @@ fn serve_connection(
             ConnectionIntent::Spawn(spawn) | ConnectionIntent::AuthorizedSpawn { spawn, .. } => {
                 let mut options = spawn.options.clone();
                 options.initially_visible = published.is_visible();
-                (
-                    PendingRequest::Spawn,
-                    ClientRequest::Spawn {
-                        session: spawn.session.clone(),
+                let session = spawn.session.clone();
+                let request = match &spawn.retry_source {
+                    Some(capture) => ClientRequest::SpawnTerminalRetry {
+                        capture: Box::new(capture.clone()),
+                        session,
                         options,
                     },
-                )
+                    None => ClientRequest::Spawn { session, options },
+                };
+                (PendingRequest::Spawn, request)
             }
         };
         if send_request(

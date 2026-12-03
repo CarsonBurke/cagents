@@ -20,6 +20,7 @@
 //! its pending registration abandoned while its login and files stay.
 //! Other identities join the registry ([`crate::account::registry`]).
 
+use cagents_ui_settings::DefaultChoice;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3231,14 +3232,6 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
                 tone: choice.tone,
             })
     }
-}
-
-/// One account the settings pane offers as a provider's default.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct DefaultChoice {
-    pub id: AccountId,
-    pub label: String,
-    pub selected: bool,
 }
 
 /// The account picker a conversation's composer shows.
@@ -8128,7 +8121,8 @@ enum Placement {
 }
 
 /// The control that asks an account's CLI again, which says why it cannot
-/// while it cannot.
+/// while it cannot. It stays a Tab stop meanwhile, so a popover whose opening
+/// started a check still opens on it.
 fn refresh_control<'a>(
     account: &AccountState,
     now: Millis,
@@ -8144,6 +8138,7 @@ fn refresh_control<'a>(
     };
     crate::ui_controls::icon_button(Icon::Refresh, label)
         .compact()
+        .focus_stop()
         .on_press_maybe(ready.then(|| Message::AccountUi(Action::Refresh(account.id.clone()))))
 }
 

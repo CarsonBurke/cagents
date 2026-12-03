@@ -169,7 +169,6 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
             git.list_worktrees(repository, cancellation)
                 .map_err(text)?
                 .into_iter()
-                .filter(|record| record.prunable_reason.is_none())
                 .collect::<Arc<[_]>>(),
         ),
     };
@@ -266,7 +265,10 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
     let mut worktrees = Vec::new();
     let mut status_reads = HashMap::with_capacity(records.len());
     let mut rescanned = BTreeSet::new();
-    for record in records.iter().filter(|record| !record.bare) {
+    for record in records
+        .iter()
+        .filter(|record| !record.bare && record.prunable_reason.is_none())
+    {
         let old = retained.get(&record.id).copied();
         let primary = primary_path.as_ref() == Some(&record.path);
         // Git may still list a linked worktree whose marker was removed.
@@ -734,7 +736,17 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
             &changed,
             &interest,
         ) {
-            Ok(plan) => (Some(Arc::new(plan)), None),
+            Ok(plan) => {
+                let unavailable = records
+                    .iter()
+                    .filter(|record| !record.bare && !roots.contains_key(&record.id))
+                    .map(|record| record.path.clone())
+                    .collect();
+                (
+                    Some(Arc::new(plan.with_unavailable_checkouts(unavailable))),
+                    None,
+                )
+            }
             // Without a plan the project is polled; its cards still stand.
             Err(error) => {
                 plan_retry = changed;
@@ -921,6 +933,7 @@ fn checkout_removed(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     struct Fixture {
         _directory: tempfile::TempDir,
@@ -1723,6 +1736,56 @@ mod tests {
                 .any(|worktree| worktree.root == fixture.linked)
         );
         assert_eq!(plan.worktrees.len(), second.worktrees.len());
+    }
+
+    #[test]
+    fn worktree_still_listed_by_git_keeps_a_watch_for_its_return() {
+        let fixture = fixture();
+        let first = run(&fixture, None, &git_watch::Change::default());
+        let topic = fixture.linked.clone();
+        let away = topic.with_file_name("temporarily-away");
+        std::fs::rename(&topic, &away).unwrap();
+        let absent = run(
+            &fixture,
+            Some(&first),
+            &git_watch::Change {
+                topology: true,
+                ..Default::default()
+            },
+        );
+        assert!(absent.records.iter().any(|record| record.path == topic));
+        assert!(!absent.worktrees.iter().any(|row| row.path == topic));
+
+        let (wake, changed) = std::sync::mpsc::sync_channel(1);
+        let monitor = git_watch::Monitor::start(move || {
+            let _ = wake.try_send(());
+        })
+        .unwrap();
+        let plan = absent.plan.as_ref().unwrap();
+        let next = || {
+            changed.recv_timeout(Duration::from_secs(5)).unwrap();
+            monitor.drain().remove(&plan.id).unwrap()
+        };
+        monitor.configure(vec![plan.clone()]);
+        assert!(next().coverage.is_some());
+        std::fs::create_dir(&topic).unwrap();
+        let change = next();
+        assert!(change.topology && change.membership);
+        let empty = run(&fixture, Some(&absent), &change);
+        assert!(!empty.worktrees.iter().any(|row| row.path == topic));
+        let empty_plan = empty.plan.as_ref().unwrap();
+        assert_ne!(
+            plan, empty_plan,
+            "an empty checkout can now watch for its marker"
+        );
+
+        monitor.configure(vec![empty_plan.clone()]);
+        assert!(next().coverage.is_some());
+        std::fs::rename(away.join(".git"), topic.join(".git")).unwrap();
+        let change = next();
+        assert!(change.topology && change.membership);
+        let restored = run(&fixture, Some(&empty), &change);
+        assert!(restored.worktrees.iter().any(|row| row.path == topic));
     }
 
     #[test]

@@ -311,13 +311,19 @@ impl<'a, Message: Clone + 'static> Widget<Message, crate::Theme, crate::Renderer
         viewport: &iced_core::Rectangle,
         translation: Vector,
     ) -> Option<iced_core::overlay::Element<'b, Message, crate::Theme, crate::Renderer>> {
-        self.elems_mut()
+        // Every overlay, as a row shows them: a tooltip over one section does
+        // not take the place of a popup open from another.
+        let overlays = self
+            .elems_mut()
             .zip(&mut state.children)
             .zip(layout.children())
-            .find_map(|((e, s), l)| {
+            .filter_map(|((e, s), l)| {
                 e.as_widget_mut()
                     .overlay(s, l, renderer, viewport, translation)
             })
+            .collect::<Vec<_>>();
+        (!overlays.is_empty())
+            .then(|| iced_core::overlay::Group::with_children(overlays).overlay())
     }
 
     fn drag_destinations(

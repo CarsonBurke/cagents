@@ -430,7 +430,7 @@ fn prove_reply_admission_closed(host: &SharedHost) {
     let mut state = host.lock().unwrap();
     let count = state.terminals.len();
     assert_eq!(
-        state.begin_checked_close_reply(u64::MAX).unwrap_err().code,
+        state.begin_custody_reply(u64::MAX).unwrap_err().code,
         ProtocolErrorCode::TerminalUnavailable,
         "sealed exit must refuse a new reply obligation before any handler effects"
     );

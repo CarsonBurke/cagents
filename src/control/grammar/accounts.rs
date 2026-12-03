@@ -24,7 +24,7 @@ pub enum AccountCommand {
         after_help = "Registers it on this device, or on --device. Does not transfer credentials or verify coding access."
     )]
     Link {
-        /// Provider whose existing home is registered: claude or codex.
+        /// Provider whose existing home is registered: claude, codex, or agy.
         #[arg(value_parser = parse_link_provider)]
         provider: crate::agent::Provider,
         /// Absolute home on the selected device, or one starting with ~/ (quote it).
@@ -33,18 +33,18 @@ pub enum AccountCommand {
     },
     /// Choose the selected daemon's account for new conversations.
     Default {
-        /// Provider whose default changes: claude, codex, or omp (automatic only).
+        /// Provider whose default changes. OMP accepts automatic only.
         #[arg(value_parser = super::agents::parse_provider)]
         provider: crate::agent::Provider,
         /// A full ID from account list (for example claude/system), or automatic.
         selection: crate::account::preferences::DefaultSelection,
     },
-    /// Forget a linked account registration.
+    /// Forget a linked account or a managed Antigravity account.
     #[command(after_help = "Deleting managed account files is not available.")]
     Remove {
         /// Stable account ID from account list on the selected device.
         account: crate::account::AccountId,
-        /// Confirm removing the registration; linked files are left unchanged.
+        /// Confirm forgetting the registration and keeping its files.
         #[arg(long, required = true)]
         yes: bool,
     },
@@ -87,11 +87,11 @@ pub enum AccountCommand {
 }
 
 pub fn parse_link_provider(value: &str) -> Result<Provider, String> {
-    let provider =
-        super::agents::parse_provider(value).map_err(|_| "Choose claude or codex".to_owned())?;
-    if !crate::account::Account::PROVIDERS.contains(&provider) {
+    let provider = super::agents::parse_provider(value)
+        .map_err(|_| "Choose claude, codex, or agy".to_owned())?;
+    if !crate::account::Account::ISOLATED_PROVIDERS.contains(&provider) {
         return Err(format!(
-            "{} manages its own logins; link supports claude and codex",
+            "{} does not support linked homes. Choose claude, codex, or agy",
             provider.label()
         ));
     }

@@ -274,6 +274,9 @@ pub struct State {
     pane: u64,
     /// The board shown: the daemon's, with the pins not yet confirmed.
     board: Option<Arc<Board>>,
+    /// The newest the window has seen of each pull request, which the cards
+    /// show.
+    pull_requests: Arc<crate::pull_request_observations::Observations>,
     /// The daemon's last board, which a refused pin reverts to.
     confirmed: Option<Arc<Board>>,
     /// Each card's searchable text, lowercase, in board order.
@@ -327,7 +330,9 @@ impl State {
         // Closing the pane retires its presentation. A sent write still
         // owns its card's transport lane until its reply arrives.
         pins.retain(|_, pin| pin.accepted.is_none());
+        let pull_requests = std::mem::take(&mut self.pull_requests);
         *self = Self {
+            pull_requests,
             pins,
             pane: self.pane + 1,
             scope,
@@ -339,6 +344,12 @@ impl State {
 
     pub fn pane(&self) -> u64 {
         self.pane
+    }
+
+    /// The board shown.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn board(&self) -> Option<&Board> {
+        self.board.as_deref()
     }
 
     pub fn layout(&self) -> Layout {
@@ -398,7 +409,6 @@ impl State {
                     });
                     self.version = Some(version);
                     self.now_unix_ms = board.generated_at_unix_ms.max(now_unix_ms());
-                    self.search = board.items.iter().map(search_text).collect();
                     let (order, sorted_at) = settled_order(
                         self.confirmed
                             .as_deref()
@@ -703,8 +713,23 @@ impl State {
         }
     }
 
+    /// Shows each card's pull request as the newest read the window has seen.
+    pub fn show_pull_requests(
+        &mut self,
+        seen: &Arc<crate::pull_request_observations::Observations>,
+    ) {
+        self.pull_requests.clone_from(seen);
+        self.apply_pins();
+    }
+
     fn apply_pins(&mut self) {
-        self.board.clone_from(&self.confirmed);
+        self.board = self
+            .confirmed
+            .as_ref()
+            .map(|board| self.pull_requests.show_board(board, self.now_unix_ms));
+        if let Some(board) = &self.board {
+            self.search = board.items.iter().map(search_text).collect();
+        }
         let mut active = self
             .pins
             .iter()
@@ -2243,6 +2268,21 @@ fn resets_later(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether two failures give the same reason, apart from what identifies one
+/// request, such as the ID or the time GitHub names in an error, or the port
+/// a connection used.
+fn same_reason(a: &str, b: &str) -> bool {
+    fn lasting(reason: &str) -> impl Iterator<Item = &str> {
+        reason.split_whitespace().map(|word| {
+            let identifies = word.len() >= 8
+                && !word.contains('/')
+                && word.contains(|c: char| c.is_ascii_digit());
+            if identifies { "" } else { word }
+        })
+    }
+    a == b || lasting(a).eq(lasting(b))
+}
+
 /// What the board could not read about the projects in `scope`, one entry
 /// per reason, those affecting the most projects first. A forge reason
 /// shared by projects GitHub answered before and projects it never has is
@@ -2255,7 +2295,7 @@ fn problems<'a>(board: &'a Board, scope: Option<&std::path::Path>) -> Vec<Proble
         let same = |problem: &&mut Problem<'a>| {
             let reason_matches = match (reset, rate_limit_reset(problem.reason)) {
                 (Some(_), Some(_)) => true,
-                _ => problem.reason == reason,
+                _ => same_reason(problem.reason, reason),
             };
             reason_matches && (problem.kind == kind || (problem.kind.forge() && kind.forge()))
         };
@@ -2661,6 +2701,23 @@ mod tests {
     }
 
     #[test]
+    fn one_outage_s_request_details_do_not_make_it_many_problems() {
+        assert!(same_reason(
+            "gh: Something went wrong. Include `A1B2:3C4D:5E6F` when reporting this issue.",
+            "gh: Something went wrong. Include `F9E8:7D6C:5B4A` when reporting this issue.",
+        ));
+        assert!(same_reason(
+            "read tcp 10.0.0.2:54321->140.82.112.6:443: connection reset by peer",
+            "read tcp 10.0.0.2:54399->140.82.112.6:443: connection reset by peer",
+        ));
+        assert!(!same_reason("gh: HTTP 502", "gh: HTTP 404"));
+        assert!(!same_reason(
+            "Could not resolve to a Repository with the name 'me/one12345'.",
+            "Could not resolve to a Repository with the name 'me/two12345'.",
+        ));
+    }
+
+    #[test]
     fn one_rate_limit_reads_once_however_many_projects_it_stops() {
         let mut state = State::default();
         connected(&mut state, 1, rate_limited(16));
@@ -2927,6 +2984,7 @@ mod tests {
             checks: None,
             review: None,
             updated_at: String::new(),
+            read: None,
         });
         watched(
             &mut state,
@@ -3425,6 +3483,7 @@ mod tests {
             }),
             review: Some(crate::work::Review::ChangesRequested),
             updated_at: String::new(),
+            read: None,
         };
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let described = |pull_request: &PullRequest| {
@@ -3585,6 +3644,7 @@ mod tests {
             checks: None,
             review: None,
             updated_at: String::new(),
+            read: None,
         });
         card.column = Column::InReview;
         card.derived = Column::InReview;
@@ -3722,6 +3782,7 @@ mod tests {
             checks: None,
             review: None,
             updated_at: String::new(),
+            read: None,
         });
         connected(&mut state, 1, board(vec![card.clone()]));
         let (texts, _) = card_words(&state, &card);
@@ -3866,6 +3927,7 @@ mod tests {
                         }),
                         review: reviews[index % reviews.len()],
                         updated_at: String::new(),
+                        read: None,
                     });
                     item
                 })
