@@ -201,11 +201,7 @@ fn existing_only_project_read_retries_one_reset_handshake() {
         // that drops a stream before relaying the daemon's hello.
         drop(first);
         answer_project(&mut accept(&listener), navigation);
-        listener.set_nonblocking(true).unwrap();
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        listener
     });
 
     let result = tokio::runtime::Builder::new_current_thread()
@@ -227,7 +223,12 @@ fn existing_only_project_read_retries_one_reset_handshake() {
     {
         eprintln!("project read returned {error}");
     }
-    peer.expect("the project-read fixture peer failed");
+    let listener = peer.expect("the project-read fixture peer failed");
     assert_eq!(result.unwrap(), expected);
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert_eq!(window_restore_policy(), WindowRestorePolicy::ExistingOnly);
 }
