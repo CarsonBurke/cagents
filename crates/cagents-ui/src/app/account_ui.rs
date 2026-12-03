@@ -40,8 +40,8 @@ pub(super) fn install_url(provider: Provider) -> Option<&'static str> {
     }
 }
 use crate::account::{
-    self, Account, AccountId, Identity, LiveReport, UsageSnapshot, UsageSource, UsageStatus,
-    UsageWindow,
+    self, Account, AccountHome, AccountId, Identity, LiveReport, UsageSnapshot, UsageSource,
+    UsageStatus, UsageWindow,
     cache::{Cache, Catalog, CatalogObservation, Entry},
     home::Homes,
     omp::{self, History},
@@ -526,24 +526,7 @@ impl State {
         if let Some(label) = self.registry.label(&account.account) {
             return self.address_display.text(label).into_owned();
         }
-        let linked_hint = account.account.is_linked().then(|| {
-            resolved_home(&account.account)
-                .as_deref()
-                .and_then(|home| {
-                    let named = if home.file_name().is_some_and(|name| name == "home") {
-                        home.parent().unwrap_or(home)
-                    } else {
-                        home
-                    };
-                    named.file_name()
-                })
-                .map(|name| {
-                    self.address_display
-                        .text(&name.to_string_lossy())
-                        .into_owned()
-                })
-                .unwrap_or_else(|| "existing".into())
-        });
+        let linked_hint = self.linked_home_hint(account);
         if let Some(email) = account.email(&self.registry) {
             let email = self.display_address(email);
             // A login whose records disagree is named by both.
@@ -571,6 +554,53 @@ impl State {
         } else {
             format!("{} account", account.name())
         }
+    }
+
+    fn linked_home_hint(&self, account: &AccountState) -> Option<String> {
+        let AccountHome::Linked { path: home, .. } = &account.account.home else {
+            return None;
+        };
+        let Some(basename) = linked_home_basename(home) else {
+            return Some("existing".into());
+        };
+        let mut hint = PathBuf::from(basename);
+        if account.account.provider == Provider::Antigravity {
+            // Antigravity supplies no login address. Where two paths would
+            // have the same label, include just enough of each path to tell
+            // them apart in the picker and in Settings.
+            let same_name = self
+                .of(Provider::Antigravity)
+                .filter(|other| {
+                    other.id != account.id
+                        && self.listed(other)
+                        && self.registry.label(&other.account).is_none()
+                })
+                .filter_map(|other| match &other.account.home {
+                    AccountHome::Linked { path, .. } => Some(path.as_path()),
+                    _ => None,
+                })
+                .filter(|other| linked_home_basename(other) == Some(basename))
+                .collect::<Vec<_>>();
+            if !same_name.is_empty() {
+                hint = PathBuf::from(home.file_name()?);
+                let ambiguous =
+                    |suffix: &Path| same_name.iter().any(|other| other.ends_with(suffix));
+                for parent in home.ancestors().skip(1).filter_map(Path::file_name) {
+                    hint = Path::new(parent).join(hint);
+                    if !ambiguous(&hint) {
+                        break;
+                    }
+                }
+                if ambiguous(&hint) {
+                    hint = home.clone();
+                }
+            }
+        }
+        Some(
+            self.address_display
+                .path(&hint.to_string_lossy())
+                .into_owned(),
+        )
     }
 
     /// Which of its provider's accounts that nothing names `account` is, in
@@ -3011,6 +3041,14 @@ fn resolved_home(account: &Account) -> Option<PathBuf> {
     account.resolved_home()
 }
 
+fn linked_home_basename(home: &Path) -> Option<&std::ffi::OsStr> {
+    if home.file_name().is_some_and(|name| name == "home") {
+        home.parent()?.file_name()
+    } else {
+        home.file_name()
+    }
+}
+
 /// [`Account::launch_home`], which reads the process environment.
 fn launch_home(account: &Account) -> Option<PathBuf> {
     #[cfg(test)]
@@ -4029,17 +4067,29 @@ impl Cagents {
         trigger: Trigger,
         now: Millis,
     ) -> Option<Task<Message>> {
-        let trigger = if self.account_ui.account(id)?.queued == Some(Trigger::Limit)
-            && trigger != Trigger::Manual
-        {
+        let state = self.account_ui.account(id)?;
+        let provider = state.account.provider;
+        let trigger = if state.queued == Some(Trigger::Limit) && trigger != Trigger::Manual {
             Trigger::Limit
         } else {
             trigger
         };
-        // A provider turned off is not checked while no conversation is open
-        // on it. One still open needs its accounts' figures current, to know
-        // when its limit resets and which account Automatic switches to.
-        let provider = self.account_ui.account(id)?.account.provider;
+        // A rejection or its delayed retry can reach this entry point
+        // without passing through the periodic visibility check.
+        if provider == Provider::Antigravity
+            && trigger != Trigger::Manual
+            && !self.antigravity_probes_needed()
+        {
+            let state = self.account_ui.account_mut(id)?;
+            if state.queued != Some(Trigger::Manual) {
+                state.queued = None;
+            }
+            state.limit_refresh_identity = None;
+            state.limit_wake = None;
+            return None;
+        }
+        // Other providers can need fresh figures in an open conversation
+        // even after being turned off, for reset and automatic routing.
         if trigger != Trigger::Limit
             && !self.account_ui.uses(provider)
             && !self.chat_open_on(provider)
@@ -4516,7 +4566,6 @@ impl Cagents {
     /// while a throttled or unavailable first row cannot strand its neighbors.
     fn probe_queued(&mut self, provider: Provider) -> Task<Message> {
         let now = now_ms();
-        let allow_periodic = provider != Provider::Antigravity || self.antigravity_probes_needed();
         let queued = self
             .account_ui
             .of(provider)
@@ -4528,9 +4577,6 @@ impl Cagents {
                 && let Some(state) = self.account_ui.account_mut(&id)
             {
                 state.queued = None;
-            }
-            if !allow_periodic && matches!(trigger, Trigger::Focus | Trigger::Tick) {
-                continue;
             }
             if let Some(task) = self.probe_account(&id, trigger, now) {
                 tasks.push(task);
@@ -8567,6 +8613,110 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_limit_reports_only_probe_visible_enabled_accounts() {
+        let provider = Provider::Antigravity;
+        for (visible, installed, enabled) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let mut app = context_inspector_test_app(false);
+            app.settings.show_status_bar = visible;
+            app.settings.set_uses_provider(provider, enabled);
+            app.account_ui.set_turned_off(&app.settings);
+            app.account_ui.set_cli_for_test(provider, installed);
+            app.refresh_ui.focused = true;
+            let id = app.account_ui.add_managed_fixture(provider, 111);
+            app.account_ui.registry_ready = true;
+            let account = &app.account_ui.account(&id).unwrap().account;
+            let session = crate::chat::fresh_session(
+                provider,
+                crate::model::TerminalId::new(),
+                "/fixture".into(),
+                account,
+            )
+            .unwrap();
+
+            drop(app.account_limit_reported(provider, &session.launch.recipe));
+            let state = app.account_ui.account(&id).unwrap();
+            assert_eq!(
+                state.pending_probe.is_some(),
+                visible && installed && enabled
+            );
+            assert!(state.queued.is_none());
+            assert!(state.limit_refresh_identity.is_none());
+            assert!(state.limit_wake.is_none());
+            assert!(
+                app.account_ui
+                    .pending_probe_for_test(&Account::system(provider).id())
+                    .is_none()
+            );
+
+            if !visible {
+                assert!(app.probe_account(&id, Trigger::Manual, now_ms()).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn an_antigravity_limit_wake_rechecks_visibility_and_provider_availability() {
+        let provider = Provider::Antigravity;
+        for (visible, installed, enabled) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let mut app = context_inspector_test_app(false);
+            app.settings.show_status_bar = true;
+            app.account_ui.set_cli_for_test(provider, true);
+            app.refresh_ui.focused = true;
+            let id = app.account_ui.add_managed_fixture(provider, 112);
+            app.account_ui.registry_ready = true;
+            let account = &app.account_ui.account(&id).unwrap().account;
+            let session = crate::chat::fresh_session(
+                provider,
+                crate::model::TerminalId::new(),
+                "/fixture".into(),
+                account,
+            )
+            .unwrap();
+            let now = now_ms();
+            let state = app.account_ui.account_mut(&id).unwrap();
+            state.schedule.start(Trigger::Limit, now);
+            state.schedule.succeed(now);
+            drop(app.account_limit_reported(provider, &session.launch.recipe));
+
+            let state = app.account_ui.account_mut(&id).unwrap();
+            let (generation, _) = state.limit_wake.expect("the rejected account has a retry");
+            let owner = state.owner;
+            state
+                .schedule
+                .start(Trigger::Limit, now - schedule::LIMIT_DEBOUNCE);
+            state.schedule.succeed(now);
+            app.settings.show_status_bar = visible;
+            app.settings.set_uses_provider(provider, enabled);
+            app.account_ui.set_turned_off(&app.settings);
+            app.account_ui.set_cli_for_test(provider, installed);
+            drop(app.update_account_ui(Action::LimitReady {
+                id: id.clone(),
+                owner,
+                generation,
+            }));
+
+            let state = app.account_ui.account(&id).unwrap();
+            assert_eq!(
+                state.pending_probe.is_some(),
+                visible && installed && enabled
+            );
+            assert!(state.queued.is_none());
+            assert!(state.limit_refresh_identity.is_none());
+            assert!(state.limit_wake.is_none());
+        }
+    }
+
+    #[test]
     fn an_antigravity_probe_completion_drops_background_checks_after_the_surface_closes() {
         let mut app = context_inspector_test_app(false);
         let provider = Provider::Antigravity;
@@ -9999,6 +10149,60 @@ mod tests {
         app.account_ui.set_fixture_label(&second, Some("Work"));
         assert_eq!(name(&app, &first), "Antigravity account");
         assert_eq!(name(&app, &second), "Work");
+    }
+
+    #[test]
+    fn linked_antigravity_homes_with_the_same_basename_are_distinguished_in_both_pickers() {
+        let provider = Provider::Antigravity;
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = context_inspector_test_app(false);
+        let mut registry = app.account_ui.registry.clone();
+        let homes = [
+            ("work/config/.gemini", "Antigravity · work/config/.gemini"),
+            (
+                "personal/config/.gemini",
+                "Antigravity · personal/config/.gemini",
+            ),
+            ("spare/separate", "Antigravity · separate"),
+        ];
+        let expected = homes.map(|(relative, label)| {
+            let home = directory.path().join(relative);
+            std::fs::create_dir_all(&home).unwrap();
+            let key = registry
+                .link(provider, uuid::Uuid::new_v4(), home.clone(), None, None, 0)
+                .unwrap();
+            (Account::linked(provider, key, home).id(), label)
+        });
+        app.account_ui.set_registry(registry);
+        for (id, _) in &expected {
+            app.account_ui.account_mut(id).unwrap().present = true;
+        }
+        let session = crate::chat::fresh_session(
+            provider,
+            crate::model::TerminalId::new(),
+            "/fixture".into(),
+            &Account::system(provider),
+        )
+        .unwrap();
+        let choices = app.chat_accounts(provider, &session.launch.recipe).unwrap();
+        let settings = app
+            .default_account_choices()
+            .into_iter()
+            .find_map(|(agent, choices)| (agent == provider).then_some(choices))
+            .unwrap();
+        for (id, label) in expected {
+            assert!(
+                choices
+                    .choices
+                    .iter()
+                    .any(|choice| choice.id == &id && choice.label == label)
+            );
+            assert!(
+                settings
+                    .iter()
+                    .any(|choice| choice.id == id && choice.label == label)
+            );
+        }
     }
 
     /// A chat's rejection is reported against the account it runs on, not
