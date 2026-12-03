@@ -312,13 +312,16 @@ impl Ordinals {
         {
             return;
         }
-        let names: HashMap<&str, &str> = children
+        let names: HashMap<&str, Cow<'_, str>> = children
             .iter()
             .map(|child| (child.id.as_str(), Runtime::native_child_name(child)))
             .collect();
         // A child that left, or now goes by another name, frees its number.
-        self.0
-            .retain(|id, (name, _)| names.get(id.as_str()) == Some(&name.as_str()));
+        self.0.retain(|id, (name, _)| {
+            names
+                .get(id.as_str())
+                .is_some_and(|listed| listed == name.as_str())
+        });
         let mut taken: HashMap<(String, bool), HashSet<usize>> = HashMap::new();
         let namesake = |name: &str| {
             let (shown, cut) = tab_namesake(name);
@@ -327,13 +330,13 @@ impl Ordinals {
         for (name, ordinal) in self.0.values() {
             taken.entry(namesake(name)).or_default().insert(*ordinal);
         }
-        let literal: HashSet<&str> = names.values().copied().collect();
+        let literal: HashSet<&str> = names.values().map(AsRef::as_ref).collect();
         for child in children {
             if self.0.contains_key(&child.id) {
                 continue;
             }
-            let name = Runtime::native_child_name(child);
-            let taken = taken.entry(namesake(name)).or_default();
+            let name = &names[child.id.as_str()];
+            let taken = taken.entry(namesake(name.as_ref())).or_default();
             // Skip a number another child already carries in its own name,
             // so a second Explore beside a real "Explore 2" reads "Explore 3".
             let ordinal = (1..)
@@ -344,14 +347,14 @@ impl Ordinals {
                 })
                 .unwrap_or(1);
             taken.insert(ordinal);
-            self.0.insert(child.id.clone(), (name.to_owned(), ordinal));
+            self.0.insert(child.id.clone(), (name.to_string(), ordinal));
         }
     }
 
     fn get(&self, child: &chat::Subagent) -> Option<usize> {
         self.0
             .get(&child.id)
-            .filter(|(name, _)| name == Runtime::native_child_name(child))
+            .filter(|(name, _)| *name == Runtime::native_child_name(child))
             .map(|(_, ordinal)| *ordinal)
     }
 }
@@ -365,11 +368,12 @@ fn child_ordinal(
     child: &chat::Subagent,
 ) -> usize {
     ordinals.get(child).unwrap_or_else(|| {
-        let namesake = tab_namesake(Runtime::native_child_name(child));
+        let name = Runtime::native_child_name(child);
+        let namesake = tab_namesake(&name);
         1 + children
             .iter()
             .take_while(|other| other.id != child.id)
-            .filter(|other| tab_namesake(Runtime::native_child_name(other)) == namesake)
+            .filter(|other| tab_namesake(&Runtime::native_child_name(other)) == namesake)
             .count()
     })
 }
@@ -386,11 +390,11 @@ pub(super) fn child_label<'a>(
     let ordinal = child_ordinal(children, ordinals, child);
     let cut = name.chars().nth(limit).is_some();
     match (ordinal, cut) {
-        (1, false) => Cow::Borrowed(name),
-        (1, true) => Cow::Owned(Runtime::short_description(name, limit)),
+        (1, false) => name,
+        (1, true) => Cow::Owned(Runtime::short_description(&name, limit)),
         (ordinal, _) => Cow::Owned(format!(
             "{} {ordinal}",
-            Runtime::short_description(name, limit)
+            Runtime::short_description(&name, limit)
         )),
     }
 }
@@ -581,7 +585,9 @@ impl Picker {
                 query.is_empty()
                     || [
                         &child_label(children, ordinals, child, usize::MAX),
-                        Runtime::native_child_task(child).unwrap_or_default(),
+                        // Whole, as written: words past what any line
+                        // shows still find their child.
+                        Runtime::native_child_task_source(child).unwrap_or_default(),
                         &child.id,
                         child.model.as_deref().unwrap_or_default(),
                         work.caption(child),
@@ -690,7 +696,7 @@ impl Runtime {
         match Self::native_child_task(child).filter(|_| !Self::named_by_task(child)) {
             Some(task) => format!(
                 "{label} · {status} · Task: {}",
-                Self::short_description(task, 120),
+                Self::short_description(&task, 120),
             ),
             None => format!("{label} · {status}"),
         }
@@ -863,7 +869,7 @@ impl Runtime {
                     crate::ui_controls::QuietTab {
                         // Whole, to fade past the tab's budget; the number
                         // that tells namesakes apart stays whole after it.
-                        label: Self::native_child_name(child).into(),
+                        label: Self::native_child_name(child),
                         limit: Some(if wide { wide_chars } else { TAB_CHARS }),
                         suffix: (ordinal > 1).then(|| ordinal.to_string().into()),
                         description: description.into(),
@@ -1665,6 +1671,59 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    /// #4231: a task written in markdown reads as its words wherever one
+    /// line of it names or describes its subagent: the tab of a child named
+    /// by it, another child's tooltip, the chooser and the failure notice.
+    /// Search still finds the task by what it says past any of them.
+    #[test]
+    fn a_task_in_markdown_reads_as_its_words_on_one_line() {
+        use chat::ToolStatus::*;
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+        let task = "Run `make check` in the **project** and report whether it passes.";
+        let plain = "Run make check in the project and report whether it passes.";
+        let with_task = |id: &str, kind: &str, status| chat::Subagent {
+            description: format!("{task}\nThen say what `rollback-receipt` printed."),
+            ..named(id, kind, status, false)
+        };
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![
+            // Codex names a subagent only by a nickname, others by nothing.
+            with_task("nicknamed", "Hume", Running),
+            with_task("unnamed", "", Running),
+            with_task("failed", "", Failed),
+        ];
+        runtime.child_ordinals.observe(&runtime.snapshot.subagents);
+        let children = &runtime.snapshot.subagents;
+        assert_eq!(Runtime::native_child_name(&children[1]), plain);
+        assert_eq!(runtime.child_label(&children[0], 80), "Hume");
+        for (_, name) in mounted_tabs(&runtime) {
+            assert!(!name.contains('`') && !name.contains("**"), "{name}");
+            assert!(name.contains("Run make check in the project"), "{name}");
+        }
+        let chooser = runtime.child_choice_name(&children[0], "Hume");
+        assert!(chooser.ends_with(&format!("Task: {plain}")), "{chooser}");
+        assert_eq!(
+            Runtime::agent_failure_task(&children[2]),
+            plain,
+            "the failure notice names it by its task"
+        );
+        let mut picker = Picker::new(children);
+        picker.query = "rollback".into();
+        assert!(
+            picker
+                .rows(children, &runtime.child_ordinals, &runtime.agent_work)
+                .is_empty(),
+            "only the task's first line is searched"
+        );
+        picker.query = "`make check`".into();
+        assert_eq!(
+            picker
+                .rows(children, &runtime.child_ordinals, &runtime.agent_work)
+                .len(),
+            3,
+            "the task as written still finds its children"
+        );
     }
 
     /// The chooser, as drawn, sends a letter typed on one of its rows to its
