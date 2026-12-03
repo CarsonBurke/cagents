@@ -128,6 +128,32 @@ impl From<ModelEdit> for ModelRequest {
     }
 }
 
+/// Issued for one synchronous update after checking the workspace hold.
+/// Receipts and tasks acquire their own admission when they return.
+pub(super) struct WorkspaceWriteAdmission(());
+
+pub(super) struct ModelPublisher(async_channel::Sender<ModelRequest>);
+
+impl ModelPublisher {
+    fn enqueue(
+        &self,
+        _admission: &WorkspaceWriteAdmission,
+        request: ModelRequest,
+    ) -> Result<(), String> {
+        self.0.try_send(request).map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+pub(super) fn model_channel() -> (ModelPublisher, async_channel::Receiver<ModelRequest>) {
+    let (sender, requests) = async_channel::unbounded();
+    (ModelPublisher(sender), requests)
+}
+
 /// Whether `edit`, first sent at `first`, may still be sent `now`. A clock
 /// that moved backwards past the first send proves nothing, so it may not.
 fn may_resend(edit: &ModelEdit, first: std::time::SystemTime, now: std::time::SystemTime) -> bool {
@@ -4828,7 +4854,22 @@ impl Cagents {
     /// the outcome as an update like any other.
     /// Whether the edit was queued.
     pub(super) fn publish_model_edit(&mut self, edit: ModelEdit) -> bool {
-        self.publish_model_request(edit.into())
+        let Some(admission) = self.workspace_write_admission() else {
+            return false;
+        };
+        self.publish_admitted_model_edit(&admission, edit)
+    }
+
+    pub(super) fn workspace_write_admission(&self) -> Option<WorkspaceWriteAdmission> {
+        (!self.workspace_write_held()).then_some(WorkspaceWriteAdmission(()))
+    }
+
+    pub(super) fn publish_admitted_model_edit(
+        &mut self,
+        admission: &WorkspaceWriteAdmission,
+        edit: ModelEdit,
+    ) -> bool {
+        self.publish_model_request(admission, edit.into())
     }
 
     pub(super) fn publish_pending_pane_close(
@@ -4836,6 +4877,9 @@ impl Cagents {
         close: &crate::workspace_model::views::PendingPaneClose,
         closed_at_unix_ms: i64,
     ) -> bool {
+        let Some(admission) = self.workspace_write_admission() else {
+            return false;
+        };
         let mut request = ModelRequest::from(ModelEdit::ChangeView {
             scope: close.scope.clone(),
             expected_revision: close.revision,
@@ -4847,13 +4891,14 @@ impl Cagents {
             std::time::UNIX_EPOCH
                 + Duration::from_millis(closed_at_unix_ms.try_into().unwrap_or(0)),
         );
-        self.publish_model_request(request)
+        self.publish_model_request(&admission, request)
     }
 
-    fn publish_model_request(&mut self, request: ModelRequest) -> bool {
-        if self.workspace_write_held() {
-            return false;
-        }
+    fn publish_model_request(
+        &mut self,
+        admission: &WorkspaceWriteAdmission,
+        request: ModelRequest,
+    ) -> bool {
         let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();
@@ -4875,10 +4920,13 @@ impl Cagents {
             tracing::info!(target: "cagents::workspace_projection", "Native fixture left a terminal Insert unqueued");
             // Queue just the observer echo so it arrives after the UI has
             // recorded the Insert that was not queued.
-            let _ = self.workspace_model_tx.try_send(ModelRequest {
-                fixture_unchanged_edge: true,
-                ..request
-            });
+            let _ = self.workspace_model_tx.enqueue(
+                admission,
+                ModelRequest {
+                    fixture_unchanged_edge: true,
+                    ..request
+                },
+            );
             return false;
         }
         let seed = match &request.edit {
@@ -4892,7 +4940,7 @@ impl Cagents {
                 .seed_attempts
                 .insert(scope.clone(), *attempt);
         }
-        if let Err(error) = self.workspace_model_tx.try_send(request) {
+        if let Err(error) = self.workspace_model_tx.enqueue(admission, request) {
             if let Some((scope, attempt)) = seed {
                 self.refuse_view_seed(
                     scope,
@@ -4937,9 +4985,8 @@ impl TestModelRequests {
 }
 
 #[cfg(test)]
-pub(in crate::app) fn test_model_channel()
--> (async_channel::Sender<ModelRequest>, TestModelRequests) {
-    let (sender, requests) = async_channel::unbounded();
+pub(in crate::app) fn test_model_channel() -> (ModelPublisher, TestModelRequests) {
+    let (sender, requests) = model_channel();
     (sender, TestModelRequests(requests))
 }
 

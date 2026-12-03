@@ -3722,7 +3722,7 @@ pub(in crate::app) mod tests {
                 checkout: None,
             });
 
-            let (queued, publisher) = async_channel::unbounded();
+            let (queued, publisher) = crate::app::workspace_model_sync::model_channel();
             app.workspace_model_tx = queued;
             let unpublished = app
                 .create_channel(project, "Unpublished work".into(), Default::default(), None)
