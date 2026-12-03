@@ -398,15 +398,12 @@ impl Ceiling {
     ) -> Self {
         let confirmed = Self::confirmed(provider, confirmed);
         if let Some(mode) = confirmed.mode {
-            // What Muse's switches that withhold writes or the shell leave of
-            // its mode is not established, so a looser one counts as asking.
-            if mode.tier() > Tier::Ask && withholds_tools(provider, &recipe.arguments) {
+            if mode.tier() > Tier::Ask
+                && let Some(limited) = tool_restriction(provider, &recipe.arguments)
+            {
                 return Self {
                     mode: None,
-                    reported: Some(format!(
-                        "{} mode with writes or the shell withheld",
-                        mode.name()
-                    )),
+                    reported: Some(format!("{} mode {limited}", mode.name())),
                     ..confirmed
                 };
             }
@@ -612,6 +609,25 @@ fn withholds_tools(provider: Provider, arguments: &[String]) -> bool {
             .iter()
             .take_while(|argument| *argument != "--")
             .any(|argument| WITHHOLDING.contains(&argument.split('=').next().unwrap_or(argument)))
+}
+
+/// A provider may confirm the approval mode without reporting restrictions
+/// on what that mode actually authorizes. Never delegate the unrestricted
+/// mode from a conversation with either kind of restriction.
+#[cfg(feature = "host")]
+fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<&'static str> {
+    if withholds_tools(provider, arguments) {
+        Some("with writes or the shell withheld")
+    } else if provider == Provider::Antigravity
+        && arguments
+            .iter()
+            .take_while(|argument| *argument != "--")
+            .any(|argument| argument == "--sandbox")
+    {
+        Some("inside a sandbox")
+    } else {
+        None
+    }
 }
 
 /// Muse's switches that withhold a tool from every mode.
@@ -1977,6 +1993,39 @@ mod tests {
             )
             .tier(),
             Tier::AutoRun
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_sandboxed_antigravity_conversation_cannot_delegate_unsandboxed_bypass() {
+        let mut recipe = crate::model::LaunchRecipe {
+            program: "agy".into(),
+            arguments: vec!["--sandbox".into()],
+            working_directory: "/".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        for mode in [BYPASS, "auto"] {
+            let sandboxed = Ceiling::conversation(Provider::Antigravity, Some(mode), &recipe);
+            assert!(!sandboxed.may_approve());
+            assert_eq!(
+                sandboxed.child(Provider::Antigravity, None).as_deref(),
+                Ok("default")
+            );
+            assert!(
+                sandboxed
+                    .child(Provider::Codex, Some("never/danger-full-access"))
+                    .is_err()
+            );
+        }
+
+        recipe.arguments.clear();
+        let unrestricted = Ceiling::conversation(Provider::Antigravity, Some(BYPASS), &recipe);
+        assert!(!unrestricted.may_approve());
+        assert_eq!(
+            unrestricted.child(Provider::Antigravity, None).as_deref(),
+            Ok("default")
         );
     }
 }

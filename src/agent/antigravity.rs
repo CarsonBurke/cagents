@@ -8,49 +8,47 @@ pub const HOME_OPTION: &str = "--gemini_dir";
 pub const ACP_HOME_ALIAS: &str = "--gemini-dir";
 const HOME_PATH_ERROR: &str = "Antigravity needs an absolute account home";
 
-fn home_options(arguments: &[String]) -> impl Iterator<Item = (Range<usize>, Option<&str>)> {
+fn arguments(arguments: &[String]) -> impl Iterator<Item = (Range<usize>, &str, Option<&str>)> {
     let mut args = arguments.iter().enumerate();
     std::iter::from_fn(move || {
-        while let Some((index, argument)) = args.next() {
-            let (name, value) = argument
-                .split_once('=')
-                .map_or((argument.as_str(), None), |(name, value)| {
-                    (name, Some(value))
-                });
-            if name == "--" {
-                break;
-            }
-            if matches!(name, HOME_OPTION | ACP_HOME_ALIAS) {
-                return Some(match value {
-                    Some(value) => (index..index + 1, Some(value)),
-                    None => match args.next() {
-                        Some((end, value)) => (index..end + 1, Some(value.as_str())),
-                        None => (index..index + 1, None),
-                    },
-                });
-            }
-            if value.is_none()
-                && (Provider::Antigravity.is_value_option(name)
-                    || Provider::Antigravity.is_identity_option(name)
-                    || matches!(
-                        name,
-                        "--input-format"
-                            | "--json-schema"
-                            | "--output-format"
-                            | "--print"
-                            | "--print-timeout"
-                            | "--prompt"
-                            | "--prompt-interactive"
-                            | "-i"
-                            | "-p"
-                    ))
-            {
-                args.next();
-            }
+        let (index, argument) = args.next()?;
+        let (name, value) = argument
+            .split_once('=')
+            .map_or((argument.as_str(), None), |(name, value)| {
+                (name, Some(value))
+            });
+        if argument == "--" {
+            args = [].iter().enumerate();
+        } else if value.is_none()
+            && (Provider::Antigravity.is_value_option(name)
+                || Provider::Antigravity.is_identity_option(name)
+                || matches!(
+                    name,
+                    "--input-format"
+                        | "--json-schema"
+                        | "--output-format"
+                        | "--print"
+                        | "--print-timeout"
+                        | "--prompt"
+                        | "--prompt-interactive"
+                        | "-i"
+                        | "-p"
+                ))
+            && let Some((end, value)) = args.next()
+        {
+            return Some((index..end + 1, name, Some(value.as_str())));
         }
-        None
+        Some((index..index + 1, name, value))
     })
     .fuse()
+}
+
+fn options<'a>(
+    argv: &'a [String],
+    names: &'static [&'static str],
+) -> impl Iterator<Item = (Range<usize>, Option<&'a str>)> {
+    arguments(argv)
+        .filter_map(|(range, name, value)| names.contains(&name).then_some((range, value)))
 }
 
 fn validate_home(value: Option<&str>) -> Result<&Path, &'static str> {
@@ -66,7 +64,7 @@ fn validate_home(value: Option<&str>) -> Result<&Path, &'static str> {
 /// An invalid selection must never be interpreted as the system login.
 pub fn selected_home(arguments: &[String]) -> Result<Option<&Path>, &'static str> {
     let mut selected = None;
-    for (_, value) in home_options(arguments) {
+    for (_, value) in options(arguments, &[HOME_OPTION, ACP_HOME_ALIAS]) {
         if selected.is_some() {
             return Err("Antigravity needs exactly one selected account home");
         }
@@ -104,7 +102,7 @@ pub fn bind_home(arguments: &mut Vec<String>, home: Option<&Path>) -> Result<(),
         }
         rewritten.extend([HOME_OPTION.into(), home.into()]);
     }
-    for (range, value) in home_options(arguments) {
+    for (range, value) in options(arguments, &[HOME_OPTION, ACP_HOME_ALIAS]) {
         validate_home(value)?;
         rewritten.extend_from_slice(&arguments[offset..range.start]);
         offset = range.end;
@@ -115,6 +113,7 @@ pub fn bind_home(arguments: &mut Vec<String>, home: Option<&Path>) -> Result<(),
 }
 
 pub const ACCOUNT_HOME_UNSUPPORTED: &str = "This Antigravity CLI cannot open a separate account home. Update Antigravity to 1.5.22 or later and retry.";
+pub const TERMINAL_ASK_UNSUPPORTED: &str = "This Antigravity CLI cannot keep Ask in a terminal. Update Antigravity to 1.5.22 or later and try again.";
 
 pub const ACCOUNT_HISTORY_STAYS_HOME: &str =
     "Antigravity keeps this conversation in its original account home. Resume it on that account.";
@@ -156,6 +155,16 @@ pub fn check_terminal_version(
     } else {
         Err(ACCOUNT_HOME_UNSUPPORTED)
     }
+}
+
+#[cfg(feature = "host")]
+pub fn check_terminal_ask_support(
+    program: &str,
+    directory: &Path,
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<(), &'static str> {
+    check_terminal_version(program, directory, path, home).map_err(|_| TERMINAL_ASK_UNSUPPORTED)
 }
 
 pub fn oauth_token(home: &Path) -> std::path::PathBuf {
@@ -259,6 +268,66 @@ pub const MODES: &[(&str, &str)] = &[
 /// and the only way its ACP server's documentation gives to skip prompts.
 pub const BYPASS_SWITCH: &str = "--dangerously-skip-permissions";
 
+pub fn bypass_options(argv: &[String]) -> impl Iterator<Item = Range<usize>> + '_ {
+    options(argv, &[BYPASS_SWITCH]).filter_map(|(range, value)| value.is_none().then_some(range))
+}
+
+pub fn remove_bypass_options(argv: &mut Vec<String>) {
+    let ranges = bypass_options(argv).collect::<Vec<_>>();
+    for range in ranges.into_iter().rev() {
+        argv.drain(range);
+    }
+}
+
+pub fn mode_options(argv: &[String]) -> impl Iterator<Item = (Range<usize>, Option<&str>)> {
+    options(argv, &["--mode"])
+}
+
+pub fn permission_insertion_index(argv: &[String]) -> usize {
+    let Some((last, name, _)) = arguments(argv).last() else {
+        return 0;
+    };
+    if name == "--" || Provider::Antigravity.is_identity_option(name) {
+        last.start
+    } else {
+        argv.len()
+    }
+}
+
+/// Antigravity's interactive CLI rejects `--mode default`. Its session-only
+/// settings override lets us select both the default execution mode and the
+/// policy that requests review, even when the account sets always-proceed.
+/// The terminal worker may strengthen this to strict for a strict account.
+pub const TERMINAL_ASK_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"request-review"}"#;
+pub const TERMINAL_STRICT_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"strict"}"#;
+
+pub fn is_terminal_permission_override(value: &str) -> bool {
+    matches!(value, TERMINAL_ASK_SETTINGS | TERMINAL_STRICT_SETTINGS)
+}
+
+pub fn terminal_settings_options(
+    arguments: &[String],
+) -> impl Iterator<Item = (Range<usize>, Option<&str>)> {
+    options(arguments, &["--settings"])
+}
+
+/// The CLI uses the last --settings option if more than one is present.
+pub fn terminal_permission_override(arguments: &[String]) -> Option<Range<usize>> {
+    let (range, value) = terminal_settings_options(arguments).last()?;
+    value.filter(|value| is_terminal_permission_override(value))?;
+    Some(range)
+}
+
+pub fn remove_terminal_permission_overrides(arguments: &mut Vec<String>) {
+    let overrides: Vec<_> = terminal_settings_options(arguments)
+        .filter(|(_, value)| value.is_some_and(is_terminal_permission_override))
+        .map(|(range, _)| range)
+        .collect();
+    for range in overrides.into_iter().rev() {
+        arguments.drain(range);
+    }
+}
+
 /// Where Antigravity reads the settings it starts from: under an account's
 /// own home when the launch selects one with `--gemini_dir`, which replaces
 /// `~/.gemini`, and otherwise under `home`, the home of the user the agent
@@ -323,6 +392,13 @@ impl ToolPermission {
     pub fn proceeds_without_asking(self) -> bool {
         self == Self::AlwaysProceed
     }
+
+    pub fn from_settings(settings: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        match settings.get("toolPermission") {
+            None => Some(Self::RequestReview),
+            Some(value) => Self::parse(value.as_str()?),
+        }
+    }
 }
 
 /// The `toolPermission` a settings document sets, or `RequestReview` when it
@@ -332,13 +408,12 @@ impl ToolPermission {
 /// byte order mark, and so does this.
 #[cfg(any(feature = "ui", feature = "host", test))]
 pub fn tool_permission(settings: &[u8]) -> Option<ToolPermission> {
-    let text = std::str::from_utf8(settings).ok()?;
-    let settings: serde_json::Value =
-        serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
-    match settings.as_object()?.get("toolPermission") {
-        None => Some(ToolPermission::RequestReview),
-        Some(value) => ToolPermission::parse(value.as_str()?),
-    }
+    ToolPermission::from_settings(&parse_settings(settings).ok()?)
+}
+
+#[cfg(any(feature = "ui", feature = "host", test))]
+fn parse_settings(bytes: &[u8]) -> serde_json::Result<serde_json::Map<String, serde_json::Value>> {
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
 
 /// Whether the settings at `path` say to proceed without asking. A file that
@@ -350,41 +425,64 @@ pub fn settings_proceed_without_asking(path: &std::path::Path) -> bool {
 
 #[cfg(any(feature = "ui", feature = "host", test))]
 pub fn settings_permission(path: &Path) -> Option<ToolPermission> {
+    ToolPermission::from_settings(&read_settings(path).ok()??)
+}
+
+/// A settings document whose opened target is a regular file owned by this
+/// user. A missing document is distinct from one whose rules cannot be read.
+#[cfg(any(feature = "ui", feature = "host", test))]
+pub fn read_settings(
+    path: &Path,
+) -> std::io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
     // SAFETY: geteuid has no preconditions.
-    settings_permission_for_user(path, unsafe { libc::geteuid() })
+    read_settings_for_user(path, unsafe { libc::geteuid() })
 }
 
 #[cfg(any(feature = "ui", feature = "host", test))]
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
 #[cfg(any(feature = "ui", feature = "host", test))]
-fn settings_permission_for_user(path: &Path, uid: libc::uid_t) -> Option<ToolPermission> {
+fn read_settings_for_user(
+    path: &Path,
+    uid: libc::uid_t,
+) -> std::io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
     use std::{
         fs::OpenOptions,
-        io::Read,
+        io::{Error, ErrorKind, Read},
         os::unix::fs::{MetadataExt, OpenOptionsExt},
     };
 
     // Follow dotfile symlinks and check the opened target. O_NONBLOCK lets us
     // reject a FIFO without waiting for a writer.
-    let file = OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.uid() != uid || metadata.len() > MAX_SETTINGS_BYTES {
-        return None;
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != uid {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "settings must be a regular file owned by this user",
+        ));
+    }
+    let oversized = || Error::new(ErrorKind::InvalidData, "settings file exceeds 1 MiB");
+    if metadata.len() > MAX_SETTINGS_BYTES {
+        return Err(oversized());
     }
 
     let mut bytes = Vec::new();
-    file.take(MAX_SETTINGS_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_SETTINGS_BYTES {
-        return None;
+        return Err(oversized());
     }
-    tool_permission(&bytes)
+    parse_settings(&bytes)
+        .map(Some)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error))
 }
 
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
@@ -689,8 +787,10 @@ mod tests {
         assert!(settings_proceed_without_asking(&link));
         let uid = std::fs::metadata(&target).unwrap().uid();
         assert_eq!(
-            settings_permission_for_user(&link, uid.wrapping_add(1)),
-            None
+            read_settings_for_user(&link, uid.wrapping_add(1))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied,
         );
 
         let fifo = home.path().join("fifo");

@@ -1,4 +1,4 @@
-//! Private transcript details omitted by Antigravity's session/load.
+//! Conversation facts omitted by Antigravity's session/load.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,15 +24,38 @@ impl saved::Fact for QuestionRecord {
     const MAX_BYTES: u64 = 7 * 1024 * 1024;
 
     fn validate_scope(scope: &str) -> Result<(), String> {
-        if scope.len() == 64 && scope.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            Ok(())
-        } else {
-            Err("Invalid Antigravity question record scope".into())
-        }
+        validate_scope(scope)
     }
 
     fn identity(&self) -> String {
         self.call.clone()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct PermissionRecord {
+    mode: String,
+}
+
+impl saved::Fact for PermissionRecord {
+    const KIND: &'static str = "antigravity-permission-modes";
+    const LABEL: &'static str = "Antigravity permission mode";
+    const MAX_BYTES: u64 = 256;
+
+    fn validate_scope(scope: &str) -> Result<(), String> {
+        validate_scope(scope)
+    }
+
+    fn identity(&self) -> String {
+        "mode".into()
+    }
+}
+
+fn validate_scope(scope: &str) -> Result<(), String> {
+    if scope.len() == 64 && scope.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err("Invalid Antigravity conversation record scope".into())
     }
 }
 
@@ -48,11 +71,11 @@ impl Records {
     }
 
     pub(super) fn for_launch_at(root: PathBuf, recipe: &LaunchRecipe) -> Option<Self> {
-        recipe
-            .environment
-            .get("HOME")
-            .filter(|home| !home.is_empty())?;
-        if recipe.unset_environment.contains("HOME") {
+        let selected = crate::agent::antigravity::selected_home(&recipe.arguments).ok()?;
+        if selected.is_none()
+            && (recipe.unset_environment.contains("HOME")
+                || recipe.environment.get("HOME").is_none_or(String::is_empty))
+        {
             return None;
         }
         Some(Self {
@@ -86,6 +109,30 @@ impl Records {
         Some(format!("{:x}", scope.finalize()))
     }
 
+    pub fn permission_mode(&self, session: &str) -> Option<String> {
+        match saved::find::<PermissionRecord>(&self.root, &self.scope(session)?, "mode") {
+            Ok(record) => record
+                .map(|record| record.mode)
+                .filter(|mode| known_mode(mode)),
+            Err(error) => {
+                tracing::warn!(%error, "Cannot load Antigravity permission mode");
+                None
+            }
+        }
+    }
+
+    pub fn save_permission_mode(&self, session: &str, mode: &str) {
+        let Some(scope) = self.scope(session) else {
+            return;
+        };
+        let record = PermissionRecord {
+            mode: if known_mode(mode) { mode } else { "default" }.into(),
+        };
+        if let Err(error) = saved::replace(&self.root, &scope, &record) {
+            tracing::warn!(%error, "Cannot save Antigravity permission mode");
+        }
+    }
+
     pub fn save(&self, session: &str, call: &str, output: &str) {
         let Some(scope) = self.scope(session) else {
             return;
@@ -113,6 +160,11 @@ impl Records {
             }
         }
     }
+}
+
+fn known_mode(mode: &str) -> bool {
+    mode == crate::chat::ANTIGRAVITY_BYPASS
+        || Provider::Antigravity.permission_modes().contains(&mode)
 }
 
 fn call_key(call: &str) -> String {

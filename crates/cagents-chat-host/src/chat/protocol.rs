@@ -838,9 +838,22 @@ pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter
     match launch.provider {
         crate::agent::Provider::Codex => codex::create_for_start(launch),
         crate::agent::Provider::Claude => claude::create_for_start(launch),
+        crate::agent::Provider::Antigravity => {
+            acp::create_antigravity_for_start(launch, false).map_err(SetupError::Invalid)
+        }
         _ => return create(launch).map_err(SetupError::Invalid),
     }
     .map(|created| pinned(launch, created))
+}
+
+/// Restore a saved Antigravity card using its last provider-confirmed mode,
+/// even when the immutable launch recipe records the original choice.
+pub fn create_for_antigravity_restart(
+    launch: &Launch,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    acp::create_antigravity_for_start(launch, true)
+        .map(|created| pinned(launch, created))
+        .map_err(SetupError::Invalid)
 }
 
 /// The provider's process keeps its sign-in where the daemon can read it,

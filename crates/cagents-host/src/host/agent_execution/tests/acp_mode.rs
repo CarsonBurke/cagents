@@ -15,6 +15,7 @@ fn install_fixture_provider(root: &Path, program: &str, shape: &str) -> std::pat
 export FAKE_ACP_SHAPE={shape}
 export FAKE_ACP_STATE="$HOME/../acp/{shape}"
 export FAKE_ACP_LOG="$FAKE_ACP_STATE/frames.log"
+printf '%s\n' "$@" > "$FAKE_ACP_STATE/arguments"
 exec /usr/bin/python3 "$HOME/../fake-acp-agent.py" "$@"
 "#
         ),
@@ -64,23 +65,29 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
     let agy = install_fixture_provider(root, "agy", "agy");
     let muse = install_fixture_provider(root, "muse", "muse");
     std::fs::write(agy.join("initial-mode"), "auto").unwrap();
+    let agy_settings = crate::agent::antigravity::settings_path(None, &root.join("home"));
+    std::fs::create_dir_all(agy_settings.parent().unwrap()).unwrap();
+    std::fs::write(agy_settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
     let person = Authority::default();
-    let spawn =
-        |authority: &Authority, key: &str, provider, mode: &str, settings: Option<(&str, &str)>| {
-            let mut request = request.clone();
-            let Destination::New(spec) = &mut request.destination else {
-                unreachable!()
-            };
-            spec.provider = provider;
-            spec.permission_mode = Some(mode.into());
-            if let Some((model, effort)) = settings {
-                spec.model = Some(model.into());
-                spec.reasoning_effort = Some(effort.into());
-            }
-            request.idempotency_key = key.into();
-            submit(&host, authority, request).unwrap()
+    let spawn = |authority: &Authority,
+                 key: &str,
+                 provider,
+                 mode: Option<&str>,
+                 settings: Option<(&str, &str)>| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
         };
-    let parent = spawn(&person, "parent", Provider::Claude, "default", None);
+        spec.provider = provider;
+        spec.permission_mode = mode.map(str::to_owned);
+        if let Some((model, effort)) = settings {
+            spec.model = Some(model.into());
+            spec.reasoning_effort = Some(effort.into());
+        }
+        request.idempotency_key = key.into();
+        submit(&host, authority, request).unwrap()
+    };
+    let parent = spawn(&person, "parent", Provider::Claude, Some("default"), None);
     assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
     let caller = agent_authority(&host, parent.agent.id);
 
@@ -104,9 +111,17 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
             &[("mode", "promptUnmatched")][..],
         ),
     ] {
-        let child = spawn(&caller, mode, provider, mode, settings);
+        let requested = (provider != Provider::Antigravity).then_some(mode);
+        let child = spawn(&caller, mode, provider, requested, settings);
+        assert_eq!(child.agent.spec.permission_mode.as_deref(), Some(mode));
         let run = settled(&host, child.run.id);
         assert_eq!(run.state, State::Succeeded, "{run:?}");
+        assert!(
+            !std::fs::read_to_string(state.join("arguments"))
+                .unwrap()
+                .lines()
+                .any(|argument| argument == crate::agent::antigravity::BYPASS_SWITCH)
+        );
         let frames = frames(state);
         let prompt = frames
             .iter()
@@ -132,7 +147,7 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
         &caller,
         "plan",
         Provider::Antigravity,
-        "plan",
+        Some("plan"),
         Some(("gemini-4-neon", "high")),
     );
     let run = settled(&host, planned.run.id);
@@ -170,7 +185,7 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
     ] {
         std::fs::write(agy.join(marker), contents).unwrap();
         let first = frames(&agy).len();
-        let child = spawn(&caller, marker, Provider::Antigravity, "plan", None);
+        let child = spawn(&caller, marker, Provider::Antigravity, Some("plan"), None);
         let run = settled(&host, child.run.id);
         assert_eq!(run.state, State::Failed, "{run:?}");
         assert!(

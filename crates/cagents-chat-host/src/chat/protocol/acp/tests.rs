@@ -5099,7 +5099,7 @@ fn an_open_background_question_keeps_its_child_and_call_through_retention() {
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let mut acp = adapter(&[], None);
-    acp.question_records = Some(question_records(data.path(), home.path()));
+    acp.antigravity_records = Some(antigravity_records(data.path(), home.path()));
     let session = ready(&mut acp);
     let call = format!("{CHILD}:call_ask");
     let mut form = agy_questions(&session);
@@ -5141,7 +5141,7 @@ fn an_open_background_question_keeps_its_child_and_call_through_retention() {
     assert_eq!(only_write(&step)["result"]["content"]["q1"], "3");
     assert_eq!(child_steps(&step)[0].0, CHILD);
     assert!(
-        acp.question_records
+        acp.antigravity_records
             .as_ref()
             .unwrap()
             .load(&session, &call)
@@ -5514,7 +5514,10 @@ fn antigravity_questions_are_a_question_card_answered_as_the_form_it_asked() {
     );
 }
 
-fn question_records(data: &std::path::Path, home: &std::path::Path) -> question_records::Records {
+fn antigravity_records(
+    data: &std::path::Path,
+    home: &std::path::Path,
+) -> antigravity_records::Records {
     std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
     let recipe = crate::model::LaunchRecipe {
         program: "agy".into(),
@@ -5523,7 +5526,7 @@ fn question_records(data: &std::path::Path, home: &std::path::Path) -> question_
         environment: [("HOME".into(), home.to_str().unwrap().into())].into(),
         unset_environment: Default::default(),
     };
-    question_records::Records::for_launch_at(data.to_owned(), &recipe).unwrap()
+    antigravity_records::Records::for_launch_at(data.to_owned(), &recipe).unwrap()
 }
 
 #[test]
@@ -5531,7 +5534,7 @@ fn an_answer_to_a_field_marked_secret_is_not_saved() {
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let mut acp = adapter(&[], None);
-    acp.question_records = Some(question_records(data.path(), home.path()));
+    acp.antigravity_records = Some(antigravity_records(data.path(), home.path()));
     let session = ready(&mut acp);
     let (_, request) = asked(&mut acp, &session);
     // The current wire schema cannot declare a secret field. Exercise the
@@ -5569,7 +5572,7 @@ fn a_resumed_question_keeps_the_answer_recorded_in_its_own_provider_home() {
     let home = tempfile::tempdir().unwrap();
     let other_home = tempfile::tempdir().unwrap();
     let mut acp = adapter(&[], None);
-    acp.question_records = Some(question_records(data.path(), home.path()));
+    acp.antigravity_records = Some(antigravity_records(data.path(), home.path()));
     let session = ready(&mut acp);
     let (_, request) = asked(&mut acp, &session);
     let text = "green ".repeat(5_000);
@@ -5588,7 +5591,7 @@ fn a_resumed_question_keeps_the_answer_recorded_in_its_own_provider_home() {
     let original_session = session.as_str();
     let replay = |session, selected_home, named| {
         let mut acp = adapter(&[], Some(session));
-        acp.question_records = Some(question_records(data.path(), selected_home));
+        acp.antigravity_records = Some(antigravity_records(data.path(), selected_home));
         let init = acp.initialize().unwrap();
         let load = acp
             .receive(reply(only_write(&init), agy_initialize()))
@@ -5931,11 +5934,9 @@ fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
     let home = tempfile::tempdir().unwrap();
     let switch = "--dangerously-skip-permissions";
     let started = |arguments: &[&str]| {
-        let (spec, acp) = prepare(
-            &antigravity::PROFILE,
-            &antigravity_launch(home.path(), arguments),
-        )
-        .unwrap();
+        let launch = antigravity_launch(home.path(), arguments);
+        let startup = antigravity::startup_for_chat(&launch, None, false).unwrap();
+        let (spec, acp) = prepare_startup(&antigravity::PROFILE, &launch, startup, None).unwrap();
         (
             spec.arguments.iter().any(|argument| argument == switch),
             acp,
@@ -6008,4 +6009,82 @@ fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
             ["default", "acceptEdits", "auto", "plan"]
         );
     }
+}
+
+#[test]
+fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let peer = tempfile::tempdir().unwrap();
+    let fresh = antigravity_launch(home.path(), &[]);
+    let records = antigravity_records(data.path(), home.path());
+    let peer_records = antigravity_records(data.path(), peer.path());
+    let startup = antigravity::startup_for_chat(&fresh, Some(&records), false).unwrap();
+    let (_, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &fresh, startup, Some(records)).unwrap();
+    let session = ready(&mut acp);
+
+    let mut saved = Launch {
+        session_id: Some(session.clone()),
+        ..fresh
+    };
+    let resume = |launch: &Launch, records: &antigravity_records::Records, confirmed| {
+        let startup = antigravity::startup_for_chat(launch, Some(records), confirmed).unwrap();
+        (startup.bypass, startup.settings.mode)
+    };
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
+    let records = antigravity_records(data.path(), home.path());
+    assert_eq!(
+        resume(&saved, &records, false),
+        (false, Some("default".into()))
+    );
+
+    // Only a confirmed change replaces the receipt, and the store is read
+    // again by a new adapter after the old conversation process is gone.
+    let pending = acp
+        .command(Command::SetPermissionMode {
+            mode: "auto".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        resume(&saved, &records, false),
+        (false, Some("default".into()))
+    );
+    let mut options = agy_new()["configOptions"].clone();
+    options[2]["currentValue"] = json!("auto");
+    acp.receive(reply(
+        only_write(&pending),
+        json!({"configOptions": options}),
+    ))
+    .unwrap();
+    assert_eq!(
+        resume(&saved, &records, false),
+        (false, Some("auto".into()))
+    );
+    assert_eq!(
+        resume(&saved, &peer_records, false),
+        (false, Some("default".into()))
+    );
+
+    saved.recipe.arguments = vec!["--mode".into(), "plan".into()];
+    assert_eq!(
+        resume(&saved, &records, false),
+        (false, Some("plan".into()))
+    );
+    assert_eq!(resume(&saved, &records, true), (false, Some("plan".into())));
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate":"current_mode_update", "currentModeId":"default"}),
+    ))
+    .unwrap();
+    saved.recipe.arguments[1] = "auto".into();
+    assert_eq!(
+        resume(&saved, &records, true),
+        (false, Some("default".into()))
+    );
+
+    records.save_permission_mode(&session, BYPASS);
+    assert_eq!(resume(&saved, &records, true), (false, Some("auto".into())));
+    saved.recipe.arguments.clear();
+    assert_eq!(resume(&saved, &records, false), (true, None));
 }

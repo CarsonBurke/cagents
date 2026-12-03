@@ -40,10 +40,10 @@ use std::time::{Duration, Instant};
 pub mod antigravity;
 mod config;
 use super::elicitation;
+mod antigravity_records;
 mod history;
 pub mod muse;
 mod prompt;
-mod question_records;
 mod rpc;
 mod subagent_records;
 mod subagents;
@@ -147,6 +147,7 @@ pub struct Startup {
     pub program: String,
     pub arguments: Vec<String>,
     pub settings: Settings,
+    pub bypass: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -214,6 +215,34 @@ pub fn create(
 
 fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, Acp), String> {
     let startup = (profile.launch)(launch)?;
+    let records = (launch.provider == crate::agent::Provider::Antigravity)
+        .then(|| antigravity_records::Records::for_launch(&launch.recipe))
+        .flatten();
+    prepare_startup(profile, launch, startup, records)
+}
+
+pub(super) fn create_antigravity_for_start(
+    launch: &Launch,
+    restore_confirmed: bool,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    let records = antigravity_records::Records::for_launch(&launch.recipe);
+    let startup = antigravity::startup_for_chat(launch, records.as_ref(), restore_confirmed)?;
+    let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
+    if !adapter.bypass {
+        adapter._permission_settings = Some(antigravity::pin_permission_settings(
+            launch,
+            &mut spec.arguments,
+        )?);
+    }
+    Ok((spec, Box::new(adapter)))
+}
+
+fn prepare_startup(
+    profile: &'static Profile,
+    launch: &Launch,
+    startup: Startup,
+    antigravity_records: Option<antigravity_records::Records>,
+) -> Result<(ProcessSpec, Acp), String> {
     let directory = &launch.recipe.working_directory;
     if !directory.is_absolute() {
         return Err(format!(
@@ -242,6 +271,11 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
     let mut spec = ProcessSpec::from(&launch.recipe);
     spec.program = startup.program;
     spec.arguments = startup.arguments;
+    let bypass = startup.bypass;
+    if bypass {
+        spec.arguments
+            .push(crate::agent::antigravity::BYPASS_SWITCH.into());
+    }
     // An agent's launcher or shell startup may print to stdout; such a line
     // is skipped unless it hides a protocol frame.
     spec.stdout_noise = Some(rpc::embedded_frame);
@@ -255,15 +289,6 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
         Some(model) => Some(Setting::Model { model, reasoning }),
         None => reasoning.map(Setting::Reasoning),
     };
-    // Antigravity's ACP server shows its `default` mode whether or not it was
-    // told to approve everything.
-    let bypass = launch.provider == crate::agent::Provider::Antigravity
-        && antigravity::bypasses(&spec.arguments);
-    let question_records = if launch.provider == crate::agent::Provider::Antigravity {
-        question_records::Records::for_launch(&launch.recipe)
-    } else {
-        None
-    };
     let subagent_records = (launch.provider == crate::agent::Provider::Antigravity)
         .then(|| subagent_records::Records::for_launch(&launch.recipe))
         .flatten();
@@ -273,7 +298,7 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
             profile,
             cwd,
             resume: launch.session_id.clone(),
-            question_records,
+            antigravity_records,
             subagents: subagents::Subagents::new(subagent_records),
             separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
                 && crate::agent::antigravity::selected_home(&launch.recipe.arguments)?.is_some(),
@@ -491,7 +516,9 @@ struct Acp {
     first_run_mode: Option<ConfirmedChoice>,
     commands: Vec<SlashCommand>,
     replay: Option<history::Replay>,
-    question_records: Option<question_records::Records>,
+    antigravity_records: Option<antigravity_records::Records>,
+    last_saved_antigravity_mode: Option<String>,
+    _permission_settings: Option<tempfile::TempDir>,
     /// Whether the agent approves every tool request itself, which it shows
     /// no sign of: its mode stays the one it started in.
     bypass: bool,
@@ -540,7 +567,9 @@ impl Acp {
             first_run_mode: None,
             commands: Vec::new(),
             replay: None,
-            question_records: None,
+            antigravity_records: None,
+            last_saved_antigravity_mode: None,
+            _permission_settings: None,
             bypass: false,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
@@ -722,19 +751,35 @@ impl Acp {
         }
     }
 
+    fn save_antigravity_mode(&mut self, mode: &str) {
+        let Some(records) = &self.antigravity_records else {
+            return;
+        };
+        let Some(session) = &self.session else {
+            return;
+        };
+        if self.stage == Stage::Ready && self.last_saved_antigravity_mode.as_deref() != Some(mode) {
+            records.save_permission_mode(session, mode);
+            self.last_saved_antigravity_mode = Some(mode.to_owned());
+        }
+    }
+
     fn compacts(&self) -> bool {
         self.commands
             .iter()
             .any(|command| command.name == "compact")
     }
 
-    fn configuration_changed(&self, step: &mut Step, observed_options: bool) {
+    fn configuration_changed(&mut self, step: &mut Step, observed_options: bool) {
         step.events
             .extend(
                 self.config
                     .events(observed_options)
                     .into_iter()
                     .map(|event| match event {
+                        Event::PermissionMode(_) if self.bypass => {
+                            Event::PermissionMode(Some(BYPASS.into()))
+                        }
                         Event::PermissionMode(Some(mode)) => {
                             Event::PermissionMode(Some(self.shown_mode(&mode)))
                         }
@@ -742,6 +787,9 @@ impl Acp {
                     }),
             );
         if self.stage == Stage::Ready {
+            if let Some(mode) = self.config.current_mode().map(|own| self.shown_mode(own)) {
+                self.save_antigravity_mode(&mode);
+            }
             step.events.push(self.capabilities());
         }
     }
@@ -984,7 +1032,11 @@ impl Acp {
                     config::Setter::Model => false,
                 };
                 let confirmed = replied && self.config.confirms_mode(&setter, mode);
-                if confirmed && self.stage == Stage::Configuring {
+                if confirmed
+                    && (self.stage == Stage::Configuring
+                        || (std::ptr::eq(self.profile, &antigravity::PROFILE)
+                            && !self.first_prompt_started))
+                {
                     self.first_run_mode = Some(choice(mode));
                 }
                 confirmed
@@ -1004,6 +1056,11 @@ impl Acp {
 
     fn become_ready(&mut self, step: &mut Step) {
         self.stage = Stage::Ready;
+        if self.bypass {
+            self.save_antigravity_mode(BYPASS);
+        } else if let Some(mode) = self.config.current_mode().map(|own| self.shown_mode(own)) {
+            self.save_antigravity_mode(&mode);
+        }
         step.events.push(self.capabilities());
         step.events.push(Event::Ready(true));
         step.events.push(Event::Status {
@@ -1035,6 +1092,24 @@ impl Acp {
         }
         if let Some(message) = self.unconfirmed_first_selection() {
             return Err(message);
+        }
+        if std::ptr::eq(self.profile, &antigravity::PROFILE) {
+            self.require_first_run_mode()?;
+        }
+        Ok(())
+    }
+
+    fn require_first_run_mode(&self) -> Result<(), String> {
+        if let Some(ConfirmedChoice {
+            value: mode,
+            setter,
+        }) = &self.first_run_mode
+            && (self.setting_in_flight || !self.config.confirms_mode(setter, mode))
+        {
+            return Err(format!(
+                "{} has not confirmed permission mode {mode:?} for the first prompt.",
+                self.profile.label
+            ));
         }
         Ok(())
     }
@@ -1760,7 +1835,10 @@ impl Acp {
         {
             let update =
                 json!({"toolCallId": call, "title": "Run ask_question", "status": "pending"});
-            let questions = self.question_records.as_ref().zip(self.session.as_deref());
+            let questions = self
+                .antigravity_records
+                .as_ref()
+                .zip(self.session.as_deref());
             step.events.extend(
                 self.subagents
                     .step(
@@ -1893,7 +1971,10 @@ impl Acp {
     /// card is gone.
     fn record(&mut self, permission: &Permission, record: String, events: &mut Vec<Event>) {
         // A subagent's call is kept with the subagent's own steps.
-        let questions = self.question_records.as_ref().zip(self.session.as_deref());
+        let questions = self
+            .antigravity_records
+            .as_ref()
+            .zip(self.session.as_deref());
         if permission.subagent.is_some() {
             events.extend(self.subagents.answered(&permission.call, record, questions));
         } else if let Some((id, content)) = self.calls.answered(&permission.call, record, questions)
@@ -2059,7 +2140,10 @@ impl Acp {
                 }
             }
             "tool_call" | "tool_call_update" => {
-                let questions = self.question_records.as_ref().zip(self.session.as_deref());
+                let questions = self
+                    .antigravity_records
+                    .as_ref()
+                    .zip(self.session.as_deref());
                 // A subagent's step is its own, not the parent's, though the
                 // turn is at work on it.
                 let child = if self.profile.subagents {
@@ -2146,7 +2230,9 @@ impl Acp {
             "current_mode_update" => {
                 if let Some(mode) = update["currentModeId"].as_str() {
                     self.config.mode_changed(mode);
-                    events.push(Event::PermissionMode(Some(self.shown_mode(mode))));
+                    let mode = self.shown_mode(mode);
+                    self.save_antigravity_mode(&mode);
+                    events.push(Event::PermissionMode(Some(mode)));
                 }
             }
             "config_option_update" => {
@@ -2513,17 +2599,7 @@ impl Adapter for Acp {
                 self.profile.label
             ));
         }
-        if let Some(ConfirmedChoice {
-            value: mode,
-            setter,
-        }) = &self.first_run_mode
-            && (self.setting_in_flight || !self.config.confirms_mode(setter, mode))
-        {
-            return Err(format!(
-                "{} has not confirmed permission mode {mode:?} for the first prompt.",
-                self.profile.label
-            ));
-        }
+        self.require_first_run_mode()?;
         let mut step = self.command(command)?;
         let turn = self
             .turn
@@ -3041,6 +3117,7 @@ fn test_launch(launch: &Launch) -> Result<Startup, String> {
         );
     }
     Ok(Startup {
+        bypass: false,
         program: launch.recipe.program.clone(),
         arguments,
         settings,

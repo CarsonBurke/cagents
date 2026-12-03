@@ -420,6 +420,13 @@ impl ChatWire {
     }
 
     fn request(&mut self, request: ClientRequest) -> ServerResponse {
+        self.try_request(request).unwrap()
+    }
+
+    fn try_request(
+        &mut self,
+        request: ClientRequest,
+    ) -> Result<ServerResponse, cagents::terminal::ipc::ProtocolError> {
         self.sequence += 1;
         write_frame(
             &mut self.stream,
@@ -439,10 +446,11 @@ impl ChatWire {
                 self.proof = Some(envelope.proof.clone());
             }
             if envelope.request_id == Some(self.sequence) {
-                let ServerMessage::Response { response } = envelope.message else {
-                    panic!("unexpected private daemon response: {:?}", envelope.message);
+                return match envelope.message {
+                    ServerMessage::Response { response } => Ok(response),
+                    ServerMessage::Error(error) => Err(error),
+                    message => panic!("unexpected private daemon response: {message:?}"),
                 };
-                return response;
             }
         }
     }
@@ -461,6 +469,53 @@ impl ChatWire {
             ServerResponse::Accepted
         ));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unsupported_antigravity_terminal_keeps_the_ask_chat_running() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    use cagents::agent::antigravity::{TERMINAL_ASK_UNSUPPORTED, settings_path};
+
+    let fixture = Fixture::with_claude();
+    let system = fixture.install_antigravity();
+    let settings = settings_path(None, &fixture.root.path().join("home"));
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+    let project = fixture.root.path().join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    let accepted = fixture.cli(&[
+        "agent", "spawn", "--provider", "agy", "--repository", project, "--surface", "chat",
+        "--permission-mode", "default", "--prompt", "Initialize the conversation",
+    ]);
+    let agent = accepted["agent"]["id"].as_str().unwrap();
+    let run = accepted["run"]["id"].as_str().unwrap();
+    fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);
+
+    // The executable at the attached conversation's path may have been
+    // replaced since that conversation started. Refuse before taking it down.
+    fs::write(system.join("version"), "1.5.21\n").unwrap();
+    let status = fixture.cli(&["daemon", "status"]);
+    let socket = Path::new(status["socket"].as_str().unwrap());
+    let mut client = ChatWire::connect(socket);
+    let ServerResponse::ChatListed { mut sessions } = client.request(ClientRequest::ChatList)
+    else {
+        panic!("expected the private daemon's conversation inventory");
+    };
+    let session = sessions.pop().unwrap();
+    let chat_id = session.id;
+    client.attach_visible(session);
+    let refusal = client.try_request(ClientRequest::ChatReturnTerminal { chat_id }).unwrap_err();
+    assert!(refusal.message.contains(TERMINAL_ASK_UNSUPPORTED), "{refusal:?}");
+
+    let sent = fixture.cli(&[
+        "agent", "send", agent, "Continue in Ask", "--wait", "--timeout", "10",
+    ]);
+    assert_eq!(sent["run"]["state"], "Succeeded", "{sent}");
+    fixture.cli(&["agent", "close", agent]);
 }
 
 #[cfg(target_os = "linux")]
