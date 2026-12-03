@@ -525,15 +525,14 @@ fn daemon_routes_antigravity_agent_models_to_their_available_pool() {
         let result = fixture.cli(&args);
         assert_eq!(result["run"]["state"], "Succeeded", "{result}");
         assert_eq!(result["agent"]["spec"]["account"], expected, "{result}");
-        use cagents::agent_execution::HostedSession;
-        let session =
-            serde_json::from_value::<HostedSession>(result["agent"]["session"].clone()).unwrap();
-        let recipe = match session {
-            HostedSession::Chat(session) => session.launch.recipe,
-            HostedSession::Terminal(session) => session.launch,
-        };
+        let session = &result["agent"]["session"];
+        let arguments = session["Chat"]["launch"]["recipe"]
+            .get("arguments")
+            .or_else(|| session["Terminal"]["launch"].get("arguments"))
+            .unwrap_or_else(|| panic!("no launch arguments: {session}"));
+        let arguments: Vec<String> = serde_json::from_value(arguments.clone()).unwrap();
         assert_eq!(
-            cagents::agent::antigravity::selected_home(&recipe.arguments),
+            cagents::agent::antigravity::selected_home(&arguments),
             Ok((expected == alternate).then_some(alternate_home.as_path())),
         );
     }

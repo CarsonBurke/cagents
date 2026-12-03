@@ -695,7 +695,7 @@ impl Cache {
     /// Publishes the figures and models from one probe. On a write failure,
     /// try each observation on its own so an oversized one cannot discard
     /// the other.
-    pub(crate) fn store_probe(
+    pub(super) fn store_probe(
         &self,
         key: &str,
         entry: Entry,
