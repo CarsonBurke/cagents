@@ -2453,7 +2453,9 @@ pub(super) fn agent_mark(
         return (None, Some(unloaded.into()));
     }
     let mark = match agent.status {
-        chat::ToolStatus::Running if agent.waiting => Mark::Attention,
+        chat::ToolStatus::Running if agent.waiting => {
+            Mark::Waiting(crate::sidebar::AttentionState::Waiting)
+        }
         chat::ToolStatus::Running => Mark::Working,
         chat::ToolStatus::Waiting => {
             return (

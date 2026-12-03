@@ -4,7 +4,7 @@
 use crate::{agent::ActivityState, ui_controls::Icon};
 
 /// An agent's state as the shell shows it, least to most urgent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum State {
     Unread,
     Working,
@@ -97,7 +97,7 @@ impl State {
             Self::Limited => (
                 Mark::Glyph(Icon::UsageLimit),
                 Tone::Attention,
-                "Stopped by a usage limit until it resets",
+                "Stopped by a usage limit",
             ),
             Self::Failed => (
                 Mark::Glyph(Icon::Error),
@@ -108,6 +108,17 @@ impl State {
             Self::Unread => (Mark::Dot, Tone::News, "Unread update"),
         };
         Look { mark, tone, label }
+    }
+
+    /// The label as it reads inside a sentence that names the agent first,
+    /// as in "An agent is waiting for your input", so every surface says a
+    /// state in the same words.
+    pub fn in_sentence(self) -> String {
+        let label = self.look().label;
+        let mut chars = label.chars();
+        chars.next().map_or_else(String::new, |first| {
+            first.to_lowercase().chain(chars).collect()
+        })
     }
 
     /// Whether the agent is held up until the user does something.
@@ -316,7 +327,7 @@ impl Summary {
     pub fn description(self) -> String {
         let mut parts = Vec::new();
         if self.approval != 0 {
-            parts.push(format!("{} waiting for permission", self.approval));
+            parts.push(format!("{} waiting for your permission", self.approval));
         }
         if self.plan != 0 {
             parts.push(match self.plan {
@@ -325,13 +336,13 @@ impl Summary {
             });
         }
         if self.question != 0 {
-            parts.push(format!("{} waiting for an answer", self.question));
+            parts.push(format!("{} waiting for your answer", self.question));
         }
         let unnamed = self
             .waiting
             .saturating_sub(self.approval + self.plan + self.question);
         if unnamed != 0 {
-            parts.push(format!("{unnamed} waiting for input"));
+            parts.push(format!("{unnamed} waiting for your input"));
         }
         if self.failed != 0 {
             parts.push(format!(
@@ -506,8 +517,8 @@ mod tests {
         assert_eq!(worktree.state(), Some(State::Approval));
         assert_eq!(
             worktree.description(),
-            "1 waiting for permission, 1 with a plan to review, \
-             1 waiting for an answer, 1 waiting for input"
+            "1 waiting for your permission, 1 with a plan to review, \
+             1 waiting for your answer, 1 waiting for your input"
         );
         worktree.remove(approval);
         assert_eq!(worktree.state(), Some(State::Plan));
@@ -532,7 +543,7 @@ mod tests {
         };
         assert_eq!(
             channel.without(one).description(),
-            "1 waiting for permission"
+            "1 waiting for your permission"
         );
         let named = Summary {
             waiting: 1,
@@ -541,7 +552,7 @@ mod tests {
         };
         assert_eq!(
             channel.without(named).description(),
-            "1 waiting for permission"
+            "1 waiting for your permission"
         );
         let mut planning = Summary::default();
         planning.add(Summary::card(Some(ActivityState::Plan), false, false));
@@ -557,7 +568,7 @@ mod tests {
         both.add(Summary::card(Some(ActivityState::Plan), false, false));
         assert_eq!(
             both.description(),
-            "2 with plans to review, 1 waiting for an answer"
+            "2 with plans to review, 1 waiting for your answer"
         );
     }
 }

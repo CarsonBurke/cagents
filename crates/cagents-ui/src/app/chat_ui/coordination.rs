@@ -393,7 +393,10 @@ fn plan_state(plan: &Plan, status: ToolStatus, output: &str) -> RowStatus {
             RowStatus::plain("Approved").marked(Mark::Finished)
         }
         (Some(PlanAnswer::KeptPlanning(_)), _) => RowStatus::plain("Kept planning"),
-        (None, ToolStatus::Running) => RowStatus::warning("Waiting for you"),
+        (None, ToolStatus::Running) => {
+            let plan = crate::sidebar::AttentionState::Plan;
+            RowStatus::warning(plan.look().label).marked(Mark::Waiting(plan))
+        }
         (None, ToolStatus::Failed | ToolStatus::Denied) => RowStatus {
             detail: Some(last_line(output).to_owned()).filter(|line| !line.is_empty()),
             ..RowStatus::error("Failed")
@@ -1656,7 +1659,9 @@ impl BackgroundState<'_> {
         let caption = self.caption();
         match self {
             Self::Working => RowStatus::live(caption).quiet(),
-            Self::Waiting => RowStatus::warning(caption).quiet(),
+            Self::Waiting => RowStatus::warning(caption)
+                .marked(Mark::Waiting(crate::sidebar::AttentionState::Waiting))
+                .quiet(),
             Self::Failed => RowStatus::error(caption).quiet(),
             Self::OnBackgroundWork(work) => RowStatus {
                 quiet: work.is_none(),
@@ -3084,7 +3089,7 @@ mod identity_tests {
         assert_eq!(kept.preview, "Smaller steps", "what was asked to change");
 
         let waiting = row("", ToolStatus::Running);
-        assert_eq!(waiting.state.text, "Waiting for you");
+        assert_eq!(waiting.state.text, "Waiting for you to review a plan");
         assert_eq!(
             row("[Request interrupted by user]", ToolStatus::Stopped)
                 .state

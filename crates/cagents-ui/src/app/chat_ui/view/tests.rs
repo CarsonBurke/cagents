@@ -1601,7 +1601,10 @@ fn conversation_footer_requires_completion_evidence_and_tracks_delegated_waiting
         Some(Icon::AgentWorking)
     );
     Arc::make_mut(&mut runtime.snapshot).waiting = true;
-    assert_eq!(runtime.conversation_status(false).1, "Waiting for you");
+    assert_eq!(
+        runtime.conversation_status(false).1,
+        "Waiting for your input"
+    );
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.waiting = false;
     snapshot.busy = false;
@@ -2427,11 +2430,11 @@ fn a_child_tab_describes_its_reported_model_and_waiting_state() {
     assert!(!unknown.contains("parent-model"));
     child.model = Some("child-model".into());
     child.waiting = true;
-    child.detail = "Waiting for your approval".into();
+    child.detail = "Waiting for your permission".into();
     let known = describe(&runtime, &child);
     assert!(known.contains(" · Model: child-model"), "{known}");
     assert!(known.contains("Waiting for you"));
-    assert!(known.contains("Waiting for your approval"));
+    assert!(known.contains("Waiting for your permission"));
     // A provider's raw error payload is summarized, not quoted.
     child.detail =
         r#"{"message":"You've hit your limit · resets 1:30pm","type":"rate_limit_error"}"#.into();
@@ -3548,7 +3551,7 @@ fn selected_native_child_renders_identity_and_bounded_selector() {
     let mut child = native_child_fixture();
     child.model = Some("child-model".into());
     child.waiting = true;
-    child.detail = "Waiting for your approval".into();
+    child.detail = "Waiting for your permission".into();
     runtime.selected_subagent = Some(child.id.clone());
     Arc::make_mut(&mut runtime.snapshot).subagents.push(child);
     let mut element = view_at(&runtime, 600.0);
@@ -4532,7 +4535,7 @@ fn native_child_picker_selects_both_transcripts_through_real_narrow_chooser_rebu
     let mut child = native_child_fixture();
     child.waiting = true;
     child.model = Some("gpt-fixture-mini".into());
-    child.detail = "Waiting for your approval".into();
+    child.detail = "Waiting for your permission".into();
     let snapshot = Arc::make_mut(&mut live.snapshot);
     snapshot.busy = true;
     snapshot.subagents.push(child);
