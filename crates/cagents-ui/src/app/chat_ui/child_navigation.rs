@@ -120,14 +120,23 @@ pub(super) fn status_mark<'a>(child: &chat::Subagent, provider: Provider) -> Ele
     crate::sidebar::status_glyph(child_icon(child, provider), design::COMPACT_ICON_SIZE)
 }
 
-/// The tabs a strip showed, in order, when the pointer came over it.
+/// The tabs a strip showed, in order, when the pointer came over it, and
+/// those that appeared after them while it stayed.
 ///
 /// The strip sorts working children first and folds finished ones into one
 /// control, so a child that finishes, or a new one that starts, moves every
 /// tab after it. Under the pointer that would slide another tab beneath a
 /// click aimed at the first, so the strip holds its tabs where they were
 /// until the pointer leaves, and only then settles. A held child that
-/// finished keeps its slot and shows its new state; nothing else moves.
+/// finished keeps its slot and shows its new state; nothing else moves. A
+/// child that starts meanwhile takes a slot after them and is held there
+/// too, so it stays put, and stays, if it finishes before the pointer leaves.
+///
+/// The Main tab's mark, which says how the conversation itself stands
+/// while a subagent is shown, is part of its width. While held, Main keeps
+/// the room for a mark it had when the pointer arrived, empty once the mark
+/// goes, and a mark that comes meanwhile waits for the pointer to leave;
+/// Main's description says its state throughout.
 ///
 /// The selected tab is wider than the rest, for its whole name and its Stop
 /// control. Choosing another tab under the pointer would narrow the one it
@@ -142,7 +151,14 @@ pub(super) struct Hold {
     /// The tab selected when the pointer arrived, and whether it showed a
     /// Stop control.
     wide: Option<(String, bool)>,
+    /// Whether the Main tab showed a mark when the pointer arrived.
+    main_marked: bool,
 }
+
+/// How many tabs a hold keeps in place: the strip's own bound for those it
+/// held on arrival and as many again for those that came after. Past it, a
+/// newcomer still shows, after them, but is not held.
+const MAX_HELD_TABS: usize = 2 * MAX_DIRECT_TABS;
 
 impl Hold {
     /// Whether `child`'s tab keeps the selected width, and whether it keeps
@@ -713,7 +729,49 @@ impl Runtime {
             wide: self
                 .selected_child()
                 .map(|child| (child.id.clone(), self.stoppable(child))),
+            main_marked: self.main_tab_state().is_some(),
         }
+    }
+
+    /// Holds, after the tabs already held, any tab the strip shows that the
+    /// pointer's hold does not keep yet, such as a subagent that started
+    /// while the pointer rested on the strip, so it keeps that slot whatever
+    /// becomes of it until the pointer leaves. Runs as each publication is
+    /// installed.
+    pub(super) fn follow_child_strip(&mut self) {
+        let Some(hold) = self.child_strip_hold.as_ref() else {
+            return;
+        };
+        let room = MAX_HELD_TABS.saturating_sub(hold.order.keys().len());
+        if room == 0 {
+            return;
+        }
+        let focused = self.child_tab_focus.borrow();
+        let arrived: Vec<String> = direct_tabs(
+            &self.snapshot.subagents,
+            self.selected_subagent.as_deref(),
+            focused.as_deref(),
+            Some(hold),
+        )
+        .into_iter()
+        .filter(|child| !hold.order.contains(&child.id))
+        .take(room)
+        .map(|child| child.id.clone())
+        .collect();
+        drop(focused);
+        if !arrived.is_empty()
+            && let Some(hold) = self.child_strip_hold.as_mut()
+        {
+            hold.order.extend(arrived);
+        }
+    }
+
+    /// The mark and words the Main tab gives the conversation's own state
+    /// while a subagent is shown; see [`Self::parent_tab_state`].
+    fn main_tab_state(&self) -> Option<(Icon, String)> {
+        self.selected_subagent
+            .as_ref()
+            .and_then(|_| self.parent_tab_state())
     }
 
     /// The child whose transcript is shown, while one is.
@@ -901,17 +959,23 @@ impl Runtime {
             )
         });
 
-        let parent = selected
-            .and_then(|_| self.parent_tab_state())
-            .map(|(glyph, label)| {
-                (
-                    crate::sidebar::status_glyph(glyph, design::COMPACT_ICON_SIZE),
-                    label,
-                )
-            });
-        let (mark, description) = match parent {
-            Some((mark, label)) => (Some(mark), format!("Main conversation: {label}").into()),
+        let (glyph, description) = match self.main_tab_state() {
+            Some((glyph, label)) => (Some(glyph), format!("Main conversation: {label}").into()),
             None => (None, "Main conversation".into()),
+        };
+        // While held, Main keeps the room its mark had, and no more; see `Hold`.
+        let mark = match (glyph, hold.map(|hold| hold.main_marked)) {
+            (Some(glyph), None | Some(true)) => Some(crate::sidebar::status_glyph(
+                glyph,
+                design::COMPACT_ICON_SIZE,
+            )),
+            (None, Some(true)) => Some(
+                widget::Space::new()
+                    .width(Length::Fixed(f32::from(design::COMPACT_ICON_SIZE)))
+                    .height(Length::Fixed(f32::from(design::COMPACT_ICON_SIZE)))
+                    .into(),
+            ),
+            _ => None,
         };
         let strip = widget::container(
             widget::row::with_children(vec![
@@ -2304,6 +2368,114 @@ mod tests {
             mounted_finished(runtime).as_deref(),
             Some("Choose from 1 finished subagent")
         );
+    }
+
+    /// #4759: a subagent that starts while the pointer rests on the strip
+    /// keeps the slot it appeared in, even once it finishes, and the Main
+    /// tab keeps the room of a mark the lead's work gave it while a subagent
+    /// is shown, so no tab moves until the pointer leaves. Publications are
+    /// installed as the daemon sends them.
+    #[test]
+    fn a_tab_that_appears_under_the_pointer_keeps_its_slot_until_it_leaves() {
+        use chat::ToolStatus::*;
+        let (mut runtime, handle) = super::super::view::prepared_runtime_for_test(&[]);
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        runtime.target.card = app.workspace.focused().unwrap();
+        let target = runtime.target;
+        let publish = |app: &mut crate::app::Cagents, edit: &dyn Fn(&mut Snapshot)| {
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let mut snapshot = runtime.snapshot.as_ref().clone();
+            snapshot.generation += 1;
+            edit(&mut snapshot);
+            handle.publish_snapshot_for_test(snapshot);
+            runtime.refresh();
+        };
+        app.cards
+            .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+        // The lead works while Alpha's transcript is shown, so Main carries
+        // the lead's working mark.
+        publish(&mut app, &|snapshot| {
+            snapshot.busy = true;
+            snapshot.subagents = vec![
+                named("a", "Alpha", Running, false),
+                named("b", "Bravo", Running, false),
+            ];
+        });
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("a".into()))));
+        let places = |app: &mut crate::app::Cagents| {
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            mounted_buttons(
+                runtime,
+                ["a", "b", "c"]
+                    .map(|id| (id, format!("chat-subagent-tab-{id}")))
+                    .into_iter()
+                    .chain([("finished", FINISHED_CONTROL.to_owned())]),
+            )
+            .into_iter()
+            .map(|(x, id, _)| (id, x))
+            .collect::<HashMap<_, _>>()
+        };
+        let main = |app: &mut crate::app::Cagents| {
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            mounted_buttons(runtime, [("main", "chat-subagent-main".to_owned())])
+                .pop()
+                .map(|(_, _, name)| name)
+        };
+        assert_eq!(
+            main(&mut app).as_deref(),
+            Some("Main conversation: Working")
+        );
+        let before = places(&mut app);
+        assert_eq!(before.len(), 2, "{before:?}");
+
+        drop(app.handle_chat_ui(Action::SubagentStripHover(target, true)));
+        // Charlie starts under the pointer and takes a slot after Bravo.
+        publish(&mut app, &|snapshot| {
+            snapshot
+                .subagents
+                .push(named("c", "Charlie", Running, false))
+        });
+        let arrived = places(&mut app);
+        assert_eq!((arrived["a"], arrived["b"]), (before["a"], before["b"]));
+        assert!(arrived["c"] > arrived["b"]);
+
+        // Charlie finishes and the lead's turn ends, both under the pointer:
+        // Charlie keeps its tab and its slot, counted there rather than in a
+        // finished control, and Main keeps its mark's room, so nothing moves.
+        publish(&mut app, &|snapshot| {
+            snapshot.busy = false;
+            snapshot.subagents[2].status = Succeeded;
+        });
+        assert_eq!(places(&mut app), arrived);
+        assert_eq!(
+            main(&mut app).as_deref(),
+            Some("Main conversation"),
+            "Main says the lead's state as it is"
+        );
+        // The lead works again: its mark waits for the room it was given.
+        publish(&mut app, &|snapshot| snapshot.busy = true);
+        assert_eq!(places(&mut app), arrived);
+        publish(&mut app, &|snapshot| snapshot.busy = false);
+
+        // Once the pointer leaves, the strip settles: Charlie folds into the
+        // finished control and Main gives up the room it kept.
+        drop(app.handle_chat_ui(Action::SubagentStripHover(target, false)));
+        let settled = places(&mut app);
+        assert_eq!(settled.get("c"), None);
+        assert!(settled.contains_key("finished"), "{settled:?}");
+        assert!(settled["a"] < before["a"], "Main narrows once free");
+
+        // Held again with no mark on Main, the lead's work leaves Main as
+        // narrow as it was until the pointer leaves, and its name says it.
+        drop(app.handle_chat_ui(Action::SubagentStripHover(target, true)));
+        publish(&mut app, &|snapshot| snapshot.busy = true);
+        assert_eq!(places(&mut app), settled);
+        assert_eq!(
+            main(&mut app).as_deref(),
+            Some("Main conversation: Working")
+        );
+        drop(app.handle_chat_ui(Action::SubagentStripHover(target, false)));
+        assert_eq!(places(&mut app)["a"], before["a"]);
     }
 
     /// #5712: the selected tab widens for its whole name and its Stop
