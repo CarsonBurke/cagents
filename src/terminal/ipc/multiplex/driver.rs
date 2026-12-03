@@ -224,6 +224,16 @@ impl Driver {
         admitted: impl IntoIterator<Item = (StreamId, Traffic)>,
     ) -> Result<(Self, BTreeMap<StreamId, Lane>), FlowError> {
         let mut flow = Flow::with_receive_budget(budget);
+        for (id, traffic) in admitted {
+            flow.register(id, traffic)?;
+        }
+        Ok(Self::from_admitted_flow(socket, flow))
+    }
+
+    pub(super) fn from_admitted_flow(
+        socket: UnixStream,
+        flow: Flow,
+    ) -> (Self, BTreeMap<StreamId, Lane>) {
         let epoch = Arc::new(());
         let (sender, commands) = mpsc::channel(PENDING_COMMANDS);
         // A non-cloneable Lane can enqueue one cancellation, and a returned
@@ -232,8 +242,8 @@ impl Driver {
         let (return_credit, returned_credits) = mpsc::unbounded_channel();
         let mut mailboxes = BTreeMap::new();
         let mut lanes = BTreeMap::new();
-        for (id, traffic) in admitted {
-            flow.register(id, traffic)?;
+        for (&id, lane) in &flow.streams {
+            let traffic = lane.traffic;
             // Even one-byte chunks spend framing credit. Reserve enough
             // slots for that maximum plus a terminal event.
             let capacity = traffic.window() as usize / (CHUNK_OVERHEAD + 1) + 1;
@@ -251,7 +261,7 @@ impl Driver {
                 },
             );
         }
-        Ok((
+        (
             Self {
                 socket,
                 flow,
@@ -264,7 +274,7 @@ impl Driver {
                 finishing: BTreeMap::new(),
             },
             lanes,
-        ))
+        )
     }
 
     pub async fn run(mut self) -> Result<(), DriverError> {
