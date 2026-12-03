@@ -10,6 +10,7 @@ use crate::model::{
     ChatDraftDelivery, ChatDraftModel, ExitedQueueKey, RestoredQueue, SavedQueue, SentAfter,
 };
 use crate::performance::chat_stage::{self, Stage};
+use crate::terminal_ipc::RemovedAccount;
 use crate::update::in_flight::ResumePoint;
 use base64::Engine as _;
 use cagents_ui_composer::admission as draft_input;
@@ -446,7 +447,11 @@ pub enum Action {
     /// Asks the device to list a conversation's account again: its home is
     /// still there, but the account list lost it.
     RestoreAccount(CardId),
-    AccountRestored(CardId, Result<account::remote::RestoredHome, String>),
+    AccountRestored(
+        CardId,
+        uuid::Uuid,
+        Result<account::remote::RestoredHome, String>,
+    ),
     /// Installed skills read without starting the draft's provider.
     DraftSkills(Target, chat::Launch, Vec<chat::Skill>),
     DraftPermissionResolved(Target, u64, Option<String>),
@@ -1668,10 +1673,8 @@ fn chat_account_home(session: &chat::Session) -> Option<&str> {
 struct RestorableAccount {
     provider: Provider,
     key: uuid::Uuid,
-    /// The home the refused start used, as its launch named it.
-    home: String,
-    /// While the device is restoring it.
-    restoring: bool,
+    /// Identifies the in-flight restore of this offer.
+    request: Option<uuid::Uuid>,
     /// Why the last restore left it unlisted.
     failure: Option<String>,
     /// A draft's message the refusal returned to its composer, sent once the
@@ -9851,6 +9854,9 @@ impl Cagents {
             runtime.release_start_block();
         }
         self.remember_chat_model(provider, model, reasoning);
+        if moved.is_some() {
+            self.clear_chat_account_recovery(target.card);
+        }
         self.replace_chat_conversation(target.card, session);
         let skills = if moved.is_some() {
             self.load_draft_details(target)
@@ -9939,8 +9945,8 @@ impl Cagents {
         if self.chat_start_pending(target.card) {
             return None;
         }
-        let recovering = account.provider == Provider::Antigravity
-            && self.chat_ui.removed_accounts.contains(&target.card);
+        let recovering = self.chat_ui.removed_accounts.contains(&target.card)
+            || self.chat_ui.restorable_accounts.contains_key(&target.card);
         let runtime = self.chat_runtime_mut(target)?;
         runtime.close_account_picker();
         if !runtime.choosing()
@@ -9967,7 +9973,8 @@ impl Cagents {
                 .environment
                 .remove(account::routing::AUTOMATIC_MARKER);
         }
-        if automatic && chat_account_home(&session) == chat_account_home(&runtime.session) {
+        let changed_home = chat_account_home(&session) != chat_account_home(&runtime.session);
+        if automatic && !changed_home {
             runtime.composer_note =
                 Some("Couldn’t select the available account. Your message wasn’t sent.".into());
             return None;
@@ -9995,25 +10002,32 @@ impl Cagents {
         runtime.composer_note = None;
         Arc::make_mut(&mut runtime.snapshot).skills.clear();
         runtime.completion.restart(true);
-        if recovering {
+        if changed_home && recovering {
             runtime.error = None;
-            self.chat_ui.removed_accounts.remove(&target.card);
+            self.clear_chat_account_recovery(target.card);
         }
         self.replace_chat_conversation(target.card, session);
         Some(self.load_draft_details(target))
     }
 
-    /// The managed account `session` was recorded on, when the account list
-    /// lost it but its home may still be on the device, and that home.
+    fn clear_chat_account_recovery(&mut self, card: CardId) {
+        self.chat_ui.removed_accounts.remove(&card);
+        self.chat_ui.restorable_accounts.remove(&card);
+    }
+
+    /// Match the daemon's restore offer to the home the refused launch used.
     fn restorable_chat_account(
-        &self,
         session: &chat::Session,
-    ) -> Option<(Provider, uuid::Uuid, String)> {
-        let home = chat_account_home(session)?;
-        self.account_ui
-            .restorable_home(Path::new(home))
-            .filter(|(provider, _)| *provider == session.launch.provider)
-            .map(|(provider, key)| (provider, key, home.to_owned()))
+        removed: Option<RemovedAccount>,
+    ) -> Option<RemovedAccount> {
+        let removed = removed?;
+        if !removed.restorable_home || removed.provider != session.launch.provider {
+            return None;
+        }
+        let path = Path::new(chat_account_home(session)?);
+        let root = path.parent()?.parent()?;
+        (account::managed_home_identity(root, path) == Some((removed.provider, removed.key)))
+            .then_some(removed)
     }
 
     /// Offers to restore `own`'s account after the daemon refused `card`
@@ -10029,9 +10043,12 @@ impl Cagents {
         &mut self,
         card: CardId,
         own: &chat::Session,
+        removed: Option<RemovedAccount>,
         again: bool,
     ) -> Task<Message> {
-        let Some((provider, key, home)) = self.restorable_chat_account(own) else {
+        let Some(RemovedAccount { provider, key, .. }) =
+            Self::restorable_chat_account(own, removed)
+        else {
             self.chat_ui.restorable_accounts.remove(&card);
             return Task::none();
         };
@@ -10047,14 +10064,13 @@ impl Cagents {
         if offered.is_some() && !again {
             return Task::none();
         }
-        let restoring = offered.is_some_and(|offered| offered.restoring);
+        let request = offered.and_then(|offered| offered.request);
         self.chat_ui.restorable_accounts.insert(
             card,
             RestorableAccount {
                 provider,
                 key,
-                home,
-                restoring,
+                request,
                 failure: None,
                 resend,
             },
@@ -10071,10 +10087,11 @@ impl Cagents {
         let Some(restorable) = self.chat_ui.restorable_accounts.get_mut(&card) else {
             return Task::none();
         };
-        if restorable.restoring {
+        if restorable.request.is_some() {
             return Task::none();
         }
-        restorable.restoring = true;
+        let request = uuid::Uuid::new_v4();
+        restorable.request = Some(request);
         restorable.failure = None;
         let operation = account::remote::Operation::Restore {
             provider: restorable.provider,
@@ -10104,33 +10121,34 @@ impl Cagents {
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
-            Message::ChatUi(Action::AccountRestored(card, result))
+            Message::ChatUi(Action::AccountRestored(card, request, result))
         })
     }
 
     fn chat_account_restored(
         &mut self,
         card: CardId,
+        request: uuid::Uuid,
         result: Result<account::remote::RestoredHome, String>,
     ) -> Task<Message> {
-        if self.chat_retry_blocked(card) {
-            // A stale card-specific completion must not reopen the source or
-            // overwrite its refusal. The account registry still completes.
-            if let Some(restorable) = self.chat_ui.restorable_accounts.get_mut(&card) {
-                restorable.restoring = false;
-            }
-            if let Ok(restored) = result {
-                self.account_ui.set_registry(restored.registry);
-            }
-            return Task::none();
+        let can_resume = !self.chat_retry_blocked(card) && !self.chat_start_pending(card);
+        let mut restorable = self
+            .chat_ui
+            .restorable_accounts
+            .get_mut(&card)
+            .filter(|offer| offer.request == Some(request));
+        if let Some(offer) = &mut restorable {
+            offer.request = None;
         }
-        let Some(restorable) = self.chat_ui.restorable_accounts.get_mut(&card) else {
-            if let Ok(restored) = result {
-                self.account_ui.set_registry(restored.registry);
-            }
-            return Task::none();
+        let Some(restorable) = restorable.filter(|_| can_resume) else {
+            // A late success can have changed the registry. Read its
+            // current contents instead of adopting the earlier snapshot.
+            return if result.is_ok() {
+                self.reload_registry()
+            } else {
+                Task::none()
+            };
         };
-        restorable.restoring = false;
         let restored = match result {
             Ok(restored) => restored,
             Err(error) => {
@@ -10364,7 +10382,7 @@ impl Cagents {
                 .chat_ui
                 .restorable_accounts
                 .get(&card)
-                .is_some_and(|restorable| restorable.restoring)
+                .is_some_and(|restorable| restorable.request.is_some())
         {
             return Task::none();
         }
@@ -10561,6 +10579,17 @@ impl Cagents {
         chat_account_home(source)
     }
 
+    fn antigravity_account_recovery_required(&self, card: CardId) -> bool {
+        self.antigravity_recovery_home(card).is_some()
+            || self
+                .chat_ui
+                .restorable_accounts
+                .get(&card)
+                .is_some_and(|offer| {
+                    offer.provider == Provider::Antigravity && offer.request.is_some()
+                })
+    }
+
     pub(super) fn account_recovery_controls(&self, card: CardId) -> Option<Element<'_, Message>> {
         if self.chat_retry_blocked(card) || !self.chat_ui.removed_accounts.contains(&card) {
             return None;
@@ -10573,25 +10602,27 @@ impl Cagents {
         let antigravity = source.launch.provider == Provider::Antigravity;
         let home = self.antigravity_recovery_home(card);
         let draft = source.is_unstarted();
-        if source.launch.session_id.is_none() && !(draft && home.is_some()) {
+        if source.launch.session_id.is_none()
+            && !(draft && antigravity && (home.is_some() || restorable.is_some()))
+        {
             return None;
         }
         if antigravity && home.is_none() && restorable.is_none() {
             // The account is listed again. Retry starts this same chat.
             return None;
         }
-        let restoring = restorable.map(|restorable| restorable.restoring);
+        let restoring = restorable.map(|restorable| restorable.request.is_some());
         // Choosing another account while the conversation's own is being
         // restored would start it twice.
         let busy = pending || restoring == Some(true);
         let mut content: Vec<Element<'_, Message>> = Vec::new();
         if let Some(restorable) =
-            restorable.filter(|restorable| !antigravity || restorable.failure.is_none())
+            restorable.filter(|restorable| home.is_none() || restorable.failure.is_none())
         {
             // The conversation's own account is the one that holds its
             // history, so getting it back comes before moving elsewhere.
             content.push(
-                design::caption(match (&restorable.failure, restorable.restoring) {
+                design::caption(match (&restorable.failure, restorable.request.is_some()) {
                     (_, true) => "Checking the account's sign-in…".into(),
                     (Some(failure), false) => failure.clone(),
                     (None, false) => {
@@ -10883,6 +10914,7 @@ impl Cagents {
             return Task::none();
         };
         let previous = std::mem::replace(&mut runtime.session, session.clone());
+        let account_changed = moved || chat_account_home(&previous) != chat_account_home(session);
         if (provider == Provider::Antigravity || previous.launch.provider == Provider::Antigravity)
             && previous.launch.recipe != session.launch.recipe
         {
@@ -10926,6 +10958,9 @@ impl Cagents {
             runtime.completion.restart(true);
         }
         let target = runtime.target;
+        if account_changed {
+            self.clear_chat_account_recovery(card);
+        }
         if rehomed {
             self.load_draft_details(target)
         } else {
@@ -10977,6 +11012,7 @@ impl Cagents {
             ));
         }
         self.carry_unsent_chat(card, true);
+        self.clear_chat_account_recovery(card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
         self.shared_views.attached.insert(card);
@@ -11282,6 +11318,7 @@ impl Cagents {
         runtime.release_start_block();
         runtime.completion.restart(true);
         let target = runtime.target;
+        self.clear_chat_account_recovery(card);
         self.replace_chat_conversation(card, session);
         Task::batch([self.load_draft_details(target), self.save_snapshot_soon()])
     }
@@ -12804,8 +12841,7 @@ impl Cagents {
         self.chat_ui.fresh_offers.remove(&card);
         self.chat_ui.blocked_starts.remove(&card);
         self.chat_ui.blocked_details.remove(&card);
-        self.chat_ui.removed_accounts.remove(&card);
-        self.chat_ui.restorable_accounts.remove(&card);
+        self.clear_chat_account_recovery(card);
     }
     pub(super) fn chat_capacity_guidance(&self, card: CardId) -> Option<&'static str> {
         (self.chat_ui.capacity_offers.contains(&card)
@@ -14513,7 +14549,7 @@ impl Cagents {
     fn start_chat_draft(&mut self, target: Target) -> Task<Message> {
         if self.shared_views.reopening.is_some()
             || self.chat_start_pending(target.card)
-            || self.antigravity_recovery_home(target.card).is_some()
+            || self.antigravity_account_recovery_required(target.card)
             || self
                 .card_state(target.card)
                 .is_none_or(|state| !state.existence.is_open())
@@ -16622,8 +16658,8 @@ impl Cagents {
             }
             Action::RecoverAccount(card, id) => return self.recover_chat_account(card, id),
             Action::RestoreAccount(card) => return self.restore_chat_account(card),
-            Action::AccountRestored(card, result) => {
-                return self.chat_account_restored(card, result);
+            Action::AccountRestored(card, request, result) => {
+                return self.chat_account_restored(card, request, result);
             }
             Action::OpeningName(card, conversation, title) => {
                 self.opening_name_read(card, conversation, title);
@@ -17731,9 +17767,10 @@ impl Cagents {
                         // an identity of its own.
                         // Each refusal follows the reader's own send, so
                         // each one asks for its account to be restored.
-                        let account_refused = failure.recovery == chat::Recovery::Account
-                            && attempt.session.launch.provider == Provider::Antigravity
-                            && chat_account_home(&attempt.session).is_some();
+                        let account_refused =
+                            matches!(failure.recovery, chat::Recovery::Account(_))
+                                && attempt.session.launch.provider == Provider::Antigravity
+                                && chat_account_home(&attempt.session).is_some();
                         if account_refused {
                             // The local account list can still be catching up
                             // with the daemon's refusal.
@@ -17755,9 +17792,12 @@ impl Cagents {
                             runtime.error = (!needs_link).then_some(failure.message);
                         }
                         let restore = match failure.recovery {
-                            chat::Recovery::Account => {
-                                self.offer_chat_account_restore(target.card, &attempt.session, true)
-                            }
+                            chat::Recovery::Account(removed) => self.offer_chat_account_restore(
+                                target.card,
+                                &attempt.session,
+                                removed,
+                                true,
+                            ),
                             chat::Recovery::UpdateRecovery => self.update_refused(),
                             _ => Task::none(),
                         };
@@ -17898,14 +17938,23 @@ impl Cagents {
                             Some(CardKind::Terminal(_))
                         );
                         let account_removed =
-                            failure.recovery == chat::Recovery::Account || account_source.is_some();
-                        let mut restore = Task::none();
+                            matches!(failure.recovery, chat::Recovery::Account(_))
+                                || account_source.is_some();
                         if account_removed {
                             self.chat_ui.removed_accounts.insert(target.card);
-                            // The conversation's own account, also while
-                            // another one was being tried for it.
-                            let own = account_source.as_ref().unwrap_or(&attempt.session);
-                            restore = self.offer_chat_account_restore(target.card, own, false);
+                        }
+                        let mut restore = Task::none();
+                        // A refused replacement describes that attempt. Keep
+                        // any earlier restore offer for the original account.
+                        if account_source.is_none()
+                            && let chat::Recovery::Account(removed) = failure.recovery
+                        {
+                            restore = self.offer_chat_account_restore(
+                                target.card,
+                                &attempt.session,
+                                removed,
+                                false,
+                            );
                         }
                         // A card that cannot resume has to say what refused it
                         // and offer the action that answers that refusal, so
@@ -18441,7 +18490,7 @@ impl Cagents {
             Action::Reconnect(target) => {
                 if self.chat_start_pending(target.card)
                     || self.chat_retry_blocked(target.card)
-                    || self.antigravity_recovery_home(target.card).is_some()
+                    || self.antigravity_account_recovery_required(target.card)
                 {
                     return Task::none();
                 }
@@ -18486,7 +18535,7 @@ impl Cagents {
             Action::ResumeSaved(target) => {
                 if self.chat_start_pending(target.card)
                     || self.chat_retry_blocked(target.card)
-                    || self.antigravity_recovery_home(target.card).is_some()
+                    || self.antigravity_account_recovery_required(target.card)
                 {
                     return Task::none();
                 }

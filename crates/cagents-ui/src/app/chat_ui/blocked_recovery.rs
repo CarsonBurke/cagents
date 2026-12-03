@@ -91,7 +91,7 @@ impl Reopen {
             chat::Recovery::AfterRestart => Some(Self::AfterRestart),
             chat::Recovery::UpdateRecovery => Some(Self::UpdateRecovery),
             chat::Recovery::UpdateStopped => Some(Self::UpdateStopped),
-            chat::Recovery::Account
+            chat::Recovery::Account(_)
             | chat::Recovery::Retry
             | chat::Recovery::Busy
             | chat::Recovery::Unresponsive

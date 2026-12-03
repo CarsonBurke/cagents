@@ -461,7 +461,9 @@ use crate::{
 /// unchanged, so an older client is served as before.
 /// Version 265 appends the terminal Close proof and retained-close device
 /// operations and a spawn bound to the shared terminal pane being retried.
-pub const PROTOCOL_VERSION: u16 = 265;
+/// Version 266 identifies a removed managed account and whether its home
+/// can be checked for restoration. An older client receives AccountRemoved.
+pub const PROTOCOL_VERSION: u16 = 266;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
@@ -2009,6 +2011,14 @@ pub enum ShutdownOutcome {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedAccount {
+    pub provider: crate::agent::Provider,
+    pub key: uuid::Uuid,
+    /// The daemon found a kept home eligible for a sign-in check.
+    pub restorable_home: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ProtocolError {
     pub code: ProtocolErrorCode,
@@ -2042,6 +2052,11 @@ impl Serialize for ProtocolError {
             }
             code @ ProtocolErrorCode::TerminalHandoffSourceClosed
                 if peer_encoding::encoding_before(failure::TERMINAL_HANDOFF_SOURCE_CLOSED) =>
+            {
+                code.legacy_code()
+            }
+            code @ ProtocolErrorCode::ManagedAccountRemoved(_)
+                if peer_encoding::encoding_before(failure::MANAGED_ACCOUNT_REMOVED) =>
             {
                 code.legacy_code()
             }
@@ -2128,6 +2143,8 @@ pub enum ProtocolErrorCode {
     /// Terminal handoff proved the chat stopped and left it available for
     /// explicit exact resume.
     TerminalHandoffSourceClosed,
+    /// An unlisted managed account and whether its home can be restored.
+    ManagedAccountRemoved(RemovedAccount),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

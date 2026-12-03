@@ -179,6 +179,11 @@ while IFS= read -r frame; do
       case "$frame" in
         *'"subtype":"interrupt"'*)
           printf 'interrupt\n' >> "$HOME/../interrupts"
+          # Let the retry fixture leave the first Stop unanswered.
+          if [ "$held" = 1 ] && [ -e "$HOME/../withhold-first-interrupt" ]; then
+            rm "$HOME/../withhold-first-interrupt"
+            continue
+          fi
           # A turn left open ends as Claude ends an interrupted one.
           if [ "$held" = 1 ]; then
             held=0
@@ -8629,6 +8634,70 @@ fn an_interrupt_withdraws_the_prompts_waiting_behind_the_run() {
     let courier = mailbox::Courier::start(&host).unwrap();
     courier.wake_and_wait_for_scan();
     assert_eq!(prompts(root), 1, "a withdrawn prompt is never sent");
+}
+
+#[test]
+fn a_second_interrupt_reaches_the_same_run_after_withdrawing_a_newer_prompt() {
+    if isolated("a_second_interrupt_reaches_the_same_run_after_withdrawing_a_newer_prompt")
+        .is_some()
+    {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first_interrupt = root.join("withhold-first-interrupt");
+    std::fs::write(&first_interrupt, "").unwrap();
+    let owner = Authority::default();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &owner, request.clone()).unwrap();
+    let agent = first.agent.id;
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let queued = queue_in_order(&host, &request, agent, &[1])[0];
+    let stop = || {
+        process(
+            &host,
+            owner.clone(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+    };
+    let interrupts = || std::fs::read_to_string(root.join("interrupts")).unwrap();
+
+    stop().unwrap();
+    eventually(
+        || !first_interrupt.exists(),
+        "the provider never received the first interrupt",
+    );
+    let store = registry(&host).unwrap();
+    let running = store.lock().unwrap().agent_run(first.run.id).unwrap();
+    assert_eq!(running.state, State::Running);
+    let withdrawn = store.lock().unwrap().agent_run(queued).unwrap();
+    assert_eq!(withdrawn.state, State::Cancelled);
+    assert_eq!(withdrawn.result.diagnostic.as_deref(), Some(WITHDRAWN));
+    assert_eq!(status(&host, &owner, agent).unwrap().1, withdrawn);
+    assert_eq!(interrupts(), "interrupt\n");
+
+    stop().unwrap();
+    let stopped = settled(&host, first.run.id);
+    assert_eq!(stopped.state, State::Cancelled);
+    assert_eq!(stopped.provider_key, running.provider_key);
+    assert_eq!(interrupts(), "interrupt\ninterrupt\n");
+    assert_eq!(prompts(root), 1);
+    assert!(!store.lock().unwrap().agent_is_interactive(agent).unwrap());
+
+    assert_eq!(
+        stop().unwrap_err(),
+        "The agent has no active run; its latest is Cancelled"
+    );
+    assert_eq!(interrupts(), "interrupt\ninterrupt\n");
+    close(&host, &owner, agent).unwrap();
 }
 
 #[test]
