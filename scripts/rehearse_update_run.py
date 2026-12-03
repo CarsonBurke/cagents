@@ -1304,6 +1304,8 @@ class Rehearsal:
                     self.save_observed_shot(f'{label}-chat-input-unavailable',observation)
                 raise RuntimeError(f'expected one visible Claude composer {label}, found {len(candidates)}')
             time.sleep(.2)
+        if label=='locked':
+            self.save_observed_shot('locked-chat-composer',observation)
         self.call('drive','click','--stale-ok',candidates[0],timeout=30)
         self.call('drive','type',prompt,timeout=30)
         self.call('drive','key','ctrl+Return',timeout=30)
