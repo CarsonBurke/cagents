@@ -487,6 +487,47 @@ fn ordinary_exit_clears_the_native_census_after_a_private_close_without_retireme
     private_install_shutdown(true);
 }
 
+#[test]
+fn ordinary_exit_reaps_a_private_startup_without_an_execution_registry() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let thread = thread::current();
+    let Some(root) = private_runtime_case(thread.name().unwrap(), Some("retained-startup")) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completion, running) = run_host();
+    host.lock().unwrap().execution_registry = None;
+    let project = root.join("project");
+    let mut source = provider_chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    source.proof = Some(host.lock().unwrap().proof().clone());
+    let observation = Observation::install(source.clone(), None);
+    let context = Arc::new(ExecutionContext::capture(&project).unwrap());
+    assert!(super::super::chat::start_execution(&host, 0, source, context.clone()).is_err());
+    assert!(context.retained_startup_identity().is_some());
+    assert!(context.startup_census_source().is_none());
+    host.lock().unwrap().request_shutdown();
+    crate::daemon::wake();
+    let Event::Spawned(helper) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected a helper to have reached the absent registry");
+    };
+    let Event::Reaped(status) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected exact reaping without a registry");
+    };
+    assert_eq!(status.unwrap().code(), Some(73));
+    assert!(helper_exited(&helper.unwrap()));
+    completion.recv_timeout(EVENTUALLY).unwrap().unwrap();
+    running.join().unwrap();
+    assert!(!HostLease::is_held(&paths).unwrap());
+}
+
 fn private_install_shutdown(closed: bool) {
     if crate::retained_fixture::run_isolated() {
         return;

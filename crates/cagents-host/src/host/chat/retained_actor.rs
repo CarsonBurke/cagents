@@ -222,7 +222,11 @@ fn settle_startup_for_exit(
             CloseAuthority::Shutdown(startup, identity),
             None,
             Ending::Stopped,
-            super::super::agent_execution::detached_work_on_close(host, source.id),
+            super::super::agent_execution::detached_work_on_startup_close(
+                host,
+                source.id,
+                managed.as_ref(),
+            ),
         )?;
         *phase = ExitStartup::Retired;
     }
@@ -253,13 +257,16 @@ fn clear_uninstalled_startup(
     if !context.startup_ended_uninstalled() {
         return Ok(false);
     }
+    let Some(source) = context.startup_census_source() else {
+        return Ok(true);
+    };
     let identity = context
         .retained_startup_identity()
         .ok_or("Retained startup exit lost its exact helper identity")?;
     super::super::agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .forget_uninstalled_native_actor(&identity, context.startup_census_source().as_ref())?;
+        .forget_uninstalled_native_actor(&identity, &source)?;
     Ok(true)
 }
 
@@ -2055,8 +2062,14 @@ fn enroll_pending_for_start(
     aliases: &[Session],
     scope: Result<&crate::account::scope::LaunchAccountScope, &str>,
     installed: bool,
-) -> Result<Session, chat::protocol::SetupError> {
+) -> Result<(), chat::protocol::SetupError> {
     use chat::protocol::SetupError;
+    let startup = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .native_actor_startups
+        .get(&issued.id)
+        .map(|pending| pending.context.clone());
     let registry =
         super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2077,10 +2090,12 @@ fn enroll_pending_for_start(
         }
         issued
     };
+    if let Some(startup) = startup {
+        startup.remember_startup_census(identity, source.clone());
+    }
     registry
         .register_pending_native_actor_ownership(identity.instance, &identity.record, source, scope)
-        .map_err(SetupError::Unavailable)?;
-    Ok(source.clone())
+        .map_err(SetupError::Unavailable)
 }
 
 #[derive(Clone, Copy)]
@@ -2163,7 +2178,7 @@ pub(super) fn publish_authenticated_source_for_start(
         if inspection.identity != identity {
             return Err("Pending publication changed its exact authenticated actor".into());
         }
-        let census_source = enroll_pending_for_start(
+        enroll_pending_for_start(
             host,
             &inspection.identity,
             &inspection.source,
@@ -2174,16 +2189,6 @@ pub(super) fn publish_authenticated_source_for_start(
                 .map_err(String::as_str),
             inspection.state.installed,
         )?;
-        if let Some(pending) = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .native_actor_startups
-            .get(&source.id)
-        {
-            pending
-                .context
-                .remember_startup_census(&identity, census_source);
-        }
         #[cfg(all(test, target_os = "linux"))]
         startup_install_fixture::pause_before_commit(source.id);
         handle

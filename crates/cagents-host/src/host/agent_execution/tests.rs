@@ -1798,6 +1798,33 @@ fn only_an_unattended_agent_stops_its_detached_work_on_close() {
     );
     let automation = automation_fixture(&host, &request);
     let accepted = claim_fixture(&host, &automation);
+    let mut private = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        accepted.agent.spec.target.directory.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    private.proof = Some(host.lock().unwrap().proof().clone());
+    let launch = (accepted.agent.id, HostedSession::Chat(private));
+    {
+        let registry = registry(&host).unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .reserve_agent_launch(launch.0, &launch.1)
+            .unwrap();
+        assert_eq!(
+            detached_work_on_startup_close(&host, launch.1.id(), Some(&launch)),
+            DetachedWork::Stop,
+            "the exact private launch belongs to the unattended agent",
+        );
+        registry
+            .lock()
+            .unwrap()
+            .clear_quiescent_agent_launch(launch.0, &launch.1)
+            .unwrap();
+    }
     dispatch_accepted(&host, accepted.clone()).unwrap();
     settled(&host, accepted.run.id);
     let unattended = session(accepted.agent.id);

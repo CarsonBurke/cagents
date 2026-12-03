@@ -373,7 +373,7 @@ impl Registry {
     pub(in crate::host) fn forget_uninstalled_native_actor(
         &mut self,
         identity: &chat::runtime::ActorIdentity,
-        source: Option<&chat::Session>,
+        source: &chat::Session,
     ) -> Result<(), String> {
         let actor = identity.instance.to_string();
         let tx = self
@@ -396,7 +396,7 @@ impl Registry {
                 serde_json::from_str(&encoded).map_err(|error| error.to_string())?;
             if entry.actor != identity.instance
                 || entry.owner != identity.record
-                || Some(&entry.source) != source
+                || &entry.source != source
                 || !entry.is_pending()
             {
                 return Err("A different or installed actor holds this census entry".into());

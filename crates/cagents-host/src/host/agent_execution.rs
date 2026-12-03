@@ -2282,12 +2282,33 @@ pub(super) fn detached_work_on_close(
     host: &SharedHost,
     session: TerminalId,
 ) -> crate::daemon::owned_children::DetachedWork {
+    detached_work_on_startup_close(host, session, None)
+}
+
+pub(super) fn detached_work_on_startup_close(
+    host: &SharedHost,
+    session: TerminalId,
+    pending: Option<&(AgentId, HostedSession)>,
+) -> crate::daemon::owned_children::DetachedWork {
     use crate::daemon::owned_children::DetachedWork;
     let Ok(registry) = registry(host) else {
-        return DetachedWork::Spare;
+        return if pending.is_some() {
+            DetachedWork::Stop
+        } else {
+            DetachedWork::Spare
+        };
     };
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let unattended = registry.agent_for_session(session).and_then(|agent| {
+    let agent = registry.agent_for_session(session).and_then(|agent| {
+        if agent.is_none()
+            && let Some((id, source)) = pending
+            && registry.pending_agent_launch(*id)?.as_ref() == Some(source)
+        {
+            return registry.agent(*id).map(Some);
+        }
+        Ok(agent)
+    });
+    let unattended = agent.and_then(|agent| {
         agent.map_or(Ok(false), |agent| {
             if matches!(agent.origin, Origin::User) {
                 Ok(false)
