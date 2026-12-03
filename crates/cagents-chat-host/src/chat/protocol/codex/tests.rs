@@ -1661,7 +1661,7 @@ fn notification_history_and_scalar_idle_cannot_replace_exact_live_turn_proof() {
     adapter.receive(start("new-b")).unwrap();
     adapter.receive(json!({"id":id,"result":{"data":[{"id":"old-a","status":"inProgress","items":[]}],"nextCursor":null}})).unwrap();
     assert_eq!(adapter.turn.as_deref(), Some("new-b"));
-    assert_eq!(adapter.notification_turn.as_deref(), Some("new-b"));
+    assert_eq!(adapter.turn_boundary.current(), Some("new-b"));
     let old = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"old-a","status":"completed","items":[]}}})).unwrap();
     assert!(old.suppress_current_notification);
     adapter.receive(json!({"method":"thread/status/changed","params":{"threadId":"thread-exact","status":{"type":"idle"}}})).unwrap();
@@ -1669,6 +1669,78 @@ fn notification_history_and_scalar_idle_cannot_replace_exact_live_turn_proof() {
     let current = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"new-b","status":"completed","items":[]}}})).unwrap();
     assert!(!current.suppress_current_notification);
     assert!(current.events.iter().any(|event| matches!(event, Event::TurnFinished { key, .. } if key.as_deref() == Some("codex:thread-exact:new-b"))));
+}
+
+#[test]
+fn an_adopted_turn_can_settle_after_scalar_idle_without_confirming_a_start() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+
+    let attach = |adapter: &mut Codex, status: &str, turn: Value| {
+        let id = json!("attach");
+        adapter.pending.insert(
+            rpc_id(&id).unwrap(),
+            Pending::Attach {
+                renamed: None,
+                source_order: 1,
+            },
+        );
+        let reply = json!({
+            "id":id,
+            "result":{
+                "thread":{"id":"thread-exact","status":{"type":status},"canAcceptDirectInput":true},
+                "initialTurnsPage":{"data":[turn],"nextCursor":null}
+            }
+        });
+        adapter.receive(reply).unwrap()
+    };
+    let mut current = adapter();
+    let mut live = HistoryHarness::default();
+    let attached = attach(
+        &mut current,
+        "active",
+        json!({"id":"adopted","status":"inProgress","items":[]}),
+    );
+    assert!(!attached.events.contains(&Event::TurnStartConfirmed));
+    assert_eq!(current.turn_boundary.current(), Some("adopted"));
+    assert!(current.turn_boundary.last_started().is_none());
+    assert!(!current.courier_steers());
+    live.apply_step(attached);
+
+    live.apply_step(
+        current
+            .receive(json!({"method":"thread/status/changed","params":{
+                    "threadId":"thread-exact","status":{"type":"idle"}
+            }}))
+            .unwrap(),
+    );
+    assert!(current.turn.is_none());
+    let final_turn = json!({"id":"adopted","status":"completed","items":[
+        {"id":"answer","type":"agentMessage","text":"Work completed."}
+    ]});
+    let completed = json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+        "turn":final_turn}});
+    let settled = current.receive(completed.clone()).unwrap();
+    assert!(settled.events.contains(&Event::TurnSettled));
+    assert!(settled.events.iter().any(|event| matches!(
+        event, Event::TurnFinished { key, .. } if key.as_deref() == Some("codex:thread-exact:adopted")
+    )));
+    assert!(!settled.events.contains(&Event::TurnStartConfirmed));
+    live.apply_step(settled);
+
+    let repeated = current.receive(completed).unwrap();
+    assert!(repeated.suppress_current_notification);
+    assert!(
+        !repeated
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+    );
+    live.apply_step(repeated);
+    let mut replay = HistoryHarness::default();
+    replay.apply_step(attach(&mut adapter(), "idle", final_turn));
+    assert_eq!(live.completions.len(), 1);
+    assert_eq!(live.items().len(), 1);
+    live.assert_matches(&mut replay);
 }
 
 #[test]
@@ -2390,8 +2462,7 @@ fn adapter() -> Codex {
         turn_pricing: Default::default(),
         turn: None,
         held_stop: HeldStop::None,
-        notification_turn: None,
-        observed_turn_start: None,
+        turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
         busy: false,
         compaction_starting: false,
@@ -3346,7 +3417,7 @@ fn native_prompt_late_ack_does_not_claim_a_new_active_turn_without_an_id() {
     adapter.receive(json!({"id":sent.writes[0]["id"],"result":{"turn":{"id":"old","status":"inProgress","items":[]}}})).unwrap();
     assert!(adapter.busy);
     assert_eq!(adapter.turn, None);
-    assert_eq!(adapter.notification_turn, None);
+    assert!(adapter.turn_boundary.current().is_none());
 }
 
 #[test]
@@ -3720,7 +3791,7 @@ fn child_hydration_buffers_live_output_and_routes_unique_rpc_ids() {
     assert!(live.events.is_empty());
     let hydrated = adapter.receive(json!({"id":discovered.writes[0]["id"],"result":{"thread":{"id":"child-exact","status":{"type":"active"}},"initialTurnsPage":{"data":[{"id":"turn","status":"inProgress","items":[{"id":"answer","type":"agentMessage","text":"head"}]}],"nextCursor":null}}})).unwrap();
     assert_eq!(
-        adapter.children["child-exact"].notification_turn.as_deref(),
+        adapter.children["child-exact"].turn_boundary.current(),
         Some("turn")
     );
     assert!(hydrated.events.iter().any(|event| matches!(event, Event::SubagentTextDelta { id, delta, .. } if id == "child-exact" && delta == " tail")));
@@ -5553,7 +5624,7 @@ fn superseded_early_completion_cannot_reclaim_notification_authority_after_idle(
                 acknowledged.events
             );
             assert_eq!(adapter.lifecycle_revision, revision);
-            assert!(adapter.notification_turn.is_none());
+            assert!(adapter.turn_boundary.current().is_none());
             assert!(!adapter.busy);
             assert_eq!(acknowledged.events.iter().filter(|event| matches!(event,
                 Event::Execution { run: actual, event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded } } if *actual == run
@@ -5647,7 +5718,7 @@ fn managed_late_ack_settles_its_run_without_claiming_new_unidentified_work() {
     assert!(adapter.execution.is_none());
     assert!(adapter.busy && adapter.subagent_waiting);
     assert_eq!(adapter.lifecycle_revision, revision);
-    assert!(adapter.turn.is_none() && adapter.notification_turn.is_none());
+    assert!(adapter.turn.is_none() && adapter.turn_boundary.current().is_none());
     adapter.receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"new","status":"inProgress","items":[]}}})).unwrap();
     let finished = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"new","status":"completed","items":[]}}})).unwrap();
     assert!(!adapter.busy);
@@ -5670,7 +5741,7 @@ fn child_buffered_new_turn_supersedes_its_initial_active_history_binding() {
     parent.receive(json!({"method":"turn/started","params":{"threadId":"child","turn":{"id":"new","status":"inProgress","items":[]}}})).unwrap();
     parent.receive(json!({"id":discovered.writes[0]["id"],"result":{"thread":{"id":"child","status":{"type":"active"}},"initialTurnsPage":{"data":[{"id":"old","status":"inProgress","items":[]}],"nextCursor":null}}})).unwrap();
     assert_eq!(
-        parent.children["child"].notification_turn.as_deref(),
+        parent.children["child"].turn_boundary.current(),
         Some("new")
     );
     parent.receive(json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"old","status":"failed","items":[]}}})).unwrap();
@@ -7646,7 +7717,7 @@ fn active_model_turn_unrelated_start_and_late_ack_cannot_borrow_overrides() {
         .unwrap();
     assert!(late.suppress_current_notification);
     assert_active_model_selection(&adapter, None, None);
-    assert_eq!(adapter.notification_turn.as_deref(), Some("foreign"));
+    assert_eq!(adapter.turn_boundary.current(), Some("foreign"));
     adapter
         .receive(active_model_turn_completed("foreign"))
         .unwrap();
@@ -7658,7 +7729,7 @@ fn active_model_turn_unrelated_start_and_late_ack_cannot_borrow_overrides() {
         .receive(active_model_turn_started("requested"))
         .unwrap();
     assert_active_model_selection(&adapter, Some("model"), Some("medium"));
-    assert_eq!(adapter.notification_turn.as_deref(), Some("genuinely-new"));
+    assert_eq!(adapter.turn_boundary.current(), Some("genuinely-new"));
 }
 
 #[test]
@@ -7679,7 +7750,7 @@ fn active_model_turn_old_duplicate_cannot_replace_a_newer_turn() {
         .receive(active_model_turn_started("chosen"))
         .unwrap();
     assert_active_model_selection(&adapter, Some("model"), Some("medium"));
-    assert_eq!(adapter.notification_turn.as_deref(), Some("newer"));
+    assert_eq!(adapter.turn_boundary.current(), Some("newer"));
 }
 
 #[test]
@@ -7698,7 +7769,7 @@ fn active_model_turn_completed_before_ack_is_confirmed_without_restarting() {
     assert_active_model_selection(&adapter, Some("override-model"), Some("high"));
     assert!(!adapter.busy);
     assert!(adapter.turn.is_none());
-    assert!(adapter.notification_turn.is_none());
+    assert!(adapter.turn_boundary.current().is_none());
     let duplicate = adapter
         .receive(active_model_turn_started("chosen"))
         .unwrap();
@@ -7729,7 +7800,7 @@ fn active_model_turn_settled_duplicate_cannot_claim_a_new_scalar_lifecycle() {
     assert!(stale.suppress_current_notification);
     assert_eq!(adapter.lifecycle_revision, lifecycle);
     assert_eq!(adapter.notification_revision, notifications);
-    assert!(adapter.notification_turn.is_none());
+    assert!(adapter.turn_boundary.current().is_none());
     assert!(adapter.turn.is_none());
     assert_active_model_selection(&adapter, Some("override-model"), Some("high"));
 }
@@ -7907,7 +7978,7 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
     adapter.turn = Some("active".into());
     // Not before Codex has named the turn it runs.
     assert!(!adapter.courier_steers());
-    adapter.observed_turn_start = Some("active".into());
+    adapter.turn_boundary.confirm_start("active");
     assert!(adapter.courier_steers());
     let sent = steer(&mut adapter);
     assert_eq!(sent.writes[0]["method"], "turn/steer");
@@ -7974,7 +8045,7 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
             .is_err()
     );
     adapter.turn = Some("next".into());
-    adapter.observed_turn_start = Some("next".into());
+    adapter.turn_boundary.confirm_start("next");
     assert!(adapter.courier_steers());
     // Nor is anything but a steering prompt sent as one.
     assert!(adapter.courier_steer(Command::Interrupt).is_err());

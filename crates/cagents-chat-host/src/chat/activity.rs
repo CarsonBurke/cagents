@@ -123,3 +123,73 @@ impl ParentActivity {
         self.stamp.0 = self.stamp.0.wrapping_add(1);
     }
 }
+
+/// Exact provider turn authority. A correlated active history read may let
+/// completion settle that turn without confirming a fresh start. Scalar
+/// activity can change without either granting or revoking this authority.
+#[derive(Default)]
+pub(super) enum NamedTurnBoundary {
+    #[default]
+    Vacant,
+    Retired(String),
+    Adopted {
+        current: String,
+        last_started: Option<String>,
+    },
+    Started(String),
+}
+
+impl NamedTurnBoundary {
+    pub(super) fn current(&self) -> Option<&str> {
+        match self {
+            Self::Adopted { current, .. } | Self::Started(current) => Some(current),
+            Self::Vacant | Self::Retired(_) => None,
+        }
+    }
+
+    pub(super) fn last_started(&self) -> Option<&str> {
+        match self {
+            Self::Started(id) | Self::Retired(id) => Some(id),
+            Self::Adopted { last_started, .. } => last_started.as_deref(),
+            Self::Vacant => None,
+        }
+    }
+
+    /// The caller fenced this history read to its exact conversation and
+    /// lifecycle. It can establish completion authority without a start.
+    pub(super) fn adopt(&mut self, id: String) {
+        if self.current() == Some(id.as_str()) {
+            return;
+        }
+        *self = match self.take_last_started() {
+            Some(last) if last == id => Self::Started(last),
+            last_started => Self::Adopted {
+                current: id,
+                last_started,
+            },
+        };
+    }
+
+    /// A live start or its exact request acknowledgement confirms the same
+    /// boundary, regardless of which one arrives first.
+    pub(super) fn confirm_start(&mut self, id: &str) -> bool {
+        if matches!(self, Self::Started(current) if current.as_str() == id) {
+            return false;
+        }
+        let first = self.last_started() != Some(id);
+        *self = Self::Started(id.into());
+        first
+    }
+
+    pub(super) fn retire(&mut self) {
+        *self = self.take_last_started().map_or(Self::Vacant, Self::Retired);
+    }
+
+    fn take_last_started(&mut self) -> Option<String> {
+        match std::mem::take(self) {
+            Self::Vacant => None,
+            Self::Started(id) | Self::Retired(id) => Some(id),
+            Self::Adopted { last_started, .. } => last_started,
+        }
+    }
+}

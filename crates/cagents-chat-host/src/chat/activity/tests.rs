@@ -1,4 +1,22 @@
-use super::{ActivityStamp, ParentActivity};
+use super::{ActivityStamp, NamedTurnBoundary, ParentActivity};
+
+#[test]
+fn retiring_an_adopted_turn_preserves_only_the_last_confirmed_start() {
+    let mut boundary = NamedTurnBoundary::default();
+    assert!(boundary.confirm_start("started"));
+    boundary.retire();
+    boundary.adopt("from-history".into());
+    assert_eq!(boundary.current(), Some("from-history"));
+    assert_eq!(boundary.last_started(), Some("started"));
+
+    boundary.retire();
+    assert_eq!(boundary.current(), None);
+    assert_eq!(boundary.last_started(), Some("started"));
+    assert!(!boundary.confirm_start("started"));
+    assert_eq!(boundary.current(), Some("started"));
+    assert!(boundary.confirm_start("from-history"));
+    assert!(!boundary.confirm_start("from-history"));
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Signal {
