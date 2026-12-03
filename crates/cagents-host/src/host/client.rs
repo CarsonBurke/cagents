@@ -2370,8 +2370,9 @@ fn process_admitted_request(
                 .notifications
                 .as_ref()
                 .map(|notifications| notifications.test());
-            // Waited for here, on this connection's own thread and without the
-            // host lock, so only the person who asked waits on the desktop.
+            // Admission covers enqueueing the test. Only this connection
+            // waits for the desktop to report its outcome.
+            drop(_shared);
             let outcome = match answer {
                 None => crate::notifications::TestOutcome::Unavailable(
                     "this daemon has no notification service".into(),
