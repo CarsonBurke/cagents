@@ -797,6 +797,22 @@ def focused_card_in_channel(root, slot, card_id, channel_id):
     return active is not None and json.loads(active[0])==channel_id
 
 
+def pane_number_in_channel(root, slot, card_id, channel_id):
+    with closing(sqlite3.connect(window_store(root, slot).as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+        selection = db.execute(
+            'SELECT active.value, threads.value FROM cards c '
+            "JOIN metadata active ON active.key='workspace:'||c.workspace_id||':navigation:active_thread' "
+            "JOIN metadata threads ON threads.key='workspace:'||c.workspace_id||':navigation:threads' "
+            'WHERE c.card_id=? AND c.existence_json=?', (card_id, '"open"')).fetchone()
+    if selection is None or json.loads(selection[0])!=channel_id:
+        return None
+    for thread in json.loads(selection[1]):
+        if thread['id']==channel_id and thread['cards'].count(card_id)==1:
+            number = thread['cards'].index(card_id)+1
+            return number if number<=9 else None
+    return None
+
+
 def shared_chat_descriptor(root, card_id, channel_id):
     database = Path(root)/'home/.local/share/cagents/workspace-model.sqlite3'
     try:
@@ -1916,16 +1932,25 @@ class Rehearsal:
     def focus_seeded_card(self, slot, window, title, card_id, channel_id):
         self.call('wm','action','focus-window','--id',window['id'])
         # The published app debounces navigation saves for one second.
-        for persistence_wait in (3,3,15):
+        for attempt,persistence_wait in enumerate((3,3,15)):
             observation = self.observe_focused_window(window)
             if observation is None:
                 raise RuntimeError(f'channel navigation selected the wrong window for {slot}')
-            reference = sidebar_channel_ref(observation,title)
-            code, output = self.call('drive','click','--stale-ok',reference,'--settle','0',timeout=30,check=False)
-            if code:
-                if 'no such reference' in output:
-                    continue
-                raise RuntimeError(f'channel click for {slot} failed: {output[-1500:]}')
+            # A channel click can retain the terminal this test focused.
+            # Once the correct channel is showing, use its exact pane order.
+            try:
+                pane = pane_number_in_channel(self.root,slot,card_id,channel_id) if attempt else None
+            except (sqlite3.Error, OSError):
+                pane = None
+            if pane is not None:
+                self.call('drive','key',f'alt+{pane}')
+            else:
+                reference = sidebar_channel_ref(observation,title)
+                code, output = self.call('drive','click','--stale-ok',reference,'--settle','0',timeout=30,check=False)
+                if code:
+                    if 'no such reference' in output:
+                        continue
+                    raise RuntimeError(f'channel click for {slot} failed: {output[-1500:]}')
             self.park_pointer()
             # A row can move between OCR and the click. Give persistence time
             # to record the selected card before locating the row again.
