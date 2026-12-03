@@ -154,8 +154,9 @@ Automatic keeps using the current account until the provider reports that its
 allowance is exhausted or its login needs attention, then chooses an account
 with a recent successful quota report. Unknown, stale, reset, conflicting and
 archived accounts are excluded. Of eligible accounts, it chooses the largest
-reported remaining allowance, breaking ties consistently. New native chats,
-shell terminals and unpinned CLI agent launches use the same policy.
+reported remaining allowance, breaking ties consistently. New native chats
+and unpinned CLI agent launches use this policy. Shell terminals apply it
+to Claude and Codex, whose homes are environment variables.
 
 Selecting an account in a chat pins that conversation, even if it was already
 using that account. Selecting a provider default or a project account pins
@@ -163,8 +164,8 @@ new work in that scope. Choose **Automatic** in Settings → Accounts to restore
 automatic provider routing; clear a project choice to inherit it. Existing
 saved conversations retain their previous account.
 
-For an automatic native chat, the next unsent message can switch accounts
-between turns. The daemon fences the exact idle actor, transfers only that
+For an automatic Claude or Codex chat, the next unsent message can switch
+accounts between turns. The daemon fences the exact idle actor, transfers only that
 conversation's transcript to the alternate home, and requires the provider
 to confirm the same conversation before saving the change and sending the
 untouched message. Busy conversations, queued work, approvals and other live
@@ -236,7 +237,8 @@ Claude and Codex, which keep their logins in files, kept working.
 
 Cagents sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` on every Antigravity process it
 starts, and Antigravity then keeps its sign-in in
-`~/.gemini/antigravity-cli/antigravity-oauth-token` instead. Every path sets it:
+`antigravity-cli/antigravity-oauth-token` within the selected Antigravity home.
+The system home is `~/.gemini`. Every path sets the variable:
 
 - new conversations and agents
 - conversations resumed or restored after a daemon upgrade, including recipes
@@ -280,6 +282,62 @@ This applies on macOS too, where a headless or SSH-only Mac leaves the login
 Keychain locked in the same way. A conversation or terminal whose Antigravity
 was already running when the daemon was upgraded keeps the environment it
 started with until its Antigravity starts again.
+
+### Separate Antigravity homes
+
+Use Antigravity 1.5.22 or later for a separate sign-in. A managed account gets
+a private directory under `accounts/agy/<id>` in the data directory on the
+device that runs the agent. To use an existing
+directory, run `cagents account link agy /absolute/antigravity-home`. For a
+remote device, add `--device NAME` and give the path on that device. Point
+to the directory that contains `antigravity-cli/`. The system home
+`~/.gemini` already has an account row.
+
+In the Accounts pane, **Add account** offers Antigravity, a new sign-in or an
+existing home, as it does for Claude and Codex, and an account's menu offers
+**Forget account**. Both a new sign-in and an existing home require agy
+1.5.22 or later on the device that owns the home. Unnamed accounts are numbered
+in the order they were added. You can rename them to tell them apart.
+Antigravity reports no address, so cagents cannot tell when two homes use the
+same Google account.
+
+Cagents passes the selected directory to `agy` as `--gemini_dir` for chats,
+sign-in terminals, account checks and usage. Google sign-in uses the same
+paste-code flow locally and over SSH. A shell where you run `agy` on its own
+uses the system sign-in. Antigravity's XDG configuration, including plugin
+secrets under `~/.config/antigravity` by default, is shared across its homes.
+
+A project account choice applies to new Antigravity chats. To set the device's
+default, run `cagents account default agy agy/ACCOUNT-ID`. Saved chats retain
+the home they started with. A saved launch without an account home uses the
+system sign-in. When Automatic finds another available account for a saved
+chat, Send keeps the unsent message in place and offers to copy it into a
+new chat on that account.
+
+Use `cagents account remove agy/ACCOUNT-ID --yes` to forget a linked or managed
+Antigravity account and keep its files. To resume the saved chat, relink the
+original home shown in the chat, then retry. The conversation history stays
+in its original home.
+
+The registry uses a newer format while it contains separate Antigravity
+accounts or pending sign-ins. Use this version of cagents to change those
+registrations or start managed accounts while that format is in use.
+
+### Telemetry and interaction data
+
+Cagents starts Antigravity chats with `agy acp --disable-telemetry`. Google
+documents this flag as disabling telemetry for that ACP server.
+[Antigravity ACP reference](https://antigravity.google/docs/ide/extensions/acp/)
+
+Antigravity saves **Enable Telemetry** with the signed-in Google account. For
+a separate home, open `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --gemini_dir "/absolute/antigravity-home"`
+and confirm the account. Open `/config` and turn off **Enable Telemetry** to opt
+out of Google's use of interactions to evaluate, develop and improve its products and machine
+learning technologies. Google continues to use data to provide the service,
+process feedback and keep Antigravity safe. Business accounts have the toggle
+off. Cagents does not set the account preference during account creation.
+[Antigravity CLI settings reference](https://antigravity.google/docs/cli-reference)
+[Google Antigravity terms, section 5](https://antigravity.google/terms)
 
 ### Security
 
@@ -341,7 +399,7 @@ account was removed and offers another account instead.
 
 ## Registering an existing account home from the CLI
 
-Link one existing Claude or Codex home on the selected device:
+Link an existing Claude, Codex, or Antigravity home on the selected device.
 
 ```sh
 cagents --device local account link codex '/absolute/path/to/selected-codex-home'

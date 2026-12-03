@@ -1,6 +1,7 @@
 //! First-send ownership belongs to a pane, not its speculative conversation ID.
 use super::*;
 use crate::{
+    host::model::{EditError, Registry},
     model::{CardId, CardKind},
     terminal_ipc::PaneChatStart,
     workspace_model::{
@@ -139,6 +140,49 @@ pub(super) fn validate_known_allocation(
         .map_err(unavailable)?
     {
         return Err(error(REPLACED));
+    }
+    Ok(())
+}
+
+/// A resume reserves its new allocation before the window can save it. The
+/// removal transaction holds HostState through commit, so a claimed successor
+/// keeps the predecessor pane it still depends on.
+pub(in crate::host) fn guard_predecessor_removal(
+    db: &rusqlite::Connection,
+    state: &HostState,
+    before: &Pane,
+) -> Result<(), EditError> {
+    let CardKind::Chat(source) = &before.kind else {
+        return Ok(());
+    };
+    // An ended Claude actor can name its conversation in the retirement
+    // receipt after the last pane descriptor was saved.
+    let unnamed_claude = source.has_unnamed_retained_claude_actor();
+    let possible_successor = |session: &Session| {
+        session.id != source.id
+            && (same_conversation(&source.launch, &session.launch)
+                || (unnamed_claude && session.launch.provider == Provider::Claude))
+    };
+    let starting = state
+        .chat_spawning
+        .values()
+        .chain(
+            state
+                .native_actor_startups
+                .values()
+                .map(|startup| &startup.requested),
+        )
+        .filter(|session| possible_successor(session));
+    let resident = state
+        .chats
+        .values()
+        .filter(|record| possible_successor(&record.session) && record.handle.owns_work())
+        .map(|record| &record.session);
+    for successor in starting.chain(resident) {
+        let placement = Registry::chat_placement_in(db, successor.id)?;
+        if placement.predecessor && placement.panes.contains(&before.id) {
+            return Err(EditError::RemovalConflict);
+        }
     }
     Ok(())
 }
@@ -1388,6 +1432,129 @@ for line in sys.stdin:
             },
         )
         .unwrap();
+    }
+
+    fn remove_saved_pane(
+        fixture: &Fixture,
+        model: &crate::workspace_model::WorkspaceModel,
+    ) -> ModelEdit {
+        let view = &model.views[0];
+        ModelEdit::ChangeView {
+            scope: fixture.scope.clone(),
+            expected_revision: view.revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::RemoveSource {
+                registry: model.identity,
+                repository: fixture._directory.path().into(),
+                before: view.panes[0].clone(),
+                terminal: None,
+                capture: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_close_of_the_stopped_source_keeps_its_starting_successor_in_the_pane() {
+        let fixture = Fixture::new();
+        let stopped = stopped_omp_pane(&fixture);
+        let model = fixture.model();
+        let close = remove_saved_pane(&fixture, &model);
+
+        let ServerResponse::ChatResumePrepared { session } = super::super::process(
+            &fixture.host,
+            2,
+            ClientRequest::ChatPrepareResume { source: stopped },
+        )
+        .unwrap() else {
+            panic!("expected a prepared successor");
+        };
+        let admission = capacity::Reservation::new(&fixture.host, &session)
+            .unwrap()
+            .unwrap();
+        validate_known_allocation(&fixture.host, &session).unwrap();
+
+        let conflict = crate::host::workspace::edit(&fixture.host, 1, close.clone()).unwrap_err();
+        assert_eq!(conflict.message, Registry::VIEW_REMOVAL_CONFLICT);
+        assert_eq!(fixture.model(), model);
+
+        drop(admission);
+        let resumed = start_omp_fixture(&fixture.host, session.clone()).unwrap();
+        let launched = omp_fixture_launched(&fixture, &resumed);
+        let close_while_resident = crate::host::workspace::edit(&fixture.host, 1, close.clone());
+        close_omp_fixture(&fixture.host, &resumed);
+        assert!(launched);
+        assert_eq!(
+            close_while_resident.unwrap_err().message,
+            Registry::VIEW_REMOVAL_CONFLICT
+        );
+        assert_eq!(fixture.model(), model);
+
+        // A matching launch without a proved link to this pane cannot hold it.
+        let unrelated = Session {
+            id: TerminalId::new(),
+            ..session
+        };
+        let _unrelated_admission = capacity::Reservation::new(&fixture.host, &unrelated)
+            .unwrap()
+            .unwrap();
+        crate::host::workspace::edit(&fixture.host, 1, close).unwrap();
+        assert!(fixture.model().views[0].panes.is_empty());
+    }
+
+    #[test]
+    fn a_close_of_an_unnamed_claude_source_keeps_its_starting_successor_in_the_pane() {
+        let fixture = Fixture::new();
+        let mut source = fixture.candidate();
+        source.launch.provider = Provider::Claude;
+        source.launch.recipe.program = fixture
+            ._directory
+            .path()
+            .join("claude")
+            .display()
+            .to_string();
+        source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        let mut proof = fixture.host.lock().unwrap().proof().clone();
+        proof.boot_id = BootId::new("previous-boot");
+        source.proof = Some(proof);
+        assert!(source.has_unnamed_retained_claude_actor());
+
+        let from_saved_view = update(&fixture, &fixture.request.source, &source);
+        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+        assert!(
+            writer
+                .lock()
+                .unwrap()
+                .apply(&from_saved_view)
+                .unwrap()
+                .changed
+        );
+        let model = fixture.model();
+        let close = remove_saved_pane(&fixture, &model);
+
+        // Model the two results of a prepared resume after inspecting the
+        // source's retirement, which may have learned its conversation ID.
+        for conversation in [Some(uuid::Uuid::new_v4().to_string()), None] {
+            let mut successor = source.clone();
+            successor.id = TerminalId::new();
+            successor.proof = None;
+            successor.native_continuity = chat::NativeContinuity::ReconnectOnly;
+            successor.launch.session_id = conversation;
+            assert!(chat::is_retained_resume_successor(&source, &successor));
+            drop(
+                writer
+                    .lock()
+                    .unwrap()
+                    .succeed(successor.id, source.id, None, |_| false)
+                    .unwrap(),
+            );
+            let _admission = capacity::Reservation::new(&fixture.host, &successor)
+                .unwrap()
+                .unwrap();
+            let conflict =
+                crate::host::workspace::edit(&fixture.host, 1, close.clone()).unwrap_err();
+            assert_eq!(conflict.message, Registry::VIEW_REMOVAL_CONFLICT);
+            assert_eq!(fixture.model(), model);
+        }
     }
 
     #[test]

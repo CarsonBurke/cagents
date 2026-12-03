@@ -1907,13 +1907,19 @@ fn assemble(
             });
             let (pull_request, detail, observed_at_unix_ms) = match known {
                 // The board's listing is as old as its last sync, which a
-                // later pass does not change.
+                // later pass does not change; one looked up by its branch is
+                // as old as that lookup, which later syncs reuse.
                 Some(Newest::Listed(found)) => (
                     project
                         .and_then(|project| project.snapshot.as_deref())
                         .map(|snapshot| snapshot.to_work(found, false)),
                     Detail::of(found),
-                    project.and_then(|project| project.synced_at_unix_ms),
+                    project.and_then(|project| match project.snapshot.as_deref() {
+                        Some(snapshot) if snapshot.is_other(found) => {
+                            snapshot.read_of(found).map(|read| read.at_unix_ms)
+                        }
+                        _ => project.synced_at_unix_ms,
+                    }),
                 ),
                 Some(Newest::Observed(observation, found)) => (
                     Some(found.clone()),

@@ -433,12 +433,16 @@ pub(super) fn perform(
     if let Some(expected) = window_owner_bin {
         verify_installed_window_owner(&layout, expected, &guard.verified_windows()?)?;
     }
+    #[cfg(target_os = "linux")]
+    guard.capture_window_displays()?;
     let native_startup_verified = windows::verify_candidate(
         state,
         job,
         guard.has_running_windows()?,
         &cancellation,
         || before.open_ui(root),
+        #[cfg(target_os = "linux")]
+        guard.window_displays(),
     )?;
     set_phase(
         state,
@@ -456,6 +460,8 @@ pub(super) fn perform(
             job,
             prepared_slots,
             recovery.retained_source(confirmed.replaces_daemon),
+            #[cfg(target_os = "linux")]
+            guard.window_displays().cloned(),
         )?;
     }
     {
@@ -745,14 +751,29 @@ pub(super) fn perform(
                 && let Err(error) = result
             {
                 #[cfg(target_os = "macos")]
-                guard.defer_reopening_to_recovery();
-                #[cfg(target_os = "linux")]
-                guard.set_fallback_executable(root.join("bin/cagents-ui"));
-                guard.set_recovery_restore_only();
-                if selection.previous_link.is_some() {
-                    guard.leave_launch_fence_with_successor();
+                {
+                    guard.defer_reopening_to_recovery();
+                    guard.set_recovery_restore_only();
+                    if selection.previous_link.is_some() {
+                        guard.leave_launch_fence_with_successor();
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+                #[cfg(target_os = "linux")]
+                {
+                    let pid = candidate.pid();
+                    drop(standby);
+                    survivors.finish_failed_window_handoff(handoff);
+                    return windows::reopen_failed_successor(
+                        state,
+                        job,
+                        root,
+                        recovery.census.as_ref(),
+                        guard,
+                        error,
+                        Some(pid),
+                    );
+                }
             }
         }
     }
@@ -846,16 +867,47 @@ pub(super) fn perform(
         survivors,
         &guard,
     );
-    recovery_result?;
+    #[cfg(target_os = "linux")]
+    let recovery_result = match recovery_result {
+        Err(error)
+            if windows::successor_may_hold_launch_fence(
+                &layout.prefix,
+                root,
+                startup_owned && (recovery.shutdown_requested || confirmed.daemon.is_none()),
+                crate::daemon::running_executable()
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            ) =>
+        {
+            survivors.finish_failed_window_handoff(handoff);
+            return windows::reopen_failed_successor(
+                state,
+                job,
+                root,
+                recovery.census.as_ref(),
+                guard,
+                error,
+                None,
+            );
+        }
+        result => result,
+    };
+    let recording_error = recording_error_before_reopen(recovery_result)?;
     let reopened = guard
         .relaunch_closed_windows(&reopen.join("bin/cagents-ui"))
         .map_err(UpdateError::from);
-    let handoff_kind = verify_reopened_service(
-        &recovery,
-        state,
-        job,
-        result.is_ok().then_some(survivors),
-        reopened.is_ok(),
+    let handoff_kind = recording_error.map_or_else(
+        || {
+            verify_reopened_service(
+                &recovery,
+                state,
+                job,
+                result.is_ok().then_some(survivors),
+                reopened.is_ok(),
+            )
+        },
+        Err,
     );
     finish_reopening_windows(state, job, result, handoff_kind, reopened)
 }
@@ -1479,9 +1531,37 @@ fn confirm_daemon_ready_at(
     retained: Option<&crate::model::HostSessionProof>,
     deadline: Instant,
 ) -> Result<crate::model::HostSessionProof, UpdateError> {
+    let (proof, state) = confirm_daemon_startup_at(socket, expected, pid, retained, deadline)?;
+    if let crate::terminal_ipc::StartupState::Retained { detail } = state {
+        return Err(retained_startup_error(&detail));
+    }
+    Ok(proof)
+}
+
+pub(super) fn retained_startup_error(detail: &str) -> UpdateError {
+    invalid(format!(
+        "The update could not restore all panes: {detail}. {STARTUP_GUIDANCE}"
+    ))
+}
+
+const STARTUP_GUIDANCE: &str =
+    "Existing work and recovery records were kept. Check cagents daemon status before retrying";
+
+fn confirm_daemon_startup_at(
+    socket: &Path,
+    expected: &Path,
+    pid: Option<u32>,
+    retained: Option<&crate::model::HostSessionProof>,
+    deadline: Instant,
+) -> Result<
+    (
+        crate::model::HostSessionProof,
+        crate::terminal_ipc::StartupState,
+    ),
+    UpdateError,
+> {
     use crate::{control::ControlClient, terminal_ipc::StartupState};
-    let guidance =
-        "Existing work and recovery records were kept. Check cagents daemon status before retrying";
+    let guidance = STARTUP_GUIDANCE;
     let communication = |error: &dyn std::fmt::Display| {
         invalid(format!(
             "Could not confirm restored panes: {error}. {guidance}"
@@ -1541,11 +1621,8 @@ fn confirm_daemon_ready_at(
             .map_err(|error| failed(&error, restoring))?;
         ownership(client.proof()).map_err(|error: UpdateError| communication(&error))?;
         match state {
-            StartupState::Ready => return Ok(client.proof().clone()),
-            StartupState::Retained { detail } => {
-                return Err(invalid(format!(
-                    "The update could not restore all panes: {detail}. {guidance}"
-                )));
+            StartupState::Ready | StartupState::Retained { .. } => {
+                return Ok((client.proof().clone(), state));
             }
             StartupState::Restoring { .. } => {
                 restoring = true;
@@ -1554,6 +1631,22 @@ fn confirm_daemon_ready_at(
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn confirm_successor_startup(
+    expected: &Path,
+    pid: u32,
+    timeout: Duration,
+) -> Result<
+    (
+        crate::model::HostSessionProof,
+        crate::terminal_ipc::StartupState,
+    ),
+    UpdateError,
+> {
+    let socket = crate::terminal_ipc::daemon_socket_path()?;
+    confirm_daemon_startup_at(&socket, expected, Some(pid), None, Instant::now() + timeout)
 }
 
 /// A compatible protocol is not proof that the daemon already runs the

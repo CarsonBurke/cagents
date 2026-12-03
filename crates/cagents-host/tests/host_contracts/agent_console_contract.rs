@@ -465,15 +465,255 @@ impl ChatWire {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn daemon_routes_antigravity_agent_models_to_their_available_pool() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_claude();
+    let system = fixture.install_antigravity();
+    fs::write(system.join("quota-third-party-exhausted"), "").unwrap();
+    let alternate_home = fixture.root.path().join("alternate-antigravity");
+    let alternate_marks = alternate_home.join("fixture");
+    fs::create_dir_all(&alternate_marks).unwrap();
+    fs::write(alternate_marks.join("quota-gemini-exhausted"), "").unwrap();
+    for home in [
+        fixture.root.path().join("home/.gemini"),
+        alternate_home.clone(),
+    ] {
+        let token = cagents::agent::antigravity::oauth_token(&home);
+        fs::create_dir_all(token.parent().unwrap()).unwrap();
+        fs::write(&token, "{}").unwrap();
+        fs::set_permissions(token, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let registered = fixture.cli(&["account", "link", "agy", alternate_home.to_str().unwrap()]);
+    let alternate = registered["account"].as_str().unwrap();
+    for account in ["agy/system", alternate] {
+        let report = fixture.cli(&["account", "info", "--account", account, "--refresh"]);
+        assert!(
+            report["accounts"][0]["remaining"]
+                .as_array()
+                .is_some_and(|windows| !windows.is_empty()),
+            "{report}"
+        );
+    }
+
+    let project = fixture.root.path().join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    for (model, account, expected) in [
+        ("gpt-oss-120b-medium", None, alternate),
+        ("gemini-4-neon", None, "agy/system"),
+        ("gpt-oss-120b-medium", Some("agy/system"), "agy/system"),
+    ] {
+        let mut args = vec![
+            "agent",
+            "spawn",
+            "--provider",
+            "agy",
+            "--repository",
+            project,
+            "--model",
+            model,
+            "--wait",
+            "--timeout",
+            "15",
+        ];
+        if let Some(account) = account {
+            args.extend(["--account", account]);
+        }
+        args.push("Explain the fixture project's purpose.");
+        let result = fixture.cli(&args);
+        assert_eq!(result["run"]["state"], "Succeeded", "{result}");
+        assert_eq!(result["agent"]["spec"]["account"], expected, "{result}");
+        let session = &result["agent"]["session"];
+        let arguments = session["Chat"]["launch"]["recipe"]
+            .get("arguments")
+            .or_else(|| session["Terminal"]["launch"].get("arguments"))
+            .unwrap_or_else(|| panic!("no launch arguments: {session}"));
+        let arguments: Vec<String> = serde_json::from_value(arguments.clone()).unwrap();
+        assert_eq!(
+            cagents::agent::antigravity::selected_home(&arguments),
+            Ok((expected == alternate).then_some(alternate_home.as_path())),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn antigravity_managed_signup_and_removal_keep_the_login_in_its_home() {
+    use cagents::{
+        account::remote::{Created, Operation as Lifecycle, Settled},
+        agent::Provider,
+        device_service::{Operation, Reply},
+        model::{TerminalContinuity, TerminalId, TerminalSession},
+        terminal::ipc::TerminalSpawnOptions,
+    };
+
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_claude();
+    let system = fixture.install_antigravity();
+    fs::write(system.join("signed-out"), "").unwrap();
+    let status = fixture.cli(&["daemon", "status"]);
+    let socket = Path::new(status["socket"].as_str().unwrap());
+    let mut wire = ChatWire::connect(socket);
+    let lifecycle = |wire: &mut ChatWire, operation: Lifecycle| {
+        let response = wire.request(ClientRequest::DeviceOperation {
+            operation: Operation::AccountLifecycle { operation },
+        });
+        let ServerResponse::DeviceOperation {
+            reply: Reply::AccountLifecycle(value),
+        } = response
+        else {
+            panic!("unexpected lifecycle response: {response:?}");
+        };
+        value
+    };
+    let provider = Provider::Antigravity;
+    let created: Created = serde_json::from_value(lifecycle(
+        &mut wire,
+        Lifecycle::Create {
+            provider,
+            copy_codex_config: false,
+        },
+    ))
+    .unwrap();
+    let launch = created.recipe;
+    assert_eq!(
+        cagents::agent::antigravity::selected_home(&launch.arguments),
+        Ok(Some(created.home.as_path())),
+    );
+    let terminal_id = TerminalId::new();
+    let response = wire.request(ClientRequest::Spawn {
+        session: TerminalSession {
+            id: terminal_id,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: launch.clone(),
+                last_exit: None,
+            },
+            launch,
+        },
+        options: TerminalSpawnOptions::default(),
+    });
+    assert!(
+        matches!(response, ServerResponse::Spawned { .. }),
+        "{response:?}"
+    );
+
+    let token = cagents::agent::antigravity::oauth_token(&created.home);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !token.is_file() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(token.is_file(), "the scoped sign-in never finished");
+    assert!(
+        !cagents::agent::antigravity::oauth_token(&fixture.root.path().join("home/.gemini"))
+            .exists()
+    );
+    wire.request(ClientRequest::ShutdownTerminal { terminal_id });
+
+    let settled: Settled = serde_json::from_value(lifecycle(
+        &mut wire,
+        Lifecycle::Register {
+            provider,
+            key: created.key,
+        },
+    ))
+    .unwrap();
+    assert!(matches!(settled, Settled::Registered { .. }), "{settled:?}");
+    let id = format!("agy/{}", created.key);
+    fixture.cli(&["account", "remove", &id, "--yes"]);
+    assert!(token.is_file());
+    assert!(
+        created
+            .home
+            .parent()
+            .unwrap()
+            .join(format!(".released-{}", created.key))
+            .is_file()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn antigravity_link_checks_the_device_version_before_saving() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_claude();
+    let version = fixture.install_antigravity().join("version");
+    let home = fixture.root.path().join("existing-agy-home");
+    fs::create_dir(&home).unwrap();
+    let link = ["account", "link", "agy", home.to_str().unwrap()];
+    let list = || fixture.cli(&["account", "list", "--provider", "agy"])["accounts"].clone();
+    let before = list();
+
+    fs::write(&version, "1.5.21\n").unwrap();
+    let refused = fixture.output(&link);
+    assert!(!refused.status.success(), "{refused:?}");
+    let response: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert!(
+        response["error"]["message"].as_str().is_some_and(
+            |message| message.contains(cagents::agent::antigravity::ACCOUNT_HOME_UNSUPPORTED)
+        ),
+        "{response}"
+    );
+    assert_eq!(list(), before);
+
+    fs::write(&version, "1.5.22\n").unwrap();
+    let linked = fixture.cli(&link);
+    assert!(
+        list()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == linked["account"])
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn antigravity_agent_reopens_its_exact_conversation_after_a_daemon_crash() {
+    antigravity_reopens_after_crash(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn antigravity_agent_reopens_in_its_linked_account_after_a_daemon_crash() {
+    antigravity_reopens_after_crash(true);
+}
+
+#[cfg(target_os = "linux")]
+fn antigravity_reopens_after_crash(linked: bool) {
     if retained_fixture::run_isolated() {
         return;
     }
     let mut fixture = Fixture::with_claude();
-    let provider = fixture.install_antigravity();
+    let system = fixture.install_antigravity();
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
     fixture.cli(&["project", "open", project]);
+    let selected = fixture.root.path().join("agy linked");
+    let account = if linked {
+        let token = cagents::agent::antigravity::oauth_token(&selected);
+        fs::create_dir_all(token.parent().unwrap()).unwrap();
+        fs::write(&token, "{}").unwrap();
+        let result = fixture.cli(&["account", "link", "agy", selected.to_str().unwrap()]);
+        let key = result["account"].as_str().unwrap();
+        // If any launch discards the explicit home, the fake system login
+        // refuses it, including after the daemon process changes.
+        fs::write(system.join("signed-out"), "").unwrap();
+        fixture.cli(&["account", "default", "agy", key]);
+        Some(key.to_owned())
+    } else {
+        None
+    };
     let accepted = fixture.cli(&[
         "agent",
         "spawn",
@@ -504,6 +744,14 @@ fn antigravity_agent_reopens_its_exact_conversation_after_a_daemon_crash() {
         sessions.pop().unwrap()
     };
     let original = session(socket);
+    assert_eq!(
+        cagents::agent::antigravity::selected_home(&original.launch.recipe.arguments).unwrap(),
+        linked.then_some(selected.as_path()),
+    );
+    if let Some(account) = account {
+        let status = fixture.cli(&["account", "info", "--account", &account, "--refresh"]);
+        assert!(status.to_string().contains("Gemini Models"), "{status}");
+    }
     let thread = original.launch.session_id.as_ref().unwrap();
     let id = original.id.to_string();
 
@@ -534,6 +782,11 @@ fn antigravity_agent_reopens_its_exact_conversation_after_a_daemon_crash() {
     assert_eq!(sent["run"]["state"], "Succeeded", "{sent}");
     fixture.cli(&["agent", "close", agent]);
 
+    let provider = if linked {
+        selected.join("fixture")
+    } else {
+        system
+    };
     let log = fs::read_to_string(provider.join("frames.log")).unwrap();
     let relevant: Vec<Value> = log
         .lines()

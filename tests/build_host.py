@@ -162,6 +162,11 @@ class BuildHostFixture(unittest.TestCase):
                 self.fail(f"timed out waiting for {label}")
             time.sleep(0.01)
 
+    def assert_waiting_for_share(self, build):
+        ready, _, _ = select.select([build.stderr], [], [], HANG_GUARD)
+        self.assertTrue(ready, "timed out waiting for the build to queue")
+        self.assertIn(f"waiting for 1 of the {self.slots} build memory shares", build.stderr.readline())
+
     def start(self, kind, *arguments, env=None):
         return self.scope.popen([str(self.build_host), kind, *arguments], env=env or self.env,
                                 cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -379,19 +384,18 @@ class ReadOnlyLocks(BuildHostFixture):
         self.assertEqual(status, 0, stderr)
         self.hold_read_only(self.share(1))
         waiting = self.held_build("waiting", 1)
-        time.sleep(0.4)
+        self.assert_waiting_for_share(waiting)
         self.assertFalse(self.started("waiting"), "both shares were held read-only")
         self.holders.pop().close()
         self.wait_for(lambda: self.started("waiting"), "the build after its share freed")
         status, _stdout, stderr = self.finish(waiting, "waiting")
         self.assertEqual(status, 0, stderr)
-        self.assertIn("waiting for 1 of the 2 build memory shares", stderr)
 
     def test_a_share_whose_lock_cannot_be_created_is_passed_over(self):
         self.read_only(self.share(0), f"{self.lock}.queue")
         self.hold_read_only(self.share(0))
         build = self.held_build("build", 1)
-        time.sleep(0.4)
+        self.assert_waiting_for_share(build)
         self.assertFalse(self.started("build"), "the share that exists was held")
         self.holders.pop().close()
         self.wait_for(lambda: self.started("build"), "the build after its share freed")
@@ -805,12 +809,9 @@ class Probing(BuildHostFixture):
         self.others = [self.hold(self.share(index)) for index in range(self.slots)]
 
     def queued(self, build):
-        """Waits until `build` is in the queue for shares and has stayed
-        there, past the moment a probe would have run."""
-        queue = f"{self.lock}.queue"
-        self.wait_for(lambda: self.is_locked(queue), "the build to queue")
-        time.sleep(0.5)
-        self.assertTrue(self.is_locked(queue) and build.poll() is None, "the build left the queue")
+        """Waits for the blocking admission after any probe has finished."""
+        self.assert_waiting_for_share(build)
+        self.assertTrue(self.is_locked(f"{self.lock}.queue") and build.poll() is None, "the build left the queue")
 
     def free_shares(self):
         for holder in self.others:
@@ -845,20 +846,19 @@ class Probing(BuildHostFixture):
     def test_a_build_that_compiles_waits_for_its_shares_and_builds_again(self):
         build = self.start("cargo", "--", str(self.cargo), "build",
                            env=self.env | {"FIXTURE_COMPILE": "1", "FIXTURE_SAY": "built"})
-        self.wait_for(lambda: len(self.calls()) == 1, "the probe")
         self.queued(build)
         [probe] = self.calls()
         self.assertIsNotNone(probe["environment"]["CAGENTS_BUILD_PROBE_DIRECTORY"])
-        self.free_shares()
+        # The queued build can acquire only the first share. The fixture still holds the second.
+        self.others[0].close()
         status, stdout, stderr = self.finish(build)
         self.assertEqual(status, 0, stderr)
         [_, admitted] = self.calls()
-        self.assertEqual(admitted["held"], [0])
+        self.assertEqual(admitted["held"], [0, 1])
         self.assertIsNone(admitted["environment"]["CAGENTS_BUILD_PROBE_DIRECTORY"])
         self.assertIsNone(admitted["environment"]["RUSTC_WRAPPER"])
         # Only the admitted build's output shows.
         self.assertEqual(stdout, "out built\n")
-        self.assertIn("waiting for 1 of the 2 build memory shares", stderr)
         self.assertEqual(stderr.count("err built"), 1)
 
     def test_queries_reach_the_compiler_through_the_callers_wrapper(self):
@@ -896,10 +896,11 @@ class Probing(BuildHostFixture):
         build = self.start("cargo", "--", str(self.cargo), "check")
         self.queued(build)
         self.assertEqual(self.calls(), [])
-        self.free_shares()
+        self.others[0].close()
         status, _stdout, stderr = self.finish(build)
         self.assertEqual(status, 0, stderr)
-        self.assertEqual(self.calls()[0]["held"], [0])
+        [admitted] = self.calls()
+        self.assertEqual(admitted["held"], [0, 1])
 
     def test_probing_can_be_turned_off(self):
         build = self.start("cargo", "--", str(self.cargo), "check", env=self.env | {"CAGENTS_BUILD_PROBE": "0"})

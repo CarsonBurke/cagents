@@ -200,6 +200,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatStartSelected { .. }
         | R::ResolveUpgradeChat { .. }
         | R::CompletePendingTerminal { .. }
+        | R::SpawnTerminalRetry { .. }
         | R::RetryPendingTerminalSave { .. }
         | R::PrepareUpgrade { .. }
         | R::ProviderUpdate { .. }
@@ -330,6 +331,9 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::ReadImageAsset { .. }
         | O::StageImagePart(_)
         | O::AccountReset { .. }
+        // The proof checks StartupState and reports that it cannot establish
+        // absence while the daemon's inventory is incomplete.
+        | O::CloseTerminalProof(_)
         // Source control reads and changes the index, as Git's Stage and
         // Commit above do, and removes nothing a recovery holds.
         | O::Repository(_) => Access::Open,
@@ -347,6 +351,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
             | GitOperation::CheckWorktreeRemoval { .. } => Access::Open,
         },
         O::RemoveMergedWorktree { .. }
+        | O::CloseTerminalRetained(_)
         | O::AccountLifecycle { .. }
         | O::AccountsUpdate { .. }
         | O::CloseSessions(_) => Access::Held,

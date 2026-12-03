@@ -17,6 +17,77 @@ fn standing_diagnostics() -> AttachmentState {
     state
 }
 
+#[tokio::test]
+async fn a_reopened_buffer_accepts_only_the_current_documents_reply() {
+    use crate::settings::{LanguageServerLanguage, LanguageServerSettings};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut manager = LspManager::new(vec![LanguageServerSettings {
+        id: "fixture".into(),
+        languages: vec![LanguageServerLanguage {
+            language_id: "rust".into(),
+            extensions: vec!["rs".into()],
+        }],
+        command: vec![root.join("absent-server").to_str().unwrap().into()],
+        root_markers: Vec::new(),
+        initialization_options: None,
+    }]);
+    let events = manager.events();
+    let mut attachment = AttachmentState::default();
+    let path = root.join("main.rs");
+    let text = LspChangeText::from("fn main() {}\n");
+    let open = |id| OpenDocument {
+        id,
+        path: &path,
+        worktree: root,
+        language: LspLanguage {
+            server_id: "fixture".into(),
+            language_id: "rust".into(),
+        },
+        version: 1,
+        text: &text,
+    };
+    let old = LspDocumentId(17);
+    let current = LspDocumentId(18);
+    assert_eq!(
+        attachment.open_document(&mut manager, open(old)),
+        LspStatus::Starting
+    );
+    assert_eq!(manager.document_version(old), Some(1));
+    let discovery = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(discovery, LspEvent::RootDiscovered { doc, .. } if doc == old));
+    assert_eq!(attachment.close_document(&mut manager), Some(old));
+    assert_eq!(manager.document_version(old), None);
+    assert!(route_event(&mut manager, discovery).is_none());
+    assert_eq!(
+        attachment.open_document(&mut manager, open(current)),
+        LspStatus::Starting
+    );
+
+    let at = LspPosition::new(0, 2);
+    let request = LspRequestId(4);
+    attachment.completion_requested(request, at);
+    let reply = |doc| LspEvent::Completion {
+        request,
+        doc,
+        items: Vec::new(),
+    };
+    assert!(
+        attachment
+            .apply_event(&manager, reply(old), || Some(at))
+            .is_none()
+    );
+    assert_eq!(attachment.completion_request(), Some((request, at)));
+    assert!(matches!(
+        attachment.apply_event(&manager, reply(current), || Some(at)),
+        Some(DocumentUpdate::Completions(items)) if items.is_empty()
+    ));
+    assert_eq!(attachment.close_document(&mut manager), Some(current));
+}
+
 /// The two versions are equal only when both are known. An application
 /// that kept a count of its own would satisfy this predicate while the
 /// manager had silently moved on - a restart, a crash-respawn, or a second
@@ -39,7 +110,7 @@ fn stale_diagnostics_do_not_replace_the_standing_set() {
     let mut state = standing_diagnostics();
     for version in [Some(5), Some(3), None] {
         assert!(!state.accept_diagnostics(vec![diagnostic("late")], 4, version));
-        assert_eq!(state.context.diagnostics[0].message, "standing");
+        assert_eq!(state.results.diagnostics[0].message, "standing");
         assert_eq!(state.diagnostics_version, Some(4));
     }
     assert!(state.diagnostics_are_current(Some(4)));
@@ -54,8 +125,8 @@ fn exact_edits_shift_and_redate_current_diagnostics_and_retire_answers() {
     state.completion_requested(LspRequestId(1), at);
     state.hover_requested(LspRequestId(2), at);
     state.navigation_requested(LspRequestId(3));
-    state.context.locations = Some((LocationKind::References, Vec::new()));
-    state.document_changed(
+    state.results.locations = Some((LocationKind::References, Vec::new()));
+    let retired = state.document_changed(
         Some(4),
         Some(5),
         &[LspTextEdit {
@@ -63,15 +134,16 @@ fn exact_edits_shift_and_redate_current_diagnostics_and_retire_answers() {
             new_text: "\n".into(),
         }],
     );
+    assert_eq!(retired, Some(LspRequestId(1)));
     assert_eq!(
-        state.context.diagnostics[0].range.start,
+        state.results.diagnostics[0].range.start,
         LspPosition::new(2, 0)
     );
     assert_eq!(state.diagnostics_version, Some(5));
     assert!(state.completion_request.is_none());
     assert!(state.hover_request.is_none());
     assert!(state.navigation_request.is_none());
-    assert!(state.context.locations.is_none());
+    assert!(state.results.locations.is_none());
 }
 
 #[test]
@@ -84,7 +156,7 @@ fn inexact_edits_and_stale_standing_coordinates_clear_diagnostics() {
     for (previous, edits) in [(Some(4), vec![]), (Some(5), exact.clone()), (None, exact)] {
         let mut state = standing_diagnostics();
         state.document_changed(previous, Some(6), &edits);
-        assert!(state.context.diagnostics.is_empty());
+        assert!(state.results.diagnostics.is_empty());
         assert_eq!(state.diagnostics_version, None);
     }
 }
@@ -94,14 +166,14 @@ fn changed_intent_retires_a_request_even_when_the_caret_returns() {
     let mut state = standing_diagnostics();
     let at = LspPosition::new(0, 0);
     state.completion_requested(LspRequestId(1), at);
-    state.context.locations = Some((LocationKind::References, Vec::new()));
+    state.results.locations = Some((LocationKind::References, Vec::new()));
     assert_eq!(state.reconcile_completion_intent(0), None);
     assert_eq!(state.completion_request, Some((LspRequestId(1), at)));
     assert_eq!(state.reconcile_completion_intent(1), Some(LspRequestId(1)));
     assert_eq!(state.reconcile_completion_intent(2), None);
     assert!(!state.accept_completion(LspRequestId(1), Some(at)));
-    assert!(state.context.locations.is_some());
-    assert_eq!(state.context.diagnostics[0].message, "standing");
+    assert!(state.results.locations.is_some());
+    assert_eq!(state.results.diagnostics[0].message, "standing");
     assert_eq!(state.diagnostics_version, Some(4));
 }
 

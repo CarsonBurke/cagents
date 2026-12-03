@@ -1758,16 +1758,30 @@ fn settle_interrupts(
             // The interrupt observer obtains this final idle capability with
             // the same deadline. An independent observation here could extend
             // the bound or allow Interrupt preparation of newly busy work.
-            let mut current = preview.clone();
-            current.daemon = Some(source.interrupt_impact()?);
+            let observed = source.interrupt_impact()?;
             let mut expected = preview.clone();
             let idle = expected.daemon.as_mut().unwrap();
             idle.policy = impact::Policy::WhenIdle;
             for item in &mut idle.sessions {
                 if interrupted.contains_key(&item.id) {
                     item.disposition = impact::Disposition::Resumes;
+                    // Stopping a turn can publish its conversation title for
+                    // the first time. Keep the saved review label and let the
+                    // ordinary consent check still verify the exact owner.
+                    if item.kind == impact::SessionKind::NativeChat
+                        && expected.labels.names.contains_key(&item.id)
+                        && let Some(now) = observed.sessions.iter().find(|now| {
+                            now.id == item.id
+                                && now.kind == item.kind
+                                && now.disposition == impact::Disposition::Resumes
+                        })
+                    {
+                        item.title.clone_from(&now.title);
+                    }
                 }
             }
+            let mut current = preview.clone();
+            current.daemon = Some(observed);
             confirmation::check_cancelled(state, job)?;
             if !expected.preserves_consent(&current)
                 || current.daemon.as_ref().is_none_or(|daemon| {
@@ -2268,6 +2282,19 @@ impl Survivors {
         if let Some(receipt) = &mut self.receipt {
             receipt.release_daemon_reservation();
         }
+    }
+
+    /// An unsuccessful worker has finished transferring authority and only
+    /// needs to reopen its windows. Close its remaining handoff descriptions
+    /// before waiting on the successor's launch fence.
+    #[cfg(target_os = "linux")]
+    pub(super) fn finish_failed_window_handoff(
+        &mut self,
+        handoff: &mut Option<crate::daemon::lease_handoff::LeaseHandoff>,
+    ) {
+        self.captured_preparation.take();
+        self.receipt.take();
+        handoff.take();
     }
 
     pub(super) fn record_verified_pauses(

@@ -85,7 +85,7 @@ fn moving_an_ancestor_notifies_the_subscriber_of_a_nested_root() {
     let outer = base.join("worktree");
     let deep = outer.join("metadata");
     fs::create_dir_all(&deep).unwrap();
-    let (mut parent, parent_events) = watcher::<PathWatcher>(EventKindMask::CORE);
+    let (mut parent, _) = watcher::<PathWatcher>(EventKindMask::CORE);
     parent.watch(&base, RecursiveMode::NonRecursive).unwrap();
     parent.watch(&outer, RecursiveMode::NonRecursive).unwrap();
     let (send, receive) = mpsc::channel();
@@ -107,11 +107,18 @@ fn moving_an_ancestor_notifies_the_subscriber_of_a_nested_root() {
     assert!(matches!(error.kind, ErrorKind::WatchNotFound));
     assert_eq!(error.paths, [deep.clone()]);
 
-    // The parent and the moved root can both report the departure.
-    // Wait for a later event before asking to watch the restored directory.
-    let barrier = base.join("move-processed");
-    fs::write(&barrier, "").unwrap();
-    created(&parent_events, &barrier);
+    // Notify dispatches callbacks before retiring the departed watches.
+    // Restoring the inode while its old watch is live queues another move.
+    // Query the native event loop after its removal pass before restoring it.
+    let watched = parent
+        .service
+        .native
+        .lock()
+        .unwrap()
+        .watched_paths()
+        .unwrap();
+    assert!(watched.iter().any(|watch| watch.path == base));
+    assert!(watched.iter().all(|watch| !watch.path.starts_with(&outer)));
     fs::rename(moved, outer).unwrap();
     nested.watch(&deep, RecursiveMode::NonRecursive).unwrap();
     let file = deep.join("ref");

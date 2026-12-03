@@ -13,7 +13,7 @@ fn terminal_scrollback_settings_draft_reaches_runtime_as_bytes() {
             panic!("valid MiB setting must persist")
         };
         let draft = SettingsDraft::from_settings(&next);
-        assert_eq!(draft.terminal_scrollback_mib, mib.to_string());
+        assert_eq!(draft.terminal_scrollback_mib(), mib.to_string());
         app.settings = next;
         let config = app.terminal_config(false);
         assert!(!config.initially_visible);
@@ -2553,7 +2553,12 @@ fn invalid_autosaved_draft_survives_dismissal_and_other_valid_edits() {
     let _ = app.update(Message::CommitClose(pane));
     let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
     assert_ne!(app.utility_card(&CardKind::Settings), Some(pane));
-    assert_eq!(app.settings_draft.keyboard_shortcuts.new_terminal, "Ctrl+");
+    assert_eq!(
+        app.settings_draft
+            .shortcut_value(workspace_widget::GlobalShortcut::NewTerminal)
+            .unwrap(),
+        "Ctrl+"
+    );
     assert_eq!(
         settings::load(&path).unwrap().keyboard_shortcuts,
         KeyboardShortcuts::default()
@@ -3602,9 +3607,9 @@ pub(super) fn editing_repository_app() -> (Cagents, CardId) {
     }
     insert_dirty_repository(&mut app, card);
     let state = lsp_state(&mut app, card);
-    state.attachment.document = Some(LspDocumentId(1));
-    state.attachment.context.status = Some(crate::lsp::LspStatus::Ready);
-    assert!(state.attachment.accept_diagnostics(
+    state.context.attachment.document = Some(LspDocumentId(1));
+    state.context.status = Some(crate::lsp::LspStatus::Ready);
+    assert!(state.context.attachment.accept_diagnostics(
         vec![diagnostic("first"), diagnostic("second")],
         0,
         Some(0)
@@ -9253,9 +9258,9 @@ fn editor_language_results_expand_their_section() {
     let doc = LspDocumentId(1);
     let request = crate::lsp::LspRequestId(1);
     app.lsp_documents.insert(doc, card);
-    lsp_state(&mut app, card)
-        .attachment
-        .navigation_requested(request);
+    let attachment = &mut lsp_state(&mut app, card).context.attachment;
+    attachment.document = Some(LspDocumentId(2));
+    attachment.navigation_requested(request);
     app.context_sections.set_open(Section::Locations, false);
     // A response that cannot jump opens the closed inspector from a handler
     // that returns before its message's projection; the inspector still
@@ -9264,12 +9269,17 @@ fn editor_language_results_expand_their_section() {
     app.settle_pane_inspectors();
     assert!(!app.pane_inspectors.is_open(card));
     let (captures, rebinds) = (settings_captures(), source_control_rebinds());
-    let _ = app.update(Message::Lsp(LspEvent::Locations {
+    let answer = LspEvent::Locations {
         doc,
         request,
         kind: crate::lsp::LocationKind::Definition,
         items: Vec::new(),
-    }));
+    };
+    let _ = app.update(Message::Lsp(answer.clone()));
+    assert!(!app.pane_inspectors.is_open(card));
+
+    lsp_state(&mut app, card).context.attachment.document = Some(doc);
+    let _ = app.update(Message::Lsp(answer));
     assert!(app.pane_inspectors.is_open(card));
     assert!(
         app.context_sections.is_open(Section::Locations),
@@ -9281,6 +9291,56 @@ fn editor_language_results_expand_their_section() {
 
 fn lsp_state(app: &mut Cagents, card: CardId) -> &mut LspInspectorState {
     app.lsp_contexts.entry(card).or_default()
+}
+
+#[tokio::test]
+async fn duplicate_editor_can_attach_after_its_language_server_owner_closes() {
+    use crate::settings::{LanguageServerLanguage, LanguageServerSettings};
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = lsp_test_app();
+    app.lsp = LspManager::new(vec![LanguageServerSettings {
+        id: "fixture".into(),
+        languages: vec![LanguageServerLanguage {
+            language_id: "rust".into(),
+            extensions: vec!["rs".into()],
+        }],
+        command: vec![
+            directory
+                .path()
+                .join("absent-server")
+                .to_str()
+                .unwrap()
+                .into(),
+        ],
+        root_markers: Vec::new(),
+        initialization_options: None,
+    }]);
+    let first = repository_card(&mut app, "/repo");
+    let second = repository_card(&mut app, "/repo");
+    for card in [first, second] {
+        let (runtime, _) = RepositoryRuntime::open_fixture(card, "shared.rs", "fn main() {}\n");
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        drop(app.drain_lsp_intents(card));
+    }
+
+    let original = app.lsp_document(first).unwrap();
+    assert_eq!(app.lsp.document_version(original), Some(1));
+    assert!(app.lsp_document(second).is_none());
+    assert!(app.lsp_contexts[&second].blocked_by_other_buffer);
+    assert!(matches!(
+        app.lsp_context(second).unwrap().status,
+        Some(LspStatus::Unavailable { .. })
+    ));
+
+    app.close_lsp_document(first);
+    assert_eq!(app.lsp.document_version(original), None);
+    drop(app.update_lsp(InspectorAction::RestartLanguageServer(second)));
+    let replacement = app.lsp_document(second).unwrap();
+    assert_ne!(replacement, original);
+    assert_eq!(app.lsp.document_version(replacement), Some(1));
+    assert!(!app.lsp_contexts[&second].blocked_by_other_buffer);
+    app.close_lsp_document(second);
 }
 
 fn notice(app: &Cagents) -> Option<&str> {
@@ -9304,7 +9364,7 @@ fn closing_a_card_retires_everything_it_held_at_the_lsp_boundary() {
         .unwrap();
     app.workspace.request_close(card).unwrap();
     let state = lsp_state(&mut app, card);
-    state.attachment.document = Some(LspDocumentId(1));
+    state.context.attachment.document = Some(LspDocumentId(1));
     state.path = Some(PathBuf::from("/repo/a.rs"));
     app.lsp_documents.insert(LspDocumentId(1), card);
     app.lsp_pending_jumps.insert(
@@ -9356,6 +9416,7 @@ fn inexact_editor_changes_invalidate_diagnostics_through_the_real_drain() {
             app.lsp_contexts
                 .get_mut(&card)
                 .unwrap()
+                .context
                 .attachment
                 .accept_diagnostics(
                     vec![diagnostic("standing error")],
@@ -9375,19 +9436,27 @@ fn inexact_editor_changes_invalidate_diagnostics_through_the_real_drain() {
         assert_eq!(app.lsp.document_version(doc), Some(2));
         assert_eq!(
             app.lsp_contexts[&card]
-                .attachment
                 .context
+                .attachment
+                .results
                 .diagnostics
                 .is_empty(),
             !preserves
         );
         assert_eq!(
-            app.lsp_contexts[&card].attachment.diagnostics_version(),
+            app.lsp_contexts[&card]
+                .context
+                .attachment
+                .diagnostics_version(),
             preserves.then_some(2)
         );
         if preserves {
             assert_eq!(
-                app.lsp_contexts[&card].attachment.context.diagnostics[0]
+                app.lsp_contexts[&card]
+                    .context
+                    .attachment
+                    .results
+                    .diagnostics[0]
                     .range
                     .start,
                 LspPosition::new(1, 0)
@@ -9399,8 +9468,9 @@ fn inexact_editor_changes_invalidate_diagnostics_through_the_real_drain() {
         drop(app.update(publish(1)));
         assert_eq!(
             app.lsp_contexts[&card]
-                .attachment
                 .context
+                .attachment
+                .results
                 .diagnostics
                 .is_empty(),
             !preserves
@@ -9409,7 +9479,10 @@ fn inexact_editor_changes_invalidate_diagnostics_through_the_real_drain() {
         let runtime = repository_runtime(&app, card);
         assert!(runtime.diagnostic_navigation_available());
         assert_eq!(
-            app.lsp_contexts[&card].attachment.diagnostics_version(),
+            app.lsp_contexts[&card]
+                .context
+                .attachment
+                .diagnostics_version(),
             Some(2)
         );
     }
@@ -9423,8 +9496,8 @@ fn resource_events_refresh_every_document_even_when_the_routing_document_closed(
         let last = repository_card(&mut app, "/repo");
         for (card, doc) in [(first, LspDocumentId(1)), (last, LspDocumentId(2))] {
             let state = lsp_state(&mut app, card);
-            state.attachment.document = Some(doc);
-            state.attachment.context.status = Some(LspStatus::Ready);
+            state.context.attachment.document = Some(doc);
+            state.context.status = Some(LspStatus::Ready);
             app.lsp_documents.insert(doc, card);
         }
         if close_routing_document {
@@ -9437,12 +9510,12 @@ fn resource_events_refresh_every_document_even_when_the_routing_document_closed(
             doc: LspDocumentId(2),
         })));
         assert_eq!(
-            app.lsp_contexts[&first].attachment.context.status,
+            app.lsp_contexts[&first].context.status,
             Some(app.lsp.status(LspDocumentId(1)))
         );
         if !close_routing_document {
             assert_eq!(
-                app.lsp_contexts[&last].attachment.context.status,
+                app.lsp_contexts[&last].context.status,
                 Some(app.lsp.status(LspDocumentId(2)))
             );
         }
@@ -9455,8 +9528,8 @@ fn resource_updates_clear_refusals_without_a_registered_document() {
     let card = repository_card(&mut app, "/repo");
     let doc = LspDocumentId(1);
     let state = lsp_state(&mut app, card);
-    state.attachment.document = Some(doc);
-    state.attachment.context.status = Some(LspStatus::Unavailable {
+    state.context.attachment.document = Some(doc);
+    state.context.status = Some(LspStatus::Unavailable {
         reason: "admission refused before document registration".into(),
     });
     app.lsp_documents.insert(doc, card);
@@ -9477,7 +9550,7 @@ async fn resource_updates_preserve_cap_refusal_and_retry_after_edit_and_holder_c
     app.settings.lsp_max_sessions = 1;
     app.next_lsp_document = holder.doc.0 + 1;
     let holder_card = repository_card(&mut app, "/holder");
-    lsp_state(&mut app, holder_card).attachment.document = Some(holder.doc);
+    lsp_state(&mut app, holder_card).context.attachment.document = Some(holder.doc);
     app.lsp_documents.insert(holder.doc, holder_card);
     assert!(app.lsp.event_is_current(&holder.ready));
     app.apply_lsp_event(holder.ready.clone());
@@ -9622,9 +9695,10 @@ fn a_jump_into_stale_diagnostics_is_refused() {
     let card = repository_card(&mut app, "/repo");
     // A published list, and a document the manager does not hold, which is
     // exactly the shape the predicate refuses.
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     assert!(
         lsp_state(&mut app, card)
+            .context
             .attachment
             .accept_diagnostics(Vec::new(), 6, Some(6))
     );
@@ -9649,13 +9723,18 @@ fn current_thread_runtime() -> tokio::runtime::Runtime {
 
 /// The completions the inspector shows for `card`.
 fn shown_completions(app: &Cagents, card: CardId) -> &[repository_widget::CompletionTarget] {
-    &app.lsp_contexts[&card].attachment.context.completions
+    &app.lsp_contexts[&card]
+        .context
+        .attachment
+        .results
+        .completions
 }
 
 /// No completion is shown or pending on `card`.
 fn assert_completion_retired(app: &Cagents, card: CardId) {
     assert!(
         app.lsp_contexts[&card]
+            .context
             .attachment
             .completion_request()
             .is_none()
@@ -9685,8 +9764,11 @@ fn publish_test_completions(
     );
     let intent = runtime.editor_completion_intent();
     let state = lsp_state(app, card);
-    assert_eq!(state.attachment.reconcile_completion_intent(intent), None);
-    state.attachment.context.completions = targets.clone();
+    assert_eq!(
+        state.context.attachment.reconcile_completion_intent(intent),
+        None
+    );
+    state.context.attachment.results.completions = targets.clone();
     targets
 }
 
@@ -9726,6 +9808,7 @@ fn request_test_completion(
 ) -> (crate::lsp::LspRequestId, LspPosition) {
     drop(app.request_lsp(card, LspRequestKind::Completion));
     app.lsp_contexts[&card]
+        .context
         .attachment
         .completion_request()
         .unwrap()
@@ -9784,7 +9867,10 @@ fn find_navigation_retires_shown_and_pending_completion_across_caret_round_trip(
         items: vec![completion_item("late")],
     });
     assert_eq!(
-        app.lsp_contexts[&card].attachment.completion_request(),
+        app.lsp_contexts[&card]
+            .context
+            .attachment
+            .completion_request(),
         Some(fresh)
     );
     app.apply_lsp_event(LspEvent::Completion {
@@ -9900,7 +9986,10 @@ fn deferred_find_selection_retires_completion_only_for_accepted_visible_callback
         *foreign_card = CardId::new();
         drop(app.update(Message::Repository(foreign)));
         assert_eq!(
-            app.lsp_contexts[&card].attachment.completion_request(),
+            app.lsp_contexts[&card]
+                .context
+                .attachment
+                .completion_request(),
             Some(pending)
         );
         assert_eq!(shown_completions(&app, card), shown);
@@ -9916,7 +10005,10 @@ fn deferred_find_selection_retires_completion_only_for_accepted_visible_callback
         if hidden {
             assert_eq!(runtime.cursor_position(), Some(pending.1));
             assert_eq!(
-                app.lsp_contexts[&card].attachment.completion_request(),
+                app.lsp_contexts[&card]
+                    .context
+                    .attachment
+                    .completion_request(),
                 Some(pending)
             );
             assert_eq!(shown_completions(&app, card), shown);
@@ -9981,7 +10073,10 @@ fn completion_caret_round_trip_retires_old_answer_and_accepts_a_fresh_request() 
     assert_ne!(pending.0, old);
     app.apply_lsp_event(old_answer());
     assert_eq!(
-        app.lsp_contexts[&card].attachment.completion_request(),
+        app.lsp_contexts[&card]
+            .context
+            .attachment
+            .completion_request(),
         Some(pending)
     );
     app.apply_lsp_event(LspEvent::Completion {
@@ -10010,9 +10105,9 @@ fn no_change_editor_intent_retires_shown_inspector_candidates_and_pending_reques
         let version = app.lsp.document_version(doc);
         let pending = request_test_completion(&mut app, card);
         let state = app.lsp_contexts.get_mut(&card).unwrap();
-        state.attachment.context.locations =
+        state.context.attachment.results.locations =
             Some((crate::lsp::LocationKind::References, Vec::new()));
-        state.attachment.context.diagnostics = vec![diagnostic("standing diagnostic")];
+        state.context.attachment.results.diagnostics = vec![diagnostic("standing diagnostic")];
         drop(
             app.update(Message::Repository(RepositoryAction::EditorAction {
                 card,
@@ -10021,10 +10116,10 @@ fn no_change_editor_intent_retires_shown_inspector_candidates_and_pending_reques
         );
         assert_eq!(app.lsp.document_version(doc), version);
         let state = &app.lsp_contexts[&card];
-        assert!(state.attachment.completion_request().is_none());
-        assert!(state.attachment.context.completions.is_empty());
-        assert!(state.attachment.context.locations.is_some());
-        assert_eq!(state.attachment.context.diagnostics.len(), 1);
+        assert!(state.context.attachment.completion_request().is_none());
+        assert!(state.context.attachment.results.completions.is_empty());
+        assert!(state.context.attachment.results.locations.is_some());
+        assert_eq!(state.context.attachment.results.diagnostics.len(), 1);
         app.apply_lsp_event(LspEvent::Completion {
             request: pending.0,
             doc,
@@ -10053,7 +10148,10 @@ fn scroll_preserves_pending_and_shown_completion_and_inspector_activation() {
     };
     drop(app.update(scroll()));
     assert_eq!(
-        app.lsp_contexts[&card].attachment.completion_request(),
+        app.lsp_contexts[&card]
+            .context
+            .attachment
+            .completion_request(),
         Some(pending)
     );
     app.apply_lsp_event(LspEvent::Completion {
@@ -10112,7 +10210,10 @@ fn rejected_hidden_and_foreign_editor_actions_preserve_completion_intents() {
             })),
         );
         assert_eq!(
-            app.lsp_contexts[&card].attachment.completion_request(),
+            app.lsp_contexts[&card]
+                .context
+                .attachment
+                .completion_request(),
             Some(pending)
         );
         assert_eq!(shown_completions(&app, card), targets);
@@ -10175,7 +10276,11 @@ fn a_completion_index_past_the_end_applies_nothing() {
     let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, "tail\n");
     runtime.set_editor_completions(vec![completion_item("alpha")]);
     let target = runtime.editor_completion_targets(card).remove(0);
-    lsp_state(&mut app, card).attachment.context.completions = vec![target.clone()];
+    lsp_state(&mut app, card)
+        .context
+        .attachment
+        .results
+        .completions = vec![target.clone()];
     drop(app.update_editor_lsp(
         card,
         repository_widget::EditorLspAction::Choose { index: 4, target },
@@ -10254,7 +10359,10 @@ fn diagnostics_land_on_the_card_that_owns_the_document() {
         let doc = app.lsp_document(card).unwrap();
         assert_eq!(app.lsp.document_version(doc), Some(1));
         assert_eq!(app.lsp_documents.get(&doc), Some(&card));
-        assert_eq!(app.lsp_contexts[&card].attachment.document, Some(doc));
+        assert_eq!(
+            app.lsp_contexts[&card].context.attachment.document,
+            Some(doc)
+        );
     }
     let first_doc = app.lsp_document(first).unwrap();
     let second_doc = app.lsp_document(second).unwrap();
@@ -10268,22 +10376,33 @@ fn diagnostics_land_on_the_card_that_owns_the_document() {
     };
     drop(app.update(publish(second_doc, "second diagnostic")));
     assert_eq!(
-        app.lsp_contexts[&second].attachment.context.diagnostics,
+        app.lsp_contexts[&second]
+            .context
+            .attachment
+            .results
+            .diagnostics,
         vec![diagnostic("second diagnostic")]
     );
     assert_eq!(
-        app.lsp_contexts[&second].attachment.diagnostics_version(),
+        app.lsp_contexts[&second]
+            .context
+            .attachment
+            .diagnostics_version(),
         Some(1)
     );
     assert!(
         app.lsp_contexts[&first]
-            .attachment
             .context
+            .attachment
+            .results
             .diagnostics
             .is_empty()
     );
     assert_eq!(
-        app.lsp_contexts[&first].attachment.diagnostics_version(),
+        app.lsp_contexts[&first]
+            .context
+            .attachment
+            .diagnostics_version(),
         None
     );
     for (card, expected) in [(first, false), (second, true)] {
@@ -10293,15 +10412,26 @@ fn diagnostics_land_on_the_card_that_owns_the_document() {
 
     drop(app.update(publish(first_doc, "first diagnostic")));
     assert_eq!(
-        app.lsp_contexts[&first].attachment.context.diagnostics,
+        app.lsp_contexts[&first]
+            .context
+            .attachment
+            .results
+            .diagnostics,
         vec![diagnostic("first diagnostic")]
     );
     assert_eq!(
-        app.lsp_contexts[&first].attachment.diagnostics_version(),
+        app.lsp_contexts[&first]
+            .context
+            .attachment
+            .diagnostics_version(),
         Some(1)
     );
     assert_eq!(
-        app.lsp_contexts[&second].attachment.context.diagnostics,
+        app.lsp_contexts[&second]
+            .context
+            .attachment
+            .results
+            .diagnostics,
         vec![diagnostic("second diagnostic")]
     );
     let runtime = repository_runtime(&app, first);
@@ -10313,19 +10443,27 @@ fn diagnostics_land_on_the_card_that_owns_the_document() {
     drop(app.update(publish(second_doc, "late closed diagnostic")));
     assert!(
         app.lsp_contexts[&second]
-            .attachment
             .context
+            .attachment
+            .results
             .diagnostics
             .is_empty()
     );
     assert_eq!(
-        app.lsp_contexts[&second].attachment.diagnostics_version(),
+        app.lsp_contexts[&second]
+            .context
+            .attachment
+            .diagnostics_version(),
         None
     );
     let runtime = repository_runtime(&app, second);
     assert!(!runtime.diagnostic_navigation_available());
     assert_eq!(
-        app.lsp_contexts[&first].attachment.context.diagnostics,
+        app.lsp_contexts[&first]
+            .context
+            .attachment
+            .results
+            .diagnostics,
         vec![diagnostic("first diagnostic")]
     );
 }
@@ -10341,7 +10479,7 @@ fn diagnostics_for_an_unregistered_document_cannot_install_answers() {
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
     // Deliberately retain the old test's incomplete App-only registration.
     // It is not authority to publish when the manager has no document.
-    lsp_state(&mut app, card).attachment.document = Some(doc);
+    lsp_state(&mut app, card).context.attachment.document = Some(doc);
     app.lsp_documents.insert(doc, card);
     assert_eq!(app.lsp.document_version(doc), None);
     drop(app.update(Message::Lsp(LspEvent::Diagnostics {
@@ -10351,13 +10489,17 @@ fn diagnostics_for_an_unregistered_document_cannot_install_answers() {
     })));
     assert!(
         app.lsp_contexts[&card]
-            .attachment
             .context
+            .attachment
+            .results
             .diagnostics
             .is_empty()
     );
     assert_eq!(
-        app.lsp_contexts[&card].attachment.diagnostics_version(),
+        app.lsp_contexts[&card]
+            .context
+            .attachment
+            .diagnostics_version(),
         None
     );
     let runtime = repository_runtime(&app, card);
@@ -10369,7 +10511,7 @@ fn diagnostics_for_an_unregistered_document_cannot_install_answers() {
 fn an_event_for_a_closed_document_is_dropped() {
     let mut app = lsp_test_app();
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     app.lsp_documents.insert(LspDocumentId(1), card);
 
     app.apply_lsp_event(LspEvent::Diagnostics {
@@ -10380,8 +10522,9 @@ fn an_event_for_a_closed_document_is_dropped() {
 
     assert!(
         app.lsp_contexts[&card]
-            .attachment
             .context
+            .attachment
+            .results
             .diagnostics
             .is_empty()
     );
@@ -10401,10 +10544,11 @@ fn a_desync_drops_the_answers_and_keeps_the_diagnostics() {
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
     app.lsp_documents.insert(LspDocumentId(1), card);
     let state = lsp_state(&mut app, card);
-    state.attachment.document = Some(LspDocumentId(1));
-    state.attachment.context.completions = vec![target.clone()];
-    state.attachment.context.locations = Some((crate::lsp::LocationKind::Definition, Vec::new()));
-    state.attachment.context.diagnostics = vec![diagnostic("undefined name")];
+    state.context.attachment.document = Some(LspDocumentId(1));
+    state.context.attachment.results.completions = vec![target.clone()];
+    state.context.attachment.results.locations =
+        Some((crate::lsp::LocationKind::Definition, Vec::new()));
+    state.context.attachment.results.diagnostics = vec![diagnostic("undefined name")];
 
     app.apply_lsp_event(LspEvent::DocumentDesynced {
         doc: LspDocumentId(1),
@@ -10413,12 +10557,12 @@ fn a_desync_drops_the_answers_and_keeps_the_diagnostics() {
     });
 
     let state = &app.lsp_contexts[&card];
-    assert!(state.attachment.context.completions.is_empty());
-    assert!(state.attachment.context.locations.is_none());
+    assert!(state.context.attachment.results.completions.is_empty());
+    assert!(state.context.attachment.results.locations.is_none());
     // Diagnostics are the server's own standing answer, replaced on its
     // schedule, and are refused by version at the point of use instead.
-    assert_eq!(state.attachment.context.diagnostics.len(), 1);
-    assert!(state.attachment.context.notice.is_some());
+    assert_eq!(state.context.attachment.results.diagnostics.len(), 1);
+    assert!(state.context.notice.is_some());
     let runtime = repository_runtime(&app, card);
     assert!(runtime.editor_completion_targets(card).is_empty());
     choose_completion(&mut app, card, target);
@@ -10441,9 +10585,9 @@ fn dismiss_and_restart_retire_native_completion_answers_with_the_inspector() {
         app.cards
             .insert(card, CardRuntime::Repository(Box::new(runtime)));
         let state = lsp_state(&mut app, card);
-        state.attachment.document = Some(LspDocumentId(1));
-        state.attachment.context.completions = vec![target.clone()];
-        state.attachment.context.diagnostics = vec![diagnostic("standing")];
+        state.context.attachment.document = Some(LspDocumentId(1));
+        state.context.attachment.results.completions = vec![target.clone()];
+        state.context.attachment.results.diagnostics = vec![diagnostic("standing")];
         let action = if restart {
             InspectorAction::RestartLanguageServer(card)
         } else {
@@ -10453,8 +10597,9 @@ fn dismiss_and_restart_retire_native_completion_answers_with_the_inspector() {
         assert!(shown_completions(&app, card).is_empty());
         assert_eq!(
             app.lsp_contexts[&card]
-                .attachment
                 .context
+                .attachment
+                .results
                 .diagnostics
                 .is_empty(),
             restart
@@ -10473,16 +10618,15 @@ fn dismiss_and_restart_retire_native_completion_answers_with_the_inspector() {
 fn language_server_details_unfold_until_restart_dismissal_or_another_file() {
     let mut app = lsp_test_app();
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     app.lsp_documents.insert(LspDocumentId(1), card);
     lsp_state(&mut app, card)
-        .attachment
         .context
         .set_status(LspStatus::Missing {
             server: "typescript-language-server".into(),
             program: "typescript-language-server".into(),
         });
-    let details = |app: &Cagents| app.lsp_contexts[&card].attachment.context.details_open;
+    let details = |app: &Cagents| app.lsp_contexts[&card].context.details_open;
 
     let _ = app.update_lsp(InspectorAction::ToggleLanguageServerDetails(card));
     assert!(details(&app));
@@ -10511,7 +10655,7 @@ fn language_server_details_unfold_until_restart_dismissal_or_another_file() {
 fn a_cancelled_request_is_not_reported() {
     let mut app = lsp_test_app();
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     app.lsp_documents.insert(LspDocumentId(1), card);
 
     app.apply_lsp_event(LspEvent::RequestFailed {
@@ -10519,14 +10663,14 @@ fn a_cancelled_request_is_not_reported() {
         doc: LspDocumentId(1),
         error: LspError::Cancelled,
     });
-    assert!(app.lsp_contexts[&card].attachment.context.notice.is_none());
+    assert!(app.lsp_contexts[&card].context.notice.is_none());
 
     app.apply_lsp_event(LspEvent::RequestFailed {
         request: crate::lsp::LspRequestId(2),
         doc: LspDocumentId(1),
         error: LspError::NoServer,
     });
-    assert!(app.lsp_contexts[&card].attachment.context.notice.is_some());
+    assert!(app.lsp_contexts[&card].context.notice.is_some());
 }
 
 #[tokio::test]
@@ -10536,13 +10680,13 @@ async fn a_queued_ready_cannot_replace_starting_after_restart() {
     app.lsp = manager;
     let card = repository_card(&mut app, "/repo");
     let doc = publisher.doc;
-    lsp_state(&mut app, card).attachment.document = Some(doc);
+    lsp_state(&mut app, card).context.attachment.document = Some(doc);
     app.lsp_documents.insert(doc, card);
     app.lsp.restart(doc);
-    lsp_state(&mut app, card).attachment.context.status = Some(LspStatus::Starting);
+    lsp_state(&mut app, card).context.status = Some(LspStatus::Starting);
     app.apply_lsp_event(publisher.ready.clone());
     assert_eq!(
-        app.lsp_contexts[&card].attachment.context.status,
+        app.lsp_contexts[&card].context.status,
         Some(LspStatus::Starting)
     );
     let events = app.lsp.events();
@@ -10563,7 +10707,7 @@ async fn a_queued_ready_cannot_replace_starting_after_restart() {
         }
     }
     assert_eq!(
-        app.lsp_contexts[&card].attachment.context.status,
+        app.lsp_contexts[&card].context.status,
         Some(LspStatus::Ready)
     );
     app.lsp.begin_shutdown().await;
@@ -10575,7 +10719,7 @@ fn a_current_unbacked_refusal_keeps_its_reason_and_a_closed_one_is_ignored() {
     app.lsp = LspManager::new(AppSettings::default().language_servers);
     let card = repository_card(&mut app, "/repo");
     let doc = LspDocumentId(1);
-    lsp_state(&mut app, card).attachment.document = Some(doc);
+    lsp_state(&mut app, card).context.attachment.document = Some(doc);
     app.lsp_documents.insert(doc, card);
     let language = app.lsp.language_for(Path::new("/repo/a.rs")).unwrap();
     // This real admission refusal has no backing session or snapshot.
@@ -10591,15 +10735,12 @@ fn a_current_unbacked_refusal_keeps_its_reason_and_a_closed_one_is_ignored() {
     assert_eq!(app.lsp.status(doc), LspStatus::Disabled);
     let event = app.lsp.events().try_recv().unwrap();
     app.apply_lsp_event(event.clone());
-    assert_eq!(
-        app.lsp_contexts[&card].attachment.context.status,
-        Some(status)
-    );
+    assert_eq!(app.lsp_contexts[&card].context.status, Some(status));
     app.lsp.close(doc);
-    lsp_state(&mut app, card).attachment.context.status = Some(LspStatus::Starting);
+    lsp_state(&mut app, card).context.status = Some(LspStatus::Starting);
     app.apply_lsp_event(event);
     assert_eq!(
-        app.lsp_contexts[&card].attachment.context.status,
+        app.lsp_contexts[&card].context.status,
         Some(LspStatus::Starting)
     );
 }
@@ -10622,17 +10763,17 @@ async fn progress_occupies_the_notice_slot_until_it_is_done() {
     let mut app = lsp_test_app();
     app.lsp = manager;
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     app.lsp_documents.insert(LspDocumentId(1), card);
 
     app.apply_lsp_event(publisher.publish(indexing(Some(40), false)).await);
     assert_eq!(
-        app.lsp_contexts[&card].attachment.context.notice,
+        app.lsp_contexts[&card].context.notice,
         Some(inspector::LspNotice::Progress("Indexing (40%)".into()))
     );
 
     app.apply_lsp_event(publisher.publish(indexing(Some(100), true)).await);
-    assert!(app.lsp_contexts[&card].attachment.context.notice.is_none());
+    assert!(app.lsp_contexts[&card].context.notice.is_none());
     app.lsp.begin_shutdown().await;
 }
 
@@ -11596,7 +11737,7 @@ async fn progress_does_not_erase_a_failure_the_user_has_not_read() {
     let mut app = lsp_test_app();
     app.lsp = manager;
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     app.lsp_documents.insert(LspDocumentId(1), card);
 
     app.apply_lsp_event(LspEvent::DocumentDesynced {
@@ -11605,7 +11746,6 @@ async fn progress_does_not_erase_a_failure_the_user_has_not_read() {
         error: LspError::NoServer,
     });
     let failure = app.lsp_contexts[&card]
-        .attachment
         .context
         .notice
         .clone()
@@ -11615,7 +11755,7 @@ async fn progress_does_not_erase_a_failure_the_user_has_not_read() {
     for done in [false, true] {
         app.apply_lsp_event(publisher.publish(indexing(None, done)).await);
         assert_eq!(
-            app.lsp_contexts[&card].attachment.context.notice.as_ref(),
+            app.lsp_contexts[&card].context.notice.as_ref(),
             Some(&failure),
             "progress with done={done} replaced the failure"
         );
@@ -11626,7 +11766,7 @@ async fn progress_does_not_erase_a_failure_the_user_has_not_read() {
     let _ = app.update_lsp(InspectorAction::DismissLspResults(card));
     app.apply_lsp_event(publisher.publish(indexing(Some(10), false)).await);
     assert_eq!(
-        app.lsp_contexts[&card].attachment.context.notice,
+        app.lsp_contexts[&card].context.notice,
         Some(inspector::LspNotice::Progress("Indexing (10%)".into()))
     );
     app.lsp.begin_shutdown().await;
@@ -11656,8 +11796,8 @@ fn a_file_with_no_server_reports_disabled_and_clears_a_parked_jump() {
     );
 
     let state = &app.lsp_contexts[&card];
-    assert_eq!(state.attachment.context.status, Some(LspStatus::Disabled));
-    assert!(state.attachment.document.is_none());
+    assert_eq!(state.context.status, Some(LspStatus::Disabled));
+    assert!(state.context.attachment.document.is_none());
     // Recorded even with no server: the file *is* open, and a later jump
     // compares against this path to decide whether it must open anything.
     assert_eq!(
@@ -11673,7 +11813,7 @@ fn a_file_with_no_server_reports_disabled_and_clears_a_parked_jump() {
 fn closing_a_document_retracts_it_from_the_routing_map() {
     let mut app = lsp_test_app();
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     lsp_state(&mut app, card).path = Some(PathBuf::from("/repo/a.rs"));
     app.lsp_documents.insert(LspDocumentId(1), card);
 
@@ -11681,9 +11821,9 @@ fn closing_a_document_retracts_it_from_the_routing_map() {
 
     assert!(app.lsp_documents.is_empty());
     let state = &app.lsp_contexts[&card];
-    assert!(state.attachment.document.is_none());
+    assert!(state.context.attachment.document.is_none());
     assert!(state.path.is_none());
-    assert_eq!(state.attachment.diagnostics_version(), None);
+    assert_eq!(state.context.attachment.diagnostics_version(), None);
 }
 
 /// The shell re-runs one `RedrawRequested` through update and layout while
@@ -11787,7 +11927,8 @@ fn the_checkouts_toggle_hides_every_checkout_and_returns_to_the_mode_they_had() 
         drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
         assert_eq!(app.settings.sidebar_worktrees, expected);
         assert_eq!(
-            app.settings_draft.sidebar_worktrees, expected,
+            app.settings_draft.sidebar_worktrees(),
+            expected,
             "the settings page shows the same default"
         );
         assert_eq!(
@@ -11876,7 +12017,7 @@ fn another_windows_skipped_question_is_adopted_and_its_reenable_survives_a_save(
     for question in [StopWorkingChat, CloseActiveTerminal] {
         assert!(!app.asks(question), "{question:?} is adopted");
         assert_eq!(
-            app.settings_draft.confirmations.get(&question),
+            app.settings_draft.confirmation(question).as_ref(),
             Some(&false),
             "Settings shows {question:?} off"
         );
@@ -14668,53 +14809,6 @@ fn ctrl_w_closes_the_focused_card_and_is_a_no_op_without_cards() {
 }
 
 #[test]
-fn valid_settings_edits_request_persistence_and_unchanged_values_do_not() {
-    let settings = AppSettings::default();
-    assert_eq!(
-        settings_update(
-            &settings,
-            SettingsField::TerminalFontSize,
-            &settings.terminal_font_size.to_string(),
-        ),
-        SettingsDecision::Unchanged
-    );
-    let SettingsDecision::Persist(updated) =
-        settings_update(&settings, SettingsField::TerminalFontSize, "16")
-    else {
-        panic!("a valid changed setting must request persistence");
-    };
-    assert_eq!(updated.terminal_font_size, 16.0);
-    assert_eq!(updated.sidebar_width, settings.sidebar_width);
-}
-
-#[test]
-fn account_usage_display_edits_apply_to_settings_and_draft() {
-    let settings = AppSettings::default();
-    let field = SettingsField::AccountUsageDisplay;
-    assert_eq!(field.category(), SettingsCategory::Accounts);
-    assert_eq!(
-        settings_update(&settings, field, "left"),
-        SettingsDecision::Unchanged
-    );
-    let SettingsDecision::Persist(updated) = settings_update(&settings, field, "used") else {
-        panic!("changing account usage display must request persistence");
-    };
-    assert_eq!(
-        updated.account_usage_display,
-        settings::AccountUsageDisplay::Used
-    );
-    let mut draft = SettingsDraft::from_settings(&settings);
-    draft.set(field, "used".into());
-    assert_eq!(draft, SettingsDraft::from_settings(&updated));
-    assert!(matches!(
-        settings_update(&updated, field, "unknown"),
-        SettingsDecision::Invalid(_)
-    ));
-    draft.set(field, "unknown".into());
-    assert_eq!(draft, SettingsDraft::from_settings(&updated));
-}
-
-#[test]
 fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledgment() {
     use settings::AccountUsageDisplay::{Left, Used};
     use settings::SidebarWorktrees::{Expanded, Grouped, Hidden};
@@ -14750,8 +14844,8 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     // visible settings nor any baseline used by a later save may regress.
     drop(app.update(stale));
     assert_eq!(app.settings.account_usage_display, Used);
-    assert_eq!(app.settings_draft.account_usage_display, Used);
-    assert_eq!(app.settings_draft.sidebar_worktrees, Hidden);
+    assert_eq!(app.settings_draft.account_usage_display(), Used);
+    assert_eq!(app.settings_draft.sidebar_worktrees(), Hidden);
     for settings in [&app.settings, &app.settings_base] {
         assert_eq!(settings.account_usage_display, Used);
         assert_eq!(settings.sidebar_worktrees, Hidden);
@@ -14795,7 +14889,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
         settings: external,
     }));
     assert_eq!(app.settings.account_usage_display, Used);
-    assert_eq!(app.settings_draft.sidebar_worktrees, Grouped);
+    assert_eq!(app.settings_draft.sidebar_worktrees(), Grouped);
 }
 
 #[test]
@@ -14821,7 +14915,7 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
         settings: observed,
     }));
     assert_eq!(second.settings.account_usage_display, Used);
-    assert_eq!(second.settings_draft.account_usage_display, Used);
+    assert_eq!(second.settings_draft.account_usage_display(), Used);
     assert_eq!(second.settings_base.account_usage_display, Used);
 
     // A later unrelated save must retain the observed preference, including
@@ -14841,65 +14935,19 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
         settings: settings::load(&path).unwrap(),
     }));
     assert_eq!(second.settings.account_usage_display, Left);
-    assert_eq!(second.settings_draft.account_usage_display, Left);
+    assert_eq!(second.settings_draft.account_usage_display(), Left);
     settle_settings_task(&mut second, task);
     drop(first.update(Message::SharedPreferencesObserved {
         generation: first.settings_ack_generation,
         settings: settings::load(&path).unwrap(),
     }));
     assert_eq!(first.settings.account_usage_display, Left);
-    assert_eq!(first.settings_draft.account_usage_display, Left);
+    assert_eq!(first.settings_draft.account_usage_display(), Left);
     assert_eq!(first.settings_base.account_usage_display, Left);
     first.save_settings_now().unwrap();
     let saved = settings::load(&path).unwrap();
     assert_eq!(saved.account_usage_display, Left);
     assert_eq!(saved.terminal_font_size, 18.0);
-}
-
-#[test]
-fn default_pane_preferences_update_independently_and_reject_invalid_choices() {
-    let settings = AppSettings::default();
-    for field in [
-        SettingsField::DefaultWorktreePane,
-        SettingsField::DefaultChannelPane,
-    ] {
-        assert_eq!(
-            settings_update(&settings, field, "native_chat"),
-            SettingsDecision::Unchanged
-        );
-        let SettingsDecision::Persist(updated) = settings_update(&settings, field, "terminal")
-        else {
-            panic!("changing the default pane must request persistence");
-        };
-        let mut draft = SettingsDraft::from_settings(&settings);
-        draft.set(field, "terminal".into());
-        assert_eq!(draft, SettingsDraft::from_settings(&updated));
-        if field == SettingsField::DefaultWorktreePane {
-            assert_eq!(
-                updated.default_worktree_pane,
-                settings::DefaultPane::Terminal
-            );
-            assert_eq!(
-                updated.default_channel_pane,
-                settings::DefaultPane::NativeChat
-            );
-        } else {
-            assert_eq!(
-                updated.default_worktree_pane,
-                settings::DefaultPane::NativeChat
-            );
-            assert_eq!(
-                updated.default_channel_pane,
-                settings::DefaultPane::Terminal
-            );
-        }
-        assert!(matches!(
-            settings_update(&updated, field, "unknown"),
-            SettingsDecision::Invalid(_)
-        ));
-        draft.set(field, "unknown".into());
-        assert_eq!(draft, SettingsDraft::from_settings(&updated));
-    }
 }
 
 #[test]
@@ -14916,113 +14964,6 @@ fn rapid_interface_scale_changes_use_the_last_preference_before_cosmic_catches_u
     assert_eq!(app.settings.ui_scale, 1.5);
     let _ = app.apply_setting_input(SettingsField::UiScale, "1.0".into());
     assert!((app.window_width - original_width).abs() < 0.01);
-}
-
-#[test]
-fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
-    let settings = AppSettings::default();
-    let refusal = |field, value: &str| match settings_update(&settings, field, value) {
-        SettingsDecision::Invalid(message) => message,
-        decision => panic!("{value:?} was not refused: {decision:?}"),
-    };
-    let long_family = "F".repeat(129);
-    for (field, value, explanation) in [
-        // Out of range and unparsable read the same: both say what fits.
-        (
-            SettingsField::TerminalScrollSize,
-            "11",
-            "Scroll size must be 1–10 lines.",
-        ),
-        (
-            SettingsField::TerminalScrollSize,
-            "lots",
-            "Scroll size must be 1–10 lines.",
-        ),
-        (
-            SettingsField::TerminalScrollbackMib,
-            "1025",
-            "Scrollback must be 0–1,024 MiB.",
-        ),
-        (
-            SettingsField::TerminalFontFamily,
-            long_family.as_str(),
-            "Font family must be at most 128 bytes.",
-        ),
-        (
-            SettingsField::ManagedWorktreeDirectory,
-            " ",
-            "Enter a directory for managed worktrees.",
-        ),
-        (
-            SettingsField::MaxHotCards,
-            "0",
-            "Maximum hot panes must be a whole number, at least 1.",
-        ),
-    ] {
-        assert_eq!(refusal(field, value), explanation, "{value:?}");
-    }
-    assert!(refusal(SettingsField::DefaultColumnFraction, "not a number").contains("number"));
-    for message in [
-        refusal(SettingsField::MaxHotCards, "0"),
-        refusal(SettingsField::HibernationDelayMs, "-1"),
-        refusal(SettingsField::ShortcutNewTerminal, "Ctrl+"),
-    ] {
-        assert!(!message.contains('_'), "{message} quotes a settings key");
-        assert!(message.ends_with('.'), "{message} is not a sentence");
-    }
-}
-
-#[test]
-fn a_shortcut_clash_names_the_chord_and_the_action_that_holds_it() {
-    let settings = AppSettings::default();
-    let taken = settings.keyboard_shortcuts.new_channel[0].clone();
-    // The edited action sorts before its rival here, so the table reports
-    // the rival as the fault and the message must look past that.
-    assert_eq!(
-        settings_update(
-            &settings,
-            SettingsField::ShortcutNewTerminal,
-            &format!("Ctrl+Alt+J, {taken}")
-        ),
-        SettingsDecision::Invalid(format!(
-            "{taken} is already the shortcut for “New channel”."
-        ))
-    );
-    let earlier = settings.keyboard_shortcuts.new_terminal[0].clone();
-    assert_eq!(
-        settings_update(&settings, SettingsField::ShortcutNewChannel, &earlier),
-        SettingsDecision::Invalid(format!(
-            "{earlier} is already the shortcut for “New terminal”."
-        ))
-    );
-    assert_eq!(
-        settings_update(
-            &settings,
-            SettingsField::ShortcutNewChannel,
-            "Ctrl+Alt+K, Ctrl+Alt+J, ctrl+alt+j"
-        ),
-        SettingsDecision::Invalid("ctrl+alt+j is listed twice.".into())
-    );
-}
-
-#[test]
-fn shortcut_fields_follow_the_order_of_the_shortcut_table() {
-    let settings = AppSettings::default();
-    for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
-        let SettingsDecision::Persist(edited) =
-            settings_update(&settings, field, "Ctrl+Alt+Shift+9")
-        else {
-            panic!("{field:?} did not take a free chord");
-        };
-        assert_eq!(
-            edited.keyboard_shortcuts.actions()[index],
-            &vec!["Ctrl+Alt+Shift+9".to_owned()],
-            "{field:?}"
-        );
-        assert_eq!(field.category(), SettingsCategory::Keyboard);
-    }
-    assert_eq!(grouped_digits(1_000_000), "1,000,000");
-    assert_eq!(grouped_digits(999), "999");
 }
 
 #[test]

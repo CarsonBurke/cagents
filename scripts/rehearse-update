@@ -38,6 +38,7 @@ DIR holds one private user. Its path must be short (sockets live below it).
                        --no-child, --ignore-term, --no-init, --exit-mid-turn,
                        --uncarryable, --unreachable, --reopen-existing-only,
                        --new-terminal-after-restore, --natural-idle,
+                       --successor-fault sqlite|fence,
                        --expect-terminal-restart-failure (before example).
                        See run --help.
   feed DIR             Serve updates from the file feed DIR (see

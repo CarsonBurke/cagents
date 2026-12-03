@@ -28,6 +28,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tempfile = "3.21"
 
 [dev-dependencies]
+cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 
 # Keep the standalone editor's Linux backends aligned with the ADE shell.

@@ -521,6 +521,7 @@ fn launch_account_error(failure: crate::account::registry::LaunchAccountError) -
             failure,
             crate::account::registry::LaunchAccountError::Removed { .. }
                 | crate::account::registry::LaunchAccountError::Archived { .. }
+                | crate::account::registry::LaunchAccountError::UnregisteredAntigravityHome
         ) {
             ProtocolErrorCode::AccountRemoved
         } else {
@@ -531,9 +532,14 @@ fn launch_account_error(failure: crate::account::registry::LaunchAccountError) -
     )
 }
 fn check_launch_account(launch: &chat::Launch) -> Result<(), ProtocolError> {
-    crate::account::registry::authorize_spawn(&launch.recipe.environment, Some(launch.provider))
-        .map(drop)
-        .map_err(launch_account_error)
+    crate::account::registry::authorize_spawn(
+        &launch.recipe.environment,
+        Some(launch.provider),
+        &launch.recipe.program,
+        &launch.recipe.arguments,
+    )
+    .map(drop)
+    .map_err(launch_account_error)
 }
 
 fn attached(state: &HostState, client: ClientId, id: TerminalId) -> Result<&Record, ProtocolError> {
@@ -2686,6 +2692,7 @@ fn start_publishing(
         .map(|pane| pane_start::Reservation::new(host, pane, &session))
         .transpose()?;
     let reservation_id = session.id;
+    super::account_lifecycle::ensure_antigravity_launch(host, &session.launch.recipe)?;
     super::account_lifecycle::ensure_launch(
         host,
         &session.launch.recipe.working_directory,
@@ -2996,6 +3003,18 @@ fn start_publishing(
             resume_environment.as_ref().or(source_execution.as_ref())
         },
     )?;
+    if !saved_history_only && source.is_none() {
+        take_current_session(
+            &mut process_launch.recipe,
+            &recorded_process_launch.recipe,
+            &execution_environment.0,
+            crate::session_environment::from_user_manager().unwrap_or_default(),
+            &crate::instance::GRAPHICAL_SESSION_VARIABLES
+                .iter()
+                .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
+                .collect(),
+        );
+    }
     #[cfg(target_os = "linux")]
     let ambient_path = if source.is_none()
         && session.terminal.is_none()
@@ -3557,8 +3576,13 @@ fn start_publishing(
             chat::protocol::TransportSpec::History
                 | chat::protocol::TransportSpec::UnixWebSocket { .. }
         ) {
-            let _account = crate::account::registry::authorize_spawn(&spec.environment, None)
-                .map_err(launch_account_error)?;
+            let _account = crate::account::registry::authorize_spawn(
+                &spec.environment,
+                None,
+                &spec.program,
+                &spec.arguments,
+            )
+            .map_err(launch_account_error)?;
             crate::agent_execution::bundled::install(
                 Some(session.launch.provider),
                 &spec.environment,
@@ -3599,6 +3623,11 @@ fn start_publishing(
                 .clone()
                 .ok_or_else(|| unavailable("Retained startup lost its pinned execution context"))?;
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.shutting_down {
+                return Err(retryable_unavailable(
+                    "Daemon shutdown cancelled chat start",
+                ));
+            }
             require_unreserved_terminals(&state, &session)?;
             if state.native_actor_startups.contains_key(&id) {
                 return Err(retryable_unavailable(
@@ -3799,8 +3828,11 @@ fn start_publishing(
         let _ = owner_instance.set(execution_instance);
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down || require_unreserved_terminals(&state, &session).is_err() {
+            let retain = state.shutting_down && remote && !state.has_committed_upgrade();
             drop(state);
-            let _ = handle.close();
+            if !retain {
+                let _ = handle.close();
+            }
             return Err(retryable_unavailable(
                 "Daemon shutdown cancelled chat start",
             ));
@@ -3846,9 +3878,11 @@ fn start_publishing(
         // A fast named SDK failure may already prevent a snapshot. Install
         // its exact cleanup owner before observing confirmation or that error.
         let response = if expected_saved.is_some() {
-            None
+            Ok(None)
         } else {
-            Some(session_snapshot(&record.session, &record.handle).map_err(retryable_unavailable)?)
+            session_snapshot(&record.session, &record.handle)
+                .map(Some)
+                .map_err(retryable_unavailable)
         };
 
         // Agent and pane must follow the new provider before it becomes
@@ -3865,11 +3899,22 @@ fn start_publishing(
             reservation_id,
             &reservation,
         ) {
+            let retain = state.shutting_down && remote && !state.has_committed_upgrade();
             drop(state);
             drop(publication_store);
-            let _ = record.handle.close();
+            if !retain {
+                let _ = record.handle.close();
+            }
             return Err(refusal);
         }
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                drop(state);
+                drop(publication_store);
+                return Err(error);
+            }
+        };
         if let Some((previous, _)) = &replacing
             && state
                 .chats
@@ -4644,6 +4689,11 @@ fn admit_account_recovery(
             "Account recovery must retain the exact provider, conversation and launch options",
         ));
     }
+    if source.launch.provider == Provider::Antigravity {
+        return Err(unavailable(
+            crate::agent::antigravity::ACCOUNT_HISTORY_STAYS_HOME,
+        ));
+    }
     match check_launch_account(&source.launch) {
         Err(failure) if failure.code == ProtocolErrorCode::AccountRemoved => {}
         Err(failure) => return Err(failure),
@@ -5008,10 +5058,11 @@ fn require_same_account_for_direct_resume(
 ) -> Result<(), ProtocolError> {
     use crate::account::scope::LaunchAccountScope;
     let captured = direct_resume_account(&original.handle)?;
-    let selected = LaunchAccountScope::resolve(provider, &spec.working_directory, |name| {
-        spec.environment.get(name).map(std::ffi::OsString::from)
-    })
-    .map_err(retryable_unavailable)?;
+    let selected =
+        LaunchAccountScope::resolve(provider, &spec.working_directory, &spec.arguments, |name| {
+            spec.environment.get(name).map(std::ffi::OsString::from)
+        })
+        .map_err(retryable_unavailable)?;
     require_same_resume_account(captured, &selected)
 }
 
@@ -7214,6 +7265,49 @@ fn sourceless_environment(
     environment
 }
 
+/// Gives a conversation the graphical session current as it starts, which a
+/// resumed one's recorded environment predates. The client's own variables
+/// come first, then, for a daemon started at boot, the user manager's
+/// (`session`), as its terminals take them, then the daemon's own; one none of
+/// them has is not passed on from the recorded environment. A variable the
+/// recipe sets or unsets is the recipe's. A conversation started from a terminal keeps that
+/// terminal's instead, so this is not applied to one.
+///
+/// Only at the launch itself: the user manager may take a deadline to answer,
+/// and the other callers of [`prepare_native_process_launch`] hold the host
+/// lock or need only the account.
+fn take_current_session(
+    process: &mut crate::model::LaunchRecipe,
+    recipe: &crate::model::LaunchRecipe,
+    selected: &BTreeMap<String, String>,
+    session: Vec<(String, String)>,
+    daemon: &BTreeMap<String, String>,
+) {
+    let session = session.into_iter().collect::<BTreeMap<_, _>>();
+    for name in crate::instance::GRAPHICAL_SESSION_VARIABLES {
+        if recipe.environment.contains_key(*name)
+            || recipe.unset_environment.contains(*name)
+            || process.unset_environment.contains(*name)
+        {
+            continue;
+        }
+        match selected
+            .get(*name)
+            .or_else(|| session.get(*name))
+            .or_else(|| daemon.get(*name))
+        {
+            Some(value) => {
+                process
+                    .environment
+                    .insert((*name).to_owned(), value.clone());
+            }
+            None => {
+                process.environment.remove(*name);
+            }
+        }
+    }
+}
+
 /// Materialize the exact constructor/process environment once, off HostLock.
 /// Source execution replaces the recorded map; sourceless precedence remains
 /// daemon, selected configuration, then recipe. Explicit and legacy account
@@ -7401,7 +7495,7 @@ pub(super) fn validate_upgrade_environment(
         hosted_source,
         crate::model::agent_recovery::fresh_native_environment(launch.provider, false),
     )?;
-    if !crate::account::same_but_credential_storage(&handle.recovery_environment(), &restored) {
+    if !crate::account::same_execution_settings(&handle.recovery_environment(), &restored) {
         return Err(
             "Native execution environment cannot survive daemon upgrade without losing selected credentials or account settings. The updater can restore this conversation stopped after confirmation; no source was stopped."
                 .into(),

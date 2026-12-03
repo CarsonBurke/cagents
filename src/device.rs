@@ -118,6 +118,8 @@ const BRIDGE_ABSENT_MARKER: &str = "cagents daemon bridge: daemon_not_running";
 pub const BRIDGE_TRANSITION_EXIT: u8 = 75;
 const BRIDGE_TRANSITION_MARKER: &str = "cagents daemon bridge: daemon_transitioning";
 const BRIDGE_RESERVATION_MARKER: &str = "cagents daemon bridge: reservation_only";
+/// The multiplexed SSH command ran, before it looked up or started cagents.
+const BRIDGE_LOGIN_MARKER: &str = "cagents daemon bridge: logged_in";
 /// What a device bridge writes to stderr as it starts, before it looks for
 /// its daemon: SSH logged in and ran cagents there, so a device that then
 /// says nothing is slow rather than unreachable. An older bridge never says
@@ -156,8 +158,7 @@ pub fn daemon_transitioning(error: &io::Error) -> bool {
 }
 /// The selected device's daemon speaks another protocol than this computer's
 /// executables, so no window or command here can use it. Which side is older
-/// decides the fix: an older device is brought to this build with
-/// `cagents device update`; a newer one is never downgraded.
+/// decides which installation needs updating.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Incompatible {
     pub device: String,
@@ -165,11 +166,24 @@ pub struct Incompatible {
     pub actual: u16,
 }
 impl Incompatible {
-    /// Whether the device runs the older build, which this computer can update.
+    /// Whether the device runs an older build.
     pub fn device_is_older(&self) -> bool {
         self.actual < crate::terminal_ipc::PROTOCOL_VERSION
     }
 }
+/// Whether this version requires the older daemon to be stopped before updating.
+pub fn requires_offline_update(protocol: u16) -> bool {
+    protocol < crate::terminal_ipc::PROTOCOL_VERSION
+        && !crate::update::source::is_qualified_source(protocol)
+}
+
+/// The next step for a device whose running daemon cannot transfer its sessions.
+pub fn offline_update_instructions(device: &str) -> String {
+    format!(
+        "Save your work and quit every Cagents window on {device}. Then stop its cagents daemon and update cagents there before reconnecting."
+    )
+}
+
 impl std::fmt::Display for Incompatible {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { device, actual } = self;
@@ -177,8 +191,16 @@ impl std::fmt::Display for Incompatible {
         if self.device_is_older() {
             write!(
                 f,
-                "{device} runs an older cagents (protocol {actual}) than this computer (protocol {ours}). Run `cagents device update {device}` to install this computer's version there; its terminals keep running."
-            )
+                "{device} runs an older cagents (protocol {actual}) than this computer (protocol {ours}). "
+            )?;
+            if requires_offline_update(*actual) {
+                f.write_str(&offline_update_instructions(device))
+            } else {
+                write!(
+                    f,
+                    "Run `cagents device update {device}` to review and install this computer's version there."
+                )
+            }
         } else {
             write!(
                 f,
@@ -381,7 +403,7 @@ fn answer_wait() -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Reached {
-    /// SSH logged in: this stream has a listening control connection.
+    /// SSH ran the remote command or published its control socket.
     LoggedIn = 1,
     /// cagents started there and said so.
     BridgeStarted = 2,
@@ -1599,8 +1621,8 @@ fn capture_diagnostics(
     let mut absent = Receipt::new(BRIDGE_ABSENT_MARKER);
     let mut transitioning = Receipt::new(BRIDGE_TRANSITION_MARKER);
     let mut reservation = Receipt::new(BRIDGE_RESERVATION_MARKER);
+    let mut login = Receipt::new(BRIDGE_LOGIN_MARKER);
     let mut started = Receipt::new(BRIDGE_STARTED_MARKER);
-    let mut observed_start = false;
     let mut cancelled_bytes = 0usize;
     loop {
         // A WouldBlock can precede the child's final write and exit. Sample
@@ -1618,15 +1640,19 @@ fn capture_diagnostics(
                 tail.extend(&chunk[start..count]);
                 // Parse the receipt independently of the bounded diagnostic
                 // prefix, including markers split across pipe reads.
+                let (had_login, had_start) = (login.seen, started.seen);
                 for &byte in &chunk[..count] {
                     absent.push(byte);
                     transitioning.push(byte);
                     reservation.push(byte);
+                    login.push(byte);
                     started.push(byte);
-                    if !observed_start && started.seen {
-                        status.reach(Reached::BridgeStarted);
-                        observed_start = true;
-                    }
+                }
+                if !had_login && login.seen {
+                    status.reach(Reached::LoggedIn);
+                }
+                if !had_start && started.seen {
+                    status.reach(Reached::BridgeStarted);
                 }
                 // Drain available bytes after settlement, but a persistent SSH
                 // master retaining a busy descriptor cannot prevent teardown.
@@ -1655,6 +1681,8 @@ fn capture_diagnostics(
     }
     if started.complete() {
         status.reach(Reached::BridgeStarted);
+    } else if login.complete() {
+        status.reach(Reached::LoggedIn);
     }
     // These receipts are for this computer, not part of what went wrong.
     let without_receipt = |text: std::borrow::Cow<'_, str>| {
@@ -1662,7 +1690,10 @@ fn capture_diagnostics(
             .filter(|line| {
                 !matches!(
                     line.trim(),
-                    BRIDGE_STARTED_MARKER | BRIDGE_TRANSITION_MARKER | BRIDGE_RESERVATION_MARKER
+                    BRIDGE_LOGIN_MARKER
+                        | BRIDGE_STARTED_MARKER
+                        | BRIDGE_TRANSITION_MARKER
+                        | BRIDGE_RESERVATION_MARKER
                 )
             })
             .collect::<Vec<_>>()
@@ -2032,7 +2063,8 @@ pub fn environment(
 ) -> std::collections::BTreeMap<String, String> {
     if persistable {
         // An older device service may still report the session its daemon
-        // was started inside; that is never this conversation's.
+        // was started inside, or its login's display and desktop; neither is
+        // this conversation's to keep.
         SELECTED
             .get()
             .and_then(|context| context.environment.get())
@@ -2040,7 +2072,11 @@ pub fn environment(
             .map(|environment| {
                 environment
                     .iter()
-                    .filter(|(name, _)| !crate::agent::is_session_variable(name))
+                    .filter(|(name, _)| {
+                        !crate::agent::is_session_variable(name)
+                            && !crate::instance::GRAPHICAL_SESSION_VARIABLES
+                                .contains(&name.as_str())
+                    })
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect()
             })

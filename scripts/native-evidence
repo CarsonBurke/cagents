@@ -1542,6 +1542,10 @@ cmd_open_window() {
     [ "$#" -eq 1 ] && [[ $slot =~ ^[A-Za-z0-9_-]{1,40}$ ]] && [ "$slot" != primary ] && [ "$slot" != update ] && [[ $slot != device-* ]] ||
         die 'open-window needs a secondary slot: 1-40 letters, digits, underscores or hyphens; primary, update and device-* are reserved' 2
     side=$(current_side)
+    # Keep one command responsible for each slot's receipt even after it
+    # releases the launch lock to let another window start.
+    exec 8>"$state/open-window-$slot.lock"
+    flock -n 8 || die "window $slot is already open or launching"
     exec 7>"$state/relaunch.lock"
     flock -n 7 || die 'another window launch or relaunch is active'
     nested_session_env
@@ -1562,7 +1566,7 @@ cmd_open_window() {
     receipt=$state/window-$slot.new-$$
     # Product-only targets have no dependency lists. Replay only the exact
     # builds already recorded by build, as for relaunch; never join Cargo here.
-    touch "$state/replaying"
+    printf '%s\n' "$receipt" >"$state/replaying"
     (
         local ids identity
         for _ in {1..300}; do
@@ -1573,6 +1577,7 @@ cmd_open_window() {
                     printf '%s\n' "$identity" >"$receipt"
                     rm -f -- "$state/replaying"
                     mv -f -- "$receipt" "$state/window-$slot"
+                    flock -u 7
                     printf 'window %s ready: native ID %s; log %s\n' "$slot" "$identity" "$logs/ui-$side-$slot.log"
                     exit 0
                 fi
@@ -1581,11 +1586,20 @@ cmd_open_window() {
         done
         printf 'the additional window did not appear; see %s\n' "$logs/ui-$side-$slot.log" >"$state/failed"
         touch "$state/stop"
-    ) 7>&- &
+    ) 8>&- &
     watcher=$!
-    trap 'kill "$watcher" 2>/dev/null || :; rm -f -- "$state/replaying" "$receipt" "$state/window-$slot"' EXIT
+    trap '
+        kill "$watcher" 2>/dev/null || :
+        wait "$watcher" 2>/dev/null || :
+        # A mapped window can exit after another launch took over replay,
+        # even after a new session removed its readiness receipt.
+        if flock -n 7 && [ "$(cat "$state/replaying" 2>/dev/null)" = "$receipt" ]; then
+            rm -f -- "$state/replaying"
+        fi
+        rm -f -- "$receipt" "$state/window-$slot"
+    ' EXIT
     trap 'exit 143' TERM HUP
-    run_app "$side" "$slot" 7>&- || status=$?
+    run_app "$side" "$slot" 7>&- 8>&- || status=$?
     kill "$watcher" 2>/dev/null || :
     wait "$watcher" 2>/dev/null || :
     if [ ! -s "$state/window-$slot" ]; then

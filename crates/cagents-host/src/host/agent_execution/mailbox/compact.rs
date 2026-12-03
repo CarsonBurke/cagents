@@ -113,9 +113,8 @@ pub(in crate::host::agent_execution) fn compact(
             provider,
             conversation,
             || {
-                super::super::account_info::Accounts::load(now).and_then(|accounts| {
-                    accounts.of(provider, &conversation.execution_environment().0)
-                })
+                super::super::account_info::Accounts::load(now)
+                    .and_then(|accounts| accounts.of(provider, conversation))
             },
             now,
         )

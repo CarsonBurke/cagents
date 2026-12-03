@@ -19,6 +19,9 @@ pub(super) fn source(
         .into_iter()
         .find(|account| account.id() == *id)
         .ok_or("The source account is no longer registered")?;
+    if account.provider == crate::agent::Provider::Antigravity {
+        return Err("Use account remove to forget an Antigravity account and keep its files. Cagents cannot sign it out or move its conversation history.".into());
+    }
     if !Account::PROVIDERS.contains(&account.provider)
         || !matches!(account.home, crate::account::AccountHome::Managed { .. })
     {

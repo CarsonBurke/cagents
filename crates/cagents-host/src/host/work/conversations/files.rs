@@ -52,7 +52,7 @@ impl Watches {
         self.watcher.is_some()
             && directories(source).all(|path| {
                 self.registered.contains_key(path)
-                    && crate::git_watch::reliable_filesystem_events(path)
+                    && cagents::fs_watch::filesystem::reliable_filesystem_events(path)
             })
     }
 

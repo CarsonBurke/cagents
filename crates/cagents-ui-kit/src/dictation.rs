@@ -20,12 +20,25 @@ use std::{
     },
 };
 
-use cagents_dictate::protocol::{
-    Command, ErrorKind, Event, InstallError, InstallEvent, PROTOCOL, SessionId,
+use cagents_dictate::{
+    catalog::{self, Model},
+    protocol::{Command, ErrorKind, Event, InstallError, InstallEvent, PROTOCOL, SessionId},
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::companion::Product;
+
+/// The model chosen in Settings, or the default one.
+pub fn chosen_model(id: &str) -> &'static Model {
+    catalog::find(id)
+        .or_else(|| catalog::find(catalog::DEFAULT))
+        .expect("the default model is in the catalog")
+}
+
+/// `bytes` in megabytes, for sizes people read.
+pub fn megabytes(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 20)
+}
 
 /// What the helper processes report to the app.
 #[derive(Clone, Debug)]

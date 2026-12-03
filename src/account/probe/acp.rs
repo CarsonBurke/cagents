@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 use tokio::{process::Command, time::Instant};
 
 use super::{
-    CatalogObservation, Identity, Observed, Probed, Session, UsageSnapshot, UsageStatus,
-    antigravity_usage::Quota,
+    AntigravityProbe, CatalogObservation, Identity, Observed, Probed, Session, UsageSnapshot,
+    UsageStatus,
+    antigravity_usage::{Quota, ReadError},
 };
 use crate::{
-    account::{Account, status_for},
+    account::{Account, cache::AntigravitySignIn, status_for},
     chat::{Model, acp_levels},
 };
 
@@ -45,28 +46,76 @@ pub(super) struct Opened {
     pub version: Option<String>,
 }
 
-/// Probes the system Antigravity sign-in.
+/// Probes the selected Antigravity sign-in.
 pub(super) async fn probe_antigravity(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
     deadline: Instant,
 ) -> Result<Probed, String> {
+    if !account.is_system() {
+        super::require_antigravity_account_home(program, search_path).await?;
+    }
     let home = account
         .resolved_home()
         .filter(|home| home.is_absolute())
         .ok_or("Antigravity's data directory could not be found")?;
+    let scoped = !account.is_system();
+    // A system login may live under a symlink. Resolve that established root
+    // before validating the probe-owned subtree; a linked path is already pinned.
+    let home = if scoped {
+        home
+    } else {
+        home.canonicalize().unwrap_or(home)
+    };
+    let original_sign_in = {
+        let home = home.clone();
+        tokio::task::spawn_blocking(move || private_sign_in_stamp(&home, scoped))
+            .await
+            .ok()
+            .flatten()
+    };
     let data = home.join(ANTIGRAVITY_PROBE_DATA);
-    let mut command = super::command_with_path(account, program, search_path);
+    let mut command = super::antigravity_command(account, program, search_path)?;
     command
         .args(["acp", "--disable-telemetry", "--app-data-dir"])
         .arg(ANTIGRAVITY_PROBE_DATA);
-    let usage = super::command_with_path(account, program, search_path);
-    let probed = probe_antigravity_in(data, command, usage, deadline).await;
+    let usage = super::antigravity_command(account, program, search_path)?;
+    let probed = probe_antigravity_in(
+        data,
+        command,
+        usage,
+        deadline,
+        scoped.then_some(home.as_path()),
+    )
+    .await;
     // A probe follows every sign-in, so the sign-in it made is private by
     // the time anyone is told it worked.
-    let _ = tokio::task::spawn_blocking(move || keep_sign_in_private(&home)).await;
-    probed
+    let current_sign_in = tokio::task::spawn_blocking(move || private_sign_in_stamp(&home, scoped))
+        .await
+        .ok()
+        .flatten();
+    probed.map(|mut probed| {
+        if let Some(antigravity) = &mut probed.antigravity {
+            antigravity.sign_in = current_sign_in.filter(|stamp| Some(*stamp) == original_sign_in);
+        }
+        // The shared catalog is keyed by provider. The selected chat gets
+        // its own model list from ACP, independently of the system catalog.
+        if !account.is_system() {
+            probed.catalog = None;
+        }
+        probed
+    })
+}
+
+fn private_sign_in_stamp(home: &Path, scoped: bool) -> Option<AntigravitySignIn> {
+    let _account = if scoped {
+        super::super::registry::authorize_antigravity_probe(home).ok()?
+    } else {
+        None
+    };
+    keep_sign_in_private(home);
+    AntigravitySignIn::read(home)
 }
 
 /// Keeps the sign-in Antigravity holds in `home`, its `~/.gemini`, for the
@@ -75,7 +124,7 @@ pub(super) async fn probe_antigravity(
 /// it is never read, and a link or a file someone else owns is left alone.
 fn keep_sign_in_private(home: &Path) {
     use std::os::unix::fs::MetadataExt;
-    let path = super::inputs::antigravity_sign_in(home);
+    let path = crate::agent::antigravity::oauth_token(home);
     if std::fs::symlink_metadata(&path)
         .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.mode() & 0o077 != 0)
     {
@@ -127,19 +176,29 @@ async fn probe_antigravity_in(
     mut command: Command,
     mut usage: Command,
     deadline: Instant,
+    scoped_home: Option<&Path>,
 ) -> Result<Probed, String> {
     let workspace = data.join("workspace");
     // Waited for without blocking a thread, so a probe abandoned by its
     // timeout stops waiting as well, whatever holds the lock.
     let lock = loop {
         let (data, workspace) = (data.clone(), workspace.clone());
+        let scoped_home = scoped_home.map(Path::to_path_buf);
         let attempt = tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&data)?;
+            let _account = scoped_home
+                .as_deref()
+                .map(super::super::registry::authorize_antigravity_probe)
+                .transpose()
+                .map_err(std::io::Error::other)?;
+            crate::secure_file::prepare_private_directory(&data)?;
             let lock =
                 crate::instance::owned_lock(&data.join(PROBE_LOCK), libc::LOCK_EX | libc::LOCK_NB)?;
+            for store in SESSION_STORES {
+                crate::secure_file::reject_symlink_components(&data.join(store))?;
+            }
             forget(&data);
             share_sign_in(&data);
-            std::fs::create_dir_all(&workspace)?;
+            crate::secure_file::prepare_private_directory(&workspace)?;
             Ok::<_, std::io::Error>(lock)
         })
         .await
@@ -194,7 +253,11 @@ const SESSION_STORES: [&str; 4] = ["conversations", "brain", "annotations", "imp
 /// a session are touched, and a link is removed rather than followed.
 fn forget(data: &Path) {
     for store in SESSION_STORES {
-        let Ok(entries) = std::fs::read_dir(data.join(store)) else {
+        let path = data.join(store);
+        if crate::secure_file::reject_symlink_components(&path).is_err() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -256,14 +319,18 @@ fn signed_out(version: Option<&str>, observed_at: u64) -> Probed {
 }
 
 /// A signed-in account, combining its opened session and quota report.
-fn probed(
-    opened: Opened,
-    observed_at: u64,
-    quota: Result<Observed<Quota>, &'static str>,
-) -> Probed {
+fn probed(opened: Opened, observed_at: u64, quota: Result<Observed<Quota>, ReadError>) -> Probed {
     // The session independently confirms sign-in and provides the catalog,
     // so a quota that could not be read leaves a working account whose
     // detail says why it has no figures.
+    let quota_error = quota.as_ref().err().copied();
+    // Older builds may satisfy the ACP session from the keyring while a
+    // token file from another login stays on disk.
+    let antigravity_quota_complete = quota.as_ref().is_ok_and(|quota| quota.value.complete)
+        && opened
+            .version
+            .as_deref()
+            .is_some_and(crate::agent::antigravity::supports_account_home);
     let mut snapshot = match quota {
         Ok(Observed {
             value: quota,
@@ -284,7 +351,7 @@ fn probed(
             snapshot.ordinary_usage_allowed = (!quota.exhausted).then_some(true);
             snapshot
         }
-        Err(detail) => UsageSnapshot::state(UsageStatus::Ok, detail, observed_at),
+        Err(error) => UsageSnapshot::state(UsageStatus::Ok, error.detail(), observed_at),
     };
     snapshot.plan_display_name = opened.tier.clone();
     Probed {
@@ -297,6 +364,12 @@ fn probed(
         }),
         snapshot,
         plan_metadata: Default::default(),
+        antigravity: Some(AntigravityProbe {
+            quota_error,
+            quota_complete: antigravity_quota_complete,
+            catalog: opened.catalog.clone(),
+            sign_in: None,
+        }),
         catalog: opened.catalog,
     }
 }
@@ -528,6 +601,7 @@ mod tests {
                     value: Quota {
                         windows: vec![pool(used)],
                         exhausted,
+                        complete: true,
                     },
                     observed_at: 1,
                 }),
@@ -596,12 +670,55 @@ mod tests {
     }
 
     #[test]
+    fn account_probe_commands_keep_the_selected_home_through_the_subcommand() {
+        let provider = crate::agent::Provider::Antigravity;
+        let account = Account::managed(
+            provider,
+            uuid::Uuid::new_v4(),
+            "/account with spaces".into(),
+        );
+        for args in [
+            &["acp", "--disable-telemetry"][..],
+            &["--print", "/usage"][..],
+        ] {
+            let mut command =
+                super::super::antigravity_command(&account, Path::new("/tools/agy"), None).unwrap();
+            command.args(args);
+            let argv = command.as_std().get_args().collect::<Vec<_>>();
+            assert_eq!(&argv[..2], ["--gemini_dir", "/account with spaces"]);
+            assert!(argv[2..].iter().copied().eq(args.iter().map(OsStr::new)));
+        }
+        let mut command = super::super::antigravity_command(
+            &Account::system(provider),
+            Path::new("/tools/agy"),
+            None,
+        )
+        .unwrap();
+        command.arg("acp");
+        assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), ["acp"]);
+    }
+
+    #[test]
+    fn cleanup_skips_a_store_linked_to_conversation_history() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("probe");
+        let history = root.path().join("history");
+        std::fs::create_dir(&history).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let file = history.join(format!("{}.db", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "saved conversation").unwrap();
+        std::os::unix::fs::symlink(&history, data.join("conversations")).unwrap();
+        forget(&data);
+        assert!(file.exists());
+    }
+
+    #[test]
     fn antigravity_s_file_sign_in_is_kept_private_to_its_owner() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         // No sign-in yet: nothing to do, and nothing made.
         keep_sign_in_private(home.path());
-        let path = super::super::inputs::antigravity_sign_in(home.path());
+        let path = crate::agent::antigravity::oauth_token(home.path());
         assert!(!path.exists());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"{}").unwrap();
@@ -626,7 +743,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let data = home.path().join(ANTIGRAVITY_PROBE_DATA);
         std::fs::create_dir_all(&data).unwrap();
-        let sign_in = super::super::inputs::antigravity_sign_in(home.path());
+        let sign_in = crate::agent::antigravity::oauth_token(home.path());
         let shared = data.join(super::super::inputs::ANTIGRAVITY_SIGN_IN);
         let reads = |expected: &[u8]| {
             assert!(std::fs::symlink_metadata(&shared).unwrap().is_symlink());
@@ -790,7 +907,7 @@ mod tests {
             command
                 .args(["acp", "--disable-telemetry", "--app-data-dir"])
                 .arg(ANTIGRAVITY_PROBE_DATA);
-            probe_antigravity_in(self.data(), command, self.command(), deadline).await
+            probe_antigravity_in(self.data(), command, self.command(), deadline, None).await
         }
 
         /// The session files left in the probe's data directory.
@@ -900,6 +1017,10 @@ mod tests {
         assert!(unavailable.identity.is_some());
         assert!(unavailable.catalog.is_some());
         assert!(unavailable.snapshot.windows.is_empty());
+        assert_eq!(
+            unavailable.antigravity.unwrap().quota_error,
+            Some(ReadError::NoQuota)
+        );
         // Quota it could not read is no evidence of an allowance.
         assert_eq!(unavailable.snapshot.ordinary_usage_allowed, None);
         assert_eq!(

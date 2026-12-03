@@ -8,6 +8,8 @@ use crate::{
 };
 use source::BusyPatience;
 use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 
 const VERSION: u8 = 1;
 /// How long the update lets `verify-update-census` run before stopping it.
@@ -473,6 +475,21 @@ impl Census {
         self.verify_with_target_mode(target, state, job, true)
     }
 
+    /// Run the same authenticated verifier without depending on the update
+    /// directory that could not record its receipt. The temporary result is
+    /// scoped to this census and is never treated as a durable job receipt.
+    #[cfg(target_os = "linux")]
+    pub(super) fn verify_with_target_transient(
+        &self,
+        target: &Path,
+    ) -> Result<Receipt, UpdateError> {
+        let scratch = tempfile::Builder::new()
+            .prefix("update-verifier-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(crate::instance::runtime_directory()?)?;
+        self.verify_with_target(target, scratch.path(), &self.transaction)
+    }
+
     fn verify_with_target_mode(
         &self,
         target: &Path,
@@ -520,8 +537,8 @@ impl Census {
         }
         let receipt_path = outcome_path(state, job);
         // A stale usable receipt must never substitute for this probe.
-        self.unverified(PENDING_VERIFICATION.into())?
-            .save(&receipt_path)?;
+        let pending = self.unverified(PENDING_VERIFICATION.into())?;
+        pending.save(&receipt_path)?;
         let mut command = Command::new(&executable);
         command
             .args(["--no-start", "daemon", "verify-update-census", "--census"])
@@ -554,10 +571,13 @@ impl Census {
         let receipt: Receipt =
             serde_json::from_slice(&read_private(&receipt_path, JOB_STATE_LIMIT)?)?;
         receipt.matches(self)?;
-        if executed.is_err() && receipt.usable() {
-            return self.unverified("The verifier did not finish successfully; its partial receipt is not readiness proof".into());
+        match executed {
+            Err(error) if receipt == pending => Err(error),
+            Err(_) if receipt.usable() => self.unverified(
+                "The verifier did not finish successfully; its partial receipt is not readiness proof".into(),
+            ),
+            _ => Ok(receipt),
         }
-        Ok(receipt)
     }
     /// Inspection is read-only. A Prepared checkpoint never authorizes an old
     /// restart; the capable-target owner must prove job causality and custody.
@@ -2900,6 +2920,27 @@ mod tests {
                 .contains("--no-start terminal list")
         );
         assert!(!error.failure().to_string().contains("daemon start"));
+    }
+
+    #[test]
+    fn an_exited_verifier_cannot_leave_a_pending_marker_as_its_verdict() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let verifier = target.join("bin/cagents");
+        fs::create_dir_all(verifier.parent().unwrap()).unwrap();
+        fs::write(&verifier, "#!/bin/sh\nexit 17\n").unwrap();
+        fs::set_permissions(&verifier, fs::Permissions::from_mode(0o700)).unwrap();
+        let census = census(&terminal());
+        let state = directory.path();
+        let job = &census.transaction;
+        assert!(matches!(
+            census.verify_with_target(&target, state, job),
+            Err(UpdateError::Exited { status, .. }) if status.code() == Some(17)
+        ));
+        assert!(matches!(
+            read_receipt(state, job),
+            Ok(Reading::Pending { .. })
+        ));
     }
 
     /// The placeholder a coordinator saves just before the target's verifier

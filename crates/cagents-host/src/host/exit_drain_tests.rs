@@ -132,6 +132,7 @@ fn private_runtime(name: &str) -> Option<PathBuf> {
 
 pub(super) fn private_runtime_case(name: &str, case: Option<&str>) -> Option<PathBuf> {
     const CASE: &str = "CAGENTS_EXIT_DRAIN_TEST_CASE";
+    let retained_startup = case == Some("retained-startup");
     if let Some(root) = std::env::var_os(ROOT) {
         assert_eq!(std::env::var(TEST).as_deref(), Ok(name));
         assert_eq!(std::env::var(CASE).ok().as_deref(), case);
@@ -161,7 +162,12 @@ pub(super) fn private_runtime_case(name: &str, case: Option<&str>) -> Option<Pat
     // Leave the actual caller's opaque delegation inherited. Only a public
     // equality-derived presence boolean crosses this fixture's boundary.
     for (key, _) in std::env::vars_os() {
-        if key != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV) {
+        if key != crate::agent_execution::AUTHORITY_ENV
+            && !(retained_startup
+                && super::fixture_test::RETAINED_ENV
+                    .iter()
+                    .any(|name| key == *name))
+        {
             command.env_remove(key);
         }
     }
@@ -194,6 +200,20 @@ pub(super) fn private_runtime_case(name: &str, case: Option<&str>) -> Option<Pat
         .stderr(Stdio::from(File::create(&stderr).unwrap()));
     if let Some(case) = case {
         command.env(CASE, case);
+    }
+    if retained_startup {
+        assert!(std::env::var_os(super::fixture_test::MATCHED_HELPER).is_some());
+        fs::create_dir(root.join("home/.claude")).unwrap();
+        fs::create_dir(root.join("project")).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        super::agent_execution::tests::install_claude(&root.join("bin/claude"));
+        command
+            .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"));
     }
     let mut child = TestChild(command.spawn().unwrap());
     // Each of the child's waits fails within EVENTUALLY of the step before
@@ -864,4 +884,5 @@ fn pending_exit_keeps_actual_checked_close_and_fences_late_registration() {
 }
 
 pub(super) mod lifecycle_retention_tests;
+mod native_startup_shutdown_tests;
 mod startup_recovery_tests;

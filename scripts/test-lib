@@ -44,6 +44,7 @@ LANES = {
     "shared-ui": ("cagents", ROOT / "Cargo.toml", ("--features", "ui")),
     "ui": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml", ()),
     "ui-kit": ("cagents-ui-kit", ROOT / "crates/cagents-ui-kit/Cargo.toml", ()),
+    "ui-settings": ("cagents-ui-settings", ROOT / "crates/cagents-ui-settings/Cargo.toml", ()),
     "ui-transcript": ("cagents-ui-transcript", ROOT / "crates/cagents-ui-transcript/Cargo.toml", ()),
     "browser": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml",
                 ("--features", "browser-protocol-fixture")),
@@ -55,6 +56,7 @@ LANES = {
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
 CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "chat-host": "host", "terminal-host": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+              "ui-settings": "settings",
               "ui-transcript": "transcript",
               "browser": "browser"}
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)

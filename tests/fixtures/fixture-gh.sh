@@ -14,7 +14,8 @@
 #       those whose url is under https://github.com/OWNER/NAME/pull/, in file
 #       order. An optional fixtureReviewRequests counts the times the viewer
 #       was asked to review it. A fixtureReviewFiles array enables that PR's
-#       review context, file and discussion reads.
+#       review context, file and discussion reads. fixtureReviewThreads
+#       supplies the review threads, when present.
 #   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
 #       to return for case-insensitive matches in repo view.
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
@@ -24,6 +25,8 @@
 #       Work board's authored listing fails; every other read still answers.
 #   home/.config/fixture-forge-daemon-error  What gh says on stderr as every
 #       read by the daemon fails; the windows' reads still answer.
+#   home/.config/fixture-forge-discussion-error  What gh says on stderr
+#       when loading discussion, while the review context and files still load.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
 #       modification time, whenever the app resolves a repository. Any PNG,
 #       JPEG, GIF or WebP up to 1 MiB and 1024x1024 pixels.
@@ -391,6 +394,14 @@ pr() {
 
 review_read() {
     review_section=$1
+    case $review_section in
+        reviewThreads | comments | reviews)
+            if [ -f "$config/fixture-forge-discussion-error" ]; then
+                cat -- "$config/fixture-forge-discussion-error" >&2
+                exit 1
+            fi
+            ;;
+    esac
     check_seed
     found=$(seeded "$owner/$name" | jq -c --argjson number "${number:-0}" '
         first(.[] | select(.number == $number and (.fixtureReviewFiles | type) == "array")) // empty')
@@ -405,10 +416,12 @@ review_read() {
             | connection(.[$offset:$offset + 100];
                 if length > $offset + 100 then ($offset + 100 | tostring) else null end);
         (if $section == "context" then
-            del(.fixtureReviewFiles) + {viewerDidAuthor: (.author.login == $login),
+            del(.fixtureReviewFiles, .fixtureReviewThreads) + {viewerDidAuthor: (.author.login == $login),
                 reviews: connection([]; null), files: files}
          elif $section == "files" then
             {files: files}
+         elif $section == "reviewThreads" then
+            {reviewThreads: connection(.fixtureReviewThreads // []; null)}
          else
             {($section): connection([]; null)}
          end) as $pr
@@ -426,7 +439,7 @@ review_not_found() {
 
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
-    search_open= search_all= open_limit=50 all_limit=100 if_none_match=
+    search_open= search_all= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
             -i | --include) include=true ;;
@@ -452,6 +465,7 @@ api() {
                     open=*) search_open=${1#open=} ;;
                     all=*) search_all=${1#all=} ;;
                     openLimit=*) open_limit=${1#openLimit=} ;;
+                    openCursor=*) open_cursor=${1#openCursor=} ;;
                     allLimit=*) all_limit=${1#allLimit=} ;;
                 esac
                 fields=true
@@ -465,11 +479,19 @@ api() {
     if [ -z "$method" ]; then
         if "$fields"; then method=POST; else method=GET; fi
     fi
-    if [ "$endpoint" = graphql ] && [ -n "$search_all" ]; then
+    if [ "$endpoint" = graphql ] && [ -n "$search_open" ]; then
         # The Work board's authored listing: both searches name the
-        # repository as repo:OWNER/NAME and the viewer as @me.
-        slug=$(printf '%s\n' "$search_all" | sed -nE 's#.*repo:([^ ]+).*#\1#p')
-        trace "api graphql CagentsAuthoredPullRequests repository=$slug"
+        # repository as repo:OWNER/NAME and the viewer as @me. Its first
+        # request holds both searches; the open search's further pages come
+        # alone, from the offset its cursor names.
+        slug=$(printf '%s\n' "$search_open" | sed -nE 's#.*repo:([^ ]+).*#\1#p')
+        first=false
+        [ -z "$search_all" ] || first=true
+        if "$first"; then
+            trace "api graphql CagentsAuthoredPullRequests repository=$slug"
+        else
+            trace "api graphql CagentsAuthoredOpenPullRequests repository=$slug cursor=$open_cursor"
+        fi
         if [ -f "$config/fixture-forge-listing-error" ]; then
             cat -- "$config/fixture-forge-listing-error" >&2
             exit 1
@@ -477,17 +499,24 @@ api() {
         require_graphql_quota "$include"
         check_seed
         ! "$include" || headers '200 OK' graphql
-        seeded "$slug" | jq -c --arg login "$login" --argjson open "$open_limit" --argjson all "$all_limit" "$checks_jq"'
+        seeded "$slug" | jq -c --arg login "$login" --argjson open "$open_limit" \
+            --argjson all "${all_limit:-0}" --argjson from "${open_cursor:-0}" \
+            --argjson first "$first" "$checks_jq"'
             map(select(.author.login == $login)) | sort_by(.updatedAt) | reverse
             | def identity: {number, title, state, isDraft, headRefName, headRefOid,
                 headRepository, headRepositoryOwner, baseRefName, updatedAt, mergedAt, closedAt, url};
-            {data: {viewer: {login: $login},
-                open: {nodes: (map(select(.state == "OPEN")) | .[:$open] | map(identity + {
+            (map(select(.state == "OPEN"))) as $opened
+            | {open: {
+                pageInfo: {hasNextPage: (($opened | length) > $from + $open),
+                    endCursor: (($from + $open) | tostring)},
+                nodes: ($opened | .[$from:$from + $open] | map(identity + {
                     reviewDecision, additions, deletions,
                     commits: {nodes: [{commit: {statusCheckRollup:
                         (if (.statusCheckRollup // [] | length) == 0 then null
-                         else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]}}))},
-                all: {nodes: (.[:$all] | map(identity))}}}'
+                         else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]}}))}} as $page
+            | if $first then
+                {data: ({viewer: {login: $login}, all: {nodes: (.[:$all] | map(identity))}} + $page)}
+              else {data: ({viewer: {login: $login}} + $page)} end'
         return
     fi
     if [ "$endpoint" = graphql ]; then

@@ -28,6 +28,13 @@ impl std::ops::Deref for HistoryHarness {
 }
 
 impl HistoryHarness {
+    pub fn apply_step(&mut self, step: super::super::super::protocol::Step) {
+        if let Some(append) = step.history_append {
+            assert!(self.store.append_history(append).unwrap().is_empty());
+        }
+        self.apply(step.events);
+    }
+
     pub fn apply(&mut self, events: Vec<Event>) {
         let mut indices: BTreeMap<_, _> = self
             .snapshot

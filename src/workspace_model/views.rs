@@ -484,7 +484,8 @@ pub enum TerminalRemovalBasis {
         instance: uuid::Uuid,
     },
     /// Captured before the positive process-absence check, never refreshed
-    /// after that check. Eviction also invalidates an absence observation.
+    /// after that check. A replacement reservation or history eviction also
+    /// invalidates an absence observation.
     Absent {
         owner: crate::model::HostSessionProof,
         latest_worker: Option<uuid::Uuid>,

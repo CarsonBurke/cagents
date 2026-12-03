@@ -607,6 +607,7 @@ pub(super) fn resident_server(body: Option<String>) -> (Server, tempfile::TempDi
             socket_identity: (metadata.dev(), metadata.ino()),
             _directory: None,
             closed_snapshot: None,
+            retirement_published: false,
             published_exit_queue: None,
             session_stopping: false,
             attachment_preserved: false,
@@ -2613,6 +2614,139 @@ fn missing_install_commit_cannot_advertise_durable_continuity() {
         chat::NativeContinuity::ReconnectOnly
     );
 }
+
+#[test]
+fn a_failed_fresh_installation_retains_the_exact_reaper_and_allows_cancellation() {
+    for (committed, superseded, refused) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let mut fixture = resident_fixture();
+        fixture.server.installed = false;
+        let mut actor = RemoteActor::fixture_at(fixture.server.socket.clone());
+        let remote = Arc::get_mut(&mut actor.0).unwrap();
+        remote.identity = fixture.server.identity.clone();
+        remote.proof = fixture.server.proof.clone();
+        remote.epoch = fixture.server.epoch;
+        remote.installed.store(false, Ordering::Release);
+        *remote.state.get_mut().unwrap() = Arc::new(fixture.server.resident().unwrap());
+        let (control, startup_peer) = UnixStream::pair().unwrap();
+        let owner = Arc::new(StartupOwner {
+            control: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+            progress: Mutex::new(StartupProgress {
+                outcome: chat::protocol::LaunchOutcome::Uncertain,
+                ..Default::default()
+            }),
+            finished: std::sync::Condvar::new(),
+            #[cfg(target_os = "linux")]
+            observed: None,
+        });
+        *remote.startup.get_mut().unwrap() = Some(StartupConnection {
+            control: Some(control),
+            owner: owner.clone(),
+            committing: false,
+        });
+
+        let result = thread::scope(|scope| {
+            let helper = scope.spawn(|| {
+                let server = &mut fixture.server;
+                let (control, _) = crate::descriptor::accept(&server.listener).unwrap();
+                let request: Invocation = receive(&control, TIMEOUT).unwrap();
+                assert_eq!(request.method, "commit");
+                chat::protocol::LaunchCleanup::request_startup_cancel(&actor);
+                assert!(!disconnected(&startup_peer).unwrap());
+                if refused {
+                    send(
+                        &control,
+                        &Err::<Value, _>("Fixture refused installation"),
+                        TIMEOUT,
+                    )
+                    .unwrap();
+                    return;
+                }
+                if committed {
+                    server.invoke(request).unwrap();
+                }
+                if superseded {
+                    server.epoch = uuid::Uuid::new_v4();
+                }
+                // Drop the ACK even though the real helper may have applied the commit.
+                control.shutdown(std::net::Shutdown::Both).unwrap();
+
+                let mut ready = libc::pollfd {
+                    fd: server.listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: the listener and initialized pollfd live through this call.
+                let readable =
+                    unsafe { libc::poll(&mut ready, 1, (TIMEOUT * 2).as_millis() as i32) };
+                assert_eq!(readable, 1, "the proxy never asked the helper for proof");
+                let (control, _) = crate::descriptor::accept(&server.listener).unwrap();
+                let request: Invocation = receive(&control, TIMEOUT).unwrap();
+                assert_eq!(request.method, "state", "never resend the commit");
+                send(&control, &server.invoke(request), TIMEOUT).unwrap();
+            });
+            let result = actor.commit_installation();
+            helper.join().unwrap();
+            result
+        });
+        assert!(owner.cancelled.load(Ordering::Acquire));
+        assert!(disconnected(&startup_peer).unwrap());
+        let proved = committed && !superseded;
+        assert_eq!(result.is_ok(), proved, "{result:?}");
+        assert_eq!(actor.state().installed, proved);
+        owner.progress.lock().unwrap().reaped = true;
+        assert!(chat::protocol::LaunchCleanup::startup_reaped(&actor));
+        assert_eq!(
+            chat::protocol::LaunchCleanup::startup_cleanup_proof(&actor),
+            Some(chat::protocol::LaunchOutcome::Uncertain),
+        );
+        owner.progress.lock().unwrap().outcome = chat::protocol::LaunchOutcome::TeardownProved;
+        assert_eq!(
+            chat::protocol::LaunchCleanup::startup_cleanup_proof(&actor),
+            Some(chat::protocol::LaunchOutcome::TeardownProved),
+        );
+    }
+}
+
+#[test]
+fn ordinary_exit_releases_an_already_waiting_startup_cleanup_caller() {
+    use chat::protocol::{LaunchCleanup, LaunchOutcome};
+    let (control, peer) = UnixStream::pair().unwrap();
+    let owner = StartupOwner {
+        control: Mutex::new(Some(control)),
+        cancelled: AtomicBool::new(false),
+        progress: Mutex::new(StartupProgress {
+            outcome: LaunchOutcome::Uncertain,
+            ..Default::default()
+        }),
+        finished: std::sync::Condvar::new(),
+        #[cfg(target_os = "linux")]
+        observed: None,
+    };
+    thread::scope(|scope| {
+        let cleanup = scope.spawn(|| owner.cleanup());
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        assert_eq!(std::io::Read::read(&mut &peer, &mut [0]).unwrap(), 0);
+        owner.request_startup_cancel();
+        assert!(
+            cleanup
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .contains("Daemon shutdown")
+        );
+    });
+    assert_eq!(
+        owner.startup_cleanup_proof(),
+        Some(LaunchOutcome::Uncertain)
+    );
+}
+
 #[test]
 fn acknowledged_install_cannot_be_reversed_by_an_inflight_precommit_observation() {
     let root = tempfile::tempdir_in("/var/tmp").unwrap();

@@ -2554,8 +2554,10 @@ impl Cagents {
         if let Some(reopening) = self.resume_ui.reopening.get_mut(&card) {
             reopening.stage = ReopenStage::Failed;
         }
-        self.cards
-            .insert(card, CardRuntime::Failed(super::sentence(error).into()));
+        self.cards.insert(
+            card,
+            CardRuntime::Failed(crate::ui_controls::sentence(error).into()),
+        );
         Task::none()
     }
 

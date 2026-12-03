@@ -865,6 +865,66 @@ fn chat_read_reports_remote_endpoint_failure_without_retiring_owned_chat() {
 }
 
 #[test]
+fn a_conversation_takes_the_graphical_session_current_as_it_starts() {
+    let pairs = |entries: &[(&str, &str)]| {
+        entries
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let recipe = LaunchRecipe {
+        program: "/bin/agent".into(),
+        arguments: Vec::new(),
+        working_directory: "/".into(),
+        environment: [("DISPLAY".to_owned(), ":5".to_owned())].into(),
+        unset_environment: ["SSH_AUTH_SOCK".to_owned()].into(),
+    };
+    // A resumed conversation's recorded environment, from an earlier login.
+    let mut process = recipe.clone();
+    process.environment.extend(pairs(&[
+        ("WAYLAND_DISPLAY", "wayland-old"),
+        ("NIRI_SOCKET", "/run/old.sock"),
+        ("XDG_SESSION_TYPE", "x11"),
+        ("PATH", "/recorded/bin"),
+    ]));
+    let selected = pairs(&[
+        ("WAYLAND_DISPLAY", "wayland-client"),
+        ("PATH", "/client/bin"),
+    ])
+    .into_iter()
+    .collect();
+    take_current_session(
+        &mut process,
+        &recipe,
+        &selected,
+        pairs(&[
+            ("WAYLAND_DISPLAY", "wayland-manager"),
+            ("NIRI_SOCKET", "/run/now.sock"),
+            ("DISPLAY", ":0"),
+            ("SSH_AUTH_SOCK", "/run/agent"),
+        ]),
+        &pairs(&[
+            ("XDG_CURRENT_DESKTOP", "niri"),
+            ("NIRI_SOCKET", "/run/daemon.sock"),
+        ])
+        .into_iter()
+        .collect(),
+    );
+    let get = |name: &str| process.environment.get(name).map(String::as_str);
+    // The client's own first, then the user manager's.
+    assert_eq!(get("WAYLAND_DISPLAY"), Some("wayland-client"));
+    assert_eq!(get("NIRI_SOCKET"), Some("/run/now.sock"));
+    // What the recipe sets or unsets is the recipe's.
+    assert_eq!(get("DISPLAY"), Some(":5"));
+    assert_eq!(get("SSH_AUTH_SOCK"), None);
+    // Then the daemon's own; one none has is not handed on from the
+    // recorded login. Other variables stay as recorded.
+    assert_eq!(get("XDG_CURRENT_DESKTOP"), Some("niri"));
+    assert_eq!(get("XDG_SESSION_TYPE"), None);
+    assert_eq!(get("PATH"), Some("/recorded/bin"));
+}
+
+#[test]
 fn native_constructor_environment_is_private_once_and_preserves_precedence_and_removals() {
     let root = tempfile::tempdir().unwrap();
     for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
@@ -1230,6 +1290,15 @@ fn claude_adapter_keeps_receipts_out_of_host_test_data() {
             .any(|event| matches!(event, Event::PermissionDenied(_)))
     );
     assert!(!data.data_local_dir().join("claude-blocked-calls").exists());
+}
+
+#[test]
+fn unregistered_antigravity_home_offers_account_recovery() {
+    let failure = launch_account_error(
+        crate::account::registry::LaunchAccountError::UnregisteredAntigravityHome,
+    );
+    assert_eq!(failure.code, ProtocolErrorCode::AccountRemoved);
+    assert!(!failure.retryable);
 }
 
 #[test]
@@ -3188,6 +3257,7 @@ fn automatic_handoff(fail_publication: bool) {
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![
                     Event::Ready(true),
@@ -3279,6 +3349,7 @@ done
         suppress_current_notification: false,
         notification_preview: None,
         compaction: None,
+        history_append: None,
         writes: vec![json!({"ready": true})],
         events: vec![
             Event::Ready(true),
@@ -3622,6 +3693,7 @@ fn account_recovery_requires_provider_confirmation_not_the_resume_hint() {
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: vec![json!({"id":"saved-conversation"})],
                 events: Vec::new(),
             })
@@ -3631,6 +3703,7 @@ fn account_recovery_requires_provider_confirmation_not_the_resume_hint() {
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![Event::Session {
                     id: value["id"].as_str().unwrap().to_owned(),
@@ -3714,6 +3787,7 @@ impl Adapter for ActiveFixture {
             suppress_current_notification: false,
             notification_preview: None,
             compaction: None,
+            history_append: None,
             writes: Vec::new(),
             events: if matches!(command, Command::Interrupt) {
                 vec![Event::Status {
@@ -3821,6 +3895,7 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
         suppress_current_notification: false,
         notification_preview: None,
         compaction: None,
+        history_append: None,
         writes: Vec::new(),
         events: vec![Event::Status {
             busy: true,
@@ -4016,6 +4091,7 @@ impl Adapter for Echo {
             suppress_current_notification: false,
             notification_preview: None,
             compaction: None,
+            history_append: None,
             writes: vec![json!({"tick": true})],
             events: Vec::new(),
         })
@@ -4026,6 +4102,7 @@ impl Adapter for Echo {
             suppress_current_notification: false,
             notification_preview: None,
             compaction: None,
+            history_append: None,
             writes: Vec::new(),
             events: vec![Event::Waiting(self.0)],
         })
@@ -4102,6 +4179,7 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: vec![json!({"interrupt": true})],
                 events: Vec::new(),
             })
@@ -4111,6 +4189,7 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![if value.get("ready").is_some() {
                     Event::Session {
@@ -4322,6 +4401,7 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: vec![json!({"tick": true})],
                 events: Vec::new(),
             })
@@ -4331,6 +4411,7 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![Event::AgentAddress(chat::AgentAddress {
                     address: "a1892b93e88999a7d".into(),

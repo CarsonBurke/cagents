@@ -26,6 +26,8 @@ mod floor;
 mod floor_display;
 mod floor_prediction;
 mod handoff;
+#[cfg(feature = "ui")]
+pub mod held_prompt_history;
 pub mod in_flight;
 mod installed;
 #[cfg(target_os = "linux")]
@@ -200,6 +202,13 @@ pub enum UpdateError {
     ReleaseAssetMissing(String),
     #[error("another update is already running")]
     Busy,
+    #[error(
+        "The daemon is Ready and its original inventory was verified, but the update could not record recovery: {detail}. Run `cagents --no-start daemon status` and `cagents --no-start terminal list`; repair the update-state directory permissions or free disk space before retrying."
+    )]
+    RecoveryUnrecorded {
+        serving: Box<crate::model::HostSessionProof>,
+        detail: String,
+    },
     #[error(transparent)]
     TargetRecoveryRequired(Box<recovery::TargetRecoveryRequired>),
     #[error("Update cancelled")]
@@ -2978,12 +2987,16 @@ fn perform_update(
     // The launch fence now holds new work, as the drain did until here.
     drop(drain);
     confirmation::check_cancelled(state, job)?;
+    #[cfg(target_os = "linux")]
+    guard.capture_window_displays()?;
     let native_startup_verified = windows::verify_candidate(
         state,
         job,
         guard.has_running_windows()?,
         &cancellation,
         || candidate::archive_binary(&release, &archive, "cagents-ui", &cancellation),
+        #[cfg(target_os = "linux")]
+        guard.window_displays(),
     )?;
     set_phase(
         state,
@@ -3001,6 +3014,8 @@ fn perform_update(
             job,
             prepared_slots,
             recovery.retained_source(confirmed.replaces_daemon),
+            #[cfg(target_os = "linux")]
+            guard.window_displays().cloned(),
         )?;
     }
     // The build these windows run, to return to if the new one cannot open.
@@ -3031,6 +3046,10 @@ fn perform_update(
             ));
         }
     }
+    let target_root = installation.prefix.join("versions").join(&release.version);
+    let target_daemon = target_root.join("bin/cagentsd");
+    #[cfg(target_os = "linux")]
+    let mut candidate_launch_dispatched = false;
     let mut install_result = (|| {
         if confirmed.replaces_daemon {
             // A failed prepare can strand an immutable Prepared checkpoint.
@@ -3069,11 +3088,6 @@ fn perform_update(
             survivors,
             &mut guard,
         )?;
-        let target_daemon = installation
-            .prefix
-            .join("versions")
-            .join(&release.version)
-            .join("bin/cagentsd");
         if confirmed.replaces_daemon {
             survivors.authorize_successor(
                 &target_daemon,
@@ -3102,6 +3116,10 @@ fn perform_update(
                 survivors,
             )?;
         }
+        #[cfg(target_os = "linux")]
+        {
+            candidate_launch_dispatched = confirmed.replaces_daemon || confirmed.daemon.is_none();
+        }
         run_installer(
             installation,
             &release,
@@ -3128,9 +3146,33 @@ fn perform_update(
         survivors,
         &guard,
     );
-    // Do not let a recovery UI autostart the frozen previous executable while
-    // ownership or Prepared recovery is unresolved.
-    recovery_result?;
+    #[cfg(target_os = "linux")]
+    let recovery_result = match recovery_result {
+        Err(error)
+            if windows::successor_may_hold_launch_fence(
+                &installation.prefix,
+                &target_root,
+                candidate_launch_dispatched,
+                crate::daemon::running_executable()
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            ) =>
+        {
+            survivors.finish_failed_window_handoff(handoff);
+            return windows::reopen_failed_successor(
+                state,
+                job,
+                &target_root,
+                recovery.census.as_ref(),
+                guard,
+                error,
+                None,
+            );
+        }
+        result => result,
+    };
+    let recording_error = recording_error_before_reopen(recovery_result)?;
     let slots = guard.reopened_slots();
     let reopen_result = guard
         .relaunch_closed_windows(&installation.prefix.join("current/bin/cagents-ui"))
@@ -3161,16 +3203,23 @@ fn perform_update(
                 &candidate,
                 &previous,
                 &slots,
+                #[cfg(target_os = "linux")]
+                (state, job),
             ))
         }
         _ => None,
     };
-    let handoff_kind = verify_reopened_service(
-        &recovery,
-        state,
-        job,
-        install_result.is_ok().then_some(survivors),
-        reopen_result.is_ok(),
+    let handoff_kind = recording_error.map_or_else(
+        || {
+            verify_reopened_service(
+                &recovery,
+                state,
+                job,
+                install_result.is_ok().then_some(survivors),
+                reopen_result.is_ok(),
+            )
+        },
+        Err,
     );
     let (new, old) = (&release.version, &installation.version);
     match restored {
@@ -3222,9 +3271,7 @@ fn finish_reopening_windows(
             };
             let error = match handoff {
                 Ok(_) => error,
-                Err(service) => invalid(format!(
-                    "{error} Daemon inventory verification also failed: {service}"
-                )),
+                Err(service) => invalid(format!("{error} {service}")),
             };
             return report_recovery_failure(state, job, error);
         }
@@ -3263,6 +3310,7 @@ fn restore_previous_build(
     candidate: &Path,
     previous: &Path,
     slots: &[String],
+    #[cfg(target_os = "linux")] (state, job): (&Path, &UpdateJob),
 ) -> Result<io::Result<()>, UpdateError> {
     // A window or daemon starting this moment holds the launch fence briefly.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -3280,6 +3328,10 @@ fn restore_previous_build(
     if guard.has_running_windows()? {
         return Err(invalid("a window of the new build is open"));
     }
+    #[cfg(target_os = "linux")]
+    let mut guard = guard;
+    #[cfg(target_os = "linux")]
+    windows::restore_displays(&mut guard, state, job, slots)?;
     installed::restore_current(prefix, &candidate.canonicalize()?, previous)?;
     Ok(guard.relaunch_windows(slots, &previous.join("bin/cagents-ui")))
 }
@@ -3298,28 +3350,41 @@ fn verify_reopened_service(
     let absence = (!recovery.shutdown_requested && census.source.is_none())
         .then(|| census.verify_absence().ok())
         .flatten();
-    let receipt = if let Some(absence) = absence {
-        absence
+    let (receipt, recording_error) = if let Some(absence) = absence {
+        (absence, None)
     } else {
         let target = state
             .parent()
             .ok_or_else(|| invalid("Update state has no installation root"))?
             .join("versions")
             .join(&job.version);
-        if windows_ready {
-            census.verify_with_target_retiring(&target, state, &job.id)?
+        let recorded = if windows_ready {
+            census.verify_with_target_retiring(&target, state, &job.id)
         } else {
-            census.verify_with_target(&target, state, &job.id)?
+            census.verify_with_target(&target, state, &job.id)
+        };
+        match recorded {
+            Ok(receipt) => (receipt, None),
+            #[cfg(target_os = "linux")]
+            Err(error) => (census.verify_with_target_transient(&target)?, Some(error)),
+            #[cfg(not(target_os = "linux"))]
+            Err(error) => return Err(error),
         }
     };
-    receipt.save(&recovery::outcome_path(state, &job.id))?;
+    if receipt.usable()
+        && let Some(successor) = successor
+    {
+        successor.confirm_successor(&receipt)?;
+        successor.record_verified_pauses(&receipt.outcome, |id| census.has_recorded_chat(*id));
+    }
+    if let Some(error) =
+        recording_error.or_else(|| receipt.save(&recovery::outcome_path(state, &job.id)).err())
+    {
+        return finish_recording_recovery(&receipt, vec![error.to_string()]);
+    }
     if matches!(receipt.outcome, recovery::Outcome::NoSource) {
         Ok(Handoff::NoDaemon)
     } else if receipt.usable() {
-        if let Some(successor) = successor {
-            successor.confirm_successor(&receipt)?;
-            successor.record_verified_pauses(&receipt.outcome, |id| census.has_recorded_chat(*id));
-        }
         Ok(Handoff::Served)
     } else {
         Err(receipt.failure())
@@ -3756,7 +3821,17 @@ fn finish_handoff(
             job.message = NO_DAEMON_INSTALLED.into();
             recording_errors.extend(write_job(state, job).err().map(|e| e.to_string()));
         }
-        return finish_recording_recovery(state, job, recording_errors).map(|()| Handoff::NoDaemon);
+        if !recording_errors.is_empty() {
+            return report_recovery_failure(
+                state,
+                job,
+                invalid(format!(
+                    "No daemon was serving, but the update could not record that result: {}",
+                    recording_errors.join("; ")
+                )),
+            );
+        }
+        return Ok(Handoff::NoDaemon);
     }
     if verified.usable() {
         let saved = verified.save(&outcome_path);
@@ -3775,7 +3850,7 @@ fn finish_handoff(
         if require_successor(job, result, survivors, &verified) {
             recording_errors.extend(write_job(state, job).err().map(|e| e.to_string()));
         }
-        return finish_recording_recovery(state, job, recording_errors).map(|()| Handoff::Served);
+        return finish_recording_recovery(&verified, recording_errors);
     }
     if needed {
         let permission = match census.inspect_restart() {
@@ -3940,7 +4015,7 @@ fn finish_handoff(
             " The terminal service is ready and its original terminal inventory was verified.",
         );
         recording_errors.extend(write_job(state, job).err().map(|e| e.to_string()));
-        finish_recording_recovery(state, job, recording_errors).map(|()| Handoff::Served)
+        finish_recording_recovery(&verified, recording_errors)
     } else {
         if let Err(error) = verified.save(&outcome_path) {
             eprintln!("Could not save recovery proof: {error}");
@@ -3990,27 +4065,43 @@ fn probe_recovery(
         Ok(receipt) => Ok(receipt),
         Err(error) => {
             errors.push(error.to_string());
+            #[cfg(target_os = "linux")]
+            if let Ok(receipt) = census.verify_with_target_transient(target) {
+                return Ok(receipt);
+            }
             census.unobserved(&error)
         }
     }
 }
 
 fn finish_recording_recovery(
-    state: &Path,
-    job: &mut UpdateJob,
+    verified: &recovery::Receipt,
     errors: Vec<String>,
-) -> Result<(), UpdateError> {
+) -> Result<Handoff, UpdateError> {
     if errors.is_empty() {
-        return Ok(());
-    }
-    report_recovery_failure(
-        state,
-        job,
-        invalid(format!(
-            "The daemon is Ready and its original inventory was verified, but the update could not record recovery: {}. Run `cagents --no-start daemon status` and `cagents --no-start terminal list`; repair the update-state directory permissions or free disk space before retrying.",
+        Ok(Handoff::Served)
+    } else if let recovery::Outcome::Usable { serving, .. } = &verified.outcome {
+        Err(UpdateError::RecoveryUnrecorded {
+            serving: Box::new(serving.clone()),
+            detail: errors.join("; "),
+        })
+    } else {
+        Err(invalid(format!(
+            "{} Could not record recovery: {}",
+            verified.failure(),
             errors.join("; ")
-        )),
-    )
+        )))
+    }
+}
+
+fn recording_error_before_reopen(
+    recovered: Result<Handoff, UpdateError>,
+) -> Result<Option<UpdateError>, UpdateError> {
+    match recovered {
+        Ok(_) => Ok(None),
+        Err(error @ UpdateError::RecoveryUnrecorded { .. }) => Ok(Some(error)),
+        Err(error) => Err(error),
+    }
 }
 
 fn report_recovery_failure<T>(
@@ -6842,6 +6933,17 @@ finally:
             }
             return;
         }
+        if std::env::var(MODE).unwrap() == "target-verifier" {
+            let census = PathBuf::from(std::env::var_os("CAGENTS_TEST_VERIFIER_CENSUS").unwrap());
+            let outcome = PathBuf::from(std::env::var_os("CAGENTS_TEST_VERIFIER_OUTCOME").unwrap());
+            let root = PathBuf::from(std::env::var_os("CAGENTS_TEST_HEADLESS_ROOT").unwrap());
+            if recovery::verify_file(&census, &outcome, false, false, false, false).is_ok() {
+                fs::write(root.join("candidate-verifier-answered"), b"ready").unwrap();
+            } else {
+                std::process::exit(1);
+            }
+            return;
+        }
         if std::env::var(MODE).unwrap() == "daemon" {
             // Exercise the real admission barrier while the worker still owns
             // the update fence. Recovery has to inherit that exact authority.
@@ -7154,6 +7256,29 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
         if failure == "recovery-recording-failure" {
             fs::create_dir(root.path().join("status.json")).unwrap();
             fs::create_dir(recovery::outcome_path(root.path(), &job.id)).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                // The worker can only verify the candidate through its
+                // matched CLI, as when the target speaks a newer wire. Make
+                // the canonical outcome path unwritable without breaking
+                // the daemon's authenticated, generation-bracketed census.
+                let target = root.path().join("versions/new/bin/cagents");
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(&target, r#"#!/usr/bin/python3
+import os, pathlib, sys
+_, no_start, daemon, verify, census_flag, census, outcome_flag, outcome = sys.argv
+assert (no_start, daemon, verify, census_flag, outcome_flag) == ('--no-start', 'daemon', 'verify-update-census', '--census', '--outcome')
+os.environ['CAGENTS_TEST_HEADLESS_RECOVERY']='target-verifier'
+os.environ['CAGENTS_TEST_HEADLESS_ROOT']=str(pathlib.Path(__file__).resolve().parents[3])
+os.environ['CAGENTS_TEST_VERIFIER_CENSUS']=census
+os.environ['CAGENTS_TEST_VERIFIER_OUTCOME']=outcome
+executable=os.environ['CAGENTS_TEST_HEADLESS_EXEC']
+os.execv(executable, [executable, '--exact',
+    'update::tests::transferred_lease_skips_source_prepare_and_survives_installer_start_failure',
+    '--nocapture', '--test-threads=1'])
+"#).unwrap();
+                fs::set_permissions(target, fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
         let mut installer_result = if matches!(
             failure.as_str(),
@@ -7449,7 +7574,29 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
             if failure == "recovery-recording-failure" {
                 assert!(root.path().join("daemon-ready").exists());
                 assert!(HostLease::is_held(&paths).unwrap());
-                assert!(job.message.contains("could not record recovery"));
+                #[cfg(target_os = "linux")]
+                assert!(root.path().join("candidate-verifier-answered").exists());
+                let recording = recording_error_before_reopen(settled).unwrap();
+                let Some(error @ UpdateError::RecoveryUnrecorded { .. }) = recording else {
+                    panic!(
+                        "Ready verification must survive the failed receipt write: {recording:?}"
+                    );
+                };
+                let message = error.to_string();
+                assert!(message.contains("inventory was verified"));
+                assert!(message.contains("could not record recovery"));
+                assert!(!message.contains("unverified"));
+                assert!(message.contains("--no-start daemon status"));
+                assert!(matches!(
+                    finish_reopening_windows(
+                        root.path(),
+                        &mut job,
+                        Ok(()),
+                        Err(error),
+                        Ok(Some("fixture window reported ready".to_owned())),
+                    ),
+                    Err(UpdateError::RecoveryUnrecorded { .. })
+                ));
             } else if failure == "start-nonzero-with-service" {
                 assert!(root.path().join("daemon-ready").exists());
                 assert!(job.message.contains("inventory was verified"));

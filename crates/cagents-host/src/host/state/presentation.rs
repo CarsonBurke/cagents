@@ -307,7 +307,7 @@ pub(in crate::host) fn snapshot(
     after: u64,
 ) -> Result<Option<TerminalSnapshot>, ProtocolError> {
     for _ in 0..4 {
-        let (handle, offset, rows, epoch, shown, gate, requested_base) = {
+        let (handle, offset, rows, epoch, shown, share_rows, gate, requested_base) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             let handle = state.history_handle(client, id)?;
             let revision = state.presentation_revision(client, id);
@@ -315,12 +315,22 @@ pub(in crate::host) fn snapshot(
                 return Ok(None);
             }
             let view = &state.subscriptions.viewports[&(client, id)];
+            let mut visible = state
+                .subscriptions
+                .by_terminal
+                .get(&id)
+                .into_iter()
+                .flat_map(BTreeMap::values)
+                .filter(|&&visibility| visibility == TerminalVisibility::Visible);
+            let shown = visible.next().is_some();
+            let share_rows = visible.next().is_some();
             (
                 handle.clone(),
                 view.offset,
                 view.size.map(|size| size.rows),
                 view.epoch,
-                state.subscriptions.visibility(id) == TerminalVisibility::Visible,
+                shown,
+                share_rows,
                 Arc::clone(&state.control_gate),
                 state
                     .subscriptions
@@ -332,7 +342,7 @@ pub(in crate::host) fn snapshot(
         // Queue the read as terminal I/O, so no read enters a worker while an
         // exclusive request holds the gate; wait for its frame outside it.
         let captured = handle
-            .viewport_snapshot_admitted(offset, rows, shown, || gate.terminal_io())
+            .viewport_snapshot_admitted(offset, rows, shown, share_rows, || gate.terminal_io())
             .map_err(|message| {
                 ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true)
             })?;

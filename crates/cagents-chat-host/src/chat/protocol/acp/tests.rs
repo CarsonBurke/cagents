@@ -822,10 +822,7 @@ fn an_unconfirmed_first_model_choice_retires_the_session_on_deadline() {
         reasoning: Some("low".into()),
     })
     .unwrap();
-    assert!(matches!(
-        acp.metadata_wake(),
-        Some(MetadataWake::RetryAt(_))
-    ));
+    assert!(acp.metadata_wake().unwrap().retry_at.is_some());
     acp.first_model_deadline = Some(Instant::now());
     let step = acp.refresh_metadata().unwrap();
     assert!(step.writes.is_empty());
@@ -1534,6 +1531,30 @@ fn statuses(step: &Step) -> Vec<(bool, &str)> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn queued_byte_budget_counts_each_compact_block() {
+    let mut acp = adapter(&[], None);
+    let blocks = vec![
+        json!({"type":"text","text":"Interpret \"café\".\n"}),
+        json!({"type":"image","mimeType":"image/png","data":"AAECAwQF"}),
+    ];
+    let block_bytes: usize = blocks.iter().map(|block| block.to_string().len()).sum();
+    acp.queue("first".into(), vec![], blocks.clone(), vec![])
+        .unwrap();
+    assert_eq!(acp.queued[0].bytes, block_bytes);
+
+    // Account for earlier queued data without allocating a full size fixture.
+    acp.queued[0].bytes = MAX_QUEUED_BYTES - block_bytes;
+    acp.queue("fills budget".into(), vec![], blocks.clone(), vec![])
+        .unwrap();
+    assert_eq!(acp.queued[1].bytes, block_bytes);
+    assert!(
+        acp.queue("over budget".into(), vec![], blocks, vec![])
+            .is_err()
+    );
+    assert_eq!(acp.queued.len(), 2);
 }
 
 #[test]
@@ -2454,6 +2475,7 @@ fn a_resumed_conversation_replays_into_one_bounded_history() {
             has_earlier,
             unfetched,
         },
+        Event::HistoryLoading(false),
         ..,
     ] = step.events.as_slice()
     else {
@@ -3597,6 +3619,120 @@ fn invoke(call: &str, role: &str, prompt: &str, status: &str) -> Value {
     json!({"sessionUpdate": "tool_call", "toolCallId": call, "name": "invoke_subagent",
         "kind": "other", "title": "Run invoke_subagent", "status": status,
         "rawInput": {"Model": "inherit", "Prompt": prompt, "Role": role, "TypeName": "self"}})
+}
+
+fn write_subagent_record(
+    home: &std::path::Path,
+    parent: &str,
+    call: &str,
+    result_child: &str,
+) -> rusqlite::Connection {
+    fn field(number: u64, value: &[u8]) -> Vec<u8> {
+        fn encode(mut value: u64, output: &mut Vec<u8>) {
+            while value >= 128 {
+                output.push((value as u8 & 127) | 128);
+                value >>= 7;
+            }
+            output.push(value as u8);
+        }
+        let mut output = Vec::new();
+        encode((number << 3) | 2, &mut output);
+        encode(value.len() as u64, &mut output);
+        output.extend(value);
+        output
+    }
+
+    let root = home.join(".gemini/antigravity-cli");
+    let subagents = root.join(format!("brain/{parent}/.system_generated/subagents"));
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(
+        subagents.join(format!("{CHILD}.json")),
+        json!({"conversationId": CHILD, "spawnStepIndex": 7}).to_string(),
+    )
+    .unwrap();
+
+    let conversations = root.join("conversations");
+    std::fs::create_dir_all(&conversations).unwrap();
+    let db = rusqlite::Connection::open(conversations.join(format!("{parent}.db"))).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER,
+                             step_format INTEGER, step_payload BLOB)",
+    )
+    .unwrap();
+    let tool_call = [field(1, call.as_bytes()), field(2, b"invoke_subagent")].concat();
+    let agent = field(5, &field(1, result_child.as_bytes()));
+    let title_parts = [field(9, &field(1, b"Started ")), field(9, &agent)].concat();
+    let result = field(3, &title_parts);
+    let step = [
+        field(5, &field(4, &tool_call)),
+        field(140, &field(2, &result)),
+    ]
+    .concat();
+    db.execute("INSERT INTO steps VALUES (7, 132, 0, ?1)", [step])
+        .unwrap();
+    db
+}
+
+#[test]
+fn an_antigravity_invocation_record_identifies_a_child_among_silent_peers() {
+    for (result_child, saved_before_approval, verifies) in [
+        (CHILD, true, true),
+        (CHILD, false, true),
+        (OTHER_CHILD, true, false),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut launch = launch(&[], None);
+        launch.provider = crate::agent::Provider::Antigravity;
+        launch
+            .recipe
+            .environment
+            .insert("HOME".into(), home.path().to_str().unwrap().into());
+        let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+        let session = ready(&mut acp);
+        let turn = prompt(&mut acp, "Have two subagents check the changes.");
+        for (call, role) in [("call_10", "Release Checker"), ("call_11", "Diff Reviewer")] {
+            acp.receive(update(
+                &session,
+                invoke(call, role, "Check the changes", "completed"),
+            ))
+            .unwrap();
+        }
+        let record = saved_before_approval
+            .then(|| write_subagent_record(home.path(), &session, "call_10", result_child));
+        let step = acp
+            .receive(asks(
+                &session,
+                "child-approval",
+                child_command(CHILD, "call_12", "git diff --check", "pending"),
+            ))
+            .unwrap();
+        let owner = if verifies && saved_before_approval {
+            "tool:call_10"
+        } else {
+            CHILD
+        };
+        assert_eq!(child_steps(&step)[0].0, owner);
+        assert!(
+            listed(&step)
+                .iter()
+                .any(|(id, _, _, waiting)| { *id == owner && *waiting == Some(true) })
+        );
+        // Keep the provider's SQLite connection open through both reads.
+        let _record = record.unwrap_or_else(|| {
+            write_subagent_record(home.path(), &session, "call_10", result_child)
+        });
+        let step = acp
+            .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert_eq!(
+            step.events.iter().any(|event| matches!(
+                event,
+                Event::SubagentMerged { from, into } if from == CHILD && into == "tool:call_10"
+            )),
+            verifies && !saved_before_approval,
+        );
+    }
 }
 
 fn child_command(child: &str, call: &str, line: &str, status: &str) -> Value {
@@ -4748,34 +4884,296 @@ fn a_pending_subagent_call_is_listed_once_it_starts() {
     );
 }
 
-/// A subagent's request after its turn has ended does not show it waiting
-/// again.
-#[test]
-fn an_ended_subagent_asking_is_not_shown_waiting() {
-    let mut acp = adapter(&[], None);
-    let session = ready(&mut acp);
-    let turn = prompt(&mut acp, "Have a subagent build it.");
+fn settle_parent_with_child(acp: &mut Acp, session: &str) {
+    let turn = prompt(acp, "Have a subagent build it.");
     acp.receive(update(
-        &session,
-        invoke("call_1", "Builder", "Run make.", "in_progress"),
+        session,
+        invoke("call_1", "Builder", "Run make.", "completed"),
     ))
     .unwrap();
     acp.receive(update(
-        &session,
-        child_command(CHILD, "call_2", "make all", "in_progress"),
+        session,
+        child_command(CHILD, "call_2", "make install", "pending"),
     ))
     .unwrap();
     acp.receive(reply(&turn, json!({"stopReason": "end_turn"})))
         .unwrap();
+}
+
+#[test]
+fn a_saved_invocation_names_an_earlier_child_without_starting_a_pending_invocation() {
+    let home = tempfile::tempdir().unwrap();
+    let mut launch = launch(&[], None);
+    launch.provider = crate::agent::Provider::Antigravity;
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), home.path().to_str().unwrap().into());
+    let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+    let session = ready(&mut acp);
+    let turn = prompt(&mut acp, "Have a subagent build it.");
+    acp.receive(update(
+        &session,
+        invoke("call_1", "Builder", "Build the project.", "completed"),
+    ))
+    .unwrap();
+    let _record = write_subagent_record(home.path(), &session, "call_1", CHILD);
+    acp.receive(reply(&turn, json!({"stopReason": "end_turn"})))
+        .unwrap();
+
+    prompt(&mut acp, "Start another check.");
+    let pending = acp
+        .receive(update(
+            &session,
+            invoke("call_held", "Linter", "Run lints.", "pending"),
+        ))
+        .unwrap();
+    assert!(listed(&pending).is_empty());
     let step = acp
         .receive(asks(
             &session,
-            "1",
-            child_command(CHILD, "call_3", "make install", "pending"),
+            "child-approval",
+            child_command(CHILD, "call_2", "make install", "pending"),
         ))
         .unwrap();
     assert_eq!(request(&step).title, "Builder: make install");
+    assert_eq!(child_steps(&step)[0].0, "tool:call_1");
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Running), Some(true))]
+    );
+}
+
+#[test]
+fn an_out_of_turn_child_approval_stays_answerable_across_a_parent_prompt() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    settle_parent_with_child(&mut acp, &session);
+    let parent = prompt(&mut acp, "Summarize the build.");
+    let step = acp
+        .receive(asks(
+            &session,
+            "child-approval",
+            child_command(CHILD, "call_2", "make install", "pending"),
+        ))
+        .unwrap();
+    let approval = request(&step);
+    assert_eq!(approval.title, "Builder: make install");
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Running), Some(true))]
+    );
+    assert!(step.writes.is_empty());
+    assert_eq!(child_steps(&step).last().unwrap().2, ToolStatus::Running);
+    let step = acp
+        .receive(reply(&parent, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(
+        step.writes
+            .iter()
+            .all(|write| write["method"] == "session/list"),
+        "{:?}",
+        step.writes
+    );
+    assert!(child_steps(&step).is_empty());
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Waiting(false) | Event::RequestResolved { .. }))
+    );
+
+    let step = acp
+        .command(Command::Answer {
+            request_id: approval.id,
+            action: "allow".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(only_write(&step)["id"], "child-approval");
+    assert_eq!(only_write(&step)["result"]["outcome"]["optionId"], "allow");
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Ended), Some(false))]
+    );
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Waiting(false)))
+    );
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "call_2", "make install", "completed"),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&step)[0].2, ToolStatus::Succeeded);
+    assert_eq!(prompt(&mut acp, "Continue.")["method"], "session/prompt");
+}
+
+#[test]
+fn stopping_antigravity_cancels_a_pending_background_child_approval() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    settle_parent_with_child(&mut acp, &session);
+    let approval = asks(
+        &session,
+        "child-approval",
+        child_command(CHILD, "call_2", "make install", "pending"),
+    );
+    acp.receive(approval).unwrap();
+    let parent = prompt(&mut acp, "Summarize the build.");
+
+    let step = acp.command(Command::Interrupt).unwrap();
+    assert_eq!(step.writes[0]["method"], "session/cancel");
+    assert_eq!(step.writes[1]["id"], "child-approval");
+    assert_eq!(step.writes[1]["result"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Ended), Some(false))]
+    );
+    assert_eq!(child_steps(&step)[0].2, ToolStatus::Stopped);
+    acp.receive(reply(&parent, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert_eq!(prompt(&mut acp, "Continue.")["method"], "session/prompt");
+}
+
+#[test]
+fn an_out_of_turn_child_question_reaches_its_row_before_the_tool_update() {
+    for known_child in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        if known_child {
+            settle_parent_with_child(&mut acp, &session);
+        }
+        let call = format!("{CHILD}:call_ask");
+        if known_child {
+            acp.receive(update(
+                &session,
+                json!({"sessionUpdate": "tool_call_update",
+                "toolCallId": call, "status": "pending"}),
+            ))
+            .unwrap();
+        }
+        let mut form = agy_questions(&session);
+        form["params"]["toolCallId"] = json!(call);
+        let step = acp.receive(form).unwrap();
+        let question = request(&step);
+        let (id, who) = if known_child {
+            ("tool:call_1", "Builder")
+        } else {
+            (CHILD, "Subagent")
+        };
+        assert_eq!(question.title, format!("{who} asks"));
+        assert_eq!(child_steps(&step)[0].0, id);
+        assert!(items(&step).is_empty());
+        assert!(listed(&step).contains(&(id, "", Some(ToolStatus::Running), Some(true))));
+        assert!(step.writes.is_empty());
+        assert!(acp.turn.is_none());
+
+        let step = acp
+            .command(Command::Answer {
+                request_id: question.id,
+                action: "accept".into(),
+                answers: vec![chat::Answer {
+                    field: "q1".into(),
+                    values: vec!["red".into()],
+                }],
+            })
+            .unwrap();
+        assert_eq!(only_write(&step)["result"]["action"], "accept");
+        assert_eq!(only_write(&step)["result"]["content"]["q1"], "2");
+        assert!(step.events.iter().any(|event| matches!(event,
+            Event::SubagentItem { id: child, item }
+                if child == id && item.id == format!("tool:{call}")
+                && matches!(&item.content, ItemContent::Tool { output, .. } if output.contains("Answered: red")))));
+        assert_eq!(
+            listed(&step),
+            [(id, "", Some(ToolStatus::Ended), Some(false))]
+        );
+        assert_eq!(prompt(&mut acp, "Continue.")["method"], "session/prompt");
+    }
+}
+
+#[test]
+fn an_open_background_question_keeps_its_child_and_call_through_retention() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut acp = adapter(&[], None);
+    acp.question_records = Some(question_records(data.path(), home.path()));
+    let session = ready(&mut acp);
+    let call = format!("{CHILD}:call_ask");
+    let mut form = agy_questions(&session);
+    form["params"]["toolCallId"] = json!(call);
+    // agy can send a sparse update before the form names the call.
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call_update",
+        "toolCallId": call, "status": "pending"}),
+    ))
+    .unwrap();
+    let question = request(&acp.receive(form).unwrap());
+
+    for id in 1..=subagents::MAX_CHILDREN {
+        let child = uuid::Uuid::from_u128(id as u128).to_string();
+        acp.receive(update(
+            &session,
+            child_command(&child, "read", "ls", "completed"),
+        ))
+        .unwrap();
+    }
+    for id in 0..tools::MAX_CALLS {
+        acp.receive(update(
+            &session,
+            child_command(CHILD, &format!("read_{id}"), "ls", "completed"),
+        ))
+        .unwrap();
+    }
+    let step = acp
+        .command(Command::Answer {
+            request_id: question.id,
+            action: "accept".into(),
+            answers: vec![chat::Answer {
+                field: "q1".into(),
+                values: vec!["blue".into()],
+            }],
+        })
+        .unwrap();
+    assert_eq!(only_write(&step)["result"]["content"]["q1"], "3");
+    assert_eq!(child_steps(&step)[0].0, CHILD);
+    assert!(
+        acp.question_records
+            .as_ref()
+            .unwrap()
+            .load(&session, &call)
+            .unwrap()
+            .contains("Answered: blue")
+    );
+}
+
+#[test]
+fn withdrawing_one_of_two_background_requests_keeps_the_child_waiting() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    settle_parent_with_child(&mut acp, &session);
+    for (rpc, call) in [("ask-1", "call_3"), ("ask-2", "call_4")] {
+        acp.receive(asks(
+            &session,
+            rpc,
+            child_command(CHILD, call, "make check", "pending"),
+        ))
+        .unwrap();
+    }
+    let withdraw = |id: &str| rpc::notification("$/cancel_request", json!({"requestId": id}));
+    let step = acp.receive(withdraw("ask-1")).unwrap();
     assert!(listed(&step).is_empty());
+    assert_eq!(child_steps(&step)[0].2, ToolStatus::Stopped);
+    let step = acp.receive(withdraw("ask-2")).unwrap();
+    assert_eq!(child_steps(&step)[0].2, ToolStatus::Stopped);
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Ended), Some(false))]
+    );
 }
 
 /// Stopping a turn while a subagent asks cancels the request, ends the
@@ -5114,6 +5512,174 @@ fn antigravity_questions_are_a_question_card_answered_as_the_form_it_asked() {
     assert!(
         matches!(&items(&step)[0].content, ItemContent::Tool { output, status: ToolStatus::Succeeded, .. }
         if output.starts_with("Which color"))
+    );
+}
+
+fn question_records(data: &std::path::Path, home: &std::path::Path) -> question_records::Records {
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    let recipe = crate::model::LaunchRecipe {
+        program: "agy".into(),
+        arguments: Vec::new(),
+        working_directory: "/work/project".into(),
+        environment: [("HOME".into(), home.to_str().unwrap().into())].into(),
+        unset_environment: Default::default(),
+    };
+    question_records::Records::for_launch_at(data.to_owned(), &recipe).unwrap()
+}
+
+#[test]
+fn an_answer_to_a_field_marked_secret_is_not_saved() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut acp = adapter(&[], None);
+    acp.question_records = Some(question_records(data.path(), home.path()));
+    let session = ready(&mut acp);
+    let (_, request) = asked(&mut acp, &session);
+    // The current wire schema cannot declare a secret field. Exercise the
+    // recording boundary with a field already marked secret.
+    let Asks::Form { fields, .. } = &mut acp.permissions.get_mut(&request.id).unwrap().asks else {
+        panic!("expected a form");
+    };
+    fields
+        .iter_mut()
+        .find(|field| field.id == "q1")
+        .unwrap()
+        .secret = true;
+
+    let step = acp
+        .command(Command::Answer {
+            request_id: request.id,
+            action: "accept".into(),
+            answers: vec![chat::Answer {
+                field: "q1".into(),
+                values: vec!["test secret".into()],
+            }],
+        })
+        .unwrap();
+    assert_eq!(
+        only_write(&step)["result"]["content"]["q1_other"],
+        "test secret"
+    );
+    assert!(items(&step).is_empty());
+    assert!(data.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn a_resumed_question_keeps_the_answer_recorded_in_its_own_provider_home() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let other_home = tempfile::tempdir().unwrap();
+    let mut acp = adapter(&[], None);
+    acp.question_records = Some(question_records(data.path(), home.path()));
+    let session = ready(&mut acp);
+    let (_, request) = asked(&mut acp, &session);
+    let text = "green ".repeat(5_000);
+    let text = text.trim_end();
+    acp.command(Command::Answer {
+        request_id: request.id,
+        action: "accept".into(),
+        answers: vec![chat::Answer {
+            field: "q1".into(),
+            values: vec![text.into()],
+        }],
+    })
+    .unwrap();
+    drop(acp);
+
+    let original_session = session.as_str();
+    let replay = |session, selected_home, named| {
+        let mut acp = adapter(&[], Some(session));
+        acp.question_records = Some(question_records(data.path(), selected_home));
+        let init = acp.initialize().unwrap();
+        let load = acp
+            .receive(reply(only_write(&init), agy_initialize()))
+            .unwrap();
+        if named {
+            acp.receive(update(
+                session,
+                json!({"sessionUpdate": "tool_call", "toolCallId": "call_ask",
+                    "name": "ask_question", "status": "pending"}),
+            ))
+            .unwrap();
+        }
+        let notice = if named {
+            "tool_call_update"
+        } else {
+            "tool_call"
+        };
+        acp.receive(update(
+            session,
+            json!({"sessionUpdate": notice, "toolCallId": "call_ask",
+            "status": "completed", "content": [
+                {"type": "content", "content": {"type": "text", "text": "Form submitted"}}
+            ]}),
+        ))
+        .unwrap();
+        let step = acp.receive(reply(only_write(&load), agy_new())).unwrap();
+        let history = step.events.into_iter().find_map(|event| match event {
+            Event::History { items, .. } => Some(items),
+            _ => None,
+        });
+        let [item]: [Item; 1] = history.unwrap().try_into().unwrap();
+        let ItemContent::Tool {
+            name,
+            output,
+            status,
+            ..
+        } = item.content
+        else {
+            panic!("expected a tool call");
+        };
+        assert_eq!(status, ToolStatus::Succeeded);
+        let delta = acp
+            .receive(update(
+                session,
+                json!({"sessionUpdate": "tool_call_update",
+                "toolCallId": "call_ask", "status": "completed"}),
+            ))
+            .unwrap();
+        assert!(
+            matches!(&items(&delta)[0].content, ItemContent::Tool { output: current, .. }
+            if *current == output)
+        );
+        if session == original_session && selected_home == home.path() {
+            assert_eq!(name, "ask_question");
+        }
+        if named && session == original_session && selected_home == home.path() {
+            for index in 0..tools::MAX_CALLS {
+                acp.receive(update(
+                    session,
+                    json!({"sessionUpdate": "tool_call", "toolCallId": format!("later-{index}"),
+                    "name": "another_tool", "status": "completed"}),
+                ))
+                .unwrap();
+            }
+            let sparse = acp
+                .receive(update(
+                    session,
+                    json!({"sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_ask", "status": "completed"}),
+                ))
+                .unwrap();
+            assert!(
+                matches!(&items(&sparse)[0].content, ItemContent::Tool { output: current, .. }
+                if *current == output)
+            );
+        }
+        output
+    };
+    let output = replay(&session, home.path(), true);
+    assert_eq!(
+        output,
+        format!(
+            "Which color should the logo use?\nAnswered: {text}\n\nWhich platforms to target?\nNot answered"
+        )
+    );
+    assert_eq!(replay(&session, home.path(), false), output);
+    assert_eq!(replay(&session, other_home.path(), true), "Form submitted");
+    assert_eq!(
+        replay("another-session", home.path(), true),
+        "Form submitted"
     );
 }
 

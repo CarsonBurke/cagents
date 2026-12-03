@@ -5,6 +5,7 @@ mod removal;
 mod retention;
 pub(super) use retention::Retirement;
 mod setup_restore;
+mod subscriptions;
 pub(super) use presentation::snapshot as client_snapshot;
 use std::{
     cell::Cell,
@@ -18,6 +19,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use subscriptions::Subscriptions;
 
 #[cfg(test)]
 use crate::workspace_model::WorkspaceModel;
@@ -33,7 +35,7 @@ use crate::{
         ShutdownPreflight, StartupState, TerminalDescriptor, TerminalSnapshot,
         TerminalSpawnOptions, TerminalVisibility, WireTerminalEvent,
     },
-    workspace_model::ModelEdit,
+    workspace_model::{ModelEdit, views::CapturedTerminalSource},
 };
 
 use super::delivery::{DEFAULT_CLIENT_QUEUE_CAPACITY, DeliveryQueue, Outbound, publish};
@@ -144,173 +146,6 @@ impl TerminalRecord {
     }
 }
 
-#[derive(Default)]
-struct OutputObservation {
-    epoch: u64,
-    after_sequence: u64,
-    notified: bool,
-}
-
-/// The frame last recorded as sent to one subscription.
-struct SentFrame {
-    snapshot: Arc<RenderSnapshot>,
-    /// Whether the frame was queued in the same hold that recorded it, as a
-    /// redraw broadcast's are. A `ClientRequest::Snapshot` reply is recorded
-    /// under the lock but queued by its connection after the lock is
-    /// released, so a broadcast can reach the queue first: it must not be a
-    /// delta against a frame the subscriber may not hold yet.
-    queued: bool,
-}
-
-#[derive(Default)]
-struct Subscriptions {
-    viewports: BTreeMap<(ClientId, TerminalId), presentation::Viewport>,
-    size_owners: BTreeMap<TerminalId, ClientId>,
-    by_client: BTreeMap<ClientId, BTreeMap<TerminalId, TerminalVisibility>>,
-    by_terminal: BTreeMap<TerminalId, BTreeMap<ClientId, TerminalVisibility>>,
-    /// The exact capture last handed to each subscription.
-    ///
-    /// `VisualResources::capture` returns the same `Arc<RowSnapshot>` for every
-    /// row it did not rebuild, so keeping the previous capture per subscriber
-    /// lets the next repaint be diffed by pointer identity and sent as a row
-    /// delta. Dropped on detach and disconnect so a stale base can never be
-    /// used as a delta base, and so a departing client frees its rows.
-    sent: BTreeMap<(ClientId, TerminalId), SentFrame>,
-    output: BTreeMap<(ClientId, TerminalId), OutputObservation>,
-}
-
-impl Subscriptions {
-    fn attach(
-        &mut self,
-        client_id: ClientId,
-        terminal_id: TerminalId,
-        visibility: TerminalVisibility,
-    ) {
-        self.by_client
-            .entry(client_id)
-            .or_default()
-            .insert(terminal_id, visibility);
-        self.by_terminal
-            .entry(terminal_id)
-            .or_default()
-            .insert(client_id, visibility);
-        self.output.entry((client_id, terminal_id)).or_default();
-    }
-
-    fn detach(&mut self, client_id: ClientId, terminal_id: TerminalId) {
-        if let Some(terminals) = self.by_client.get_mut(&client_id) {
-            terminals.remove(&terminal_id);
-            if terminals.is_empty() {
-                self.by_client.remove(&client_id);
-            }
-        }
-        if let Some(clients) = self.by_terminal.get_mut(&terminal_id) {
-            clients.remove(&client_id);
-            if clients.is_empty() {
-                self.by_terminal.remove(&terminal_id);
-            }
-        }
-        self.viewports.remove(&(client_id, terminal_id));
-        self.sent.remove(&(client_id, terminal_id));
-        self.output.remove(&(client_id, terminal_id));
-    }
-
-    /// Remembers the capture just sent to `client_id`, so the next repaint for
-    /// that subscription can be a delta against it. `queued` says whether it
-    /// was queued under this same hold; see [`SentFrame::queued`].
-    fn record_sent(
-        &mut self,
-        client_id: ClientId,
-        terminal_id: TerminalId,
-        snapshot: Arc<RenderSnapshot>,
-        queued: bool,
-    ) {
-        self.sent
-            .insert((client_id, terminal_id), SentFrame { snapshot, queued });
-    }
-
-    fn last_sent(
-        &self,
-        client_id: ClientId,
-        terminal_id: TerminalId,
-    ) -> Option<&Arc<RenderSnapshot>> {
-        self.sent
-            .get(&(client_id, terminal_id))
-            .map(|sent| &sent.snapshot)
-    }
-
-    fn disconnect(&mut self, client_id: ClientId) {
-        let Some(terminals) = self.by_client.remove(&client_id) else {
-            return;
-        };
-        self.sent
-            .retain(|(sent_client, _), _| *sent_client != client_id);
-        self.output.retain(|(client, _), _| *client != client_id);
-        self.viewports.retain(|(client, _), _| *client != client_id);
-        for terminal_id in terminals.keys() {
-            if let Some(clients) = self.by_terminal.get_mut(terminal_id) {
-                clients.remove(&client_id);
-                if clients.is_empty() {
-                    self.by_terminal.remove(terminal_id);
-                }
-            }
-        }
-    }
-
-    fn attached(&self, client_id: ClientId, terminal_id: TerminalId) -> bool {
-        self.by_client
-            .get(&client_id)
-            .is_some_and(|terminals| terminals.contains_key(&terminal_id))
-    }
-
-    fn drives_presentation(&self, client_id: ClientId, terminal_id: TerminalId) -> bool {
-        self.by_client
-            .get(&client_id)
-            .and_then(|terminals| terminals.get(&terminal_id))
-            == Some(&TerminalVisibility::Visible)
-            && self
-                .viewports
-                .get(&(client_id, terminal_id))
-                .is_some_and(|view| view.focused || view.size.is_some())
-    }
-
-    fn clients(&self, terminal_id: TerminalId) -> Vec<ClientId> {
-        self.by_terminal
-            .get(&terminal_id)
-            .map(|clients| clients.keys().copied().collect())
-            .unwrap_or_default()
-    }
-
-    fn visibility(&self, terminal_id: TerminalId) -> TerminalVisibility {
-        let mut effective = TerminalVisibility::Hibernated;
-        let Some(clients) = self.by_terminal.get(&terminal_id) else {
-            return TerminalVisibility::Hidden;
-        };
-        for visibility in clients.values() {
-            match visibility {
-                TerminalVisibility::Visible => return TerminalVisibility::Visible,
-                TerminalVisibility::Hidden => effective = TerminalVisibility::Hidden,
-                TerminalVisibility::Hibernated => {}
-            }
-        }
-        effective
-    }
-
-    fn set_visibility(
-        &mut self,
-        client_id: ClientId,
-        terminal_id: TerminalId,
-        visibility: TerminalVisibility,
-    ) {
-        if let Some(terminals) = self.by_client.get_mut(&client_id) {
-            terminals.insert(terminal_id, visibility);
-        }
-        if let Some(clients) = self.by_terminal.get_mut(&terminal_id) {
-            clients.insert(client_id, visibility);
-        }
-    }
-}
-
 struct PendingPublication {
     handle: TerminalHandle,
     source: TerminalSession,
@@ -406,6 +241,7 @@ impl WorkspaceConnections {
 
 pub(crate) struct HostState {
     recover_holders: bool,
+    pub(super) recovery_socket: Option<PathBuf>,
     /// Shared, never mutated: a redraw broadcast hands the same proof to every
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
@@ -422,6 +258,8 @@ pub(crate) struct HostState {
     /// What each terminal still spawning will run, so a Close can tell one
     /// about to start a Codex CLI on its conversation.
     spawning_terminals: BTreeMap<TerminalId, TerminalSession>,
+    /// Terminal source and lineage protected while its retained chat closes.
+    retained_terminal_closes: BTreeMap<TerminalId, TerminalId>,
     /// Terminals a chat is returning to, each by the chat whose claim covers
     /// it while it spawns.
     pub(super) handoff_terminals: BTreeMap<TerminalId, TerminalId>,
@@ -553,7 +391,7 @@ pub(crate) struct HostState {
     ordinary_exit_registration_closed: bool,
     /// An admitted checked Close owns its correlated reply through queueing.
     /// Its terminal may be the final startup owner blocking ordinary exit.
-    checked_close_replies: BTreeSet<ClientId>,
+    custody_replies: BTreeSet<ClientId>,
     pub(super) inventory_generation: u64,
     terminal_list_cursors: BTreeMap<ClientId, TerminalListCursor>,
 
@@ -714,6 +552,7 @@ impl HostState {
     pub(crate) fn new(proof: HostSessionProof) -> Self {
         Self {
             recover_holders: false,
+            recovery_socket: None,
             account_lifecycle: Default::default(),
             worktree_removals: Default::default(),
             proof: Arc::new(proof),
@@ -724,6 +563,7 @@ impl HostState {
             spawning: BTreeSet::new(),
             spawning_transcripts: BTreeMap::new(),
             spawning_terminals: BTreeMap::new(),
+            retained_terminal_closes: BTreeMap::new(),
             handoff_terminals: BTreeMap::new(),
             startup_custody: BTreeSet::new(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -787,7 +627,7 @@ impl HostState {
             ordinary_exit_control_pending: false,
             ordinary_exit_cleanup_pending: false,
             ordinary_exit_registration_closed: false,
-            checked_close_replies: BTreeSet::new(),
+            custody_replies: BTreeSet::new(),
             inventory_generation: 0,
             terminal_list_cursors: BTreeMap::new(),
             tally_updates: Arc::new(tokio::sync::Notify::new()),
@@ -2244,6 +2084,13 @@ impl HostState {
                 true,
             ));
         }
+        if self.retained_terminal_close_conflicts(terminal_id, spawned) {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                "This terminal's conversation is closing. Try again after Close finishes.",
+                true,
+            ));
+        }
         let local_startups = self
             .native_actor_startups
             .values()
@@ -2324,6 +2171,9 @@ impl HostState {
                 .insert(terminal_id, transcript.to_owned());
         }
         if let Some(spawned) = spawned {
+            if spawned.predecessor.is_some() || spawned.recovery_origin.is_some() {
+                self.published_terminal_workers.invalidate_absence();
+            }
             self.spawning_terminals.insert(terminal_id, spawned.clone());
         }
         self.inventory_changed();
@@ -3073,36 +2923,33 @@ impl HostState {
         self.clients.values().cloned().collect()
     }
 
-    pub(super) fn begin_checked_close_reply(
-        &mut self,
-        client: ClientId,
-    ) -> Result<(), ProtocolError> {
+    pub(super) fn begin_custody_reply(&mut self, client: ClientId) -> Result<(), ProtocolError> {
         if self.ordinary_exit_registration_closed {
             return Err(ProtocolError::new(
                 ProtocolErrorCode::TerminalUnavailable,
-                "Ordinary daemon exit has sealed terminal cleanup and client delivery",
+                "Ordinary daemon exit has sealed child cleanup and client delivery",
                 false,
             ));
         }
-        if !self.checked_close_replies.insert(client) {
+        if !self.custody_replies.insert(client) {
             return Err(ProtocolError::new(
                 ProtocolErrorCode::Internal,
-                "This connection already owns a checked Close reply",
+                "This connection already holds a start or Close reply",
                 false,
             ));
         }
         Ok(())
     }
 
-    pub(super) fn finish_checked_close_reply(&mut self, client: ClientId) {
-        if self.checked_close_replies.remove(&client) && self.ordinary_exit_cleanup_pending {
+    pub(super) fn finish_custody_reply(&mut self, client: ClientId) {
+        if self.custody_replies.remove(&client) && self.ordinary_exit_cleanup_pending {
             crate::daemon::wake();
         }
     }
 
     pub(super) fn ordinary_exit_cleanup_blocked(&self) -> bool {
         self.startup_blocks_shutdown()
-            || !self.checked_close_replies.is_empty()
+            || !self.custody_replies.is_empty()
             || !self.terminal_retirements.is_empty()
     }
 
@@ -3438,7 +3285,7 @@ fn validate_terminal_upgrade_environment(
     let mut restored = crate::model::agent_recovery::fresh_native_environment(provider, false);
     restored.extend(recipe.environment.clone());
     recipe.withhold_environment(&mut restored);
-    if !crate::account::same_but_credential_storage(&execution.0, &restored) {
+    if !crate::account::same_execution_settings(&execution.0, &restored) {
         return Err(upgrade_error(
             "Terminal execution environment cannot survive daemon upgrade without losing selected credentials or account settings. The updater can restore this terminal stopped after confirmation; no source was stopped",
         ));
@@ -6185,11 +6032,49 @@ fn close_failed_restore(
     Ok(())
 }
 
+enum TerminalPaneStart<'a> {
+    Unbound,
+    Pending(CardId),
+    Retry(&'a CapturedTerminalSource),
+}
+
 pub(crate) fn spawn_terminal(
+    shared: &SharedHost,
+    client_id: ClientId,
+    session: TerminalSession,
+    options: TerminalSpawnOptions,
+) -> Result<TerminalDescriptor, ProtocolError> {
+    spawn_client_terminal(
+        shared,
+        client_id,
+        session,
+        options,
+        TerminalPaneStart::Unbound,
+    )
+}
+
+pub(super) fn spawn_terminal_retry(
+    shared: &SharedHost,
+    client_id: ClientId,
+    session: TerminalSession,
+    options: TerminalSpawnOptions,
+    capture: &CapturedTerminalSource,
+) -> Result<TerminalDescriptor, ProtocolError> {
+    spawn_client_terminal(
+        shared,
+        client_id,
+        session,
+        options,
+        TerminalPaneStart::Retry(capture),
+    )
+}
+
+fn spawn_client_terminal(
     shared: &SharedHost,
     client_id: ClientId,
     mut session: TerminalSession,
     options: TerminalSpawnOptions,
+    pane: TerminalPaneStart<'_>,
 ) -> Result<TerminalDescriptor, ProtocolError> {
     // Only a native actor's paired view or a trusted checkpoint can issue
     // allocation evidence. A generic client spawn is an ordinary terminal.
@@ -6203,7 +6088,7 @@ pub(crate) fn spawn_terminal(
         false,
         None,
         None,
-        None,
+        pane,
         None,
         None,
         None,
@@ -6355,7 +6240,7 @@ pub(super) fn spawn_handoff_terminal(
         false,
         None,
         None,
-        None,
+        TerminalPaneStart::Unbound,
         None,
         None,
         directory,
@@ -6416,7 +6301,7 @@ fn start_terminal_view_owned(
         paired,
         adoption,
         previous,
-        pending_pane,
+        pending_pane.map_or(TerminalPaneStart::Unbound, TerminalPaneStart::Pending),
         execution_recipe,
         None,
         None,
@@ -6441,7 +6326,7 @@ pub(super) fn spawn_codex_view_reserved(
         true,
         None,
         None,
-        None,
+        TerminalPaneStart::Unbound,
         None,
         Some(transition),
         None,
@@ -6492,7 +6377,7 @@ pub(super) fn spawn_console_replacement(
         true,
         None,
         Some(previous),
-        None,
+        TerminalPaneStart::Unbound,
         None,
         Some(&super::chat::TerminalViewReservation::retained_console(
             requested,
@@ -6514,12 +6399,28 @@ fn start_terminal_view_owned_reserved(
     paired: bool,
     adoption: Option<std::path::PathBuf>,
     previous: Option<crate::terminal::holder::Recovery>,
-    pending_pane: Option<crate::model::CardId>,
+    pane: TerminalPaneStart<'_>,
     execution_recipe: Option<crate::model::LaunchRecipe>,
     transition: Option<&super::chat::TerminalViewReservation<'_>>,
     mut directory: Option<ManagedTerminalDirectory>,
     owner: Option<crate::agent_execution::Lineage>,
 ) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
+    let (pending_pane, retry) = match pane {
+        TerminalPaneStart::Unbound => (None, None),
+        TerminalPaneStart::Pending(pane) => (Some(pane), None),
+        TerminalPaneStart::Retry(capture) => {
+            let crate::model::CardKind::Terminal(source) = &capture.before.kind else {
+                return Err(pending_save_conflict());
+            };
+            if session.id == source.id
+                || session.predecessor != Some(source.id)
+                || session.recovery_origin != Some(source.recovery_origin.unwrap_or(source.id))
+            {
+                return Err(pending_save_conflict());
+            }
+            (None, Some((capture, source)))
+        }
+    };
     if shared
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -6539,7 +6440,7 @@ fn start_terminal_view_owned_reserved(
     // else. The window attaches the terminal on a terminal connection once it
     // has the handoff, so that requester never subscribes to it here.
     let subscriber = execution_environment.is_none().then_some(client_id);
-    if owner.is_none() {
+    if owner.is_none() && retry.is_none() {
         let repair = {
             let state = shared.lock().unwrap_or_else(|p| p.into_inner());
             state
@@ -6604,6 +6505,7 @@ fn start_terminal_view_owned_reserved(
             &crate::account::launch_credential_overrides(&session.launch),
         )?;
     }
+    super::account_lifecycle::ensure_antigravity_launch(shared, &session.launch)?;
     super::account_lifecycle::ensure_launch(
         shared,
         &session.launch.working_directory,
@@ -6626,6 +6528,7 @@ fn start_terminal_view_owned_reserved(
                 &removals,
             )?;
         }
+        super::account_lifecycle::ensure_antigravity_launch(shared, recipe)?;
         super::account_lifecycle::ensure_launch(
             shared,
             &recipe.working_directory,
@@ -6658,6 +6561,7 @@ fn start_terminal_view_owned_reserved(
         && adoption.is_some()
         && previous.is_some()
         && pending_pane.is_none()
+        && retry.is_none()
         && owner.is_none()
         && shared
             .lock()
@@ -6677,7 +6581,7 @@ fn start_terminal_view_owned_reserved(
             #[cfg(target_os = "linux")]
             Err(_) if may_defer_publication => None,
             #[cfg(test)]
-            Err(_) if pending_pane.is_none() => None,
+            Err(_) if pending_pane.is_none() && retry.is_none() => None,
             Err(error) => return Err(error),
         }
     };
@@ -6699,7 +6603,7 @@ fn start_terminal_view_owned_reserved(
         None
     };
     let (holder_recovery, publication_source, pending_reservation) = {
-        let registry = pending_writer
+        let mut registry = pending_writer
             .as_ref()
             .map(|writer| writer.lock().unwrap_or_else(|p| p.into_inner()));
         let reservation = registry
@@ -6715,6 +6619,23 @@ fn start_terminal_view_owned_reserved(
             .flatten();
         #[cfg(target_os = "linux")]
         let publication_source = publication_source.or(deferred_source);
+        // Close and Retry serialize on this pane's canonical source. Keep
+        // SQL admission until HostState exposes the replacement reservation:
+        // a Close that commits first removes the source, and a Close that
+        // follows this reservation has to keep the pane.
+        let retry_admission = if let Some((capture, _)) = retry {
+            let admission = registry
+                .as_deref_mut()
+                .ok_or_else(missing_registry)?
+                .source_admission()
+                .map_err(model_unavailable)?;
+            admission
+                .validate(capture)
+                .map_err(|_| pending_save_conflict())?;
+            Some(admission)
+        } else {
+            None
+        };
         let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pending) = state.publication_pending.get(&terminal_id) {
             if owner.is_some() {
@@ -6727,6 +6648,7 @@ fn start_terminal_view_owned_reserved(
             }
             let handle = pending.handle.clone();
             drop(state);
+            drop(retry_admission);
             drop(registry);
             let descriptor =
                 publish_installed_terminal(shared, subscriber, terminal_id, &handle, &options)?;
@@ -6764,6 +6686,13 @@ fn start_terminal_view_owned_reserved(
                 "Worktree setup was interrupted; review and explicitly resume it instead of replaying its saved recipe",
                 false,
             ));
+        }
+        if let Some((_, predecessor)) = retry
+            && (state.is_live(&predecessor.id)
+                || state.removal_in_transition(predecessor.id)
+                || state.removal_has_terminal_successor(predecessor))
+        {
+            return Err(pending_save_conflict());
         }
         let executed = execution_recipe.as_ref().map_or_else(
             || session.clone(),

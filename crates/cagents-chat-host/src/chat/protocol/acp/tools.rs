@@ -8,11 +8,11 @@
 //! the call itself, cannot take a finished step back to running.
 use crate::chat::{ChangeKind, CommandAction, FileChange, ItemContent, ToolStatus};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The same bound the OMP and Codex adapters put on the calls they keep, so
 /// a long session does not carry the arguments of every call it ever made.
-const MAX_CALLS: usize = 128;
+pub(super) const MAX_CALLS: usize = 128;
 /// A step's output is shown whole up to this; past it, its start is kept
 /// with a note, since every revision of a call resends all of it.
 const MAX_OUTPUT: usize = 1024 * 1024;
@@ -27,6 +27,9 @@ struct Call {
     status: Option<ToolStatus>,
     /// Text the call produced, from its `content` blocks.
     output: Option<String>,
+    /// A form answer recorded by the client, independent of provider content.
+    question_record: Option<String>,
+    looked_up_question: bool,
     diffs: Option<Vec<FileChange>>,
     locations: Vec<String>,
     input: Value,
@@ -44,6 +47,8 @@ struct Call {
 pub(super) struct Calls {
     calls: HashMap<String, Call>,
     order: VecDeque<String>,
+    /// Calls the reader can still answer, which must retain their transcript.
+    requests: HashSet<String>,
     evicted: bool,
 }
 
@@ -52,14 +57,38 @@ impl Calls {
         self.calls.contains_key(id)
     }
 
+    pub fn needs_question_title(&self, id: &str) -> bool {
+        self.calls
+            .get(id)
+            .is_none_or(|call| call.title.is_empty() && call.name.is_empty())
+    }
+
+    pub fn waiting(&mut self, id: &str, open: bool) {
+        if open {
+            self.requests.insert(id.to_owned());
+        } else {
+            self.requests.remove(id);
+        }
+    }
+
+    pub fn has_requests(&self) -> bool {
+        !self.requests.is_empty()
+    }
+
     /// Merges a `tool_call`, a `tool_call_update` or a permission request's
     /// `toolCall` into what is known of the call, and returns the step to
     /// show for it.
-    pub fn merge(&mut self, update: &Value) -> Option<(String, ItemContent)> {
+    pub fn merge(
+        &mut self,
+        update: &Value,
+        questions: Option<(&super::question_records::Records, &str)>,
+    ) -> Option<(String, ItemContent)> {
         let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
-        if !self.contains(id) {
-            if self.order.len() == MAX_CALLS
-                && let Some(oldest) = self.order.pop_front()
+        let new = !self.contains(id);
+        if new {
+            if self.order.len() >= MAX_CALLS
+                && let Some(index) = self.order.iter().position(|id| !self.requests.contains(id))
+                && let Some(oldest) = self.order.remove(index)
             {
                 self.calls.remove(&oldest);
                 self.evicted = true;
@@ -105,22 +134,52 @@ impl Calls {
         if !update["rawOutput"].is_null() {
             call.raw_output = update["rawOutput"].clone();
         }
+        let notice = update["sessionUpdate"].as_str();
+        if !call.looked_up_question
+            && (call.is_question()
+                || (call.name.is_empty()
+                    && matches!(notice, Some("tool_call" | "tool_call_update")))
+                || (new && notice == Some("tool_call_update")))
+            && let Some((records, session)) = questions
+        {
+            if call.question_record.is_none() {
+                call.question_record = records.load(session, id);
+                if call.question_record.is_some() && call.name.is_empty() {
+                    call.name = "ask_question".to_owned();
+                }
+            }
+            call.looked_up_question = true;
+        }
         Some((format!("tool:{id}"), call.content()))
     }
 
     /// Keeps what the reader answered to the call `id`'s question as its
     /// output, unless the agent reported output of its own, and returns the
     /// step to show for it.
-    pub fn answered(&mut self, id: &str, answer: String) -> Option<(String, ItemContent)> {
+    pub fn answered(
+        &mut self,
+        id: &str,
+        answer: String,
+        questions: Option<(&super::question_records::Records, &str)>,
+    ) -> Option<(String, ItemContent)> {
         let call = self.calls.get_mut(id)?;
-        if call
-            .output
-            .as_ref()
-            .is_some_and(|output| !output.is_empty())
+        if call.question_record.is_some()
+            || call
+                .output
+                .as_ref()
+                .is_some_and(|output| !output.is_empty())
         {
             return None;
         }
-        call.output = Some(answer);
+        if call.is_question()
+            && let Some((records, session)) = questions
+        {
+            let answer = bounded(answer);
+            records.save(session, id, &answer);
+            call.question_record = Some(answer);
+        } else {
+            call.output = Some(answer);
+        }
         Some((format!("tool:{id}"), call.content()))
     }
 
@@ -164,6 +223,28 @@ impl Calls {
         live.peek().is_some() && live.all(|call| call.background)
     }
 
+    /// A fresh request proves that a call we stopped at parent settlement
+    /// is still active. A provider result or a reader's refusal stands.
+    pub fn reopen_request(&mut self, id: &str) -> Option<(String, ItemContent)> {
+        let call = self.calls.get_mut(id)?;
+        if call.status != Some(ToolStatus::Stopped) || call.declined {
+            return None;
+        }
+        call.status = Some(ToolStatus::Running);
+        Some((format!("tool:{id}"), call.content()))
+    }
+
+    pub fn settle_request(
+        &mut self,
+        id: &str,
+        status: ToolStatus,
+    ) -> Option<(String, ItemContent)> {
+        self.calls
+            .get_mut(id)?
+            .settle(status)
+            .map(|content| (format!("tool:{id}"), content))
+    }
+
     /// Ends every call still running, as a turn's end does: whatever it was
     /// doing stopped with the turn.
     pub fn stop_running(&mut self) -> Vec<(String, ItemContent)> {
@@ -172,9 +253,8 @@ impl Calls {
             let Some(call) = self.calls.get_mut(id) else {
                 continue;
             };
-            if call.status.is_none_or(ToolStatus::is_live) {
-                call.status = Some(ToolStatus::Stopped);
-                stopped.push((format!("tool:{id}"), call.content()));
+            if let Some(content) = call.settle(ToolStatus::Stopped) {
+                stopped.push((format!("tool:{id}"), content));
             }
         }
         stopped
@@ -225,6 +305,18 @@ impl Calls {
 }
 
 impl Call {
+    fn settle(&mut self, status: ToolStatus) -> Option<ItemContent> {
+        if !self.status.is_none_or(ToolStatus::is_live) {
+            return None;
+        }
+        self.status = Some(status);
+        Some(self.content())
+    }
+
+    fn is_question(&self) -> bool {
+        self.name == "ask_question" || self.title == "Run ask_question"
+    }
+
     fn content(&self) -> ItemContent {
         let status = self.status.unwrap_or(ToolStatus::Running);
         if let Some(diffs) = &self.diffs {
@@ -234,9 +326,11 @@ impl Call {
             };
         }
         let output = self
-            .output
-            .clone()
+            .question_record
+            .as_ref()
+            .or(self.output.as_ref())
             .filter(|output| !output.is_empty())
+            .cloned()
             .unwrap_or_else(|| raw_output(&self.raw_output));
         let action = match self.kind.as_str() {
             "execute" => Some(CommandAction::Run),

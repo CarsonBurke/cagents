@@ -1806,3 +1806,256 @@ fn a_permission_change_keeps_a_model_another_window_chose_meanwhile() {
     assert!(peer.app.shared_views.pending.is_empty());
     shows_both(&peer.app);
 }
+
+/// Sends the draft `peer` shows.
+fn send(peer: &mut Peer) -> Task<Message> {
+    let target = draft_runtime(&peer.app, peer.card).target;
+    peer.app
+        .handle_chat_ui(Action::Submit(target, PromptMode::Send))
+}
+
+/// Gives the card `kind` behind its composer's back.
+fn store(peer: &mut Peer, kind: CardKind) {
+    peer.app.card_state_mut(peer.card).unwrap().kind = kind;
+}
+
+/// Asserts that the composer holds `text` and says why it was not sent.
+fn kept(peer: &Peer, text: &str) {
+    let runtime = draft_runtime(&peer.app, peer.card);
+    assert_eq!(runtime.composer.text().trim_end(), text);
+    assert!(
+        runtime.composer_note.is_some(),
+        "a Send that does nothing says why"
+    );
+    assert!(!peer.app.chat_start_pending(peer.card));
+}
+
+#[test]
+fn sending_a_draft_left_on_another_conversation_moves_it_onto_its_cards() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let mut replacement = peer.draft.clone();
+    replacement.id = TerminalId::new();
+    store(&mut peer, CardKind::Chat(replacement.clone()));
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+    assert_eq!(draft_runtime(&peer.app, peer.card).session, replacement);
+}
+
+#[test]
+fn sending_a_draft_with_other_launch_options_adopts_its_cards() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let mut changed = peer.draft.clone();
+    changed
+        .launch
+        .recipe
+        .environment
+        .insert("CLAUDE_CONFIG_DIR".into(), "/elsewhere".into());
+    store(&mut peer, CardKind::Chat(changed.clone()));
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+    assert_eq!(draft_runtime(&peer.app, peer.card).session, changed);
+}
+
+#[test]
+fn sending_a_draft_another_window_started_attaches_it_with_its_message() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let accepted = started(&peer.draft);
+    store(&mut peer, CardKind::Chat(accepted.clone()));
+    let view = &mut peer.app.workspace_model.views[0];
+    view.panes[0].kind = CardKind::Chat(accepted.clone());
+
+    drop(send(&mut peer));
+
+    assert!(peer.app.chat_start_matches(peer.card, &accepted));
+    assert_eq!(
+        peer.app.chat_ui.drafts.get(&peer.card).map(String::as_str),
+        Some("first prompt")
+    );
+    assert!(
+        peer.app.status.is_some(),
+        "the composer that held the reason is gone"
+    );
+}
+
+#[test]
+fn sending_a_draft_whose_pane_moves_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    peer.app.mark_pane_moving(peer.card);
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn sending_a_draft_under_its_file_chooser_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
+        unreachable!()
+    };
+    runtime.attachment_chooser_pending = Some(uuid::Uuid::new_v4());
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn sending_a_draft_whose_pane_holds_no_chat_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    store(&mut peer, CardKind::Work);
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn sending_a_draft_started_out_of_view_does_not_offer_another_send() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let accepted = started(&peer.draft);
+    store(&mut peer, CardKind::Chat(accepted));
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+    let note = draft_runtime(&peer.app, peer.card).composer_note.as_deref();
+    assert_eq!(note, Some(ALREADY_STARTED));
+}
+
+/// Sends the draft `peer` shows as its Send control does, through the window.
+fn send_through_window(peer: &mut Peer) {
+    let target = draft_runtime(&peer.app, peer.card).target;
+    drop(cosmic::Application::update(
+        &mut peer.app,
+        Message::ChatUi(Action::SubmitControl(target, PromptMode::Send)),
+    ));
+}
+
+#[test]
+fn a_menu_left_open_does_not_swallow_a_send() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let _ = peer
+        .app
+        .open_chrome_popup(crate::app::chrome_ui::Popup::Device);
+    assert!(peer.app.chrome_ui.is_open());
+    // The composer's own gate answers once the menu lets the message by.
+    peer.app.mark_pane_moving(peer.card);
+
+    send_through_window(&mut peer);
+
+    assert!(!peer.app.chrome_ui.is_open());
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn a_send_while_an_update_is_prepared_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    peer.app.update_prepared = true;
+
+    send_through_window(&mut peer);
+
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn a_rename_left_open_does_not_swallow_a_send() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let rename = crate::app::chrome_ui::Action::Rename(peer.card);
+    drop(cosmic::Application::update(
+        &mut peer.app,
+        Message::ChromeUi(rename),
+    ));
+    assert!(peer.app.chrome_ui.is_open());
+    peer.app.mark_pane_moving(peer.card);
+
+    send_through_window(&mut peer);
+
+    assert!(
+        peer.app.chrome_ui.is_open(),
+        "the rename keeps what it holds"
+    );
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn a_send_past_a_menu_reaches_the_start() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let _ = peer
+        .app
+        .open_chrome_popup(crate::app::chrome_ui::Popup::Device);
+
+    send_through_window(&mut peer);
+
+    assert!(!peer.app.chrome_ui.is_open());
+    assert!(
+        peer.app.chat_start_pending(peer.card)
+            || draft_runtime(&peer.app, peer.card).error.is_some(),
+        "the Send reaches storage, which answers it"
+    );
+}
+
+#[test]
+fn a_send_under_a_dialog_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    peer.app.settings_reset_confirm = true;
+    assert!(peer.app.modal_is_open());
+
+    send_through_window(&mut peer);
+
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn a_moving_pane_keeps_its_cards_conversation_under_account_routing() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let mut replacement = peer.draft.clone();
+    replacement.id = TerminalId::new();
+    store(&mut peer, CardKind::Chat(replacement.clone()));
+    peer.app.mark_pane_moving(peer.card);
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+    let note = draft_runtime(&peer.app, peer.card).composer_note.as_deref();
+    assert_eq!(note, Some(PANE_MOVING));
+    assert!(matches!(
+        peer.app.card_state(peer.card).map(|state| &state.kind),
+        Some(CardKind::Chat(stored)) if stored == &replacement
+    ));
+}
+
+#[test]
+fn a_turned_away_send_says_its_message_was_kept_once_the_conversation_attaches() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let accepted = started(&peer.draft);
+    store(&mut peer, CardKind::Chat(accepted.clone()));
+    drop(send(&mut peer));
+    assert!(peer.app.status.is_none());
+
+    // The shared view catches up later, as when a paste had held it back.
+    assert!(
+        peer.app
+            .release_draft_started_elsewhere(peer.card, &accepted)
+    );
+
+    assert!(peer.app.status.is_some());
+}

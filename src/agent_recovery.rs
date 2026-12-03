@@ -266,6 +266,13 @@ fn interactive_recipe(launch: &LaunchRecipe, selector: Selector) -> Option<Launc
             return None;
         }
     }
+    if provider == Provider::Antigravity
+        && let Some(home) = crate::agent::antigravity::selected_home(&arguments)
+            .ok()?
+            .map(std::path::Path::to_path_buf)
+    {
+        crate::agent::antigravity::bind_home(&mut arguments, Some(&home)).ok()?;
+    }
     match selector {
         Selector::Fresh => {}
         Selector::Exact => provider.append_resume(&mut arguments, id?),
@@ -999,6 +1006,7 @@ fn observation_environment_key(name: &str) -> bool {
 #[cfg(any(feature = "host", feature = "ui"))]
 pub(crate) fn native_runtime_environment_key(name: &str) -> bool {
     observation_environment_key(name)
+        || crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name)
         || matches!(
             name,
             "LANG"
@@ -1024,15 +1032,12 @@ pub(crate) fn native_runtime_environment_key(name: &str) -> bool {
                 | "LC_IDENTIFICATION"
                 | "XDG_CONFIG_HOME"
                 | "XDG_RUNTIME_DIR"
-                | "DISPLAY"
-                | "WAYLAND_DISPLAY"
                 | "BUN_INSTALL"
                 | "SSL_CERT_FILE"
                 | "SSL_CERT_DIR"
                 | "NODE_EXTRA_CA_CERTS"
                 | "LD_LIBRARY_PATH"
                 | "DBUS_SESSION_BUS_ADDRESS"
-                | "SSH_AUTH_SOCK"
                 | "SSH_AGENT_PID"
         )
 }
@@ -1222,7 +1227,13 @@ pub fn fresh_environment_key(
     if !native_runtime_environment_key(name) && !provider_setting_environment_key(provider, name) {
         return false;
     }
-    !persistable || persistable_environment_entry(name, value)
+    // The login's display, desktop and agent are the process's, never the
+    // saved conversation's: a resumed one takes the login current then, and
+    // a saved value would outlive its socket and keep a terminal from
+    // following the user manager.
+    !persistable
+        || (!crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name)
+            && persistable_environment_entry(name, value))
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -1420,12 +1431,13 @@ fn native_environment_parts(
         explicit
     };
     let execution = preserved_native_environment(bytes, provider, selected)?;
+    // What a recipe keeps: what its launch named, and otherwise only what a
+    // fresh conversation would save, never the login's session.
     let durable = execution
         .iter()
         .filter(|(name, value)| {
-            (explicit.get(*name) == Some(*value)
-                || fresh_environment_key(provider, name, value, false))
-                && persistable_environment_entry(name, value)
+            (explicit.get(*name) == Some(*value) && persistable_environment_entry(name, value))
+                || fresh_environment_key(provider, name, value, true)
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
@@ -2109,6 +2121,45 @@ mod tests {
         ] {
             assert!(sensitive_environment_key(key));
         }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn native_agents_receive_the_graphical_session_terminals_do() {
+        // Chromium picks Wayland only from XDG_SESSION_TYPE; window tools
+        // reach niri through NIRI_SOCKET.
+        for name in crate::instance::GRAPHICAL_SESSION_VARIABLES {
+            for provider in Provider::ALL {
+                assert!(
+                    fresh_environment_key(provider, name, "/run/user/1000/x", false),
+                    "{provider:?} lacks {name}"
+                );
+                // Never saved: a resumed conversation takes the current login's.
+                assert!(
+                    !fresh_environment_key(provider, name, "/run/user/1000/x", true),
+                    "{provider:?} saves {name}"
+                );
+            }
+        }
+        // A terminal switched to native chat runs with its session too, but
+        // its recipe keeps none of it.
+        let (durable, execution) = native_environment_parts(
+            b"HOME=/h\0XDG_SESSION_TYPE=wayland\0NIRI_SOCKET=/run/user/1000/niri.sock\0XAUTHORITY=/run/user/1000/xauth\0",
+            Provider::Claude,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            execution.get("XDG_SESSION_TYPE").map(String::as_str),
+            Some("wayland")
+        );
+        assert!(execution.contains_key("NIRI_SOCKET"));
+        assert!(execution.contains_key("XAUTHORITY"));
+        assert_eq!(
+            durable,
+            BTreeMap::from([("HOME".to_owned(), "/h".to_owned())])
+        );
     }
 
     #[cfg(feature = "host")]

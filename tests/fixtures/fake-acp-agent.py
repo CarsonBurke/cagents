@@ -33,7 +33,10 @@ word:
               to finish (FAKE_ACP_BACKGROUND_SECONDS, default 20); stopping
               the turn fails the command
   subagent    starts a subagent, which asks to run `make check`; refusing
-              it leaves the checks unrun, stopping the turn fails it
+              it leaves the checks unrun, stopping the turn fails it. Add
+              "recorded" for two invocations whose child link is on disk,
+              or "idle approval"/"idle question" for a child request after
+              the parent prompt has replied
   garbage     prints a line that is not JSON in the middle of its answer
   files       asks the client to read a file and reports what it was told
   mode        switches its own mode and reports its new config options
@@ -78,7 +81,7 @@ Environment switches:
                             writes them
   FAKE_ACP_LOGIN_SECONDS=N  how long `login` waits before signing in
   FAKE_ACP_VERSION=V        the version `initialize` reports (default
-                            `1.5.18` for Antigravity, `fixture` for Muse)
+                            `1.5.22` for Antigravity, `fixture` for Muse)
   FAKE_ACP_CANCEL_SECONDS=N how long a stopped turn takes to end after
                             `session/cancel`, as an agent that winds down
                             its work first (default 0)
@@ -120,6 +123,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
                   returns an empty settings response
   quota-unavailable  Antigravity's `/usage` reports no summary for the account
   quota-hangs        Antigravity's `/usage` stalls until the probe times out
+  quota-gemini-exhausted      Antigravity's Gemini pool has reached its limit
+  quota-third-party-exhausted Antigravity's Claude and GPT pool has reached its limit
 
 Run with `--app-data-dir DIR`, as cagents' Antigravity probe runs `agy acp`,
 it saves each new session's files under ~/.gemini/DIR the way agy does
@@ -136,6 +141,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -157,29 +163,33 @@ from fixture_home import (
 SHAPE = os.environ.get("FAKE_ACP_SHAPE") or (
     "muse" if os.path.basename(sys.argv[0]).startswith("muse") else "agy"
 )
-STATE = os.environ.get("FAKE_ACP_STATE", "")
-# The account states below, which hold for every process of the agent,
-# whatever data directory it keeps.
+ARGS = sys.argv[1:]
+AGY_HOME = None
+if SHAPE == "agy":
+    for index, argument in enumerate(ARGS):
+        flag, separator, value = argument.partition("=")
+        if flag in ("--gemini_dir", "--gemini-dir"):
+            AGY_HOME = value if separator else ARGS[index + 1]
+            del ARGS[index:index + (1 if separator else 2)]
+            break
+STATE = os.path.join(AGY_HOME, "fixture") if AGY_HOME else os.environ.get("FAKE_ACP_STATE", "")
+# Sign-in and switches are shared by this account's ACP and usage processes.
 MARKS = STATE
-# Antigravity's own data directory, relative to ~/.gemini, for the
-# conversations a process started with `--app-data-dir` keeps apart.
 APP_DATA = "antigravity-cli"
-for _index, _argument in enumerate(sys.argv[1:]):
-    if SHAPE != "agy":
-        break
-    if _argument == "--app-data-dir" and _index + 2 < len(sys.argv):
-        APP_DATA = sys.argv[_index + 2]
-    elif _argument.startswith("--app-data-dir="):
-        APP_DATA = _argument.split("=", 1)[1]
+if SHAPE == "agy":
+    for index, argument in enumerate(ARGS):
+        if argument == "--app-data-dir" and index + 1 < len(ARGS):
+            APP_DATA = ARGS[index + 1]
+        elif argument.startswith("--app-data-dir="):
+            APP_DATA = argument.split("=", 1)[1]
 if APP_DATA != "antigravity-cli":
     STATE = os.path.join(STATE, "app-data", APP_DATA.replace("/", "_"))
 AUTH = os.environ.get("FAKE_ACP_AUTH", "")
-LOG = os.environ.get("FAKE_ACP_LOG")
+LOG = os.path.join(MARKS, "frames.log") if AGY_HOME else os.environ.get("FAKE_ACP_LOG")
 WORK = os.environ.get("FAKE_ACP_WORK")
-# Where a process started with `--app-data-dir` keeps what it saves of each
-# session, as agy does under ~/.gemini; None for agy's own directory.
-PROBE_DATA = (os.path.join(os.path.expanduser("~/.gemini"), APP_DATA)
-              if APP_DATA != "antigravity-cli" else None)
+AGY_DATA = (Path(AGY_HOME) if AGY_HOME else Path.home() / ".gemini") / APP_DATA
+# A probe adds mock session files to the directory it uses for scratch data.
+PROBE_DATA = AGY_DATA if APP_DATA != "antigravity-cli" else None
 # The tokens Antigravity reports in each prompt's reply.
 USAGE = {"totalTokens": 30, "inputTokens": 20, "outputTokens": 10}
 
@@ -260,13 +270,15 @@ def signed_out(id):
 def logged_out():
     """Signed out until `login`: the state's marker, written by `logout`, or,
     for Antigravity, a sign-in kept in a desktop keyring that is locked."""
+    if AGY_HOME and not (Path(AGY_HOME) / APP_DATA / "antigravity-oauth-token").is_file():
+        return True
     return marked("signed-out") or keyring_locked() or keyring_only()
 
 
 def version():
     """The version `initialize` reports: Antigravity's `version` state file,
     else FAKE_ACP_VERSION, else a current version for the fixture's shape."""
-    current = "1.5.18" if SHAPE == "agy" else "fixture"
+    current = "1.5.22" if SHAPE == "agy" else "fixture"
     if SHAPE == "agy" and marked("version"):
         with open(os.path.join(MARKS, "version")) as recorded:
             return recorded.read().strip() or current
@@ -343,7 +355,7 @@ class Session:
             path = os.path.join(data, "muse", "sessions", time.strftime("%Y/%m/%d"),
                                 self.id, ".session.lock")
         else:
-            path = os.path.join(home, ".gemini", APP_DATA, "presence", self.id + ".lock")
+            path = AGY_DATA / "presence" / (self.id + ".lock")
         self.lock = open_fixture_write("presence lock", path, "a")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
 
@@ -534,7 +546,7 @@ class Agent:
         handler = getattr(self, "on_" + method.replace("/", "_"), None)
         if handler is None:
             return fail(id, -32601, f"Method not found: {method}")
-        if method == "session/prompt" and in_turn:
+        if method == "session/prompt" and in_turn and params.get("sessionId") in self.owed:
             return self.steer(id, params)
         handler(id, params)
 
@@ -737,10 +749,12 @@ class Agent:
         self.cancelled.discard(session.id)
         self.owed[session.id] = id
         try:
-            self.turn(session, params)
+            after = self.turn(session, params)
         finally:
             self.owed.pop(session.id, None)
             self.steered.pop(session.id, None)
+        if after is not None:
+            after()
 
     def turn(self, session, params):
         id = self.owed[session.id]
@@ -753,6 +767,7 @@ class Agent:
         self.remember(session)
         words = set(re.findall(r"[a-z]+", text.lower()))
         stop = "end_turn"
+        after = None
         if "auth" in words:
             return signed_out(id)
         if "allowance" in words:
@@ -775,9 +790,18 @@ class Agent:
             stop = self.long(session)
         elif "background" in words:
             stop = self.background(session)
+        elif SHAPE == "agy" and {"subagent", "idle"} <= words:
+            child = self.start_idle_child(session)
+            if "question" in words:
+                after = lambda: self.question(session, child=child)
+            else:
+                after = lambda: self.subagent_command(
+                    session, "make check", "All checks passed.\n", child=child,
+                )
         elif "subagent" in words:
             stop = self.subagent(session, parallel="parallel" in words,
-                                 late_identity="late" in words)
+                                 late_identity="late" in words,
+                                 recorded_identity="recorded" in words and SHAPE == "agy")
         elif "garbage" in words:
             self.say(session, "Before the stray line. ")
             noise("fake-acp-agent: a diagnostic line that is not JSON")
@@ -828,6 +852,7 @@ class Agent:
         if SHAPE == "agy":
             result["usage"] = USAGE
         reply(self.owed[session.id], result)
+        return after if stop == "end_turn" else None
 
     def say(self, session, text, message=None):
         message = message or str(uuid.uuid4())
@@ -1017,7 +1042,7 @@ class Agent:
         self.say(session, "Left config.toml unchanged.")
         return "end_turn"
 
-    def question(self, session, both=False, late=False):
+    def question(self, session, both=False, late=False, child=None):
         """Antigravity 1.5.20's `ask_question`, as recorded with
         gemini-3.8-flash: the call, then a form to a client that offers
         forms, otherwise the questions as numbered prose and the end of the
@@ -1029,7 +1054,7 @@ class Agent:
                                   "Copy them from the build host over SSH",
                                   "They're on a backup disk; I'll mount it",
                                   "Use the 1-minute bars and resample them"]}]
-        if late:
+        if late or child:
             questions = [{"question": "Which color should the logo use?",
                           "is_multi_select": False,
                           "options": ["Green", "Red", "Blue"]}]
@@ -1038,12 +1063,14 @@ class Agent:
                               "is_multi_select": True,
                               "options": ["SPY", "QQQ", "IWM"]})
         call = "call_" + uuid.uuid4().hex[:16]
+        if child:
+            call = f"{child}:{call}"
         args = {"questions": questions}
         for status in ("in_progress", "pending"):
             session.update({"sessionUpdate": "tool_call" if status == "in_progress" else "tool_call_update",
                             "toolCallId": call, "name": "ask_question", "args": args,
                             "status": status, "kind": "other", "title": "Run ask_question",
-                            "rawInput": args})
+                            "rawInput": args}, record=child is None)
         if late and not self.pause(60, session):
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
                             "status": "failed"})
@@ -1072,10 +1099,10 @@ class Agent:
         result = answer.get("result") or {}
         if session.id in self.cancelled or result.get("action") == "cancel":
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
-                            "status": "failed"})
+                            "status": "failed"}, record=child is None)
             return "cancelled"
         session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
-                        "status": "completed"})
+                        "status": "completed"}, record=child is None)
         if result.get("action") != "accept":
             self.say(session, "You skipped the question, so I'll stop here.")
             return "end_turn"
@@ -1188,15 +1215,30 @@ class Agent:
         self.say(session, "The build finished.")
         return "end_turn"
 
-    def subagent(self, session, parallel, late_identity):
+    def start_idle_child(self, session):
+        """Establish the child session before the parent returns end_turn."""
+        child = str(uuid.uuid4())
+        self.invoke_subagent(session, "Release Checker", "Check the release configuration.")
+        session.update({"sessionUpdate": "tool_call", "toolCallId": f"{child}:call_prepare",
+                        "kind": "execute", "title": "git diff --stat", "status": "completed"},
+                       record=False)
+        self.say(session, "Release Checker is handling the release checks.")
+        return child
+
+    def subagent(self, session, parallel, late_identity, recorded_identity):
         """Antigravity 1.5.17 completes the invocation when the child starts.
         Only steps needing approval reach the parent, with a child session
         prefix on the tool call ID. Loading replays only the invocations."""
-        if parallel or late_identity:
+        two_agents = parallel or late_identity or recorded_identity
+        if two_agents:
             self.invoke_subagent(session, "Diff Reviewer", "Review the changes and report.")
-        self.invoke_subagent(session, "Release Checker",
-                             "Run `make check` in the project and report whether it passes.")
-        self.say(session, "I asked two subagents to work." if parallel or late_identity else
+        task = ("Check whether the release is ready." if recorded_identity else
+                "Run `make check` in the project and report whether it passes.")
+        invoke = self.invoke_subagent(session, "Release Checker", task)
+        child = str(uuid.uuid4())
+        if recorded_identity:
+            self.record_subagent(session, child, invoke)
+        self.say(session, "I asked two subagents to work." if two_agents else
                  "I asked a subagent to run the checks. Waiting for its report.")
         self.usage(session)
         if parallel:
@@ -1204,7 +1246,7 @@ class Agent:
             if review == "cancelled":
                 return review
         checks = self.subagent_command(session, "make check", "All 214 checks passed.\n",
-                                       sparse=late_identity)
+                                       sparse=late_identity, child=child)
         if checks == "cancelled":
             return checks
         if checks == "allowed":
@@ -1222,9 +1264,49 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", **invoke, "status": "in_progress"},
                        record=False)
         session.update({"sessionUpdate": "tool_call", **invoke, "status": "completed"})
+        return invoke["toolCallId"]
 
-    def subagent_command(self, session, line, output, sparse=False):
-        command = {"toolCallId": f"{uuid.uuid4()}:call_{str(uuid.uuid4().int)[:19]}",
+    def record_subagent(self, session, child, call):
+        """Write agy 1.5.22's child snapshot and generic invocation result."""
+        def varint(value):
+            if value < 128:
+                return bytes([value])
+            return bytes([(value & 127) | 128]) + varint(value >> 7)
+
+        def field(number, value):
+            return varint((number << 3) | 2) + varint(len(value)) + value
+
+        root = require_fixture_home("Antigravity data", AGY_DATA)
+        # Use a separate step each time the fixture runs in this session.
+        conversations = root / "conversations"
+        conversations.mkdir(parents=True, exist_ok=True)
+        metadata = field(4, field(1, call.encode()) + field(2, b"invoke_subagent"))
+        title = field(9, field(1, b"Started ")) + field(9, field(5, field(1, child.encode())))
+        payload = field(5, metadata) + field(140, field(2, field(3, title)))
+        path = conversations / f"{session.id}.db"
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            require_fixture_write_target("Antigravity database", f"{path}{suffix}")
+        db = sqlite3.connect(path)
+        try:
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, "
+                           "step_type INTEGER, step_format INTEGER, step_payload BLOB)")
+                idx = db.execute(
+                    "INSERT INTO steps (step_type, step_format, step_payload) VALUES (132, 0, ?)",
+                    (payload,),
+                ).lastrowid
+        finally:
+            db.close()
+        subagents = root / "brain" / session.id / ".system_generated" / "subagents"
+        with open_fixture_write("Antigravity child", subagents / f"{child}.json", "w") as record:
+            json.dump({
+                "conversationId": child, "spawnStepIndex": idx, "state": "ALIVE",
+                "subagentDescriptor": {"role": "Release Checker", "typeName": "self"},
+                "workspaceUris": [],
+            }, record)
+
+    def subagent_command(self, session, line, output, sparse=False, child=None):
+        command = {"toolCallId": f"{child or uuid.uuid4()}:call_{str(uuid.uuid4().int)[:19]}",
                    "name": "run_command", "kind": "execute", "title": line,
                    "rawInput": {"CommandLine": line, "Cwd": session.cwd,
                                 "WaitMsBeforeAsync": 5000}}
@@ -1339,13 +1421,15 @@ def antigravity_usage():
                 "remaining_fraction": remaining,
                 "reset_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset))}
 
+    gemini = 0.0 if marked("quota-gemini-exhausted") else 0.81
+    third_party = 0.0 if marked("quota-third-party-exhausted") else 0.42
     groups = [
         {"name": "Gemini Models", "buckets": [
-            bucket("gemini", "weekly", 0.81, 4 * 86400),
+            bucket("gemini", "weekly", gemini, 4 * 86400),
             bucket("gemini", "5h", 0.65, 2 * 3600),
         ]},
         {"name": "Claude and GPT models", "buckets": [
-            bucket("3p", "weekly", 0.42, 5 * 86400),
+            bucket("3p", "weekly", third_party, 5 * 86400),
             bucket("3p", "5h", 0.14, 3 * 3600),
         ]},
     ]
@@ -1356,6 +1440,15 @@ def antigravity_usage():
 def command_line(arguments):
     """Answer the agent's account commands; anything else serves ACP."""
     if SHAPE == "agy":
+        if arguments == ["--version"]:
+            print(version())
+            return 0
+        if AGY_HOME and arguments[:1] == ["acp"] and "--login" in arguments:
+            unlink_fixture_file("FAKE_ACP_STATE", Path(MARKS) / "signed-out")
+            with open_fixture_write("FAKE_ACP_STATE", Path(AGY_HOME) / "antigravity-cli/antigravity-oauth-token", "w") as token:
+                token.write("{}")
+            print("Signed in to Antigravity (fixture).")
+            return 0
         if arguments[:2] in (["--print", "/usage"], ["-p", "/usage"]):
             if arguments[2:4] != ["--output-format", "json"]:
                 print("Pass --output-format json to read the quota fixture.", file=sys.stderr)
@@ -1422,7 +1515,7 @@ if __name__ == "__main__":
         require_fixture_home("FAKE_ACP_AUTH_FILE", auth_file)
     if LOG:
         require_fixture_home("FAKE_ACP_LOG", LOG)
-    status = command_line(sys.argv[1:])
+    status = command_line(ARGS)
     if status is not None:
         sys.exit(status)
     try:

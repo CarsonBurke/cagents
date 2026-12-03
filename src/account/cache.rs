@@ -13,16 +13,15 @@
 //!
 //! The file is written whole to a temporary sibling and renamed over the
 //! original, under an advisory lock, so a reader never sees half of it and
-//! two writers never lose each other's entries. It holds display metadata
-//! only - the same figures, identity and model names the interface shows -
-//! and is kept private to the user like every other file in the data
-//! directories.
+//! two writers never lose each other's entries. It holds provider observations
+//! and file metadata used to validate routing. It is kept private to the user
+//! like every other file in the data directories.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -80,6 +79,84 @@ impl Entry {
         }
         retained_scoped_usage || retained
     }
+}
+
+/// Cached usage and any validated evidence for explicit model routing.
+pub struct RoutingEntry {
+    pub(super) entry: Entry,
+    antigravity_quota: Option<CompleteAntigravityQuota>,
+}
+
+impl RoutingEntry {
+    pub(super) fn antigravity_quota(
+        &self,
+        account: &super::Account,
+    ) -> Option<&CompleteAntigravityQuota> {
+        let quota = self.antigravity_quota.as_ref()?;
+        let home = account.resolved_home()?;
+        if !account.is_system() {
+            crate::secure_file::reject_symlink_components(&crate::agent::antigravity::oauth_token(
+                &home,
+            ))
+            .ok()?;
+            crate::secure_file::validate_owned_directory(&home).ok()?;
+        }
+        (AntigravitySignIn::read(&home) == Some(quota.sign_in)).then_some(quota)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct AntigravitySignIn {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl AntigravitySignIn {
+    /// Metadata alone identifies the file-backed sign-in for this observation.
+    pub(super) fn read(home: &Path) -> Option<Self> {
+        let metadata =
+            std::fs::symlink_metadata(crate::agent::antigravity::oauth_token(home)).ok()?;
+        metadata.is_file().then(|| Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CompleteAntigravityQuota {
+    pub(super) observed_at: u64,
+    pub(super) sign_in: AntigravitySignIn,
+    pub(super) models: BTreeMap<String, Vec<String>>,
+}
+
+impl CompleteAntigravityQuota {
+    pub(super) fn offers(&self, model: &str, effort: Option<&str>) -> bool {
+        // A literal model ID may end with the name of a reasoning level.
+        // The ACP adapter checks the literal ID before trying a combined one.
+        let levels = self.models.get(model).or_else(|| {
+            self.models.iter().find_map(|(base, levels)| {
+                crate::chat::acp_levels::split(model, levels, |name| name == base).map(|_| levels)
+            })
+        });
+        levels.is_some_and(|levels| {
+            effort.is_none_or(|effort| levels.iter().any(|level| level == effort))
+        })
+    }
+}
+
+pub(super) fn model_levels(catalog: &CatalogObservation) -> BTreeMap<String, Vec<String>> {
+    catalog
+        .models
+        .iter()
+        .map(|model| (model.id.clone(), model.reasoning.clone()))
+        .collect()
 }
 
 /// The models a provider last listed.
@@ -256,6 +333,14 @@ fn reasoning_stamp(
 struct Document {
     version: u32,
     entries: BTreeMap<String, Entry>,
+    /// Evidence from complete Antigravity reports and their own sessions.
+    /// Earlier caches have usage figures but no evidence of completeness.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "readable_complete_antigravity_quota"
+    )]
+    complete_antigravity_quota: BTreeMap<String, CompleteAntigravityQuota>,
     /// Added after the first version, which the version does not count: a
     /// build that predates it reads the rest, and drops it when it writes.
     #[serde(default, deserialize_with = "readable_catalogs")]
@@ -358,6 +443,7 @@ impl Document {
                 self.inputs.remove(key);
             }
         }
+        self.complete_antigravity_quota.remove(key);
         self.entries.insert(key.to_owned(), entry);
         true
     }
@@ -456,13 +542,29 @@ fn readable_plan_profiles<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
+fn readable_complete_antigravity_quota<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, CompleteAntigravityQuota>, D::Error> {
+    let serde_json::Value::Object(records) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(records
+        .into_iter()
+        .filter_map(|(key, value)| {
+            CompleteAntigravityQuota::deserialize(value)
+                .ok()
+                .map(|record| (key, record))
+        })
+        .collect())
+}
+
 fn readable_plan_epochs<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, u64>, D::Error> {
-    let serde_json::Value::Object(epochs) = serde_json::Value::deserialize(deserializer)? else {
+    let serde_json::Value::Object(stamps) = serde_json::Value::deserialize(deserializer)? else {
         return Ok(BTreeMap::new());
     };
-    Ok(epochs
+    Ok(stamps
         .into_iter()
         .filter_map(|(key, value)| value.as_u64().map(|value| (key, value)))
         .collect())
@@ -550,17 +652,39 @@ impl Cache {
     /// stamped in the future is left out: the cache only ever saves a probe,
     /// so losing it costs one.
     pub fn load(&self, now: u64) -> BTreeMap<String, Entry> {
-        read_document(&self.path())
-            .map(|document| {
-                document
-                    .entries
-                    .into_iter()
-                    .filter(|(_, entry)| {
-                        entry.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK)
-                    })
-                    .collect()
+        self.current_document(now).entries
+    }
+
+    /// Reads usage and completeness from the same atomic cache snapshot.
+    pub fn load_for_routing(&self, now: u64) -> BTreeMap<String, RoutingEntry> {
+        let Document {
+            entries,
+            mut complete_antigravity_quota,
+            ..
+        } = self.current_document(now);
+        entries
+            .into_iter()
+            .map(|(key, entry)| {
+                let antigravity_quota = complete_antigravity_quota
+                    .remove(&key)
+                    .filter(|quota| quota.observed_at == entry.snapshot.observed_at);
+                (
+                    key,
+                    RoutingEntry {
+                        entry,
+                        antigravity_quota,
+                    },
+                )
             })
-            .unwrap_or_default()
+            .collect()
+    }
+
+    fn current_document(&self, now: u64) -> Document {
+        let mut document = read_document(&self.path()).unwrap_or_default();
+        document
+            .entries
+            .retain(|_, entry| entry.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK));
+        document
     }
 
     /// Remembers `entry` for `key`, unless another writer already stored a
@@ -586,27 +710,104 @@ impl Cache {
     /// Publishes the figures and models from one probe. On a write failure,
     /// try each observation on its own so an oversized one cannot discard
     /// the other.
-    pub(crate) fn store_probe(
+    pub(super) fn store_probe(
         &self,
         key: &str,
         entry: Entry,
         fingerprint: Option<String>,
         provider: Provider,
         catalog: Option<CatalogObservation>,
+        complete_antigravity_quota: Option<CompleteAntigravityQuota>,
     ) {
+        let observed_at = entry.snapshot.observed_at;
+        let record_entry = |document: &mut Document, entry: Entry, fingerprint, now| {
+            let changed = document.record_entry(key, entry, fingerprint, now);
+            if changed
+                && let Some(quota) = &complete_antigravity_quota
+                && quota.observed_at == observed_at
+                && document
+                    .entries
+                    .get(key)
+                    .is_some_and(|entry| entry.snapshot.observed_at == observed_at)
+            {
+                document
+                    .complete_antigravity_quota
+                    .insert(key.to_owned(), quota.clone());
+            }
+            changed
+        };
         let Some(catalog) = catalog else {
-            let _ = self.store_observed(key, entry, fingerprint);
+            let _ = self.publish(|document, now| record_entry(document, entry, fingerprint, now));
             return;
         };
         let result = self.publish(|document, now| {
-            let entry_changed = document.record_entry(key, entry.clone(), fingerprint.clone(), now);
+            let entry_changed = record_entry(document, entry.clone(), fingerprint.clone(), now);
             let catalog_changed = document.record_catalog(provider, catalog.clone(), now);
             entry_changed || catalog_changed
         });
         if result.is_err() {
-            let _ = self.store_observed(key, entry, fingerprint);
+            let _ = self.publish(|document, now| record_entry(document, entry, fingerprint, now));
             let _ = self.store_catalog(provider, catalog);
         }
+    }
+
+    /// Retains quota after a scheduled read failed. The independent session
+    /// can still advance plan and model information under the probe lock.
+    pub(crate) fn retain_antigravity_quota(
+        &self,
+        key: &str,
+        observed_at: u64,
+        plan: Option<String>,
+        catalog: Option<CatalogObservation>,
+    ) -> bool {
+        let has_quota = |entry: &Entry, now: u64| {
+            entry.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK)
+                && !entry.snapshot.windows.is_empty()
+        };
+        let mut retained = None;
+        let result = self.publish(|document, now| {
+            let entry = document
+                .entries
+                .get_mut(key)
+                .filter(|entry| has_quota(entry, now));
+            retained = Some(entry.is_some());
+            let Some(entry) = entry else {
+                return false;
+            };
+            let mut changed = false;
+            if let Some(plan) = plan
+                && entry.snapshot.observed_at <= observed_at
+            {
+                changed = entry.snapshot.plan_display_name.as_ref() != Some(&plan);
+                entry.snapshot.plan_display_name = Some(plan.clone());
+                if let Some(identity) = &mut entry.identity {
+                    changed |= identity.plan.as_ref() != Some(&plan);
+                    identity.plan = Some(plan);
+                }
+            }
+            // Display can retain this observation. A fresh report is needed
+            // before offering its quota to another launch.
+            if entry.snapshot.observed_at <= observed_at {
+                changed |= document.complete_antigravity_quota.remove(key).is_some();
+            }
+            if let Some(catalog) = catalog.clone() {
+                changed |= document.record_catalog(Provider::Antigravity, catalog, now);
+            }
+            changed
+        });
+        let retained = retained.unwrap_or_else(|| {
+            let now = crate::chat::now_ms().unwrap_or_default();
+            self.load(now)
+                .get(key)
+                .is_some_and(|entry| has_quota(entry, now))
+        });
+        if retained
+            && result.is_err()
+            && let Some(catalog) = catalog
+        {
+            let _ = self.store_catalog(Provider::Antigravity, catalog);
+        }
+        retained
     }
 
     /// The entry for `key`, if it was observed less than `within` before
@@ -873,6 +1074,9 @@ impl Cache {
             .settled
             .retain(|key, _| keep.contains(key) || entries.contains_key(key));
         document.inputs.retain(|key, _| entries.contains_key(key));
+        document
+            .complete_antigravity_quota
+            .retain(|key, _| entries.contains_key(key));
         document.plan_profiles.retain(|key, profile| {
             keep.contains(key)
                 || profile.observed_at <= now.saturating_add(CLOCK_SLACK)
@@ -1658,6 +1862,7 @@ mod tests {
             fingerprint,
             Provider::Codex,
             Some(models.into()),
+            None,
         );
 
         assert_eq!(
@@ -1683,6 +1888,7 @@ mod tests {
             Some("current".into()),
             Provider::Codex,
             Some(known.into()),
+            None,
         );
         cache.store_probe(
             key,
@@ -1690,6 +1896,7 @@ mod tests {
             Some("older".into()),
             Provider::Codex,
             Some(catalog(40, "model").into()),
+            None,
         );
 
         assert_eq!(cache.unchanged(key, "current", 100, 100), Some(usage));
@@ -1704,6 +1911,7 @@ mod tests {
             Some("newer".into()),
             Provider::Codex,
             Some(catalog(20, "older model").into()),
+            None,
         );
         assert_eq!(cache.unchanged(key, "newer", 100, 100), Some(usage));
         assert_eq!(cache.catalogs(100)[&Provider::Codex], models);
@@ -1724,6 +1932,7 @@ mod tests {
             None,
             Provider::Codex,
             Some(models.into()),
+            None,
         );
         assert_eq!(cache.load(100)[key], usage);
         assert!(cache.catalogs(100).is_empty());
@@ -1735,6 +1944,7 @@ mod tests {
             None,
             Provider::Codex,
             Some(models.clone().into()),
+            None,
         );
         assert_eq!(cache.load(100)[key], usage);
         assert_eq!(cache.catalogs(100)[&Provider::Codex], models);

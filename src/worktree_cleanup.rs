@@ -153,6 +153,7 @@ fn checked_record(request: &RemovalRequest) -> Result<crate::repository::Worktre
     {
         return Err("Primary, detached, locked or unavailable worktrees are preserved".into());
     }
+    crate::repository::refuse_nested_worktrees(&record.path, &records)?;
     if record.branch.as_deref() != Some(format!("refs/heads/{}", request.branch).as_str())
         || record.head_oid.as_deref() != Some(request.head_oid.as_str())
     {
@@ -382,6 +383,10 @@ pub fn remove_fenced(
                 )
             })?;
     }
+    let records = service
+        .list_worktrees(&target.repository, &cancellation)
+        .map_err(|error| error.to_string())?;
+    crate::repository::refuse_nested_worktrees(&target.path, &records)?;
     let command = cleanup_removal_command(&target.repository, &target.path, force, timeout);
     let result = crate::process::SystemProcessExecutor
         .execute(&command, &cancellation)

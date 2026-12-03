@@ -88,6 +88,13 @@ pub(super) fn stopped() -> Option<&'static str> {
     read_stopped(marker.as_deref()?, &REASON)
 }
 
+/// The task's synthetic processes for a terminal absence scan, if supplied.
+pub(super) fn close_process_table() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let table = task_home(Path::new(&home))?.join(".cagents-fixture-close-proc");
+    table.is_dir().then_some(table)
+}
+
 /// The marker path for `home`, when `home` is inside a native-evidence task.
 fn marker_in(home: &Path) -> Option<PathBuf> {
     task_home(home).map(|home| home.join(MARKER))

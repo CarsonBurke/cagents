@@ -569,7 +569,7 @@ fn to_agent(
         );
     let accepted = match handoff {
         Ok(MessageHandoff::Accepted(accepted)) => *accepted,
-        Ok(MessageHandoff::Settled) => return Ok((None, false)),
+        Ok(MessageHandoff::Unavailable) => return Ok((None, false)),
         Ok(MessageHandoff::Behind) => {
             return Ok((Some(Handoff::Behind { agent: agent.id }), false));
         }
@@ -1532,9 +1532,7 @@ impl Handle {
                         accounts
                             .get_or_insert_with(|| super::account_info::Accounts::load(now))
                             .as_ref()
-                            .and_then(|accounts| {
-                                accounts.of(*provider, &handle.execution_environment().0)
-                            })
+                            .and_then(|accounts| accounts.of(*provider, handle))
                     },
                     now,
                 )
@@ -3817,6 +3815,8 @@ mod tests {
         fixture.actor.set_state("busy");
         fixture.actor.set_state("steer-late");
         fixture.pass();
+        // The pass queues the steer without waiting for the actor to take it.
+        fixture.actor.wait_for_held_steer();
         assert_eq!(
             fixture
                 .courier
@@ -3830,6 +3830,10 @@ mod tests {
         fixture.actor.close();
         await_answers(&fixture);
         assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.restart();
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 0, "never given again");
+        fixture.actor.close();
     }
 
     #[test]

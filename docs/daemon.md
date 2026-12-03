@@ -71,10 +71,12 @@ When you later log in to a desktop that exports its environment to the systemd
 user manager, as GNOME, KDE Plasma and most Wayland compositors do, each
 terminal the daemon launches takes `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
 `SSH_AUTH_SOCK`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`,
-`XDG_SESSION_DESKTOP` and `DESKTOP_SESSION` from the user manager as they are
-at that moment. A variable the user manager doesn't have keeps the daemon's
-own value, and one a session's launch sets itself is never replaced. Terminals
-already running keep the environment they started with. Every daemon that
+`XDG_SESSION_DESKTOP`, `DESKTOP_SESSION` and the compositor's IPC socket
+(`NIRI_SOCKET`, `SWAYSOCK`, `I3SOCK` or `HYPRLAND_INSTANCE_SIGNATURE`) from
+the user manager as they are at that moment. A variable the user manager
+doesn't have keeps the daemon's own value, and one a session's launch sets
+itself is never replaced. Terminals already running keep the environment they
+started with. Every daemon that
 replaces it does the same, such as one an update starts, even when
 `cagents daemon stop` and a new `daemon start` come between, until the user
 manager stops: the next boot with lingering, or your last logout without it.
@@ -84,6 +86,13 @@ unit takes effect from the next boot. A desktop that does not export these
 variables leaves terminals without them;
 `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY SSH_AUTH_SOCK` in
 its startup exports them.
+
+Native agents receive the same variables, first from the app that starts or
+resumes one, then, for a daemon started at boot, from the user manager as
+terminals do, then from the daemon's own environment. A variable the conversation's launch sets or
+unsets itself is never replaced, and one started from a terminal keeps that
+terminal's. A conversation never saves them: resumed, it takes the session
+current then, so a socket from an earlier login is not handed on.
 
 The unit runs the installation's stable `cagents`: an `install.sh`
 installation's `current/bin/cagents`, whatever its `--prefix`, which every
@@ -391,9 +400,11 @@ accepted provider commands, so a queued prompt cannot masquerade as idle.
 `daemon upgrade` uses the served candidate's worker and this same confirmation.
 The candidate uses a frozen set of lifecycle requests to update from the
 matched current protocol and from the builds pinned in `RELEASED_SOURCES`
-(`src/update/source.rs`). To retire a pinned source, record the protocol and
-reason in `RETIRED_SOURCES`. `scripts/check-update-sources` requires a decision
-for each historical protocol recorded since live-update qualification began.
+(`src/update/source.rs`). Record the protocol and reason for a retired build in
+`RETIRED_SOURCES`. `scripts/check-update-sources` requires a decision for each
+historical protocol recorded since live-update qualification began. Publication
+checks the tagged source against earlier published releases that can read signed
+updates and refuses a release that drops one of their daemon protocols.
 `OLDER_CLIENTS` records the separate set of older CLIs the daemon can serve.
 Every other source protocol, including 160, 165, 174, 176, the candidate
 line's 128, and the intermediate protocols 180 to 186 (superseded without

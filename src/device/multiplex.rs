@@ -752,14 +752,32 @@ pub(super) type Connect = dyn Fn(&Transport) -> io::Result<Link> + Send + Sync;
 
 /// The SSH session for `transport`, running the device's multiplexing bridge.
 pub(super) fn ssh_link(transport: &Transport) -> io::Result<Link> {
+    let mut command = ssh(None);
+    command
+        .args(["--", &transport.device.host])
+        .arg(remote_command(transport));
+    spawn_link(command)
+}
+
+fn remote_command(transport: &Transport) -> String {
     let arguments = if transport.no_start {
         "--no-start daemon bridge --multiplex"
     } else {
         "daemon bridge --multiplex"
     };
-    let mut child = ssh(None)
-        .args(["--", &transport.device.host])
-        .arg(remote_cli_command(&transport.device.executable, arguments))
+    // This session has no private control socket to report a successful login.
+    // Send a receipt before executable lookup, leaving stdout for frames.
+    // Some /bin/sh implementations do not accept options on exec.
+    let script = format!(
+        "printf '\\n%s\\n' {} >&2; case \"$1\" in -*) command -- \"$@\" ;; *) exec \"$@\" ;; esac",
+        quote(BRIDGE_LOGIN_MARKER)
+    );
+    let command = remote_cli_command(&transport.device.executable, arguments);
+    format!("/bin/sh -c {} cagents {command}", quote(&script))
+}
+
+fn spawn_link(mut command: Command) -> io::Result<Link> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1152,6 +1170,7 @@ fn unsupported(
         && exit.is_some_and(|exit| exit.code() == Some(2))
         && detail.text.lines().chain(detail.tail.lines()).any(|line| {
             let line = line.trim_start();
+            let line = line.strip_prefix("cagents: ").unwrap_or(line);
             line.starts_with("error: unexpected argument '--multiplex'")
                 || line.starts_with("error: unexpected argument '--no-start'")
         })

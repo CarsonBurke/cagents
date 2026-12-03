@@ -567,6 +567,9 @@ pub(super) fn group<'c, T: Borrow<Item>>(
                 thinking = None;
                 // The agent is waiting on the reader now, not thinking.
                 thinking_in = None;
+                // Nor is thinking before the question part of the work the
+                // answer leads to: that work starts once the reader answers.
+                unplaced = None;
             }
             continue;
         }
@@ -2426,6 +2429,37 @@ mod tests {
             assert_eq!(steps(last), [6, 7], "{said}");
             assert_eq!(pauses(last), [(0, 5, 5_000)], "{said}");
         }
+    }
+
+    #[test]
+    fn a_question_ends_the_thinking_counted_toward_the_next_group() {
+        let items = vec![
+            text("prompt", Role::User, Phase::Final, false),
+            timed(
+                text("answer", Role::Assistant, Phase::Final, false),
+                1_000,
+                2_000,
+            ),
+            thought("before", "", 2_000, 5_000),
+            // Answered a minute later.
+            thought("after", "", 60_000, 63_000),
+            timed(command("c", ToolStatus::Succeeded), 63_000, 64_000),
+        ];
+        let asked = HashSet::from(["before".to_owned()]);
+        let turns = group(&items, &asked, plain);
+        let last = turns.last().expect("the work after the question");
+        assert_eq!(steps(last), [4]);
+        // Neither the thought before the question nor the reader's minute
+        // counts toward the work the answer led to.
+        assert_eq!(last.working_for(u64::MAX), Some(4_000));
+        assert_eq!(
+            group(&items, &unasked(), plain)
+                .last()
+                .expect("the work after the answer")
+                .working_for(u64::MAX),
+            Some(62_000),
+            "unasked, the same thinking leads to the work after it"
+        );
     }
 
     #[test]

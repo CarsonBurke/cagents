@@ -1725,7 +1725,12 @@ fn new_chat_pins_selected_home_credential_policy_and_system_resolves_the_default
             for name in account.credential_overrides() {
                 assert!(!session.launch.recipe.environment.contains_key(*name));
             }
-            if !account.is_system() {
+            if provider == Provider::Antigravity {
+                assert_eq!(
+                    crate::agent::antigravity::selected_home(&session.launch.recipe.arguments),
+                    Ok(account.launch_home().as_deref()),
+                );
+            } else if !account.is_system() {
                 let home = account.resolved_home().unwrap();
                 assert_eq!(
                     session.launch.recipe.environment[account::home_variable(provider).unwrap()],
@@ -1739,6 +1744,12 @@ fn new_chat_pins_selected_home_credential_policy_and_system_resolves_the_default
                 session.launch.recipe.working_directory
             );
             assert_eq!(returned.environment, session.launch.recipe.environment);
+            if provider == Provider::Antigravity {
+                assert_eq!(
+                    crate::agent::antigravity::selected_home(&returned.arguments),
+                    Ok(account.launch_home().as_deref()),
+                );
+            }
             assert!(!returned.arguments.iter().any(|arg| arg == "unix://"));
             assert_eq!(
                 returned.unset_environment,
@@ -4790,6 +4801,214 @@ fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins
             .environment
             .contains_key(account::routing::AUTOMATIC_MARKER)
     );
+}
+
+#[test]
+fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
+    for (provider, mode, bindable) in [
+        (Provider::Antigravity, "plan", true),
+        (Provider::Claude, "plan", true),
+        (Provider::Codex, "readOnly", true),
+        (Provider::Antigravity, "plan", false),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        if !bindable {
+            // Account settings can have been saved by another client. AGY
+            // cannot use a relative home in a launch, even if usage is cached.
+            app.account_ui
+                .use_homes(account::home::Homes::at("relative-accounts"));
+        }
+        let alternate = app.account_ui.add_managed_fixture(provider, 105);
+        let card = draft_chat_for_provider(&mut app, provider);
+        let target = chat_runtime(&app, card).target;
+        let now = crate::chat::now_ms().unwrap();
+        for (id, status) in [
+            (
+                Account::system(provider).id(),
+                account::UsageStatus::NeedsLogin,
+            ),
+            (alternate.clone(), account::UsageStatus::Ok),
+        ] {
+            let (owner, ticket) = app.account_ui.begin_probe_for_test(
+                &id,
+                crate::account::schedule::Trigger::Focus,
+                now,
+            );
+            let mut snapshot = account::UsageSnapshot::state(status, "", now);
+            snapshot.ordinary_usage_allowed = Some(status == account::UsageStatus::Ok);
+            drop(app.update(Message::AccountUi(account_ui::Action::Probed {
+                id,
+                owner,
+                ticket,
+                outcome: account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(snapshot),
+                },
+            })));
+        }
+        let draft = "Keep the message and its launch settings";
+        let attachment = Attachment::file("retained.png");
+        let model = (Some("chosen-model".to_owned()), Some("high".to_owned()));
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.replace_draft(text_editor::Content::with_text(draft));
+        runtime.attachments.push(attachment.clone());
+        draft_choice::set(&mut runtime.session, &model);
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.selected_model.clone_from(&model.0);
+        snapshot.reasoning.clone_from(&model.1);
+        let recipe = &mut runtime.session.launch.recipe;
+        set_draft_permission_mode(recipe, provider, mode);
+        let setting = format!("{} fixture", provider.label());
+        recipe
+            .environment
+            .insert("FIXTURE_CHOICE".into(), setting.clone());
+        let source = runtime.session.clone();
+        app.replace_chat_conversation(card, source.clone());
+
+        assert_eq!(
+            app.automatic_chat_account(target, PromptMode::Send)
+                .map(|route| route.0.id()),
+            Some(alternate.clone()),
+        );
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), draft);
+        assert_eq!(
+            runtime.attachments.as_slice(),
+            std::slice::from_ref(&attachment)
+        );
+        if bindable {
+            let checkpoint = app.chat_ui.draft_checkpoints.get(&card).unwrap();
+            assert_eq!(
+                app.chat_account(provider, &checkpoint.candidate.launch.recipe),
+                Some(alternate),
+            );
+            assert_eq!(
+                draft_permission_mode(&checkpoint.candidate.launch.recipe, provider).as_deref(),
+                Some(mode),
+            );
+            assert_eq!(
+                checkpoint.candidate.launch.recipe.environment["FIXTURE_CHOICE"],
+                setting
+            );
+            assert_eq!(
+                checkpoint.model,
+                Some(("chosen-model".into(), Some("high".into())))
+            );
+            assert_eq!(draft_choice::get(&runtime.session), Some(model));
+        } else {
+            assert_eq!(runtime.session, source);
+            assert!(!app.chat_start_pending(card));
+            assert!(
+                runtime
+                    .composer_note
+                    .as_deref()
+                    .is_some_and(|note| { note.contains("Your message wasn’t sent") })
+            );
+        }
+    }
+}
+
+#[test]
+fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
+    let provider = Provider::Antigravity;
+    let original = Account::system(provider).id();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let alternate = app.account_ui.add_managed_fixture(provider, 105);
+    let card = live_chat_for_provider(&mut app, provider, Some(KNOWN_THREAD));
+    let target = chat_runtime(&app, card).target;
+    let draft_card = draft_chat_for_provider(&mut app, provider);
+    let draft_target = chat_runtime(&app, draft_card).target;
+    let now = crate::chat::now_ms().unwrap();
+    for (id, status) in [
+        (original.clone(), account::UsageStatus::NeedsLogin),
+        (alternate.clone(), account::UsageStatus::Ok),
+    ] {
+        let (owner, ticket) =
+            app.account_ui
+                .begin_probe_for_test(&id, crate::account::schedule::Trigger::Focus, now);
+        let mut snapshot = account::UsageSnapshot::state(status, "", now);
+        snapshot.ordinary_usage_allowed = Some(status == account::UsageStatus::Ok);
+        drop(app.update(Message::AccountUi(account_ui::Action::Probed {
+            owner,
+            ticket,
+            id,
+            outcome: account::probe::Outcome::Answered {
+                identity: None,
+                catalog: None,
+                snapshot: Box::new(snapshot),
+            },
+        })));
+    }
+
+    let text = "Keep this unsent message";
+    let attachment = Attachment::file("retained.png");
+    for id in [card, draft_card] {
+        let runtime = chat_runtime_mut(&mut app, id);
+        runtime
+            .session
+            .launch
+            .recipe
+            .environment
+            .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+        runtime.replace_draft(text_editor::Content::with_text(text));
+    }
+    chat_runtime_mut(&mut app, card)
+        .attachments
+        .push(attachment.clone());
+    Arc::make_mut(&mut chat_runtime_mut(&mut app, card).snapshot).permission_mode =
+        Some("plan".into());
+    let source = chat_runtime(&app, card).session.clone();
+    assert_eq!(
+        app.automatic_chat_account(draft_target, PromptMode::Send)
+            .map(|(account, generation, _)| (account.id(), generation)),
+        Some((alternate.clone(), None)),
+    );
+
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(!app.chat_start_pending(card));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert_eq!(
+        runtime.composer_note.as_deref(),
+        Some(ANTIGRAVITY_NEW_CHAT_NOTE)
+    );
+    assert_eq!(runtime.composer.text().trim(), text);
+
+    let count = app.workspace.order().count();
+    for (enabled, installed) in [(false, true), (true, false)] {
+        app.settings.set_uses_provider(provider, enabled);
+        app.account_ui.set_turned_off(&app.settings);
+        app.account_ui.set_cli_for_test(provider, installed);
+        drop(app.handle_chat_ui(Action::NewChatOnAvailableAccount(target)));
+        assert_eq!(app.workspace.order().count(), count);
+        assert_eq!(chat_runtime(&app, card).composer.text().trim(), text);
+    }
+    app.account_ui.set_cli_for_test(provider, true);
+    drop(app.handle_chat_ui(Action::NewChatOnAvailableAccount(target)));
+    let new_card = app.workspace.focused().unwrap();
+    assert_ne!(new_card, card);
+    assert_ne!(new_card, draft_card);
+    let new_chat = chat_runtime(&app, new_card);
+    assert!(new_chat.is_draft());
+    assert_eq!(
+        app.chat_account(provider, &new_chat.session.launch.recipe),
+        Some(alternate)
+    );
+    assert_eq!(new_chat.composer.text().trim(), text);
+    assert_eq!(new_chat.attachments, [attachment.clone()]);
+    assert_eq!(
+        draft_permission_mode(&new_chat.session.launch.recipe, provider).as_deref(),
+        Some("plan")
+    );
+    assert!(new_chat.queued.is_none());
+    let original_chat = chat_runtime(&app, card);
+    assert_eq!(original_chat.session, source);
+    assert_eq!(original_chat.composer.text().trim(), text);
+    assert_eq!(original_chat.attachments, [attachment]);
 }
 
 /// A live Codex conversation on automatic routing whose own account has
@@ -10952,17 +11171,22 @@ fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
 
     // Once the inspector is closed nothing keeps its list current, so a
     // pull request only it named keeps its title but no longer claims a
-    // state; what a project lists is still kept current by its poll.
+    // state, unless it merged, which is final; what a project lists is still
+    // kept current by its poll.
     assert!(app.inspector_watches(conversation));
     drop(app.set_pane_inspector_open(card, false));
     app.settle_pane_inspectors();
     drop(app.update(Message::ChatUi(Action::Tick)));
     assert!(!app.inspector_watches(conversation));
-    assert_eq!(label(&app, 21).glyph, None);
-    assert!(label(&app, 21).text.len() > "#21".len(), "keeps its title");
+    assert_eq!(
+        label(&app, 21).glyph,
+        Some(crate::sidebar::WorktreePullRequestState::Merged)
+    );
+    assert_eq!(label(&app, 22).glyph, None);
+    assert!(label(&app, 22).text.len() > "#22".len(), "keeps its title");
     assert!(
-        label(&app, 21)
-            .tip("https://github.com/acme/widgets/pull/21")
+        label(&app, 22)
+            .tip("https://github.com/acme/widgets/pull/22")
             .contains("State unknown")
     );
     assert_eq!(
@@ -11183,7 +11407,7 @@ impl PullRequestSurfaces {
             self.app
                 .pull_request_inspector
                 .conversation_list(runtime.session.id)
-                .and_then(|(_, list)| list.pull_requests[0].pull_request.as_ref().map(of_row)),
+                .and_then(|list| list.pull_requests[0].pull_request.as_ref().map(of_row)),
             self.app
                 .work_ui
                 .board()
@@ -11229,6 +11453,65 @@ fn every_surface_shows_the_newest_read_of_a_pull_request_whoever_made_it() {
         window.shown(),
         [Some(Open); 4],
         "an older read arrives last"
+    );
+}
+
+#[test]
+fn a_link_drops_a_state_its_polls_stopped_confirming() {
+    use crate::sidebar::WorktreePullRequestState::{Merged, Open};
+    const HOUR: u64 = 60 * 60 * 1000;
+    for (state, shown, kept) in [("OPEN", Open, None), ("MERGED", Merged, Some(Merged))] {
+        let mut window = PullRequestSurfaces::new();
+        window.poll(state, 1, pull_request_read("me", 1_000));
+        assert_eq!(window.shown()[0], Some(shown));
+        assert!(window.app.refresh_ui.labels_lapse_at.is_some());
+        // The polls since failed or never ran, and nothing else read it.
+        let project = window.project;
+        window
+            .app
+            .refresh_ui
+            .set_listed(project, unix_ms().saturating_sub(HOUR));
+        assert_eq!(window.shown()[0], kept);
+        // A poll that answers, with nothing new, confirms it again.
+        window.poll(state, 1, pull_request_read("me", 1_000));
+        assert_eq!(window.shown()[0], Some(shown));
+    }
+}
+
+#[test]
+fn a_link_drops_a_state_only_an_old_daemon_read_gives() {
+    let mut window = PullRequestSurfaces::new();
+    let now = unix_ms();
+    window.revision += 1;
+    let mut list = pull_request_links::fixture::fixture_list();
+    list.pull_requests.retain(|row| row.number == 20);
+    list.pull_requests[0].observed_at_unix_ms = Some(now - 60 * 60 * 1000);
+    let mut deliver = |list: &crate::work::ConversationPullRequests| {
+        drop(window.app.update(Message::PullRequestUi(
+            crate::app::pull_request_ui::Action::Conversation(
+                crate::app::pull_request_ui::ConversationWatch::Listed {
+                    conversation: chat_runtime(&window.app, window.card).session.id,
+                    revision: window.revision,
+                    list: Arc::new(list.clone()),
+                    first: false,
+                },
+            ),
+        )));
+        window.revision += 1;
+        let key = crate::github_identity::PullRequestKey::from_url(
+            "https://github.com/acme/widgets/pull/20",
+        )
+        .unwrap();
+        chat_runtime(&window.app, window.card)
+            .pull_request_labels
+            .label(&key)
+            .glyph
+    };
+    assert_eq!(deliver(&list), None);
+    list.pull_requests[0].observed_at_unix_ms = Some(now);
+    assert_eq!(
+        deliver(&list),
+        Some(crate::sidebar::WorktreePullRequestState::Open)
     );
 }
 
@@ -19724,6 +20007,143 @@ fn removed_account_without_available_alternatives_still_offers_accounts() {
 }
 
 #[test]
+fn a_forgotten_antigravity_chat_waits_for_its_original_home_to_be_relinked() {
+    let provider = Provider::Antigravity;
+    for managed in [true, false] {
+        let (mut app, card, _) = live_app_for(provider, Some("saved-antigravity-chat"));
+        let directory = tempfile::tempdir().unwrap();
+        let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+        app.account_ui.use_homes(homes.clone());
+        let home = if managed {
+            let (key, home) = homes.create(provider, None).unwrap();
+            let mut registry = crate::account::registry::Registry::default();
+            registry.release(key, &homes);
+            app.account_ui.set_registry(registry);
+            home
+        } else {
+            std::fs::create_dir(directory.path().join("linked")).unwrap();
+            directory.path().join("linked")
+        };
+        let alternative = app.account_ui.add_managed_fixture(provider, 105);
+        let mut source = chat_runtime(&app, card).session.clone();
+        crate::agent::antigravity::bind_home(&mut source.launch.recipe.arguments, Some(&home))
+            .unwrap();
+        app.install_chat_session(card, source.clone());
+        app.chat_forget(card);
+        app.cards.insert(card, CardRuntime::Loading);
+        let _ = app.open_chat(card, source.clone(), chat::Intent::Restore);
+        let target = chat_runtime_attempt(&app, card);
+        fail_start(
+            &mut app,
+            target,
+            "This Antigravity account was removed.",
+            chat::Recovery::Account,
+        );
+        assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+        assert_eq!(app.antigravity_recovery_home(card), home.to_str());
+        let controls = texts(
+            app.account_recovery_controls(card).unwrap(),
+            iced::Size::new(900.0, 980.0),
+        );
+        assert!(controls.iter().any(|line| line == home.to_str().unwrap()));
+        assert!(controls.iter().any(|line| line == "Relink original home"));
+        assert!(!controls.iter().any(|line| line.contains("another account")));
+
+        let _ = app.update(Message::ChatUi(Action::RecoverAccount(card, alternative)));
+        let _ = app.update(Message::RetryCard(card));
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(source));
+
+        // The link confirmation makes this exact home available to the
+        // original session without starting a successor account session.
+        let mut registry = crate::account::registry::Registry::default();
+        let key = registry
+            .link(
+                provider,
+                uuid::Uuid::new_v4(),
+                home.clone(),
+                None,
+                Some(&homes),
+                1,
+            )
+            .unwrap();
+        let _ = app.update(Message::AccountUi(account_ui::Action::LinkReady {
+            key,
+            result: Ok(registry),
+        }));
+        assert!(app.account_recovery_controls(card).is_none());
+        let _ = app.update(Message::RetryCard(card));
+        assert_eq!(
+            chat_account_home(&app.chat_ui.attempt(card).unwrap().session),
+            home.to_str(),
+        );
+    }
+}
+
+#[test]
+fn a_forgotten_antigravity_draft_can_relink_and_send_its_first_message() {
+    let provider = Provider::Antigravity;
+    let (mut app, card, target) = draft_app_for(provider);
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().canonicalize().unwrap();
+    let mut registry = crate::account::registry::Registry::default();
+    let link = |registry: &mut crate::account::registry::Registry| {
+        registry
+            .link(provider, uuid::Uuid::new_v4(), home.clone(), None, None, 1)
+            .unwrap()
+    };
+    let original = link(&mut registry);
+    app.account_ui.set_registry(registry.clone());
+    let account = Account::linked(provider, original, home.clone()).id();
+    drop(app.update(Message::ChatUi(Action::ChooseAccount(target, account))));
+    let runtime = chat_runtime_mut(&mut app, card);
+    assert_eq!(chat_account_home(&runtime.session), home.to_str());
+    let attachment = Attachment::file("draft.png");
+    runtime.attachments.push(attachment.clone());
+    write(&mut app, card, "Keep this draft");
+
+    registry.unregister(original).unwrap();
+    app.account_ui.set_registry(registry.clone());
+    submit(&mut app, card);
+    let attempt = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        attempt,
+        "This Antigravity account was removed.",
+        chat::Recovery::Account,
+    );
+
+    assert_eq!(app.antigravity_recovery_home(card), home.to_str());
+    let labels = visible_text(&app, card);
+    assert!(labels.iter().any(|line| line == "Relink original home"));
+    assert!(labels.iter().any(|line| line == home.to_str().unwrap()));
+    submit(&mut app, card);
+    assert!(!app.chat_start_pending(card));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Keep this draft");
+    assert_eq!(runtime.attachments, [attachment.clone()]);
+
+    let key = link(&mut registry);
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::LinkReady {
+            key,
+            result: Ok(registry),
+        })),
+    );
+    assert!(
+        !app.chat_start_pending(card),
+        "linking never sends the draft"
+    );
+    assert!(app.account_recovery_controls(card).is_none());
+    submit(&mut app, card);
+    let pending = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(chat_account_home(&pending.session), home.to_str());
+    let queued = chat_runtime(&app, card).queued.as_ref().unwrap();
+    assert_eq!(queued.prompt.source.text(), "Keep this draft");
+    assert_eq!(queued.prompt.attachments, [attachment]);
+}
+
+#[test]
 fn a_chat_view_reads_its_account_choices_without_resolving_account_homes() {
     let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let work = app.account_ui.add_managed_fixture(Provider::Codex, 106);
@@ -22192,8 +22612,8 @@ fn a_message_naming_several_skills_is_sent_as_one_message() {
     );
 }
 
-#[test]
-fn switching_a_terminal_never_opens_a_conversation_chooser() {
+/// A focused terminal whose Codex is running, as Switch finds it.
+fn live_codex_terminal_app() -> (Cagents, CardId) {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let mut card = crate::app::tests::terminal_card_state();
     let id = card.id;
@@ -22212,6 +22632,12 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
         ..WorkspaceState::default()
     });
     app.workspace = Cagents::rebuild_workspace(&app.durable);
+    (app, id)
+}
+
+#[test]
+fn switching_a_terminal_never_opens_a_conversation_chooser() {
+    let (mut app, id) = live_codex_terminal_app();
     assert!(app.chat_switch_ready(id));
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
     assert!(!app.chat_switch_ready(id));
@@ -22220,6 +22646,7 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
         app.notices.entries.is_empty(),
         "progress is shown in the pane, without a warning"
     );
+    assert!(app.terminal_switch_progress(id).is_some());
     let target = app.chat_ui.phases[&id].target();
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
     assert_eq!(app.chat_ui.phases[&id].target(), target);
@@ -22238,6 +22665,7 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
         &before,
         "a failed switch preserves the terminal"
     );
+    assert!(app.terminal_switch_progress(id).is_none());
     assert!(
         app.chat_switch_ready(id),
         "a failed attachment can be retried"
@@ -22262,6 +22690,60 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
         ),
         "the failure opens its explanation"
     );
+}
+
+/// The health banner speaks for a lost daemon, but not for the switch the
+/// reader asked for: it goes when the daemon answers again, and with no notice
+/// the terminal was simply left running as if nobody had clicked.
+#[test]
+fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
+    use crate::daemon_health::State;
+    let health = State::Unresponsive {
+        since: std::time::SystemTime::UNIX_EPOCH,
+        timeout: Duration::from_secs(30),
+    };
+    let (mut app, id) = live_codex_terminal_app();
+    let _ = app.update(Message::ChatUi(Action::Switch(id)));
+    let target = app.chat_ui.phases[&id].target();
+    let reason = "Timed out waiting for the daemon response";
+    let _ = app.handle_chat_ui_inner(Action::Ready(
+        target,
+        Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+            reason,
+        )))))),
+    ));
+    let notice = app.status.take().expect("the failure is reported");
+    app.report_notice_under(notice, &health);
+    assert_eq!(attach_failure_details(&app, id).as_deref(), Some(reason));
+
+    // A report nobody asked for still leaves it to the banner.
+    app.notices.clear();
+    app.report_notice_under(
+        TransientNotice::error("Could not refresh.").with_details(reason),
+        &health,
+    );
+    assert!(app.notices.is_empty());
+}
+
+/// The way back to a terminal is asked for too, so its failure is kept as well.
+#[test]
+fn a_return_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
+    let health = crate::daemon_health::State::Unreachable {
+        since: std::time::SystemTime::UNIX_EPOCH,
+    };
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    let _ = app.update(Message::ChatUi(Action::Switch(card)));
+    let target = app.chat_ui.phases[&card].target();
+    let reason = "the daemon closed the connection before responding";
+    let _ = app.handle_chat_ui_inner(Action::HandoffFinished(target, Err(reason.into())));
+    let notice = app.status.take().expect("the failure is reported");
+    app.notices.clear();
+    app.report_notice_under(notice, &health);
+    let [entry] = app.notices.entries.make_contiguous() else {
+        panic!("the failure is kept");
+    };
+    assert!(entry.notice.message.ends_with("to a terminal."));
+    assert_eq!(entry.notice.details.as_deref(), Some(reason));
 }
 
 #[test]
@@ -29522,6 +30004,89 @@ fn held_prompts_a_closed_window_sent_are_not_sent_again() {
     );
 }
 
+#[test]
+fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
+    use iced::futures::StreamExt;
+    use std::io::Write as _;
+
+    const THREAD: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b028";
+    const TURN: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b029";
+    let home = tempfile::tempdir().unwrap();
+    let day = home.path().join("sessions/2026/01/01");
+    std::fs::create_dir_all(&day).unwrap();
+    let mut rollout =
+        std::fs::File::create(day.join(format!("rollout-fixture-{THREAD}.jsonl"))).unwrap();
+    writeln!(
+        rollout,
+        "{}",
+        serde_json::json!({"type":"session_meta","payload":{"id":THREAD}})
+    )
+    .unwrap();
+    for (id, text) in [
+        ("first", "Initial message"),
+        ("second", "held one\nheld two"),
+    ] {
+        writeln!(
+            rollout,
+            "{}",
+            serde_json::json!({
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed","thread_id":THREAD,"turn_id":TURN,
+                    "item":{"id":id,"type":"UserMessage","content":[{"type":"text","text":text}]},
+                },
+            })
+        )
+        .unwrap();
+    }
+    let (mut app, card, _) = live_app_for(Provider::Codex, Some(THREAD));
+    let target = chat_runtime(&app, card).target;
+    let environment = &mut app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .session
+        .launch
+        .recipe
+        .environment;
+    let home_path = home.path().to_str().unwrap();
+    environment.insert("HOME".into(), home_path.into());
+    environment.insert("CODEX_HOME".into(), home_path.into());
+    let held = held_after(
+        &app,
+        card,
+        &format!("{TURN}/first/input/0"),
+        &["held one", "held two"],
+    );
+    show_said(&mut app, card, &[], |snapshot| {
+        snapshot.has_later = true;
+    });
+    app.chat_ui.held_for_update.insert(card, held);
+    let dispatch = app.dispatch_queued(target);
+    assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+    let answer = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut stream = iced::runtime::task::into_stream(dispatch).expect("history check");
+            match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
+                Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, true)),
+                )))) => message,
+                _ => panic!("expected matching saved history before any viewport timeout"),
+            }
+        });
+    drop(app.update(answer));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.followups.is_empty());
+    assert!(runtime.commands.in_flight().is_none());
+    assert!(
+        !app.persistent_workspace()
+            .chat_update_held
+            .contains_key(&card)
+    );
+}
+
 /// Held prompts the conversation shows only before the message they were
 /// held behind were not sent: those are earlier messages reading the same.
 /// They go, once.
@@ -29629,12 +30194,12 @@ fn held_prompts_wait_for_the_conversation_to_show_whether_it_has_them() {
     app.chat_ui.held_for_update.insert(card, held);
     drop(app.dispatch_queued(target));
     assert!(chat_runtime(&app, card).commands.in_flight().is_none());
-    app.chat_runtime_mut(target)
-        .unwrap()
-        .restored_wait
-        .as_mut()
-        .unwrap()
-        .since -= update_held::RESTORED_PATIENCE;
+    let Some(update_held::RestoredWait::Publication { since, .. }) =
+        app.chat_runtime_mut(target).unwrap().restored_wait.as_mut()
+    else {
+        panic!("expected the provider publication fallback");
+    };
+    *since -= update_held::RESTORED_PATIENCE;
     drop(app.handle_chat_ui(Action::DispatchQueued(target)));
     let pending = chat_runtime(&app, card)
         .commands

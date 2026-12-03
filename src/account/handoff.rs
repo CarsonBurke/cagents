@@ -155,8 +155,9 @@ fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf),
         Provider::Codex => crate::agent::codex_rollout(&original, id)
             .map_err(|error| format!("{error}; the conversation stays on its original account"))?,
         Provider::Omp => return Err("Omp manages its own account rotation".into()),
-        Provider::Antigravity | Provider::Muse => {
-            return Err(format!("{} manages its own logins", provider.label()));
+        Provider::Muse => return Err("Muse uses its system sign-in".into()),
+        Provider::Antigravity => {
+            return Err(crate::agent::antigravity::ACCOUNT_HISTORY_STAYS_HOME.into());
         }
     };
     let relative = path

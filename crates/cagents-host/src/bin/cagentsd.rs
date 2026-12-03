@@ -51,8 +51,7 @@ fn main() -> std::process::ExitCode {
     }
     if let Some(result) = cagents_host::host::run_retained_actor_helper() {
         return match result {
-            // The startup owner treats this private status as proved teardown.
-            Ok(()) => std::process::ExitCode::from(73),
+            Ok(code) => code,
             Err(error) => {
                 eprintln!("cagents retained actor: {error}");
                 std::process::ExitCode::FAILURE

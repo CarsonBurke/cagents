@@ -436,6 +436,7 @@ fn ended_claude_census(
     let scope = crate::account::scope::LaunchAccountScope::resolve(
         Provider::Claude,
         &source.launch.recipe.working_directory,
+        &source.launch.recipe.arguments,
         |name| source.launch.recipe.environment.get(name).map(Into::into),
     )
     .unwrap();

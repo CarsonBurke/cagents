@@ -83,9 +83,18 @@ pub async fn list(
         )),
         None => program,
     };
-    let mut command = command_with_path(account, &program, search_path);
-    command.args(arguments);
     let listed = tokio::time::timeout(TIMEOUT, async {
+        let mut command = if provider == Provider::Antigravity {
+            if !account.is_system() {
+                super::require_antigravity_account_home(&program, search_path)
+                    .await
+                    .map_err(Asked::Failed)?;
+            }
+            super::antigravity_command(account, &program, search_path).map_err(Asked::Failed)?
+        } else {
+            command_with_path(account, &program, search_path)
+        };
+        command.args(arguments);
         let mut session = Session::spawn(command).await.map_err(Asked::Failed)?;
         let listed = ask(&mut session).await;
         // The answer is in; the agent's exit is not waited on for it.

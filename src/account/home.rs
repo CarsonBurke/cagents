@@ -1,8 +1,8 @@
 //! The directories managed accounts keep their logins in.
 //!
 //! A managed account is a provider CLI pointed at a home cagents created for
-//! it, `<data dir>/accounts/<provider>/<key>`, through the CLI's own variable
-//! (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). The CLI owns everything inside: its
+//! it, `<data dir>/accounts/<provider>/<key>`, through the CLI's home selector
+//! (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or Antigravity's `--gemini_dir`). The CLI owns everything inside: its
 //! login, its history, its caches. cagents creates the directory, links the
 //! reader's own instructions and extensions into it, and preserves it when
 //! a pending sign-in is abandoned. Managed account deletion is unsupported.

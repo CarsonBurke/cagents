@@ -28,6 +28,7 @@ use super::{
 mod project_sessions;
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
+mod terminal_retained_close;
 
 #[cfg(test)]
 mod automation_authority_tests;
@@ -107,30 +108,30 @@ impl Drop for Registration {
     }
 }
 
-/// Keep an actual terminal or native chat Close's result queueable until its handler has
-/// removed custody and serve_with has enqueued the correlated reply. This is
-/// not a remote ACK: existing close_after_drain settles the actual writer.
-struct CheckedCloseReply {
+/// Keep a startup or checked Close reply queueable until its handler
+/// returns and the connection enqueues the result. The normal delivery drain
+/// finishes the writer before the daemon exits.
+struct CustodyReply {
     host: SharedHost,
     client_id: ClientId,
 }
-impl CheckedCloseReply {
+impl CustodyReply {
     fn new(host: &SharedHost, client_id: ClientId) -> Result<Self, ProtocolError> {
         host.lock()
             .unwrap_or_else(|p| p.into_inner())
-            .begin_checked_close_reply(client_id)?;
+            .begin_custody_reply(client_id)?;
         Ok(Self {
             host: Arc::clone(host),
             client_id,
         })
     }
 }
-impl Drop for CheckedCloseReply {
+impl Drop for CustodyReply {
     fn drop(&mut self) {
         self.host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .finish_checked_close_reply(self.client_id);
+            .finish_custody_reply(self.client_id);
     }
 }
 
@@ -498,9 +499,13 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
         // Register even before ordinary exit starts: its writer can enter
         // after process_request releases control, before this reply is queued.
         // The final HostMutex seal closes acquisition before any handler effect.
-        let _close_reply = if matches!(
+        let _custody_reply = if matches!(
             &request,
-            ClientRequest::CloseTerminalChecked { .. }
+            ClientRequest::ChatStart { .. }
+                | ClientRequest::ChatStartInPane { .. }
+                | ClientRequest::ChatStartSelected { .. }
+                | ClientRequest::ChatResumeDirect { .. }
+                | ClientRequest::CloseTerminalChecked { .. }
                 | ClientRequest::CloseTerminalSource { .. }
                 | ClientRequest::ReleaseCompletedTerminal { .. }
                 | ClientRequest::ShutdownTerminal { .. }
@@ -508,6 +513,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 | ClientRequest::ChatCloseRetained { .. }
                 | ClientRequest::DeviceOperation {
                     operation: crate::device_service::Operation::CloseSessions(_)
+                        | crate::device_service::Operation::CloseTerminalRetained(_)
                         | crate::device_service::Operation::Git {
                             operation:
                                 crate::device_service::GitOperation::CloseAndRemoveWorktree { .. },
@@ -523,7 +529,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             &request,
             ClientRequest::ChatLostProcesses { end, .. } if !end.is_empty()
         ) {
-            match CheckedCloseReply::new(&host, client_id) {
+            match CustodyReply::new(&host, client_id) {
                 Ok(reply) => Some(reply),
                 Err(error) => {
                     let _ = push_error(&delivery, &host, envelope.request_id, error);
@@ -1435,6 +1441,30 @@ fn request_abandoned(stream: &UnixStream, cancel_on_eof: bool) -> bool {
     }
 }
 
+/// Proves a device window's terminal gone here, where its recovery lease,
+/// holder registry and process table are. The window cannot read any of them,
+/// and what they would show on its own computer says nothing about this one.
+fn close_terminal_proof(
+    request: crate::close_proof::CloseProofRequest,
+) -> Result<crate::device_service::Reply, ProtocolError> {
+    let paths = crate::daemon::RuntimePaths::discover().map_err(|error| {
+        ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+    })?;
+    let proc_root = std::path::PathBuf::from("/proc");
+    #[cfg(debug_assertions)]
+    let proc_root = super::fixture_startup_recovery::close_process_table().unwrap_or(proc_root);
+    let reply = crate::close_proof::answer(
+        request,
+        crate::close_proof::Evidence {
+            socket: &paths.socket,
+            proc_root: &proc_root,
+            holder: crate::close_proof::registered_holder,
+            lease_wait: crate::close_proof::LEASE_WAIT,
+        },
+    );
+    Ok(crate::device_service::Reply::TerminalCloseProof(reply))
+}
+
 fn process_wire_request(
     host: &SharedHost,
     client_id: ClientId,
@@ -1483,6 +1513,35 @@ fn process_wire_request(
                 reply: crate::device_service::Reply::MergedWorktreeRemoved(removed),
             }
             .into(),
+            Vec::new(),
+            false,
+        ));
+    }
+    // The proof reads this daemon through its own socket, as a window on this
+    // computer does, so it must not hold admission while it does: an ordinary
+    // request taken inside another's admission can deadlock behind a queued
+    // exclusive one. It is admitted like any request, then runs on this
+    // connection's thread with nothing held, and each read it makes is
+    // admitted on its own.
+    if let ClientRequest::DeviceOperation {
+        operation: crate::device_service::Operation::CloseTerminalProof(proof),
+    } = &request
+    {
+        {
+            let _shared = gate.shared();
+            ensure_request_open(host, &request)?;
+            ensure_startup_recovery_request(host, &request)?;
+            super::agent_execution::terminals::admit(host, client_id, &request)?;
+        }
+        if stream.is_some_and(|stream| request_abandoned(stream, true)) {
+            return Err(WireFailure::Abandoned);
+        }
+        let reply = close_terminal_proof((**proof).clone())?;
+        if stream.is_some_and(|stream| request_abandoned(stream, true)) {
+            return Err(WireFailure::Abandoned);
+        }
+        return Ok((
+            ServerResponse::DeviceOperation { reply }.into(),
             Vec::new(),
             false,
         ));
@@ -1599,10 +1658,19 @@ fn process_wire_request(
         // A pane close acknowledges quickly or refuses before it is admitted.
         // Its request must never sit behind a writer and gain custody after a
         // restarted window has read the receipt as missing.
-        None if matches!(request, ClientRequest::BeginChatClose { .. }) => (
-            None,
-            Some(gate.try_shared().ok_or_else(control_gate::busy)?),
-        ),
+        None if matches!(
+            request,
+            ClientRequest::BeginChatClose { .. }
+                | ClientRequest::DeviceOperation {
+                    operation: crate::device_service::Operation::CloseTerminalRetained(_),
+                }
+        ) =>
+        {
+            (
+                None,
+                Some(gate.try_shared().ok_or_else(control_gate::busy)?),
+            )
+        }
         None => (None, Some(gate.shared())),
     };
     admission(&request, || {
@@ -1664,6 +1732,29 @@ fn process_wire_request(
             )
             .into());
         }
+    }
+    if matches!(request, ClientRequest::ChatCloseRetained { .. })
+        && stream.is_some_and(|stream| request_abandoned(stream, true))
+    {
+        return Err(WireFailure::Abandoned);
+    }
+    if let ClientRequest::DeviceOperation {
+        operation: crate::device_service::Operation::CloseTerminalRetained(close),
+    } = &request
+    {
+        let abandoned = || stream.is_some_and(|stream| request_abandoned(stream, true));
+        if abandoned() {
+            return Err(WireFailure::Abandoned);
+        }
+        terminal_retained_close::close(host, close, abandoned)?;
+        return Ok((
+            ServerResponse::DeviceOperation {
+                reply: crate::device_service::Reply::TerminalRetainedClosed,
+            }
+            .into(),
+            Vec::new(),
+            false,
+        ));
     }
     if let ClientRequest::ChatRead {
         chat_id,
@@ -2279,8 +2370,9 @@ fn process_admitted_request(
                 .notifications
                 .as_ref()
                 .map(|notifications| notifications.test());
-            // Waited for here, on this connection's own thread and without the
-            // host lock, so only the person who asked waits on the desktop.
+            // Admission covers enqueueing the test. Only this connection
+            // waits for the desktop to report its outcome.
+            drop(_shared);
             let outcome = match answer {
                 None => crate::notifications::TestOutcome::Unavailable(
                     "this daemon has no notification service".into(),
@@ -2747,9 +2839,22 @@ fn process_admitted_request(
                 .map_err(internal)?;
             Ok((ServerResponse::TerminalIdsReserved(ids), Vec::new(), false))
         }
-        ClientRequest::Spawn { session, options } => {
+        request @ (ClientRequest::Spawn { .. } | ClientRequest::SpawnTerminalRetry { .. }) => {
+            let (session, options, retry) = match request {
+                ClientRequest::Spawn { session, options } => (session, options, None),
+                ClientRequest::SpawnTerminalRetry {
+                    capture,
+                    session,
+                    options,
+                } => (session, options, Some(capture)),
+                _ => unreachable!(),
+            };
             tracing::debug!(target: "cagents::pane_open", stage = "spawn_received", terminal = %session.id);
-            let terminal = spawn_terminal(host, client_id, session, options)?;
+            let terminal = if let Some(capture) = retry {
+                super::state::spawn_terminal_retry(host, client_id, session, options, &capture)?
+            } else {
+                spawn_terminal(host, client_id, session, options)?
+            };
             {
                 let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 // Every other observer learns that this terminal exists here,

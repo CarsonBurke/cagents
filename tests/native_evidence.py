@@ -152,11 +152,16 @@ STUBS = {
                 printf '[]'
             fi
         else
-            if [ -f "$STUB_LOG/ui-peer-pid" ] && kill -0 "$(cat "$STUB_LOG/ui-peer-pid")" 2>/dev/null && [ ! -f "$STUB_LOG/hide-peer" ]; then
-                printf '[{"id":1,"app_id":"dev.cagents.Cagents.Development"},{"id":2,"app_id":"dev.cagents.Cagents.Development"}]'
-            else
-                printf '[{"id":1,"app_id":"dev.cagents.Cagents.Development"}]'
-            fi
+            printf '[{"id":1,"app_id":"dev.cagents.Cagents.Development"}'
+            for peer in "$STUB_LOG"/ui-peer-window-*.pid; do
+                [ -f "$peer" ] || continue
+                id=${peer##*/ui-peer-window-}
+                id=${id%.pid}
+                if [ ! -e "$STUB_LOG/hide-window-$id" ] && kill -0 "$(cat "$peer")" 2>/dev/null; then
+                    printf ',{"id":%s,"app_id":"dev.cagents.Cagents.Development"}' "$id"
+                fi
+            done
+            printf ']'
         fi
     """,
     "magick": """
@@ -213,17 +218,18 @@ STUBS = {
                     *) echo "unsupported UI argument: $1" >&2; exit 2 ;;
                 esac
             done
-            rm -f "$STUB_LOG/ui-absent"
-            # Replace atomically: a polling reader must never see it empty.
-            if [ -n "$slot" ]; then
-                printf '%s\\n' "$$" > "$STUB_LOG/ui-peer-pid.$$" && mv -f "$STUB_LOG/ui-peer-pid.$$" "$STUB_LOG/ui-peer-pid"
-            else
-                printf '%s\\n' "$$" > "$STUB_LOG/ui-pid.$$" && mv -f "$STUB_LOG/ui-pid.$$" "$STUB_LOG/ui-pid"
-            fi
-            printf '%s\\n' "${arguments[*]}" > "$STUB_LOG/ui-ran"
+            # Publish this launch's diagnostics before the harness can see its window.
             printf '%s\\n' "${CAGENTS_UI_TRACE:-unset}" > "$STUB_LOG/ui-trace"
             env > "$STUB_LOG/ui-env"
             printf '%s\\n' "${RUST_LOG:-unset}" > "$STUB_LOG/ui-rust-log"
+            # Replace atomically: a polling reader must never see it empty.
+            if [ -n "$slot" ]; then
+                printf '%s\\n' "$$" > "$STUB_LOG/ui-peer-$slot.$$" && mv -f "$STUB_LOG/ui-peer-$slot.$$" "$STUB_LOG/ui-peer-$slot.pid"
+            else
+                printf '%s\\n' "$$" > "$STUB_LOG/ui-pid.$$" && mv -f "$STUB_LOG/ui-pid.$$" "$STUB_LOG/ui-pid"
+            fi
+            rm -f "$STUB_LOG/ui-absent"
+            printf '%s\\n' "${arguments[*]}" > "$STUB_LOG/ui-ran"
             exec sleep STUB_UI_SECONDS
         fi
         printf '%s\\n' "$*" >> "$STUB_LOG/cli"
@@ -1496,7 +1502,7 @@ class Evidence(unittest.TestCase):
                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG_GUARD)
                 self.assertEqual(result.returncode, 2)
                 self.assertFalse((self.logs / "ui-pid").exists())
-                self.assertFalse((self.logs / "ui-peer-pid").exists())
+                self.assertFalse(list(self.logs.glob("ui-peer-*.pid")))
 
     def test_open_window_uses_built_products_and_a_new_native_identity(self) -> None:
         self.assert_open_window_uses_built_products()
@@ -1563,6 +1569,60 @@ class Evidence(unittest.TestCase):
         self.run_tool("start", "after")
         self.assertFalse(list(state.glob("window-*")))
         self.assertFalse((state / "replaying").exists())
+
+    def test_mapped_secondary_allows_another_launch_before_it_exits(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        state = self.task / "session"
+        children = []
+
+        def launch(slot):
+            log = self.logs / f"open-{slot}"
+            with log.open("w") as output:
+                child = subprocess.Popen([str(SCRIPT), "open-window", slot], env=self.env,
+                                         stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+            children.append(child)
+            return child, log
+
+        try:
+            first, first_log = launch("window-2")
+            self.wait_for(lambda: "window window-2 ready" in first_log.read_text()
+                          or first.poll() is not None, "window-2 readiness")
+            self.assertIsNone(first.poll(), first_log.read_text())
+            self.assertEqual((state / "window-window-2").read_text().strip(), "2")
+            duplicate = self.run_tool("open-window", "window-2", check=False)
+            self.assertNotEqual(duplicate.returncode, 0)
+
+            hidden = self.logs / "hide-window-3"
+            hidden.touch()
+            third_pid = self.logs / "ui-peer-window-3.pid"
+            third, third_log = launch("window-3")
+            self.wait_for(lambda: third_pid.exists() or third.poll() is not None,
+                          "window-3 to launch")
+            self.assertIsNone(third.poll(), third_log.read_text())
+            self.assertTrue((state / "replaying").exists())
+            self.assertFalse((state / "window-window-3").exists())
+            concurrent = self.run_tool("open-window", "window-4", check=False)
+            self.assertIn("another window launch or relaunch is active", concurrent.stderr)
+
+            # A new session clears public receipts even if an old launch
+            # command has yet to run its EXIT trap.
+            (state / "window-window-2").unlink()
+            os.kill(int((self.logs / "ui-peer-window-2.pid").read_text()), signal.SIGTERM)
+            first.wait(timeout=HANG_GUARD)
+            self.assertFalse((state / "window-window-2").exists())
+            self.assertTrue((state / "replaying").exists())
+
+            hidden.unlink()
+            self.wait_for(lambda: "window window-3 ready" in third_log.read_text()
+                          or third.poll() is not None, "window-3 readiness")
+            self.assertIsNone(third.poll(), third_log.read_text())
+            self.assertEqual((state / "window-window-3").read_text().strip(), "3")
+            self.assertFalse((state / "replaying").exists())
+        finally:
+            self.run_tool("stop", check=False)
+            for child in children:
+                child.wait(timeout=HANG_GUARD)
 
     def test_open_window_proceeds_with_a_shared_slot_observer(self) -> None:
         self.built()

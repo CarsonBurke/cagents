@@ -77,7 +77,7 @@ impl Rollout {
     }
 
     pub fn supports_revision_cache(&self) -> bool {
-        crate::git_watch::supports_open_file_revisions(&self.file)
+        cagents::fs_watch::filesystem::supports_open_file_revisions(&self.file)
     }
 
     pub fn current_metadata(&self) -> std::io::Result<Metadata> {

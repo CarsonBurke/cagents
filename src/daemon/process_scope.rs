@@ -29,7 +29,7 @@ pub use backend::{
 /// What ended processes in a cgroup because memory ran out.
 // Only a Linux scope reports one; elsewhere callers still read the type.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Killer {
     /// systemd-oomd, because the system's memory, swap or memory pressure
     /// passed its limits.
@@ -40,9 +40,17 @@ pub enum Killer {
 
 /// A command that memory exhaustion stopped while its provider kept running.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommandStop {
     pub killer: Killer,
     /// Processes ended, when the killer reports it.
     pub processes: Option<u64>,
+}
+
+/// Where the command sweeper reports each memory stop.
+pub enum CommandStopReporter {
+    /// Keep reports in this process and optionally wake its chat runtime.
+    Local(Option<std::os::unix::net::UnixStream>),
+    /// Give a separately owned chat the report without a control exchange.
+    Holder(std::os::unix::net::UnixDatagram),
 }

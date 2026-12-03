@@ -1093,10 +1093,6 @@
         [
           "Question",
           "Unit"
-        ],
-        [
-          "Plan",
-          "Unit"
         ]
       ]
     },
@@ -1679,17 +1675,6 @@
               ],
               [
                 "interrupted",
-                "Bytes"
-              ]
-            ]
-          }
-        ],
-        [
-          "SuspendForUpdate",
-          {
-            "Struct": [
-              [
-                "chat",
                 "Bytes"
               ]
             ]
@@ -2743,14 +2728,6 @@
               "Container": "cagents::agent_execution::directory::Member"
             }
           }
-        ],
-        [
-          "taken",
-          {
-            "Option": {
-              "Container": "cagents::agent_execution::mailbox::Taken"
-            }
-          }
         ]
       ]
     },
@@ -3045,26 +3022,6 @@
         ],
         [
           "Read",
-          "Unit"
-        ]
-      ]
-    },
-    "cagents::agent_execution::mailbox::Taken": {
-      "Enum": [
-        [
-          "Steered",
-          "Unit"
-        ],
-        [
-          "Prompted",
-          "Unit"
-        ],
-        [
-          "NextStep",
-          "Unit"
-        ],
-        [
-          "Unconfirmed",
           "Unit"
         ]
       ]
@@ -4605,212 +4562,6 @@
         ]
       ]
     },
-    "cagents::browser_agent::BrowserAgent": {
-      "Struct": [
-        [
-          "browser",
-          "Bytes"
-        ],
-        [
-          "lineage",
-          "Bytes"
-        ],
-        [
-          "name",
-          "Str"
-        ],
-        [
-          "control",
-          {
-            "Container": "cagents::browser_agent::BrowserControl"
-          }
-        ]
-      ]
-    },
-    "cagents::browser_agent::BrowserControl": {
-      "Enum": [
-        [
-          "agent",
-          "Unit"
-        ],
-        [
-          "person",
-          "Unit"
-        ],
-        [
-          "ended",
-          "Unit"
-        ]
-      ]
-    },
-    "cagents::browser_agent::BrowserPane": {
-      "Struct": [
-        [
-          "pane",
-          "Bytes"
-        ],
-        [
-          "browser",
-          "Bytes"
-        ],
-        [
-          "scope",
-          {
-            "Container": "cagents::workspace_model::views::Scope"
-          }
-        ],
-        [
-          "url",
-          "Str"
-        ],
-        [
-          "title",
-          "Str"
-        ],
-        [
-          "control",
-          {
-            "Container": "cagents::browser_agent::BrowserControl"
-          }
-        ],
-        [
-          "owner",
-          "Str"
-        ],
-        [
-          "lineage",
-          "Bytes"
-        ]
-      ]
-    },
-    "cagents::browser_agent::Reply": {
-      "Enum": [
-        [
-          "Opened",
-          {
-            "Newtype": {
-              "Container": "cagents::browser_agent::BrowserPane"
-            }
-          }
-        ],
-        [
-          "Listed",
-          {
-            "Newtype": {
-              "Seq": {
-                "Container": "cagents::browser_agent::BrowserPane"
-              }
-            }
-          }
-        ],
-        [
-          "Closed",
-          {
-            "Newtype": {
-              "Container": "cagents::browser_agent::BrowserPane"
-            }
-          }
-        ],
-        [
-          "Controlled",
-          {
-            "Newtype": {
-              "Container": "cagents::browser_agent::BrowserPane"
-            }
-          }
-        ],
-        [
-          "Endpoint",
-          {
-            "Newtype": "Str"
-          }
-        ],
-        [
-          "Relaying",
-          "Unit"
-        ]
-      ]
-    },
-    "cagents::browser_agent::Request": {
-      "Enum": [
-        [
-          "Open",
-          {
-            "Struct": [
-              [
-                "url",
-                {
-                  "Option": "Str"
-                }
-              ],
-              [
-                "operation",
-                "Bytes"
-              ]
-            ]
-          }
-        ],
-        [
-          "List",
-          "Unit"
-        ],
-        [
-          "Close",
-          {
-            "Struct": [
-              [
-                "browser",
-                "Bytes"
-              ]
-            ]
-          }
-        ],
-        [
-          "Popup",
-          {
-            "Struct": [
-              [
-                "opener",
-                "Bytes"
-              ],
-              [
-                "url",
-                "Str"
-              ],
-              [
-                "operation",
-                "Bytes"
-              ]
-            ]
-          }
-        ],
-        [
-          "SetControl",
-          {
-            "Struct": [
-              [
-                "browser",
-                "Bytes"
-              ],
-              [
-                "control",
-                {
-                  "Container": "cagents::browser_agent::BrowserControl"
-                }
-              ]
-            ]
-          }
-        ],
-        [
-          "Endpoint",
-          "Unit"
-        ],
-        [
-          "Relay",
-          "Unit"
-        ]
-      ]
-    },
     "cagents::chat::ActiveModel": {
       "Struct": [
         [
@@ -5475,10 +5226,6 @@
         [
           "initial",
           "Str"
-        ],
-        [
-          "choices_only",
-          "Bool"
         ]
       ]
     },
@@ -6470,10 +6217,6 @@
         ],
         [
           "Consent",
-          "Unit"
-        ],
-        [
-          "Plan",
           "Unit"
         ]
       ]
@@ -9129,10 +8872,6 @@
         [
           "Consent",
           "Unit"
-        ],
-        [
-          "Plan",
-          "Unit"
         ]
       ]
     },
@@ -11297,14 +11036,6 @@
               ]
             ]
           }
-        ],
-        [
-          "Browser",
-          {
-            "Newtype": {
-              "Container": "cagents::browser_agent::Request"
-            }
-          }
         ]
       ]
     },
@@ -13003,14 +12734,6 @@
           {
             "Newtype": {
               "Seq": "Bytes"
-            }
-          }
-        ],
-        [
-          "browser",
-          {
-            "Newtype": {
-              "Container": "cagents::browser_agent::Reply"
             }
           }
         ]
@@ -15228,14 +14951,6 @@
         [
           "updated_at",
           "Str"
-        ],
-        [
-          "read",
-          {
-            "Option": {
-              "Container": "cagents::work::Read"
-            }
-          }
         ]
       ]
     },
@@ -15252,18 +14967,6 @@
         [
           "merged",
           "Unit"
-        ]
-      ]
-    },
-    "cagents::work::Read": {
-      "Struct": [
-        [
-          "at_unix_ms",
-          "U64"
-        ],
-        [
-          "reader",
-          "U64"
         ]
       ]
     },
@@ -16312,14 +16015,6 @@
           {
             "Seq": "Str"
           }
-        ],
-        [
-          "browser_agents",
-          {
-            "Seq": {
-              "Container": "cagents::browser_agent::BrowserAgent"
-            }
-          }
         ]
       ]
     },
@@ -16416,16 +16111,6 @@
           {
             "Option": {
               "Container": "cagents::workspace_model::delta::ChatTransferSource"
-            }
-          }
-        ],
-        [
-          "browser_agents",
-          {
-            "Option": {
-              "Seq": {
-                "Container": "cagents::browser_agent::BrowserAgent"
-              }
             }
           }
         ]

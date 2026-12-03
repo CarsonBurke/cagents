@@ -104,6 +104,14 @@ pub enum Operation {
     /// displaying it, staged in this device's image store once whole.
     /// Appended wire tag.
     StageImagePart(image_upload::ImagePart),
+    /// A device window's Close asks whether the terminal of a pane it shows is
+    /// gone from this device, which only this device's daemon can prove: the
+    /// recovery lease, the holders it didn't adopt and the process table are
+    /// this computer's. Answered with [`Reply::TerminalCloseProof`] and
+    /// changes nothing, except closing a lost agent's own conversation once
+    /// every check has let its pane go. Appended wire tag.
+    CloseTerminalProof(Box<crate::close_proof::CloseProofRequest>),
+    CloseTerminalRetained(Box<crate::close_proof::RetainedCloseRequest>),
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -221,6 +229,10 @@ pub enum Reply {
         received: u64,
         attachment: Option<crate::chat::Attachment>,
     },
+    /// This device's answer to [`Operation::CloseTerminalProof`]. Appended
+    /// wire tag.
+    TerminalCloseProof(crate::close_proof::CloseProofReply),
+    TerminalRetainedClosed,
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -279,6 +291,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
     use std::fs;
     match operation {
         Operation::CloseSessions(_) => Err("Session closure requires daemon admission".into()),
+        Operation::CloseTerminalProof(_) | Operation::CloseTerminalRetained(_) => {
+            Err("A terminal's absence is proven under daemon admission".into())
+        }
         Operation::AccountReset { .. } => Err("Account resets require daemon admission".into()),
         Operation::RemoveMergedWorktree { .. } => {
             Err("Automatic cleanup requires the daemon lifecycle fence".into())
@@ -984,6 +999,7 @@ fn check_removable_worktree(
     if record.lock.locked {
         return Err("the worktree is locked; unlock it in Git on the device first".into());
     }
+    crate::repository::refuse_nested_worktrees(destination, &records)?;
     // Git refuses a dirty worktree itself, but not one whose detached HEAD is
     // the only thing holding its commits.
     service.refuse_losing_detached_commits(root, record, &cancellation)?;
@@ -1148,6 +1164,10 @@ impl PreparedWorktreeRemoval {
         check_occupancy()?;
         self.ensure_current()?;
         head.check()?;
+        let records = service
+            .list_worktrees(&self.root, &cancellation)
+            .map_err(|error| error.to_string())?;
+        crate::repository::refuse_nested_worktrees(path, &records)?;
         if time_left() < DEVICE_GIT_TIMEOUT {
             return Err(too_late.into());
         }
@@ -1279,6 +1299,60 @@ mod tests {
         );
     }
 
+    /// A device that asks another's daemon to prove a terminal gone depends on
+    /// both ends numbering the appended variants alike, and on the question and
+    /// its answer surviving the wire whole.
+    #[test]
+    fn a_terminal_close_proof_keeps_its_appended_wire_tags_and_round_trips() {
+        use crate::{
+            close_proof::{CloseProofReply, CloseProofRequest, KeptPane},
+            model::{LaunchRecipe, TerminalContinuity, TerminalExit, TerminalId, TerminalSession},
+            workspace_model::removal::TerminalCleanupAuthority,
+        };
+        let request = CloseProofRequest {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: LaunchRecipe::shell(PathBuf::from("/")).unwrap(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::Exited {
+                    last_exit: TerminalExit {
+                        code: Some(0),
+                        signal: None,
+                        occurred_at_unix_ms: 1,
+                    },
+                },
+            },
+            leave: Vec::new(),
+            authority: TerminalCleanupAuthority::Local,
+        };
+        let operation = Operation::CloseTerminalProof(Box::new(request));
+        let encoded = postcard::to_allocvec(&operation).unwrap();
+        assert_eq!(encoded[0], 24, "after StageImagePart");
+        assert_eq!(
+            postcard::from_bytes::<Operation>(&encoded).unwrap(),
+            operation
+        );
+        let staging = Reply::ImageStaging {
+            received: 0,
+            attachment: None,
+        };
+        let reply = Reply::TerminalCloseProof(CloseProofReply::Kept(KeptPane::from("kept")));
+        let encoded_reply = postcard::to_allocvec(&reply).unwrap();
+        assert_eq!(
+            encoded_reply[0],
+            postcard::to_allocvec(&staging).unwrap()[0] + 1,
+            "after ImageStaging"
+        );
+        assert_eq!(
+            postcard::from_bytes::<Reply>(&encoded_reply).unwrap(),
+            reply
+        );
+    }
+
     /// A project chooser shows folders, and a link to one is a folder too.
     #[test]
     fn listing_counts_a_link_to_a_folder_as_a_folder() {
@@ -1341,6 +1415,36 @@ mod tests {
         let saved: crate::account::registry::Registry = serde_json::from_value(saved).unwrap();
         assert_eq!(saved.label(&system), Some("Work"));
     }
+    #[test]
+    fn remote_antigravity_preferences_cannot_redirect_a_home() {
+        use crate::account::{Account, registry::Store};
+        use crate::agent::Provider;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::at(directory.path());
+        let provider = Provider::Antigravity;
+        let key = uuid::Uuid::new_v4();
+        let home = directory.path().join("linked");
+        let account = Account::linked(provider, key, home.clone());
+        let (current, _) = store
+            .update(|registry| registry.link(provider, key, home, None, None, 0))
+            .unwrap();
+        let mut next = current.clone();
+        next.set_label(&account, Some("Work".into()));
+        let Reply::AccountRegistry(saved) =
+            update_accounts_in(&store, current.revision(), next).unwrap()
+        else {
+            panic!("expected the updated account registry");
+        };
+        let current: crate::account::registry::Registry =
+            serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(current.label(&account), Some("Work"));
+        let mut forged = saved;
+        forged["antigravity_account"][0]["linked_home"] = serde_json::json!("/other/home");
+        let forged = serde_json::from_value(forged).unwrap();
+        assert!(update_accounts_in(&store, current.revision(), forged).is_err());
+    }
+
     #[test]
     fn image_asset_operation_reads_backend_receipts_and_refuses_foreign_or_missing_identity() {
         crate::chat::attachment_assets::with_test_image(|backend| {
@@ -2142,6 +2246,48 @@ mod tests {
     }
 
     #[test]
+    fn device_removal_preserves_an_ignored_nested_worktree() {
+        use std::time::{Duration, Instant};
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::device_removal_preserves_an_ignored_nested_worktree"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path();
+        git_output(root, &["init", "-q", "-b", "main"]);
+        git_output(root, &["config", "user.name", "Test"]);
+        git_output(root, &["config", "user.email", "test@example.invalid"]);
+        git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), ".worktrees/\n").unwrap();
+        let parent = ".worktrees/parent";
+        let nested = ".worktrees/parent/.worktrees/nested";
+        git_output(root, &["worktree", "add", "-b", "parent", parent]);
+        let removal = PreparedWorktreeRemoval::prepare(root.to_owned(), "parent").unwrap();
+        removal.ensure_removable().unwrap();
+
+        let draft = root.join(nested).join("draft.txt");
+        let failure = removal
+            .remove(Instant::now() + Duration::from_secs(60), || {
+                git_output(root, &["worktree", "add", "-b", "nested", nested]);
+                std::fs::write(&draft, "uncommitted work\n").unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(failure.contains("another registered worktree"), "{failure}");
+        assert_eq!(
+            std::fs::read_to_string(&draft).unwrap(),
+            "uncommitted work\n"
+        );
+
+        let failure = check_removable_worktree(root, &root.join(parent)).unwrap_err();
+        assert!(failure.contains("another registered worktree"), "{failure}");
+    }
+
+    #[test]
     fn final_device_worktree_removal_preserves_a_replacement_checkout() {
         use std::time::{Duration, Instant};
 
@@ -2843,6 +2989,79 @@ pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
     )
 }
 
+/// Asks the selected device's daemon whether the terminal of a pane is gone
+/// from that device, so Close can retire the pane (see [`crate::close_proof`]).
+/// `Err` is the sentence for the person: the question got no answer, and the
+/// pane stays.
+#[cfg(feature = "ui")]
+pub fn prove_terminal_gone(
+    request: crate::close_proof::CloseProofRequest,
+) -> Result<crate::close_proof::CloseProofReply, String> {
+    match terminal_close_operation(Operation::CloseTerminalProof(Box::new(request)))? {
+        Reply::TerminalCloseProof(reply) => Ok(reply),
+        _ => Err(unexpected_close_reply()),
+    }
+}
+
+#[cfg(feature = "ui")]
+pub fn close_retained_terminal(
+    request: crate::close_proof::RetainedCloseRequest,
+) -> Result<(), String> {
+    match terminal_close_operation(Operation::CloseTerminalRetained(Box::new(request)))? {
+        Reply::TerminalRetainedClosed => Ok(()),
+        _ => Err(unexpected_close_reply()),
+    }
+}
+
+#[cfg(feature = "ui")]
+fn unexpected_close_reply() -> String {
+    proof_failure_text(
+        crate::device::selected().map(|device| device.name.as_str()),
+        "it answered with something else",
+    )
+}
+
+#[cfg(feature = "ui")]
+fn terminal_close_operation(operation: Operation) -> Result<Reply, String> {
+    let device = crate::device::selected().map(|device| device.name.clone());
+    let authority = crate::agent_execution::Authority::from_environment();
+    let failed = |error| proof_failure(device.as_deref(), error);
+    let socket = crate::terminal::existing_daemon_socket_path()
+        .map_err(|error| proof_failure_text(device.as_deref(), &error.to_string()))?;
+    let mut client = crate::control::ControlClient::connect(&socket).map_err(failed)?;
+    client.authenticate(authority).map_err(failed)?;
+    client.device_operation(operation).map_err(failed)
+}
+
+/// Why no proof came back from the device, which keeps the pane. A device on
+/// another protocol cannot take the question at all, and says which side
+/// updates.
+#[cfg(feature = "ui")]
+fn proof_failure(device: Option<&str>, error: crate::control::ControlError) -> String {
+    use crate::control::ControlError;
+    match (&error, device) {
+        (ControlError::UnsupportedVersion { actual }, Some(device)) => format!(
+            "The pane was kept because {device} can't be asked whether the terminal is still running. {}",
+            crate::device::Incompatible {
+                device: device.to_owned(),
+                actual: *actual,
+            }
+        ),
+        // The device words its own refusal for the person.
+        (ControlError::Remote { message, .. }, _) => message.clone(),
+        _ => proof_failure_text(device, &error.to_string()),
+    }
+}
+
+#[cfg(feature = "ui")]
+fn proof_failure_text(device: Option<&str>, detail: &str) -> String {
+    let device = device.unwrap_or("This computer's daemon");
+    tracing::warn!(%detail, "a terminal's absence could not be asked of its daemon");
+    format!(
+        "Cagents couldn't ask {device} whether the terminal is still running, so the pane was kept. Close it again once {device} is back."
+    )
+}
+
 /// Why a read sent to the selected daemon brought back no answer.
 #[cfg(feature = "ui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3221,10 +3440,13 @@ fn update_accounts_in(
             for key in ["defaults", "project_defaults", "system_labels", "archived"] {
                 document.remove(key);
             }
-            if let Some(accounts) = document
-                .get_mut("account")
-                .and_then(|accounts| accounts.as_array_mut())
-            {
+            for table in ["account", "antigravity_account"] {
+                let Some(accounts) = document
+                    .get_mut(table)
+                    .and_then(serde_json::Value::as_array_mut)
+                else {
+                    continue;
+                };
                 for account in accounts {
                     if let Some(account) = account.as_object_mut() {
                         for key in ["label", "email", "organization"] {
@@ -3312,6 +3534,12 @@ fn account_login(account: crate::account::Account) -> Result<Reply, String> {
                 account.provider.label()
             )
         })?;
+    if account.provider == Provider::Antigravity && !account.is_system() {
+        runtime.block_on(probe::require_antigravity_account_home(
+            &program,
+            search_path.as_deref(),
+        ))?;
+    }
     // The sign-in this device's own Accounts pane runs, so one made from
     // another device, such as Antigravity's on a headless machine, is the
     // same.

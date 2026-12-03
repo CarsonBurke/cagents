@@ -152,7 +152,7 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
     Some(directory)
 }
 
-fn install_claude(path: &Path) {
+pub(in crate::host) fn install_claude(path: &Path) {
     std::fs::write(path, r#"#!/bin/sh
 set -eu
 printf 'spawn\n' >> "$HOME/../spawns"
@@ -1884,6 +1884,41 @@ fn only_an_unattended_agent_stops_its_detached_work_on_close() {
     );
     let automation = automation_fixture(&host, &request);
     let accepted = claim_fixture(&host, &automation);
+    let mut private = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        accepted.agent.spec.target.directory.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    private.proof = Some(host.lock().unwrap().proof().clone());
+    let launch = (accepted.agent.id, HostedSession::Chat(private.clone()));
+    private.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    private.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let projected = HostedSession::Chat(private);
+    {
+        let registry = registry(&host).unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .reserve_agent_launch(launch.0, &launch.1)
+            .unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .adopt_authenticated_agent_session(std::slice::from_ref(&launch.1), &projected)
+            .unwrap();
+        assert_eq!(
+            detached_work_on_startup_close(&host, launch.1.id(), Some(&launch)),
+            DetachedWork::Stop,
+            "the updated private launch still belongs to the unattended agent",
+        );
+        registry
+            .lock()
+            .unwrap()
+            .clear_quiescent_agent_launch(launch.0, &projected)
+            .unwrap();
+    }
     dispatch_accepted(&host, accepted.clone()).unwrap();
     settled(&host, accepted.run.id);
     let unattended = session(accepted.agent.id);
@@ -6382,7 +6417,7 @@ fn sessions_message_their_parent_peers_and_the_user_and_replies_find_their_asker
         return;
     }
     let (host, request, _) = fixture();
-    let _courier = mailbox::Courier::start(&host).unwrap();
+    let courier = mailbox::Courier::start(&host).unwrap();
     let session_of = |agent: AgentId| {
         registry(&host)
             .unwrap()
@@ -6584,25 +6619,32 @@ fn sessions_message_their_parent_peers_and_the_user_and_replies_find_their_asker
         assert!(refused.is_err(), "{refused:?}");
     }
 
-    // A reply to a waiting asker is held for it, not given to its conversation.
+    // The reply command requests immediate delivery. An active ask still
+    // gets first access to its answer.
     let question = send(&child_authority, To::Parent, "Which branch?", Some(60_000)).unwrap();
     delivered(&question.message);
-    let answer = send(
-        &parent_authority,
-        To::Sender(question.message.id.to_string()),
-        "main",
-        None,
+    let Reply::Handed(answer) = process(
+        &host,
+        parent_authority.clone(),
+        Operation::Deliver(Outgoing {
+            to: To::Sender(question.message.id.to_string()),
+            body: "main".into(),
+            wait_ms: None,
+        }),
     )
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(stored(&answer.message).state, Delivery::Pending);
+    .unwrap() else {
+        panic!("expected a handed receipt");
+    };
+    let answer = answer.delivery.sent.message;
+    courier.wake_and_wait_for_scan();
+    assert_eq!(stored(&answer).state, Delivery::Pending);
     assert!(read(&parent_authority, Some(question.message.id)).is_empty());
     let answers = read(&child_authority, Some(question.message.id));
     assert_eq!(
         answers.iter().map(|m| m.id).collect::<Vec<_>>(),
-        [answer.message.id]
+        [answer.id]
     );
-    assert_eq!(stored(&answer.message).state, Delivery::Read);
+    assert_eq!(stored(&answer).state, Delivery::Read);
 
     close(&host, &parent_authority, child.agent.id).unwrap();
     close(&host, &Authority::default(), parent.agent.id).unwrap();
@@ -7163,7 +7205,7 @@ fn startup_readiness_retries_an_unanswered_snapshot_within_its_budget() {
     // asking until its own budget ends, then preserves ownership as before.
     let (handle, _) = chat::runtime::Handle::fixture_remote_attachment_pair();
     let start = Instant::now();
-    let result = await_provider_ready_until(&handle, start + Duration::from_millis(300));
+    let result = await_provider_ready_until(&handle, start + Duration::from_millis(300), || false);
     assert!(start.elapsed() >= Duration::from_millis(300));
     assert!(
         matches!(&result, Err((State::Interrupted, reason)) if reason.contains("ownership was preserved")),
@@ -7175,7 +7217,7 @@ fn startup_readiness_retries_an_unanswered_snapshot_within_its_budget() {
     // budget.
     let failed = chat::runtime::Handle::fixture_failed_remote();
     let start = Instant::now();
-    let result = await_provider_ready_until(&failed, start + Duration::from_secs(30));
+    let result = await_provider_ready_until(&failed, start + Duration::from_secs(30), || false);
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(
         matches!(&result, Err((State::Interrupted, _))),
@@ -7834,6 +7876,35 @@ pub(super) fn before_dispatch_input() {
     if let Some(action) = BEFORE_DISPATCH_INPUT.with(|slot| slot.borrow_mut().take()) {
         action();
     }
+}
+
+#[test]
+fn ordinary_shutdown_before_first_input_leaves_the_prompt_unsent() {
+    if isolated("ordinary_shutdown_before_first_input_leaves_the_prompt_unsent").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let registry = registry(&host).unwrap();
+    let accepted = {
+        let mut registry = registry.lock().unwrap();
+        let accepted = registry
+            .submit_agent(&Origin::User, &request, now())
+            .unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, now()).unwrap());
+        accepted
+    };
+    let shutdown = host.clone();
+    BEFORE_DISPATCH_INPUT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            shutdown.lock().unwrap().request_shutdown()
+        }));
+    });
+    assert!(matches!(
+        dispatch(&host, &accepted, None),
+        Err((State::Interrupted, _))
+    ));
+    assert_eq!(prompts(path.parent().unwrap()), 0);
+    super::super::finish_chat_shutdown(&host).unwrap();
 }
 
 fn settled_agent_before_resume(

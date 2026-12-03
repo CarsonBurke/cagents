@@ -216,7 +216,7 @@ fn attachment_refusal_is_an_inline_composer_notice_with_only_dismiss() {
     drop(element);
     // The full pane also publishes the editor's focus action on a click.
     // Mount the notice itself to pin its button's exact dispatch contract.
-    let mut element = runtime.composer_note_view(None).unwrap();
+    let mut element = runtime.composer_note_view(None, true).unwrap();
     let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
     let accessible =
         element
@@ -242,6 +242,46 @@ fn attachment_refusal_is_an_inline_composer_notice_with_only_dismiss() {
     );
 }
 
+#[test]
+fn the_antigravity_composer_note_offers_to_copy_the_draft_to_a_new_chat() {
+    use iced::advanced::{Layout, mouse};
+
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.composer_note = Some(ANTIGRAVITY_NEW_CHAT_NOTE.into());
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(360.0, 800.0));
+    let mut element = runtime.composer_note_view(None, true).unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let copy = button_bounds(&accessible, "Copy draft to new chat")
+        .expect("copying to a new chat is the available action");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(copy)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(messages.as_slice(), [Message::ChatUi(Action::NewChatOnAvailableAccount(target))]
+        if *target == runtime.target)
+    );
+
+    let mut element = runtime.composer_note_view(None, false).unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(button_bounds(&accessible, "Copy draft to new chat").is_none());
+}
+
 type TextState = iced::advanced::widget::text::State<
     <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph,
 >;
@@ -262,7 +302,7 @@ fn the_full_attachment_refusal_wraps_clear_of_dismiss_in_a_narrow_row() {
     let notice = "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead.";
     runtime.composer_note = Some(notice.into());
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.composer_note_view(None).unwrap();
+    let mut element = runtime.composer_note_view(None, true).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(360.0, 800.0));
     // The note is a surface around a row of its icon, text and Dismiss.
     let surface = Layout::new(&node);
