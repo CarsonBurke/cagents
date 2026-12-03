@@ -841,6 +841,23 @@ impl Acp {
             return;
         }
 
+        let authorized = self.antigravity_authorized_mode.as_deref().or_else(|| {
+            self.antigravity_startup_policy
+                .as_ref()
+                .map(|policy| policy.mode())
+        });
+        // A spontaneous report can change what the person sees. Only the
+        // pinned startup choice or a confirmed setter can replace their
+        // durable downgrade. During readiness, the startup choice still
+        // owns the policy before the active authority field is initialized.
+        if authorized.is_some_and(|current| current != mode)
+            && records
+                .asking_restart(session)
+                .is_ok_and(|record| record.is_some())
+        {
+            return;
+        }
+
         let error = match records.save_permission_mode(session, mode) {
             Ok(saved) => {
                 self.last_saved_antigravity_mode = saved.then(|| mode.to_owned());

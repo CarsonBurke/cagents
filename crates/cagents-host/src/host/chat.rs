@@ -4026,8 +4026,22 @@ fn start_publishing(
         if let Some((original, requested, retry_origin)) = direct_resume {
             if requested.login_refusal || requested.asking_restart {
                 let Some(ServerResponse::ChatAttached { snapshot, .. }) = &response else {
-                    unreachable!("direct login recovery requires a confirmed snapshot");
+                    unreachable!("direct recovery requires a confirmed snapshot");
                 };
+                if requested.asking_restart
+                    && (snapshot.permission_mode.as_deref() != Some("default")
+                        || record.handle.permission_mode().as_deref() != Some("default"))
+                {
+                    drop(state);
+                    drop(publication_store);
+                    let message = "Antigravity changed its confirmed asking mode before attachment";
+                    record.handle.close().map_err(|cleanup| {
+                        retryable_unavailable(format!(
+                            "{message}. Its replacement could not be confirmed stopped: {cleanup}"
+                        ))
+                    })?;
+                    return Err(retryable_unavailable(message));
+                }
                 if snapshot.exited || !snapshot.ready || record.handle.is_completed() {
                     let failure = record.handle.failure().unwrap_or_else(|| {
                         "The provider stopped before the reopened conversation could attach".into()
