@@ -829,6 +829,47 @@ fn reopening_before_retirement_keeps_the_channel() {
     assert_eq!(named.as_deref(), Some(TITLE));
 }
 
+#[test]
+fn a_settled_empty_channel_waits_for_the_writable_workspace_to_retire() {
+    let mut fixture = fixture();
+    fixture.close_card();
+    let app = &mut fixture.app;
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(fixture.home.registry);
+    let (send, requests) = test_model_channel();
+    app.workspace_model_tx = send;
+    let mut writable = app.workspace_model.clone();
+    let view = &mut writable.views[0];
+    view.panes.clear();
+    view.retired.push(fixture.card);
+    view.revision = 8;
+    writable.sequence += 1;
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    app.workspace_model = writable.clone().into();
+    app.retire_settled_empty_channels();
+    assert!(requests.try_recv().is_err());
+    assert!(app.channel_ui.retire_candidates.contains_key(&fixture.home));
+
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model: writable,
+            closed: Vec::new(),
+            proof: None,
+        }),
+    );
+    let retirements: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+        .filter(|edit| matches!(edit, ModelEdit::RetireEmptyChannel { .. }))
+        .collect();
+    assert_eq!(
+        retirements,
+        vec![ModelEdit::RetireEmptyChannel {
+            home: fixture.home,
+            expected_view_revision: 8,
+        }]
+    );
+}
+
 /// An in-flight close is resolved before reopening publishes a pane. A
 /// successful retirement recreates only after the old identity is gone.
 #[test]

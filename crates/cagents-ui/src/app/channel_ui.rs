@@ -1495,6 +1495,9 @@ impl Cagents {
     /// needs no live conversation to vouch for it, which one that failed to
     /// reconnect could not.
     pub(super) fn restore_channel_names(&mut self) {
+        if self.shared_views.reopening.is_some() {
+            return;
+        }
         let names = std::mem::take(&mut self.channel_ui.names);
         for (id, (title, source)) in names {
             let Some(index) = self
@@ -1570,6 +1573,7 @@ impl Cagents {
         let sweep = &mut self.channel_ui.sweep;
         if *sweep != Sweep::Ready
             || self.shared_views.registry_unavailable
+            || self.shared_views.reopening.is_some()
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
             return;
@@ -1779,6 +1783,9 @@ impl Cagents {
     /// View publication supplies the settled revision. The registry checks
     /// that exact revision and the channel's incarnation before retiring it.
     pub(super) fn retire_settled_empty_channels(&mut self) {
+        if self.shared_views.reopening.is_some() {
+            return;
+        }
         let candidates = self
             .channel_ui
             .retire_candidates
@@ -2569,12 +2576,11 @@ impl Cagents {
         let mut retained_scope = None;
         let channel = Arc::make_mut(&mut self.durable).channels.remove(index);
         self.channel_ui.deferred_project_deletions.remove(&id);
-        // Every window loses the channel, not only this one. A deletion that
-        // arrived from the registry publishes it right back, which the registry
-        // answers as a no-op because the channel is already gone - cheaper than
-        // threading an origin flag through the one path that must behave
-        // identically whoever asked.
-        self.publish_model_edit(ModelEdit::DeleteChannel { id });
+        // An observing window can project a peer's confirmed deletion during
+        // reopening without sending the usual no-op echo to the writer.
+        if !passive || self.shared_views.reopening.is_none() {
+            self.publish_model_edit(ModelEdit::DeleteChannel { id });
+        }
         self.channel_ui.deleted.insert(id);
         // Only this window's own retirement of an emptied channel is undone by
         // reopening one of its cards; a deletion anywhere is final.

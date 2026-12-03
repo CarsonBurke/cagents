@@ -410,6 +410,27 @@ fn channel_move_fixture() -> (Cagents, ChannelId, ChannelId, Pane) {
     channel_move_fixture_with_kind(None)
 }
 
+fn observe_reopening(app: &mut Cagents) -> crate::model::HostSessionProof {
+    let proof = crate::model::HostSessionProof {
+        host_session_id: "test-host".into(),
+        host_incarnation: "test-incarnation".into(),
+        boot_id: "test-boot".into(),
+    };
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
+            model: app.workspace_model.clone(),
+            closed: Vec::new(),
+            proof: proof.clone(),
+        }),
+    );
+    assert_eq!(
+        app.shared_views.reopening,
+        Some(WorkspaceReopening::Observed(proof.clone()))
+    );
+    proof
+}
+
 fn channel_move_fixture_with_kind(kind: Option<CardKind>) -> (Cagents, ChannelId, ChannelId, Pane) {
     let (mut app, source, destination, mut pane) = fixture();
     if let Some(kind) = kind {
@@ -1099,6 +1120,145 @@ fn transferred_updates_cannot_acquire_missing_or_foreign_source_authority() {
                 .contains("incoming session update could not be verified")
         }));
     }
+}
+
+#[test]
+fn transfer_and_old_scope_receipts_wait_to_retarget_an_update_until_writable() {
+    for conflict in [false, true] {
+        let (mut app, source, destination, pane) = channel_move_fixture();
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        drop(app.move_pane_to_channel(pane.id, destination));
+        let transfer = requests.try_recv_request().unwrap();
+        let mut desired = pane.clone();
+        desired.user_title = Some("My pane".into());
+        desired.scope = Some("/pane-scope".into());
+        let source = Scope::Channel(source);
+        let destination = Scope::Channel(destination);
+        let operation = uuid::Uuid::new_v4();
+        let change = Change::Update {
+            before: pane.clone(),
+            pane: desired,
+        };
+        app.shared_views
+            .pending
+            .push((operation, source.clone(), change.clone()));
+        assert!(app.publish_model_edit(change_view(source.clone(), 17, operation, change)));
+        let old_scope_update = requests.try_recv_request().unwrap();
+        let basis = app.shared_views.source_bases[&operation].clone();
+        let proof = observe_reopening(&mut app);
+
+        let before = app.workspace_model.clone();
+        let mut moved = before.clone();
+        views::transfer(&mut moved.views, &source, pane.id, &destination, None).unwrap();
+        advance_views(&mut moved, &[source.clone(), destination.clone()]);
+        drop(app.apply_workspace_model_update(commit_view_edit(
+            &before,
+            &moved,
+            transfer,
+            EditEffects::default(),
+        )));
+        let receipt = if conflict {
+            test_server::publish_view_conflict(old_scope_update.edit, &moved, "The pane moved")
+        } else {
+            commit_view_edit(&moved, &moved, old_scope_update, EditEffects::default())
+        };
+        drop(app.apply_workspace_model_update(receipt));
+        assert!(app.shared_views.requested_transfers.is_empty());
+        assert_eq!(app.shared_views.source_bases.get(&operation), Some(&basis));
+        assert!(requests.try_recv().is_err());
+
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                model: moved,
+                closed: Vec::new(),
+                proof: Some(proof),
+            }),
+        );
+        let ModelEdit::ChangeView {
+            scope,
+            operation: retry,
+            change: Change::Update { pane: renamed, .. },
+            ..
+        } = requests
+            .try_recv()
+            .expect("one retry for the writable owner")
+        else {
+            panic!("expected the deferred rename");
+        };
+        assert_eq!(scope, destination);
+        assert_ne!(retry, operation);
+        assert_eq!(renamed.user_title.as_deref(), Some("My pane"));
+        assert_eq!(renamed.scope.as_deref(), Some(Path::new("/pane-scope")));
+        assert_eq!(app.shared_views.source_bases.get(&retry), Some(&basis));
+        assert!(!app.shared_views.source_bases.contains_key(&operation));
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_source_conflict_retries_presentation_only_after_writable_reconciliation() {
+    let (mut app, source, _, pane) = channel_move_fixture();
+    let card = pane.id;
+    let (tx, requests) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let scope = Scope::Channel(source);
+    let operation = uuid::Uuid::new_v4();
+    let mut desired = pane.clone();
+    desired.scope = Some("/stale-scope".into());
+    desired.user_title = Some("My pane".into());
+    let change = Change::Update {
+        before: pane,
+        pane: desired,
+    };
+    app.shared_views
+        .pending
+        .push((operation, scope.clone(), change.clone()));
+    let edit = change_view(scope.clone(), 17, operation, change);
+    assert!(app.publish_model_edit(edit.clone()));
+    assert_eq!(requests.try_recv().unwrap(), edit);
+    let proof = observe_reopening(&mut app);
+
+    let mut refused = app.workspace_model.clone();
+    refused.views[0].panes[0].scope = Some("/conflict-scope".into());
+    advance_views(&mut refused, std::slice::from_ref(&scope));
+    drop(
+        app.apply_workspace_model_update(test_server::publish_view_conflict(
+            edit,
+            &refused,
+            "The pane source changed",
+        )),
+    );
+    assert!(requests.try_recv().is_err());
+    assert_eq!(app.durable.card_scopes[&card], Path::new("/conflict-scope"));
+    let mut writable = refused;
+    writable.views[0].panes[0].scope = Some("/writable-scope".into());
+    advance_views(&mut writable, std::slice::from_ref(&scope));
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model: writable,
+            closed: Vec::new(),
+            proof: Some(proof),
+        }),
+    );
+    let ModelEdit::ChangeView {
+        operation: retry,
+        change: Change::Update {
+            before,
+            pane: renamed,
+        },
+        ..
+    } = requests
+        .try_recv()
+        .expect("one presentation retry against the writable snapshot")
+    else {
+        panic!("expected a presentation retry");
+    };
+    assert_ne!(retry, operation);
+    assert_eq!(before.scope.as_deref(), Some(Path::new("/writable-scope")));
+    assert_eq!(before.scope, renamed.scope);
+    assert_eq!(renamed.user_title.as_deref(), Some("My pane"));
+    assert!(requests.try_recv().is_err());
 }
 
 /// Another window made the same session update, but this one also renamed
@@ -8439,6 +8599,106 @@ fn a_pane_name_the_registry_lacks_is_published_so_the_next_start_admits_its_view
         app.chrome_ui.user_titles.get(&pane.id).map(String::as_str),
         Some("Pinned")
     );
+}
+
+#[test]
+fn seed_receipt_during_reopening_publishes_its_difference_once_writable() {
+    let (mut app, source, _, pane) = channel_move_fixture();
+    app.active_workspace = Some("/repo".into());
+    let scope = Scope::Channel(source);
+    app.chrome_ui.user_titles.insert(pane.id, "Pinned".into());
+    assert!(seeded(&restart_shared_views(&mut app, &scope), &scope));
+    let attempt = app.shared_views.seed_attempts[&scope];
+    let seed = seed_request(&app, &scope, attempt);
+    let proof = observe_reopening(&mut app);
+    let (tx, requests) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let model = app.workspace_model.clone();
+
+    drop(app.apply_workspace_model_update(seeded_view(seed, &model, &model)));
+    assert!(!app.shared_views.seeding.contains(&scope));
+    assert!(!app.shared_views.seed_attempts.contains_key(&scope));
+    assert!(app.shared_views.initialized.contains(&scope));
+    assert!(
+        requests.try_recv().is_err(),
+        "settling a seed must not enqueue an edit"
+    );
+    assert_eq!(
+        app.chrome_ui.user_titles.get(&pane.id).map(String::as_str),
+        Some("Pinned")
+    );
+
+    // A direct projection cannot enqueue the difference either.
+    let mut projected = app.local_views_for(ViewProjection::Selected(std::slice::from_ref(&scope)));
+    projected.panes.get_mut(&scope).unwrap()[0].user_title = Some("Unpublished name".into());
+    app.publish_projected_view_changes(
+        projected,
+        ViewProjection::Selected(std::slice::from_ref(&scope)),
+    );
+    assert!(requests.try_recv().is_err());
+
+    for _ in 0..2 {
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                model: model.clone(),
+                closed: Vec::new(),
+                proof: Some(proof.clone()),
+            }),
+        );
+    }
+    let ModelEdit::ChangeView {
+        scope: published,
+        change: Change::Update {
+            before,
+            pane: named,
+        },
+        ..
+    } = requests
+        .try_recv()
+        .expect("the seed's difference is published when writable")
+    else {
+        panic!("expected the deferred rename");
+    };
+    assert_eq!(published, scope);
+    assert_eq!(named.id, pane.id);
+    assert_eq!(before.user_title, None);
+    assert_eq!(named.user_title.as_deref(), Some("Pinned"));
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn a_deferred_seed_does_not_publish_against_a_pane_moved_before_resume() {
+    let (mut app, source, destination, pane) = channel_move_fixture();
+    app.active_workspace = Some("/repo".into());
+    let source = Scope::Channel(source);
+    let destination = Scope::Channel(destination);
+    app.chrome_ui
+        .user_titles
+        .insert(pane.id, "Originally pinned".into());
+    assert!(seeded(&restart_shared_views(&mut app, &source), &source));
+    let seed = seed_request(&app, &source, app.shared_views.seed_attempts[&source]);
+    let proof = observe_reopening(&mut app);
+    app.chrome_ui
+        .user_titles
+        .insert(pane.id, "New local title".into());
+    let (tx, requests) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let mut model = app.workspace_model.clone();
+    drop(app.apply_workspace_model_update(seeded_view(seed, &model, &model)));
+    assert!(requests.try_recv().is_err());
+
+    views::transfer(&mut model.views, &source, pane.id, &destination, None).unwrap();
+    advance_views(&mut model, &[source.clone(), destination.clone()]);
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model,
+            closed: Vec::new(),
+            proof: Some(proof),
+        }),
+    );
+    assert!(app.local_view_cards(&source).is_empty());
+    assert_eq!(app.local_view_cards(&destination), vec![pane.id]);
+    assert!(requests.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

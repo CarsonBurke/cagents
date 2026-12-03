@@ -476,6 +476,8 @@ pub(super) struct State {
     initialized: settlement::ScopeSet,
     seeding: HashSet<Scope>,
     pub(super) seed_attempts: HashMap<Scope, uuid::Uuid>,
+    /// Settled seeds whose local differences still need their first publication.
+    deferred_seed_publications: HashSet<Scope>,
     /// Definitive failures stay held until an explicit retry or a new registry.
     pub(super) seed_failures: HashMap<Scope, String>,
     pub(super) pending: Vec<(uuid::Uuid, Scope, Change)>,
@@ -484,6 +486,11 @@ pub(super) struct State {
     source_bases: HashMap<uuid::Uuid, (uuid::Uuid, PathBuf)>,
     /// Explicit moves wait for host acceptance before changing local membership.
     requested_transfers: HashMap<uuid::Uuid, CardId>,
+    /// Acknowledged moves whose outstanding edits still need the writable owner.
+    deferred_transfer_updates: HashSet<CardId>,
+    /// Old-scope receipts that cannot settle a retry against the destination.
+    deferred_transfer_receipts: HashSet<uuid::Uuid>,
+    deferred_view_conflicts: Vec<DeferredViewConflict>,
     pub attached: Revisioned<HashSet<CardId>>,
     /// New terminals whose Insert has been published, until the view accepts
     /// or drops them. Until then a view that does not list one has not yet
@@ -535,6 +542,15 @@ pub(super) struct State {
     view_index: view_index::ViewIndex,
     projection_view_facts: projection_view_facts::ProjectionViewFacts,
     settled_publication: Option<settled_publication::Inputs>,
+}
+
+#[derive(Clone, Debug)]
+struct DeferredViewConflict {
+    scope: Scope,
+    operation: uuid::Uuid,
+    change: Change,
+    error: String,
+    follows_transfer: bool,
 }
 
 impl State {
@@ -722,10 +738,14 @@ impl State {
             initialized,
             seeding,
             seed_attempts,
+            deferred_seed_publications,
             seed_failures,
             pending,
             source_bases,
             requested_transfers,
+            deferred_transfer_updates,
+            deferred_transfer_receipts,
+            deferred_view_conflicts,
             attached,
             sent_creations,
             unqueued_creations,
@@ -771,10 +791,14 @@ impl State {
             initialized: initialized.clone(),
             seeding: seeding.clone(),
             seed_attempts: seed_attempts.clone(),
+            deferred_seed_publications: deferred_seed_publications.clone(),
             seed_failures: seed_failures.clone(),
             pending: pending.clone(),
             source_bases: source_bases.clone(),
             requested_transfers: requested_transfers.clone(),
+            deferred_transfer_updates: deferred_transfer_updates.clone(),
+            deferred_transfer_receipts: deferred_transfer_receipts.clone(),
+            deferred_view_conflicts: deferred_view_conflicts.clone(),
             attached: attached.clone(),
             sent_creations: sent_creations.clone(),
             unqueued_creations: unqueued_creations.clone(),
@@ -859,6 +883,62 @@ impl Cagents {
         change: Change,
         error: String,
     ) -> Task<Message> {
+        if matches!(change, Change::RemoveSource { .. } | Change::Remove { .. }) {
+            if !self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(id, owner, pending)| {
+                    *id == operation && *owner == scope && *pending == change
+                })
+            {
+                return self.reconcile_workspace_model();
+            }
+            self.shared_views.refused(operation);
+            self.settle_detached_close(&scope, operation);
+            let card = change.pane_id();
+            let projected = self.reconcile_workspace_model();
+            self.report_refused_close(&scope, operation, card, &error);
+            return projected;
+        }
+        if self.shared_views.reopening.is_some()
+            && matches!(
+                change,
+                Change::Update { .. } | Change::UpdateTerminalSource { .. }
+            )
+        {
+            let card = change.pane_id();
+            let mut owners = self
+                .workspace_model
+                .views
+                .iter()
+                .filter(|view| view.panes.iter().any(|pane| pane.id == card));
+            let follows_transfer = (self.pane_transfer_pending(card)
+                || self.shared_views.deferred_transfer_updates.contains(&card))
+                && owners.next().is_some_and(|view| view.scope != scope)
+                && owners.next().is_none();
+            self.shared_views
+                .deferred_view_conflicts
+                .push(DeferredViewConflict {
+                    scope,
+                    operation,
+                    change,
+                    error,
+                    follows_transfer,
+                });
+        } else {
+            self.settle_conflicting_view_change(&scope, operation, &change, &error);
+        }
+        self.reconcile_workspace_model()
+    }
+
+    fn settle_conflicting_view_change(
+        &mut self,
+        scope: &Scope,
+        operation: uuid::Uuid,
+        change: &Change,
+        error: &str,
+    ) {
         let repository = |model: &crate::workspace_model::WorkspaceModel, scope: &Scope| match scope
         {
             Scope::Channel(channel) => model
@@ -877,24 +957,16 @@ impl Cagents {
                 .pending
                 .iter()
                 .position(|(id, pending_scope, pending)| {
-                    *id == operation && *pending_scope == scope && *pending == change
+                    *id == operation && pending_scope == scope && pending == change
                 })
         else {
             // An old-scope receipt cannot retire an already retargeted retry.
-            return self.reconcile_workspace_model();
+            return;
         };
-        if matches!(change, Change::RemoveSource { .. } | Change::Remove { .. }) {
-            self.shared_views.refused(operation);
-            self.settle_detached_close(&scope, operation);
-            let card = change.pane_id();
-            let projected = self.reconcile_workspace_model();
-            self.report_refused_close(&scope, operation, card, &error);
-            return projected;
-        }
         // Another window can publish the same session update first, as when two
         // windows attached to one conversation both learn its provider session.
         // Only a session update qualifies: a refused name or width edit can be lost.
-        let session_already_applied = matches!(&change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. } if {
+        let session_already_applied = matches!(change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. } if {
             let same_source = |a: &Pane, b: &Pane| {
                 a.kind == b.kind
                     && a.pending_terminal_start == b.pending_terminal_start
@@ -912,7 +984,7 @@ impl Cagents {
         });
         let mut retry = None;
         if let Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. } =
-            &change
+            change
             && before.id == pane.id
             && self
                 .card_state(pane.id)
@@ -929,7 +1001,7 @@ impl Cagents {
                 && !self.shared_views.blocked.contains(&owner.scope)
                 && !self.shared_views.quarantined.contains(&pane.id)
                 && captured_repository.is_some()
-                && captured_repository == repository(&self.workspace_model, &scope)
+                && captured_repository == repository(&self.workspace_model, scope)
                 && captured_repository == repository(&self.workspace_model, &owner.scope)
             {
                 let current = owner
@@ -976,7 +1048,7 @@ impl Cagents {
         // did not change may have moved on since, as a suggested title does.
         let already_applied = session_already_applied
             && (retry.is_some()
-                || matches!(&change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. }
+                || matches!(change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. }
                     if self
                         .workspace_model
                         .views
@@ -1014,7 +1086,7 @@ impl Cagents {
         }
         // A pane this window has closed, or is closing, shows nothing more,
         // so the version the registry kept is nothing to tell anyone about.
-        let shown = matches!(&change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
+        let shown = matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
             if self.card_state(pane.id).is_some_and(|card| card.existence.is_open())
                 && self
                     .workspace
@@ -1028,7 +1100,6 @@ impl Cagents {
                     PANE_CHANGED_ELSEWHERE
                 }));
         }
-        self.reconcile_workspace_model()
     }
 
     /// Settle what the person is told about a Close the registry refused,
@@ -2472,7 +2543,8 @@ impl Cagents {
     }
 
     pub(super) fn publish_new_managed_pane(&mut self, scope: Scope, card: CardId) {
-        if !self.shared_views.initialized.contains(&scope)
+        if self.shared_views.reopening.is_some()
+            || !self.shared_views.initialized.contains(&scope)
             || self.shared_views.blocked.contains(&scope)
             || matches!(&scope, Scope::Channel(id) if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
             || self.workspace_model.views.iter().any(|view| {
@@ -2720,6 +2792,7 @@ impl Cagents {
         projection: ViewProjection<'_>,
     ) -> bool {
         if self.shared_views.applying
+            || self.shared_views.reopening.is_some()
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
             return false;
@@ -3112,6 +3185,17 @@ impl Cagents {
         if let Some(operation) = operation {
             self.settle_detached_close(&scope, operation);
             self.shared_views.requested_transfers.remove(&operation);
+            if self.shared_views.reopening.is_some()
+                && self.shared_views.pending.iter().any(|(id, _, change)| {
+                    *id == operation
+                        && matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
+                            if self.shared_views.deferred_transfer_updates.contains(&pane.id)
+                                || self.shared_views.requested_transfers.values().any(|card| *card == pane.id))
+                })
+            {
+                self.shared_views.deferred_transfer_receipts.insert(operation);
+                return;
+            }
             self.shared_views.source_bases.remove(&operation);
             self.shared_views
                 .pending
@@ -3121,21 +3205,63 @@ impl Cagents {
             self.shared_views.seed_attempts.remove(&scope);
             self.shared_views.seed_failures.remove(&scope);
             self.shared_views.initialized.insert(scope.clone());
-            // The receipt admits only this scope. Other scopes retain their
-            // own seed/baseline and pending edits until their receipts arrive.
-            let cards = self.local_view_cards(&scope);
-            let panes = self.local_view_panes(&scope);
-            self.rebase_seeded_panes(&scope, &panes);
-            self.publish_projected_view_changes(
-                LocalViews {
-                    scopes: vec![scope.clone()],
-                    cards: HashMap::from([(scope.clone(), cards)]),
-                    panes: HashMap::from([(scope.clone(), panes)]),
-                    settled: HashSet::new(),
-                },
-                ViewProjection::Selected(&[scope]),
-            );
+            if self.shared_views.reopening.is_some() {
+                self.shared_views.deferred_seed_publications.insert(scope);
+            } else {
+                self.publish_seeded_view_changes(scope, &HashSet::new());
+            }
         }
+    }
+
+    fn publish_seeded_view_changes(&mut self, scope: Scope, unavailable: &HashSet<CardId>) {
+        // The receipt admits only this scope. Other scopes retain their own
+        // seed/baseline and pending edits until their receipts arrive.
+        let mut cards = self.local_view_cards(&scope);
+        let mut panes = self.local_view_panes(&scope);
+        if !unavailable.is_empty() {
+            cards.retain(|card| !unavailable.contains(card));
+            panes.retain(|pane| !unavailable.contains(&pane.id));
+            if let Some(baseline) = self.shared_views.baseline.get_mut(&scope) {
+                baseline.retain(|pane| !unavailable.contains(&pane.id));
+            }
+        }
+        self.rebase_seeded_panes(&scope, &panes);
+        self.publish_projected_view_changes(
+            LocalViews {
+                scopes: vec![scope.clone()],
+                cards: HashMap::from([(scope.clone(), cards)]),
+                panes: HashMap::from([(scope.clone(), panes)]),
+                settled: HashSet::new(),
+            },
+            ViewProjection::Selected(&[scope]),
+        );
+    }
+
+    fn publish_deferred_seed_changes(&mut self, scope: Scope) {
+        let Some(view) = self
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.scope == scope)
+        else {
+            return;
+        };
+        // A prior receipt still admits this scope, but it does not grant the
+        // old placement any authority over a newer move or close.
+        let unavailable: HashSet<_> = view
+            .retired
+            .iter()
+            .copied()
+            .chain(self.shared_views.closed.iter().copied())
+            .chain(
+                self.workspace_model
+                    .views
+                    .iter()
+                    .filter(|other| other.scope != scope)
+                    .flat_map(|other| other.panes.iter().map(|pane| pane.id)),
+            )
+            .collect();
+        self.publish_seeded_view_changes(scope, &unavailable);
     }
 
     /// A seed's baseline is what this window saved, but the registry keeps the
@@ -3197,12 +3323,21 @@ impl Cagents {
     /// Keep that edit over the new owner and give its retry a distinct receipt:
     /// the original old-scope operation can still acknowledge a harmless no-op.
     pub(super) fn retarget_transferred_pane_updates(&mut self, acknowledged: Option<CardId>) {
+        if self.shared_views.reopening.is_some() {
+            self.shared_views
+                .deferred_transfer_updates
+                .extend(acknowledged);
+            return;
+        }
         let moving: HashSet<_> = self
             .shared_views
             .requested_transfers
             .values()
             .copied()
             .chain(acknowledged)
+            .chain(std::mem::take(
+                &mut self.shared_views.deferred_transfer_updates,
+            ))
             .collect();
         if moving.is_empty() {
             return;
@@ -3647,11 +3782,9 @@ impl Cagents {
         repository: Option<(&[&Path], &HashSet<Scope>)>,
     ) -> Task<Message> {
         if self.shared_views.reopening.is_none() {
+            self.resume_deferred_view_publications();
             self.publish_unpublished_local_chats();
         }
-        // A watcher snapshot can announce the destination before the explicit
-        // transfer response arrives. Rebase before selecting either owner.
-        self.retarget_transferred_pane_updates(None);
         #[cfg(test)]
         self.shared_views
             .structural_pass_count
@@ -3673,6 +3806,40 @@ impl Cagents {
                 .map_or(ViewProjection::All, ViewProjection::Structural),
             Some(&topology),
         )
+    }
+
+    fn resume_deferred_view_publications(&mut self) {
+        let conflicts = std::mem::take(&mut self.shared_views.deferred_view_conflicts);
+        let settle = |app: &mut Self, follows_transfer| {
+            for conflict in conflicts
+                .iter()
+                .filter(|conflict| conflict.follows_transfer == follows_transfer)
+            {
+                app.settle_conflicting_view_change(
+                    &conflict.scope,
+                    conflict.operation,
+                    &conflict.change,
+                    &conflict.error,
+                );
+            }
+        };
+        settle(self, false);
+        // A watcher snapshot can announce the destination before the explicit
+        // transfer response arrives. Rebase before selecting either owner.
+        self.retarget_transferred_pane_updates(None);
+        settle(self, true);
+        let receipts = std::mem::take(&mut self.shared_views.deferred_transfer_receipts);
+        if !receipts.is_empty() {
+            self.shared_views
+                .pending
+                .retain(|(id, _, _)| !receipts.contains(id));
+            self.shared_views
+                .source_bases
+                .retain(|id, _| !receipts.contains(id));
+        }
+        for scope in std::mem::take(&mut self.shared_views.deferred_seed_publications) {
+            self.publish_deferred_seed_changes(scope);
+        }
     }
 
     pub(super) fn set_workspace_reopening(&mut self, status: Option<WorkspaceReopening>) {
@@ -3967,9 +4134,21 @@ impl Cagents {
         // Snapshot each scope's ordered overlay once. Projection below mutates
         // local state, so this pass owns its changes rather than borrowing the
         // pending queue across those mutations.
+        let refused: HashSet<_> = self
+            .shared_views
+            .deferred_view_conflicts
+            .iter()
+            .map(|conflict| conflict.operation)
+            .collect();
         let mut pending_by_scope = HashMap::<Scope, Vec<Change>>::new();
-        for (_, scope, change) in &self.shared_views.pending {
-            if !matches!(change, Change::Transfer { .. }) {
+        for (operation, scope, change) in &self.shared_views.pending {
+            if !matches!(change, Change::Transfer { .. })
+                && !refused.contains(operation)
+                && !self
+                    .shared_views
+                    .deferred_transfer_receipts
+                    .contains(operation)
+            {
                 pending_by_scope
                     .entry(scope.clone())
                     .or_default()
@@ -4085,6 +4264,9 @@ impl Cagents {
             };
             if !initialized
                 || self.shared_views.seeding.contains(&view.scope)
+                // The seed has settled. Keep its local differences until
+                // writable reconciliation can publish them against the view.
+                || self.shared_views.deferred_seed_publications.contains(&view.scope)
                 || self.shared_views.seed_failures.contains_key(&view.scope)
             {
                 continue;

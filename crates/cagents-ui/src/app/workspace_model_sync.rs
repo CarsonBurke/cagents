@@ -2043,9 +2043,13 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                let was_reopening = self.shared_views.reopening.is_some();
                 self.set_workspace_reopening(None);
                 let reconciled = self.apply_connected_model(model, closed, proof.as_ref());
                 self.sweep_empty_channels();
+                if was_reopening {
+                    self.retire_settled_empty_channels();
+                }
                 reconciled
             }
             ModelUpdate::ConnectedReopening {
@@ -3126,12 +3130,16 @@ impl Cagents {
         // that is the only order two windows can agree on without a clock they
         // share.
         // Each project is opened at most once in a pass, before its channels.
-        let mut opened = HashSet::new();
-        if repositories.is_none() && std::mem::take(&mut self.shared_views.unintroduced_projects) {
-            self.introduce_open_projects(&model, &mut opened);
-        }
-        for id in republished {
-            self.publish_shared_channel(id, &model, &mut opened);
+        if self.shared_views.reopening.is_none() {
+            let mut opened = HashSet::new();
+            if repositories.is_none()
+                && std::mem::take(&mut self.shared_views.unintroduced_projects)
+            {
+                self.introduce_open_projects(&model, &mut opened);
+            }
+            for id in republished {
+                self.publish_shared_channel(id, &model, &mut opened);
+            }
         }
         phase.mark("reconcile_publish");
         // Admission uses this incoming snapshot, not fences left by a previous
@@ -3163,6 +3171,9 @@ impl Cagents {
                 let card = CardId::from_uuid(agent.id.as_uuid());
                 let unpublished = display.pane.is_none()
                     && !self.durable.cards.iter().any(|entry| entry.id == card);
+                if unpublished && self.shared_views.reopening.is_some() {
+                    continue;
+                }
                 let scope = display.scope.clone();
                 if let Some(task) = self.adopt_execution_agent_display(agent, display) {
                     adopted_scopes.insert(scope.clone());
@@ -3824,6 +3835,7 @@ impl Cagents {
     /// saved is one it arranged while it could not see theirs.
     fn seed_project_order(&mut self) {
         if self.shared_views.project_order_offered
+            || self.shared_views.reopening.is_some()
             || self.workspace_model.identity == NO_REGISTRY
             || !self.workspace_model.project_order.is_empty()
             || crate::device::is_remote()
