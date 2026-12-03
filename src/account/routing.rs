@@ -109,8 +109,7 @@ pub fn select_cached(
                         || snapshot.ordinary_usage_allowed == Some(false)
                         || !reading
                             .antigravity_quota(&candidate)?
-                            .models
-                            .contains(model)
+                            .offers(model, reasoning_effort)
                     {
                         return None;
                     }
