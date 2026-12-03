@@ -6967,7 +6967,11 @@ impl Runtime {
                 // Its tiles' room is known before any picture arrives.
                 (TurnPart::Gallery { .. }, _) => self.gallery_estimate(turn, part, content_width),
                 (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
-                (_, None) => TIMELINE_ROW,
+                // A lone step's row, and a line for each thought after it.
+                (_, None) => {
+                    let lines = self.thoughts_after_lone_step(turn).count() as f32;
+                    TIMELINE_ROW + lines * (step::GAP_XS + TIMELINE_ROW)
+                }
             };
             if rows == 0 {
                 push_notices(transcript, 0);
@@ -7569,12 +7573,8 @@ impl Runtime {
                     // Thinking after it with nothing to read follows the
                     // row as its own line, where the agent was said to be
                     // thinking, as a thought with something to read would.
-                    // Thinking before it is left out, as a closed strip
-                    // leaves it.
-                    let after: Vec<_> = turn
-                        .pauses
-                        .iter()
-                        .filter(|pause| pause.after > 0)
+                    let after: Vec<_> = self
+                        .thoughts_after_lone_step(turn)
                         .map(|pause| pause_line(pause.millis))
                         .collect();
                     if after.is_empty() {

@@ -472,6 +472,19 @@ impl Runtime {
         (!turn.thinking || open()).then_some(only)
     }
 
+    /// The thinking with nothing to read that follows a group drawn as its
+    /// only step's row, each drawn as a line under that row. Thinking before
+    /// the step is left out, as a closed strip leaves it.
+    pub(super) fn thoughts_after_lone_step<'t>(
+        &self,
+        turn: &'t turn::Turn,
+    ) -> impl Iterator<Item = &'t turn::Pause> + 't {
+        let lone = self.lone_step(turn).is_some();
+        turn.pauses
+            .iter()
+            .filter(move |pause| lone && pause.after > 0)
+    }
+
     /// Whether a group's strip stands for its only step, as it does while
     /// the agent thinks after that step with the step's row closed.
     pub(super) fn strip_stands_for_step(&self, turn: &turn::Turn) -> bool {
