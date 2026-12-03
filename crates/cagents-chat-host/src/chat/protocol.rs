@@ -827,11 +827,24 @@ fn create_chat(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), Strin
 pub fn create_for_terminal_handoff(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
-    let (spec, adapter) = create_for_start(launch)?;
+    let pinned = pin_unreported_antigravity_terminal_mode(launch);
+    let (spec, adapter) = create_for_start(pinned.as_ref().unwrap_or(launch))?;
     if launch.provider == crate::agent::Provider::Muse && spec.program != launch.recipe.program {
         return Err("Switching to chat would bypass the Muse launcher. Its approval and sandbox options cannot be verified. Resume this conversation directly with muse-upstream and the options you want, then switch to chat.".into());
     }
     Ok((spec, adapter))
+}
+
+fn pin_unreported_antigravity_terminal_mode(launch: &Launch) -> Option<Launch> {
+    let provider = crate::agent::Provider::Antigravity;
+    if launch.provider != provider || super::antigravity_names_permissions(&launch.recipe) {
+        return None;
+    }
+    // A live terminal may have changed modes since this conversation last ran
+    // in native chat. Its observed recipe takes precedence over that receipt.
+    let mut pinned = launch.clone();
+    super::apply_native_permission_mode(&mut pinned.recipe, provider, "default");
+    Some(pinned)
 }
 
 pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
@@ -994,6 +1007,33 @@ mod launch_tests {
         fn cleanup(&self) -> Result<LaunchOutcome, String> {
             Ok(*self.0.lock().unwrap())
         }
+    }
+
+    #[test]
+    fn an_antigravity_terminal_without_a_mode_carries_ask_into_native_chat() {
+        let mut launch = Launch {
+            provider: crate::agent::Provider::Antigravity,
+            recipe: crate::model::LaunchRecipe {
+                program: "agy".into(),
+                arguments: vec!["--conversation".into(), "existing".into()],
+                working_directory: "/".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: Some("existing".into()),
+            draft_model: None,
+        };
+        let pinned = pin_unreported_antigravity_terminal_mode(&launch).unwrap();
+        assert_eq!(pinned.session_id, launch.session_id);
+        assert_eq!(
+            pinned.recipe.arguments,
+            ["--mode", "default", "--conversation", "existing"]
+        );
+        launch
+            .recipe
+            .arguments
+            .push(crate::agent::antigravity::BYPASS_SWITCH.into());
+        assert!(pin_unreported_antigravity_terminal_mode(&launch).is_none());
     }
 
     #[test]
