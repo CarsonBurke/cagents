@@ -1040,6 +1040,12 @@ mod tests {
             usable: false,
             ..usable.clone()
         };
+        // While its limit is unused, that is the reason given, whatever else
+        // the provider withholds the grant for.
+        let held_withheld = UsageReset {
+            usable: false,
+            ..held.clone()
+        };
         let unknown = UsageReset {
             id: "unknown".into(),
             scopes: Vec::new(),
@@ -1058,6 +1064,7 @@ mod tests {
         for (reset, availability) in [
             (&usable, ResetAvailability::Usable),
             (&held, ResetAvailability::NothingToRefill),
+            (&held_withheld, ResetAvailability::NothingToRefill),
             (&withheld, ResetAvailability::NotUsable),
             (&unknown, ResetAvailability::UnknownScope),
             (&released, ResetAvailability::Usable),
