@@ -103,6 +103,19 @@ fn assert_held(window: &Window, start: Task<Message>) {
         window.app.chat_composer_text(window.card).as_deref(),
         Some("")
     );
+    // Its draft is fixed until it goes, as in any first start, so the box
+    // takes no typing that would be dropped; a send says what it waits on.
+    assert!(window.app.chat_composer_read_only(window.card));
+    let waits = match window.scope {
+        Scope::Channel(_) => "channel",
+        Scope::Worktree { .. } => "project",
+    };
+    assert_eq!(
+        window.app.chat_send_refusal(window.target),
+        Some(format!(
+            "Your first message is waiting for this {waits} to load. Send this one after it."
+        ))
+    );
 }
 
 /// The reconcile that admitted the scope started exactly one attempt, and no
@@ -218,6 +231,7 @@ fn a_refused_channel_returns_the_message_and_retry_sends_it_once_admitted() {
         window.app.chat_composer_text(window.card).as_deref(),
         Some("first message")
     );
+    assert!(!window.app.chat_composer_read_only(window.card));
     let error = window.app.chat_error(window.card).unwrap();
     assert!(error.starts_with("This channel couldn't load"), "{error}");
     assert!(!error.contains("published"), "{error}");

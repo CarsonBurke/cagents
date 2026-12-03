@@ -25,6 +25,18 @@ impl Hold {
             Scope::Worktree { .. } => "Waiting for this project to load…",
         }
     }
+
+    /// What Enter and Send say about another message meanwhile.
+    pub(super) fn refusal(&self) -> &'static str {
+        match self.scope {
+            Scope::Channel(_) => {
+                "Your first message is waiting for this channel to load. Send this one after it."
+            }
+            Scope::Worktree { .. } => {
+                "Your first message is waiting for this project to load. Send this one after it."
+            }
+        }
+    }
 }
 
 fn refusal(scope: &Scope) -> &'static str {

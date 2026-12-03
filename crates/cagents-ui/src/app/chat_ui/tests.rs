@@ -32727,3 +32727,186 @@ fn a_popover_that_would_open_itself_waits_for_a_picker_the_pointer_opened() {
     drop(app.handle_chat_ui(Action::PermissionPicker(target, false)));
     assert!(app.open_chrome_popup_by_itself(crate::app::chrome_ui::Popup::Phone));
 }
+
+/// A model or permission choice a disconnected conversation can't take is
+/// said at the composer, pointing at the pane's way back, rather than the
+/// picker closing on nothing.
+#[test]
+fn a_choice_a_disconnected_conversation_cannot_take_says_why_at_the_composer() {
+    let (mut app, card, target) = live_app(Some("choices"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.model_selection = true;
+    snapshot.capabilities.permission_modes = vec!["manual".into(), "auto".into()];
+    snapshot.models = vec![
+        fixture_model("fixture-model", &["low", "high"]),
+        fixture_model("other-model", &[]),
+    ];
+    snapshot.selected_model = Some("fixture-model".into());
+    runtime.disconnected = true;
+    for action in [
+        Action::Model(target, "other-model".into()),
+        Action::Reasoning(target, "fixture-model".into(), Some("low".into())),
+        Action::PermissionMode(target, "auto".into()),
+    ] {
+        let name = action.name();
+        drop(app.handle_chat_ui(action));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer_note(),
+            Some("Press Reconnect above, then choose again."),
+            "{name}"
+        );
+        assert!(runtime.commands.is_idle(), "{name}");
+        assert!(runtime.model_picker.is_none(), "{name}");
+    }
+}
+
+/// A permission choice the conversation can't take changes nothing: plan
+/// mode refused keeps the mode leaving it would return to, and a mode the
+/// provider doesn't offer says so rather than closing the picker on nothing.
+#[test]
+fn a_refused_permission_choice_says_why_and_changes_nothing() {
+    let (mut app, card, target) = live_app(Some("choices"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.permission_modes = vec!["default".into(), PLAN_MODE.into()];
+    snapshot.permission_mode = Some("default".into());
+    runtime.mode_before_plan = Some("auto".into());
+    runtime.disconnected = true;
+    drop(app.handle_chat_ui(Action::PermissionMode(target, PLAN_MODE.into())));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        Some("Press Reconnect above, then choose again.")
+    );
+    assert_eq!(runtime.mode_before_plan.as_deref(), Some("auto"));
+    assert!(runtime.commands.is_idle());
+
+    app.chat_runtime_mut(target).unwrap().disconnected = false;
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "bypassPermissions".into())));
+    let runtime = chat_runtime(&app, card);
+    assert!(
+        runtime
+            .composer_note()
+            .is_some_and(|note| note.ends_with("doesn't offer that permission mode here.")),
+        "{:?}",
+        runtime.composer_note()
+    );
+    assert!(runtime.commands.is_idle());
+}
+
+/// A draft's model can't change while the file chooser is open; choosing
+/// one says so instead of closing the picker on nothing.
+#[test]
+fn a_draft_model_chosen_while_the_file_chooser_is_open_says_why() {
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = reasoning_app(Provider::Claude);
+    let _chooser = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .begin_attachment_choice()
+        .unwrap();
+    for action in [
+        Action::Model(target, "other-model".into()),
+        Action::Reasoning(target, "fixture-model".into(), Some("low".into())),
+    ] {
+        let name = action.name();
+        drop(app.handle_chat_ui(action));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer_note(),
+            Some("Finish or cancel the file chooser before changing the model."),
+            "{name}"
+        );
+        assert_eq!(
+            runtime.snapshot.selected_model.as_deref(),
+            Some("fixture-model")
+        );
+        assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("high"));
+    }
+}
+
+/// Fork, and the fork points it lists, are offered on the terms a press on
+/// them is taken: not while the fork points are still being asked for.
+#[test]
+fn fork_is_offered_on_the_terms_its_press_is_taken() {
+    let (mut app, card, target) = live_app(Some("fork"));
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.branch = true;
+    let fork = |app: &Cagents| {
+        chat_runtime(app, card)
+            .composer_action_rows(false)
+            .into_iter()
+            .find(|(row, _)| *row == ComposerRow::Fork)
+            .map(|(_, enabled)| enabled)
+    };
+    assert_eq!(fork(&app), Some(true));
+    assert_eq!(app.chat_fork_target(card), Some(target));
+    drop(app.handle_chat_ui(Action::BranchPicker(target, true)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.branch_picker);
+    assert!(!runtime.commands.is_idle(), "the fork points are asked for");
+    assert!(!runtime.can_fork(false));
+    assert_eq!(fork(&app), Some(false));
+    assert_eq!(app.chat_fork_target(card), None);
+}
+
+/// Removing a queued message that has already gone says so at the
+/// composer.
+#[test]
+fn removing_a_message_that_has_left_the_queue_says_so() {
+    let (mut app, card, target) = live_app(Some("queued"));
+    drop(app.handle_chat_ui(Action::RemoveQueued(
+        target,
+        QueueEntry::Provider("gone".into()),
+    )));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("That message has left the queue, so it can't be removed.")
+    );
+    drop(app.handle_chat_ui(Action::RemoveQueued(target, QueueEntry::Local(7))));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("That message has already been sent, so it can't be removed.")
+    );
+}
+
+/// A picker's shortcut on a pane that can't open it says why there.
+#[test]
+fn a_picker_shortcut_the_pane_cannot_answer_says_why() {
+    use crate::workspace_widget::GlobalShortcut;
+    let (mut app, card, target) = live_app(Some("shortcuts"));
+    assert_eq!(app.workspace.focused(), Some(card));
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.capabilities.model_selection = false;
+    snapshot.capabilities.permission_modes.clear();
+    for (shortcut, said) in [
+        (
+            GlobalShortcut::ChatModel,
+            "can't change this conversation's model.",
+        ),
+        (
+            GlobalShortcut::ChatPermissions,
+            "offers no permission modes here.",
+        ),
+        (
+            GlobalShortcut::ChatAccount,
+            "This conversation's account can't be changed from here.",
+        ),
+    ] {
+        drop(app.open_chat_control(shortcut));
+        let runtime = chat_runtime(&app, card);
+        assert!(
+            runtime
+                .composer_note()
+                .is_some_and(|note| note.ends_with(said)),
+            "{:?}",
+            runtime.composer_note()
+        );
+        assert!(runtime.model_picker.is_none() && !runtime.permission_picker);
+    }
+}

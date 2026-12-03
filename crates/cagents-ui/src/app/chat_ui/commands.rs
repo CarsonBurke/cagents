@@ -577,6 +577,11 @@ impl Commands {
         }
     }
 
+    /// Whether a Stop is on its way, which another Stop would only repeat.
+    pub(super) fn stopping(&self) -> bool {
+        self.repeats(&Command::Interrupt)
+    }
+
     /// Whether `command` would only repeat one still on its way: the newest
     /// of its kind asks the same. A model chosen, another, then the first
     /// again is a change of mind, and the last of them goes.
