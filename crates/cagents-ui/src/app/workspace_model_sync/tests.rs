@@ -4409,12 +4409,22 @@ fn stale_managed_pane_is_fenced_alone_while_its_scope_seeds_and_projects() {
         }
 
         // Matching registry evidence ends the fence. An open fenced pane
-        // takes the canonical descriptor; a closed one stays closed.
+        // takes the canonical descriptor; a closed one stays closed. The
+        // updated agent provides the proof without rewriting the view.
         agent.session = Some(HostedSession::Terminal(current.clone()));
         agent.console = Some(current.clone());
-        model.agents = vec![agent.clone()];
-        model.sequence += 1;
-        drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        drop(app.apply_workspace_model_update(ModelUpdate::Changed {
+            sequence: model.sequence + 1,
+            edit: ModelEdit::AgentsChanged,
+            changes: EdgeChanges {
+                identity: Some(model.identity),
+                effects: EditEffects {
+                    agents: vec![agent.clone()],
+                    ..EditEffects::default()
+                },
+                ..EdgeChanges::default()
+            },
+        }));
         app.publish_view_changes();
         assert!(app.shared_views.quarantined.is_empty());
         assert!(mentions(drain(&published)).is_empty());
