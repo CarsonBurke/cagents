@@ -25,7 +25,9 @@ mod directory;
 pub(super) use directory::{live_sessions, named};
 pub(super) mod mailbox;
 mod observations;
-pub(super) use observations::{Observations, flush_before_retirement, observed};
+pub(super) use observations::{
+    Observations, flush_before_retirement, observed, observed_unconfirmed_stop,
+};
 mod ownership;
 pub(super) mod prompt_cache;
 mod resume;

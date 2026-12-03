@@ -944,6 +944,192 @@ done
     close(&host, &Authority::default(), accepted.agent.id).unwrap();
 }
 
+#[test]
+fn stopping_a_legacy_omp_run_requires_acknowledgment_before_queued_work() {
+    if isolated("stopping_a_legacy_omp_run_requires_acknowledgment_before_queued_work").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    let program = root.join("bin/omp");
+    std::fs::write(&program, r#"#!/bin/sh
+set -eu
+printf '{"type":"ready"}\n'
+n=0
+first_abort=''
+while IFS= read -r frame; do
+  id=${frame#*'"id":"'}; id=${id%%'"'*}
+  kind=${frame#*'"type":"'}; kind=${kind%%'"'*}
+  data='{}'
+  case "$kind" in
+    negotiate_protocol) ;;
+    get_state)
+      data='{"sessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","isStreaming":false,"isCompacting":false}'
+      if [ "$n" -eq 1 ]; then
+        if [ -n "$first_abort" ]; then : > "$HOME/../legacy-omp-after-first-abort";
+        else : > "$HOME/../legacy-omp-paused"; fi
+      fi
+      ;;
+    get_available_models) data='{"models":[]}' ;;
+    get_available_commands) data='{"commands":[]}' ;;
+    get_subagents) data='{"subagents":[]}' ;;
+    set_subagent_subscription) data='{"level":"events"}' ;;
+    get_messages_page) data='{"messages":[],"nextCursor":null}' ;;
+    get_session_stats) data='{"tokens":{"input":7,"output":3}}' ;;
+    prompt)
+      n=$((n + 1))
+      printf '%s\n' "$frame" >> "$HOME/../legacy-omp-prompts"
+      printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+      printf '{"type":"agent_start"}\n'
+      printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"OMP_REPLY_%s"}],"stopReason":"stop","timestamp":%s}}\n' "$n" "$n"
+      if [ "$n" -eq 1 ]; then
+        printf '{"type":"agent_end","isTerminal":false}\n'
+        printf '{"type":"queue_update"}\n'
+      else
+        printf '{"type":"agent_end","isTerminal":true}\n'
+      fi
+      continue
+      ;;
+    abort)
+      if [ -z "$first_abort" ]; then
+        first_abort="$id"
+        printf '{"type":"queue_update"}\n'
+      else
+        for ack in "$first_abort" "$id" "$id"; do
+          printf '{"type":"response","id":"%s","command":"abort","success":true}\n' "$ack"
+        done
+      fi
+      continue
+      ;;
+    *) exit 17 ;;
+  esac
+  printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$id" "$kind" "$data"
+done
+"#).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Omp;
+    request.prompt = "LEGACY_ORIGINAL".into();
+    let authority = Authority::default();
+    let first = submit(&host, &authority, request.clone()).unwrap();
+    let agent = first.agent.id;
+    eventually(
+        || root.join("legacy-omp-paused").exists(),
+        "OMP did not pause the original run",
+    );
+    let queued = queue_in_order(&host, &request, agent, &[1])[0];
+    let store = registry(&host).unwrap();
+    let run = |id| store.lock().unwrap().agent_run(id).unwrap();
+    let stop = || {
+        process(
+            &host,
+            authority.clone(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+        .unwrap()
+    };
+    stop();
+    eventually(
+        || root.join("legacy-omp-after-first-abort").exists(),
+        "OMP did not see Stop",
+    );
+    assert_eq!(run(first.run.id).state, State::Running);
+    assert_eq!(run(queued).result.diagnostic.as_deref(), Some(WITHDRAWN));
+
+    stop();
+    let stopped = settled(&host, first.run.id);
+    assert_eq!(stopped.state, State::Interrupted);
+    assert!(stopped.result.text.is_empty());
+    assert_eq!(stopped.result.usage, chat::Usage::default());
+    let session = chat_of(&host, agent);
+    let handle = host.lock().unwrap().chats[&session].handle.clone();
+    let snapshot = handle.snapshot(None).unwrap();
+    assert!(snapshot.items.iter().any(|item| matches!(&item.content,
+        chat::ItemContent::Text { text, .. } if text == "OMP_REPLY_1"
+    )));
+    assert!(
+        stopped
+            .result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|text| text.contains("without reporting"))
+    );
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .agent_has_unverified_run(agent)
+            .unwrap()
+    );
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let handed = deliver(&host, agent.to_string(), "LEGACY_WAITING_MAIL");
+    assert!(
+        matches!(handed.agent, Some(crate::agent_execution::mailbox::Handoff::Held { agent: owner, .. }) if owner == agent)
+    );
+    let message = handed.delivery.sent.message.id;
+    let delivery_state = || {
+        store
+            .lock()
+            .unwrap()
+            .message(message)
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    courier.wake_and_wait_for_scan();
+    assert_eq!(
+        delivery_state(),
+        crate::agent_execution::mailbox::State::Pending
+    );
+    let prompts = || std::fs::read_to_string(root.join("legacy-omp-prompts")).unwrap();
+    assert_eq!(prompts().lines().count(), 1);
+
+    let Reply::Prompted { accepted, .. } = process_request(
+        &host,
+        authority.clone(),
+        Operation::ContinueInterrupted {
+            interrupted: first.run.id,
+            request: Submit {
+                destination: Destination::Existing(agent),
+                prompt: "ACKNOWLEDGED_CONTINUATION".into(),
+                idempotency_key: "legacy-omp-continued".into(),
+                ..request
+            },
+        },
+    )
+    .unwrap() else {
+        panic!("expected an acknowledged continuation")
+    };
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    eventually(
+        || {
+            delivery_state() == crate::agent_execution::mailbox::State::Delivered
+                && prompts().lines().count() == 3
+        },
+        "the waiting message did not reach OMP after acknowledgment",
+    );
+    assert_eq!(run(first.run.id), stopped);
+    let sent = prompts();
+    assert_eq!(sent.lines().count(), 3);
+    for body in [
+        "LEGACY_ORIGINAL",
+        "ACKNOWLEDGED_CONTINUATION",
+        "LEGACY_WAITING_MAIL",
+    ] {
+        assert_eq!(sent.matches(body).count(), 1, "{sent}");
+    }
+    assert!(!sent.contains("QUEUE_ORDER_1"));
+    drop(courier);
+    close(&host, &authority, agent).unwrap();
+}
+
 fn assert_upgrade_environment(host: &SharedHost, agent: AgentId) {
     let session = registry(host)
         .unwrap()

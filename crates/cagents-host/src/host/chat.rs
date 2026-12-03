@@ -609,6 +609,18 @@ pub(super) fn changed_owned(
         Update::Execution { run, update } => {
             super::agent_execution::observed(&owner, id, instance, run, update)
         }
+        Update::UnconfirmedRunStop {
+            run,
+            provider_key,
+            diagnostic,
+        } => super::agent_execution::observed_unconfirmed_stop(
+            &owner,
+            id,
+            instance,
+            run,
+            provider_key,
+            diagnostic,
+        ),
         update => changed_for_instance(host, id, Some(instance), update),
     }
 }

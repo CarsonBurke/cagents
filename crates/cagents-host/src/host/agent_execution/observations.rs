@@ -5,7 +5,7 @@
 
 use super::{SharedRegistry, announce, now, registry, save_confirmed_identity};
 use crate::{
-    agent_execution::{HostedSession, State, Update, same_chat_process},
+    agent_execution::{HostedSession, ResultSummary, State, Update, same_chat_process},
     chat,
     host::{service, state::SharedHost},
     model::{RunId, TerminalId},
@@ -46,9 +46,20 @@ impl Observations {
 
 struct Pending {
     source: chat::Session,
-    started: Option<(Update, u64)>,
-    activity: Option<(Update, u64)>,
-    finished: Option<(Update, u64)>,
+    started: Option<Observation>,
+    activity: Option<Observation>,
+    finished: Option<Observation>,
+}
+
+struct Observation {
+    update: Update,
+    at: u64,
+    reporter: Reporter,
+}
+
+enum Reporter {
+    Provider,
+    UnconfirmedStop { provider_key: String },
 }
 
 impl Pending {
@@ -61,19 +72,23 @@ impl Pending {
         }
     }
 
-    fn observe(&mut self, update: Update) {
+    fn observe(&mut self, update: Update, reporter: Reporter) {
         if self.finished.is_some() {
             return;
         }
-        let at = now();
-        match update {
+        let observation = Observation {
+            update,
+            at: now(),
+            reporter,
+        };
+        match observation.update {
             Update::Started { .. } => {
-                self.started.get_or_insert((update, at));
+                self.started.get_or_insert(observation);
             }
             // Once a newer activity state is observed, committing the
             // intervening states would only momentarily show outdated status.
-            Update::Waiting | Update::Resumed => self.activity = Some((update, at)),
-            Update::Finished { .. } => self.finished = Some((update, at)),
+            Update::Waiting | Update::Resumed => self.activity = Some(observation),
+            Update::Finished { .. } => self.finished = Some(observation),
         }
     }
 
@@ -105,7 +120,12 @@ impl Pending {
             return Ok(());
         }
         for observation in [&mut self.started, &mut self.activity, &mut self.finished] {
-            let Some((update, at)) = observation else {
+            let Some(Observation {
+                update,
+                at,
+                reporter,
+            }) = observation
+            else {
                 continue;
             };
             let recorded_already = match (&*update, run.state) {
@@ -121,8 +141,19 @@ impl Pending {
                 _ => false,
             };
             if !recorded_already {
-                let recorded =
-                    store.report_agent_run(owner.run, run.revision, update.clone(), *at)?;
+                let recorded = match reporter {
+                    Reporter::Provider => {
+                        store.report_agent_run(owner.run, run.revision, update.clone(), *at)?
+                    }
+                    Reporter::UnconfirmedStop { provider_key } => {
+                        if run.provider_key.as_deref() != Some(provider_key.as_str()) {
+                            return Ok(());
+                        }
+                        // A person stopped this exact run. Its unknown outcome
+                        // must not be treated as an update's resumable stop.
+                        store.update_agent_run(owner.run, run.revision, update.clone(), *at)?
+                    }
+                };
                 *changed |= recorded.revision != run.revision;
                 run = recorded;
             }
@@ -139,6 +170,41 @@ pub(in crate::host) fn observed(
     instance: Uuid,
     run: RunId,
     update: Update,
+) {
+    observe(host, session, instance, run, update, Reporter::Provider);
+}
+
+pub(in crate::host) fn observed_unconfirmed_stop(
+    host: &SharedHost,
+    session: TerminalId,
+    instance: Uuid,
+    run: RunId,
+    provider_key: String,
+    diagnostic: String,
+) {
+    observe(
+        host,
+        session,
+        instance,
+        run,
+        Update::Finished {
+            state: State::Interrupted,
+            result: ResultSummary {
+                diagnostic: Some(diagnostic),
+                ..ResultSummary::default()
+            },
+        },
+        Reporter::UnconfirmedStop { provider_key },
+    );
+}
+
+fn observe(
+    host: &SharedHost,
+    session: TerminalId,
+    instance: Uuid,
+    run: RunId,
+    update: Update,
+    reporter: Reporter,
 ) {
     let (source, confirmed, continuity, observations) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -172,7 +238,7 @@ pub(in crate::host) fn observed(
             .pending
             .entry(owner)
             .or_insert_with(|| Pending::new(source))
-            .observe(update);
+            .observe(update, reporter);
         if let Err(error) = observations.record(host, &registry, owner, &mut changed) {
             tracing::warn!(%error, %run, "provider execution outcome is awaiting a registry write");
             if !observations.retrying {
