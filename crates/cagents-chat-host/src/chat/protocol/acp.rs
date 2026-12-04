@@ -1651,6 +1651,25 @@ impl Acp {
             }
         }
         if let Some(message) = notice {
+            if self.profile.rereads_sign_in
+                && !turn.command
+                && outcome.is_err_and(self.profile.sign_in_required)
+            {
+                step.events.push(Event::Item(Item {
+                    id: format!("{}:sign-in-refused", turn.key),
+                    role: Role::System,
+                    content: ItemContent::Delivery {
+                        kind: chat::DeliveryKind::Notice,
+                        from: String::new(),
+                        sender: String::new(),
+                        summary: "Antigravity refused this turn because sign-in was required"
+                            .into(),
+                        body: String::new(),
+                    },
+                    started_at: None,
+                    at: None,
+                }));
+            }
             step.events.push(Event::Error {
                 message,
                 fatal: false,

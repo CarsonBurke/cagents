@@ -5621,6 +5621,18 @@ fn a_turn_refused_for_its_sign_in_requires_an_external_check() {
         .receive(refusal(&request, -32000, "Authentication required"))
         .unwrap();
     assert_eq!(finished(&refused), Some(Kind::Failed));
+    let notices = |step: &Step| {
+        step.events.iter().filter(|event| matches!(
+            event,
+            Event::Item(Item { id, role: Role::System, content: ItemContent::Delivery { kind: chat::DeliveryKind::Notice, .. }, .. })
+                if id.ends_with(":sign-in-refused")
+        )).count()
+    };
+    assert_eq!(notices(&refused), 1);
+    let repeated = acp
+        .receive(refusal(&request, -32000, "Authentication required"))
+        .unwrap();
+    assert_eq!(notices(&repeated), 0);
     let failure = refused
         .events
         .iter()
