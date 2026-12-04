@@ -106,6 +106,7 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   no-allowance    every prompt is refused as a login with no usage allowance,
                   and Muse's `usage --json` reports no allowance
   hang-probe      a session opened by a probe (`--app-data-dir`) never answers
+  slow-list       wait 12 seconds before answering session/list
   keyring-locked  Antigravity's sign-in is in a locked desktop keyring: every
                   new or loaded session and every prompt is refused as signed
                   out, unless AGY_CLI_FORCE_FILE_TOKEN_STORAGE keeps it in a
@@ -694,6 +695,8 @@ class Agent:
     def on_session_list(self, id, params):
         if AUTH == "list":
             return signed_out(id)
+        if not params.get("cursor") and marked("slow-list"):
+            time.sleep(12)
         index = self.index()
         sessions = [
             {"sessionId": sid, "cwd": entry["cwd"], "title": entry.get("title"),

@@ -1800,6 +1800,10 @@ session with `session/new`, or write an entry into `acp/AGENT/index.json`
 `acp/AGENT/sessions/ID.jsonl` holds its session updates, one a line; an
 empty file loads it with no history.
 
+`acp/AGENT/slow-list` delays each listing by 12 seconds. To exercise a
+refresh, open Resume conversation once to cache the results, close it, add
+the marker, then reopen it more than 10 seconds after the first listing.
+
 A plain start installs neither, so Antigravity and Muse are not installed.
 
 The ACP adapter's runtime test in `crates/cagents-chat-host/src/chat/runtime/tests.rs` drives it
