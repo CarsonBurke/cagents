@@ -5,6 +5,7 @@ use super::journal::Journal;
 use super::journal::{ContinuityLoss, InputIdentity, InputReceipt, InputState, OutboxEntry};
 use super::{MAX_FRAME, deadline_io, final_snapshot, journal};
 use crate::{
+    agent_execution::mailbox::{Recognizer, RetainedRecognition, Seal},
     chat::{
         self, Command, Snapshot,
         protocol::{ExecutionContext, ProcessSpec, TransportSpec},
@@ -142,6 +143,7 @@ enum InputPayload {
     Mailbox {
         run: Option<crate::model::RunId>,
         text: String,
+        // Older resident helpers still use this to verify their live echo.
         evidence: crate::agent_execution::mailbox::FrameEvidence,
         /// As for [`InputPayload::IdlePrompt`]; never with a run.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -365,13 +367,44 @@ struct Startup {
     working_directory: PathBuf,
     directory_fd: Option<RawFd>,
     directory_identity: Option<crate::agent_execution::DirectoryIdentity>,
-    mailbox_recognition: Option<crate::agent_execution::mailbox::RetainedRecognition>,
-    #[serde(default)]
-    mailbox_recipients: Vec<crate::model::TerminalId>,
+    mailbox_recognition: Option<StartupRecognition>,
     #[serde(default)]
     mailbox_batches: usize,
     provider_directory_observed: bool,
     recovery_environment: BTreeMap<String, String>,
+}
+
+/// The startup payload can change independently of the resident protocol.
+/// Before executable pinning, a running daemon could launch the newly
+/// installed helper and send just the key, followed by its receipt batches.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StartupRecognition {
+    Scoped {
+        receipt_lookup_v2: RetainedRecognition,
+    },
+    Legacy([u8; 32]),
+}
+
+impl StartupRecognition {
+    fn into_recognizer(
+        self,
+        control: &UnixStream,
+        legacy_batches: usize,
+    ) -> Result<Recognizer, String> {
+        match self {
+            Self::Scoped { receipt_lookup_v2 } => Ok(receipt_lookup_v2.into_recognizer()),
+            Self::Legacy(key) => {
+                // The old daemon finishes writing these before reading our
+                // reply. Drain them without building an in-memory receipt map.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                for _ in 0..legacy_batches {
+                    deadline_io::receive_bytes_until(control, deadline)?;
+                }
+                Ok(Seal::new(key).recognizer())
+            }
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct Invocation {
@@ -1332,18 +1365,6 @@ impl RemoteActor {
             .map(|context| context.provider_directory_observed(&spec.working_directory))
             .transpose()?
             .unwrap_or(false);
-        // Bound each private frame even when a conversation has long history.
-        const EVIDENCE_PER_BATCH: usize = 4096;
-        let replay = spec
-            .messages
-            .as_ref()
-            .map(|recognizer| recognizer.delivery_replay())
-            .transpose()
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "cannot load delivered mailbox frames for retained history");
-                None
-            })
-            .unwrap_or_default();
         let request = Startup {
             protocol: PROTOCOL,
             prepared_identity,
@@ -1359,18 +1380,26 @@ impl RemoteActor {
                 .map(|context| context.directory_identity())
                 .transpose()?
                 .flatten(),
-            mailbox_recognition: spec
-                .messages
-                .as_ref()
-                .map(|recognizer| recognizer.delegate_to_retained_owner()),
-            mailbox_recipients: replay.recipients,
-            mailbox_batches: replay.records.len().div_ceil(EVIDENCE_PER_BATCH),
+            mailbox_recognition: spec.messages.as_ref().map(|recognizer| {
+                StartupRecognition::Scoped {
+                    receipt_lookup_v2: recognizer.delegate_to_retained_owner(),
+                }
+            }),
+            mailbox_batches: 0,
             provider_directory_observed: observed,
             recovery_environment,
         };
         let (control, remote) = UnixStream::pair().map_err(|error| error.to_string())?;
         let fd = remote.as_raw_fd();
-        let mut command = ChildCommand::new(helper_executable()?);
+        let (mut command, _helper_image) = match test_helper_executable()? {
+            Some(path) => (ChildCommand::new(path), None),
+            None => {
+                // Startup is private to this executable. Keep its image
+                // through spawn so an installation change cannot mix builds.
+                let image = crate::process::own_image().map_err(|error| error.to_string())?;
+                (ChildCommand::new(image.path()), Some(image))
+            }
+        };
         command
             .arg0("cagents-native")
             .arg(ARGUMENT)
@@ -1493,9 +1522,6 @@ impl RemoteActor {
             .unwrap_or(timeout);
         let startup_deadline = Instant::now() + timeout;
         deadline_io::send_until(&control, &request, startup_deadline)?;
-        for records in replay.records.chunks(EVIDENCE_PER_BATCH) {
-            deadline_io::send_until(&control, &records, startup_deadline)?;
-        }
         let attached: Result<Attached, String> = receive(&control, timeout)?;
         let attached = attached?;
         let startup = StartupConnection {
@@ -3664,20 +3690,16 @@ impl Server {
         spec.working_directory = startup.working_directory;
         spec.unset_environment.clear();
         spec.execution = Some(Arc::new(execution));
-        let recognizes_legacy_mail = startup.mailbox_recognition.is_some();
-        let recognizes_recorded_mail =
-            recognizes_legacy_mail && !startup.mailbox_recipients.is_empty();
         spec.messages = startup
             .mailbox_recognition
-            .map(|recognition| Arc::new(recognition.into_recognizer(startup.mailbox_recipients)));
-        let evidence_deadline = Instant::now() + Duration::from_secs(30);
-        for _ in 0..startup.mailbox_batches {
-            let records: Vec<crate::agent_execution::mailbox::FrameEvidence> =
-                deadline_io::receive_until(control, evidence_deadline)?;
-            if let Some(recognizer) = &spec.messages {
-                recognizer.record_retained(records);
-            }
-        }
+            .map(|recognition| recognition.into_recognizer(control, startup.mailbox_batches))
+            .transpose()?
+            .map(Arc::new);
+        let recognizes_legacy_mail = spec.messages.is_some();
+        let recognizes_recorded_mail = spec
+            .messages
+            .as_ref()
+            .is_some_and(|recognizer| recognizer.has_delivery_lookup());
         let environment = crate::terminal_ipc::ChatExecutionEnvironment(spec.environment.clone());
         let initial = spec_and_adapter.1.initialize()?;
         let mut initial = initial;
@@ -4550,14 +4572,13 @@ impl Server {
                     // this helper does not.
                     Err(error) => refuse!(UNSUPPORTED_INPUT, error),
                 };
-                let provider = |run, command, decline_only, mailbox| {
+                let provider = |run, command, decline_only| {
                     let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
                     let command = super::super::ActorCommand::RetainedProvider {
                         run,
                         command,
                         decline_only,
                         effects: state.clone(),
-                        mailbox,
                     };
                     (command, run, run.map(|run| (run, state)))
                 };
@@ -4566,7 +4587,6 @@ impl Server {
                         super::super::ActorCommand::CourierPrompt {
                             text,
                             entry: courier_entry(steer),
-                            mailbox: None,
                             written: None,
                         },
                         None,
@@ -4584,12 +4604,9 @@ impl Server {
                         run,
                         command,
                         decline_only,
-                    } => provider(run, command, decline_only, None),
+                    } => provider(run, command, decline_only),
                     InputPayload::Mailbox {
-                        run,
-                        text,
-                        evidence,
-                        steer,
+                        run, text, steer, ..
                     } => match run {
                         Some(_) if steer => {
                             refuse!(UNSUPPORTED_INPUT, "a run's prompt is never steered")
@@ -4598,13 +4615,11 @@ impl Server {
                             Some(run),
                             super::super::handle::mailbox_command(text),
                             false,
-                            Some(evidence),
                         ),
                         None => (
                             super::super::ActorCommand::CourierPrompt {
                                 text,
                                 entry: courier_entry(steer),
-                                mailbox: Some(evidence),
                                 written: None,
                             },
                             None,
@@ -5644,7 +5659,7 @@ fn pending_side_answers(answers: &Mutex<SideAnswers>) -> Vec<chat::SideAnswer> {
         .collect()
 }
 
-fn helper_executable() -> Result<PathBuf, String> {
+fn test_helper_executable() -> Result<Option<PathBuf>, String> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(path) = std::env::var_os("CAGENTS_TEST_RETAINED_ACTOR_HELPER") {
         use std::os::unix::fs::PermissionsExt;
@@ -5656,12 +5671,12 @@ fn helper_executable() -> Result<PathBuf, String> {
         if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
             return Err("Retained-helper test executable is not an executable file".into());
         }
-        return Ok(path);
+        return Ok(Some(path));
     }
     if crate::test_binary::is_test_binary() {
         return Err("Actual retained-helper tests require CAGENTS_TEST_RETAINED_ACTOR_HELPER pointing to the same-head cagentsd binary".into());
     }
-    crate::process::current_executable().map_err(|error| error.to_string())
+    Ok(None)
 }
 
 fn confirm_installed_snapshot(state: &mut Snapshot) {

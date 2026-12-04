@@ -140,7 +140,7 @@ pub(in crate::host) fn recognizer(
             Err(error) => tracing::warn!(%session, %error, "cannot verify mailbox predecessors"),
         }
     }
-    Some(Arc::new(frames.recognizer(seal, recipients)))
+    Some(Arc::new(frames.recognizer(&seal, recipients)))
 }
 
 /// A managed message can wait for the agent to reopen under a different
@@ -2517,19 +2517,24 @@ mod tests {
                 .unwrap()
                 .install_model(crate::host::model::Registry::at(&path).unwrap())
         );
+        {
+            let state = host.lock().unwrap();
+            let registry = state.execution_registry.as_ref().unwrap().lock().unwrap();
+            assert!(registry.message(message.id).unwrap().is_none());
+        }
         let tampered = prompt_item(prompt.text.replace("Keep this", "Change this"));
         let item = prompt_item(prompt.text);
-        for recipient in [first, next] {
+        for recipient in [first, next, unrelated] {
             let recognizer = super::recognizer(&host, recipient).unwrap();
-            assert!(recognizer.recognized(&item).is_some());
-            assert!(recognizer.recognized(&tampered).is_none());
+            let retained = recognizer.delegate_to_retained_owner().into_recognizer();
+            for recognizer in [recognizer.as_ref(), &retained] {
+                assert_eq!(
+                    recognizer.recognized(&item).is_some(),
+                    recipient != unrelated
+                );
+                assert!(recognizer.recognized(&tampered).is_none());
+            }
         }
-        assert!(
-            super::recognizer(&host, unrelated)
-                .unwrap()
-                .recognized(&item)
-                .is_none()
-        );
     }
 
     #[test]
@@ -2657,7 +2662,7 @@ mod tests {
             scanned: Condvar::new(),
             answering: Default::default(),
         }));
-        let recognizer = frames.recognizer(courier.0.seal.clone(), vec![session]);
+        let recognizer = frames.recognizer(&courier.0.seal, vec![session]);
         let prompt = prompt_item(FramedPrompt::batch([&message], 0).text);
         let stored = || {
             registry
@@ -2904,7 +2909,7 @@ mod tests {
                 scanned: Condvar::new(),
                 answering: Default::default(),
             }));
-            let recognizer = frames.recognizer(courier.0.seal.clone(), vec![session]);
+            let recognizer = frames.recognizer(&courier.0.seal, vec![session]);
             let prompt = prompt_item(FramedPrompt::batch([&message], 0).text);
             let stored = || {
                 registry
@@ -3573,7 +3578,7 @@ mod tests {
             let seal = &self.courier.0.seal;
             assert!(matches!(
                 frames
-                    .recognizer(seal.clone(), vec![self.session])
+                    .recognizer(seal, vec![self.session])
                     .recognized(&item)
                     .unwrap()
                     .content,
@@ -3584,7 +3589,7 @@ mod tests {
             ));
             assert!(
                 frames
-                    .recognizer(seal.clone(), vec![TerminalId::new()])
+                    .recognizer(seal, vec![TerminalId::new()])
                     .recognized(&item)
                     .is_none(),
                 "a verbatim copy in another conversation carries no attribution"
@@ -3625,7 +3630,7 @@ mod tests {
         let frames = fixture.courier.0.frames.as_ref().unwrap();
         assert!(matches!(
             frames
-                .recognizer(fixture.courier.0.seal.clone(), vec![fixture.session])
+                .recognizer(&fixture.courier.0.seal, vec![fixture.session])
                 .recognized(&prompt_item(steered[0].clone()))
                 .unwrap()
                 .content,

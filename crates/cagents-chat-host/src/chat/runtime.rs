@@ -185,7 +185,6 @@ enum ActorCommand {
         command: Command,
         decline_only: bool,
         effects: Arc<AtomicU8>,
-        mailbox: Option<crate::agent_execution::mailbox::FrameEvidence>,
     },
     /// Boxed: rare, and several times the size of every other command.
     UpdateSource(Box<SourceUpdate>),
@@ -199,7 +198,6 @@ enum ActorCommand {
     CourierPrompt {
         text: String,
         entry: CourierEntry,
-        mailbox: Option<crate::agent_execution::mailbox::FrameEvidence>,
         /// Told once a steer is written and its answer is left to the
         /// provider, so the courier need not wait for that answer.
         written: Option<crossbeam_channel::Sender<()>>,
@@ -1580,7 +1578,6 @@ impl LocalHandle {
         let reply = self.enqueue_actor_command(ActorCommand::CourierPrompt {
             text,
             entry,
-            mailbox: None,
             written: Some(written),
         })?;
         // An answer is sent before the command, and with it `written`, is
@@ -4398,13 +4395,12 @@ impl Actor {
             let Ok((command, reply)) = self.incoming.try_recv() else {
                 break;
             };
-            let (command, effects, mut mailbox) = match command {
+            let (command, effects) = match command {
                 ActorCommand::RetainedProvider {
                     run,
                     command,
                     decline_only,
                     effects,
-                    mailbox,
                 } => (
                     ActorCommand::Provider {
                         run,
@@ -4412,9 +4408,8 @@ impl Actor {
                         decline_only,
                     },
                     Some(effects),
-                    mailbox,
                 ),
-                command => (command, None, None),
+                command => (command, None),
             };
             let effects = InputEffects(effects);
             let refuse = |error| reply.send(Err(Rejection::Refused(error)));
@@ -4517,7 +4512,6 @@ impl Actor {
                 ActorCommand::CourierPrompt {
                     text,
                     entry,
-                    mailbox: evidence,
                     written: courier_written,
                 } => {
                     written = courier_written;
@@ -4536,7 +4530,6 @@ impl Actor {
                         let _ = refuse(refusal.into());
                         continue;
                     }
-                    mailbox = evidence;
                     (None, handle::courier_command(text, entry))
                 }
                 ActorCommand::IdleCompact(_) => {
@@ -4805,12 +4798,6 @@ impl Actor {
                             let _ = refuse(error);
                             continue;
                         }
-                    }
-                    if let Some(evidence) = mailbox {
-                        self.store
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .record_mailbox(evidence);
                     }
                     effects.possible();
                     if login_recovery.is_some() {
