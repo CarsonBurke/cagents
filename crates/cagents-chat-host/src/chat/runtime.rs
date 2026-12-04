@@ -3349,6 +3349,7 @@ struct QueuedWrite {
     bytes: Vec<u8>,
     /// See [`Adapter::expendable_write`].
     expendable: bool,
+    queued_turn_prompt: bool,
 }
 
 /// How long a closed provider's output is read for after it exits, for
@@ -3620,12 +3621,14 @@ impl Default for TurnAttention {
 }
 
 impl TurnAttention {
+    fn start(&mut self) {
+        *self = Self::default();
+        self.started = true;
+    }
+
     fn apply(&mut self, event: &Event) -> Option<crate::notifications::Evidence> {
         match event {
-            Event::TurnStarted => {
-                *self = Self::default();
-                self.started = true;
-            }
+            Event::TurnStarted => self.start(),
             Event::Reset { .. } => *self = Self::default(),
             Event::TurnSettled => self.settled = true,
             Event::TurnFinished { key, outcome } => {
@@ -4211,9 +4214,9 @@ impl Actor {
             }
             self.report_command_stops();
             if fds[3].revents != 0
-                && let Some(QueuedWrite { bytes: line, .. }) = self.pending.front()
+                && let Some(write) = self.pending.front()
             {
-                match stdin.write(&line[self.offset..]) {
+                match stdin.write(&write.bytes[self.offset..]) {
                     Ok(0) => return Err("Provider closed stdin".into()),
                     Ok(n) => {
                         // Input can start a command before any output,
@@ -4221,7 +4224,10 @@ impl Actor {
                         self.poke_scope();
                         self.offset += n;
                         self.queued -= n;
-                        if self.offset == line.len() {
+                        if self.offset == write.bytes.len() {
+                            if write.queued_turn_prompt {
+                                self.adapter.queued_turn_written();
+                            }
                             self.pending.pop_front();
                             self.offset = 0;
                             self.write_started = if self.pending.is_empty() {
@@ -5091,13 +5097,38 @@ impl Actor {
             self.publish_activity();
             return Ok(());
         }
-        let next = self.adapter.prepare_queued_turn()?;
+        let step = self.adapter.prepare_queued_turn()?;
+        self.project_queued_turn(step)
+    }
+
+    fn project_queued_turn(&mut self, step: Step) -> Result<(), String> {
+        let Step {
+            writes,
+            events,
+            notification_preview: None,
+            history_append: None,
+            compaction: None,
+            suppress_current_notification: false,
+        } = step
+        else {
+            return Err("Unexpected provider effects in an ACP queued turn".into());
+        };
+        let mut prompts = writes
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame["method"] == "session/prompt");
+        let Some((prompt, _)) = prompts.next() else {
+            return Err("Missing prompt write for the ACP queued turn".into());
+        };
+        if prompts.next().is_some() {
+            return Err("Multiple prompt writes for the ACP queued turn".into());
+        }
         let pending_len = self.pending.len();
         let queued = self.queued;
         let write_started = self.write_started;
         let applied = self
-            .stage_writes(next.writes)
-            .and_then(|()| self.project_queued_turn(next.events));
+            .stage_writes(writes)
+            .and_then(|()| self.publish_queued_turn(events));
         if let Err(error) = applied {
             // The actor has not reached the transport. Drop the entire
             // successor suffix and retain its exact input for recovery.
@@ -5106,36 +5137,43 @@ impl Actor {
             self.write_started = write_started;
             return Err(error);
         }
-        // Later recovery needs a receipt for the exact queued write. From
-        // here the adapter can no longer offer this input for replay.
-        self.adapter.queued_turn_staged();
+        // The prompt can be between older control writes and optional title
+        // requests. Only its final byte discharges the recovery receipt.
+        let write = &mut self.pending[pending_len + prompt];
+        debug_assert!(!write.expendable);
+        write.queued_turn_prompt = true;
         Ok(())
     }
 
-    fn project_queued_turn(&mut self, events: Vec<Event>) -> Result<(), String> {
-        let mut preview = self
-            .state
+    fn publish_queued_turn(&mut self, events: Vec<Event>) -> Result<(), String> {
+        let store = self.store.clone();
+        let state = self.state.clone();
+        let mut preview = state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .notification_preview
             .as_ref()
             .clone();
-        let events = {
-            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        let (name_changed, error_changed) = {
+            let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
             let (queue, events) =
                 store.apply_queued_turn(events, |event| preview.observe(event))?;
-            // Readers acquire Store before state. Clear the queue while
-            // still holding Store so a committed item cannot appear beside
-            // its draft in the same snapshot.
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            // Readers acquire Store before state. Publish the queue and the
+            // successor's turn boundary with the committed transcript.
+            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
             state.queued_messages = queue;
             state.notification_preview = Arc::new(preview);
-            state.generation = state.generation.saturating_add(1);
-            events
+            let mut name_changed = false;
+            for event in events {
+                if matches!(event, Event::TurnStarted) {
+                    self.attention.start();
+                }
+                name_changed |= self.project_resident_event(&mut state, event, true);
+            }
+            self.resident_dirty |= self.retained_observer.is_some();
+            (name_changed, self.account_projection(&mut state))
         };
-        for event in events {
-            self.apply_with_attention(event, None, true);
-        }
+        self.notify_projection(name_changed, error_changed);
         self.publish_activity();
         Ok(())
     }
@@ -5175,7 +5213,11 @@ impl Actor {
                 return Err("Provider stdin queue exceeds 64 MiB; no frames discarded".into());
             }
             self.queued += bytes.len();
-            self.pending.push_back(QueuedWrite { bytes, expendable });
+            self.pending.push_back(QueuedWrite {
+                bytes,
+                expendable,
+                queued_turn_prompt: false,
+            });
             if self.write_started.is_none() {
                 self.write_started = Some(Instant::now());
             }
@@ -5573,9 +5615,41 @@ impl Actor {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
         }
-        let mut diagnostic_store =
-            child_changed.then(|| self.store.lock().unwrap_or_else(|p| p.into_inner()));
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let diagnostic_store = child_changed.then(|| self.store.clone());
+        let mut diagnostic_store = diagnostic_store
+            .as_ref()
+            .map(|store| store.lock().unwrap_or_else(|p| p.into_inner()));
+        let shared_state = self.state.clone();
+        let mut state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
+        let name_changed = self.project_resident_event(&mut state, event, preview_observed);
+        if let Some(store) = &mut diagnostic_store {
+            if reset {
+                // The Store resets before resident state. Invalidate again
+                // after projecting this event so hydration between those
+                // steps cannot retain pre-reset child rows.
+                store.invalidate_presentations();
+            }
+            let owners = store.diagnostics.owners(&state);
+            drop(state);
+            // Keep the store lock across projection and source publication so
+            // no snapshot caches this generation without its final authority.
+            // Disk pruning itself never holds the resident-state lock.
+            store.diagnostics.retain(&owners);
+            state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
+            store.diagnostics.publish(&mut state);
+        }
+        let error_changed = self.account_projection(&mut state);
+        drop(state);
+        drop(diagnostic_store);
+        self.notify_projection(name_changed, error_changed);
+    }
+
+    fn project_resident_event(
+        &mut self,
+        state: &mut Snapshot,
+        event: Event,
+        preview_observed: bool,
+    ) -> bool {
         recover_login_error(&mut state.error, &mut self.login_recovery, &event);
         if self.login_recovery.is_none()
             && let Some(probe) = self.login_probe.as_mut()
@@ -5597,23 +5671,11 @@ impl Actor {
             Event::Reset { .. } => state.session_id.is_some() || state.opening_title.is_some(),
             _ => false,
         };
-        apply_projected_event(&mut state, &mut self.indices, event, preview_observed);
-        if let Some(store) = &mut diagnostic_store {
-            if reset {
-                // The Store resets before resident state. Invalidate again
-                // after projecting this event so hydration between those
-                // steps cannot retain pre-reset child rows.
-                store.invalidate_presentations();
-            }
-            let owners = store.diagnostics.owners(&state);
-            drop(state);
-            // Keep the store lock across projection and source publication so
-            // no snapshot caches this generation without its final authority.
-            // Disk pruning itself never holds the resident-state lock.
-            store.diagnostics.retain(&owners);
-            state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            store.diagnostics.publish(&mut state);
-        }
+        apply_projected_event(state, &mut self.indices, event, preview_observed);
+        name_changed
+    }
+
+    fn account_projection(&mut self, state: &mut Snapshot) -> bool {
         // Only metadata is resident independently of the disk-backed window.
         let items = std::mem::take(&mut state.items);
         let child_items: Vec<_> = state
@@ -5625,7 +5687,7 @@ impl Actor {
         // count toward the provider's request/model identity budget.
         let file_changes = std::mem::take(&mut state.file_changes);
         let mut counter = ByteCounter(0);
-        let _ = serde_json::to_writer(&mut counter, &*state);
+        let _ = serde_json::to_writer(&mut counter, state);
         state.file_changes = file_changes;
         state.items = items;
         for (agent, items) in state.subagents.iter_mut().zip(child_items) {
@@ -5638,7 +5700,10 @@ impl Actor {
         self.retained = counter.0;
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
-        drop(state);
+        error_changed
+    }
+
+    fn notify_projection(&self, name_changed: bool, error_changed: bool) {
         if name_changed {
             (self.notify)(Update::ConversationNameChanged);
         }

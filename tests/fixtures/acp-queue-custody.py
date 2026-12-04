@@ -1,6 +1,8 @@
 #!/usr/bin/python3 -I
-"""Offline ACP peer that holds the first prompt reply behind a fixture socket."""
+"""Offline ACP peer that gates the first reply and can refuse a whole or partial successor."""
+import fcntl
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -27,6 +29,7 @@ def main():
         if "id" not in request:
             continue
         identifier = request["id"]
+        action = b"1"
         if method == "initialize":
             result = {
                 "protocolVersion": 1,
@@ -47,13 +50,27 @@ def main():
                         "update": {"sessionUpdate": "agent_message_chunk", "messageId": "first-answer",
                                    "content": {"type": "text", "text": "The first prompt completed."}},
                     }})
-                    if release.recv(1) != b"1":
+                    action = release.recv(1)
+                    if action == b"0":
+                        os.close(sys.stdin.fileno())
+                    elif action == b"p":
+                        # The Linux test's prompt exceeds this pipe's capacity
+                        # plus the prefix read before closing it.
+                        fcntl.fcntl(sys.stdin.fileno(), fcntl.F_SETPIPE_SZ, 4096)
+                    elif action != b"1":
                         return
             result = {"stopReason": "end_turn", "usage": {"inputTokens": 3, "outputTokens": 5}}
         else:
             send({"id": identifier, "error": {"code": -32601, "message": "Unsupported fixture method"}})
             continue
         send({"id": identifier, "result": result})
+        if action == b"p":
+            prefix = os.read(sys.stdin.fileno(), 4096)
+            if not prefix or b"\n" in prefix:
+                raise RuntimeError("expected an incomplete successor prompt")
+            os.close(sys.stdin.fileno())
+        if action in (b"0", b"p"):
+            return
 
 
 if __name__ == "__main__":

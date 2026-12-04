@@ -772,21 +772,21 @@ pub trait Adapter: Send {
     /// The decoded frame settled its parent and reserved a queued successor.
     /// The actor applies all of that frame's events before preparing the next
     /// prompt. The adapter keeps the exact input recoverable until the actor
-    /// stages the writes and applies the successor's events.
+    /// writes the full successor prompt frame to the provider.
     fn queued_turn_pending(&self) -> bool {
         false
     }
     /// Releases an unprepared successor reservation while retaining its input.
     fn defer_queued_turn(&mut self) {}
-    /// A local send step: first the new queue listing, then the prompt's
-    /// transcript items and turn-start state. The actor commits those items
-    /// together before publishing the step or releasing its writes.
+    /// A local send step with one `session/prompt` write. The events start
+    /// with the new queue listing, followed by the transcript items and
+    /// turn-start state. The actor commits them before releasing the writes.
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
         Err("Provider has no queued turn to prepare".into())
     }
-    /// The actor has staged all successor writes and applied its events.
-    /// This acknowledges local custody, independent of provider consumption.
-    fn queued_turn_staged(&mut self) {}
+    /// The transport accepted the full successor prompt frame. This makes
+    /// the input ineligible for replay, independent of provider consumption.
+    fn queued_turn_written(&mut self) {}
     /// Optional provider work that may start when a conversation is shown.
     fn refresh_visible_context(&mut self, _observed: &dyn Fn() -> bool) -> Option<Step> {
         None

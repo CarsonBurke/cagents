@@ -193,7 +193,7 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
     assert!(live.apply(successor).is_empty());
     assert!(live.stored.queued_messages.is_empty());
     assert_eq!(live.adapter.recovery_queue().unwrap(), held);
-    live.adapter.queued_turn_staged();
+    live.adapter.queued_turn_written();
     assert!(live.adapter.recovery_queue().unwrap().is_empty());
 
     let next_request = request(&staged_writes, "method", "session/prompt");

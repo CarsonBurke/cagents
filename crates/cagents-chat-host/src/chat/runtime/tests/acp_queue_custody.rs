@@ -1,4 +1,4 @@
-use super::{LocalHandle, Store, Update, preflight, prepare_python_provider_fixture, until};
+use super::{Inner, LocalHandle, Update, preflight, prepare_python_provider_fixture, until};
 use crate::{
     agent::Provider,
     agent_execution::{State, Update as RunUpdate},
@@ -14,7 +14,7 @@ use std::{
     fs,
     io::Write as _,
     os::unix::{fs::PermissionsExt, net::UnixListener},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock, Weak},
 };
 
 const PROMPT: &str = "Record the first result";
@@ -29,6 +29,7 @@ enum Successor {
     ReadOnlyStore,
     CloseDuringSettlement,
     SecondItem,
+    BrokenStdin { after_prefix: bool },
     Accepted,
 }
 
@@ -50,6 +51,19 @@ fn closing_acp_during_settlement_preserves_completed_run_and_unsent_queue() {
 #[test]
 fn a_second_acp_item_failure_keeps_both_drafts_out_of_the_transcript() {
     assert_successor(Successor::SecondItem);
+}
+
+#[test]
+fn a_broken_acp_stdin_keeps_exact_drafts_after_their_projection_commits() {
+    assert_successor(Successor::BrokenStdin {
+        after_prefix: false,
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_partial_acp_prompt_write_keeps_exact_drafts() {
+    assert_successor(Successor::BrokenStdin { after_prefix: true });
 }
 
 #[test]
@@ -107,18 +121,32 @@ fn assert_successor(successor: Successor) {
     spec.execution = Some(execution.clone());
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
+    let transcript_db = store.directory().join("transcript.sqlite");
     let (send, receive) = crossbeam_channel::unbounded();
     let (release_settlement, settlement_released) = crossbeam_channel::bounded(1);
-    let store_fault = Arc::new(OnceLock::<Arc<Mutex<Store>>>::new());
-    let notify_store = store_fault.clone();
+    let (sample, samples) = crossbeam_channel::unbounded();
+    let self_handle = Arc::new(OnceLock::<Weak<Inner>>::new());
+    let notify_handle = self_handle.clone();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
+        if matches!(update, Update::FailureChanged | Update::PromptAvailable)
+            && let Some(inner) = notify_handle.get().and_then(Weak::upgrade)
+        {
+            let snapshot = LocalHandle(inner).snapshot(None).unwrap();
+            let _ = sample.send(snapshot);
+        }
         if let Update::Execution { run, update } = update {
             if matches!(&update, RunUpdate::Finished { .. }) {
-                let mut store = notify_store.get().unwrap().lock().unwrap();
+                let inner = notify_handle.get().unwrap().upgrade().unwrap();
+                let mut store = inner.store.lock().unwrap();
                 match successor {
                     Successor::MovedWorktree
                     | Successor::CloseDuringSettlement
-                    | Successor::Accepted => {}
+                    | Successor::BrokenStdin { .. } => {}
+                    Successor::Accepted => {
+                        // An earlier error edge could call a snapshot reader
+                        // between committing the rows and applying TurnStarted.
+                        store.defer_text_warning_for_test("injected queued turn cache warning");
+                    }
                     Successor::ReadOnlyStore => store.read_only_for_test().unwrap(),
                     Successor::SecondItem => {
                         let db =
@@ -155,7 +183,7 @@ fn assert_successor(successor: Successor) {
         }
     })
     .unwrap();
-    assert!(store_fault.set(handle.0.store.clone()).is_ok());
+    assert!(self_handle.set(Arc::downgrade(&handle.0)).is_ok());
     execution.installed();
     until(&handle, |snapshot| snapshot.ready);
 
@@ -185,9 +213,13 @@ fn assert_successor(successor: Successor) {
     });
     let (mut release, _) = barrier.accept().unwrap();
 
+    let draft_characters = match successor {
+        Successor::BrokenStdin { after_prefix: true } => 48 * 1024,
+        _ => 10_000,
+    };
     let held = format!(
         "{FIRST_DRAFT_PREFIX}\n{}\nEnd of held input.",
-        "λ".repeat(10_000)
+        "λ".repeat(draft_characters)
     );
     let drafts = [
         (held, vec![Attachment::file(attachment)]),
@@ -225,7 +257,14 @@ fn assert_successor(successor: Successor) {
     if matches!(successor, Successor::MovedWorktree) {
         fs::rename(&worktree, root.join("moved-worktree")).unwrap();
     }
-    release.write_all(b"1").unwrap();
+    let release_byte = match successor {
+        Successor::BrokenStdin { after_prefix: true } => b"p",
+        Successor::BrokenStdin {
+            after_prefix: false,
+        } => b"0",
+        _ => b"1",
+    };
+    release.write_all(release_byte).unwrap();
     drop(release);
 
     let (completed_run, completed) = receive
@@ -247,10 +286,25 @@ fn assert_successor(successor: Successor) {
     };
     handle.close().unwrap();
     assert!(handle.is_completed());
+    if matches!(successor, Successor::SecondItem) {
+        let db = rusqlite::Connection::open_with_flags(
+            transcript_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        let rows: u64 = db
+            .query_row("SELECT count(*) FROM items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2, "only the predecessor's rows may be committed");
+        // An untouched savepoint can hide its rows from this connection
+        // while still holding the writer lock on the retained Store.
+        db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+    }
     if let Some(reason) = match successor {
         Successor::MovedWorktree | Successor::CloseDuringSettlement | Successor::Accepted => None,
         Successor::ReadOnlyStore => Some("readonly"),
         Successor::SecondItem => Some(SECOND_ITEM_FAILURE),
+        Successor::BrokenStdin { .. } => Some("Provider stdin:"),
     } {
         let failure = handle.failure();
         assert!(
@@ -289,6 +343,27 @@ fn assert_successor(successor: Successor) {
         })
         .collect();
     let recovered = handle.exited_recovery_queue().unwrap();
+    let projected = accepted || matches!(successor, Successor::BrokenStdin { .. });
+    if projected {
+        let [original, reply, first, second] = transcript.as_slice() else {
+            panic!("expected four transcript items, got {}", transcript.len());
+        };
+        assert_eq!([*original, *reply, *second], [PROMPT, REPLY, SECOND_DRAFT]);
+        assert!(first.starts_with(&expected[0].text));
+        assert!(final_snapshot.queued_messages.is_empty());
+        assert_eq!(final_snapshot.turn_generation, turn_generation + 1);
+        let mut observed = false;
+        for sample in samples.try_iter().filter(|sample| {
+            sample.items.iter().any(|item| {
+                matches!(&item.content, ItemContent::Text { text, .. } if text == SECOND_DRAFT)
+            })
+        }) {
+            observed = true;
+            assert_eq!(sample.turn_generation, turn_generation + 1);
+            assert!(sample.queued_messages.is_empty());
+        }
+        assert!(observed, "a reader should observe the successor projection");
+    }
     if accepted {
         assert!(final_snapshot.ready && !final_snapshot.exited);
         assert!(handle.failure().is_none());
@@ -298,13 +373,7 @@ fn assert_successor(successor: Successor) {
         assert_eq!(blocks[0]["text"], expected[0].text);
         assert_eq!(blocks[1]["type"], "resource_link");
         assert_eq!(blocks[2]["text"], SECOND_DRAFT);
-        assert!(final_snapshot.queued_messages.is_empty());
         assert!(recovered.is_empty());
-        let [original, reply, first, second] = transcript.as_slice() else {
-            panic!("expected four transcript items, got {}", transcript.len());
-        };
-        assert_eq!([*original, *reply, *second], [PROMPT, REPLY, SECOND_DRAFT]);
-        assert!(first.starts_with(&expected[0].text));
     } else {
         assert_eq!(
             prompts.len(),
@@ -315,12 +384,14 @@ fn assert_successor(successor: Successor) {
             recovered.as_ref() == expected.as_slice(),
             "exact queued input must be recoverable"
         );
-        assert!(
-            transcript == [PROMPT, REPLY],
-            "only the first prompt was sent, but the transcript contains {} text items",
-            transcript.len()
-        );
-        assert_eq!(final_snapshot.turn_generation, turn_generation);
-        assert_eq!(final_snapshot.queued_messages, snapshot.queued_messages);
+        if !projected {
+            assert!(
+                transcript == [PROMPT, REPLY],
+                "only the first prompt was sent, but the transcript contains {} text items",
+                transcript.len()
+            );
+            assert_eq!(final_snapshot.turn_generation, turn_generation);
+            assert_eq!(final_snapshot.queued_messages, snapshot.queued_messages);
+        }
     }
 }
