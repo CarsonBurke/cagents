@@ -223,6 +223,9 @@ while IFS= read -r frame; do
     *'"type":"user"'*)
       n=$((n + 1))
       printf 'prompt\n' >> "$HOME/../prompts"
+      if [ -e "$HOME/../capture-user-frames" ]; then
+        printf '%s\n' "$frame" >> "$HOME/../user-frames"
+      fi
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
       case "$frame" in
@@ -315,6 +318,102 @@ while IFS= read -r frame; do
 done
 "#).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text() {
+    use crate::{
+        candidates::{Candidate, FeedbackDelivery, State as CandidateState},
+        model::ChannelId,
+    };
+
+    if isolated("candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text")
+        .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let project = root.join("project");
+    let channel = ChannelId::new();
+    let registry = registry(&host).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::CreateChannel {
+            id: channel,
+            repository: project.clone(),
+            title: "Candidate".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    let candidate = Candidate {
+        id: uuid::Uuid::new_v4(),
+        title: "Candidate".into(),
+        description: "Candidate description".into(),
+        project: project.clone(),
+        worktree: project.clone(),
+        branch: "topic".into(),
+        base_branch: "main".into(),
+        author: None,
+        created_ms: 1,
+        updated_ms: 1,
+        state: CandidateState::Open,
+        channel: Some(channel),
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    let feedback_id = uuid::Uuid::new_v4();
+    let text = format!(
+        "Candidate {}\n\nsrc/lib.rs:4\nPlease simplify this.",
+        candidate.id
+    );
+    let FeedbackDelivery::Started { agent, .. } = candidates::deliver_new(
+        &host,
+        &candidate,
+        channel,
+        feedback_id,
+        text.clone(),
+        None,
+        None,
+    )
+    .unwrap() else {
+        panic!("feedback agent was not accepted");
+    };
+    let run = registry.lock().unwrap().latest_agent_run(agent).unwrap();
+    assert_eq!(settled(&host, run.id).state, State::Succeeded);
+    let accepted = registry.lock().unwrap().agent(agent).unwrap();
+    let session = accepted.session.unwrap().id();
+    assert_eq!(accepted.spec.target.directory, project);
+    assert_eq!(accepted.spec.target.channel(), Some(channel));
+    assert_eq!(accepted.spec.provider, Provider::Claude);
+    assert_eq!(
+        accepted.spec.account,
+        Some(Account::system(Provider::Claude).id())
+    );
+    assert_eq!(
+        candidates::previous_new_feedback(&host, &candidate, feedback_id, &text, None, None)
+            .unwrap(),
+        Some(FeedbackDelivery::Started {
+            agent,
+            session: Some(session)
+        }),
+    );
+    let frames = std::fs::read_to_string(root.join("user-frames")).unwrap();
+    let frames: Vec<serde_json::Value> = frames
+        .lines()
+        .map(|frame| serde_json::from_str(frame).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["origin"]["kind"], "human");
+    assert_eq!(
+        frames[0]["message"]["content"],
+        serde_json::json!([{"type": "text", "text": text}])
+    );
+    close(&host, &Authority::default(), agent).unwrap();
 }
 
 #[test]

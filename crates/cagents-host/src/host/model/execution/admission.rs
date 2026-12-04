@@ -328,6 +328,23 @@ impl Registry {
         previous_acceptance(&self.db, origin, request, None)
     }
 
+    pub(crate) fn submitted_request(
+        &self,
+        origin: &Origin,
+        key: &str,
+    ) -> Result<Option<Submit>, String> {
+        let stored: Option<String> = self
+            .db
+            .query_row(
+                "SELECT request FROM agent_runs WHERE origin = ?1 AND idempotency_key = ?2",
+                params![encode(origin)?, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        stored.as_deref().map(decode).transpose()
+    }
+
     pub(crate) fn previous_agent_continuation(
         &self,
         origin: &Origin,

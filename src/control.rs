@@ -2590,6 +2590,25 @@ impl ControlClient {
         }
     }
 
+    pub fn candidates(
+        &mut self,
+        authority: Authority,
+        request: crate::candidates::Request,
+    ) -> Result<crate::candidates::Response, ControlError> {
+        if self.protocol() < terminal::ipc::CANDIDATES_PROTOCOL {
+            return Err(ControlError::UnsupportedVersion {
+                actual: self.protocol(),
+            });
+        }
+        let deadline = Instant::now() + AGENT_SUBMIT_TIMEOUT;
+        match self
+            .request_with_deadline(ClientRequest::Candidates { authority, request }, deadline)?
+        {
+            ServerResponse::Candidates(response) => Ok(*response),
+            response => Err(unexpected_response("candidates", &response)),
+        }
+    }
+
     pub fn shutdown_with_policy(
         &mut self,
         require_empty: bool,
@@ -3830,6 +3849,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::RetiredChannelWork => "channel_work",
         ServerResponse::StartupState(_) => "startup_state",
         ServerResponse::DaemonStatus(_) => "daemon_status",
+        ServerResponse::Candidates(_) => "candidates",
         ServerResponse::DeviceOperation { .. } => "device_operation",
         ServerResponse::DeviceTrust(_) => "device_trust",
         ServerResponse::PeerChallenge { .. } => "peer_challenge",

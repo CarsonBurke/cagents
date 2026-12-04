@@ -90,6 +90,14 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::PeerAuthenticate { .. }
         // Admitted only so its handler can explain that it was removed.
         | R::RetiredChannelWork => Access::Open,
+        R::Candidates { authority, request } => {
+            use crate::candidates::Request::*;
+            match request {
+                List { .. } | Show { .. } | Timeline { .. } | ByChannel { .. } => Access::Open,
+                Feedback { .. } | MarkViewed { .. } | Queue { .. } | FinishStewarding { .. } | EnsureChannel { .. } => Access::Refused,
+                Create { .. } | Update { .. } | Comment { .. } | Promote { .. } | Discard { .. } => Access::Scoped(authority),
+            }
+        }
         R::Input { terminal_id, .. }
         | R::Paste { terminal_id, .. }
         | R::Key { terminal_id, .. }
@@ -571,7 +579,8 @@ pub(in crate::host) fn authorize_move(
 fn own_peer_request(host: &SharedHost, client_id: ClientId, request: &ClientRequest) -> bool {
     let (ClientRequest::Agent { authority, .. }
     | ClientRequest::Automation { authority, .. }
-    | ClientRequest::Command { authority, .. }) = request
+    | ClientRequest::Command { authority, .. }
+    | ClientRequest::Candidates { authority, .. }) = request
     else {
         return false;
     };
@@ -593,7 +602,8 @@ fn carries_foreign_peer_capability(
 ) -> bool {
     let (ClientRequest::Agent { authority, .. }
     | ClientRequest::Automation { authority, .. }
-    | ClientRequest::Command { authority, .. }) = request
+    | ClientRequest::Command { authority, .. }
+    | ClientRequest::Candidates { authority, .. }) = request
     else {
         return false;
     };

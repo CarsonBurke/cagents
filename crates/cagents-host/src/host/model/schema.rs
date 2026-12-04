@@ -238,6 +238,14 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            // A carried daemon has no exact-session routing or user-text
+            // delivery. The candidate timeline still has the feedback.
+            45 => tx
+                .execute_batch(
+                    "DELETE FROM messages WHERE exact_recipient IS NOT NULL;
+                     ALTER TABLE messages DROP COLUMN exact_recipient;",
+                )
+                .map_err(|error| error.to_string())?,
             44 => super::command_schema::downgrade(&tx)?,
             43 => tx
                 .execute_batch("ALTER TABLE messages DROP COLUMN delivery_claim;")
@@ -466,6 +474,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -500,6 +509,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         42 => &FORTY_TWO,
         43 => &FORTY_THREE,
         44 => &FORTY_FOUR,
+        45 => &FORTY_FIVE,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1535,12 +1545,13 @@ mod tests {
                     0
                 );
             }
-            // Schemas 22, 30 and 43 extend existing tables. Strip the exact
+            // These migrations extend existing tables. Strip the exact
             // added columns and compare the remaining published DDL.
             for (table, added) in [
                 ("automation_firings", ", previous_firing TEXT"),
                 ("channels", ", checkout TEXT"),
                 ("messages", ", delivery_claim BLOB"),
+                ("messages", ", exact_recipient TEXT"),
             ] {
                 let ddl = &mut inventory
                     .iter_mut()
@@ -1938,6 +1949,8 @@ mod tests {
         tx.commit().unwrap();
         drop(registry);
 
+        assert_eq!(downgrade(&path, 44).unwrap(), Some(SCHEMA_VERSION));
+        assert_eq!(stored_version(&path).unwrap(), Some(44));
         assert!(downgrade(&path, 42).unwrap_err().contains("Saved command"));
         let registry = Registry::at(&path).unwrap();
         for sql in [
@@ -1985,7 +1998,7 @@ mod tests {
         let _clear = Clear;
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

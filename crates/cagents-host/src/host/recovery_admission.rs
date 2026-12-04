@@ -106,6 +106,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::WatchWork
         | R::WatchDeviceStats
         | R::WatchConversationPullRequests { .. }
+        | R::Candidates { request: crate::candidates::Request::List { .. } | crate::candidates::Request::Show { .. } | crate::candidates::Request::Timeline { .. } | crate::candidates::Request::ByChannel { .. }, .. }
         | R::Work(
             crate::work::Request::Board { .. }
             | crate::work::Request::RemovalPlan { .. }
@@ -209,6 +210,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ProviderManage { .. }
         | R::PrepareConfirmedUpgrade { .. }
         | R::ChatCapacitySet { .. }
+        | R::Candidates { .. }
         | R::Work(crate::work::Request::Remove(_))
         // Recovery may still adopt an original that is not resident yet, and
         // a window prunes the transcripts this leaves out.

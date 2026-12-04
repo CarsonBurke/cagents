@@ -27,6 +27,7 @@ mod browsers;
 #[cfg(test)]
 mod automation_work_authority_tests;
 mod automations;
+mod candidates;
 mod channels;
 mod chat;
 mod compact;
@@ -749,7 +750,7 @@ where
     // to a staged CLI whose caller-scoped service transport may predate this policy.
     let service_context = (matches!(
         &cli.command,
-        TopCommand::Automation { .. } | TopCommand::Work { .. }
+        TopCommand::Automation { .. } | TopCommand::Work { .. } | TopCommand::Candidates { .. }
     ) || matches!(
         &cli.command,
         TopCommand::Agent { command } if !matches!(command, AgentCommand::Console { .. })
@@ -925,6 +926,7 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
         | TopCommand::Browser { .. }
         | TopCommand::Automation { .. }
         | TopCommand::Work { .. }
+        | TopCommand::Candidates { .. }
         | TopCommand::Account { .. }
         | TopCommand::Provider { .. }
         | TopCommand::Chat { .. }
@@ -1041,6 +1043,10 @@ fn execute_with_model_context(
                 None => work::execute(command),
             }
         }
+        TopCommand::Candidates { command } => candidates::execute(
+            command,
+            &service_context.unwrap_or_else(ServiceRequestContext::capture),
+        ),
         TopCommand::Agent { command } => match service_context {
             Some(context) => agents::execute_with_context(command, &context),
             None => agents::execute(command),
@@ -2488,7 +2494,7 @@ fn limit_reached(
     }
 }
 
-/// Agents, Automation and Workboard share endpoint selection, while
+/// Agents, Automation, Work and Candidates share endpoint selection, while
 /// retaining their business-envelope and connection-authentication contracts.
 #[derive(Clone)]
 struct ServiceRequestContext {

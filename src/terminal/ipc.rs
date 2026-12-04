@@ -468,7 +468,9 @@ use crate::{
 /// Version 271 appends the correlated saved command request and response.
 /// Command runs have their own provenance receipt; agent run frames are unchanged.
 /// Command invalidations and approval requests go to notification subscribers.
-pub const PROTOCOL_VERSION: u16 = 271;
+/// Version 272 appends the candidates request and response.
+pub const PROTOCOL_VERSION: u16 = 272;
+pub const CANDIDATES_PROTOCOL: u16 = 272;
 pub const DAEMON_STATUS_PROTOCOL: u16 = 270;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
@@ -1144,6 +1146,10 @@ pub enum ClientRequest {
         authority: crate::agent_execution::Authority,
         operation: crate::commands::Request,
     },
+    Candidates {
+        authority: crate::agent_execution::Authority,
+        request: crate::candidates::Request,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1736,6 +1742,7 @@ pub enum ServerResponse {
     Browser(crate::browser_agent::Reply),
     DaemonStatus(DaemonStatus),
     Command(crate::commands::Response),
+    Candidates(Box<crate::candidates::Response>),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.

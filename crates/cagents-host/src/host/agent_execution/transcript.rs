@@ -112,6 +112,25 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
     })
 }
 
+/// Capture the newest visible transcript position without listing sessions.
+pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
+    let source = source(host, id, true, None).ok()?;
+    let rollouts = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .rollouts
+        .clone();
+    let query = Query {
+        session: id.to_string(),
+        before: None,
+        limit: 1,
+        tools: true,
+        full: false,
+    };
+    let (_, (mut entries, _)) = source.page(&rollouts, &query, |_| None).ok()?;
+    entries.pop().map(|entry| entry.id)
+}
+
 type Entries = (Vec<Entry>, Option<String>);
 
 fn page(

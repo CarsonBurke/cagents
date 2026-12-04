@@ -636,7 +636,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
     let _ = writer.join();
 }
 
-fn control_gate(host: &SharedHost) -> Arc<ControlGate> {
+pub(super) fn control_gate(host: &SharedHost) -> Arc<ControlGate> {
     // Never wait for admission while holding HostState: admitted operations
     // need to reacquire it after synchronous provider/PTY work.
     Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate)
@@ -2105,6 +2105,23 @@ fn process_admitted_request(
                 super::provider_update::Operation::Manage,
             )?;
             Ok((ServerResponse::ProviderStatus(providers), Vec::new(), false))
+        }
+        ClientRequest::Candidates { authority, request } => {
+            let candidates = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .candidates
+                .clone()
+                .ok_or_else(|| super::candidates::invalid("Candidates are unavailable"))?;
+            // Git discovery runs outside shared control admission. The service
+            // reacquires admission before any durable candidate or agent write.
+            drop(_shared);
+            let response = candidates.process(host, authority, request)?;
+            Ok((
+                ServerResponse::Candidates(Box::new(response)),
+                Vec::new(),
+                false,
+            ))
         }
         ClientRequest::Work(request) => {
             // Admission was checked above. A board may wait on scans and

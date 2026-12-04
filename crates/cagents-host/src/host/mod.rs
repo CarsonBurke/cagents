@@ -13,6 +13,7 @@ mod agent_console_capacity_contract;
 mod agent_execution;
 mod automations;
 mod browser_cdp;
+mod candidates;
 mod chat;
 mod client;
 mod control_gate;
@@ -1773,6 +1774,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     };
+    if !recovery_only {
+        match candidates::Handle::open() {
+            Ok(candidates) => {
+                host.lock().unwrap_or_else(|p| p.into_inner()).candidates = Some(candidates)
+            }
+            Err(error) => tracing::warn!(%error, "candidates are unavailable"),
+        }
+    }
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting Work board", None);
     let mut work_board = if recovery_only {

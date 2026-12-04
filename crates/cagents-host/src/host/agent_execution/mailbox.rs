@@ -789,7 +789,7 @@ fn leave(
             }
             To::Parent => (parent(&registry, session, from.lineage)?, None),
             To::Sender(handle) => {
-                let original = registry.received_message(from.lineage, handle)?;
+                let original = registry.received_session_message(from.lineage, session, handle)?;
                 (original.from.lineage, Some(original.id))
             }
         };
@@ -963,7 +963,7 @@ pub(in crate::host) fn peek(
         })
         .transpose()?
         .or(linked(&origin, session));
-    let mut messages = registry.peek_messages(lineage, &query)?;
+    let mut messages = registry.peek_session_messages(lineage, session, &query)?;
     for message in &mut messages {
         if message.state == State::Pending {
             // This returned copy is addressed to the authenticated reader.
@@ -1950,7 +1950,7 @@ impl Handle {
         let live = directory::live_sessions(host);
         let (pending, released, heads, pending_lineages, lineages) = {
             let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-            let (pending, released) = registry.deliverable_messages(super::now())?;
+            let (pending, released) = registry.delivery_heads(super::now())?;
             let heads = registry.reconcile_message_attention(super::now())?;
             let pending_lineages = registry.pending_message_lineages()?;
             let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
@@ -1979,7 +1979,8 @@ impl Handle {
         let mut due = released;
         let mut failed = false;
         let mut prompted = BTreeSet::new();
-        for message in pending {
+        for head in pending {
+            let message = head.message;
             let Some(recipient) = message.to.lineage else {
                 continue;
             };
@@ -1996,7 +1997,7 @@ impl Handle {
             // all.
             let Some(delivered) = with_control(host, || {
                 self.deliver_message(
-                    host, &message, recipient, limited, &chats, &lineages, limits,
+                    host, &message, recipient, head.exact, limited, &chats, &lineages, limits,
                 )
             }) else {
                 // The daemon takes no work while an upgrade or shutdown holds
@@ -2082,6 +2083,7 @@ impl Handle {
             match self.to_conversation(
                 message,
                 recipient,
+                None,
                 &chats,
                 &lineages,
                 &limits,
@@ -2128,11 +2130,23 @@ impl Handle {
         host: &SharedHost,
         message: &Message,
         recipient: crate::agent_execution::Lineage,
+        exact: Option<TerminalId>,
         limited: bool,
         chats: &[Conversation],
         lineages: &BTreeMap<TerminalId, crate::agent_execution::Lineage>,
         limits: &BTreeMap<TerminalId, UsageLimit>,
     ) -> Result<Delivered, String> {
+        if exact.is_some() {
+            return self.to_conversation(
+                message,
+                recipient,
+                exact,
+                chats,
+                lineages,
+                limits,
+                Waits::PASS,
+            );
+        }
         let returned = match to_agent(host, &self.0.registry, &self.0.seal, message, limited) {
             Ok(AgentDelivery::Conversation(_)) => false,
             Ok(AgentDelivery::Returned(_)) => true,
@@ -2155,7 +2169,15 @@ impl Handle {
             }
         };
         Ok(
-            match self.to_conversation(message, recipient, chats, lineages, limits, Waits::PASS)? {
+            match self.to_conversation(
+                message,
+                recipient,
+                None,
+                chats,
+                lineages,
+                limits,
+                Waits::PASS,
+            )? {
                 Delivered::Elsewhere if returned => Delivered::Failed,
                 delivered => delivered,
             },
@@ -2169,10 +2191,12 @@ impl Handle {
     /// conversation is preferred, so a lineage with both starts no steer.
     /// The conversation's answer is waited for as `waits` says, and taken
     /// later after that; see [`Self::hand_over`].
+    #[allow(clippy::too_many_arguments)]
     fn to_conversation(
         &self,
         message: &Message,
         recipient: crate::agent_execution::Lineage,
+        exact: Option<TerminalId>,
         chats: &[Conversation],
         lineages: &BTreeMap<TerminalId, crate::agent_execution::Lineage>,
         limits: &BTreeMap<TerminalId, UsageLimit>,
@@ -2181,7 +2205,9 @@ impl Handle {
         let Some((chat, entry)) = chats
             .iter()
             .filter(|chat| {
-                lineages.get(&chat.id) == Some(&recipient) && !limits.contains_key(&chat.id)
+                exact.is_none_or(|id| chat.id == id)
+                    && lineages.get(&chat.id) == Some(&recipient)
+                    && !limits.contains_key(&chat.id)
             })
             .filter_map(|chat| Some((chat, chat.handle.courier_entry()?)))
             // A window holds what the person wrote for the next turn of a
@@ -2199,14 +2225,27 @@ impl Handle {
             tracing::debug!(message = %message.id, session = %chat.id, "messages wait for the person's follow-ups");
             return Ok(Delivered::Yields(until));
         }
-        let messages = self.together(
-            message,
-            recipient,
-            now,
-            chat.handle.accepts_mailbox_evidence(),
+        let together;
+        let messages = if exact.is_some() {
+            std::slice::from_ref(message)
+        } else {
+            together = self.together(
+                message,
+                recipient,
+                now,
+                chat.handle.accepts_mailbox_evidence(),
+            )?;
+            &together
+        };
+        let (handed, claimed) = self.hand_over(
+            messages,
+            message.id,
+            chat.id,
+            &chat.handle,
+            entry,
+            waits,
+            exact.is_some(),
         )?;
-        let (handed, claimed) =
-            self.hand_over(&messages, message.id, chat.id, &chat.handle, entry, waits)?;
         Ok(match handed {
             // What this hand-over gave did not include the message: a
             // pass claimed it first, or the batch had no room for it.
@@ -2291,7 +2330,8 @@ impl Handle {
     /// if the conversation refuses the prompt. A prompt the conversation took
     /// but did not acknowledge in time may still run, so its messages stay
     /// delivered while the courier waits for an answer. A restart can replay
-    /// a claim whose outcome did not reach the registry.
+    /// an unsettled ordinary message. Exact-session feedback stays settled
+    /// when its outcome is unknown because its raw text carries no frame.
     ///
     /// A provider says whether it took a steer only once it has it, which a
     /// stalled one can take long to do. Past what `waits` allows, the messages stay delivered,
@@ -2303,6 +2343,7 @@ impl Handle {
     /// it takes them as `entry` says, so no edge will report it free.
     ///
     /// Also says whether this hand-over claimed `subject`, one of `messages`.
+    #[allow(clippy::too_many_arguments)]
     fn hand_over(
         &self,
         messages: &[Message],
@@ -2311,6 +2352,7 @@ impl Handle {
         handle: &chat::runtime::Handle,
         entry: chat::runtime::CourierEntry,
         waits: Waits,
+        raw_user_message: bool,
     ) -> Result<(HandOver, bool), String> {
         let registry = &self.0.registry;
         let now = super::now();
@@ -2348,6 +2390,9 @@ impl Handle {
         let wait = waits.of(entry);
         let began = Instant::now();
         let begun = match &self.0.frames {
+            _ if raw_user_message => handle
+                .begin_courier_prompt(messages[0].body.clone(), entry, None, wait)
+                .map(|answer| (answer, None)),
             Some(frames) if handle.accepts_mailbox_evidence() => begin_recorded(
                 frames,
                 &self.0.seal,
@@ -2961,6 +3006,7 @@ mod tests {
                     &delivery_handle,
                     chat::runtime::CourierEntry::Prompt,
                     Waits::PASS,
+                    false,
                 )
                 .map(|(handed, _)| handed)
         })));
@@ -2996,6 +3042,7 @@ mod tests {
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
                 Waits::PASS,
+                false,
             )
             .unwrap();
         assert_eq!(stored().state, State::Pending);
@@ -3014,6 +3061,7 @@ mod tests {
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
                 Waits::PASS,
+                false,
             )
             .unwrap();
         let delivered = stored();
@@ -3029,6 +3077,7 @@ mod tests {
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
                 Waits::PASS,
+                false,
             )
             .unwrap();
         assert_eq!(stored(), delivered);
@@ -3089,6 +3138,7 @@ mod tests {
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
                 Waits::PASS,
+                false,
             )
             .unwrap();
         let delivered = registry
@@ -3110,6 +3160,7 @@ mod tests {
                 &successor.handle,
                 chat::runtime::CourierEntry::Prompt,
                 Waits::PASS,
+                false,
             )
             .unwrap();
         assert_eq!(actor.prompt_count(), 1);
@@ -3190,6 +3241,7 @@ mod tests {
                     &delivery_actor,
                     chat::runtime::CourierEntry::Prompt,
                     Waits::PASS,
+                    false,
                 )
             });
             // The proxy admitted the framed input after the courier
@@ -3214,6 +3266,7 @@ mod tests {
                         &retry_actor,
                         chat::runtime::CourierEntry::Prompt,
                         Waits::PASS,
+                        false,
                     )
                 });
                 assert_eq!(answer(RetainedInputOutcome::Acknowledged(Ok(()))), 1);
@@ -3239,6 +3292,7 @@ mod tests {
                         &actor,
                         chat::runtime::CourierEntry::Prompt,
                         Waits::PASS,
+                        false,
                     )
                     .unwrap();
                 assert_eq!(stored(), settled);
@@ -3886,6 +3940,70 @@ mod tests {
     }
 
     #[test]
+    fn candidate_feedback_reaches_the_exact_author_as_user_text_once() {
+        use crate::candidates::{Author, FeedbackDelivery};
+        let mut fixture = Delivering::new(&[]);
+        let author = Author {
+            session: fixture.session,
+            lineage: Lineage(fixture.session),
+            channel: None,
+            transcript_item: None,
+        };
+        let successor = TerminalId::new();
+        {
+            let mut state = fixture.host.lock().unwrap();
+            state.execution_registry = Some(fixture.registry.clone());
+            state.mailbox = Some(fixture.courier.clone());
+        }
+        drop(
+            fixture
+                .registry
+                .lock()
+                .unwrap()
+                .succeed(successor, fixture.session, None, |_| false)
+                .unwrap(),
+        );
+        let id = uuid::Uuid::new_v4();
+        let text = "Please simplify this.\n\nCandidate d5823; src/lib.rs:4";
+        let send =
+            || super::super::candidates::deliver_author(&fixture.host, &author, id, text.into());
+        let message = MessageId::from_uuid(id);
+        assert_eq!(send().unwrap(), FeedbackDelivery::Sent { message });
+        let mut record = {
+            let mut state = fixture.host.lock().unwrap();
+            state.chats.remove(&fixture.session).unwrap()
+        };
+        record.session.id = successor;
+        fixture.host.lock().unwrap().chats.insert(successor, record);
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 0);
+        assert_eq!(send().unwrap(), FeedbackDelivery::Sent { message });
+        let new_feedback = super::super::candidates::deliver_author(
+            &fixture.host,
+            &author,
+            uuid::Uuid::new_v4(),
+            "Another comment".into(),
+        );
+        assert!(new_feedback.unwrap_err().contains("session has ended"));
+        let mut record = {
+            let mut state = fixture.host.lock().unwrap();
+            state.chats.remove(&successor).unwrap()
+        };
+        record.session.id = fixture.session;
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .chats
+            .insert(fixture.session, record);
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_texts(), [text]);
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 1);
+        fixture.actor.close();
+    }
+
+    #[test]
     fn a_running_turn_its_agent_takes_messages_into_has_them_steered_in() {
         let mut fixture = Delivering::new(&["First", "Second"]);
         fixture.actor.set_state("busy");
@@ -4018,6 +4136,7 @@ mod tests {
                     &fixture.actor.handle,
                     chat::runtime::CourierEntry::Prompt,
                     Waits::PASS,
+                    false,
                 )
                 .unwrap();
             assert!(claimed && matches!(handed, HandOver::Waits));
@@ -4275,6 +4394,7 @@ mod tests {
                     &fixture.actor.handle,
                     chat::runtime::CourierEntry::Prompt,
                     Waits::PASS,
+                    false,
                 )
                 .unwrap()
                 .0
@@ -4907,6 +5027,7 @@ mod tests {
                         &fixture.actor.handle,
                         chat::runtime::CourierEntry::Prompt,
                         Waits::PASS,
+                        false,
                     )
                     .unwrap()
                     .0,

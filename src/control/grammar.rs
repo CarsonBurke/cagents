@@ -8,6 +8,7 @@ pub mod accounts;
 pub mod agents;
 pub mod automations;
 pub mod boot;
+pub mod candidates;
 pub mod chat;
 pub mod compact;
 pub mod devices;
@@ -25,6 +26,7 @@ pub use accounts::AccountCommand;
 pub use agents::AgentCommand;
 pub use automations::AutomationCommand;
 pub use boot::BootCommand;
+pub use candidates::CandidateCommand;
 pub use chat::ChatCommand;
 pub use gh::GhCommand;
 pub use linear::LinearCommand;
@@ -242,6 +244,11 @@ pub enum TopCommand {
         command: Option<WorkCommand>,
         #[command(flatten)]
         list: WorkListArgs,
+    },
+    /// File and review candidates for pull requests.
+    Candidates {
+        #[command(subcommand)]
+        command: CandidateCommand,
     },
     /// Manage recurring daemon-owned work and its durable run history.
     #[command(alias = "automations")]
