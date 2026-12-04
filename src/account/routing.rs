@@ -241,7 +241,7 @@ fn command_basis(
         None
     };
 
-    let mut score_window = None;
+    let mut score_window: Option<(WindowKind, &UsageWindow, f32, Option<u64>)> = None;
     let mut stale = false;
     let mut incomplete = false;
     let mut low: Option<(&UsageWindow, f32, Option<u64>)> = None;
