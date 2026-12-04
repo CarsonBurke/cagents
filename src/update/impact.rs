@@ -297,11 +297,10 @@ impl SessionImpact {
         }
     }
 
-    /// A terminal the update carries, waiting for its input to reach its
-    /// program first.
+    /// A standalone terminal or a conversation's paired terminal still
+    /// delivering input to its program.
     pub(super) fn settles_terminal_input(&self) -> bool {
-        self.kind == SessionKind::Terminal
-            && self.disposition == Disposition::WaitsForIdle
+        self.disposition == Disposition::WaitsForIdle
             && self.reason == SessionCause::TerminalInputSettling
     }
 
@@ -699,12 +698,10 @@ impl DaemonImpact {
                         current.disposition,
                         Disposition::Resumes | Disposition::Continues
                     ))
-                // A terminal the update carries can take input
-                // at any time; until its program has it, the
-                // update waits rather than refuse. Waiting stops
-                // nothing, so it needs no new answer.
-                || (previous.kind == SessionKind::Terminal
-                    && previous.disposition == Disposition::Continues
+                // Input can still be on its way to a terminal. Waiting for
+                // it requires no new answer. If a turn remains afterward,
+                // a review that only showed the input wait cannot stop it.
+                || (previous.disposition != Disposition::Blocked
                     && current.settles_terminal_input())
                 // The interruption the person chose, once the
                 // background agents it waited for have ended.
@@ -1081,18 +1078,22 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn only_a_terminal_waits_for_its_input() {
-        let mut confirmed = carried_terminal();
-        confirmed.sessions[0].kind = SessionKind::NativeChat;
-        let mut settling = confirmed.clone();
+    fn waiting_for_paired_input_does_not_approve_interrupting_the_conversation() {
+        let mut active = waiting();
+        active.policy = Policy::Interrupt;
+        active.sessions[0].disposition = Disposition::Interrupted;
+        let mut settling = active.clone();
         settling.sessions[0].disposition = Disposition::WaitsForIdle;
         settling.sessions[0].reason = SessionCause::TerminalInputSettling;
-        assert!(!confirmed.preserves_consent(&settling) && !confirmed.covers(&settling));
-        assert!(!settling.settling_terminal_input());
+        assert!(active.preserves_consent(&settling) && active.covers(&settling));
+        assert!(settling.settling_terminal_input());
         assert_eq!(
             settling.sessions[0].wait_reason(),
-            Some(WaitReason::FinishingTurn)
+            Some(WaitReason::TerminalInput)
         );
+        assert!(!settling.preserves_consent(&active) && !settling.covers(&active));
+        active.sessions[0].disposition = Disposition::Resumes;
+        assert!(settling.preserves_consent(&active) && settling.covers(&active));
     }
 
     #[test]

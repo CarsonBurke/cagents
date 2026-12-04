@@ -458,10 +458,8 @@ pub(super) fn wait_approved(
     .map(|(preview, _)| preview)
 }
 
-/// How long a confirmed update, its windows already saving, waits for input
-/// a carried terminal was given after the review to reach its program. The
-/// windows cannot reach that terminal meanwhile, so only its program, reading
-/// by itself, can end the wait.
+/// How long a confirmed update waits for input sent after the review to
+/// reach a terminal's program before closing windows and preparing.
 const INPUT_SETTLING_LIMIT: Duration = Duration::from_secs(30);
 
 fn input_settling_limit() -> Duration {
@@ -473,7 +471,7 @@ fn input_settling_limit() -> Duration {
 }
 
 /// Waits, cancellably and for at most [`INPUT_SETTLING_LIMIT`], until input
-/// carried terminals were given after `reviewed` reaches their programs.
+/// that arrived after confirmation reaches the terminals' programs.
 pub(super) fn wait_input_settled(
     state: &Path,
     job: &mut UpdateJob,
@@ -494,9 +492,8 @@ pub(super) fn wait_input_settled(
     .map(|(preview, _)| preview)
 }
 
-/// Windows are saving while an update waits for a terminal's input, so a
-/// change its confirmation does not cover cannot be answered again: that
-/// ends the update instead of asking.
+/// A change outside the confirmation ends this short wait. The update may
+/// already have interrupted turns or started saving windows.
 fn changed_while_settling() -> UpdateError {
     invalid(
         "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
@@ -678,8 +675,7 @@ pub const DEFAULT_POLICY: impact::Policy = impact::Policy::Interrupt;
 enum Opening {
     Review(impact::Policy),
     Approved(Box<impact::Preview>),
-    /// Approved, with the windows saving: only input still on its way to a
-    /// carried terminal's program holds it back.
+    /// Approved and preparing to close windows. Only terminal input holds it.
     Settling(Box<impact::Preview>),
 }
 
@@ -847,7 +843,14 @@ fn wait_for(
             if initial_review {
                 check_window_checkpoint(terminal, &review.preview)?;
             }
-            if settling && review.approval == Approval::Required {
+            if settling
+                && (review.approval == Approval::Required
+                    || review
+                        .preview
+                        .daemon
+                        .as_ref()
+                        .is_none_or(|daemon| !daemon.ready() && !daemon.settling_terminal_input()))
+            {
                 return Err(changed_while_settling());
             }
             if refreshed && review.can_finish_review(&review.preview) {
@@ -1025,10 +1028,10 @@ fn interruption_preserves_review(previous: &impact::Preview, current: &impact::P
                     && item.id == session.id
                     && item.identity == session.identity
                     && match item.disposition {
-                        // A delivery in flight was not shown as interruptible.
-                        // The same owner starting a turn expands that choice.
+                        // A wait for input or message delivery did not show an
+                        // interruptible turn. A turn now requires review.
                         impact::Disposition::Interrupted => {
-                            session.reason != impact::SessionCause::PendingDelivery
+                            session.wait_reason() == Some(impact::WaitReason::FinishingTurn)
                         }
                         impact::Disposition::Resumes | impact::Disposition::Continues => true,
                         // A conversation still receiving queued messages
@@ -2021,16 +2024,21 @@ mod tests {
     }
 
     #[test]
-    fn a_delivery_becoming_a_turn_requires_new_interruption_consent() {
-        let mut before = working_preview();
-        before.daemon.as_mut().unwrap().sessions[0].reason = impact::SessionCause::PendingDelivery;
-        let mut after = super::super::review::interruption_review(&before);
-        assert!(interruption_preserves_review(&before, &after));
+    fn a_delivery_or_input_wait_does_not_approve_interrupting_a_turn() {
+        for reason in [
+            impact::SessionCause::PendingDelivery,
+            impact::SessionCause::TerminalInputSettling,
+        ] {
+            let mut before = working_preview();
+            before.daemon.as_mut().unwrap().sessions[0].reason = reason;
+            let mut after = super::super::review::interruption_review(&before);
+            assert!(interruption_preserves_review(&before, &after));
 
-        let item = &mut after.daemon.as_mut().unwrap().sessions[0];
-        item.disposition = impact::Disposition::Interrupted;
-        item.reason = "The newly delivered turn can be interrupted".into();
-        assert!(!interruption_preserves_review(&before, &after));
+            let item = &mut after.daemon.as_mut().unwrap().sessions[0];
+            item.disposition = impact::Disposition::Interrupted;
+            item.reason = "The current turn can be interrupted".into();
+            assert!(!interruption_preserves_review(&before, &after));
+        }
     }
 
     #[test]

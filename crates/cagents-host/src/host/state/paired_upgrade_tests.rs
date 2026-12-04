@@ -1246,7 +1246,9 @@ fn a_paired_terminal_running_an_unrelated_job_blocks_the_review() {
 }
 
 #[test]
-fn settling_input_in_a_paired_terminal_asks_the_confirmed_update_to_retry() {
+fn settling_input_in_a_paired_terminal_delays_review_and_preparation() {
+    use crate::update::impact::{Policy, WaitReason};
+
     if isolated() {
         return;
     }
@@ -1259,8 +1261,7 @@ fn settling_input_in_a_paired_terminal_asks_the_confirmed_update_to_retry() {
         actor,
         ..
     } = paired_source("settling-input");
-    let confirmed =
-        super::update::inspect(&host, crate::update::impact::Policy::Interrupt, false).unwrap();
+    let confirmed = super::update::inspect(&host, Policy::Interrupt, false).unwrap();
     assert!(confirmed.ready());
     crate::test_timing::eventually("the paired terminal to hold its input", || {
         cwd.join("input-ready").is_file()
@@ -1274,6 +1275,7 @@ fn settling_input_in_a_paired_terminal_asks_the_confirmed_update_to_retry() {
     crate::test_timing::eventually("input to queue on the paired terminal", || {
         terminal.input_settling().is_some()
     });
+    let waiting = super::update::inspect(&host, Policy::Interrupt, false).unwrap();
     let refusal = prepare_preserving_upgrade(&host, confirmed.capability, false)
         .expect_err("preparation must leave unread input with its original terminal");
     assert!(!terminal.is_completed() && !actor.is_completed());
@@ -1281,11 +1283,20 @@ fn settling_input_in_a_paired_terminal_asks_the_confirmed_update_to_retry() {
     crate::test_timing::eventually("the original paired terminal to read its input", || {
         terminal.input_settling().is_none()
     });
+    let settled = super::update::inspect(&host, Policy::Interrupt, false).unwrap();
     host.lock()
         .unwrap()
         .install_model(crate::host::model::Registry::at(&cwd.join("model.sqlite3")).unwrap());
     close_pair(&host, id, &terminal, &actor);
     peer.finish();
+    assert!(waiting.settling_terminal_input(), "{waiting:?}");
+    assert_eq!(waiting.sessions.len(), 1, "{waiting:?}");
+    assert_eq!(waiting.sessions[0].id, id);
+    assert_eq!(
+        waiting.sessions[0].wait_reason(),
+        Some(WaitReason::TerminalInput)
+    );
+    assert!(settled.ready() && waiting.preserves_consent(&settled));
     assert!(
         refusal
             .message

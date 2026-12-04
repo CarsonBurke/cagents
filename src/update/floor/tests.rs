@@ -80,6 +80,7 @@ struct FakeSource {
     final_queue_empty: bool,
     interrupt_polls: usize,
     never_confirm_interrupts: bool,
+    paired_input_during_interrupt: bool,
     /// What remains pending waits for background agents nothing stops.
     background_wait: bool,
     /// What the census, read before any interruption, refuses.
@@ -187,7 +188,10 @@ impl FloorSource for FakeSource {
                 .terminal_input_read_after
                 .is_some_and(|after| observed >= after)
             {
-                item.disposition = impact::Disposition::Continues;
+                item.disposition = match item.kind {
+                    impact::SessionKind::Terminal => impact::Disposition::Continues,
+                    impact::SessionKind::NativeChat => impact::Disposition::Resumes,
+                };
                 item.reason = "".into();
                 self.events
                     .lock()
@@ -288,7 +292,9 @@ impl FloorSource for FakeSource {
                 "A checkpoint already exists; it was kept without preparing the source",
             ));
         }
-        if self.terminal_input_read_after.is_some()
+        if self
+            .terminal_input_read_after
+            .is_some_and(|after| self.observations.load(Ordering::Acquire) < after)
             || self.cancel_while_terminal_settles.is_some()
             || self.turn_while_terminal_settles
         {
@@ -407,7 +413,12 @@ impl FloorSource for FakeSource {
                 item.title.clone_from(title);
             }
             if self.interrupt_pending.contains(&item.id) {
-                item.disposition = impact::Disposition::Resumes;
+                if self.paired_input_during_interrupt {
+                    item.disposition = impact::Disposition::WaitsForIdle;
+                    item.reason = impact::SessionCause::TerminalInputSettling;
+                } else {
+                    item.disposition = impact::Disposition::Resumes;
+                }
                 item.interrupted_subagents.clear();
                 if self.change_after_interrupt {
                     item.identity.push_str(" replacement owner");
@@ -761,6 +772,7 @@ fn fixture() -> FakeSource {
         background_wait: false,
         preflight_refusal: None,
         never_confirm_interrupts: false,
+        paired_input_during_interrupt: false,
         interrupt_pending: Vec::new(),
         replace_kept_chat: None,
         replace_kept_chat_on_capture: false,
@@ -978,6 +990,7 @@ fn settled_interruption_preserves_known_blocked_panes_for_their_stop_review() {
         path,
         &mut job(path),
         before.clone(),
+        true,
         &mut source,
         Duration::from_secs(1),
     )
@@ -1239,6 +1252,7 @@ fn unconfirmed_interrupt_times_out_before_prepare_and_keeps_panes_running() {
         path,
         &mut current_job,
         preview,
+        true,
         &mut source,
         Duration::from_millis(20),
     )
@@ -1282,6 +1296,7 @@ fn unstoppable_background_agents_are_named_when_the_interrupt_bound_passes() {
             path,
             &mut current_job,
             preview,
+            true,
             &mut source,
             Duration::from_millis(50),
         )
@@ -1357,6 +1372,7 @@ fn stopping_a_turn_can_publish_the_title_of_its_saved_conversation() {
             path,
             &mut job(path),
             preview.clone(),
+            true,
             &mut source,
             Duration::from_secs(1),
         );
@@ -3227,6 +3243,65 @@ fn terminal_input_given_after_interrupting_is_waited_for_before_closing_windows(
     assert!(at("terminal given input") < at("terminal input read"));
     assert!(at("terminal input read") < at("PrepareConfirmedUpgrade accepted"));
     assert!(source.observations.load(Ordering::Acquire) >= read_after);
+}
+
+#[test]
+fn paired_terminal_input_is_delivered_before_interrupting_other_conversations() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, _) = interrupt_fixture();
+    let paired = add_chat(&mut source, impact::Disposition::Resumes, true);
+    let confirmed = source.preview.clone();
+    let session = source
+        .preview
+        .daemon
+        .as_mut()
+        .unwrap()
+        .sessions
+        .iter_mut()
+        .find(|item| item.id == paired)
+        .unwrap();
+    session.disposition = impact::Disposition::WaitsForIdle;
+    session.reason = impact::SessionCause::TerminalInputSettling;
+    source.terminal_input_read_after = Some(3);
+
+    quiesce_source(path, &mut job(path), &confirmed, false, &mut source).unwrap();
+    let events = source.events.lock().unwrap();
+    let position = |prefix: &str| {
+        events
+            .iter()
+            .position(|event| event.starts_with(prefix))
+            .unwrap()
+    };
+    assert!(
+        position("terminal input read") < position("Interrupt acknowledged"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn paired_input_arriving_during_interruption_settles_before_prepare() {
+    for windows_drained in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let (mut source, _) = interrupt_fixture();
+        source.windows_drained = windows_drained;
+        source.paired_input_during_interrupt = true;
+        source.terminal_input_read_after = Some(3);
+        let confirmed = source.preview.clone();
+
+        quiesce_source(path, &mut job(path), &confirmed, false, &mut source).unwrap();
+        assert!(source.preview.daemon.as_ref().unwrap().ready());
+        let events = source.events.lock().unwrap();
+        let position = |prefix: &str| {
+            events
+                .iter()
+                .position(|event| event.starts_with(prefix))
+                .unwrap()
+        };
+        assert!(position("provider interruption confirmed") < position("terminal input read"));
+        assert!(position("terminal input read") < position("PrepareConfirmedUpgrade accepted"));
+    }
 }
 
 /// A provider that starts a turn of its own after its interruption, as the

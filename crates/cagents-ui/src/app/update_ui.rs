@@ -445,15 +445,14 @@ fn held_turns(
 fn policy_choice(
     daemon: &crate::update::impact::DaemonImpact,
 ) -> Option<(&'static str, crate::update::impact::Policy)> {
-    use crate::update::impact::{Disposition, Policy};
+    use crate::update::impact::{Disposition, Policy, WaitReason};
     daemon
         .sessions
         .iter()
         .any(|session| {
-            matches!(
-                session.disposition,
-                Disposition::WaitsForIdle | Disposition::Interrupted
-            )
+            session.disposition == Disposition::Interrupted
+                || (session.disposition == Disposition::WaitsForIdle
+                    && session.wait_reason() != Some(WaitReason::TerminalInput))
         })
         .then(|| {
             if daemon.policy == Policy::WhenIdle {
@@ -929,10 +928,11 @@ impl Cagents {
         session: &crate::update::impact::SessionImpact,
         choosing_when: bool,
     ) -> Element<'a, Message> {
-        use crate::update::impact::{Disposition, SessionKind};
+        use crate::update::impact::{Disposition, SessionKind, WaitReason};
         let working = choosing_when
             && session.kind == SessionKind::NativeChat
-            && session.disposition == Disposition::WaitsForIdle;
+            && session.disposition == Disposition::WaitsForIdle
+            && session.wait_reason() != Some(WaitReason::TerminalInput);
         let review = preview.session_review(session);
         let mut header = vec![
             widget::selectable_text(review.title)
@@ -3017,6 +3017,18 @@ pub(in crate::app) mod tests {
                 Some(confirmation.nonce.clone())
             );
         }
+    }
+
+    #[test]
+    fn paired_terminal_input_offers_no_interruption_choice() {
+        use crate::update::impact::{Disposition, SessionCause};
+
+        let mut chat = session("Code review", Disposition::WaitsForIdle);
+        chat.reason = SessionCause::TerminalInputSettling;
+        let confirmation = daemon_preview(vec![chat]);
+        assert!(initial_interruptions(&confirmation).is_none());
+        assert!(interruptions_available(&confirmation).is_none());
+        assert!(policy_choice(confirmation.preview.daemon.as_ref().unwrap()).is_none());
     }
 
     #[test]

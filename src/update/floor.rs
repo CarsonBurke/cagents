@@ -1175,7 +1175,7 @@ fn quiesce_inner(
         // Interrupted is a consented outcome, not a provider receipt. Old sources
         // prepare their checkpoint before attempting interruption during shutdown;
         // settle it while they can still serve, before crossing that boundary.
-        preview = settle_interrupts(state, job, preview, source, INTERRUPT_SETTLE)?;
+        preview = settle_interrupts(state, job, preview, terminal, source, INTERRUPT_SETTLE)?;
     }
     let mut daemon = preview
         .daemon
@@ -1288,7 +1288,7 @@ fn quiesce_inner(
         }
         let latest = if interrupts_after_stop_consent {
             interrupts_after_stop_consent = false;
-            after_stop_consent(state, job, latest, service, source)?
+            after_stop_consent(state, job, latest, terminal, service, source)?
         } else {
             latest
         };
@@ -1490,13 +1490,14 @@ fn after_stop_consent(
     state: &Path,
     job: &mut UpdateJob,
     latest: impact::Preview,
+    terminal: bool,
     service: bool,
     source: &mut impl FloorSource,
 ) -> Result<impact::Preview, UpdateError> {
     let latest = if service {
         latest
     } else {
-        settle_interrupts(state, job, latest, source, INTERRUPT_SETTLE)?
+        settle_interrupts(state, job, latest, terminal, source, INTERRUPT_SETTLE)?
     };
     let daemon = latest
         .daemon
@@ -1588,7 +1589,7 @@ fn settle_before_window_close(
                 if late.len() == 1 { "it is" } else { "they are" },
             )));
         }
-        settled = settle_interrupts(state, job, interrupting, source, INTERRUPT_SETTLE)?;
+        settled = settle_interrupts(state, job, interrupting, terminal, source, INTERRUPT_SETTLE)?;
         set_phase(
             state,
             job,
@@ -1642,6 +1643,7 @@ fn settle_interrupts(
     state: &Path,
     job: &mut UpdateJob,
     preview: impact::Preview,
+    terminal: bool,
     source: &mut impl FloorSource,
     timeout: Duration,
 ) -> Result<impact::Preview, UpdateError> {
@@ -1773,7 +1775,8 @@ fn settle_interrupts(
                         && let Some(now) = observed.sessions.iter().find(|now| {
                             now.id == item.id
                                 && now.kind == item.kind
-                                && now.disposition == impact::Disposition::Resumes
+                                && (now.disposition == impact::Disposition::Resumes
+                                    || now.settles_terminal_input())
                         })
                     {
                         item.title.clone_from(&now.title);
@@ -1789,12 +1792,22 @@ fn settle_interrupts(
                         || daemon.sessions.iter().any(|item| {
                             interrupted.contains_key(&item.id)
                                 && item.disposition != impact::Disposition::Resumes
+                                && !item.settles_terminal_input()
                         })
                 })
             {
                 return Err(invalid(
                     "Conversations changed while stopping their turns; review the update again. The source daemon is still running.",
                 ));
+            }
+            if current
+                .daemon
+                .as_ref()
+                .is_some_and(impact::DaemonImpact::settling_terminal_input)
+            {
+                return confirmation::wait_input_settled(state, job, terminal, current, |policy| {
+                    source.observe_policy(policy)
+                });
             }
             return Ok(current);
         }

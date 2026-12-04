@@ -3427,12 +3427,7 @@ fn prepare_upgrade_with_carry_policy(
         // A durable native holder also keeps its paired terminal alive. Its
         // exact environment remains only in the two holders' private memory.
         let carries = |id: &TerminalId, record: &TerminalRecord| {
-            (state
-                .chats
-                .get(id)
-                .is_some_and(|chat| chat.handle.native_continuity().retains_provider())
-                || (!state.chats.contains_key(id) && record.execution_environment.is_none()))
-                && holders.is_some()
+            holders.is_some() && state.terminal_keeps_running(id, record)
         };
         let carried = state
             .terminals
@@ -3580,10 +3575,7 @@ fn prepare_upgrade_with_carry_policy(
         // Input still reaching a terminal's program, or a reply to a query it
         // just made, settles in moments or once it reads. The terminal resumed
         // and every earlier cut rolls back as `prepared_input` drops, so busy
-        // asks the update to try again. That holds for a conversation's own
-        // terminal too, although the review shows only a standalone
-        // terminal's input: refusing would end the update after it
-        // interrupted every turn, over input that is about to settle.
+        // asks the update to try again if input arrived since the review.
         prepared_input
             .push(PreparedTerminalInput::prepare(handle).map_err(terminal_preparation_refusal)?);
     }

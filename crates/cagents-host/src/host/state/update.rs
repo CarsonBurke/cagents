@@ -84,13 +84,12 @@ pub(in crate::host) fn inspect_fenced(
             state
                 .terminals
                 .iter()
-                // The terminals an update carries itself: a conversation's
-                // terminal moves with it, and one with its own execution
-                // environment is ended.
+                // Input has to reach both terminals the update carries and
+                // a conversation's terminal that it checkpoints and restarts.
                 .filter(|(id, record)| {
                     !record.handle.is_completed()
-                        && !state.chats.contains_key(id)
-                        && record.execution_environment.is_none()
+                        && (record.execution_environment.is_none()
+                            || state.terminal_update_chat(id).is_some())
                 })
                 .map(|(&id, record)| (id, record.handle.clone()))
                 .collect::<Vec<_>>(),
@@ -111,19 +110,6 @@ pub(in crate::host) fn inspect_fenced(
                 .collect::<Vec<_>>(),
         )
     };
-    // What preparing will find in them, read without stopping their
-    // processes: preparing freezes them, which a review must not.
-    let previews = paired
-        .into_iter()
-        .filter_map(|(id, handle)| match handle.preview_upgrade() {
-            Ok(preview) => Some((id, preview)),
-            // Preparing looks again and refuses what it cannot checkpoint.
-            Err(error) => {
-                tracing::debug!(terminal = %id, %error, "update review could not inspect a conversation's terminal");
-                None
-            }
-        })
-        .collect::<BTreeMap<_, _>>();
     // Preparing, under exclusive control, one look is enough: no client can
     // send input meanwhile, and the cut itself answers busy for what a
     // program's own query leaves pending. Waiting would hold every client.
@@ -135,6 +121,20 @@ pub(in crate::host) fn inspect_fenced(
             INPUT_SETTLING_PATIENCE
         },
     );
+    // Read the processes without freezing them. Once a terminal's pending
+    // input reaches its program, the next review checks what it will restart.
+    let previews = paired
+        .into_iter()
+        .filter(|(id, _)| !settling.contains(id))
+        .filter_map(|(id, handle)| match handle.preview_upgrade() {
+            Ok(preview) => Some((id, preview)),
+            // Preparing looks again and refuses what it cannot checkpoint.
+            Err(error) => {
+                tracing::debug!(terminal = %id, %error, "update review could not inspect a conversation's terminal");
+                None
+            }
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut blockers = cleanup_failures;
     // Agents whose only outstanding work is a delivery in flight to their own
     // conversation. Runs still queued unsent are carried and hold nothing.
@@ -397,6 +397,21 @@ fn mark_ready_queue(item: &mut SessionImpact) {
 }
 
 impl HostState {
+    /// A history reader can share an ID with a live terminal without owning
+    /// its processes. A pending return still owns the handoff.
+    fn terminal_update_chat(&self, id: &TerminalId) -> Option<&super::super::chat::Record> {
+        self.chats
+            .get(id)
+            .filter(|chat| chat.handle.owns_work() || chat.returning_terminal)
+    }
+
+    pub(super) fn terminal_keeps_running(&self, id: &TerminalId, record: &TerminalRecord) -> bool {
+        match self.terminal_update_chat(id) {
+            Some(chat) => chat.handle.native_continuity().retains_provider(),
+            None => record.execution_environment.is_none(),
+        }
+    }
+
     /// Whether preparing a preserving update releases this conversation's
     /// Codex app-server from its native holder to keep its detached work
     /// running, which only a holder that observed that exact server can do.
@@ -570,10 +585,9 @@ impl HostState {
     /// would not deliver it. Runs still queued unsent are not named: they
     /// follow their agent through the restart. `settling` names terminals
     /// whose input has yet to reach their programs: the update waits for
-    /// each one it carries, under either policy, rather than refuse to
-    /// checkpoint it once confirmed. `paired` is what the terminals sharing
-    /// an id with a conversation the update restarts were last seen running,
-    /// which the update ends and restarts with it.
+    /// each one it carries or checkpoints, under either policy. `paired` is
+    /// what the terminals sharing an ID with a conversation were last seen
+    /// running, when the update needs to restart them with that conversation.
     pub(in crate::host) fn upgrade_impact_with_agent_work(
         &mut self,
         policy: Policy,
@@ -618,7 +632,7 @@ impl HostState {
                 .push("Finish saving the pending return to terminal.".into());
         }
         for (&id, record) in &self.terminals {
-            if record.handle.is_completed() || self.chats.contains_key(&id) {
+            if record.handle.is_completed() || self.terminal_update_chat(&id).is_some() {
                 continue;
             }
             let source = self.descriptor(0, id)?.session;
@@ -666,6 +680,7 @@ impl HostState {
         for (&id, record) in &self.chats {
             let provider_ended = self.provider_ended(id, record);
             if !(record.handle.owns_work()
+                || record.returning_terminal
                 || (provider_ended
                     && record.session.owns_codex_listener()
                     && record.handle.confirmed_session_id().is_some()))
@@ -769,6 +784,11 @@ impl HostState {
                 )
             } else if let Some(reason) = paired_refusal() {
                 (Disposition::Blocked, reason)
+            } else if settling.contains(&id) {
+                (
+                    Disposition::WaitsForIdle,
+                    SessionCause::TerminalInputSettling,
+                )
             } else if queued.contains(&id) {
                 (Disposition::WaitsForIdle, SessionCause::PendingDelivery)
             } else if durable {
