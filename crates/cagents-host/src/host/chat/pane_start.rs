@@ -1736,6 +1736,30 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn a_raw_start_cannot_overwrite_a_newer_choice_for_its_current_draft() {
+        let fixture = Fixture::new();
+        let source = &fixture.request.source;
+        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+        assert!(
+            writer
+                .lock()
+                .unwrap()
+                .bind_pane_chat_start(fixture.request.card, None, source)
+                .unwrap()
+        );
+        let chosen = with_account(source, "another-account");
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, source, &chosen)).unwrap();
+
+        assert_eq!(
+            validate_known_allocation(&fixture.host, source)
+                .unwrap_err()
+                .message,
+            REPLACED
+        );
+        assert!(validate_known_allocation(&fixture.host, &chosen).is_ok());
+    }
+
+    #[test]
     fn publishing_a_started_resume_preserves_its_history_after_a_leftover_preparation() {
         let fixture = Fixture::new();
         let stopped = stopped_omp_pane(&fixture);

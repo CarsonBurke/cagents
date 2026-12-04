@@ -217,7 +217,7 @@ impl Registry {
             false
         } else if let Some(binding) = binding {
             if binding.current == allocation {
-                binding.still_presented(&tx)?
+                binding.still_presented(&tx, Some(session))?
             } else {
                 binding.admit_fresh(&tx, session, live)?
             }
@@ -250,7 +250,7 @@ impl Registry {
             Some(false) => {
                 let presented = match allocation_binding(&tx, allocation)? {
                     Some(binding) if binding.current == allocation => {
-                        binding.still_presented(&tx)?
+                        binding.still_presented(&tx, None)?
                     }
                     _ => false,
                 };
@@ -485,13 +485,19 @@ impl AllocationBinding {
         Ok(true)
     }
 
-    fn still_presented(self, db: &Connection) -> Result<bool, String> {
+    fn still_presented(self, db: &Connection, requested: Option<&Session>) -> Result<bool, String> {
         let shown = match views::store::saved_pane(db, self.pane)?.map(|pane| pane.kind) {
             // Local panes have no shared placement. A retired shared pane does.
             None => return Ok(!views::store::is_retired(db, self.pane)?),
             Some(CardKind::Chat(chat))
                 if chat.id == self.current || is_saved_resume_source(&chat) =>
             {
+                if chat.id == self.current
+                    && chat.is_unstarted()
+                    && requested.is_some_and(|session| session.is_unstarted() && *session != chat)
+                {
+                    return Ok(false);
+                }
                 chat.id
             }
             Some(CardKind::Terminal(terminal)) => terminal.id,
@@ -603,7 +609,7 @@ impl ResumePane {
             // source still shows. A draft with that same ID does not count.
             binding.current == source.id
                 && views::store::chat_pane(db, source.id)?.is_none()
-                && binding.still_presented(db)?
+                && binding.still_presented(db, None)?
         };
         Ok(presented.then_some(Self {
             pane: binding.pane,
