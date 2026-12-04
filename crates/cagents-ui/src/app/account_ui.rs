@@ -2373,13 +2373,13 @@ fn account_gauge(
                 );
                 let row = TipRow::new(label, group.count.to_string());
                 let expiry = account::resets::inventory_expiry(&group, now_seconds);
-                match group.availability.qualifier() {
+                match group.availability.qualifier(now_seconds) {
                     None => row.detail_maybe(expiry),
                     Some(qualifier) => {
-                        let detail = expiry.map_or_else(
-                            || qualifier.to_owned(),
-                            |expiry| format!("{qualifier} · {expiry}"),
-                        );
+                        let detail = match expiry {
+                            Some(expiry) => format!("{qualifier} · {expiry}"),
+                            None => qualifier.into_owned(),
+                        };
                         row.detail(detail).secondary()
                     }
                 }
@@ -9002,6 +9002,7 @@ mod tests {
             expires_at: None,
             usable: true,
             unused_limit_hold: None,
+            restriction: None,
             claude_usage: None,
         }];
         let gauge =
@@ -9038,6 +9039,7 @@ mod tests {
             expires_at: Some(now + 7200),
             usable: false,
             unused_limit_hold: None,
+            restriction: Some(account::resets::ResetRestriction::Paused),
             claude_usage: None,
         };
         let held = account::resets::UsageReset {
@@ -9046,6 +9048,7 @@ mod tests {
             available_count: 2,
             expires_at: None,
             unused_limit_hold: Some(account::resets::UnusedLimitHold::Held),
+            restriction: None,
             ..paused.clone()
         };
         usage.resets = vec![paused, held];
@@ -9054,7 +9057,7 @@ mod tests {
         let text = gauge.text();
         assert!(
             text.lines()
-                .any(|line| line.starts_with("Weekly reset: 1, not usable now · expires ")),
+                .any(|line| line.starts_with("Weekly reset: 1, paused by Claude · expires ")),
             "{text}"
         );
         assert!(

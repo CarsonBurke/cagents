@@ -414,24 +414,41 @@ def server(root):
 
 def configure(root, provider, mode):
     if provider not in ("claude", "codex") or mode not in (
-            "success", "error", "disconnect", "unconfirmed", "depleted", "limited", "fable-unused"):
+            "success", "error", "disconnect", "unconfirmed", "depleted", "limited",
+            "fable-unused", "availability"):
         raise ValueError("unknown reset fixture provider or mode")
-    if mode in ("unconfirmed", "fable-unused") and provider != "claude":
+    if mode in ("unconfirmed", "fable-unused", "availability") and provider != "claude":
         raise ValueError(f"{mode} is a Claude-only mode")
     root = private_directory(root)
     marker = root / ".cagents-reset-fixture"
     if not marker.is_file() or marker.is_symlink():
         raise ValueError("reset mode requires the private fixture marker")
     with state_file(root / "home" / ("." + provider)) as state:
-        state["mode"] = "success" if mode in ("depleted", "limited", "fable-unused") else mode
-        if mode == "fable-unused":
+        state["mode"] = "success" if mode in (
+            "depleted", "limited", "fable-unused", "availability") else mode
+        if mode in ("fable-unused", "availability"):
             # Fable unused: its reset has nothing to refill and is held.
             limits = state["usage"]["rate_limits"]
             for model in limits["model_scoped"]:
                 if model["display_name"] == "Fable":
                     model["utilization"] = 0
-            limits["cedar_ember"]["at_limit"] = False
-            limits["cedar_ember"]["exhausted"] = []
+            program = limits["cedar_ember"]
+            program["at_limit"] = False
+            program["exhausted"] = []
+            if mode == "availability":
+                fable = ["seven_day_overage_included"]
+                extra = [
+                    dict(grant("fixture-paused", fable, 1), paused=True, usable_now=False),
+                    dict(grant("fixture-future", fable, 1),
+                         starts_at=RESET_AT, usable_now=False),
+                    dict(grant("fixture-limit", fable, 1),
+                         use_requires_limit=True, usable_now=False),
+                    dict(grant("fixture-declined", fable, 1), usable_now=False),
+                    grant("fixture-unknown", ["unknown_fixture_window"], 1),
+                ]
+                extra_ids = {item["id"] for item in extra}
+                program["grants"] = [item for item in program["grants"]
+                                     if item["id"] not in extra_ids] + extra
             return
         if mode not in ("depleted", "limited"):
             return
