@@ -34,7 +34,7 @@ const STALE_COMPOSER: &str = "The composer has changed. Check your draft and try
 const FIRST_MESSAGE_PENDING: &str =
     "Your first message is still being sent. Send this one after it.";
 const STARTING_REFUSAL: &str =
-    "This conversation is still starting. Try sending in a moment; your message is kept.";
+    "This conversation is still starting. Your message is kept. Try sending in a moment.";
 
 /// A value the whole application shares, such as an admission queue. Each
 /// libtest thread is its own application, so a concurrent test can neither

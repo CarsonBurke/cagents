@@ -79,8 +79,8 @@ mod writer {
     };
     use std::thread::{self, JoinHandle};
 
-    use super::super::{self as diagnostics, Event, Product, Recorder};
     use super::{ChatSendRefusal, DIRECTORY};
+    use crate::diagnostics::{self, Event, Product, Recorder};
     use crate::model::CardId;
 
     static PENDING: OnceLock<SyncSender<Option<Event>>> = OnceLock::new();
