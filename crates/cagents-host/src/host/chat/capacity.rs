@@ -166,7 +166,7 @@ fn owes_nothing(
         .session_lineage(id)
         .map_err(owed)?
         .unwrap_or(crate::agent_execution::Lineage(id));
-    if waiting.contains(&lineage) {
+    if waiting.contains(&lineage) || registry.exact_feedback_waits(lineage, id).map_err(owed)? {
         return Err(());
     }
     let Some(agent) = registry.agent_for_session(id).map_err(owed)? else {

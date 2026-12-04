@@ -601,6 +601,26 @@ impl Registry {
             .collect()
     }
 
+    /// Protect a live author with feedback waiting, without reserving
+    /// capacity for other sessions of its lineage.
+    pub(crate) fn exact_feedback_waits(
+        &self,
+        lineage: Lineage,
+        session: TerminalId,
+    ) -> Result<bool, String> {
+        self.db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM messages
+                 WHERE state = 'pending' AND recipient_lineage = ?1 AND exact_recipient = ?2)",
+            )
+            .and_then(|mut query| {
+                query.query_row(params![lineage.to_string(), session.to_string()], |row| {
+                    row.get(0)
+                })
+            })
+            .map_err(|error| error.to_string())
+    }
+
     /// Admit newly eligible pending arrivals under the caller's existing
     /// registry lock. A reply read during its hold is never admitted later.
     /// Newer ordinary arrival heads cover older held replies on release.
@@ -1209,6 +1229,8 @@ mod tests {
                 .ids
                 .is_empty()
         );
+        assert!(store.exact_feedback_waits(lineage, exact).unwrap());
+        assert!(!store.exact_feedback_waits(lineage, successor).unwrap());
         assert!(
             store
                 .acknowledge_messages(
