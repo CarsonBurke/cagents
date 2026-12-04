@@ -4669,6 +4669,19 @@ mod tests {
     #[cfg(feature = "ui")]
     #[test]
     fn component_states_that_lean_toward_the_ink_are_kept() {
+        use cosmic::cosmic_theme::palette::Srgba;
+        // The theme comes back through its serialized form, whose hex
+        // colors round each channel to a 255th.
+        let same = |a: Srgba, b: Srgba| {
+            [
+                (a.red, b.red),
+                (a.green, b.green),
+                (a.blue, b.blue),
+                (a.alpha, b.alpha),
+            ]
+            .iter()
+            .all(|(a, b)| (a - b).abs() <= 0.5 / 255.0 + f32::EPSILON)
+        };
         let dark = cosmic::cosmic_theme::Theme::dark_default();
         let kept = component_states_toward_ink(dark.clone());
         for (before, after) in [
@@ -4676,9 +4689,19 @@ mod tests {
             (dark.primary(false), kept.primary(false)),
         ] {
             let (before, after) = (&before.component, &after.component);
-            assert_eq!(after.hover, before.hover);
-            assert_eq!(after.pressed, before.pressed);
-            assert_ne!(after.selected, after.hover);
+            assert!(
+                same(after.hover, before.hover),
+                "{:?} -> {:?}",
+                before.hover,
+                after.hover
+            );
+            assert!(
+                same(after.pressed, before.pressed),
+                "{:?} -> {:?}",
+                before.pressed,
+                after.pressed
+            );
+            assert!(!same(after.selected, after.hover));
         }
     }
 
@@ -4692,10 +4715,24 @@ mod tests {
                         to: cosmic::cosmic_theme::palette::Srgba| {
             (to.red - from.red).abs() + (to.green - from.green).abs() + (to.blue - from.blue).abs()
         };
-        for theme in [
-            cosmic::cosmic_theme::Theme::dark_default(),
-            cosmic::cosmic_theme::Theme::light_default(),
-        ] {
+        use cosmic::cosmic_theme::Theme;
+        let desktop = [
+            ("COSMIC dark", Theme::dark_default()),
+            ("COSMIC light", Theme::light_default()),
+            (
+                "COSMIC high-contrast dark",
+                Theme::high_contrast_dark_default(),
+            ),
+            (
+                "COSMIC high-contrast light",
+                Theme::high_contrast_light_default(),
+            ),
+        ];
+        let system = cosmic::Theme::dark();
+        let app = AppTheme::ALL
+            .into_iter()
+            .map(|theme| (theme.label(), theme.resolve(&system).cosmic().clone()));
+        for (name, theme) in desktop.into_iter().chain(app) {
             let theme = component_states_toward_ink(theme);
             for container in [theme.background(false), theme.primary(false)] {
                 let component = &container.component;
@@ -4705,7 +4742,7 @@ mod tests {
                 );
                 assert!(
                     hovered > 0.0 && selected > hovered * 1.5,
-                    "hovered {hovered}, selected {selected}"
+                    "{name}: hovered {hovered}, selected {selected}"
                 );
             }
         }

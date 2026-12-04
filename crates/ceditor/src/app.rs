@@ -5891,14 +5891,14 @@ impl Editor {
         let navigation =
             widget::column::with_children(SettingsCategory::ALL.into_iter().map(|category| {
                 widget::button::custom(design::body(category.label()))
-                        .class(cagents_ui_kit::sidebar::sidebar_button_style(
-                            category == self.settings_category,
-                        ))
-                        .selected(category == self.settings_category)
-                        .on_press(Message::SelectSettingsCategory(category))
-                        .height(design::ROW_HEIGHT)
-                        .width(Length::Fill)
-                        .into()
+                    .class(cagents_ui_kit::sidebar::sidebar_button_style(
+                        category == self.settings_category,
+                    ))
+                    .selected(category == self.settings_category)
+                    .on_press(Message::SelectSettingsCategory(category))
+                    .height(design::ROW_HEIGHT)
+                    .width(Length::Fill)
+                    .into()
             }))
             .spacing(design::GRID_UNIT)
             .padding([2.0 * design::GRID_UNIT, design::GRID_UNIT])
