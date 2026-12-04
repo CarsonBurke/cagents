@@ -11730,13 +11730,62 @@ fn queue_replaces_steer_during_the_same_pending_paste() {
     assert_eq!(chat_runtime(&app, card).followups.len(), 1);
 }
 
+pub(super) fn assert_send_refusal(
+    target: Target,
+    reason: SendRefusal,
+    draft: &str,
+    attempt: impl FnOnce(),
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("send.log");
+    let log = std::fs::File::create(&path).unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || log.try_clone().unwrap())
+        .finish();
+    crate::test_tracing::with_thread_subscriber(subscriber, attempt);
+    let log = std::fs::read_to_string(path).unwrap();
+    let refusals: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("cagents::chat::send:"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{log}");
+    let refusal = refusals[0];
+    assert!(refusal.contains(&format!("reason={reason:?}")), "{refusal}");
+    assert!(
+        refusal.contains(&format!("card={}", target.card)),
+        "{refusal}"
+    );
+    assert!(
+        refusal.contains(&format!("generation={}", target.generation)),
+        "{refusal}"
+    );
+    assert!(!refusal.contains(draft), "{refusal}");
+}
+
 #[test]
 fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
     let _admission = attachment_draft::test_admission();
     let (mut app, card, target) = live_app(Some("thread"));
     write(&mut app, card, "wait until the paste arrives");
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    let paste = app.chat_runtime_mut(target).unwrap().begin_text_paste();
+    drop(app.update(Message::ChatUi(Action::Paste(target))));
+    let clipboard = attachment_inserts::Work::from_pending(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .pending_clipboard()
+            .unwrap(),
+    );
+    drop(app.update(Message::ChatUi(Action::PastedImage(clipboard, None))));
+    let paste = attachment_inserts::Work::from_pending(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .pending_text()
+            .unwrap(),
+    );
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     assert!(
         chat_runtime(&app, card)
@@ -11750,10 +11799,17 @@ fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
         snapshot.turn_generation += 1;
     });
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
-    drop(app.update(Message::ChatUi(Action::PastedText(
-        paste,
-        Some(" until it does".into()),
-    ))));
+    assert_send_refusal(
+        target,
+        SendRefusal::TurnChanged,
+        "wait until the paste arrives",
+        || {
+            drop(app.update(Message::ChatUi(Action::PastedText(
+                paste,
+                Some(" until it does".into()),
+            ))));
+        },
+    );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.turn_under_way());
     assert!(runtime.commands.is_idle());
@@ -11768,6 +11824,29 @@ fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+}
+
+#[test]
+fn idle_send_after_a_turn_starts_explains_why_it_cannot_send() {
+    let (mut app, card, target) = live_app(Some("thread"));
+    let draft = "Keep this message for later";
+    write(&mut app, card, draft);
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    republish(&handle, |snapshot| snapshot.busy = true);
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    assert_send_refusal(target, SendRefusal::ModeUnavailable, draft, || {
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    });
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim_end(), draft);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.followups.is_empty());
+    assert!(
+        runtime
+            .composer_note()
+            .unwrap()
+            .contains("A turn has started")
+    );
 }
 
 #[test]

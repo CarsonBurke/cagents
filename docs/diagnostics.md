@@ -60,6 +60,14 @@ are historical, because the subject may have saved since. A reader older than
 this event cannot parse these records and reports that product's evidence as
 unreadable rather than guessing.
 
+When the chat composer refuses Send or Enter, a `chat_send_refused` record
+identifies the pane, its composer generation, and the reason. The human report
+shows the most recent refusal. These records contain no draft text, attachment
+paths, or account names. The window queues them for a writer that keeps a
+separate bounded log under `diagnostics/chat-send`. JSON reports return its
+recent records in `chat_send_records`. Disk writes stay off the UI thread, and
+gaps in the chat log leave lifecycle and update evidence intact.
+
 JSON reports contain up to 256 redacted recent records per product and a
 `last_observed` summary for the most recently recorded run. Versions, protocol,
 and health are **last observed**, not live sibling executable or process checks.

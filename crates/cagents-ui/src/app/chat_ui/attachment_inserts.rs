@@ -647,6 +647,7 @@ impl Cagents {
                 {
                     let refusal = self.decline_send(
                         target,
+                        SendRefusal::ConversationUnavailable,
                         "The conversation cannot accept messages right now. Your draft is kept. Send it again when the conversation is available.",
                     );
                     return Task::batch([settled, refusal]);
@@ -671,6 +672,7 @@ impl Cagents {
                 if turn_changed {
                     let refusal = self.decline_send(
                         target,
+                        SendRefusal::TurnChanged,
                         "The turn changed while the attachment loaded. Your draft is kept. Send it again.",
                     );
                     return Task::batch([settled, refusal]);
