@@ -632,6 +632,31 @@ pub struct ResetActor {
     pub session: Option<crate::model::TerminalId>,
 }
 
+/// The provider's known result for a locally recorded reset attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResetAttemptResult {
+    /// The attempt predates result recording.
+    #[default]
+    Unknown,
+    Unconfirmed,
+    Confirmed,
+    NotSpent,
+}
+
+/// Display-safe reset activity for one account and its observed login.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResetActivity {
+    /// When the attempt was recorded locally, in Unix milliseconds.
+    pub submitted_at: Option<u64>,
+    pub actor: Option<ResetActor>,
+    /// Empty when the attempt predates scope recording.
+    pub scopes: Vec<ResetScope>,
+    pub result: ResetAttemptResult,
+    /// This attempt can be checked again only with its original key.
+    pub retry_with_same_key: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsumeRequest {
     pub account: AccountId,

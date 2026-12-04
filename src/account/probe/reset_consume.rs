@@ -1,7 +1,15 @@
 //! Explicit, account-bound reset attempts. No path here retries a consume.
-use super::super::resets::{ConsumeOutcome, ConsumeStatus, ResetActor, may_act_for};
+use super::super::{
+    AccountId,
+    resets::{
+        ConsumeOutcome, ConsumeStatus, ResetActivity, ResetActor, ResetAttemptResult, may_act_for,
+    },
+};
 use super::*;
 use sha2::{Digest, Sha256};
+
+mod audit;
+pub use audit::reset_activity;
 
 pub async fn consume(
     account: Account,
@@ -26,9 +34,9 @@ pub async fn consume(
     else {
         return ConsumeOutcome::unavailable("Refresh this account before confirming a reset");
     };
-    let binding = binding(&account, &reset_id, &idempotency_key, &expected, actor);
+    let mut binding = binding(&account, &reset_id, &idempotency_key, &expected, actor);
     let prior = match read_attempt(&binding) {
-        Ok(prior) => prior,
+        Ok(prior) => prior.is_some(),
         Err(message) => return ConsumeOutcome::unavailable(message),
     };
     let search = search_path().await;
@@ -57,16 +65,16 @@ pub async fn consume(
         prior
     } else {
         match read_attempt(&binding) {
-            Ok(prior) => prior,
+            Ok(prior) => prior.is_some(),
             Err(message) => return ConsumeOutcome::unavailable(message),
         }
     };
-    let before = match run(account.clone(), cache.clone(), true).await {
+    let (observed_login, before) = match run(account.clone(), cache.clone(), true).await {
         Outcome::Answered {
             identity: Some(identity),
             snapshot,
             ..
-        } if may_act_for(Some(&identity), Some(&expected)) => *snapshot,
+        } if may_act_for(Some(&identity), Some(&expected)) => (identity, *snapshot),
         Outcome::Answered { .. } => {
             return unsent(
                 prior,
@@ -89,12 +97,12 @@ pub async fn consume(
             snapshot: Some(before),
         };
     }
-    if !prior
-        && !before
-            .resets
-            .iter()
-            .any(|reset| reset.id == reset_id && reset.is_available((now_ms() / 1000) as i64))
-    {
+    let now = (now_ms() / 1000) as i64;
+    let reset = before
+        .resets
+        .iter()
+        .find(|reset| reset.id == reset_id && (prior || reset.is_available(now)));
+    if !prior && reset.is_none() {
         return ConsumeOutcome {
             status: ConsumeStatus::NoCredit,
             message: Some("This reset is no longer available; usage has been refreshed".into()),
@@ -122,8 +130,13 @@ pub async fn consume(
     } else {
         None
     };
-    let replay = match write_attempt(&binding) {
-        Ok(false) if reset_id == "juniper_tide" => {
+    let observed_digest = identity_digest(&observed_login);
+    binding.attempt.audit_identity = Some(observed_digest.clone());
+    binding.attempt.activity.submitted_at = Some(now_ms());
+    binding.attempt.activity.scopes = reset.map(|reset| reset.scopes.clone()).unwrap_or_default();
+    binding.attempt.activity.result = ResetAttemptResult::Unconfirmed;
+    let existing = match write_attempt(&binding) {
+        Ok(Some(_)) if reset_id == "juniper_tide" => {
             return ConsumeOutcome {
                 status: ConsumeStatus::Unconfirmed,
                 message: Some(
@@ -132,18 +145,36 @@ pub async fn consume(
                 snapshot: Some(before),
             };
         }
+        Ok(Some(previous))
+            if previous
+                .audit_identity
+                .as_ref()
+                .is_some_and(|login| *login != observed_digest) =>
+        {
+            return unsent(
+                true,
+                "This account's login changed; refresh and confirm again",
+                None,
+            );
+        }
         Err(message) => {
             return unsent(prior, message, Some(before));
         }
-        Ok(created) => !created,
+        Ok(existing) => existing,
     };
+    let replay = existing.is_some();
+    let original = existing.unwrap_or(binding.attempt);
     let submitted = tokio::time::timeout(TIMEOUT, async {
         match account.provider {
             Provider::Claude => claude
                 .unwrap()
                 .consume(&reset_id, &idempotency_key)
                 .await
-                .map(|body| claude_result(&body, replay)),
+                .map(|body| {
+                    let (status, detail) = claude_result(&body, replay);
+                    let repeat = body["result"].as_str() == Some("already_used");
+                    (status, detail, repeat)
+                }),
             Provider::Codex => codex_consume(
                 &account,
                 &program,
@@ -153,16 +184,27 @@ pub async fn consume(
                 &expected,
             )
             .await
-            .map(|status| (status, None)),
-            _ => Ok((ConsumeStatus::Unavailable, None)),
+            .map(|result| (result.status, None, result.already_redeemed)),
+            _ => Ok((ConsumeStatus::Unavailable, None, false)),
         }
     })
     .await;
-    let (status, detail) = match submitted {
+    let (status, detail, repeated_redemption) = match submitted {
         Ok(Ok(result)) => result,
-        _ => (ConsumeStatus::Unconfirmed, None),
+        _ => (ConsumeStatus::Unconfirmed, None, false),
     };
-    if let Some(actor) = actor {
+    let result = audit::observed_result(
+        original.activity.result,
+        status,
+        replay,
+        repeated_redemption,
+    );
+    if result != original.activity.result
+        && let Err(error) = audit::record_result(&binding.path, &original, result)
+    {
+        tracing::warn!(%error, "Could not save the usage reset result");
+    }
+    if let Some(actor) = original.activity.actor {
         tracing::info!(
             account = %account.id(),
             reset = %reset_id,
@@ -267,6 +309,12 @@ pub(super) fn claude_result(body: &Value, replay: bool) -> (ConsumeStatus, Optio
     (status, None)
 }
 
+#[derive(Debug)]
+pub(super) struct CodexRedemption {
+    pub(super) status: ConsumeStatus,
+    already_redeemed: bool,
+}
+
 pub(super) async fn codex_consume(
     account: &Account,
     program: &Path,
@@ -274,7 +322,7 @@ pub(super) async fn codex_consume(
     reset_id: &str,
     key: &str,
     expected: &Identity,
-) -> Result<ConsumeStatus, String> {
+) -> Result<CodexRedemption, String> {
     let mut session = Session::spawn_codex(account, program, search).await?;
     let result = async {
         session.send(&json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"cagents","version":env!("CARGO_PKG_VERSION")}}})).await?;
@@ -283,28 +331,36 @@ pub(super) async fn codex_consume(
         session.send(&json!({"id":2,"method":"account/read","params":{}})).await?;
         let identity = codex_response(&mut session, 2).await?.map_err(|_| "Codex could not read this login")?;
         let identity = super::super::codex::parse_account(&identity).map_err(|_| "Codex's login is unavailable")?;
-        if !may_act_for(Some(&identity), Some(expected)) { return Ok(ConsumeStatus::Unavailable); }
+        if !may_act_for(Some(&identity), Some(expected)) {
+            return Ok(CodexRedemption { status: ConsumeStatus::Unavailable, already_redeemed: false });
+        }
         let mut params = json!({"idempotencyKey":key});
         if reset_id != "codex/next" { params["creditId"] = reset_id.into(); }
         session.send(&json!({"id":3,"method":"account/rateLimitResetCredit/consume","params":params})).await?;
         let response = codex_response(&mut session, 3).await?.map_err(|_| "Codex could not confirm this reset")?;
-        Ok(match response["outcome"].as_str() {
+        let outcome = response["outcome"].as_str();
+        let status = match outcome {
             Some("reset" | "alreadyRedeemed") => ConsumeStatus::Reset,
             Some("nothingToReset") => ConsumeStatus::NotLimited,
             Some("noCredit") => ConsumeStatus::NoCredit,
             _ => ConsumeStatus::Unconfirmed,
-        })
+        };
+        Ok(CodexRedemption { status, already_redeemed: outcome == Some("alreadyRedeemed") })
     }.await;
     after_close(result, session.close()).await
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Attempt {
-    account: String,
+    account: AccountId,
     reset_id: String,
     identity: String,
+    // Idempotency preserves the caller's original expectation. Audit visibility
+    // uses the verified login, which may include an organization the caller omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    actor: Option<ResetActor>,
+    audit_identity: Option<String>,
+    #[serde(flatten)]
+    activity: ResetActivity,
 }
 struct Binding {
     path: PathBuf,
@@ -317,18 +373,38 @@ fn binding(
     expected: &Identity,
     actor: Option<ResetActor>,
 ) -> Binding {
-    let identity = format!(
+    let identity = identity_digest(expected);
+    let key = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let directory =
+        crate::instance::project_dirs().map(|dirs| dirs.data_local_dir().join("reset-attempts"));
+    Binding {
+        path: directory.unwrap_or_default().join(format!("{key}.json")),
+        attempt: Attempt {
+            account: account.id(),
+            reset_id: reset_id.into(),
+            identity,
+            audit_identity: None,
+            activity: ResetActivity {
+                actor,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+fn identity_digest(identity: &Identity) -> String {
+    format!(
         "{:x}",
         Sha256::digest(
             format!(
                 "{}\n{}",
-                expected
+                identity
                     .email
                     .as_deref()
                     .unwrap_or_default()
                     .trim()
                     .to_lowercase(),
-                expected
+                identity
                     .organization
                     .as_deref()
                     .unwrap_or_default()
@@ -337,46 +413,21 @@ fn binding(
             )
             .as_bytes()
         )
-    );
-    let key = format!("{:x}", Sha256::digest(key.as_bytes()));
-    let directory =
-        crate::instance::project_dirs().map(|dirs| dirs.data_local_dir().join("reset-attempts"));
-    Binding {
-        path: directory.unwrap_or_default().join(format!("{key}.json")),
-        attempt: Attempt {
-            account: account.id().to_string(),
-            reset_id: reset_id.into(),
-            identity,
-            actor,
-        },
-    }
+    )
 }
-fn read_attempt(binding: &Binding) -> Result<bool, String> {
-    match crate::secure_file::open_existing_private_file_readonly(&binding.path) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::Read::take(file, 4097), &mut bytes)
-                .map_err(|_| "The previous reset attempt could not be read")?;
-            if bytes.len() > 4096 {
-                return Err("The previous reset attempt is too large".into());
-            }
-            let previous: Attempt = serde_json::from_slice(&bytes)
-                .map_err(|_| "The previous reset attempt cannot be verified")?;
-            // A person can resolve an agent's unconfirmed attempt using its
-            // exact key. Keep the original submitter on disk across recovery.
-            if previous.account != binding.attempt.account
-                || previous.reset_id != binding.attempt.reset_id
-                || previous.identity != binding.attempt.identity
-            {
-                return Err("This idempotency key belongs to another reset or login".into());
-            }
-            Ok(true)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err("The previous reset attempt cannot be read".into()),
+fn read_attempt(binding: &Binding) -> Result<Option<Attempt>, String> {
+    let previous = audit::read_record(&binding.path)
+        .map_err(|_| "The previous reset attempt cannot be read")?;
+    if previous.as_ref().is_some_and(|previous| {
+        previous.account != binding.attempt.account
+            || previous.reset_id != binding.attempt.reset_id
+            || previous.identity != binding.attempt.identity
+    }) {
+        return Err("This idempotency key belongs to another reset or login".into());
     }
+    Ok(previous)
 }
-fn write_attempt(binding: &Binding) -> Result<bool, String> {
+fn write_attempt(binding: &Binding) -> Result<Option<Attempt>, String> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let parent = binding
         .path
@@ -385,6 +436,8 @@ fn write_attempt(binding: &Binding) -> Result<bool, String> {
         .ok_or("Reset attempt storage is unavailable")?;
     crate::secure_file::prepare_private_directory(parent)
         .map_err(|_| "Reset attempt storage could not be created")?;
+    let bytes =
+        audit::encode(&binding.attempt).map_err(|_| "The reset attempt could not be encoded")?;
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -394,19 +447,19 @@ fn write_attempt(binding: &Binding) -> Result<bool, String> {
     {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return read_attempt(binding).map(|_| false);
+            let previous = read_attempt(binding)?
+                .ok_or("The previous reset attempt disappeared before it could be verified")?;
+            return Ok(Some(previous));
         }
         Err(_) => return Err("The reset attempt could not be recorded".into()),
     };
-    let bytes = serde_json::to_vec(&binding.attempt)
-        .map_err(|_| "The reset attempt could not be encoded")?;
     file.write_all(&bytes)
         .and_then(|_| file.sync_all())
         .map_err(|_| "The reset attempt could not be saved")?;
     std::fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|_| "The reset attempt directory could not be saved")?;
-    Ok(true)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -457,26 +510,36 @@ mod tests {
         let mut binding = Binding {
             path,
             attempt: Attempt {
-                account: "claude/system".into(),
+                account: "claude/system".parse().unwrap(),
                 reset_id: "cedar_ember/grant".into(),
                 identity: "identity-digest".into(),
-                actor: Some(actor),
+                audit_identity: None,
+                activity: ResetActivity {
+                    actor: Some(actor),
+                    ..Default::default()
+                },
             },
         };
-        assert!(write_attempt(&binding).unwrap());
-        binding.attempt.actor = None;
-        assert!(read_attempt(&binding).unwrap());
-        assert!(!write_attempt(&binding).unwrap());
+        assert!(write_attempt(&binding).unwrap().is_none());
+        binding.attempt.activity.actor = None;
+        assert_eq!(
+            read_attempt(&binding).unwrap().unwrap().activity.actor,
+            Some(actor)
+        );
+        assert_eq!(
+            write_attempt(&binding).unwrap().unwrap().activity.actor,
+            Some(actor)
+        );
         let recorded: Attempt =
             serde_json::from_slice(&std::fs::read(&binding.path).unwrap()).unwrap();
-        assert_eq!(recorded.actor, Some(actor));
+        assert_eq!(recorded.activity.actor, Some(actor));
         let legacy: Attempt = serde_json::from_value(json!({
             "account": "claude/system",
             "reset_id": "cedar_ember/grant",
             "identity": "identity-digest",
         }))
         .unwrap();
-        assert_eq!(legacy.actor, None);
+        assert_eq!(legacy.activity, ResetActivity::default());
     }
 
     #[test]
@@ -486,14 +549,15 @@ mod tests {
         let binding = Binding {
             path: path.clone(),
             attempt: Attempt {
-                account: "claude/system".into(),
+                account: "claude/system".parse().unwrap(),
                 reset_id: "cedar_ember/grant".into(),
                 identity: "identity-digest".into(),
-                actor: None,
+                audit_identity: None,
+                activity: ResetActivity::default(),
             },
         };
-        assert!(write_attempt(&binding).unwrap());
-        assert!(!write_attempt(&binding).unwrap());
+        assert!(write_attempt(&binding).unwrap().is_none());
+        assert!(write_attempt(&binding).unwrap().is_some());
         for (account, reset_id) in [
             ("codex/system", "cedar_ember/grant"),
             ("claude/system", "cedar_ember/other"),
@@ -501,10 +565,11 @@ mod tests {
             let wrong = Binding {
                 path: path.clone(),
                 attempt: Attempt {
-                    account: account.into(),
+                    account: account.parse().unwrap(),
                     reset_id: reset_id.into(),
                     identity: "identity-digest".into(),
-                    actor: None,
+                    audit_identity: None,
+                    activity: ResetActivity::default(),
                 },
             };
             assert!(write_attempt(&wrong).is_err());

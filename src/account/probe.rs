@@ -50,7 +50,7 @@ mod reset_consume;
 #[cfg(test)]
 mod reset_contract_tests;
 mod reset_transport;
-pub use reset_consume::consume;
+pub use reset_consume::{consume, reset_activity};
 
 /// How long a probe may take in total.
 pub const TIMEOUT: Duration = Duration::from_secs(30);

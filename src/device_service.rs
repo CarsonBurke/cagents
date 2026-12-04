@@ -3146,8 +3146,8 @@ fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
     account.bind_home(&mut recipe).is_ok() && crate::chat::antigravity_configured_bypass(&recipe)
 }
 
-/// Keep the interrupted-removal sweep under admission. Permission previews
-/// read settings only after the caller has released its admission guard.
+/// Keep the interrupted-removal sweep under admission. Read permission
+/// previews and reset history after the caller releases its admission guard.
 #[cfg(feature = "host")]
 pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
     use crate::account::{cache::Cache, home::Homes, probe, registry::Store};
@@ -3197,9 +3197,49 @@ pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
         .filter(|account| antigravity_draft_bypass(account))
         .map(crate::account::Account::id)
         .collect();
-    serde_json::to_value(snapshot)
-        .map(Reply::Accounts)
-        .map_err(|error| error.to_string())
+    let observed_logins = snapshot
+        .cache_keys
+        .iter()
+        .filter_map(|(id, key)| {
+            let entry = snapshot.entries.get(key)?;
+            let identity = entry.identity.as_ref()?;
+            probe::confirms_login(Some(identity), entry.snapshot.status)
+                .then(|| (id.clone(), identity))
+        })
+        .collect();
+    let reset_activity = probe::reset_activity(&observed_logins).unwrap_or_else(|error| {
+        tracing::debug!(%error, "Could not read usage reset activity");
+        Default::default()
+    });
+    accounts_reply(snapshot, reset_activity)
+}
+
+#[cfg(feature = "host")]
+fn accounts_reply(
+    snapshot: AccountSnapshot,
+    reset_activity: std::collections::BTreeMap<
+        crate::account::AccountId,
+        Vec<crate::account::resets::ResetActivity>,
+    >,
+) -> Result<Reply, String> {
+    // The existing person-only account reply carries JSON. Older readers
+    // deserialize the same snapshot and ignore its optional audit field.
+    #[derive(Serialize)]
+    struct DeviceAccounts {
+        #[serde(flatten)]
+        snapshot: AccountSnapshot,
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        reset_activity: std::collections::BTreeMap<
+            crate::account::AccountId,
+            Vec<crate::account::resets::ResetActivity>,
+        >,
+    }
+    serde_json::to_value(DeviceAccounts {
+        snapshot,
+        reset_activity,
+    })
+    .map(Reply::Accounts)
+    .map_err(|error| error.to_string())
 }
 
 /// Chooses the default account for `provider`, as
@@ -3513,6 +3553,67 @@ mod wire_tests {
                 operation,
             });
         }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn reset_activity_preserves_the_existing_account_snapshot() {
+        use crate::account::resets::{ResetActivity, ResetActor, ResetAttemptResult, ResetScope};
+
+        let bypass = Account::system(Provider::Antigravity).id();
+        let snapshot = AccountSnapshot {
+            registry: Default::default(),
+            homes: None,
+            system_homes: Default::default(),
+            entries: Default::default(),
+            cache_keys: Default::default(),
+            catalogs: Default::default(),
+            installed: Default::default(),
+            antigravity_bypass_accounts: std::collections::BTreeSet::from([bypass]),
+        };
+        let session = crate::model::TerminalId::new();
+        let attempt = ResetActivity {
+            submitted_at: Some(123),
+            actor: Some(ResetActor {
+                lineage: crate::agent_execution::Lineage(session),
+                session: Some(session),
+            }),
+            scopes: vec![ResetScope::Account],
+            result: ResetAttemptResult::Confirmed,
+            retry_with_same_key: false,
+        };
+        let account = Account::system(Provider::Codex).id();
+        let activity = std::collections::BTreeMap::from([(account, vec![attempt])]);
+        let reply = accounts_reply(snapshot.clone(), activity.clone()).unwrap();
+        roundtrip(&reply);
+        let Reply::Accounts(audited) = reply else {
+            panic!("expected a device account snapshot");
+        };
+        let published: std::collections::BTreeMap<crate::account::AccountId, Vec<ResetActivity>> =
+            serde_json::from_value(audited["reset_activity"].clone()).unwrap();
+        assert_eq!(published, activity);
+        let existing: AccountSnapshot = serde_json::from_value(audited).unwrap();
+        assert_eq!(
+            existing.antigravity_bypass_accounts,
+            snapshot.antigravity_bypass_accounts
+        );
+        let Reply::Accounts(unaudited) = accounts_reply(snapshot, Default::default()).unwrap()
+        else {
+            panic!("expected a device account snapshot");
+        };
+        assert_eq!(serde_json::to_value(existing).unwrap(), unaudited);
+
+        let mut legacy = unaudited;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("antigravity_bypass_accounts");
+        let existing: AccountSnapshot = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(existing.antigravity_bypass_accounts.is_empty());
+        let Reply::Accounts(empty) = accounts_reply(existing, Default::default()).unwrap() else {
+            panic!("expected a device account snapshot");
+        };
+        assert_eq!(empty, legacy);
     }
 
     #[test]
