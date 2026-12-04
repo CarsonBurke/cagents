@@ -6,12 +6,48 @@ use super::{
 };
 use crate::chat::{CommandAction, Event, Item, ItemContent, Role, ToolStatus};
 use serde_json::Value;
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::Path,
+    sync::Arc,
+};
 
 use super::streamed_input::StreamedInput;
 
 #[cfg(test)]
 mod tests;
+
+const MAX_RECENT_STREAM_EVENTS: usize = 2048;
+
+/// Ordinary stream UUIDs, in order of first receipt. Both collections
+/// share the same ID bytes, and a duplicate does not extend its lifetime.
+#[derive(Default)]
+pub(super) struct StreamEventIds {
+    known: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
+}
+
+impl StreamEventIds {
+    pub(super) fn record(&mut self, id: &str) -> bool {
+        if self.known.contains(id) {
+            return false;
+        }
+        if self.order.len() == MAX_RECENT_STREAM_EVENTS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.known.remove(oldest.as_ref());
+        }
+        let id: Arc<str> = id.into();
+        self.known.insert(Arc::clone(&id));
+        self.order.push_back(id);
+        true
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.known.clear();
+        self.order.clear();
+    }
+}
 
 /// A content block of a message still streaming: the item it is, and for a
 /// tool call, what its input says so far.

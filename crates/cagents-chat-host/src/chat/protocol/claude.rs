@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use stop_markers::Receipt as StopReceipt;
-use streaming::ActiveMessages;
+use streaming::{ActiveMessages, StreamEventIds};
 use tool_bodies::{Bodies, Body, Kind as ToolKind, Tool};
 
 /// The first Claude Code release whose async input contract (`next` and
@@ -1110,7 +1110,7 @@ struct Claude {
     controls: HashMap<String, Value>,
     unknown_frames: HashSet<String>,
     streams: ActiveMessages,
-    stream_events: VecDeque<String>,
+    stream_events: StreamEventIds,
     carrier_offsets: HashMap<String, usize>,
     message_offsets: HashMap<ScopedId, usize>,
     message_order: VecDeque<ScopedId>,
@@ -6349,14 +6349,11 @@ impl Claude {
                 }
             }
             "stream_event" => {
-                if !guarded && let Some(id) = frame["uuid"].as_str() {
-                    if self.stream_events.iter().any(|seen| seen == id) {
-                        return Ok(step);
-                    }
-                    self.stream_events.push_back(id.into());
-                    if self.stream_events.len() > 2048 {
-                        self.stream_events.pop_front();
-                    }
+                if !guarded
+                    && let Some(id) = frame["uuid"].as_str()
+                    && !self.stream_events.record(id)
+                {
+                    return Ok(step);
                 }
                 let event_start = step.events.len();
                 self.stream(&frame, &mut step)?;
