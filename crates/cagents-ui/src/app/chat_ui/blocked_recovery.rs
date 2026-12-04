@@ -759,7 +759,7 @@ impl Cagents {
                 Action::FreshCloseFinished(
                     target,
                     Box::new(source.clone()),
-                    Box::new(requested),
+                    Box::new(requested.clone()),
                     Ok(()),
                 ),
             )
