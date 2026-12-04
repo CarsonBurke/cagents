@@ -28,6 +28,7 @@ const PANE_CLOSED: &str =
     "This pane was closed before the conversation could start. Nothing was started.";
 const PANE_RUNNING: &str =
     "This pane's conversation is already starting or running. Nothing was started.";
+const PANE_EDIT_BUSY: &str = "A conversation in this pane is still starting or running. Wait for it to stop, then try again.";
 const NOT_A_CHAT: &str = "This pane no longer holds a conversation. Nothing was started.";
 const REPLACED: &str =
     "This pane moved on to another conversation before this one started. Nothing was started.";
@@ -61,7 +62,11 @@ fn binding_owns_work(
     binding: &crate::host::model::PaneChatBinding,
     candidate: Option<TerminalId>,
 ) -> Result<bool, ProtocolError> {
-    if binding.current == binding.candidate.id {
+    if let Some(first_send) = binding
+        .candidate
+        .as_ref()
+        .filter(|first_send| first_send.id == binding.current)
+    {
         // A succession from it may be about to record its successor.
         if crate::host::model::in_succession(binding.current) {
             return Ok(true);
@@ -74,14 +79,15 @@ fn binding_owns_work(
         {
             return Ok(true);
         }
-        return has_native_owner(&binding.candidate);
+        return has_native_owner(first_send);
     }
     // Typed succession moved the pane on to an allocation its first send did
     // not choose, and may still be starting it. Every allocation the pane has
     // held must be quiescent, not only the current one: a relaunch can succeed
     // a predecessor that still runs.
     let mut allocations = registry.pane_chat_allocations(pane).map_err(unavailable)?;
-    allocations.extend([binding.current, binding.candidate.id]);
+    allocations.extend(binding.candidate.iter().map(|candidate| candidate.id));
+    allocations.extend((!binding.current.as_uuid().is_nil()).then_some(binding.current));
     allocations.sort_unstable();
     allocations.dedup();
     allocations.retain(|allocation| Some(*allocation) != candidate);
@@ -120,28 +126,55 @@ fn binding_owns_work(
 
 /// An older typed request may still be in flight when a pane accepts a newer
 /// first send. Its capacity reservation and the writer make that race atomic.
+fn allocation_writer(host: &SharedHost) -> Option<super::super::agent_execution::SharedRegistry> {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state
+        .workspace_registry
+        .clone()
+        .or_else(|| state.execution_registry.clone())
+}
+
 pub(super) fn validate_known_allocation(
     host: &SharedHost,
     session: &Session,
-) -> Result<(), ProtocolError> {
-    let writer = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .workspace_registry
-            .clone()
-            .or_else(|| state.execution_registry.clone())
-    };
+) -> Result<bool, ProtocolError> {
     // Standalone legacy hosts need no pane namespace. Once present, registry
     // failures are refusals rather than permission to revive an old allocation.
-    let Some(writer) = writer else { return Ok(()) };
+    let Some(writer) = allocation_writer(host) else {
+        return Ok(false);
+    };
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
-    if !registry
-        .pane_chat_allocation_is_current(session.id)
+    registry
+        .admit_pane_chat_allocation(session.id)
         .map_err(unavailable)?
+        .ok_or_else(|| error(REPLACED))
+}
+
+pub(super) fn validate_resume_source(
+    host: &SharedHost,
+    source: TerminalId,
+) -> Result<(), ProtocolError> {
+    if let Some(writer) = allocation_writer(host)
+        && writer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .prepared_resume_is_stale(source)
+            .map_err(unavailable)?
     {
         return Err(error(REPLACED));
     }
     Ok(())
+}
+
+pub(super) fn finish_prepared_resume(host: &SharedHost, allocation: TerminalId) {
+    if let Some(writer) = allocation_writer(host)
+        && let Err(error) = writer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .finish_prepared_resume(allocation)
+    {
+        tracing::warn!(%allocation, %error, "Could not clear the pane's completed resume preparation");
+    }
 }
 
 /// A resume reserves its new allocation before the window can save it. The
@@ -231,7 +264,7 @@ impl Reservation {
             },
             None if request.allow_local => binding
                 .as_ref()
-                .map(|binding| &binding.candidate)
+                .and_then(|binding| binding.candidate.as_ref())
                 .unwrap_or(&request.source),
             None => {
                 return Err(ProtocolError::new(
@@ -249,8 +282,12 @@ impl Reservation {
             // change this accepted ID's recipe. Check the saved launch's owner
             // below before permitting that same draft's next candidate.
             binding.current == request.source.id
-                || (binding.current == candidate.id && binding.candidate == *candidate)
-                || (binding.current != binding.candidate.id
+                || (binding.current == candidate.id
+                    && binding.candidate.as_ref() == Some(candidate))
+                || (binding
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|first_send| binding.current != first_send.id)
                     && registry
                         .local_draft_is_fresh(
                             request.card,
@@ -447,9 +484,7 @@ pub(in crate::host) fn validate_edit(
             && desired_id != Some(binding.current)
             && binding_owns_work(host, registry, pane.id, binding, None)?
         {
-            return Err(error(
-                "This pane's conversation is starting or running; attach to it before replacing its source",
-            ));
+            return Err(error(PANE_EDIT_BUSY));
         }
         // Only the pane's own view: routine pane edits never read the whole model.
         let view = registry.pane_view(pane.id).map_err(unavailable)?;
@@ -482,8 +517,13 @@ pub(in crate::host) fn validate_edit(
             .or_else(|| {
                 binding
                     .as_ref()
-                    .filter(|binding| binding.current == binding.candidate.id)
-                    .map(|binding| binding.candidate.clone())
+                    .and_then(|binding| {
+                        binding
+                            .candidate
+                            .as_ref()
+                            .filter(|candidate| candidate.id == binding.current)
+                    })
+                    .cloned()
             });
         let Some(source) = source else {
             continue;
@@ -509,9 +549,7 @@ pub(in crate::host) fn validate_edit(
             {
                 continue;
             }
-            return Err(error(
-                "This pane's conversation is starting or running; attach to it before replacing its source",
-            ));
+            return Err(error(PANE_EDIT_BUSY));
         }
     }
     Ok(())
@@ -1631,18 +1669,24 @@ for line in sys.stdin:
             let fresh = stopped.fresh_start().unwrap();
             assert_eq!(fresh.id, stopped.id);
             let edit = update(&fixture, &stopped, &fresh);
+            let control = fixture.host.lock().unwrap().control_gate.clone();
+            let dispatch_admission = control.shared();
             let admission = capacity::Reservation::new(&fixture.host, &prepared).unwrap();
             validate_known_allocation(&fixture.host, &prepared).unwrap();
+            // The pane start reservation is independent of shared control
+            // admission, which managed-run cancellation can release early.
+            drop(dispatch_admission);
+            assert!(control.try_exclusive().is_some());
             assert_eq!(
                 crate::host::workspace::edit(&fixture.host, 1, edit.clone())
                     .unwrap_err()
                     .message,
-                "This pane's conversation is starting or running; attach to it before replacing its source"
+                "A conversation in this pane is still starting or running. Wait for it to stop, then try again."
             );
             drop(admission);
             crate::host::workspace::edit(&fixture.host, 1, edit).unwrap();
 
-            let refused = match start_omp_fixture(&fixture.host, prepared) {
+            let refused = match start_omp_fixture(&fixture.host, prepared.clone()) {
                 Err(refused) => refused,
                 Ok(started) => {
                     close_omp_fixture(&fixture.host, &started);
@@ -1650,6 +1694,34 @@ for line in sys.stdin:
                 }
             };
             assert_eq!(refused.message, REPLACED);
+            assert!(
+                binding(&fixture.host, fixture.request.card)
+                    .current
+                    .as_uuid()
+                    .is_nil()
+            );
+            let mut reopened =
+                Registry::at(&fixture._directory.path().join("model.sqlite3")).unwrap();
+            assert!(
+                reopened
+                    .chat_placement(prepared.id)
+                    .unwrap()
+                    .panes
+                    .is_empty()
+            );
+            assert!(reopened.prepared_resume_is_stale(prepared.id).unwrap());
+            assert_eq!(
+                prepare_omp_resume(&fixture.host, &prepared)
+                    .unwrap_err()
+                    .message,
+                REPLACED
+            );
+            assert_eq!(
+                start_omp_fixture(&fixture.host, prepared)
+                    .unwrap_err()
+                    .message,
+                REPLACED
+            );
 
             let resumed = start_omp_fixture(
                 &fixture.host,
@@ -1705,10 +1777,9 @@ for line in sys.stdin:
         );
 
         let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
-        assert_eq!(
-            binding(&fixture.host, fixture.request.card).current,
-            prepared.id
-        );
+        let resume_binding = binding(&fixture.host, fixture.request.card);
+        assert_eq!(resume_binding.current, prepared.id);
+        assert!(resume_binding.candidate.is_none());
         let resumed = start_omp_fixture(&fixture.host, prepared).unwrap();
         let launched = omp_fixture_launched(&fixture, &resumed);
         let published =
@@ -1977,7 +2048,10 @@ for line in sys.stdin:
         let fixture = Fixture::new();
         let (first, successor) = after_typed_succession(&fixture);
         let held = binding(&fixture.host, fixture.request.card);
-        assert_eq!((held.candidate.id, held.current), (first.id, successor.id));
+        assert_eq!(
+            (held.candidate.unwrap().id, held.current),
+            (first.id, successor.id)
+        );
 
         // A new daemon reads that binding from disk with nothing in flight.
         let mut proof = fixture.host.lock().unwrap().proof().clone();
@@ -1996,7 +2070,7 @@ for line in sys.stdin:
         let bound = binding(&upgraded, fixture.request.card);
         assert_eq!(
             (bound.candidate, bound.current),
-            (started.clone(), started.id)
+            (Some(started.clone()), started.id)
         );
         // Neither allocation the pane moved on from may start any more.
         for stale in [first, successor] {
@@ -2113,7 +2187,7 @@ for line in sys.stdin:
         let bound = binding(&fixture.host, fixture.request.card);
         assert_eq!(
             (bound.candidate, bound.current),
-            (candidate.clone(), candidate.id)
+            (Some(candidate.clone()), candidate.id)
         );
     }
 

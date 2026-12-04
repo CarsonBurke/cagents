@@ -1603,6 +1603,10 @@ fn migrate_through(
             .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(43)?;
     }
+    if version < 44 && target >= 44 {
+        pane_chat_starts::migrate_prepared_resumes(tx)?;
+        schema::migration_checkpoint(44)?;
+    }
     Ok(())
 }
 

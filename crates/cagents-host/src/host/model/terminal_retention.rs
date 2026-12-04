@@ -797,11 +797,13 @@ mod tests {
             // lineage predecessors, schema 34 project order, schema 35
             // chat-pane successions, schema 37 agent run continuations,
             // schema 39 agent browser panes and schema 42 local draft
-            // provenance. These start empty for this fixture.
+            // provenance. Schema 43 adds prepared-resume receipts. These
+            // start empty for this fixture.
             for table in [
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "local_pane_chat_drafts",
+                "pane_chat_prepared_resumes",
                 "deleted_channels",
                 "automation_attention_resolution",
                 "session_lineage_predecessors",

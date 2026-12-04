@@ -1315,6 +1315,16 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
     cancel_agent_run(&host, &accepted.run).unwrap();
     let cancelled = assert_withdrawn(&host, accepted.run.id);
     let admitted_while_starting = control.try_exclusive().is_some();
+    let allocation = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let still_owns_allocation = host.lock().unwrap().is_live(&allocation);
     // The broker retries Busy instead of blocking the automation on a
     // provider that cannot be released until its startup settles.
     assert_eq!(
@@ -1330,6 +1340,10 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
     assert!(
         admitted_while_starting,
         "the withdrawn dispatch held shared admission while the provider was withheld"
+    );
+    assert!(
+        still_owns_allocation,
+        "releasing dispatch admission must keep the initializing provider's ownership"
     );
     assert!(
         !root.join("prompts").exists(),

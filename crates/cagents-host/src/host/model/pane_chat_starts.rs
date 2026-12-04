@@ -8,7 +8,7 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::host) struct Binding {
-    pub candidate: Session,
+    pub candidate: Option<Session>,
     pub current: TerminalId,
 }
 
@@ -107,6 +107,16 @@ pub(super) fn migrate_local_drafts(tx: &rusqlite::Transaction<'_>) -> Result<(),
     .map_err(|error| error.to_string())
 }
 
+pub(super) fn migrate_prepared_resumes(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE pane_chat_prepared_resumes(
+            allocation TEXT PRIMARY KEY REFERENCES pane_chat_allocations(allocation) ON DELETE CASCADE,
+            refused INTEGER NOT NULL DEFAULT 0 CHECK(refused IN (0,1))
+        ) STRICT;",
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "CREATE TABLE pane_chat_starts(
@@ -186,23 +196,55 @@ impl Registry {
         allocation_in(&self.db, allocation)
     }
 
-    pub(in crate::host) fn pane_chat_allocation_is_current(
+    /// `None` refuses the start. An admitted preparation remains recorded
+    /// until its provider is installed, so an unsuccessful launch can be retried.
+    pub(in crate::host) fn admit_pane_chat_allocation(
         &mut self,
         allocation: TerminalId,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<bool>, String> {
         // Coordinate with the execution registry's separate SQLite connection,
         // not just this workspace writer's mutex. Capacity is already reserved.
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let allowed = match allocation_binding(&tx, allocation)? {
-            Some(binding) if binding.current == allocation => binding.still_presented(&tx)?,
-            Some(_) => false,
-            None => true,
-        };
+        let prepared = prepared_resume(&tx, allocation)?;
+        let allowed = prepared != Some(true)
+            && match allocation_binding(&tx, allocation)? {
+                Some(binding) if binding.current == allocation => binding.still_presented(&tx)?,
+                Some(_) => false,
+                None => true,
+            };
+        if !allowed && prepared == Some(false) {
+            refuse_prepared_resume(&tx, allocation)?;
+        }
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(allowed)
+        Ok(allowed.then_some(prepared.is_some()))
+    }
+
+    /// Re-preparing from an unstarted successor must honor the same placement
+    /// fence as starting it. Ordinary saved conversations have no such claim.
+    pub(in crate::host) fn prepared_resume_is_stale(
+        &mut self,
+        allocation: TerminalId,
+    ) -> Result<bool, String> {
+        if prepared_resume(&self.db, allocation)?.is_none() {
+            return Ok(false);
+        }
+        Ok(self.admit_pane_chat_allocation(allocation)?.is_none())
+    }
+
+    pub(in crate::host) fn finish_prepared_resume(
+        &mut self,
+        allocation: TerminalId,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM pane_chat_prepared_resumes WHERE allocation=?1 AND refused=0",
+                [allocation.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     /// A fresh draft can replace a quiescent successor once the original
@@ -215,7 +257,10 @@ impl Registry {
         draft: TerminalId,
         candidate: TerminalId,
     ) -> Result<bool, String> {
-        Ok(local_candidate_known(&self.db, pane, previous.candidate.id)?
+        let Some(previous) = &previous.candidate else {
+            return Ok(false);
+        };
+        Ok(local_candidate_known(&self.db, pane, previous.id)?
             && self.db.prepare_cached(
                 "SELECT NOT EXISTS(SELECT 1 FROM local_pane_chat_drafts WHERE pane=?1 AND draft=?2)
                     AND NOT EXISTS(SELECT 1 FROM pane_chat_allocations WHERE pane=?1 AND allocation=?2)
@@ -250,9 +295,12 @@ impl Registry {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        if prepared_resume(&tx, candidate.id)?.is_some() {
+            return Ok(false);
+        }
         if local_draft.is_some()
             && !previous.is_some_and(|binding| {
-                binding.current == candidate.id && binding.candidate == *candidate
+                binding.current == candidate.id && binding.candidate.as_ref() == Some(candidate)
             })
             && tx
                 .query_row(
@@ -287,7 +335,10 @@ impl Registry {
             record_allocation(&tx, &current, &pane.to_string())?;
             if let Some(draft) = local_draft
                 && match previous {
-                    Some(previous) => local_candidate_known(&tx, pane, previous.candidate.id)?,
+                    Some(previous) => match &previous.candidate {
+                        Some(candidate) => local_candidate_known(&tx, pane, candidate.id)?,
+                        None => false,
+                    },
                     None => true,
                 }
             {
@@ -322,7 +373,42 @@ pub(super) fn allocation_in(
     db: &Connection,
     allocation: TerminalId,
 ) -> Result<Option<TerminalId>, String> {
-    Ok(allocation_binding(db, allocation)?.map(|binding| binding.current))
+    Ok(allocation_binding(db, allocation)?
+        .map(|binding| binding.current)
+        .filter(|current| !current.as_uuid().is_nil()))
+}
+
+pub(super) fn prepared_resume(
+    db: &Connection,
+    allocation: TerminalId,
+) -> Result<Option<bool>, String> {
+    db.prepare_cached("SELECT refused FROM pane_chat_prepared_resumes WHERE allocation=?1")
+        .and_then(|mut statement| {
+            statement
+                .query_row([allocation.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn refuse_prepared_resume(
+    tx: &rusqlite::Transaction<'_>,
+    allocation: TerminalId,
+) -> Result<(), String> {
+    let allocation = allocation.to_string();
+    tx.execute(
+        "UPDATE pane_chat_prepared_resumes SET refused=1 WHERE allocation=?1",
+        [&allocation],
+    )
+    .map_err(|error| error.to_string())?;
+    // Keep the allocation as a refusal receipt, but let the pane accept a
+    // fresh first send. A newer owner may already have taken its place.
+    tx.execute(
+        "UPDATE pane_chat_starts SET current_allocation=?2
+         WHERE current_allocation=?1 AND pane=(SELECT pane FROM pane_chat_allocations WHERE allocation=?1)",
+        params![allocation, Uuid::nil().to_string()],
+    ).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -473,19 +559,26 @@ impl ResumePane {
             )
             .map_err(|error| error.to_string())?;
         } else {
-            let candidate = serde_json::to_string(source).map_err(|error| error.to_string())?;
+            // A legacy pane can acquire a resume claim before it has ever
+            // recorded a first send. JSON null leaves that candidate absent.
             tx.execute(
-                "INSERT INTO pane_chat_starts(pane,candidate,current_allocation) VALUES(?1,?2,?3)",
-                params![pane, candidate, successor],
+                "INSERT INTO pane_chat_starts(pane,candidate,current_allocation) VALUES(?1,'null',?2)",
+                params![pane, successor],
             )
             .map_err(|error| error.to_string())?;
         }
         // A restored pane can show an allocation previously recorded for a
         // different pane. Its lineage still proves the source.
-        if allocation_in(tx, source.id)?.is_none() {
+        if allocation_binding(tx, source.id)?.is_none() {
             record_allocation(tx, &source.id.to_string(), &pane)?;
         }
-        record_allocation(tx, &successor, &pane)
+        record_allocation(tx, &successor, &pane)?;
+        tx.execute(
+            "INSERT INTO pane_chat_prepared_resumes(allocation) VALUES(?1)",
+            [&successor],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
     }
 }
 
@@ -636,6 +729,51 @@ mod tests {
     }
 
     #[test]
+    fn downgrading_resume_receipts_keeps_first_send_bindings() {
+        let (directory, mut registry, first_send, source) = fixture();
+        let legacy = CardId::new();
+        let prepared = TerminalId::new();
+        let refused = TerminalId::new();
+        let tx = registry.db.transaction().unwrap();
+        ResumePane {
+            pane: legacy,
+            current: None,
+        }
+        .record(&tx, &source, prepared)
+        .unwrap();
+        ResumePane {
+            pane: first_send,
+            current: Some(source.id),
+        }
+        .record(&tx, &source, refused)
+        .unwrap();
+        refuse_prepared_resume(&tx, refused).unwrap();
+        tx.commit().unwrap();
+        assert!(
+            registry
+                .pane_chat_start(legacy)
+                .unwrap()
+                .unwrap()
+                .candidate
+                .is_none()
+        );
+        drop(registry);
+
+        let path = directory.path().join("model.sqlite3");
+        assert_eq!(schema::downgrade(&path, 42).unwrap(), Some(SCHEMA_VERSION));
+        let registry = Registry::at(&path).unwrap();
+        assert!(registry.pane_chat_start(legacy).unwrap().is_none());
+        assert_eq!(
+            registry.pane_chat_start(first_send).unwrap(),
+            Some(Binding {
+                current: source.id,
+                candidate: Some(source)
+            })
+        );
+        assert!(prepared_resume(&registry.db, prepared).unwrap().is_none());
+    }
+
+    #[test]
     fn local_binding_survives_reopen_and_refuses_a_stale_writer() {
         let (directory, registry, card, source) = fixture();
         let path = directory.path().join("model.sqlite3");
@@ -644,7 +782,7 @@ mod tests {
         assert_eq!(
             registry.pane_chat_start(card).unwrap(),
             Some(Binding {
-                candidate: source.clone(),
+                candidate: Some(source.clone()),
                 current: source.id
             })
         );
@@ -664,7 +802,7 @@ mod tests {
                 .bind_pane_chat_start(
                     card,
                     Some(&Binding {
-                        candidate: source.clone(),
+                        candidate: Some(source.clone()),
                         current: source.id
                     }),
                     &successor
@@ -676,7 +814,7 @@ mod tests {
                 .bind_pane_chat_start(
                     card,
                     Some(&Binding {
-                        candidate: source.clone(),
+                        candidate: Some(source.clone()),
                         current: source.id
                     }),
                     &source
@@ -687,7 +825,7 @@ mod tests {
             registry.pane_chat_start(card).unwrap(),
             Some(Binding {
                 current: successor.id,
-                candidate: successor.clone()
+                candidate: Some(successor.clone())
             })
         );
         let other_pane = CardId::new();
@@ -726,7 +864,7 @@ mod tests {
                 .bind_pane_chat_start(
                     card,
                     Some(&Binding {
-                        candidate: successor,
+                        candidate: Some(successor),
                         current: typed
                     }),
                     &source

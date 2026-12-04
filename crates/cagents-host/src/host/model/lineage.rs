@@ -364,7 +364,9 @@ impl Registry {
             .transpose()?
             .flatten();
         let pane_current = if prepared.is_some() {
-            resume_pane.and_then(|pane| pane.current)
+            resume_pane
+                .and_then(|pane| pane.current)
+                .filter(|current| !current.as_uuid().is_nil())
         } else {
             self.pane_chat_allocation(predecessor)?
         };
@@ -402,8 +404,22 @@ impl Registry {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let current_resume_pane = prepared
+            .map(|source| ResumePane::find(&tx, source))
+            .transpose()?
+            .flatten();
+        if let Some(refused) = super::pane_chat_starts::prepared_resume(&tx, predecessor)? {
+            let moved_on = prepared.is_some() && current_resume_pane.is_none();
+            if refused || moved_on {
+                if !refused {
+                    super::pane_chat_starts::refuse_prepared_resume(&tx, predecessor)?;
+                    tx.commit().map_err(|error| error.to_string())?;
+                }
+                return Err("This pane moved on to another conversation before this one started. Nothing was started.".into());
+            }
+        }
         let binding_changed = match prepared {
-            Some(source) => ResumePane::find(&tx, source)? != resume_pane,
+            Some(_) => current_resume_pane != resume_pane,
             None => super::pane_chat_starts::allocation_in(&tx, predecessor)? != pane_current,
         };
         if binding_changed {

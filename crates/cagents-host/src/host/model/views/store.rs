@@ -683,6 +683,9 @@ pub(in crate::host::model) fn predecessor_panes(
     db: &Connection,
     session: crate::model::TerminalId,
 ) -> Result<BTreeSet<CardId>, String> {
+    if super::super::pane_chat_starts::prepared_resume(db, session)? == Some(true) {
+        return Ok(BTreeSet::new());
+    }
     let current = session.to_string();
     let mut panes = BTreeSet::new();
     let mut bound = db

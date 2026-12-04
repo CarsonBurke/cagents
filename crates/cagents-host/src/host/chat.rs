@@ -2794,9 +2794,7 @@ fn start_publishing(
         retrying,
         replacing_login,
     )?;
-    if pane.is_none() {
-        pane_start::validate_known_allocation(host, &session)?;
-    }
+    let prepared_resume = pane.is_none() && pane_start::validate_known_allocation(host, &session)?;
     let _pane_start = pane
         .as_ref()
         .map(|pane| pane_start::Reservation::new(host, pane, &session))
@@ -4247,6 +4245,7 @@ fn start_publishing(
                         .expect("retained startup has its execution context"),
                     admission: admission.take(),
                     upgrade_restart: upgrade_restart.is_some(),
+                    prepared_resume,
                 })));
             }
             if let Some(context) = &execution {
@@ -4255,6 +4254,9 @@ fn start_publishing(
         }
         response
             .map(|response| {
+                if prepared_resume {
+                    pane_start::finish_prepared_resume(host, id);
+                }
                 let worker = PublishedStart {
                     handle: installed_handle,
                     admission: admission.take(),
@@ -5432,6 +5434,7 @@ pub(super) struct RetainedStart {
     context: Arc<chat::protocol::ExecutionContext>,
     admission: Option<capacity::Reservation>,
     upgrade_restart: bool,
+    prepared_resume: bool,
 }
 
 impl RetainedStart {
@@ -5541,6 +5544,9 @@ impl RetainedStart {
                 // Restore owns cleanup of a rejected replacement. The exact
                 // hosted attachment owns the helper once this guard is gone.
                 retained_actor::forget_startup(host, &self.source, &self.context);
+                if result.is_ok() && self.prepared_resume {
+                    pane_start::finish_prepared_resume(host, self.source.id);
+                }
                 return result.map_err(retryable_unavailable);
             }
         };
@@ -5909,6 +5915,7 @@ fn prepare_resume(
     source: Session,
     queue: Option<&mut Option<chat::ExitedQueue>>,
 ) -> Result<Session, ProtocolError> {
+    pane_start::validate_resume_source(host, source.id)?;
     if let Some(session) = floor_history::prepare_resume(host, &source)? {
         return Ok(session);
     }

@@ -238,6 +238,18 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            // Schema 43 expects every pane binding to record a first send.
+            // Its saved pane descriptors remain present even for panes that
+            // only gained a binding through a resume.
+            44 => tx
+                .execute_batch(
+                    "DELETE FROM pane_chat_starts WHERE candidate='null';
+                     UPDATE pane_chat_starts SET current_allocation=json_extract(candidate,'$.id')
+                     WHERE current_allocation='00000000-0000-0000-0000-000000000000'
+                        OR current_allocation IN (SELECT allocation FROM pane_chat_prepared_resumes);
+                     DROP TABLE pane_chat_prepared_resumes;",
+                )
+                .map_err(|error| error.to_string())?,
             43 => tx
                 .execute_batch("ALTER TABLE messages DROP COLUMN delivery_claim;")
                 .map_err(|error| error.to_string())?,
@@ -1447,7 +1459,8 @@ mod tests {
             // records agent browser panes, schema 40 records the agent
             // runs an update stops or carries, and schema 41 those that
             // carry on a turn an update stopped. Schema 42 remembers which
-            // local draft each first send consumed.
+            // local draft each first send consumed. Schema 43 records prepared
+            // and refused resumes separately from first-send candidates.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1465,6 +1478,7 @@ mod tests {
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "local_pane_chat_drafts",
+                "pane_chat_prepared_resumes",
                 "deleted_channels",
                 "agent_runs_by_message",
                 "agent_runs_unfinished_by_agent",
@@ -1508,6 +1522,7 @@ mod tests {
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "local_pane_chat_drafts",
+                "pane_chat_prepared_resumes",
                 "deleted_channels",
                 "chat_pane_successions",
                 "agent_run_continuations",
