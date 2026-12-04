@@ -333,6 +333,8 @@ pub(crate) struct HostState {
     /// asked for it.
     pub(super) browser_cdp: Option<Arc<super::browser_cdp::Bridge>>,
     pub(super) automations: Option<super::automations::Handle>,
+    /// Decides prompts while the person has the Permission reviewer on.
+    pub(super) permission_reviewer: Option<super::permission_review::Handle>,
     /// Answers Work board reads; absent before startup and after shutdown.
     pub(super) work: Option<super::work::Handle>,
     pub(super) candidates: Option<super::candidates::Handle>,
@@ -616,6 +618,7 @@ impl HostState {
             browser_cdp: None,
             peers: Default::default(),
             automations: None,
+            permission_reviewer: None,
             work: None,
             candidates: None,
             rollouts: Arc::default(),

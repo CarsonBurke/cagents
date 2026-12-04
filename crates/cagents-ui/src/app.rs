@@ -20,6 +20,7 @@ mod chrome_tip;
 mod chrome_ui;
 mod close_queue;
 mod command_ui;
+mod permission_review_ui;
 use cagents_terminal_client::{HostedTerminalHandle, TerminalSurface};
 use cagents_ui_terminal::TerminalWidget;
 use cagents_ui_transcript::command_text;
@@ -3473,6 +3474,11 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::AutomationUi(action) => !action.background() && !action.answers_draft_dialog(),
         Message::Commands(action) => action.is_from_reader(),
+        Message::PermissionReviewer(action) => !matches!(
+            action,
+            crate::permission_review_ui::Action::Refresh
+                | crate::permission_review_ui::Action::Received { .. }
+        ),
         Message::WorkUi(action) => !action.background(),
         // Its actions open dialogs of their own, which a dialog already open
         // must refuse. A menu still closes: a dialog that opened over it
@@ -4336,6 +4342,7 @@ pub enum Message {
     AutomationUi(crate::automation_ui::Action),
     /// The saved commands: their cached list and the pane's Commands view.
     Commands(command_ui::Action),
+    PermissionReviewer(crate::permission_review_ui::Action),
     AutomationReceived {
         sequence: u64,
         result: Arc<Result<crate::automations::Response, String>>,
@@ -5089,6 +5096,7 @@ pub struct Cagents {
     sign_ins: account_ui::SignIns,
     automation_ui: crate::automation_ui::State,
     commands: command_ui::Commands,
+    permission_reviewer: crate::permission_review_ui::State,
     work_ui: crate::work_ui::State,
     worktrees_ui: crate::worktrees_ui::State,
     automation_approval: automation_approval::State,
@@ -12439,7 +12447,23 @@ impl Cagents {
             Some(CardRuntime::Settings) => self.settings_pane(),
             Some(CardRuntime::Accounts) => self.accounts_pane(),
             Some(CardRuntime::Automations) if self.commands.shown() => self.command_pane_view(),
-            Some(CardRuntime::Automations) => self.automation_ui.view().map(Message::AutomationUi),
+            Some(CardRuntime::Automations) => widget::column::with_children(vec![
+                widget::container(
+                    self.permission_reviewer
+                        .view()
+                        .map(Message::PermissionReviewer),
+                )
+                .padding(iced::Padding {
+                    top: space::M,
+                    right: space::L,
+                    bottom: 0.0,
+                    left: space::L,
+                })
+                .into(),
+                self.automation_ui.view().map(Message::AutomationUi),
+            ])
+            .spacing(space::S)
+            .into(),
             Some(CardRuntime::Work) if self.work_ui.shows_worktrees() => self
                 .worktrees_ui
                 .view(
@@ -17055,6 +17079,7 @@ impl Application for Cagents {
             sign_ins: account_ui::SignIns::default(),
             automation_ui: crate::automation_ui::State::default(),
             commands: command_ui::Commands::default(),
+            permission_reviewer: crate::permission_review_ui::State::default(),
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             automation_approval: automation_approval::State::default(),
@@ -17282,6 +17307,7 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::Poll),
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
+            app.update_permission_reviewer(crate::permission_review_ui::Action::Refresh),
         ];
         if let Some(cache) = crate::browser_cache::directory() {
             tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
@@ -20505,6 +20531,7 @@ impl Cagents {
             }
             Message::AutomationUi(action) => self.update_automation_ui(action),
             Message::Commands(action) => self.update_commands(action),
+            Message::PermissionReviewer(action) => self.update_permission_reviewer(action),
             Message::AutomationReceived { sequence, result, host } => {
                 self.apply_automation_ui(crate::automation_ui::Action::Received { sequence, result }, host)
             }

@@ -2282,6 +2282,25 @@ fn process_admitted_request(
                 .unwrap_or_else(crate::commands::Response::Refused);
             Ok((ServerResponse::Command(response), Vec::new(), false))
         }
+        ClientRequest::PermissionReviewer {
+            authority,
+            operation,
+        } => {
+            let reviewer = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .permission_reviewer
+                .clone()
+                .ok_or_else(|| {
+                    ProtocolError::new(
+                        ProtocolErrorCode::TerminalUnavailable,
+                        "The Permission reviewer is unavailable",
+                        true,
+                    )
+                })?;
+            let reply = reviewer.process(host, &authority, operation)?;
+            Ok((ServerResponse::PermissionReviewer(reply), Vec::new(), false))
+        }
         ClientRequest::Agent {
             authority,
             operation,

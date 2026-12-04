@@ -53,6 +53,14 @@ impl Connection {
         self.client.command(self.authority.clone(), request)
     }
 
+    pub(in crate::app) fn permission_reviewer(
+        &mut self,
+        request: crate::permission_review::Request,
+    ) -> Result<crate::permission_review::Response, crate::control::ControlError> {
+        self.client
+            .permission_reviewer(self.authority.clone(), request)
+    }
+
     /// Stable agent names, read on the same captured connection, so an
     /// explicit Open names its agent before adoption.
     pub(in crate::app) fn read_agent_labels(

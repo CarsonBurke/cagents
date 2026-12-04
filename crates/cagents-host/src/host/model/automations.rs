@@ -642,6 +642,11 @@ impl Registry {
         let crate::agent_execution::Origin::Automation { id } = &accepted.agent.origin else {
             return Ok(true);
         };
+        // The Permission reviewer's turns have no firing: the daemon starts
+        // each one itself, while the reviewer is on.
+        if *id == crate::permission_review::AUTOMATION_ID {
+            return Ok(true);
+        }
         let record = tx
             .query_row(
                 "SELECT record FROM automation_firings WHERE run_id=?1",

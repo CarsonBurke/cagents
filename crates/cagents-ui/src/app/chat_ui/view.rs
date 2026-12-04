@@ -2280,6 +2280,7 @@ impl Cagents {
                     self.chat_provider_available(current),
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
+                    self.permission_reviewer_for(runtime.session.id),
                 );
                 if !runtime.closed_elsewhere
                     && let Some(recovery) = self.account_recovery_controls(card)
@@ -4038,6 +4039,7 @@ impl Runtime {
             self.send_refusal(fresh_available),
             true,
             None,
+            None,
         )
     }
 
@@ -4063,6 +4065,7 @@ impl Runtime {
         send_refusal: Option<String>,
         provider_available: bool,
         pane_title: Option<&str>,
+        permission_reviewer: Option<bool>,
     ) -> Element<'a, Message> {
         let transition = transition.into();
         let transitioning = !matches!(transition, ViewTransition::Idle);
@@ -4895,6 +4898,7 @@ impl Runtime {
                                         }),
                                         available,
                                         RequestSurface::Transcript,
+                                        permission_reviewer,
                                     )
                                     .map(move |message| {
                                         capture_document_link(message, target, &document)
@@ -9649,6 +9653,7 @@ pub(super) fn request_view<'a>(
     plan: Option<PlanView<'a>>,
     available: bool,
     surface: RequestSurface,
+    permission_reviewer: Option<bool>,
 ) -> Element<'a, Message> {
     // A plan is Markdown to read, not a question with material beside it.
     let (question, context) = if request.kind == chat::RequestKind::Plan {
@@ -9715,6 +9720,9 @@ pub(super) fn request_view<'a>(
         ));
     }
     rows.push(answers_view(target, request, answers, available, surface));
+    if let Some(reviews) = permission_reviewer {
+        rows.push(permission_reviewer_view(target, reviews));
+    }
     widget::container(
         widget::column::with_children(rows)
             .spacing(step::GAP_M)
@@ -9727,6 +9735,36 @@ pub(super) fn request_view<'a>(
     ))
     .padding(step::GAP_M)
     .width(Length::Fill)
+    .into()
+}
+
+/// Whether the Permission reviewer will answer this prompt, with the
+/// session's own switch for it. Shown only while the reviewer is on.
+fn permission_reviewer_view<'a>(target: Target, reviews: bool) -> Element<'a, Message> {
+    let (note, switch, enabled) = if reviews {
+        (
+            "Permission reviewer answers this if you don't within a minute",
+            "Turn off for this session",
+            false,
+        )
+    } else {
+        (
+            "Permission reviewer is off for this session",
+            "Turn on for this session",
+            true,
+        )
+    };
+    widget::row::with_children(vec![
+        design::caption(note)
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .into(),
+        widget::button::link(switch)
+            .on_press(action(Action::PermissionReviewerSession(target, enabled)))
+            .into(),
+    ])
+    .spacing(step::GAP_S)
+    .align_y(Alignment::Center)
+    .wrap()
     .into()
 }
 

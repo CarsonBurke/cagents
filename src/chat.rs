@@ -37,7 +37,6 @@ pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 
 /// Whether answering a request with `action` turns its work down rather than
 /// authorizing it.
-#[cfg(feature = "host")]
 pub fn declines(action: &str) -> bool {
     matches!(action, "deny" | "decline" | "reject" | "cancel" | "abort")
 }
@@ -3609,6 +3608,45 @@ impl SideAnswer {
 pub struct Answer {
     pub field: String,
     pub values: Vec<String>,
+}
+
+/// An answer given in the person's place, such as the Permission
+/// reviewer's. The conversation takes it only while `expected`, exactly as
+/// the reviewer read it, is still pending: an answer the person gave first,
+/// or a request the provider withdrew or replaced, refuses it with
+/// [`REVIEW_SUPERSEDED`]. The answer then goes the way the person's own
+/// would, and `note` joins the transcript to say who gave it. Without an
+/// answer, only the note is added, while the request is still pending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewedAnswer {
+    pub expected: Request,
+    /// A [`Command::Answer`] to `expected`, or none to leave it pending.
+    pub answer: Option<Command>,
+    pub note: Item,
+}
+
+/// Why a [`ReviewedAnswer`] was refused: its request is no longer pending
+/// as it was read.
+pub const REVIEW_SUPERSEDED: &str = "The request was already answered or has changed";
+
+impl ReviewedAnswer {
+    /// Whether the answer, if any, answers `expected` and nothing else.
+    pub fn is_consistent(&self) -> bool {
+        match &self.answer {
+            None => true,
+            Some(Command::Answer {
+                request_id, action, ..
+            }) => {
+                *request_id == self.expected.id
+                    && self
+                        .expected
+                        .actions
+                        .iter()
+                        .any(|choice| choice.id == *action)
+            }
+            Some(_) => false,
+        }
+    }
 }
 
 /// Permission metadata supplied by the provider, without unrelated settings

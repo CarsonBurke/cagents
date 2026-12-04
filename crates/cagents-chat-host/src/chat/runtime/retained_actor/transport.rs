@@ -152,6 +152,9 @@ enum InputPayload {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
     },
+    /// An answer given in the person's place. A helper that predates it
+    /// refuses it as unsupported, which leaves the request for the person.
+    Reviewed(Box<chat::ReviewedAnswer>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2276,6 +2279,18 @@ impl RemoteActor {
             command,
             decline_only: false,
         })
+    }
+    /// The actor in the helper checks that the request is still pending.
+    pub fn answer_reviewed(&self, review: chat::ReviewedAnswer) -> Result<(), Rejection> {
+        if !review.is_consistent() {
+            return Err(Rejection::Refused(
+                "A reviewed answer must answer its own request".into(),
+            ));
+        }
+        self.enqueue_payload(InputPayload::Reviewed(Box::new(review)))
+            .map_err(Rejection::Refused)?
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
     }
     /// Preserve the actor's refusal-only check across the process boundary.
     pub fn decline_answer(&self, command: Command) -> Result<(), String> {
@@ -4635,6 +4650,9 @@ impl Server {
                         None,
                         None,
                     ),
+                    InputPayload::Reviewed(review) => {
+                        (super::super::ActorCommand::Reviewed(review), None, None)
+                    }
                 };
                 let receipt = journal.admit_with_run(&identity, run)?;
                 self.changed.fetch_add(1, Ordering::Release);

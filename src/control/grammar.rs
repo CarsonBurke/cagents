@@ -17,6 +17,7 @@ pub mod gh;
 pub mod linear;
 pub mod messages;
 pub mod mobile_notify;
+pub mod permission_review;
 pub mod providers;
 pub mod resume;
 pub mod sessions;
@@ -33,6 +34,7 @@ pub use commands::CommandCommand;
 pub use gh::GhCommand;
 pub use linear::LinearCommand;
 pub use messages::{AskArgs, InboxArgs, ReplyArgs, SendArgs};
+pub use permission_review::PermissionReviewerCommand;
 pub use providers::ProviderCommand;
 pub use resume::ResumeArgs;
 pub use sessions::SessionsArgs;
@@ -263,6 +265,11 @@ pub enum TopCommand {
     Command {
         #[command(subcommand)]
         command: CommandCommand,
+    },
+    /// Turn the built-in Permission reviewer on or off, and read its decisions.
+    PermissionReviewer {
+        #[command(subcommand)]
+        command: PermissionReviewerCommand,
     },
     /// Start, message, inspect, wait for, and close owned provider agents.
     Agent {
