@@ -360,13 +360,13 @@ impl Omp {
 
     fn end_parent_turn(&mut self, step: &mut Step) -> Option<Option<crate::notifications::Kind>> {
         use crate::notifications::Kind;
+        if !self.activity.end_turn() {
+            return None;
+        }
         self.legacy_continuation = None;
         self.confirm_session_settled = false;
         let failed_prompt = std::mem::take(&mut self.failed_prompt);
         let loop_outcome = self.turn_outcome.take();
-        if !self.activity.end_turn() {
-            return None;
-        }
         // A failed assistant reply may be retried within a loop. Show the
         // current loop's reason only once its final outcome is known.
         if loop_outcome == Some(Kind::Failed) {
@@ -428,25 +428,27 @@ impl Omp {
             run: execution.run,
             event: ProviderEvent::Finished { outcome },
         });
-        // A receipt can finish a yielded prompt while the conversation is
-        // still in the same parent turn. The terminal boundary settles that turn.
-        if matches!(execution.yielded, Some(PromptYield::ActiveParent)) {
-            self.failed_prompt |= outcome == Kind::Failed;
-            if execution.turn_error.is_some_and(|error| !error.stale) {
-                self.turn_outcome = Some(outcome);
+        match execution.yielded {
+            Some(PromptYield::ActiveParent) => {
+                self.failed_prompt |= outcome == Kind::Failed;
+                if execution.turn_error.is_some_and(|error| !error.stale) {
+                    self.turn_outcome = Some(outcome);
+                }
             }
-        } else if (!execution.settled || !self.activity.has_started_turn())
-            && !matches!(
-                execution.yielded,
-                Some(PromptYield::EndedParent {
-                    failure_reported: true
-                })
-            )
-        {
-            step.events.push(Event::TurnFinished {
+            // The parent already announced a failure.
+            Some(PromptYield::EndedParent {
+                failure_reported: true,
+            }) => {}
+            _ if execution.settled && self.activity.has_started_turn() => {
+                // Carry a late failure to the newer parent's terminal boundary
+                // only if both turns belong to the same conversation.
+                self.failed_prompt |=
+                    outcome == Kind::Failed && execution.session == self.session_id;
+            }
+            _ => step.events.push(Event::TurnFinished {
                 key: Some(format!("omp-request:{request}")),
                 outcome,
-            });
+            }),
         }
     }
 
@@ -1365,6 +1367,9 @@ impl Adapter for Omp {
                         frame["id"].as_str() == Some(execution.request.as_str())
                     })
                 {
+                    // Admission acknowledges the command. A loop already
+                    // running may belong to background work, so capture waits
+                    // for a later agent_start.
                     execution.accepted = true;
                 }
                 match command {
@@ -3615,6 +3620,16 @@ mod tests {
                         json!({"type":"response","id":request,"command":"prompt","success":true}),
                     )
                     .unwrap();
+                let reply = adapter
+                    .receive(json!({"type":"message_end","message":message}))
+                    .unwrap();
+                assert!(!reply.events.iter().any(|event| matches!(
+                    event,
+                    Event::Execution {
+                        event: ProviderEvent::Scope,
+                        ..
+                    }
+                )));
             }
             let end = adapter
                 .receive(json!({"type":"agent_end","isTerminal":true,"messages":[message]}))
@@ -4479,7 +4494,87 @@ mod tests {
                 !newer_parent && !background_failed
             );
             assert!(adapter.receive(receipt).unwrap().events.is_empty());
+            if newer_parent {
+                adapter
+                    .receive(json!({"type":"message_end","message":{"role":"assistant",
+                        "timestamp":3,"stopReason":"stop","content":[]}}))
+                    .unwrap();
+                let terminal = adapter
+                    .receive(json!({"type":"agent_end","isTerminal":true}))
+                    .unwrap();
+                assert!(terminal.events.contains(&Event::TurnFinished {
+                    key: None,
+                    outcome: Kind::Failed,
+                }));
+            }
         }
+    }
+
+    #[test]
+    fn late_failed_receipt_keeps_the_new_conversation_successful() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        let (mut adapter, run, message) = captured_legacy_run(true, "stop");
+        let request = adapter.execution.as_ref().unwrap().request.clone();
+        adapter
+            .receive(
+                json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}),
+            )
+            .unwrap();
+        let state = adapter.request("get_state");
+        adapter.receive(state_reply(&state, "new")).unwrap();
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+
+        let exact = adapter
+            .receive(json!({"type":"prompt_result","id":request,"status":"error",
+                "error":{"message":"Cost cap reached."}}))
+            .unwrap();
+        assert!(exact.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished {
+                outcome: Kind::Failed,
+            },
+        }));
+        assert!(
+            !exact
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+        );
+
+        adapter
+            .receive(
+                json!({"type":"message_end","message":{"role":"assistant","timestamp":2,
+                "stopReason":"stop","content":[]}}),
+            )
+            .unwrap();
+        let terminal = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true}))
+            .unwrap();
+        assert!(terminal.events.contains(&Event::TurnFinished {
+            key: None,
+            outcome: Kind::Succeeded,
+        }));
+    }
+
+    #[test]
+    fn duplicate_terminal_frame_preserves_unconsumed_turn_outcomes() {
+        use crate::notifications::Kind;
+        let mut adapter = Omp {
+            failed_prompt: true,
+            turn_outcome: Some(Kind::Succeeded),
+            ..Omp::default()
+        };
+        let duplicate = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true}))
+            .unwrap();
+        assert!(
+            !duplicate
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+        );
+        assert!(adapter.failed_prompt);
+        assert_eq!(adapter.turn_outcome, Some(Kind::Succeeded));
     }
 
     #[test]
