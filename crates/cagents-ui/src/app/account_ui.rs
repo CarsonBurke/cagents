@@ -1848,7 +1848,7 @@ fn all_refilled(snapshot: &UsageSnapshot, now: Millis) -> bool {
 }
 
 /// Once an account window refills, the remaining figures determine urgency.
-/// Keep an explicit denial unless an exhausted window could account for it.
+/// Keep an explicit denial unless an exhausted account-wide window refilled.
 fn summary_status(snapshot: &UsageSnapshot, now: Millis) -> UsageStatus {
     if matches!(
         snapshot.status,
@@ -1859,7 +1859,9 @@ fn summary_status(snapshot: &UsageSnapshot, now: Millis) -> UsageStatus {
     let mut refilled = leading_windows(snapshot)
         .filter(|window| window_reset_since(window, snapshot.observed_at, now));
     if snapshot.ordinary_usage_allowed == Some(false) {
-        return if refilled.any(|window| window.used >= 1.0) {
+        return if refilled
+            .any(|window| window.kind != account::WindowKind::Scoped && window.used >= 1.0)
+        {
             UsageStatus::Ok
         } else {
             UsageStatus::Limited
@@ -9401,13 +9403,19 @@ mod tests {
     }
 
     #[test]
-    fn a_roomy_window_refilling_does_not_clear_an_explicit_denial() {
+    fn only_an_exhausted_account_window_refilling_can_clear_an_explicit_denial() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.account_ui.now_ms = NOW;
         let id = Account::system(Provider::Codex).id();
         let now = unix_seconds(NOW);
-        for still_current in [false, true] {
-            let mut windows = vec![window(0.1, Some(now))];
+        for (kind, used, still_current) in [
+            (WindowKind::Session, 0.1, false),
+            (WindowKind::Session, 0.1, true),
+            (WindowKind::Scoped, 1.0, false),
+        ] {
+            let mut expired = window(used, Some(now));
+            expired.kind = kind;
+            let mut windows = vec![expired];
             if still_current {
                 let mut weekly = window(0.2, Some(now + 3_600));
                 weekly.key = "weekly".into();
