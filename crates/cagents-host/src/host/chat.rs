@@ -6090,6 +6090,25 @@ fn completed_queue_owner(record: &Record, source: &Session, execution: Option<uu
         && !record.handle.is_close_only()
 }
 
+fn completed_queue_source(
+    source: &Session,
+    current: &HostSessionProof,
+) -> Result<Option<ProtocolError>, ProtocolError> {
+    match validate_proof(source.proof.as_ref(), current) {
+        Ok(()) => Ok(None),
+        Err(mismatch)
+            if source
+                .proof
+                .as_ref()
+                .is_some_and(|proof| proof.is_complete() && proof.boot_id == current.boot_id) =>
+        {
+            // A predecessor can name only the exact descriptor in a receipt.
+            Ok(Some(mismatch))
+        }
+        Err(mismatch) => Err(mismatch),
+    }
+}
+
 fn commit_completed_queue(
     host: &SharedHost,
     source: &Session,
@@ -6101,10 +6120,10 @@ fn commit_completed_queue(
     let identity = chat::exited_queue_fingerprint(queue_ids.iter().map(String::as_str));
     let (verified, archive) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        validate_proof(source.proof.as_ref(), state.proof())?;
-        let verified = state
-            .chats
-            .get(&source.id)
+        let verified = completed_queue_source(source, state.proof())?
+            .is_none()
+            .then(|| state.chats.get(&source.id))
+            .flatten()
             .filter(|record| completed_queue_owner(record, source, None))
             .map(|record| (record.execution_instance, record.handle.clone()));
         (verified, Arc::clone(&state.exited_queue_archive))
@@ -6116,22 +6135,20 @@ fn commit_completed_queue(
                     == identity
             })
     });
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    validate_proof(source.proof.as_ref(), state.proof())?;
-    let execution = resident.and_then(|(instance, handle)| {
-        state
-            .chats
-            .get(&source.id)
-            .filter(|record| {
-                completed_queue_owner(record, source, Some(instance))
-                    && record.handle.same_attachment(&handle)
-            })
-            .map(|_| instance)
-    });
-    // Keep this exact active-owner mark ordered with remove_chat. Archive
-    // writes are off this lock and check the mark before publication.
-    archive.commit(source, identity, execution);
-    Ok(())
+    if let Some((instance, handle)) = resident {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.chats.get(&source.id).is_some_and(|record| {
+            completed_queue_owner(record, source, Some(instance))
+                && record.handle.same_attachment(&handle)
+        }) {
+            // Order the resident mark with removal. The durable receipt is
+            // unlinked outside HostState and serialized with publication.
+            archive.mark_returned(instance);
+        }
+    }
+    // A predecessor's acknowledgement is still idempotent after its exact
+    // receipt has already been unlinked. It can never mark a resident owner.
+    archive.commit(source, identity)
 }
 
 fn completed_queue_page(
@@ -6144,10 +6161,13 @@ fn completed_queue_page(
     // and descriptor. A helper receipt may require I/O, so read it outside
     // HostState, then require the same owner before binding its bytes to us.
     let current = |record: &&Record| completed_queue_owner(record, source, execution);
-    let (owner, archive) = {
+    let (owner, archive, mismatch) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        validate_proof(source.proof.as_ref(), state.proof())?;
-        let owner = state.chats.get(&source.id);
+        let mismatch = completed_queue_source(source, state.proof())?;
+        let owner = mismatch
+            .is_none()
+            .then(|| state.chats.get(&source.id))
+            .flatten();
         let resident = owner.filter(current);
         if resident.is_none()
             && execution.is_some_and(|execution| {
@@ -6159,13 +6179,33 @@ fn completed_queue_page(
         (
             resident.map(|record| (record.execution_instance, record.handle.clone())),
             Arc::clone(&state.exited_queue_archive),
+            mismatch,
         )
     };
     // History names an exact descriptor without an execution. A replacement
     // may already own the pane ID, but the prior archived receipt still needs
     // to be returned before that ID can archive another receipt.
     let archived = if execution.is_none() || owner.is_none() {
-        archive.read(source, execution)?
+        match archive.read(source, execution)? {
+            queue_transfer::ReceiptLookup::Found(bytes) => Some(bytes),
+            queue_transfer::ReceiptLookup::MissingExecution => None,
+            queue_transfer::ReceiptLookup::MissingSource => {
+                let stopped = if execution.is_none() && owner.is_none() {
+                    crate::upgrade::floor::exited_queue(source)
+                        .map_err(retryable_unavailable)?
+                        .map(|queue| queue_transfer::encode(&queue))
+                        .transpose()?
+                } else {
+                    None
+                };
+                if stopped.is_none()
+                    && let Some(mismatch) = &mismatch
+                {
+                    return Err(mismatch.clone());
+                }
+                stopped
+            }
+        }
     } else {
         None
     };
@@ -6187,7 +6227,6 @@ fn completed_queue_page(
         return Ok(None);
     };
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    validate_proof(source.proof.as_ref(), state.proof())?;
     let same_source = match used_resident {
         Some((instance, handle)) => {
             state
@@ -6200,12 +6239,15 @@ fn completed_queue_page(
                         && !archive.returned(*instance)
                 })
         }
-        None => execution.is_none_or(|execution| {
-            state
-                .chats
-                .get(&source.id)
-                .is_none_or(|record| record.execution_instance != execution)
-        }),
+        None => {
+            mismatch.is_some()
+                || execution.is_none_or(|execution| {
+                    state
+                        .chats
+                        .get(&source.id)
+                        .is_none_or(|record| record.execution_instance != execution)
+                })
+        }
     };
     if state.shutting_down || !same_source {
         return Err(retryable_unavailable(
