@@ -306,8 +306,14 @@ fn exhausted_cleanup_recovers(name: &str, recovery: Recovery) {
     observed.recv_timeout(EVENTUALLY).unwrap();
     let starts = ATTEMPT_STARTS.lock().unwrap().take().unwrap();
     assert_eq!(starts.len(), 4);
+    let retry_delay = starts[3] - starts[2];
     if matches!(recovery, Recovery::Cooldown) {
-        assert!(starts[3] - starts[2] >= Duration::from_secs(30));
+        assert!(retry_delay >= OwnerCleanupRetries::COOLDOWN);
+    } else {
+        assert!(
+            retry_delay < OwnerCleanupRetries::COOLDOWN,
+            "the trigger did not start a retry before the cooldown ({retry_delay:?})"
+        );
     }
     if matches!(recovery, Recovery::Retirement) {
         assert!(SAW_RETIREMENT_WAKE.load(Ordering::Relaxed));
