@@ -285,7 +285,7 @@ fn a_refused_saved_checkout_returns_the_first_message_to_the_composer() {
         );
         assert_eq!(
             window.app.chat_error(window.card),
-            Some("Not sent: this channel isn't shared yet. Choose Retry sharing above.")
+            Some("Not sent: this channel isn't shared yet. The notice above says why.")
         );
     };
     assert_returned_to_composer(&window);

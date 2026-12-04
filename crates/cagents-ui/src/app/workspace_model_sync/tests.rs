@@ -7275,6 +7275,16 @@ fn only_a_folder_that_does_not_claim_the_worktree_counts_as_occupying_it() {
     std::fs::write(checkout.join("notes.md"), "Draft figures\n").unwrap();
     assert!(!super::claims_worktree(&repository, &checkout));
 
+    // Git can write the pointer relative to the checkout.
+    let relative = root.join("relative");
+    std::fs::create_dir_all(&relative).unwrap();
+    std::fs::write(
+        relative.join(".git"),
+        "gitdir: ../main/.git/worktrees/relative\n",
+    )
+    .unwrap();
+    assert!(super::claims_worktree(&repository, &relative));
+
     let foreign = root.join("foreign");
     std::fs::create_dir_all(&foreign).unwrap();
     std::fs::write(

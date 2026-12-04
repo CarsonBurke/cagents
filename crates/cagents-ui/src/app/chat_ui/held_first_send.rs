@@ -77,7 +77,7 @@ impl Cagents {
         {
             return self.unhold_first_send(
                 target,
-                "Not sent: this channel isn't shared yet. Choose Retry sharing above.",
+                "Not sent: this channel isn't shared yet. The notice above says why.",
             );
         }
         self.chat_ui.admission_holds.remove(&target.card);

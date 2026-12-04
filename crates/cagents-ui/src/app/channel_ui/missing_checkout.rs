@@ -34,9 +34,12 @@ pub(in crate::app) enum Absence {
     /// Another folder is at its saved path, so it cannot be made there and
     /// the channel is held in this window until that folder moves.
     Occupied,
-    /// The worktree is listed, or its folder still claims to be it, but it
-    /// couldn't be confirmed, so the channel is held in this window until a
-    /// retry succeeds.
+    /// Its folder still points at the repository, but Git no longer lists
+    /// it: no retry confirms it while the folder is there, so the channel is
+    /// held in this window until it moves and the worktree is made again.
+    Forgotten,
+    /// The worktree is listed but couldn't be confirmed, so the channel is
+    /// held in this window until a retry succeeds.
     Unverified,
 }
 
@@ -96,6 +99,9 @@ impl Missing {
         let reason = match self.absence {
             Absence::Removed => format!("the {label} worktree at {path} was removed"),
             Absence::Occupied => format!("{path} is a different folder, not the {label} worktree"),
+            Absence::Forgotten => {
+                format!("Git no longer lists {path} as the {label} worktree")
+            }
             Absence::Unverified => format!("the {label} worktree at {path} couldn't be confirmed"),
         };
         // A retry under way shows on its button; the text keeps saying what
@@ -127,6 +133,13 @@ impl Missing {
                 format!("A different folder is where {label} was"),
                 format!(
                     "Move {} elsewhere, then choose Retry sharing. {meanwhile}",
+                    crate::ui_controls::display_path(&self.path)
+                ),
+            ),
+            Absence::Forgotten => (
+                format!("Git no longer lists {label}"),
+                format!(
+                    "Its files are still in {}, but Git can't use that folder as a worktree again. Move it elsewhere and choose Retry sharing, then recreate the worktree. {meanwhile}",
                     crate::ui_controls::display_path(&self.path)
                 ),
             ),
@@ -232,8 +245,10 @@ impl Cagents {
         let present = matches!(refusal, Some(CheckoutRefusal::Failed { present: true, .. }));
         let absence = if refusal == Some(&CheckoutRefusal::Occupied) {
             Absence::Occupied
-        } else if (listed || present) && refused {
+        } else if listed && refused {
             Absence::Unverified
+        } else if present && refused {
+            Absence::Forgotten
         } else if listed {
             return None;
         } else {
@@ -554,6 +569,22 @@ mod tests {
         assert_eq!(
             unverified.explanation().0,
             "reporting couldn't be confirmed"
+        );
+    }
+
+    #[test]
+    fn a_forgotten_worktree_says_to_move_its_folder_rather_than_retry_alone() {
+        let forgotten = missing(Absence::Forgotten, true);
+        assert!(!forgotten.recreatable());
+        assert_eq!(
+            forgotten.notice(),
+            "This channel isn't shared: Git no longer lists ~/…/cagents-fixture/atlas/reporting as the reporting worktree."
+        );
+        let (heading, caption) = forgotten.explanation();
+        assert_eq!(heading, "Git no longer lists reporting");
+        assert_eq!(
+            caption,
+            "Its files are still in ~/.local/state/cagents-fixture/atlas/reporting, but Git can't use that folder as a worktree again. Move it elsewhere and choose Retry sharing, then recreate the worktree. Until then, new terminals open in Atlas's main checkout."
         );
     }
 }

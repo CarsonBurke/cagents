@@ -5177,8 +5177,10 @@ fn claims_worktree(repository: &Path, checkout: &Path) -> bool {
         || std::fs::read_to_string(&marker)
             .ok()
             .and_then(|text| {
+                // Git may write the pointer relative to the checkout, and the
+                // repository here is canonical, so compare resolved paths.
                 let gitdir = text.lines().next()?.strip_prefix("gitdir: ")?.trim_end();
-                Some(checkout.join(gitdir))
+                crate::project_location::canonicalize_with_missing_tail(&checkout.join(gitdir)).ok()
             })
             .is_some_and(|gitdir| gitdir.starts_with(repository.join("worktrees")))
 }
