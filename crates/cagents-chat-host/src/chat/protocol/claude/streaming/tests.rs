@@ -1,4 +1,60 @@
+use super::super::Adapter;
+use super::super::tests::{
+    assert_scoped_body, correlation_history, errors, scoped_call, scoped_item, scoped_result,
+    stream, stream_message,
+};
 use super::*;
+use crate::chat::runtime::history_test::HistoryHarness;
+use serde_json::json;
+
+#[test]
+fn stream_event_replay_window_evicts_in_arrival_order_and_clears_on_reset() {
+    let mut adapter = Claude::default();
+    let start_text = |adapter: &mut Claude| {
+        adapter
+            .receive(stream(json!({"type":"message_start","message":{"id":"m"}})))
+            .unwrap();
+        adapter.receive(known_block_start(0, "text")).unwrap();
+    };
+    let delta = || {
+        let mut frame = stream(json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"text_delta","text":"token"}}));
+        frame["uuid"] = json!("delta");
+        frame
+    };
+    let ping = |id| {
+        let mut frame = stream(json!({"type":"ping"}));
+        frame["uuid"] = json!(format!("ping-{id}"));
+        frame
+    };
+    let publishes_delta = |step: Step| {
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::TextDelta { delta, .. } if delta == "token"))
+    };
+
+    start_text(&mut adapter);
+    assert!(publishes_delta(adapter.receive(delta()).unwrap()));
+    for id in 0..2047 {
+        adapter.receive(ping(id)).unwrap();
+    }
+    assert!(!publishes_delta(adapter.receive(delta()).unwrap()));
+    adapter.receive(ping(2047)).unwrap();
+    assert!(publishes_delta(adapter.receive(delta()).unwrap()));
+    assert!(!publishes_delta(adapter.receive(delta()).unwrap()));
+
+    adapter
+        .receive(json!({"type":"result","is_error":false}))
+        .unwrap();
+    start_text(&mut adapter);
+    assert!(!publishes_delta(adapter.receive(delta()).unwrap()));
+
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    start_text(&mut adapter);
+    assert!(publishes_delta(adapter.receive(delta()).unwrap()));
+}
 
 fn stream_block_counts(adapter: &Claude) -> (usize, usize) {
     let mut known = 0;

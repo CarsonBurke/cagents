@@ -3,7 +3,6 @@ use crate::chat::runtime::history_test::HistoryHarness;
 use base64::engine::general_purpose::STANDARD;
 
 mod history;
-mod streaming;
 
 /// Steering and queueing stay available on every release from the
 /// verified one onward, not just later 2.1 patches.
@@ -1134,7 +1133,10 @@ fn exact_child_failure_receipts_cannot_rollback_fresh_activity_but_changed_paylo
             );
         }
         assert!(adapter.tasks.iter().any(|task| task == "task"));
-        assert_eq!(adapter.streams.by_parent["child"].id, "new-child-message");
+        assert_eq!(
+            adapter.streams.message_id("child"),
+            Some("new-child-message")
+        );
         assert!(adapter.busy);
         assert_eq!(adapter.attention_generation, generation);
         if source == "stream" {
@@ -2110,7 +2112,7 @@ fn session_approval_only_uses_narrow_provider_rules_and_exact_input() {
 fn reply(id: &str, data: Value) -> Value {
     json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":data}})
 }
-fn stream(event: Value) -> Value {
+pub(super) fn stream(event: Value) -> Value {
     json!({"type":"stream_event", "parent_tool_use_id":null, "event":event})
 }
 
@@ -2166,13 +2168,18 @@ fn claude_turn_confirmation_requires_correlated_lifecycle_or_a_new_root_stream()
             .contains(&Event::TurnStartConfirmed)
     );
     let live = adapter.receive(root("second-root")).unwrap();
-    assert!(live.events.contains(&Event::TurnStartConfirmed));
-    let another_model_call = adapter.receive(root("third-root")).unwrap();
-    assert!(
-        !another_model_call
-            .events
-            .contains(&Event::TurnStartConfirmed)
+    let boundaries = |step: Step| {
+        step.events
+            .into_iter()
+            .filter(|event| matches!(event, Event::TurnStarted | Event::TurnStartConfirmed))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        boundaries(live),
+        [Event::TurnStarted, Event::TurnStartConfirmed]
     );
+    let another_model_call = adapter.receive(root("third-root")).unwrap();
+    assert!(boundaries(another_model_call).is_empty());
     adapter
         .receive(json!({"type":"result","is_error":false}))
         .unwrap();
@@ -2193,7 +2200,21 @@ fn claude_turn_confirmation_requires_correlated_lifecycle_or_a_new_root_stream()
             .contains(&Event::TurnStartConfirmed)
     );
     let actual_reply = adapter.receive(reply("fresh-reply", false)).unwrap();
-    assert!(actual_reply.events.contains(&Event::TurnStartConfirmed));
+    assert_eq!(
+        boundaries(actual_reply),
+        [Event::TurnStarted, Event::TurnStartConfirmed]
+    );
+
+    let generation = adapter.attention_generation;
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert_eq!(adapter.attention_generation, generation);
+    let after_reset = adapter.receive(root("second-root")).unwrap();
+    assert_eq!(
+        boundaries(after_reset),
+        [Event::TurnStarted, Event::TurnStartConfirmed]
+    );
 }
 
 #[test]
@@ -2621,7 +2642,7 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     // Not before Claude Code has started the person's turn.
     assert!(!adapter.courier_steers());
     assert!(adapter.courier_steer(steer("early")).is_err());
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     assert!(adapter.courier_steers());
 
     let sent = adapter
@@ -2672,8 +2693,8 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     assert!(adapter.courier_steers());
 
     let next_turn = |adapter: &mut Claude| {
-        adapter.attention_generation += 1;
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.advance_attention_generation();
+        adapter.confirm_turn_start(&mut Step::default());
     };
     // One Claude Code drops before it holds it goes back to the courier,
     // with nothing for the person to see. The courier delivers it after the
@@ -2737,7 +2758,7 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
             async_input: true,
             ..Default::default()
         };
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.confirm_turn_start(&mut Step::default());
         adapter
     };
     // Held when the turn ends: the next turn is the message's, so the
@@ -2811,7 +2832,7 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
     assert!(!adapter.busy);
     assert!(matches!(adapter.take_courier_steer(), Some(Err(_))));
     // That refusal belonged to no running turn, so the next is steered.
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     adapter.busy = true;
     assert!(adapter.courier_steers());
 }
@@ -2842,7 +2863,7 @@ fn a_held_courier_message_keeps_the_conversation_busy_past_its_last_decision() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let id = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -2899,7 +2920,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let id = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -2973,8 +2994,7 @@ fn a_turn_reads_as_stopping_from_the_stop_until_it_ends() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
-    adapter.started_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let progress = json!({"type":"tool_progress","tool_name":"Bash","elapsed_time_seconds":3});
     let answer = |request: &Value, subtype: &str| {
         json!({"type":"control_response","response":{"subtype":subtype,"request_id":request,
@@ -3027,8 +3047,7 @@ fn a_stop_between_turns_never_stops_the_next_one() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
-    adapter.started_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let id = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -3099,8 +3118,7 @@ fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone
             async_input: true,
             ..Default::default()
         };
-        adapter.started_generation = Some(adapter.attention_generation);
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.confirm_turn_start(&mut Step::default());
         let id = adapter
             .courier_steer(Command::Prompt {
                 text: "[Message from Release notes]".into(),
@@ -3317,8 +3335,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             async_input: true,
             ..Default::default()
         };
-        adapter.started_generation = Some(adapter.attention_generation);
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.confirm_turn_start(&mut Step::default());
         let id = adapter
             .courier_steer(Command::Prompt {
                 text: "[Message from Release notes]".into(),
@@ -3470,7 +3487,7 @@ fn a_courier_message_let_go_at_a_stop_does_not_answer_for_the_next() {
             async_input: true,
             ..Default::default()
         };
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.confirm_turn_start(&mut Step::default());
         let first = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
         adapter.receive(lifecycle(&first, "queued")).unwrap();
         let stop = adapter.command(Command::Interrupt).unwrap();
@@ -3486,8 +3503,8 @@ fn a_courier_message_let_go_at_a_stop_does_not_answer_for_the_next() {
         ));
         // The next turn takes the next message.
         adapter.interruption = None;
-        adapter.attention_generation += 1;
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.advance_attention_generation();
+        adapter.confirm_turn_start(&mut Step::default());
         assert!(adapter.courier_steers(), "{later}");
         let second = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
         adapter.receive(lifecycle(&second, "queued")).unwrap();
@@ -3527,7 +3544,7 @@ fn a_courier_message_claude_code_took_is_delivered_only_as_it_starts() {
             async_input: true,
             ..Default::default()
         };
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.confirm_turn_start(&mut Step::default());
         let id = adapter
             .courier_steer(Command::Prompt {
                 text: "[Message from Release notes]".into(),
@@ -4486,15 +4503,21 @@ fn skipping_questions_is_not_a_tool_permission_denial() {
     );
 }
 
-fn scoped_call(parent: Option<&str>, carrier: &str, id: &str, name: &str, input: Value) -> Value {
+pub(super) fn scoped_call(
+    parent: Option<&str>,
+    carrier: &str,
+    id: &str,
+    name: &str,
+    input: Value,
+) -> Value {
     json!({"type":"assistant","uuid":carrier,"parent_tool_use_id":parent,"message":{"id":carrier,"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}})
 }
 
-fn scoped_result(parent: Option<&str>, carrier: &str, id: &str, failed: bool) -> Value {
+pub(super) fn scoped_result(parent: Option<&str>, carrier: &str, id: &str, failed: bool) -> Value {
     json!({"type":"user","uuid":carrier,"parent_tool_use_id":parent,"message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":failed,"content":"finished"}]}})
 }
 
-fn scoped_item<'a>(step: &'a Step, parent: Option<&str>, id: &str) -> &'a Item {
+pub(super) fn scoped_item<'a>(step: &'a Step, parent: Option<&str>, id: &str) -> &'a Item {
     step.events
         .iter()
         .find_map(|event| match (event, parent) {
@@ -4509,7 +4532,13 @@ fn scoped_item<'a>(step: &'a Step, parent: Option<&str>, id: &str) -> &'a Item {
         .expect("tool item must be published in its original parent scope")
 }
 
-fn assert_scoped_body(step: &Step, parent: Option<&str>, id: &str, body: &str, status: ToolStatus) {
+pub(super) fn assert_scoped_body(
+    step: &Step,
+    parent: Option<&str>,
+    id: &str,
+    body: &str,
+    status: ToolStatus,
+) {
     let ItemContent::Tool {
         name,
         input,
@@ -7331,7 +7360,7 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
 
 /// Deliver one API message in the order Claude Code writes it: each
 /// block's assistant frame precedes that block's `content_block_stop`.
-fn stream_message(
+pub(super) fn stream_message(
     adapter: &mut Claude,
     parent: Option<&str>,
     id: &str,
@@ -11176,7 +11205,7 @@ fn resumed_child_keeps_the_name_its_agent_call_gave_over_its_sidecar_type() {
     assert_eq!(loaded[0].1, "Scout");
 }
 
-fn errors(events: &[Event]) -> Vec<&str> {
+pub(super) fn errors(events: &[Event]) -> Vec<&str> {
     events
         .iter()
         .filter_map(|event| match event {
@@ -13190,7 +13219,7 @@ fn skills_are_told_apart_from_the_commands_they_are_listed_with() {
     )));
 }
 
-fn correlation_history(mut frames: Vec<Value>) -> History {
+pub(super) fn correlation_history(mut frames: Vec<Value>) -> History {
     let mut file = tempfile::tempfile().unwrap();
     let session = "00000000-0000-4000-8000-000000000001";
     let mut parent = Value::Null;
@@ -16106,8 +16135,7 @@ fn a_refused_stop_and_a_compaction_each_end_on_the_turns_own_status() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
-    adapter.started_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let compacting = || json!({"type":"system","subtype":"status","status":"compacting"});
     let compacted =
         || json!({"type":"system","subtype":"status","status":null,"compact_result":"success"});
@@ -16189,8 +16217,7 @@ fn a_compaction_ends_only_on_its_own_report() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
-    adapter.started_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let compacting = || json!({"type":"system","subtype":"status","status":"compacting"});
     let failed = || {
         json!({"type":"system","subtype":"status","status":null,

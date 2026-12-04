@@ -8,6 +8,7 @@ use crate::agent::Provider;
 use crate::agent::claude::attribution::{launch_attribution_argument, managed_attribution};
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
+use crate::chat::activity::StartedTurn;
 use crate::chat::{
     AgentAddress, Answer, Attachment, AttachmentRules, Capabilities, Choice, Command,
     CommandAction, DeliveryKind, Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode,
@@ -25,7 +26,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use stop_markers::Receipt as StopReceipt;
-use streamed_input::StreamedInput;
+use streaming::{ActiveMessages, StreamEventIds};
 use tool_bodies::{Bodies, Body, Kind as ToolKind, Tool};
 
 /// The first Claude Code release whose async input contract (`next` and
@@ -805,148 +806,6 @@ impl TaskOutcome {
     }
 }
 
-/// A content block of a message still streaming: the item it is, and for a
-/// tool call, what its input says so far.
-struct Block {
-    item: Item,
-    input: StreamedInput,
-}
-
-/// One API message per parent scope. A future block owns its index without
-/// a renderable body. Known blocks stay available after their block_stop
-/// for the assistant carriers that upsert them.
-struct ActiveMessage {
-    id: String,
-    blocks: HashMap<u64, Option<Block>>,
-    /// Whether this message has reported exhausting the shared block budget.
-    truncated: bool,
-}
-
-impl ActiveMessage {
-    fn new(id: &str) -> Self {
-        Self {
-            id: id.into(),
-            blocks: HashMap::new(),
-            truncated: false,
-        }
-    }
-
-    fn shrink_sparse_blocks(&mut self) {
-        // Open streams share the block limit. A stream that has released most
-        // indices should also release its table before other streams grow.
-        self.blocks.shrink_to((self.blocks.len() * 2).max(16));
-    }
-}
-
-enum BlockStart<'a> {
-    Stored(Option<&'a Block>),
-    Truncated { warn: bool },
-}
-
-#[derive(Default)]
-struct ActiveMessages {
-    by_parent: HashMap<String, ActiveMessage>,
-    block_count: usize,
-}
-
-impl ActiveMessages {
-    fn start<'a>(&mut self, parent: &str, id: Result<&'a str, String>) -> Result<&'a str, String> {
-        if self.by_parent.len() >= MAX_PENDING && !self.by_parent.contains_key(parent) {
-            return Err("Too many simultaneous Claude streams".into());
-        }
-        let id = id?;
-        if let Some(message) = self.by_parent.get_mut(parent) {
-            // A duplicate start leaves its existing indices intact.
-            if message.id != id {
-                self.block_count -= message.blocks.len();
-                *message = ActiveMessage::new(id);
-            }
-        } else {
-            self.by_parent.insert(parent.into(), ActiveMessage::new(id));
-        }
-        Ok(id)
-    }
-
-    fn start_block(
-        &mut self,
-        parent: &str,
-        index: Option<u64>,
-        build: impl FnOnce(&str, u64) -> Option<Block>,
-    ) -> Result<BlockStart<'_>, &'static str> {
-        use std::collections::hash_map::Entry;
-
-        let message = self
-            .by_parent
-            .get_mut(parent)
-            .ok_or("Claude block arrived before message_start")?;
-        let index = index.ok_or("Claude block has no index")?;
-        let slot = match message.blocks.entry(index) {
-            // A replacement already owns one unit of the budget.
-            Entry::Occupied(mut entry) => {
-                entry.insert(build(&message.id, index));
-                entry.into_mut()
-            }
-            Entry::Vacant(entry) if self.block_count < MAX_TOOLS => {
-                self.block_count += 1;
-                entry.insert(build(&message.id, index))
-            }
-            Entry::Vacant(_) => {
-                let warn = !std::mem::replace(&mut message.truncated, true);
-                return Ok(BlockStart::Truncated { warn });
-            }
-        };
-        Ok(BlockStart::Stored(slot.as_ref()))
-    }
-
-    fn stop_block(
-        &mut self,
-        parent: &str,
-        index: Option<u64>,
-    ) -> Result<Option<&Block>, &'static str> {
-        let message = self
-            .by_parent
-            .get_mut(parent)
-            .ok_or("Claude block stop arrived before message_start")?;
-        let index = index.ok_or("Claude block stop has no index")?;
-        if message.blocks.get(&index).is_some_and(Option::is_none) {
-            message.blocks.remove(&index);
-            self.block_count -= 1;
-            message.shrink_sparse_blocks();
-            return Ok(None);
-        }
-        Ok(message.blocks.get(&index).and_then(Option::as_ref))
-    }
-
-    fn stop(&mut self, parent: &str) {
-        if let Some(message) = self.by_parent.remove(parent) {
-            self.block_count -= message.blocks.len();
-        }
-    }
-
-    fn remove_items(&mut self, parent: &str, ids: &[String]) {
-        if !ids.is_empty()
-            && let Some(message) = self.by_parent.get_mut(parent)
-        {
-            let before = message.blocks.len();
-            message.blocks.retain(|_, block| {
-                block
-                    .as_ref()
-                    .is_none_or(|block| !ids.contains(&block.item.id))
-            });
-            let removed = before - message.blocks.len();
-            if removed != 0 {
-                self.block_count -= removed;
-                message.shrink_sparse_blocks();
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.by_parent.clear();
-        self.block_count = 0;
-    }
-}
-
 struct ManualCompaction {
     prompt: String,
     boundary: bool,
@@ -1267,10 +1126,9 @@ struct Claude {
     refused_calls: Vec<ScopedId>,
     attention_generation: u64,
     suggestion_turn: Option<(u64, String)>,
-    /// Which result-delimited turn has already published its start. Busy may
+    /// The published start of the current result-delimited turn. Busy may
     /// stay true between turns while background permission decisions remain.
-    started_generation: Option<u64>,
-    confirmed_start_generation: Option<u64>,
+    started_turn: Option<StartedTurn>,
     root_message_starts: VecDeque<[u8; 32]>,
     deferred_attention: HashMap<u64, DeferredAttention>,
     expired_stop_replies: VecDeque<String>,
@@ -1282,7 +1140,7 @@ struct Claude {
     controls: HashMap<String, Value>,
     unknown_frames: HashSet<String>,
     streams: ActiveMessages,
-    stream_events: VecDeque<String>,
+    stream_events: StreamEventIds,
     carrier_offsets: HashMap<String, usize>,
     message_offsets: HashMap<ScopedId, usize>,
     message_order: VecDeque<ScopedId>,
@@ -1885,7 +1743,12 @@ impl Claude {
             return;
         }
         let reset = admitted && state == "cleared";
-        if !reset && self.confirmed_start_generation == Some(self.attention_generation) {
+        if !reset
+            && self
+                .started_turn
+                .as_ref()
+                .is_some_and(StartedTurn::is_confirmed)
+        {
             // Steering the same turn again would only be dropped again, taken
             // in or not.
             self.courier_refused_turn = Some(self.attention_generation);
@@ -1913,7 +1776,7 @@ impl Claude {
             return;
         }
         self.awaiting_courier = false;
-        if self.pending.is_empty() && self.started_generation != Some(self.attention_generation) {
+        if self.pending.is_empty() && self.started_turn.is_none() {
             let detail = if self.ended_interrupted {
                 chat::TURN_INTERRUPTED
             } else {
@@ -2015,9 +1878,9 @@ impl Claude {
         }
     }
 
-    fn start_turn(&mut self, step: &mut Step) {
+    fn start_turn(&mut self, step: &mut Step) -> &mut StartedTurn {
         self.ended_interrupted = false;
-        if self.started_generation != Some(self.attention_generation) {
+        if self.started_turn.is_none() {
             if self
                 .courier_gap_stops
                 .iter()
@@ -2032,17 +1895,18 @@ impl Claude {
             self.publish_held_stop_notice(step, false);
             self.suggestion_turn = None;
             step.events.push(Event::PromptSuggestionCleared);
-            self.started_generation = Some(self.attention_generation);
             self.stop_marked = false;
-            step.events.push(Event::TurnStarted);
         }
+        self.started_turn
+            .get_or_insert_with(|| StartedTurn::publish(&mut step.events))
     }
     fn confirm_turn_start(&mut self, step: &mut Step) {
-        self.start_turn(step);
-        if self.confirmed_start_generation != Some(self.attention_generation) {
-            self.confirmed_start_generation = Some(self.attention_generation);
-            step.events.push(Event::TurnStartConfirmed);
-        }
+        self.start_turn(step).confirm(&mut step.events);
+    }
+
+    fn advance_attention_generation(&mut self) {
+        self.attention_generation = self.attention_generation.wrapping_add(1);
+        self.started_turn = None;
     }
     fn confirm_root_message(&mut self, frame: &Value, id: &str, step: &mut Step) {
         use sha2::{Digest, Sha256};
@@ -2079,9 +1943,7 @@ impl Claude {
     fn stopping(&self) -> bool {
         self.busy
             && match self.interruption {
-                Some(accepted) => {
-                    accepted || self.started_generation == Some(self.attention_generation)
-                }
+                Some(accepted) => accepted || self.started_turn.is_some(),
                 None => false,
             }
     }
@@ -2137,7 +1999,7 @@ impl Claude {
                 // request, which waits for the compaction: until then the
                 // conversation would read as idle or as the turn before it,
                 // and a Stop as stopping nothing.
-                if self.started_generation != Some(self.attention_generation) || !self.busy {
+                if self.started_turn.is_none() || !self.busy {
                     self.confirm_turn_start(step);
                 }
                 if !self.busy {
@@ -2190,7 +2052,7 @@ impl Claude {
         // so the adapter may already be idle when it is answered. Once no
         // request or active turn remains, forget between-turn interruption:
         // this idle generation also identifies the next prompt.
-        if self.pending.is_empty() && self.started_generation != Some(self.attention_generation) {
+        if self.pending.is_empty() && self.started_turn.is_none() {
             self.clear_between_turn_interrupts();
             // A courier message Claude Code holds for its next turn still
             // keeps the conversation at work.
@@ -2240,7 +2102,7 @@ impl Claude {
         step: &mut Step,
     ) {
         let latest = generation.wrapping_add(1) == self.attention_generation
-            && self.started_generation != Some(self.attention_generation)
+            && self.started_turn.is_none()
             && self.session_id == ended.session;
         // Run outcomes retain their own identity even after a newer turn
         // owns the conversation and its notification preview.
@@ -3566,12 +3428,7 @@ impl Claude {
                 let position = index;
                 let index = self
                     .streams
-                    .by_parent
-                    .get(child.unwrap_or(""))
-                    .filter(|message| message.id == id)
-                    .into_iter()
-                    .flat_map(|message| &message.blocks)
-                    .filter_map(|(&index, block)| block.as_ref().map(|block| (index, &block.item)))
+                    .items(child.unwrap_or(""), id)
                     .filter(|(index, item)| {
                         *index >= base as u64
                             && match (&item.content, string(block, "type")) {
@@ -5823,7 +5680,7 @@ impl Adapter for Claude {
                 }
                 let mut step =
                     self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
-                if self.awaiting_courier && self.started_generation != Some(generation) {
+                if self.awaiting_courier && self.started_turn.is_none() {
                     let held_message = self
                         .submissions
                         .iter()
@@ -6039,7 +5896,10 @@ impl Adapter for Claude {
         self.ready
             && self.async_input
             && self.busy
-            && self.confirmed_start_generation == Some(self.attention_generation)
+            && self
+                .started_turn
+                .as_ref()
+                .is_some_and(StartedTurn::is_confirmed)
             && self.execution.is_none()
             && self.interruption.is_none()
             && self.send_now.is_none()
@@ -6085,9 +5945,7 @@ impl Adapter for Claude {
     fn busy_only_for_courier(&self) -> bool {
         // A turn Claude Code started since, of its own or for something
         // ahead of the message, is one to stop.
-        self.awaiting_courier
-            && self.pending.is_empty()
-            && self.started_generation != Some(self.attention_generation)
+        self.awaiting_courier && self.pending.is_empty() && self.started_turn.is_none()
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
@@ -6255,8 +6113,7 @@ impl Claude {
                 self.retire(required(&frame, "request_id")?.into(), &mut step);
             }
             "conversation_reset" => {
-                self.started_generation = None;
-                self.confirmed_start_generation = None;
+                self.started_turn = None;
                 self.root_message_starts.clear();
                 self.turn_carriers = Default::default();
                 self.session_id = None;
@@ -6354,7 +6211,7 @@ impl Claude {
                 if let Some(stop) = self.courier_gap_stops.iter().find(|stop| {
                     stop.request_id == id
                         && (stop.generation != self.attention_generation
-                            || self.started_generation == Some(stop.generation))
+                            || self.started_turn.is_some())
                 }) {
                     // The late answer can settle the message held when Stop
                     // was pressed. The current turn's Stop has its own answer.
@@ -6695,14 +6552,11 @@ impl Claude {
                 }
             }
             "stream_event" => {
-                if !guarded && let Some(id) = frame["uuid"].as_str() {
-                    if self.stream_events.iter().any(|seen| seen == id) {
-                        return Ok(step);
-                    }
-                    self.stream_events.push_back(id.into());
-                    if self.stream_events.len() > 2048 {
-                        self.stream_events.pop_front();
-                    }
+                if !guarded
+                    && let Some(id) = frame["uuid"].as_str()
+                    && !self.stream_events.record(id)
+                {
+                    return Ok(step);
                 }
                 let event_start = step.events.len();
                 self.stream(&frame, &mut step)?;
@@ -6841,7 +6695,7 @@ impl Claude {
                     && frame["subtype"] == "success"
                     && self.interruption.is_none()
                     && !self.stop_marked
-                    && self.started_generation == Some(self.attention_generation);
+                    && self.started_turn.is_some();
                 let had_turn = self.busy;
                 let interruption = self.interruption.take();
                 let native_stop = std::mem::take(&mut self.stop_marked);
@@ -6963,7 +6817,7 @@ impl Claude {
                         publish_turn_outcome(key, outcome, execution, &mut step);
                     }
                 }
-                self.attention_generation = self.attention_generation.wrapping_add(1);
+                self.advance_attention_generation();
                 self.suggestion_turn = (can_suggest && self.pending.is_empty()).then(|| {
                     (
                         self.attention_generation,
@@ -8957,53 +8811,6 @@ fn tool_content(name: &str, input: &Value, cwd: &Path) -> ItemContent {
         },
     }
 }
-/// A streaming tool call as the view is shown it while its input arrives.
-///
-/// How a call is presented depends on its whole input, which only exists once
-/// its block stops. A row that read "Called Bash" while a command streamed and
-/// "Ran cargo test" once it stopped would change what it says it did, so a call
-/// whose name settles its verb takes that form from its first fragment, filled
-/// with whatever of its input has arrived. An edit's verb depends on what it
-/// replaces, so it is an edit not yet described; any other call is shown as
-/// the tool call it stays.
-fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
-    let ItemContent::Tool { name, .. } = &item.content else {
-        return item.clone();
-    };
-    // Only the presentation is new: the call's raw input, which a command
-    // row does not carry, is not copied for every fragment.
-    let shown = |content| Item {
-        started_at: item.started_at,
-        id: item.id.clone(),
-        role: item.role,
-        content,
-        at: item.at,
-    };
-    let action = match name.as_str() {
-        "Bash" => CommandAction::Run,
-        "Read" => CommandAction::Read,
-        "Grep" => CommandAction::Search,
-        "Glob" => CommandAction::List,
-        "Edit" | "MultiEdit" | "Write" => {
-            return shown(ItemContent::Changes {
-                changes: Vec::new(),
-                status: ToolStatus::Running,
-            });
-        }
-        _ => return item.clone(),
-    };
-    let content = match tool_content(name, input.value(), cwd) {
-        content @ ItemContent::Command { .. } => content,
-        _ => command_content(
-            String::new(),
-            String::new(),
-            cwd.to_string_lossy().into_owned(),
-            action,
-        ),
-    };
-    shown(content)
-}
-
 fn command_content(
     label: String,
     command: String,
@@ -9639,271 +9446,6 @@ fn encoded_len(value: &impl serde::Serialize) -> Result<usize, String> {
 }
 
 impl Claude {
-    fn stream(&mut self, frame: &Value, step: &mut Step) -> Result<(), String> {
-        let event = &frame["event"];
-        let parent = string(frame, "parent_tool_use_id");
-        match required(event, "type")? {
-            "message_start" => {
-                let id = self
-                    .streams
-                    .start(parent, required(&event["message"], "id"))?;
-                if parent.is_empty() {
-                    self.confirm_root_message(frame, id, step);
-                    self.update_usage(&event["message"]["usage"], step);
-                    self.observe_request(&event["message"]["usage"], step);
-                    self.status(true, WORKING, step);
-                } else {
-                    // Only actual new child API activity clears a retryable
-                    // child failure; an unrelated background notice cannot.
-                    step.events.push(Event::Subagent {
-                        id: parent.into(),
-                        kind: String::new(),
-                        description: String::new(),
-                        status: self
-                            .unconfirmed_agents
-                            .remove(parent)
-                            .then_some(ToolStatus::Running),
-                        background: None,
-                        model: None,
-                        waiting: Some(false),
-                        detail: Some(String::new()),
-                    });
-                }
-            }
-            "content_block_start" => {
-                let block = &event["content_block"];
-                let block_type = required(block, "type")?;
-                // Overflow still requires valid known protocol fields.
-                if matches!(block_type, "tool_use" | "server_tool_use") {
-                    required(block, "id")?;
-                    required(block, "name")?;
-                }
-                let index = event["index"].as_u64();
-                match self.streams.start_block(parent, index, |message, index| {
-                    let item = match block_type {
-                        "text" => text_item(
-                            format!("{message}:{index}"),
-                            Role::Assistant,
-                            string(block, "text").into(),
-                            false,
-                        ),
-                        "thinking" => text_item(
-                            format!("{message}:{index}"),
-                            Role::Assistant,
-                            string(block, "thinking").into(),
-                            true,
-                        ),
-                        "redacted_thinking" => text_item(
-                            format!("{message}:{index}"),
-                            Role::Assistant,
-                            "[Redacted thinking]".into(),
-                            true,
-                        ),
-                        "tool_use" | "server_tool_use" => Item {
-                            id: string(block, "id").into(),
-                            role: Role::Assistant,
-                            content: ItemContent::Tool {
-                                name: string(block, "name").into(),
-                                input: String::new(),
-                                output: String::new(),
-                                status: ToolStatus::Running,
-                            },
-                            started_at: None,
-                            at: None,
-                        },
-                        _ => return None,
-                    };
-                    Some(Block {
-                        item,
-                        input: StreamedInput::default(),
-                    })
-                })? {
-                    BlockStart::Truncated { warn } => {
-                        if warn {
-                            step.events.push(Event::Error {
-                                message: "Claude message has too many streaming blocks; its remaining blocks appear as each completes".into(),
-                                fatal: false,
-                            });
-                        }
-                    }
-                    BlockStart::Stored(None) => {
-                        self.warn_unknown("stream content", block_type);
-                        if parent.is_empty() {
-                            self.turn_unsupported_content = true;
-                        }
-                    }
-                    BlockStart::Stored(Some(block)) => {
-                        if parent.is_empty() {
-                            self.turn_visible_content = true;
-                        }
-                        if !matches!(&block.item.content, ItemContent::Tool { .. })
-                            || !Self::completed_tool(&self.tools, Some(parent), &block.item.id)
-                        {
-                            step.events.push(Event::Item(streamed(
-                                &block.item,
-                                &block.input,
-                                &self.cwd,
-                            )));
-                        }
-                    }
-                }
-            }
-            "content_block_delta" => {
-                let stream = self
-                    .streams
-                    .by_parent
-                    .get_mut(parent)
-                    .ok_or("Claude delta arrived before message_start")?;
-                let index = event["index"].as_u64().ok_or("Claude delta has no index")?;
-                let delta = &event["delta"];
-                let delta_type = required(delta, "type")?;
-                let block = stream.blocks.get_mut(&index);
-                if matches!(block, Some(None)) {
-                    return Ok(());
-                }
-                if matches!(delta_type, "signature_delta" | "citations_delta") {
-                    return Ok(());
-                }
-                let payload_field = match delta_type {
-                    "text_delta" => "text",
-                    "thinking_delta" => "thinking",
-                    "input_json_delta" => "partial_json",
-                    other => {
-                        self.warn_unknown("stream delta", other);
-                        return Ok(());
-                    }
-                };
-                // A discarded known block still requires a well-formed known
-                // delta. Only an explicitly ignored future block bypasses its
-                // payload, above; budget truncation must not hide corruption.
-                if !delta[payload_field].is_string() {
-                    return Err(if delta_type == "input_json_delta" {
-                        "Claude tool input delta has no string payload"
-                    } else {
-                        "Claude text delta has no string payload"
-                    }
-                    .into());
-                }
-                let Some(Some(Block {
-                    item,
-                    input: streamed_input,
-                })) = block
-                else {
-                    if stream.truncated {
-                        return Ok(());
-                    }
-                    return Err("Claude delta arrived without its content block".into());
-                };
-                if matches!(&item.content, ItemContent::Tool { .. })
-                    && Self::completed_tool(&self.tools, Some(parent), &item.id)
-                {
-                    return Ok(());
-                }
-                match (&mut item.content, delta_type) {
-                    (ItemContent::Text { text, thinking, .. }, "text_delta" | "thinking_delta") => {
-                        let value = delta[if *thinking { "thinking" } else { "text" }]
-                            .as_str()
-                            .ok_or("Claude text delta has no string payload")?;
-                        if text.len().saturating_add(value.len()) > MAX_PAYLOAD {
-                            return Err("Claude streamed text exceeds the 30 MiB item limit".into());
-                        }
-                        text.push_str(value);
-                        step.events.push(Event::TextDelta {
-                            id: item.id.clone(),
-                            role: Role::Assistant,
-                            thinking: *thinking,
-                            delta: value.into(),
-                        });
-                    }
-                    (ItemContent::Tool { input, .. }, "input_json_delta") => {
-                        let value = string(delta, "partial_json");
-                        if input.len().saturating_add(value.len()) > MAX_PAYLOAD {
-                            return Err(
-                                "Claude streamed tool input exceeds the 30 MiB item limit".into()
-                            );
-                        }
-                        input.push_str(value);
-                        streamed_input.push(value);
-                        step.events
-                            .push(Event::Item(streamed(item, streamed_input, &self.cwd)));
-                    }
-                    (_, other) => step.events.push(Event::Error {
-                        message: format!("Unsupported Claude stream delta {other}"),
-                        fatal: false,
-                    }),
-                }
-            }
-            "content_block_stop" => {
-                let Some(block) = self.streams.stop_block(parent, event["index"].as_u64())? else {
-                    return Ok(());
-                };
-                let mut item = block.item.clone();
-                if Self::completed_tool(&self.tools, Some(parent), &item.id) {
-                    return Ok(());
-                }
-                if let ItemContent::Tool { name, input, .. } = &item.content {
-                    let parsed = if input.is_empty() {
-                        Value::Null
-                    } else if let Ok(parsed) = serde_json::from_str::<Value>(input) {
-                        parsed
-                    } else {
-                        // Claude Code closes a block cut off by a retried
-                        // request with a synthetic stop. Its call was
-                        // discarded, never run, so it leaves the transcript.
-                        let key = ScopedId::new(Some(parent), &item.id);
-                        self.forget_tool(&key);
-                        step.events.push(Event::ItemsRemoved {
-                            ids: vec![item.id.clone()],
-                        });
-                        return Ok(());
-                    };
-                    // Classification needs the whole input, so the fragments
-                    // had accumulated as a plain tool call. Compare with the
-                    // projection the view last saw while the call streamed.
-                    let content = tool_content(name, &parsed, &self.cwd);
-                    let shown = streamed(&block.item, &block.input, &self.cwd).content;
-                    if cacheable_tool_input(&parsed)? {
-                        self.remember_tool_input(Some(parent), &item.id, &parsed);
-                    }
-                    if matches!(content, ItemContent::Changes { .. }) {
-                        self.edit_tools
-                            .insert(ScopedId::new(Some(parent), &item.id), name.clone());
-                    }
-                    item.content = content;
-                    if shown != item.content {
-                        step.events.push(Event::Item(item.clone()));
-                    }
-                    self.tool(Some(parent), &item);
-                }
-            }
-            "message_delta" => {
-                if parent.is_empty() {
-                    self.update_usage(&event["usage"], step);
-                }
-            }
-            "message_stop" => self.streams.stop(parent),
-            "ping" => {}
-            "error" => {
-                let message = content_text(&event["error"]);
-                if !parent.is_empty() {
-                    // Transient child detail is cleared by terminal task
-                    // notifications. Keep explicit API failures in that child's
-                    // transcript as well, with the same exact original cause.
-                    step.events.push(Event::Item(child_failure_item(
-                        frame,
-                        "stream-error",
-                        message.clone(),
-                    )));
-                }
-                step.events.push(Event::Error {
-                    message,
-                    fatal: false,
-                });
-            }
-            other => self.warn_unknown("stream event", other),
-        }
-        Ok(())
-    }
     fn permission_denied(
         &mut self,
         parent: Option<&str>,
@@ -12775,6 +12317,7 @@ mod plan;
 use super::saved;
 mod stop_markers;
 mod streamed_input;
+mod streaming;
 mod tool_bodies;
 
 #[cfg(test)]
