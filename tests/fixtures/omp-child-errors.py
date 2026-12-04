@@ -15,6 +15,7 @@ Each diagnostic ends with a line naming its byte count, which the preview
 leaves out; a copy holding that line holds the whole original. The prompt
 `retry-cannot-start` adds a worker whose retry fails before a second agent end.
 `full-child-history` fills its live buffer before sending the saved transcript.
+`late-child-end` sends a saved reply before the live end of that same reply.
 `hold-for-update` keeps a turn active until the client aborts it.
 `yield-before-result` emits a background reply before the original prompt result.
 `late-failed-result` fails that prompt while the background reply succeeds.
@@ -55,6 +56,8 @@ FIRST_LINE = "The fixture request failed."
 RETRY_CHILD = "retry-worker"
 RETRY_TASK = "Check the offline retry path."
 RETRY_ERROR = "The provider ran out of quota."
+HISTORY_CHILD = "history-worker"
+HISTORY_TASK = "Read the offline records."
 ROSTER_CHILD = "roster-worker"
 ROSTER_TASK = "Check the saved records."
 
@@ -225,6 +228,13 @@ class Peer:
         if prompt in {"yield-before-result", "late-failed-result", "late-failed-result-after-switch"}:
             self.yield_before_result(request, user, prompt)
             return
+        if prompt == "late-child-end":
+            self.send({"type": "subagent_lifecycle", "payload": {
+                "id": HISTORY_CHILD, "agent": "task", "description": "History worker",
+                "task": HISTORY_TASK, "status": "started",
+            }})
+            self.finish(user, message("assistant", self.clock, "Open History worker to read the report."))
+            return
         announce_retry = prompt in {"retry-cannot-start", "full-child-history"} and self.retry_status is None
         if announce_retry:
             self.retry_status = "running"
@@ -334,6 +344,27 @@ class Peer:
         self.retry_status = "failed"
         self.send({"type": "subagent_lifecycle", "payload": self.retry_worker()})
 
+    def racing_child_history(self, request):
+        def emit(event):
+            self.send({"type": "subagent_event", "payload": {"id": HISTORY_CHILD, "event": event}})
+
+        earlier = message("user", 10, HISTORY_TASK)
+        saved = message("assistant", 11, "The records match the source. No corrections needed.")
+        saved["completedAt"] = 12
+        start = {"role": "assistant", "timestamp": 11, "content": []}
+        partial = {**start, "content": [{"type": "text", "text": "The records match"}]}
+        emit({"type": "message_start", "message": start})
+        emit({"type": "message_update", "message": partial, "assistantMessageEvent": {
+            "type": "text_delta", "contentIndex": 0, "delta": "The records match", "partial": partial,
+        }})
+        self.answer(request, {"messages": [earlier, saved]})
+        emit({"type": "message_end", "message": saved})
+        emit({"type": "agent_end", "isTerminal": True, "messages": [earlier, saved]})
+        self.send({"type": "subagent_lifecycle", "payload": {
+            "id": HISTORY_CHILD, "agent": "task", "description": "History worker",
+            "task": HISTORY_TASK, "status": "completed",
+        }})
+
     def roster_race(self, request):
         if self.roster_sent:
             self.answer(request, {"subagents": []})
@@ -387,6 +418,9 @@ class Peer:
                 children.append(self.retry_worker())
             self.answer(request, {"subagents": children})
         elif kind == "get_subagent_messages":
+            if request.get("subagentId") == HISTORY_CHILD:
+                self.racing_child_history(request)
+                return
             if self.stale_roster and request.get("subagentId") == ROSTER_CHILD:
                 self.answer(request, {"messages": [
                     message("user", 10, ROSTER_TASK),
