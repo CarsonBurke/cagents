@@ -1892,7 +1892,7 @@ fn process_admitted_request(
                 },
         } => {
             use crate::device_service::GitOperation;
-            drop(_shared);
+            drop(shared);
             let (name, close_sessions) = match operation {
                 GitOperation::RemoveWorktree { name } => (name, false),
                 GitOperation::CloseAndRemoveWorktree { name } => (name, true),
@@ -1905,7 +1905,7 @@ fn process_admitted_request(
         ClientRequest::DeviceOperation {
             operation: crate::device_service::Operation::CloseSessions(scope),
         } => {
-            drop(_shared);
+            drop(shared);
             let reply = project_sessions::close(
                 host,
                 client_id,
@@ -2002,7 +2002,7 @@ fn process_admitted_request(
                     use crate::device_service::{self, Operation};
                     let reply = match operation {
                         Operation::AccountsRead | Operation::AccountsRefresh => {
-                            device_service::accounts(|| drop(_shared))
+                            device_service::accounts(|| drop(shared))
                         }
                         Operation::Repository(request) => {
                             cagents_source_control::device::execute(request)
@@ -2021,7 +2021,7 @@ fn process_admitted_request(
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::DeviceTrust { request } => {
-            drop(_shared);
+            drop(shared);
             let reply = super::device_trust::process(host, request)?;
             Ok((ServerResponse::DeviceTrust(reply), Vec::new(), false))
         }
@@ -2030,7 +2030,7 @@ fn process_admitted_request(
             Ok((ServerResponse::PeerChallenge { nonce }, Vec::new(), false))
         }
         ClientRequest::PeerAuthenticate { peer, claim, proof } => {
-            drop(_shared);
+            drop(shared);
             let authority =
                 super::device_trust::authenticate(host, client_id, peer, &claim, &proof)?;
             Ok((
@@ -2044,7 +2044,7 @@ fn process_admitted_request(
             device,
             nonce,
         } => {
-            drop(_shared);
+            drop(shared);
             let (peer, claim, proof) =
                 super::device_trust::sign(host, &authority, &device, &nonce)?;
             Ok((
@@ -2059,12 +2059,12 @@ fn process_admitted_request(
             false,
         )),
         ClientRequest::ProviderStatus => {
-            drop(_shared);
+            drop(shared);
             let providers = super::provider_status::snapshot()?;
             Ok((ServerResponse::ProviderStatus(providers), Vec::new(), false))
         }
         ClientRequest::ProviderUpdate { provider } => {
-            drop(_shared);
+            drop(shared);
             let providers = super::provider_update::request(
                 host,
                 provider,
@@ -2073,7 +2073,7 @@ fn process_admitted_request(
             Ok((ServerResponse::ProviderStatus(providers), Vec::new(), false))
         }
         ClientRequest::ProviderManage { provider } => {
-            drop(_shared);
+            drop(shared);
             let providers = super::provider_update::request(
                 host,
                 provider,
@@ -2085,7 +2085,7 @@ fn process_admitted_request(
             // Admission was checked above. A board may wait on scans and
             // GitHub for its bound, which must not hold the fence that
             // shutdown and upgrades take.
-            drop(_shared);
+            drop(shared);
             let work = host
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2104,7 +2104,7 @@ fn process_admitted_request(
             Ok((ServerResponse::Work(response), Vec::new(), false))
         }
         ClientRequest::WatchDeviceStats => {
-            drop(_shared);
+            drop(shared);
             let (watch, delivery, proof) = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 (
@@ -2129,7 +2129,7 @@ fn process_admitted_request(
         }
         ClientRequest::WatchWork => {
             // Like a board read, the first answer may wait on scans.
-            drop(_shared);
+            drop(shared);
             let (work, delivery) = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 (
@@ -2156,7 +2156,7 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::WatchConversationPullRequests { conversation } => {
-            drop(_shared);
+            drop(shared);
             let (work, delivery) = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 (
@@ -2390,7 +2390,7 @@ fn process_admitted_request(
                 .map(|notifications| notifications.test());
             // Admission covers enqueueing the test. Only this connection
             // waits for the desktop to report its outcome.
-            drop(_shared);
+            drop(shared);
             let outcome = match answer {
                 None => crate::notifications::TestOutcome::Unavailable(
                     "this daemon has no notification service".into(),
@@ -2424,7 +2424,7 @@ fn process_admitted_request(
                 .and_then(|relay| relay.test());
             // Only this caller waits for the test. A slow relay cannot hold
             // admission for shutdown, upgrades or exclusive workspace work.
-            drop(_shared);
+            drop(shared);
             let outcome = match answer {
                 Ok(answer) => match answer.recv_timeout(crate::notifications::TEST_TIMEOUT) {
                     Ok(outcome) => outcome,
@@ -2576,7 +2576,7 @@ fn process_admitted_request(
         }
         ClientRequest::BeginChatClose { receipt, session } => {
             let journal = super::chat::background_close::journal(host)?;
-            let admission = _shared
+            let admission = shared
                 .as_ref()
                 .expect("chat close has shared admission")
                 .retain(control_gate(host));
@@ -2586,7 +2586,7 @@ fn process_admitted_request(
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::ReadChatClose { receipt } => {
-            drop(_shared);
+            drop(shared);
             let journal = super::chat::background_close::journal(host)?;
             Ok((
                 ServerResponse::ChatCloseOutcome(journal.read(receipt)?),
@@ -3210,7 +3210,7 @@ fn process_admitted_request(
             };
             let paired = terminal_close_pair(host, terminal_id, &handle)?;
             let pin = retention_pin_generation(host, terminal_id);
-            drop(_shared);
+            drop(shared);
             let close = reserve_terminal_close(
                 host,
                 terminal_id,
@@ -3332,7 +3332,7 @@ fn process_admitted_request(
                     false,
                 ));
             }
-            drop(_shared);
+            drop(shared);
             let close = reserve_terminal_close(
                 host,
                 session.id,
@@ -3392,7 +3392,7 @@ fn process_admitted_request(
             };
             let paired = terminal_close_pair(host, terminal_id, &handle)?;
             let pin = retention_pin_generation(host, terminal_id);
-            drop(_shared);
+            drop(shared);
             let mut close = reserve_terminal_close(
                 host,
                 terminal_id,
