@@ -533,18 +533,18 @@ impl HostState {
                             .live_proof()
                             .is_some_and(|proof| proof.is_complete())
                 });
-            if adopted
-                || (continues(source, &candidate.session)
-                    && (!candidate.handle.is_completed() || retained))
+            let continued = continues(source, &candidate.session)
+                && (!candidate.handle.is_completed() || retained);
+            if !adopted && !continued {
+                continue;
+            }
+            if self.close_or_transition_owns_retry_source(*id)
+                || (!adopted && !same_work(source, &candidate.session))
+                || matching.replace(*id).is_some()
             {
-                if self.close_or_transition_owns_retry_source(*id)
-                    || (!adopted && !same_work(source, &candidate.session))
-                    || matching.replace(*id).is_some()
-                {
-                    return Err(unavailable(
-                        "Another terminal already holds this recovery lineage",
-                    ));
-                }
+                return Err(unavailable(
+                    "Another terminal already holds this recovery lineage",
+                ));
             }
         }
         if let Some(id) = matching {
