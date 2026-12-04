@@ -108,6 +108,7 @@ type Unsent = (ModelRequest, std::time::SystemTime);
 pub(super) struct ModelRequest {
     pub(super) edit: ModelEdit,
     pub(super) seed_attempt: Option<uuid::Uuid>,
+    saved_checkout_attempt: Option<uuid::Uuid>,
     placement_close: Option<(uuid::Uuid, Box<crate::workspace_model::views::Pane>)>,
     close_committed_at: Option<std::time::SystemTime>,
     #[cfg(feature = "development")]
@@ -120,6 +121,7 @@ impl From<ModelEdit> for ModelRequest {
         Self {
             edit,
             seed_attempt,
+            saved_checkout_attempt: None,
             placement_close: None,
             close_committed_at: None,
             #[cfg(feature = "development")]
@@ -264,6 +266,11 @@ pub enum ModelUpdate {
     },
     SeedRefused {
         scope: crate::workspace_model::views::Scope,
+        attempt: uuid::Uuid,
+        error: String,
+    },
+    SavedCheckoutRefused {
+        channel: ChannelId,
         attempt: uuid::Uuid,
         error: String,
     },
@@ -1256,6 +1263,7 @@ fn publish_with_mirror(
         // reconnection rather than the edit.
         *pending = Some((request.clone(), first));
         let seed_attempt = request.seed_attempt;
+        let saved_checkout_attempt = request.saved_checkout_attempt;
         let placement = request
             .placement_close
             .as_ref()
@@ -1372,6 +1380,15 @@ fn publish_with_mirror(
                             scope: scope.clone(),
                             attempt: seed_attempt.expect("a seed publication has an attempt"),
                             error: message.clone(),
+                        });
+                    }
+                    if let (ModelEdit::CreateChannel { id, .. }, Some(attempt)) =
+                        (&request, saved_checkout_attempt)
+                    {
+                        let _ = updates.send_blocking(ModelUpdate::SavedCheckoutRefused {
+                            channel: *id,
+                            attempt,
+                            error: error.to_string(),
                         });
                     }
                     if let (
@@ -2763,6 +2780,20 @@ impl Cagents {
                 tracing::warn!(?scope, %error, "the registry refused a view seed");
                 self.reconcile_shared_views()
             }
+            ModelUpdate::SavedCheckoutRefused {
+                channel,
+                attempt,
+                error,
+            } => {
+                let scope = crate::workspace_model::views::Scope::Channel(channel);
+                if self.shared_views.awaiting_saved_checkouts.get(&scope) != Some(&attempt) {
+                    return Task::none();
+                }
+                self.shared_views.awaiting_saved_checkouts.remove(&scope);
+                self.shared_views.refused_saved_checkouts.insert(scope);
+                tracing::debug!(%channel, %error, "Deferred publication of a saved channel");
+                self.reconcile_shared_views()
+            }
             ModelUpdate::ViewRefused {
                 scope,
                 operation,
@@ -3704,8 +3735,19 @@ impl Cagents {
         // that is the only order two windows can agree on without a clock they
         // share.
         // Each project is opened at most once in a pass, before its channels.
+        if !self.shared_views.awaiting_saved_checkouts.is_empty()
+            || !self.shared_views.refused_saved_checkouts.is_empty()
+        {
+            let absent = republished.iter().copied().collect::<HashSet<_>>();
+            let still_unshared = |scope: &crate::workspace_model::views::Scope| matches!(scope, crate::workspace_model::views::Scope::Channel(id) if absent.contains(id));
+            self.shared_views
+                .awaiting_saved_checkouts
+                .retain(|scope, _| still_unshared(scope));
+            self.shared_views
+                .refused_saved_checkouts
+                .retain(still_unshared);
+        }
         if !self.workspace_write_held() {
-            self.shared_views.awaiting_saved_checkouts.clear();
             let mut opened = HashSet::new();
             if repositories.is_none()
                 && std::mem::take(&mut self.shared_views.unintroduced_projects)
@@ -3713,7 +3755,7 @@ impl Cagents {
                 self.introduce_open_projects(&model, &mut opened);
             }
             for id in republished {
-                self.publish_shared_channel(id, &model, &mut opened);
+                self.publish_shared_channel(id, &model, &mut opened, repositories);
             }
         }
         phase.mark("reconcile_publish");
@@ -4741,6 +4783,7 @@ impl Cagents {
         id: ChannelId,
         model: &WorkspaceModel,
         opened: &mut HashSet<PathBuf>,
+        repositories: Option<&[&Path]>,
     ) {
         let Some(channel) = self.durable.channels.iter().find(|local| local.id == id) else {
             return;
@@ -4748,21 +4791,31 @@ impl Cagents {
         let title = channel.title.clone();
         let title_source = channel.title_source;
         let checkout = channel.checkout.clone();
-        if checkout.is_some() {
-            // The daemon validates again. Wait for its channel row before
-            // seeding panes: a seed for a nonexistent scope is a no-op.
-            self.shared_views
-                .awaiting_saved_checkouts
-                .insert(crate::workspace_model::views::Scope::Channel(id));
+        let scope = crate::workspace_model::views::Scope::Channel(id);
+        if self
+            .shared_views
+            .awaiting_saved_checkouts
+            .contains_key(&scope)
+        {
+            return;
         }
         let project_id = channel.project_id;
         let Some(project) = self.sidebar_model.project(project_id) else {
+            if checkout.is_some() {
+                self.shared_views.refused_saved_checkouts.insert(scope);
+            }
             return;
         };
         let repository = project.repository.clone();
         if self.project_ui.closed.contains(&repository) {
             return;
         }
+        if self.shared_views.refused_saved_checkouts.contains(&scope)
+            && !repositories.is_some_and(|paths| paths.contains(&repository.as_path()))
+        {
+            return;
+        }
+        let saved_checkout_attempt = checkout.is_some().then(uuid::Uuid::new_v4);
         let checkout = if let Some(checkout) = checkout {
             let validated = canonical_repository(&repository).and_then(|repository| {
                 crate::workspace_model::canonical_channel_checkout(&repository, &checkout)
@@ -4771,6 +4824,7 @@ impl Cagents {
                 Ok(checkout) => checkout,
                 Err(error) => {
                     // Keep the saved path so a later reconciliation can retry.
+                    self.shared_views.refused_saved_checkouts.insert(scope);
                     tracing::debug!(channel = %id, %error, "Deferred publication of a saved channel");
                     return;
                 }
@@ -4790,13 +4844,28 @@ impl Cagents {
         // Carrying the title this window already derived, unlike a fresh
         // creation: a channel being reintroduced has a name the user has seen,
         // and publishing it empty would blank it in every other window.
-        self.publish_model_edit(ModelEdit::CreateChannel {
+        let mut request = ModelRequest::from(ModelEdit::CreateChannel {
             id,
             repository,
             title,
             title_source,
             checkout,
         });
+        request.saved_checkout_attempt = saved_checkout_attempt;
+        if let Some(admission) = self.workspace_write_admission() {
+            let queued = self.publish_model_request(&admission, request);
+            if let Some(attempt) = saved_checkout_attempt {
+                if queued {
+                    // A seed for a nonexistent channel is a no-op. Wait for
+                    // the daemon to publish the channel row before seeding.
+                    self.shared_views
+                        .awaiting_saved_checkouts
+                        .insert(scope, attempt);
+                } else {
+                    self.shared_views.refused_saved_checkouts.insert(scope);
+                }
+            }
+        }
     }
 
     /// Publishes a project this window opened.

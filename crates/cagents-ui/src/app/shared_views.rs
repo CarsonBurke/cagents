@@ -367,7 +367,9 @@ fn view_scope_hold<'a>(
     mut scopes: impl Iterator<Item = &'a Scope>,
 ) -> Option<&'static str> {
     scopes.find_map(|scope| {
-        if !state.initialized.contains(scope) {
+        if state.refused_saved_checkouts.contains(scope) {
+            Some("its saved checkout could not be verified")
+        } else if !state.initialized.contains(scope) {
             Some("the shared workspace has not admitted its view")
         } else if state.seed_failures.contains_key(scope) {
             Some("the shared workspace refused its saved view")
@@ -522,8 +524,10 @@ pub(super) struct State {
     pub deferred_default: Option<(Scope, PathBuf)>,
     pub defaults: Revisioned<HashMap<CardId, TerminalSession>>,
     default_requests: HashSet<CardId>,
-    /// Saved checkout channels waiting for a row from the registry.
-    pub(super) awaiting_saved_checkouts: HashSet<Scope>,
+    /// Submitted saved channels waiting for a row, keyed by publication attempt.
+    pub(super) awaiting_saved_checkouts: HashMap<Scope, uuid::Uuid>,
+    /// Saved channels held locally until checkout publication can be retried.
+    pub(super) refused_saved_checkouts: HashSet<Scope>,
     /// Scopes waiting for channel publication or canonical pane adoption.
     pub blocked: HashSet<Scope>,
     /// Cards fenced from shared projection and publication, keeping their
@@ -557,14 +561,17 @@ struct DeferredViewConflict {
 
 impl State {
     pub(super) fn reset_blocked_scopes(&mut self) {
-        self.blocked.clone_from(&self.awaiting_saved_checkouts);
+        self.blocked.clone_from(&self.refused_saved_checkouts);
+        self.blocked
+            .extend(self.awaiting_saved_checkouts.keys().cloned());
     }
 
     /// Whether an empty local strip means `scope` is empty rather than not
-    /// yet loaded: its shared panes have been admitted, or the registry
-    /// refused its seed and this window keeps the scope's panes locally.
+    /// yet loaded: its shared panes have been admitted, or a refusal means
+    /// this window keeps the scope's panes locally.
     pub(super) fn scope_settled(&self, scope: &Scope) -> bool {
-        self.seed_failures.contains_key(scope)
+        self.refused_saved_checkouts.contains(scope)
+            || self.seed_failures.contains_key(scope)
             || (self.initialized.contains(scope)
                 && !self.seeding.contains(scope)
                 && !self.blocked.contains(scope))
@@ -767,6 +774,7 @@ impl State {
             defaults,
             default_requests,
             awaiting_saved_checkouts,
+            refused_saved_checkouts,
             blocked,
             quarantined,
             detached_closes,
@@ -821,6 +829,7 @@ impl State {
             defaults: defaults.clone(),
             default_requests: default_requests.clone(),
             awaiting_saved_checkouts: awaiting_saved_checkouts.clone(),
+            refused_saved_checkouts: refused_saved_checkouts.clone(),
             blocked: blocked.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
@@ -1539,7 +1548,11 @@ impl Cagents {
         };
         view_scope_hold(
             &self.shared_views,
-            discovery.scopes.iter().map(|scope| &**scope),
+            discovery
+                .scopes
+                .iter()
+                .map(|scope| &**scope)
+                .filter(|scope| !self.shared_views.refused_saved_checkouts.contains(*scope)),
         )
     }
 

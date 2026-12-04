@@ -14,6 +14,8 @@ use crate::app::worktree_ui::listed_worktree;
 pub enum Action {
     /// Opens the new-worktree dialog on the channel's branch and folder.
     Recreate(ChannelId),
+    /// Rechecks the saved checkout before offering the channel to the registry.
+    RetrySharing(ChannelId),
     /// Deletes the channel, closing its panes, once confirmed.
     Close(ChannelId),
 }
@@ -52,6 +54,12 @@ fn label(branch: Option<&str>, path: &Path) -> String {
 }
 
 impl Cagents {
+    pub(in crate::app) fn checkout_sharing_refused(&self, id: ChannelId) -> bool {
+        self.shared_views
+            .refused_saved_checkouts
+            .contains(&crate::workspace_model::views::Scope::Channel(id))
+    }
+
     /// Records the branch of each worktree `project_id` lists, for the
     /// channel whose worktree is later removed.
     pub(in crate::app) fn remember_worktree_branches(&mut self, project_id: ProjectId) {
@@ -84,7 +92,8 @@ impl Cagents {
         if project.kind != ProjectKind::Git
             || project.worktrees.is_empty()
             || project.unreachable.is_some()
-            || listed_worktree(project, &self.known_worktree_roots, path).is_some()
+            || (!self.checkout_sharing_refused(id)
+                && listed_worktree(project, &self.known_worktree_roots, path).is_some())
         {
             return None;
         }
@@ -110,6 +119,9 @@ impl Cagents {
             .iter()
             .find(|channel| channel.id == id)?;
         let checkout = channel.checkout.as_deref()?;
+        if self.checkout_sharing_refused(id) {
+            return Some(SidebarFocus::Removed);
+        }
         let listed = self
             .sidebar_model
             .project(channel.project_id)
@@ -158,28 +170,45 @@ impl Cagents {
             Action::Close(id) => self.update(Message::Sidebar(SidebarAction::DeleteChannel {
                 channel_id: id,
             })),
+            Action::RetrySharing(id) => {
+                let Some(project) = self
+                    .durable
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == id)
+                    .and_then(|channel| self.sidebar_model.project(channel.project_id))
+                else {
+                    return Task::none();
+                };
+                let repository = project.repository.clone();
+                self.reconcile_workspace_model_for_repository(&repository)
+            }
         }
     }
 
-    /// The notice for the channel this window shows, when its worktree is
-    /// missing.
+    /// Recovery controls for the selected channel's missing or refused checkout.
     pub(in crate::app) fn missing_checkout_banner(&self) -> Element<'_, Message> {
-        let Some(missing) = self
-            .durable
-            .active_channel
-            .and_then(|id| self.missing_checkout(id))
-        else {
+        let Some(id) = self.durable.active_channel else {
             return iced::widget::Space::new().height(Length::Shrink).into();
         };
+        let missing = self.missing_checkout(id);
+        let refused = self.checkout_sharing_refused(id);
         let severity = NoticeSeverity::Warning;
         let enabled = !self.modal_is_open();
-        let text = format!(
-            "The worktree {} was removed. New terminals open in {}'s main checkout.",
-            missing.label(),
-            missing.project
-        );
-        let actions = vec![
-            crate::interaction::tooltip(
+        let text = if refused {
+            "This channel is only in this window because its saved checkout could not be verified. Move any folder occupying the saved path or restore the worktree, then retry sharing.".to_owned()
+        } else if let Some(missing) = &missing {
+            format!(
+                "The worktree {} was removed. New terminals open in {}'s main checkout.",
+                missing.label(),
+                missing.project
+            )
+        } else {
+            return iced::widget::Space::new().height(Length::Shrink).into();
+        };
+        let mut actions = Vec::new();
+        if let Some(missing) = missing {
+            actions.push(crate::interaction::tooltip(
                 widget::button::text("Recreate worktree")
                     .id(widget::Id::new("missing-checkout.recreate"))
                     .name("Make the worktree again on its branch, where it was")
@@ -189,16 +218,32 @@ impl Cagents {
                             .then_some(Message::MissingCheckout(Action::Recreate(missing.channel))),
                     ),
                 missing.path.display().to_string(),
-            ),
+            ));
+        }
+        if refused {
+            let in_flight = self
+                .shared_views
+                .awaiting_saved_checkouts
+                .contains_key(&crate::workspace_model::views::Scope::Channel(id));
+            actions.push(
+                widget::button::text("Retry sharing")
+                    .id(widget::Id::new("missing-checkout.retry-sharing"))
+                    .class(notice_surface_button(severity))
+                    .on_press_maybe(
+                        (enabled && !in_flight)
+                            .then_some(Message::MissingCheckout(Action::RetrySharing(id))),
+                    )
+                    .into(),
+            );
+        }
+        actions.push(
             widget::button::text("Delete channel")
                 .id(widget::Id::new("missing-checkout.close"))
                 .name("Delete this channel and close its panes")
                 .class(notice_surface_button(severity))
-                .on_press_maybe(
-                    enabled.then_some(Message::MissingCheckout(Action::Close(missing.channel))),
-                )
+                .on_press_maybe(enabled.then_some(Message::MissingCheckout(Action::Close(id))))
                 .into(),
-        ];
+        );
         notice_surface(
             severity,
             design::body(text).width(Length::Fill).into(),
@@ -206,6 +251,7 @@ impl Cagents {
                 widget::row::with_children(actions)
                     .spacing(space::XS)
                     .align_y(Alignment::Center)
+                    .wrap()
                     .into(),
             ),
             // Its own padding rather than the bars' fixed row: beside the
