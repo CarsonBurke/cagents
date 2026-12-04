@@ -1358,9 +1358,12 @@ impl Store {
 
     pub(super) fn append_history(
         &mut self,
-        append: super::super::protocol::HistoryAppend,
+        mut append: super::super::protocol::HistoryAppend,
     ) -> Result<Vec<String>, String> {
         self.flush_text()?;
+        for item in &mut append.items {
+            crate::chat::recognize_internal_prompt(item);
+        }
         let after = if let Some(id) = append.after {
             if self.ordinal(&id)?.is_some() {
                 Some(id)
@@ -1534,8 +1537,9 @@ impl Store {
         let result = self.with_file_index(|store| {
             let mut writes = Vec::with_capacity(count);
             let mut projected = Vec::new();
-            for event in events {
-                if matches!(event, Event::Item(_)) {
+            for mut event in events {
+                if let Event::Item(item) = &mut event {
+                    crate::chat::recognize_internal_prompt(item);
                     store.observe_opening(&event, &mut projected);
                 }
                 observe(&event);
@@ -1683,6 +1687,19 @@ impl Store {
 
     fn apply_event(&mut self, mut event: Event) -> Result<Vec<Event>, StoreError> {
         self.diagnostics.observe(&mut event);
+        // Built-in notes are recognized from their text alone. Any
+        // lookup for a courier receipt must happen before entering Store.
+        match &mut event {
+            Event::Item(item) => {
+                crate::chat::recognize_internal_prompt(item);
+            }
+            Event::History { items, .. } | Event::LatestHistory { items, .. } => {
+                for item in items {
+                    crate::chat::recognize_internal_prompt(item);
+                }
+            }
+            _ => {}
+        }
         if matches!(
             event,
             Event::SubagentItem { .. }
