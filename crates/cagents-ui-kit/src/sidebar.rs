@@ -645,8 +645,8 @@ impl SidebarChannel {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn tooltip_for_test(&self) -> &str {
-        &self.tooltip
+    pub fn tooltip_for_test(&self) -> Cow<'_, str> {
+        self.tooltip(false)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -688,40 +688,60 @@ impl SidebarChannel {
         }
     }
 
+    fn tooltip(&self, compact: bool) -> Cow<'_, str> {
+        // The rail has no text label, and a custom branch can be truncated
+        // even in the expanded sidebar.
+        if self.main_checkout && (compact || self.title != "main") {
+            Cow::Owned(format!("{} · {}", self.title, self.tooltip))
+        } else {
+            Cow::Borrowed(&self.tooltip)
+        }
+    }
+
     /// What the row's tooltip and accessible name say, rebuilt from the row's
     /// own fields whenever one of them is set, so no builder's text depends
     /// on which ran first.
+    ///
+    /// A channel with someone in it is described by who is there, the
+    /// members its mark's badge counts, followed by any other chats (#3593).
+    /// A channel with nobody in it says how many chats it holds.
     fn describe(&mut self) {
-        let contents = match self.chats {
+        let chats = |count: usize| match count {
             1 => "1 chat".to_owned(),
             other => format!("{other} chats"),
         };
-        let checkout = if self.main_checkout {
-            " · main checkout"
+        let mut tooltip = if self.main_checkout {
+            "Main checkout".to_owned()
         } else {
-            ""
+            self.title.clone()
         };
-        let mut tooltip = format!("{}{checkout} · {contents}", self.title);
-        let mut name = format!(
-            "Open channel {}{}, {contents}{}{}",
-            self.title,
-            if self.main_checkout {
-                ", main checkout"
-            } else {
-                ""
-            },
-            if self.has_panes {
-                ""
-            } else {
-                ", no open panes"
-            },
-            if self.unread {
-                ", unread agent update"
-            } else {
-                ""
+        let mut name = format!("Open channel {}", self.title);
+        if self.main_checkout {
+            name.push_str(", main checkout");
+        }
+        let members = if self.members.is_empty() {
+            let contents = chats(self.chats);
+            tooltip.push_str(" · ");
+            tooltip.push_str(&contents);
+            name.push_str(", ");
+            name.push_str(&contents);
+            String::new()
+        } else {
+            let mut members = self.members.description();
+            // A chat can have no known activity while its provider reconnects.
+            match self.chats.saturating_sub(self.members.agents()) {
+                0 => {}
+                1 => members.push_str("; 1 other chat"),
+                count => members.push_str(&format!("; {count} other chats")),
             }
-        );
-        let members = self.members.description();
+            members
+        };
+        if !self.has_panes {
+            name.push_str(", no open panes");
+        }
+        if self.unread {
+            name.push_str(", unread agent update");
+        }
         // The members already say who is working, waiting or stopped by a
         // usage limit, so the attention line adds only what they don't:
         // unread news, a failure, or an agent the members leave out.
@@ -9590,7 +9610,10 @@ fn channel_view(
             inert,
         ));
     let action = row_quick_delete(
-        crate::interaction::tooltip(action, rail_tooltip(&channel.tooltip, deletion, compact)),
+        crate::interaction::tooltip(
+            action,
+            rail_tooltip(&channel.tooltip(compact), deletion, compact),
+        ),
         &channel.delete_name,
         gated(
             SidebarAction::DeleteChannel {

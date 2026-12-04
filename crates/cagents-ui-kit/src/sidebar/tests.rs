@@ -15332,3 +15332,82 @@ fn sidebar_hover_preserves_hide_read_visibility_and_releases_when_search_closes(
     state.apply(&SidebarAction::CloseControls);
     assert!(!state.list_held());
 }
+
+/// A channel's tooltip and accessible name list the members its badge
+/// counts, then the other chats (#3593): two shells beside two ended
+/// chats say both, one other chat is singular, and a channel whose
+/// members are all it holds adds nothing after them.
+#[test]
+fn a_channel_describes_the_members_its_badge_counts() {
+    use crate::agent::Provider;
+
+    let row = |title: &str, chats: usize, members: ChannelMembers| {
+        SidebarChannel::new(
+            ChannelId::new(),
+            title.into(),
+            false,
+            None,
+            false,
+            chats,
+            true,
+            0,
+        )
+        .with_members(members)
+    };
+    let mut shells = ChannelMembers::default();
+    shells.add_terminal();
+    shells.add_terminal();
+    let mut agent = ChannelMembers::default();
+    agent.add_agent(Provider::Claude, ChannelMemberState::Idle);
+
+    let channel = row("main", 2, shells);
+    assert_eq!(
+        channel.tooltip_for_test(),
+        "main\n2 Terminals; 2 other chats"
+    );
+    assert_eq!(
+        channel.accessible_name_for_test(),
+        "Open channel main, 2 Terminals; 2 other chats"
+    );
+    assert_eq!(
+        row("main", 2, agent).tooltip_for_test(),
+        "main\nClaude Code, idle; 1 other chat"
+    );
+    assert_eq!(
+        row("main", 0, shells).tooltip_for_test(),
+        "main\n2 Terminals"
+    );
+    assert_eq!(
+        row("main", 1, agent).tooltip_for_test(),
+        "main\nClaude Code, idle"
+    );
+
+    // The main checkout's row names the checkout in place of the branch the
+    // row already shows; its name keeps the row's label first.
+    let checkout = row("main", 2, shells).with_main_checkout(true);
+    assert_eq!(
+        checkout.tooltip_for_test(),
+        "Main checkout\n2 Terminals; 2 other chats"
+    );
+    assert_eq!(
+        checkout.tooltip(true),
+        "main · Main checkout\n2 Terminals; 2 other chats"
+    );
+    assert_eq!(
+        checkout.accessible_name_for_test(),
+        "Open channel main, main checkout, 2 Terminals; 2 other chats"
+    );
+    assert_eq!(
+        row("main", 3, ChannelMembers::default())
+            .with_main_checkout(true)
+            .tooltip_for_test(),
+        "Main checkout · 3 chats"
+    );
+    let checkout = row("release/long-branch-name", 2, shells).with_main_checkout(true);
+    for compact in [false, true] {
+        assert_eq!(
+            checkout.tooltip(compact),
+            "release/long-branch-name · Main checkout\n2 Terminals; 2 other chats"
+        );
+    }
+}

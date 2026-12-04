@@ -4414,6 +4414,91 @@ pub(in crate::app) mod tests {
         assert!(row.members.is_empty(), "the channel keeps its glyph");
     }
 
+    /// The tooltip lists the members its badge counts, followed by the
+    /// remaining chats (#3593). An idle agent and a shell both count as
+    /// members. A channel with no members shows its chat count.
+    #[test]
+    fn a_channel_rows_tooltip_names_whom_its_badge_counts() {
+        use crate::agent::{Activity, ActivityState, Provider};
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let project = ProjectId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        let shell = durable.cards[0].id;
+        let [claude, codex, ended] = [CardId::new(), CardId::new(), CardId::new()];
+        for id in [claude, codex, ended] {
+            let mut chat = durable.cards[0].clone();
+            chat.kind = crate::model::CardKind::Chat(chat_session());
+            chat.id = id;
+            durable.cards.push(chat);
+        }
+        let channel = |cards: Vec<CardId>| ProjectChannel {
+            title_source: Default::default(),
+            id: ChannelId::new(),
+            project_id: project,
+            title: "Investigation".into(),
+            ordinal: 0,
+            shared: false,
+            focused: cards.first().copied(),
+            cards,
+            checkout: None,
+        };
+        durable.channels.push(channel(vec![claude, codex, ended]));
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "project".into(),
+            "/repo".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        for (card, provider, state) in [
+            (claude, Provider::Claude, ActivityState::Idle),
+            (codex, Provider::Codex, ActivityState::Idle),
+            // A native chat may report this during startup or reconnection.
+            (ended, Provider::Claude, ActivityState::Unknown),
+        ] {
+            app.sidebar_state
+                .set_card_activity(card, Activity { provider, state });
+        }
+
+        app.refresh_sidebar_channels();
+        let row = &app.sidebar_model.projects[0].channels[0];
+        assert_eq!(row.members.len(), 2);
+        assert_eq!(
+            row.tooltip_for_test(),
+            "Investigation\nClaude Code, idle; Codex, idle; 1 other chat"
+        );
+        assert!(
+            row.accessible_name_for_test().starts_with(
+                "Open channel Investigation, Claude Code, idle; Codex, idle; 1 other chat"
+            ),
+            "{}",
+            row.accessible_name_for_test()
+        );
+
+        Arc::make_mut(&mut app.durable).channels[0] = channel(vec![claude, shell]);
+        app.refresh_sidebar_channels();
+        let row = &app.sidebar_model.projects[0].channels[0];
+        assert_eq!(row.members.len(), 2);
+        assert_eq!(
+            row.tooltip_for_test(),
+            "Investigation\nClaude Code, idle; Terminal"
+        );
+        assert_eq!(
+            row.accessible_name_for_test(),
+            "Open channel Investigation, Claude Code, idle; Terminal"
+        );
+
+        // Nobody in it: the chat count.
+        app.sidebar_state.clear_agent_activity(claude);
+        app.sidebar_state.clear_agent_activity(codex);
+        Arc::make_mut(&mut app.durable).channels[0] = channel(vec![claude, codex, ended]);
+        app.refresh_sidebar_channels();
+        let row = &app.sidebar_model.projects[0].channels[0];
+        assert!(row.members.is_empty());
+        assert_eq!(row.tooltip_for_test(), "Investigation · 3 chats");
+    }
+
     #[test]
     fn empty_channels_delete_without_confirmation_even_with_closed_cards() {
         for closed_card in [false, true] {

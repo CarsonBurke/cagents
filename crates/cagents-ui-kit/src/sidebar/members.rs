@@ -153,6 +153,11 @@ impl Members {
         self.len() == 0
     }
 
+    /// How many of the members are agents, of every provider and state.
+    pub fn agents(&self) -> usize {
+        self.len() - usize::from(self.terminals)
+    }
+
     /// How many agents, of every provider, are in `state`.
     pub fn agents_in(&self, state: MemberState) -> usize {
         let index = MemberState::ALL
