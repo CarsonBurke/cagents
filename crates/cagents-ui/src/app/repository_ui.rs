@@ -87,7 +87,7 @@ impl Cagents {
             RepositoryAction::Clipboard {
                 op: repository_widget::ClipboardOp::Copy | repository_widget::ClipboardOp::Cut,
                 ..
-            }
+            } | RepositoryAction::CopyDiagnostic { .. }
         ) {
             chat_ui::invalidate_copy_intent();
         }
