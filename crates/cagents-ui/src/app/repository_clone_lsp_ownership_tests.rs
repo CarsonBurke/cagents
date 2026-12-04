@@ -21,8 +21,10 @@ impl CloneLspFixture {
             vec!["init", "-q", "--template="],
             vec!["add", "main.rs", "Cargo.toml"],
         ] {
+            // This guards against a stuck command and allows for slow startup
+            // on a busy test host.
             let output = tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(60),
                 tokio::process::Command::new("/usr/bin/git")
                     .env_clear()
                     .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -34,7 +36,7 @@ impl CloneLspFixture {
                     .output(),
             )
             .await
-            .expect("private Git fixture finishes")
+            .expect("private Git fixture command did not finish within 60 seconds")
             .unwrap();
             assert!(output.status.success(), "{output:?}");
         }
