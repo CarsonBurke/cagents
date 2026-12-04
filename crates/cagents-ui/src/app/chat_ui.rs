@@ -804,7 +804,7 @@ pub enum Action {
     Files(
         Target,
         file_suggestions::Request,
-        Result<file_suggestions::ReadResult, String>,
+        Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ),
     Find(Target, String),
     FindNext(Target, bool),
@@ -4647,11 +4647,22 @@ impl Runtime {
         (!rows.is_empty()).then_some((token, rows))
     }
 
+    fn file_completion_word(&self) -> Option<(usize, usize)> {
+        self.completion_token()
+            .filter(|token| token.sigil == '@')
+            .map(|token| (token.line, token.start))
+    }
+
+    fn file_suggestion_failure(&self) -> Option<&'static str> {
+        self.file_suggestions
+            .failure_message(&self.session.launch.recipe.working_directory)
+    }
+
     /// A new listing can move the highlighted path while the reader browses.
     fn finish_file_suggestions(
         &mut self,
         request: file_suggestions::Request,
-        result: Result<file_suggestions::ReadResult, String>,
+        result: Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ) -> Option<f32> {
         let checkout = &self.session.launch.recipe.working_directory;
         let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(_))) {
@@ -10123,17 +10134,20 @@ impl Cagents {
         runtime.reveal_child_find_match(&key);
         self.begin_find_navigation(target, Some(key))
     }
-    fn refresh_file_suggestions(&mut self, target: Target) -> Task<Message> {
+    fn refresh_file_suggestions(
+        &mut self,
+        target: Target,
+        previous_word: Option<(usize, usize)>,
+    ) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        if !runtime.is_visible()
-            || !runtime
-                .completion_token()
-                .is_some_and(|token| token.sigil == '@')
-        {
+        if !runtime.is_visible() {
             return Task::none();
         }
+        let Some(word) = runtime.file_completion_word() else {
+            return Task::none();
+        };
         if crate::device::is_remote() {
             return if runtime.file_suggestions.show_device_notice() {
                 self.update_device(super::device_ui::Action::Open)
@@ -10142,7 +10156,11 @@ impl Cagents {
             };
         }
         let checkout = &runtime.session.launch.recipe.working_directory;
-        let Some(request) = runtime.file_suggestions.begin(checkout, Instant::now()) else {
+        let opened = previous_word != Some(word);
+        let Some(request) = runtime
+            .file_suggestions
+            .begin(checkout, Instant::now(), opened)
+        else {
             return Task::none();
         };
         let previous = runtime.file_suggestions.paths(checkout);
@@ -17150,7 +17168,17 @@ impl Cagents {
             | Action::AppendProviderDraft(target)
             | Action::AcceptSuggestion(target, _) => Some(*target),
             _ => None,
-        };
+        }
+        .map(|target| {
+            // Only a failed listing needs to distinguish reopening from edits.
+            let word = self
+                .chat_runtime_mut(target)
+                .filter(|runtime| {
+                    runtime.is_visible() && runtime.file_suggestion_failure().is_some()
+                })
+                .and_then(|runtime| runtime.file_completion_word());
+            (target, word)
+        });
         let failed_start_cleanup = match &action {
             Action::Ready(target, ready)
                 if self.chat_ui.completed_queues.contains_key(&target.card)
@@ -17199,7 +17227,9 @@ impl Cagents {
             _ => task,
         };
         let task = match file_suggestions {
-            Some(target) => Task::batch([task, self.refresh_file_suggestions(target)]),
+            Some((target, word)) => {
+                Task::batch([task, self.refresh_file_suggestions(target, word)])
+            }
             None => task,
         };
         self.reconcile_chat_failure_presentations();
@@ -22056,8 +22086,8 @@ impl Cagents {
             Action::CompletionDismiss(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.completion.dismissed = runtime
-                        .completion()
-                        .map(|(token, _)| (token.line, token.start));
+                        .completion_token()
+                        .map(|token| (token.line, token.start));
                 }
             }
             Action::CompletionScrolled(target, offset) => {

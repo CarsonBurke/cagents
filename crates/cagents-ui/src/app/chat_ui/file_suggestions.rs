@@ -26,12 +26,39 @@ pub enum ReadResult {
     Listed(Arc<[String]>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    NotRepository,
+    TimedOut,
+    GitUnavailable,
+    CheckoutUnavailable,
+    ListingFailed,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadError {
+    reason: Failure,
+    detail: String,
+}
+
+impl Failure {
+    fn message(self) -> &'static str {
+        match self {
+            Self::NotRepository => "File suggestions need a Git repository",
+            Self::TimedOut => "Git took too long to list files",
+            Self::GitUnavailable => "Could not start Git to list files",
+            Self::CheckoutUnavailable => "Git could not open the working folder",
+            Self::ListingFailed => "Git could not list files in the working folder",
+        }
+    }
+}
+
 impl Request {
     fn command(&self) -> Command {
         let mut git = Command::new("git");
         // Git enters the checkout after exec, so a stalled mount is covered
         // by the read deadline as well as a stall during the listing itself.
-        git.arg("-C").arg(&*self.0).args([
+        git.env("LC_ALL", "C").arg("-C").arg(&*self.0).args([
             "ls-files",
             "-z",
             "--cached",
@@ -41,19 +68,57 @@ impl Request {
         git
     }
 
-    pub(super) async fn read(&self, previous: Option<Arc<[String]>>) -> Result<ReadResult, String> {
+    pub(super) async fn read(
+        &self,
+        previous: Option<Arc<[String]>>,
+    ) -> Result<ReadResult, ReadError> {
         Self::read_with(&mut self.command(), previous).await
     }
 
     async fn read_with(
         git: &mut Command,
         previous: Option<Arc<[String]>>,
-    ) -> Result<ReadResult, String> {
+    ) -> Result<ReadResult, ReadError> {
         let output = read_output(git, READ_TIMEOUT)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ReadError {
+                reason: if error.kind() == io::ErrorKind::TimedOut {
+                    Failure::TimedOut
+                } else {
+                    Failure::GitUnavailable
+                },
+                detail: error.to_string(),
+            })?;
         if !output.status.success() {
-            return Err(format!("git ls-files exited with {}", output.status));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Git also uses exit 128 for errors such as unsafe ownership,
+            // broken worktree metadata, and failure to enter the directory.
+            // Warnings, such as one about the configuration, can precede
+            // the fatal line.
+            let fatal = stderr.lines().find(|line| line.starts_with("fatal: "));
+            let reason = match fatal.unwrap_or_default() {
+                line if output.status.code() == Some(128)
+                    && (line
+                        == "fatal: not a git repository (or any of the parent directories): .git"
+                        || line.starts_with(
+                            "fatal: not a git repository (or any parent up to mount point ",
+                        )) =>
+                {
+                    Failure::NotRepository
+                }
+                line if line.starts_with("fatal: cannot change to ") => {
+                    Failure::CheckoutUnavailable
+                }
+                _ => Failure::ListingFailed,
+            };
+            return Err(ReadError {
+                reason,
+                detail: format!(
+                    "git ls-files exited with {}: {}",
+                    output.status,
+                    stderr.trim()
+                ),
+            });
         }
         // Git can list a tracked path once per index stage. Canonical order
         // also lets a file move from untracked to tracked without replacing
@@ -74,7 +139,10 @@ impl Request {
             }
         })
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| ReadError {
+            reason: Failure::ListingFailed,
+            detail: error.to_string(),
+        })
     }
 }
 
@@ -94,6 +162,7 @@ struct Finished {
     refresh_at: Instant,
     next_retry_delay: Duration,
     listing: Option<Listing>,
+    failure: Option<Failure>,
 }
 
 #[derive(Default)]
@@ -113,7 +182,7 @@ impl State {
         !std::mem::replace(&mut self.device_notice_shown, true)
     }
 
-    pub(super) fn begin(&mut self, checkout: &Path, now: Instant) -> Option<Request> {
+    pub(super) fn begin(&mut self, checkout: &Path, now: Instant, opened: bool) -> Option<Request> {
         if self
             .finished
             .as_ref()
@@ -125,12 +194,24 @@ impl State {
             .pending
             .as_ref()
             .is_some_and(|read| *read.0 == checkout)
-            || self
-                .finished
-                .as_ref()
-                .is_some_and(|finished| now < finished.refresh_at)
         {
             return None;
+        }
+        if let Some(finished) = &mut self.finished {
+            // Reopening a failed mention is a chance to discover `git init`.
+            // More letters in the same mention cannot restart that probe. A
+            // listing that timed out keeps its backoff: each new mention
+            // would otherwise restart a scan that already took the deadline.
+            if opened
+                && finished
+                    .failure
+                    .is_some_and(|failure| failure != Failure::TimedOut)
+            {
+                finished.next_retry_delay = INITIAL_RETRY_DELAY;
+            } else if finished.failure == Some(Failure::NotRepository) || now < finished.refresh_at
+            {
+                return None;
+            }
         }
         let request = Request(Arc::new(checkout.to_owned()));
         self.pending = Some(request.clone());
@@ -141,7 +222,7 @@ impl State {
         &mut self,
         checkout: &Path,
         request: Request,
-        result: Result<ReadResult, String>,
+        result: Result<ReadResult, ReadError>,
         now: Instant,
     ) -> bool {
         if !self
@@ -160,8 +241,10 @@ impl State {
             refresh_at: now,
             next_retry_delay: INITIAL_RETRY_DELAY,
             listing: None,
+            failure: None,
         });
-        let delay = if result.is_ok() {
+        finished.failure = result.as_ref().err().map(|error| error.reason);
+        let delay = if finished.failure.is_none() {
             finished.next_retry_delay = INITIAL_RETRY_DELAY;
             MAX_AGE
         } else {
@@ -180,17 +263,27 @@ impl State {
             }
             Ok(ReadResult::Unchanged) => false,
             Err(error) => {
-                tracing::debug!(?checkout, %error, "Could not list files for composer suggestions");
+                if error.reason == Failure::NotRepository {
+                    finished.listing = None;
+                }
+                tracing::debug!(?checkout, error = %error.detail, "Could not list files for composer suggestions");
                 false
             }
         }
     }
 
-    fn listing(&self, checkout: &Path) -> Option<&Listing> {
+    fn finished(&self, checkout: &Path) -> Option<&Finished> {
         self.finished
             .as_ref()
             .filter(|finished| *finished.checkout == checkout)
-            .and_then(|finished| finished.listing.as_ref())
+    }
+
+    pub(super) fn failure_message(&self, checkout: &Path) -> Option<&'static str> {
+        self.finished(checkout)?.failure.map(Failure::message)
+    }
+
+    fn listing(&self, checkout: &Path) -> Option<&Listing> {
+        self.finished(checkout)?.listing.as_ref()
     }
 
     pub(super) fn paths(&self, checkout: &Path) -> Option<Arc<[String]>> {
@@ -255,8 +348,15 @@ mod tests {
         ReadResult::Listed(Arc::new(paths.map(str::to_owned)))
     }
 
+    fn listing_failed() -> Result<ReadResult, ReadError> {
+        Err(ReadError {
+            reason: Failure::ListingFailed,
+            detail: "listing failed".into(),
+        })
+    }
+
     #[tokio::test]
-    async fn failed_read_retries_sooner_than_a_successful_empty_listing() {
+    async fn only_reopening_a_mention_retries_a_plain_folder() {
         let directory = tempfile::tempdir().unwrap();
         let ceiling = directory.path().canonicalize().unwrap();
         git(&ceiling, &["init"]);
@@ -264,30 +364,59 @@ mod tests {
         std::fs::create_dir(checkout).unwrap();
         let now = Instant::now();
         let mut state = State::default();
-        let failed = state.begin(checkout, now).unwrap();
+        let failed = state.begin(checkout, now, false).unwrap();
         let mut command = failed.command();
         command.env("GIT_CEILING_DIRECTORIES", &ceiling);
         let result = Request::read_with(&mut command, None).await;
-        assert!(result.is_err());
+        assert!(matches!(&result, Err(error) if error.reason == Failure::NotRepository));
         let completed = now + Duration::from_secs(2);
         state.finish(checkout, failed, result, completed);
-        assert!(state.begin(checkout, completed).is_none());
-
-        git(checkout, &["init"]);
-        let retry = completed + INITIAL_RETRY_DELAY;
-        let request = state
-            .begin(checkout, retry)
-            .expect("the failed read can retry");
-        let result = request.read(None).await;
-        assert!(matches!(&result, Ok(ReadResult::Listed(paths)) if paths.is_empty()));
-        let completed = retry + Duration::from_secs(2);
-        state.finish(checkout, request, result, completed);
+        assert_eq!(
+            state.failure_message(checkout),
+            Some("File suggestions need a Git repository")
+        );
         assert!(
             state
-                .begin(checkout, completed + INITIAL_RETRY_DELAY)
+                .begin(checkout, completed + MAX_RETRY_DELAY, false)
                 .is_none()
         );
-        assert!(state.begin(checkout, completed + MAX_AGE).is_some());
+
+        git(checkout, &["init"]);
+        let request = state
+            .begin(checkout, completed, true)
+            .expect("a new mention retries immediately");
+        assert!(state.begin(checkout, completed, true).is_none());
+        let result = request.read(None).await;
+        assert!(matches!(&result, Ok(ReadResult::Listed(paths)) if paths.is_empty()));
+        state.finish(checkout, request, result, completed);
+        assert_eq!(state.failure_message(checkout), None);
+        assert!(
+            state
+                .begin(checkout, completed + INITIAL_RETRY_DELAY, true)
+                .is_none()
+        );
+        assert!(state.begin(checkout, completed + MAX_AGE, false).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_missing_working_directory_is_a_retryable_git_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = &directory.path().join("missing");
+        let now = Instant::now();
+        let mut state = State::default();
+        let request = state.begin(checkout, now, true).unwrap();
+        let result = request.read(None).await;
+        assert!(matches!(&result, Err(error) if error.reason == Failure::CheckoutUnavailable));
+        state.finish(checkout, request, result, now);
+        assert_eq!(
+            state.failure_message(checkout),
+            Some("Git could not open the working folder")
+        );
+        assert!(
+            state
+                .begin(checkout, now + INITIAL_RETRY_DELAY, false)
+                .is_some()
+        );
     }
 
     #[test]
@@ -295,19 +424,47 @@ mod tests {
         let checkout = Path::new("/checkout");
         let mut state = State::default();
         let mut now = Instant::now();
-        let mut request = state.begin(checkout, now).unwrap();
+        let mut request = state.begin(checkout, now, false).unwrap();
 
         for millis in [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
-            state.finish(checkout, request, Err("listing failed".into()), now);
-            assert!(state.begin(checkout, now).is_none());
+            state.finish(checkout, request, listing_failed(), now);
+            assert!(state.begin(checkout, now, false).is_none());
             assert!(
                 state
-                    .begin(checkout, now + Duration::from_millis(millis - 1))
+                    .begin(checkout, now + Duration::from_millis(millis - 1), false)
                     .is_none()
             );
             now += Duration::from_millis(millis);
-            request = state.begin(checkout, now).unwrap();
+            request = state.begin(checkout, now, false).unwrap();
         }
+        state.finish(checkout, request, listing_failed(), now);
+        let request = state.begin(checkout, now, true).unwrap();
+        state.finish(checkout, request, listing_failed(), now);
+        assert!(state.begin(checkout, now, false).is_none());
+        assert!(
+            state
+                .begin(checkout, now + INITIAL_RETRY_DELAY, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_new_mention_does_not_restart_a_timed_out_listing() {
+        let checkout = Path::new("/checkout");
+        let mut state = State::default();
+        let now = Instant::now();
+        let request = state.begin(checkout, now, true).unwrap();
+        let timed_out = Err(ReadError {
+            reason: Failure::TimedOut,
+            detail: "timed out".into(),
+        });
+        state.finish(checkout, request, timed_out, now);
+        assert!(state.begin(checkout, now, true).is_none());
+        assert!(
+            state
+                .begin(checkout, now + INITIAL_RETRY_DELAY, true)
+                .is_some()
+        );
     }
 
     #[test]
@@ -316,27 +473,31 @@ mod tests {
         for recovered in [listed(["new.txt"]), ReadResult::Unchanged] {
             let mut state = State::default();
             let mut now = Instant::now();
-            let initial = state.begin(checkout, now).unwrap();
+            let initial = state.begin(checkout, now, false).unwrap();
             state.finish(checkout, initial, Ok(listed(["old.txt"])), now);
             now += MAX_AGE;
 
             for delay in [INITIAL_RETRY_DELAY, INITIAL_RETRY_DELAY * 2] {
-                let request = state.begin(checkout, now).unwrap();
-                state.finish(checkout, request, Err("listing failed".into()), now);
+                let request = state.begin(checkout, now, false).unwrap();
+                state.finish(checkout, request, listing_failed(), now);
                 now += delay;
             }
-            let request = state.begin(checkout, now).unwrap();
+            let request = state.begin(checkout, now, false).unwrap();
             state.finish(checkout, request, Ok(recovered), now);
             assert!(
                 state
-                    .begin(checkout, now + MAX_AGE - Duration::from_millis(1))
+                    .begin(checkout, now + MAX_AGE - Duration::from_millis(1), false)
                     .is_none()
             );
 
             now += MAX_AGE;
-            let request = state.begin(checkout, now).unwrap();
-            state.finish(checkout, request, Err("listing failed again".into()), now);
-            assert!(state.begin(checkout, now + INITIAL_RETRY_DELAY).is_some());
+            let request = state.begin(checkout, now, false).unwrap();
+            state.finish(checkout, request, listing_failed(), now);
+            assert!(
+                state
+                    .begin(checkout, now + INITIAL_RETRY_DELAY, false)
+                    .is_some()
+            );
         }
     }
 
@@ -347,11 +508,15 @@ mod tests {
         let first = Path::new("/checkout");
         let other = Path::new("/linked-worktree");
 
-        let request = state.begin(first, now).unwrap();
-        state.finish(first, request, Err("listing failed".into()), now);
-        let request = state.begin(other, now).unwrap();
-        state.finish(other, request, Err("listing failed".into()), now);
-        assert!(state.begin(other, now + INITIAL_RETRY_DELAY).is_some());
+        let request = state.begin(first, now, false).unwrap();
+        state.finish(first, request, listing_failed(), now);
+        let request = state.begin(other, now, false).unwrap();
+        state.finish(other, request, listing_failed(), now);
+        assert!(
+            state
+                .begin(other, now + INITIAL_RETRY_DELAY, false)
+                .is_some()
+        );
     }
 
     #[test]
@@ -360,20 +525,20 @@ mod tests {
         let now = Instant::now();
         let first = Path::new("/checkout");
         let other = Path::new("/linked-worktree");
-        let old = state.begin(first, now).unwrap();
-        assert!(state.begin(first, now + MAX_AGE).is_none());
-        let later = state.begin(other, now).unwrap();
+        let old = state.begin(first, now, false).unwrap();
+        assert!(state.begin(first, now + MAX_AGE, false).is_none());
+        let later = state.begin(other, now, false).unwrap();
         state.finish(other, old.clone(), Ok(listed(["old.txt"])), now);
-        assert!(state.begin(other, now).is_none());
+        assert!(state.begin(other, now, false).is_none());
         assert!(rows(&state, other, "").is_empty());
         state.finish(other, later, Ok(listed(["other.txt"])), now);
         assert_eq!(rows(&state, other, ""), ["other.txt"]);
         assert!(rows(&state, first, "").is_empty());
 
         state.clear();
-        let reopened = state.begin(first, now).unwrap();
-        state.finish(first, old, Err("late failure".into()), now);
-        assert!(state.begin(first, now).is_none());
+        let reopened = state.begin(first, now, false).unwrap();
+        state.finish(first, old, listing_failed(), now);
+        assert!(state.begin(first, now, false).is_none());
         state.finish(first, reopened, Ok(listed(["new.txt"])), now);
         assert_eq!(rows(&state, first, ""), ["new.txt"]);
     }
@@ -383,7 +548,7 @@ mod tests {
         let checkout = Path::new("/checkout");
         let now = Instant::now();
         let mut state = State::default();
-        let request = state.begin(checkout, now).unwrap();
+        let request = state.begin(checkout, now, false).unwrap();
         state.finish(checkout, request, Ok(listed(["src/main.rs"])), now);
         let before = completion::FILE_MATCHES.with(std::cell::Cell::get);
         for _ in 0..3 {
@@ -400,21 +565,21 @@ mod tests {
         );
 
         let now = now + MAX_AGE;
-        let request = state.begin(checkout, now).unwrap();
+        let request = state.begin(checkout, now, false).unwrap();
         assert_eq!(rows(&state, checkout, "src"), ["src/main.rs"]);
         state.finish(checkout, request, Ok(ReadResult::Unchanged), now);
         assert_eq!(rows(&state, checkout, "src"), ["src/main.rs"]);
         let now = now + MAX_AGE;
-        let request = state.begin(checkout, now).unwrap();
-        state.finish(checkout, request, Err("failed refresh".into()), now);
+        let request = state.begin(checkout, now, false).unwrap();
+        state.finish(checkout, request, listing_failed(), now);
         assert_eq!(rows(&state, checkout, "src"), ["src/main.rs"]);
         assert_eq!(
             completion::FILE_MATCHES.with(std::cell::Cell::get),
             before + 2
         );
-        assert!(state.begin(checkout, now).is_none());
+        assert!(state.begin(checkout, now, false).is_none());
         let now = now + INITIAL_RETRY_DELAY;
-        let request = state.begin(checkout, now).unwrap();
+        let request = state.begin(checkout, now, false).unwrap();
         state.finish(checkout, request, Ok(listed(["src/lib.rs"])), now);
         assert_eq!(rows(&state, checkout, "src"), ["src/lib.rs"]);
         assert_eq!(
@@ -457,7 +622,9 @@ mod tests {
         .unwrap();
         assert!(index.wait().unwrap().success());
 
-        let request = State::default().begin(checkout, Instant::now()).unwrap();
+        let request = State::default()
+            .begin(checkout, Instant::now(), false)
+            .unwrap();
         let ReadResult::Listed(paths) = request.read(None).await.unwrap() else {
             panic!("first read lists paths")
         };
@@ -505,7 +672,7 @@ mod tests {
             runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('@')));
             let initial = runtime
                 .file_suggestions
-                .begin(checkout, Instant::now())
+                .begin(checkout, Instant::now(), false)
                 .unwrap();
             drop(app.handle_chat_ui(Action::Files(
                 target,
@@ -515,7 +682,7 @@ mod tests {
             let runtime = chat_runtime_mut(&mut app, card);
             let refresh = runtime
                 .file_suggestions
-                .begin(checkout, Instant::now() + MAX_AGE)
+                .begin(checkout, Instant::now() + MAX_AGE, false)
                 .unwrap();
             drop(app.handle_chat_ui(Action::CompletionMove(target, true)));
             drop(app.handle_chat_ui(Action::Files(target, refresh, Ok(listed(new_rows)))));
@@ -553,6 +720,62 @@ mod tests {
             target,
             text_editor::Action::Edit(text_editor::Edit::Insert(character)),
         )
+    }
+
+    #[test]
+    fn a_new_composer_mention_recovers_after_git_init() {
+        use chat_ui::test_support::coded_key;
+        use chat_ui::tests::{
+            chat_runtime_mut, composer_key_messages, draft_chat_in, visible_text,
+        };
+        use iced::keyboard::key::{Code, Named};
+
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path();
+        std::fs::write(checkout.join("file.txt"), "untracked").unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = draft_chat_in(&mut app, Provider::Claude, checkout);
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.set_visible(true).unwrap();
+        let target = runtime.target;
+        let first = executor
+            .block_on(async { file_reply(app.handle_chat_ui(type_character(target, '@'))).await });
+        drop(app.handle_chat_ui(first));
+        let reason = "File suggestions need a Git repository".to_owned();
+        assert!(visible_text(&app, card).contains(&reason));
+
+        drop(app.handle_chat_ui(type_character(target, 'f')));
+        assert!(
+            chat_runtime_mut(&mut app, card)
+                .file_suggestions
+                .pending
+                .is_none()
+        );
+        let messages = composer_key_messages(
+            &app,
+            card,
+            900.0,
+            coded_key(Named::Escape, Code::Escape),
+            &crate::app::tests::headless_renderer(),
+        );
+        let [Message::ChatUi(action @ Action::CompletionDismiss(_))] = messages.as_slice() else {
+            panic!("Escape dismisses the file suggestion message");
+        };
+        drop(app.handle_chat_ui(action.clone()));
+        assert!(!visible_text(&app, card).contains(&reason));
+
+        git(checkout, &["init"]);
+        drop(app.handle_chat_ui(type_character(target, ' ')));
+        let recovered = executor
+            .block_on(async { file_reply(app.handle_chat_ui(type_character(target, '@'))).await });
+        drop(app.handle_chat_ui(recovered));
+        let text = visible_text(&app, card);
+        assert!(text.contains(&"file.txt".to_owned()));
+        assert!(!text.contains(&reason));
     }
 
     #[tokio::test]

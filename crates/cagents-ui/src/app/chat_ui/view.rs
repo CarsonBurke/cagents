@@ -4947,7 +4947,10 @@ impl Runtime {
         // Enter does too. A list whose rows cannot be chosen, while the chat
         // is changing hands, leaves the keys to the editor.
         let mut open = None;
-        if let Some((token, rows)) = self.completion() {
+        let mut file_failure = None;
+        let completion_panel: Option<Element<'_, Message>> = if let Some((token, rows)) =
+            self.completion()
+        {
             let source = (!transitioning).then(|| {
                 Arc::new(completion::Source {
                     revision: self.revision,
@@ -4981,30 +4984,44 @@ impl Runtime {
                     completion_row(row, index == highlighted, message)
                 })
                 .collect::<Vec<_>>();
+            Some(crate::interaction::overflow_fade_y(
+                widget::scrollable(widget::column::with_children(rows).padding(
+                    design::with_vertical_rail(iced::Padding::new(COMPLETION_INSET)),
+                ))
+                .id(card_control_id(target.card, COMPLETION_LIST))
+                .on_scroll(move |viewport| {
+                    action(Action::CompletionScrolled(
+                        target,
+                        viewport.absolute_offset().y,
+                    ))
+                })
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .height(Length::Fixed(viewport)),
+                design::raised,
+            ))
+        } else {
+            file_failure = self
+                .file_suggestion_failure()
+                .filter(|_| self.file_completion_word().is_some());
+            file_failure.map(|reason| {
+                widget::container(
+                    design::caption(reason).class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .padding([space::S, step::GAP_M])
+                .into()
+            })
+        };
+        if let Some(panel) = completion_panel {
             content.push(
-                widget::container(crate::interaction::overflow_fade_y(
-                    widget::scrollable(widget::column::with_children(rows).padding(
-                        design::with_vertical_rail(iced::Padding::new(COMPLETION_INSET)),
+                widget::container(panel)
+                    .class(design::surface(
+                        Some(design::raised),
+                        [design::RADIUS_M; 4],
+                        true,
                     ))
-                    .id(card_control_id(target.card, COMPLETION_LIST))
-                    .on_scroll(move |viewport| {
-                        action(Action::CompletionScrolled(
-                            target,
-                            viewport.absolute_offset().y,
-                        ))
-                    })
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .height(Length::Fixed(viewport)),
-                    design::raised,
-                ))
-                .class(design::surface(
-                    Some(design::raised),
-                    [design::RADIUS_M; 4],
-                    true,
-                ))
-                .into(),
+                    .into(),
             );
         }
         // A skill the provider will not load reaches the agent as words; the
@@ -5274,6 +5291,14 @@ impl Runtime {
                         )
                     {
                         return Some(text_editor::Binding::Custom(action(choice)));
+                    }
+                    if file_failure.is_some()
+                        && !transitioning
+                        && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::CompletionDismiss(target),
+                        )));
                     }
                     if let Some(suggestion) = &key_suggestion
                         && matches!(completion_key(&press), Some(CompletionKey::Choose))
