@@ -733,7 +733,7 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
     }
     Err(ProtocolError::new(
         ProtocolErrorCode::TerminalUnavailable,
-        "Ordinary daemon exit is waiting for exact original child cleanup; only inspection and explicit checked Close remain available",
+        "The daemon is already shutting down. It is waiting for its session processes to exit. Run `cagents daemon status` to check progress.",
         chat_startup_request(request),
     ))
 }

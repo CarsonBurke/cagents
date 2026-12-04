@@ -501,7 +501,7 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
             assert_eq!(
                 failure.message,
                 if ordinary_exit {
-                    "Ordinary daemon exit is waiting for exact original child cleanup; only inspection and explicit checked Close remain available"
+                    "The daemon is already shutting down. It is waiting for its session processes to exit. Run `cagents daemon status` to check progress."
                 } else {
                     "Daemon upgrade/shutdown is committed; no further control mutations are accepted"
                 }
