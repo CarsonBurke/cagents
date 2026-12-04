@@ -208,6 +208,18 @@ class BuildIdentity(unittest.TestCase):
     def test_a_command_that_runs_tests_there_is_no_build_to_wait_for(self):
         self.assertEqual(self.identity("test", "--lib"), "")
 
+    def test_a_full_lane_can_seed_a_narrower_command_in_the_same_cargo_profile(self):
+        def group(*arguments, environment=None):
+            return offload.Offload("host", offload.parse(list(arguments)),
+                                   environment or {}).canonical_group()
+
+        self.assertEqual(group("clippy", "--all-targets"), group("check", "-p", "cagents", "--lib"))
+        self.assertEqual(group("test", "--all-targets"), group("test", "-p", "cagents", "--lib"))
+        self.assertNotEqual(group("check"), group("test"))
+        self.assertNotEqual(group("test"), group("test", "--release"))
+        self.assertNotEqual(group("test"), group("test", "--target", "aarch64-unknown-linux-gnu"))
+        self.assertNotEqual(group("test"), group("test", environment={"RUSTFLAGS": "-Dwarnings"}))
+
 
 class Rewrite(unittest.TestCase):
     def test_the_build_hosts_paths_become_this_hosts(self):

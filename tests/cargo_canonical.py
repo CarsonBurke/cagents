@@ -6,6 +6,7 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -87,6 +88,59 @@ class CanonicalPaths(unittest.TestCase):
         changed = canonical.manifest(receiver / "src", {b"Cargo.toml": "new", b"lib.rs": "old"})
         with patch.object(canonical.subprocess, "run", side_effect=AssertionError("unexpected clone")):
             self.assertIsNone(canonical.seed(receiver, changed, "lane"))
+
+    def test_snapshot_seeds_while_its_original_slot_is_building(self):
+        donor, receiver = self.slot(0, "same"), self.slot(1, "same")
+        product = donor / canonical.TARGET / "libexample.rmeta"
+        product.write_text("built metadata")
+        prior = canonical.manifest(donor / "src", {b"lib.rs": "same"})
+        current = canonical.manifest(receiver / "src", {b"lib.rs": "same"})
+        receipt = canonical.publish(donor, prior, "full-lane", {}, group="metadata")
+
+        def clone(args):
+            self.assertIn("--reflink=always", args)
+            shutil.copytree(args[-2], args[-1])
+
+        with canonical.idle_slot(donor) as held:
+            self.assertTrue(held)
+            self.assertTrue(canonical.publish_snapshot(donor, receipt, floor=0, copy=clone))
+            product.write_text("next build")
+            self.assertIsNone(canonical.seed(receiver, current, "package", group="linked", copy=clone))
+            self.assertEqual(canonical.seed(receiver, current, "package", group="metadata", copy=clone),
+                             canonical.SNAPSHOT)
+        self.assertEqual((receiver / canonical.TARGET / product.name).read_text(), "built metadata")
+        self.assertEqual((receiver / "src/lib.rs").stat().st_mtime_ns, prior["lib.rs"][1])
+
+    def test_snapshot_retains_last_complete_publish_and_can_be_reclaimed(self):
+        donor = self.slot(0, "same")
+        source = canonical.manifest(donor / "src", {b"lib.rs": "same"})
+        receipt = canonical.publish(donor, source, "lane", {})
+        snapshot = self.root / canonical.SNAPSHOT
+
+        def clone(args):
+            shutil.copytree(args[-2], args[-1])
+
+        def fail(args):
+            Path(args[-1]).mkdir()
+            raise subprocess.TimeoutExpired(args, 60)
+
+        self.assertFalse(canonical.publish_snapshot(donor, receipt, floor=2**90, copy=fail))
+        self.assertTrue(canonical.publish_snapshot(donor, receipt, floor=0, copy=clone))
+        self.assertFalse(canonical.publish_snapshot(donor, receipt, floor=0, copy=fail))
+        attempt = self.root / (canonical.SNAPSHOT + ".attempt")
+        os.utime(attempt, ns=(0, 0))
+        update = canonical.publish(donor, source, "another-lane", receipt)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            canonical.publish_snapshot(donor, update, floor=0, copy=fail)
+        self.assertEqual(canonical.read_baseline(snapshot), receipt)
+        self.assertFalse(canonical.publish_snapshot(donor, update, floor=0, copy=fail))
+        with canonical.snapshot_lock(self.root) as held:
+            self.assertTrue(held)
+            canonical.retire_snapshot(self.root)
+            self.assertTrue(snapshot.is_dir())
+        canonical.retire_snapshot(self.root)
+        self.assertFalse(snapshot.exists())
+        self.assertEqual(len(list((self.root / "evicted").iterdir())), 1)
 
     def test_noncanonical_target_is_invisible_to_the_seed(self):
         slot = self.slot(0, "unchanged")

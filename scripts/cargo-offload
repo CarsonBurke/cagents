@@ -1580,6 +1580,13 @@ def trim_free(base, budget, floor, mine=None):
     shared, still finds that it ended. Trims of one slot take turns on its
     `running` lock."""
     trimmed = []
+    try:
+        if Path(base, canonical.SNAPSHOT).is_dir() and free_space(base) < floor:
+            canonical.retire_snapshot(Path(base))
+    except OSError:
+        pass
+    if evicted_left(base):
+        trimmed.append((base, 0))
     for index in slot_indices(base):
         slot = os.path.join(base, f"slot-{index}")
         if slot == mine:
@@ -2669,11 +2676,14 @@ elif command == "trim":
         trimmed += trim_free(repository.rstrip(os.sep), budget, floor)
     # Waiting, for every slot's removal, including those of a trim that
     # held a slot this one passed over.
-    remove_evicted(sorted(glob.glob(os.path.join(glob.escape(base), "*", "slot-*"))) if wait
-                   else [slot for slot, _ in trimmed], wait=wait)
+    evicted = {slot for slot, _ in trimmed}
+    if wait:
+        evicted.update(glob.glob(os.path.join(glob.escape(base), "*", "slot-*")))
+    remove_evicted(sorted(evicted), wait=wait)
     moved = sum(size for _, size in trimmed)
     if moved:
-        say(f"moved {moved / GIB:.1f} GiB of build output out of {len(trimmed)} idle build slots")
+        count = sum(size > 0 for _, size in trimmed)
+        say(f"moved {moved / GIB:.1f} GiB of build output out of {count} idle build slots")
 
 elif command == "exists":
     # Whether a result the caller may copy back is there.
@@ -2727,9 +2737,11 @@ elif command in ("run", "run-client"):
             child = subprocess.Popen(arguments, start_new_session=True, **options)
             return child
 
-    def copy_seed(arguments):
+    def copy_seed(arguments, *, before_admission=True):
         global child
-        seconds = 60 if deadline is None else min(60, deadline - time.monotonic())
+        seconds = 60
+        if before_admission and deadline is not None:
+            seconds = min(seconds, deadline - time.monotonic())
         if seconds <= 0:
             raise subprocess.TimeoutExpired(arguments, 0)
         process = start(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -2895,6 +2907,7 @@ elif command in ("run", "run-client"):
             canonical.clear_seed_stages(Path(base))
             if baseline_sources and request.get("canonical_main") is not True:
                 donor = canonical.seed(Path(base), baseline_sources, request.get("compiles"),
+                                       group=request.get("canonical_group"),
                                        replace=request.get("canonical_moved") is True, copy=copy_seed)
                 if donor is not None:
                     timing.record(phase_log, "canonical_seed", True)
@@ -2970,8 +2983,14 @@ elif command in ("run", "run-client"):
         try:
             if not written_since(base) and canonical.manifest(
                     Path(base, "src"), read_record(os.path.join(base, SYNCED_FILES))) == baseline_sources:
-                canonical.publish(Path(base), baseline_sources, request.get("compiles"), baseline)
-        except (OSError, ValueError, TypeError):
+                receipt = canonical.publish(Path(base), baseline_sources, request.get("compiles"), baseline,
+                                            group=request.get("canonical_group"))
+                if canonical.publish_snapshot(
+                        Path(base), receipt, floor=request.get("canonical_floor", 40) * GIB,
+                        copy=lambda arguments: copy_seed(["nice", "-n", "10", *arguments],
+                                                         before_admission=False)):
+                    remove_evicted([os.path.dirname(base)])
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             pass
     try:
         # How the build for this operation ended, for a hold's lease.
@@ -3595,6 +3614,16 @@ class Offload:
                 and not any(self.plan.flag(option) for option in
                             ("--config", "--manifest-path", "--target-dir", "--doc", "--timings")))
 
+    def canonical_group(self):
+        """Cargo can share units between a full lane and a narrower build."""
+        profile = self.plan.values("--profile") or ["release" if self.plan.flag("--release") else "dev"]
+        mode = "metadata" if self.plan.subcommand in ("check", "clippy") else "linked"
+        settings = {name: value for name, value in forwarded_environment(self.environment).items()
+                    if name in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"}
+                    or name.startswith(("CARGO_TARGET_", "CARGO_PROFILE_"))}
+        group = [mode, self.plan.toolchain, profile, self.plan.values("--target"), settings]
+        return hashlib.sha256(json.dumps(group, sort_keys=True).encode()).hexdigest()[:24]
+
     def lease_kind(self):
         """What kind of command leases the slot, by which the build host
         judges how long one like it holds a slot: Cargo's subcommand, its
@@ -3860,6 +3889,8 @@ class Offload:
         if self.canonical_paths() and workspace == top:
             request["canonical"] = True
             request["canonical_main"] = self.environment.get("CAGENTS_BUILD_CANONICAL_MAIN") == "1"
+            request["canonical_floor"] = self.floor
+            request["canonical_group"] = self.canonical_group()
             distance = getattr(self, "slot_distance", None)
             request["canonical_moved"] = isinstance(distance, int) and distance >= UNBUILT
         if self.plan.subcommand in TIMED_COMMANDS and self.held_operation is None:

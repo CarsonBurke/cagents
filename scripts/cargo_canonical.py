@@ -16,6 +16,8 @@ import time
 LAYOUT = "canonical-v1"
 TARGET = Path("src/target") / (".cagents-" + LAYOUT)
 BASELINE = "canonical-main.json"
+SNAPSHOT = "canonical-main"
+SNAPSHOT_INTERVAL_NS = 15 * 60 * 10**9
 
 
 def rebase(value, source, destination):
@@ -127,6 +129,20 @@ def idle_slot(slot):
         yield True
 
 
+@contextlib.contextmanager
+def snapshot_lock(pool, *, write=False):
+    """Readers can clone a published target while its original slot builds."""
+    with contextlib.ExitStack() as locks:
+        try:
+            file = locks.enter_context((pool / (SNAPSHOT + ".lock")).open("a"))
+            mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
+            fcntl.flock(file, mode | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+
+
 def manifest(source, digests):
     """Digests and mtimes of the sealed inputs Cargo built."""
     if not digests:
@@ -163,7 +179,10 @@ def configuration(slot):
 
 def read_baseline(slot):
     try:
-        with (slot / BASELINE).open() as record:
+        receipt = slot / BASELINE
+        if slot.is_symlink() or not stat.S_ISREG(receipt.lstat().st_mode):
+            return {}
+        with receipt.open() as record:
             data = json.load(record)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
@@ -179,14 +198,24 @@ def clear_seed_stages(slot):
             stage.rename(evicted / stage.name)
 
 
-def publish(slot, sources, lane, previous):
+def publish(slot, sources, lane, previous, *, group=None):
     """Keep the source timestamps associated with this slot's main target."""
     if not lane:
         return
     settings = configuration(slot)
-    lanes = previous.get("lanes", []) if previous.get("sources") == sources and previous.get("settings") == settings else []
-    data = {"layout": LAYOUT, "sources": sources, "lanes": sorted({*lanes, lane}),
+    if previous.get("sources") != sources or previous.get("settings") != settings:
+        previous = {}
+    lanes = {*previous.get("lanes", ()), lane}
+    groups = set(previous.get("groups", ()))
+    if group:
+        groups.add(group)
+    data = {"layout": LAYOUT, "sources": sources, "lanes": sorted(lanes), "groups": sorted(groups),
             "settings": settings, "finished_ns": time.time_ns()}
+    write_baseline(slot, data)
+    return data
+
+
+def write_baseline(slot, data):
     with tempfile.NamedTemporaryFile(mode="w", dir=slot, delete=False) as entry:
         try:
             json.dump(data, entry, separators=(",", ":"))
@@ -194,6 +223,70 @@ def publish(slot, sources, lane, previous):
             os.replace(entry.name, slot / BASELINE)
         finally:
             Path(entry.name).unlink(missing_ok=True)
+
+
+def clone_target(source, destination, copy):
+    command = ["cp", "-a", "--reflink=always", "--", str(source), str(destination)]
+    if copy is not None:
+        copy(command)
+    else:
+        subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                       check=True, timeout=60)
+
+
+def evict(path, directory):
+    directory.mkdir(exist_ok=True)
+    backup = directory / f"canonical-{time.time_ns()}-{os.getpid()}"
+    path.rename(backup)
+    return backup
+
+
+def replace_target(staged, destination, evicted):
+    backup = evict(destination, evicted) if destination.exists() else None
+    try:
+        staged.replace(destination)
+    except OSError:
+        if backup is not None:
+            backup.rename(destination)
+        raise
+
+
+def publish_snapshot(slot, receipt, *, floor, copy):
+    """Reflink a completed main target without pinning the writer's slot."""
+    pool = slot.parent
+    snapshot = pool / SNAPSHOT
+    attempt = pool / (SNAPSHOT + ".attempt")
+    with snapshot_lock(pool, write=True) as locked:
+        if not locked or not receipt or snapshot.is_symlink():
+            return False
+        try:
+            if time.time_ns() - attempt.stat().st_mtime_ns < SNAPSHOT_INTERVAL_NS:
+                return False
+        except FileNotFoundError:
+            pass
+        space = os.statvfs(pool)
+        if space.f_bavail * space.f_frsize < floor:
+            return False
+        attempt.touch()
+        with tempfile.TemporaryDirectory(prefix="canonical-seed-", dir=slot) as scratch:
+            staged = Path(scratch) / SNAPSHOT
+            target = staged / TARGET
+            target.parent.mkdir(parents=True)
+            clone_target(slot / TARGET, target, copy)
+            write_baseline(staged, receipt)
+            space = os.statvfs(pool)
+            if space.f_bavail * space.f_frsize < floor:
+                return False
+            replace_target(staged, snapshot, pool / "evicted")
+        return True
+
+
+def retire_snapshot(pool):
+    """Let ordinary disk-floor recovery reclaim the snapshot's extents."""
+    snapshot = pool / SNAPSHOT
+    with snapshot_lock(pool, write=True) as locked:
+        if locked and snapshot.is_dir() and not snapshot.is_symlink():
+            evict(snapshot, pool / "evicted")
 
 
 def compatible(mine, original):
@@ -230,8 +323,8 @@ def restamp(source, mine, original, *, preserve_equal):
     return True
 
 
-def seed(slot, sources, lane, *, replace=False, copy=None):
-    """Seed a canonical target from a compatible, idle main donor."""
+def seed(slot, sources, lane, *, group=None, replace=False, copy=None):
+    """Seed from a published target or a compatible, idle main slot."""
     destination = slot / TARGET
     populated = next(destination.iterdir(), None) is not None
     if not sources or not lane or populated and not replace:
@@ -242,9 +335,10 @@ def seed(slot, sources, lane, *, replace=False, copy=None):
         settings = configuration(slot)
     except OSError:
         return None
+    snapshot = slot.parent / SNAPSHOT
     donors = []
-    for donor in slot.parent.glob("slot-*"):
-        if donor == slot or donor.is_symlink():
+    for donor in (*slot.parent.glob("slot-*"), snapshot):
+        if donor == slot or donor.is_symlink() or not donor.is_dir():
             continue
         try:
             receipt = (donor / BASELINE).lstat()
@@ -253,7 +347,8 @@ def seed(slot, sources, lane, *, replace=False, copy=None):
         if stat.S_ISREG(receipt.st_mode):
             donors.append((receipt.st_mtime_ns, donor))
     for _, donor in sorted(donors, reverse=True):
-        with idle_slot(donor) as acquired:
+        lock = snapshot_lock(slot.parent) if donor == snapshot else idle_slot(donor)
+        with lock as acquired:
             if not acquired:
                 continue
             try:
@@ -261,34 +356,20 @@ def seed(slot, sources, lane, *, replace=False, copy=None):
                 previous = receipt.get("sources", {})
                 # Never import a target without the complete source membership
                 # it compiled against. Cargo may miss a newly added module.
+                matching = lane in receipt.get("lanes", ()) or group in receipt.get("groups", ())
                 if (receipt.get("layout") != LAYOUT or receipt.get("settings") != settings
-                        or lane not in receipt.get("lanes", ()) or not compatible(sources, previous)
+                        or not matching or not compatible(sources, previous)
                         or not 0 < receipt.get("finished_ns", 0) < time.time_ns()
-                        or not (donor / TARGET).is_dir() or (donor / TARGET).is_symlink()):
+                        or not (donor / TARGET).is_dir()
+                        or any((donor / path).is_symlink() for path in (TARGET, *TARGET.parents))):
                     continue
                 with tempfile.TemporaryDirectory(prefix="canonical-seed-", dir=slot) as scratch:
                     staged = Path(scratch) / "target"
-                    command = ["cp", "-a", "--reflink=always", "--", str(donor / TARGET), str(staged)]
-                    if copy is not None:
-                        copy(command)
-                    else:
-                        subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                                       check=True, timeout=60)
+                    clone_target(donor / TARGET, staged, copy)
                     if not restamp(slot / "src", sources, previous, preserve_equal=preserve_equal):
                         continue
                     # The receiver's incremental epoch will verify its sessions.
-                    if populated:
-                        evicted = slot / "evicted"
-                        evicted.mkdir(exist_ok=True)
-                        backup = evicted / f"canonical-{time.time_ns()}-{os.getpid()}"
-                        destination.rename(backup)
-                        try:
-                            staged.replace(destination)
-                        except OSError:
-                            backup.rename(destination)
-                            raise
-                    else:
-                        staged.replace(destination)
+                    replace_target(staged, destination, slot / "evicted")
                 return donor.name
             except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
                 continue

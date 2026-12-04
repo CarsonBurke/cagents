@@ -1434,12 +1434,17 @@ bubblewrap also uses the ordinary path.
 
 Set the same flag for the main sentinel to build its lanes in the common
 offload pool. Each successful canonical lane can publish its source
-membership, content digests and timestamps beside its target. A cold or
-materially moved canonical slot can reflink-clone an idle main slot’s
-target when it has the requested lane, Cargo settings and source membership.
+membership, content digests and timestamps beside its target. The sentinel
+can also publish one reflink snapshot for the pool, usable while its source
+slot is leased. Snapshot attempts are at least 15 minutes apart, use the
+offload disk floor, and leave the previous snapshot in place if a copy fails.
+Disk-floor recovery can reclaim it. A cold or materially moved canonical
+slot can clone the snapshot or an idle main slot’s target when it has the
+requested lane or a matching build profile, toolchain and target. The
+sources must have the same membership and Cargo configuration.
 Changed sources get newer timestamps. A cold slot without legacy artifacts
 can also preserve the donor’s timestamps for equal inputs. A manifest,
-build-script, lockfile or toolchain change, missing donor, active lease, or
+build-script, lockfile or toolchain change, unavailable compatible donor, or
 unsupported reflink leaves Cargo to build in the usual way. Cargo validates
 the resulting target before using its files.
 
