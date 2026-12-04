@@ -182,7 +182,8 @@ where
                     let (top_layout, top_tree) = children.next().unwrap();
                     // The actions sit at the edge of what they hover over, so
                     // their layer reaches as far past it as a focused
-                    // action's ring does.
+                    // action's ring does. That reach holds `bounds`, which
+                    // is already in the viewport, so it never comes up empty.
                     let layer = cagents_ui_kit::ui_controls::ring_clip(layout.bounds(), viewport)
                         .unwrap_or(bounds);
 

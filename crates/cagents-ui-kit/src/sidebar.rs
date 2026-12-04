@@ -15447,6 +15447,8 @@ mod row_interaction {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) enum HeaderPass {
         Draw,
+        /// The layer a pinned header draws in.
+        Clip,
         Drag,
     }
 
@@ -15475,11 +15477,17 @@ mod row_interaction {
 
     #[cfg(test)]
     fn record_header(pass: HeaderPass, layout: Layout<'_>) {
+        record_rectangle(pass, layout.bounds(), layout);
+    }
+
+    /// Records `rectangle`, in `layout`'s space, as the header's report is.
+    #[cfg(test)]
+    fn record_rectangle(pass: HeaderPass, rectangle: Rectangle, layout: Layout<'_>) {
         HEADER_GEOMETRY.with(|headers| {
             if let Some((current, headers)) = headers.borrow_mut().as_mut()
                 && *current == pass
             {
-                headers.push(layout.bounds() - layout.virtual_offset());
+                headers.push(rectangle - layout.virtual_offset());
             }
         });
     }
@@ -16558,7 +16566,10 @@ mod row_interaction {
                         }
                         // Witness the actual header draw under the scrollable's translation.
                         #[cfg(test)]
-                        record_header(HeaderPass::Draw, header);
+                        {
+                            record_header(HeaderPass::Draw, header);
+                            record_rectangle(HeaderPass::Clip, clip, header);
+                        }
                         self.children[0].as_widget().draw(
                             &tree.children[0],
                             renderer,
