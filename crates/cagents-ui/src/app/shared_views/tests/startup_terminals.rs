@@ -737,6 +737,32 @@ fn a_shared_pane_attaches_its_exact_hosted_terminal_under_the_current_proof() {
     );
 }
 
+#[test]
+fn terminal_dispatch_during_reopening_allows_only_existing_owners() {
+    let (mut app, channel, _, _) = fixture();
+    let session = live_terminal();
+    let saved = offscreen(&session);
+    let card = saved.id;
+    observe_reopening(&mut app);
+
+    let retry = app.start_terminal(card, session.clone(), true, true);
+    assert!(iced::runtime::task::into_stream(retry).is_none());
+
+    let mut view = View::empty(channel);
+    let mut reservation = Pane::from_card(&saved, None).unwrap();
+    reservation.pending_terminal_start = true;
+    view.panes.push(reservation);
+    app.workspace_model.views.push(view);
+    let create = app.start_terminal(card, session.clone(), true, false);
+    assert!(iced::runtime::task::into_stream(create).is_none());
+    assert!(!app.terminal_start_in_flight(card));
+
+    app.workspace_model.views.last_mut().unwrap().panes[0].pending_terminal_start = false;
+    let attach = app.start_terminal(card, session, true, false);
+    assert!(iced::runtime::task::into_stream(attach).is_some());
+    assert!(app.terminal_start_in_flight(card));
+}
+
 /// The primary window: the registry already knew every saved pane, and its
 /// offscreen terminals attached while their surfaces slept. The gate read
 /// that sleeping surface as a failed attachment.

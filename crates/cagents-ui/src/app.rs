@@ -5766,10 +5766,7 @@ impl Cagents {
         visible: bool,
         explicit_retry: bool,
     ) -> Task<Message> {
-        if self.terminal_start_held(card, explicit_retry)
-            || (self.workspace_write_held()
-                && (explicit_retry || self.terminal_save_reservation(card).is_some()))
-        {
+        if self.terminal_start_held(card, explicit_retry) {
             return Task::none();
         }
         // A restored recipe is presentation until its exact attachment has
@@ -5777,12 +5774,21 @@ impl Cagents {
         if !explicit_retry && self.saved_terminal_current(card).is_some() {
             return Task::none();
         }
-        let existing_only = self.workspace_write_held()
-            || (!explicit_retry
-                && self
-                    .startup_gate
-                    .initial_panes
-                    .existing_only(card, session.id));
+        let reservation = self.terminal_save_reservation(card);
+        let admission = match self.workspace_write_admission() {
+            None if explicit_retry || reservation.is_some() => return Task::none(),
+            Some(admission)
+                if explicit_retry
+                    || !self
+                        .startup_gate
+                        .initial_panes
+                        .existing_only(card, session.id) =>
+            {
+                Some(admission)
+            }
+            // A recovered pane can still attach to its exact issued owner.
+            _ => None,
+        };
         // Recovery can replace the identity this start ends up with, so
         // adoption has to know a start is outstanding before the task runs.
         self.begin_terminal_start(card);
@@ -5790,7 +5796,6 @@ impl Cagents {
         let config = self.terminal_config(visible);
         let sender = self.terminal_wake_tx.clone();
         let shared = self.attaches_as_shared(card);
-        let reservation = self.terminal_save_reservation(card);
         let reserved = reservation.is_some();
         let shared_retry = self.pane_is_shared(card) && explicit_retry && !reserved;
         let terminal = if shared_retry && session.continuity.live_proof().is_none() {
@@ -5821,9 +5826,9 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                if existing_only {
+                let Some(admission) = admission else {
                     return attach_initial_terminal(card, session, sender);
-                }
+                };
                 let mut created = false;
                 let mut save_failure = None;
                 let (recovered, mode) = if shared && (!explicit_retry || reserved) {
@@ -5832,6 +5837,7 @@ impl Cagents {
                             .map_err(|error| error.to_string())?;
                     let hosted = if let Some(reservation) = reservation {
                         let (hosted, failure) = terminal_save::complete(
+                            &admission,
                             &mut client,
                             reservation,
                             &session,
@@ -5854,8 +5860,16 @@ impl Cagents {
                     recover_terminal(session, explicit_retry)?
                 };
                 tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, shared, terminal = %recovered.session.id);
-                let mut started =
-                    open_terminal(card, recovered, mode, config, sender, created, retry_source)?;
+                let mut started = open_terminal(
+                    Some(&admission),
+                    card,
+                    recovered,
+                    mode,
+                    config,
+                    sender,
+                    created,
+                    retry_source,
+                )?;
                 started.save_failure = save_failure;
                 tracing::debug!(target: "cagents::pane_open", stage = "attached", ?card, terminal = %started.session.id);
                 Ok(started)
@@ -5900,7 +5914,7 @@ impl Cagents {
                 let Some((recovered, mode)) = restored_attachment(shared, session, connect)? else {
                     return Ok(None);
                 };
-                open_terminal(card, recovered, mode, config, sender, false, None).map(Some)
+                open_terminal(None, card, recovered, mode, config, sender, false, None).map(Some)
             })
             .await
             .map_err(|error| format!("terminal worker join failed: {error}"))
@@ -21279,6 +21293,7 @@ fn recover_terminal(
 }
 
 fn open_terminal(
+    admission: Option<&workspace_model_sync::WorkspaceWriteAdmission>,
     card: CardId,
     recovered: daemon_recovery::RecoveredTerminal,
     mode: TerminalStartMode,
@@ -21296,6 +21311,9 @@ fn open_terminal(
     // which the pane's Retry still does.
     let socket = recovered.socket;
     let spawned = matches!(&mode, TerminalStartMode::Spawn(_));
+    if spawned && admission.is_none() {
+        return Err(chat_ui::WAITING_FOR_WORKSPACE.into());
+    }
     let wake = move |wake: crate::terminal::TerminalWake| {
         // Each terminal source coalesces visual and semantic edges until the
         // app acknowledges them. The unbounded app queue is therefore O(live

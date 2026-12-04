@@ -12040,6 +12040,26 @@ pub(in crate::app) fn starting_chat_in(
     (card, target)
 }
 
+#[test]
+fn direct_chat_start_waits_for_workspace_admission() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let card = draft_chat(&mut app);
+    write(&mut app, card, "Keep this draft");
+    let session = chat_runtime(&app, card).session.clone();
+    app.set_workspace_reopening(Some(
+        super::super::shared_views::WorkspaceReopening::Unverified,
+    ));
+
+    let held = app.start_chat(card, session.clone(), chat::Intent::Start, None, false);
+    assert!(iced::runtime::task::into_stream(held).is_none());
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Keep this draft");
+
+    app.set_workspace_reopening(None);
+    drop(app.start_chat(card, session, chat::Intent::Start, None, false));
+    assert!(app.chat_ui.attempt(card).is_some());
+}
+
 pub(in crate::app) fn answer_start(
     app: &mut Cagents,
     target: Target,

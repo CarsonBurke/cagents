@@ -6375,6 +6375,35 @@ fn proof_backed_continuity_is_attach_only() {
 }
 
 #[test]
+fn opening_a_terminal_cannot_spawn_without_workspace_write_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let launch = launch_recipe(root.path().to_str().unwrap());
+    let session = fresh_terminal_session(launch.clone());
+    let recovered = daemon_recovery::RecoveredTerminal {
+        session,
+        expected_host: None,
+        attach_completed: false,
+        recovery_lease: None,
+        socket: Some(root.path().join("no-daemon.sock")),
+    };
+    let (sender, _) = async_channel::unbounded();
+    let result = open_terminal(
+        None,
+        CardId::new(),
+        recovered,
+        TerminalStartMode::Spawn(launch),
+        TerminalConfig::default(),
+        sender,
+        false,
+        None,
+    );
+    assert_eq!(
+        result.err().as_deref(),
+        Some(chat_ui::WAITING_FOR_WORKSPACE)
+    );
+}
+
+#[test]
 fn daemon_rejection_preserves_identity_until_safe_recovery() {
     use crate::{
         model::{BootId, HostIncarnation, HostSessionId},
