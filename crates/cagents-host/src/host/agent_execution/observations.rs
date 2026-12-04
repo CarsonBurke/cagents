@@ -1,6 +1,6 @@
 //! Pending observations from daemon-local native actors.
 
-use super::{announce, now, persist_confirmed_identity};
+use super::{IdentityPublication, announce, now, persist_confirmed_identity};
 use crate::{
     agent_execution::Update,
     host::{automations, service, state::SharedHost},
@@ -148,6 +148,7 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
                 &session,
                 handle.confirmed_session_id(),
                 handle.native_continuity(),
+                IdentityPublication::Live,
             ) {
                 Ok(learned) => changed |= learned,
                 Err(error) => tracing::warn!(%error, chat = %session.id,
