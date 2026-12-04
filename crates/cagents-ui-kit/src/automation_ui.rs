@@ -6113,16 +6113,19 @@ mod tests {
             local: raw.into(),
         });
         selected.enabled = true;
-        // Late on Monday evening in Vancouver, already Tuesday in New York.
+        // Late on Monday evening for a reader eight hours behind UTC, already
+        // Tuesday in New York. The reader keeps a fixed offset rather than a
+        // named zone, whose rules the host's time zone database can change:
+        // tzdata 2026f keeps Vancouver on UTC-7 all winter.
         let now = "2026-12-01T07:40:00Z".parse().unwrap();
-        let read_in = |zone: &str| State {
-            calendar: Some(Calendar::new(now, jiff::tz::db().get(zone).unwrap())),
+        let read_in = |zone: jiff::tz::TimeZone| State {
+            calendar: Some(Calendar::new(now, zone)),
             rows: vec![selected.summary(None)],
             selected: Some(selected.clone()),
             ..Default::default()
         };
-        let vancouver = read_in("America/Vancouver");
-        let outline = Outline::of(&vancouver, 900.0, 700.0);
+        let behind = read_in(jiff::tz::TimeZone::fixed(jiff::tz::offset(-8)));
+        let outline = Outline::of(&behind, 900.0, 700.0);
         outline.text("~/projects/acme-api");
         outline.text("Next: Tomorrow at 05:30");
         outline.text("Enabled · Next: Tomorrow at 05:30 (08:30 America/New_York)");
@@ -6137,7 +6140,11 @@ mod tests {
             outline.texts
         );
         // In the schedule's own zone, neither line names it.
-        let new_york = Outline::of(&read_in("America/New_York"), 900.0, 700.0);
+        let new_york = Outline::of(
+            &read_in(jiff::tz::db().get("America/New_York").unwrap()),
+            900.0,
+            700.0,
+        );
         new_york.text("Next: Today at 08:30");
         new_york.text("Enabled · Next: Today at 08:30");
         new_york.text("Weekdays at 08:30 · ~/projects/acme-api");
