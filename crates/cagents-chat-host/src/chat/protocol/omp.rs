@@ -471,14 +471,7 @@ impl Omp {
         let failure_reason = || {
             receipt_reason
                 .filter(|reason| has_diagnostic(reason))
-                .or_else(|| {
-                    execution
-                        .turn_error
-                        .as_ref()?
-                        .reply
-                        .as_ref()
-                        .map(|reply| reply.reason.as_str())
-                })
+                .or_else(|| execution.turn_error.as_ref()?.reply.as_deref())
                 .unwrap_or("Oh My Pi did not report why the prompt failed.")
         };
         let same_session = execution.session == self.session_id;
