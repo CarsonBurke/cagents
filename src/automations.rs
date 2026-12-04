@@ -501,6 +501,22 @@ impl FiringState {
             Self::Prechecking | Self::Accepted | Self::Running | Self::Waiting
         )
     }
+
+    /// How the state reads to a person. A firing's own
+    /// [`Firing::state_label`] also tells a wait for an agent slot apart.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prechecking => "Checking",
+            Self::Accepted => "Queued",
+            Self::Running => "Running",
+            Self::Waiting => "Waiting for input",
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::Skipped => "Skipped",
+            Self::Cancelled => "Cancelled",
+            Self::Interrupted => "Outcome uncertain",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,6 +571,28 @@ pub struct Firing {
     /// most recent exact occurrence. Legacy and unenumerated downtime rows use None.
     #[serde(default)]
     pub skipped_occurrences: Option<SkippedOccurrences>,
+}
+
+/// What a firing reads as while it waits for an agent slot.
+pub const AWAITING_AGENT_SLOT: &str = "Waiting for an agent slot";
+
+impl Firing {
+    /// Whether this firing waits for an agent slot: refused a run for the
+    /// agent concurrency limit, it keeps its automation, accepted with no run,
+    /// until one frees.
+    pub fn awaits_agent_slot(&self) -> bool {
+        self.state == FiringState::Accepted && self.run.is_none()
+    }
+
+    /// How this firing's state reads to a person: a wait for an agent slot
+    /// says so, rather than reading as queued to start.
+    pub fn state_label(&self) -> &'static str {
+        if self.awaits_agent_slot() {
+            AWAITING_AGENT_SLOT
+        } else {
+            self.state.label()
+        }
+    }
 }
 
 #[cfg(test)]

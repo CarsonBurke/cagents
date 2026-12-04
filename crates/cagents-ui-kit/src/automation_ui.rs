@@ -801,6 +801,10 @@ pub struct State {
     // The newest firing learned from an authoritative first history page.
     // Older pages and detail reads may update it, but cannot replace it.
     last_firings: BTreeMap<Uuid, (u64, Uuid)>,
+    // Automations whose newest firing read, still accepted, waits for an
+    // agent slot. The list's summaries carry only the state, so a row reads
+    // the wait from here until its state moves on.
+    awaiting_slot: BTreeSet<Uuid>,
     more: bool,
     after: Option<Uuid>,
     loaded_list_refresh: Option<LoadedListRefresh>,
@@ -1070,6 +1074,36 @@ impl State {
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == firing.automation) {
             row.last_state = Some(firing.state);
             self.last_firings.insert(firing.automation, key);
+            if firing.awaits_agent_slot() {
+                self.awaiting_slot.insert(firing.automation);
+            } else {
+                self.awaiting_slot.remove(&firing.automation);
+            }
+        }
+    }
+
+    /// Forgets a slot wait read earlier once the list says the automation's
+    /// newest run is no longer accepted and active: the wait ended, and a later
+    /// run must be read again before it reads as one.
+    fn forget_slot_wait(&mut self, row: &Summary) {
+        if row.last_state != Some(crate::automations::FiringState::Accepted)
+            || row.active_firing.is_none()
+        {
+            self.awaiting_slot.remove(&row.id);
+        }
+    }
+
+    /// How a list row's newest run reads: a wait for an agent slot this pane
+    /// has read says so; otherwise the summary's state.
+    fn last_label(&self, row: &Summary) -> &'static str {
+        match row.last_state {
+            Some(crate::automations::FiringState::Accepted)
+                if row.active_firing.is_some() && self.awaiting_slot.contains(&row.id) =>
+            {
+                crate::automations::AWAITING_AGENT_SLOT
+            }
+            Some(state) => state.label(),
+            None => "No runs",
         }
     }
 
@@ -1111,6 +1145,7 @@ impl State {
                 self.list_changed |= !self.more;
                 continue;
             }
+            self.forget_slot_wait(&row);
             if let Some(current) = self.rows.iter_mut().find(|loaded| loaded.id == row.id) {
                 self.last_firings.remove(&row.id);
                 *current = row;
@@ -1438,6 +1473,7 @@ impl State {
                         // The list is authoritative but does not carry the latest
                         // firing identity. Retire our earlier detail-read fence.
                         self.last_firings.remove(&row.id);
+                        self.forget_slot_wait(&row);
                         if let Some(current) =
                             self.rows.iter_mut().find(|current| current.id == row.id)
                         {
@@ -1587,7 +1623,13 @@ impl State {
                     {
                         self.manual_requests.remove(&firing.automation);
                     }
-                    self.notice = Some(format!("Run requested: {}", state_label(firing.state)));
+                    // A run waiting for an agent slot says what holds it.
+                    self.notice = Some(match &firing.diagnostic {
+                        Some(diagnostic) if firing.awaits_agent_slot() => {
+                            format!("Run requested. {diagnostic}")
+                        }
+                        _ => format!("Run requested: {}", firing.state_label()),
+                    });
                     if let Some(current) = self
                         .history
                         .iter_mut()
@@ -2563,7 +2605,7 @@ impl State {
                                     crate::design::caption(format!("Next: {next}")).into(),
                                     crate::design::caption(format!(
                                         "Last: {}",
-                                        row.last_state.map(state_label).unwrap_or("No runs")
+                                        self.last_label(row)
                                     ))
                                     .into(),
                                 ])
@@ -3749,7 +3791,7 @@ pub fn schedule_description(
 }
 
 fn firing_state_label(firing: &Firing, calendar: &Calendar) -> String {
-    let state = state_label(firing.state);
+    let state = firing.state_label();
     match &firing.skipped_occurrences {
         Some(skipped) if skipped.count == 1 => format!(
             "{state} · 1 occurrence · {}",
@@ -3848,21 +3890,6 @@ impl State {
         self.selected = Some(test_support::automation());
     }
 }
-pub fn state_label(state: crate::automations::FiringState) -> &'static str {
-    use crate::automations::FiringState::*;
-    match state {
-        Prechecking => "Checking",
-        Accepted => "Queued",
-        Running => "Running",
-        Waiting => "Waiting for input",
-        Succeeded => "Succeeded",
-        Failed => "Failed",
-        Skipped => "Skipped",
-        Cancelled => "Cancelled",
-        Interrupted => "Outcome uncertain",
-    }
-}
-
 /// Fixtures the application's tests share with this module's.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -4138,6 +4165,62 @@ mod tests {
             diagnostic: None,
             skipped_occurrences: None,
         }
+    }
+
+    /// A run waiting for an agent slot reads as waiting, not queued to
+    /// start, in its history row and its title, and its request says what
+    /// holds it.
+    #[test]
+    fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
+        use crate::automations::FiringState;
+        let diagnostic = "Waiting for an agent slot: 3 of the 3 agent runs allowed at once are active or unconfirmed.";
+        let mut waiting = history_firing(100, FiringState::Accepted);
+        waiting.diagnostic = Some(diagnostic.into());
+        assert_eq!(
+            firing_state_label(&waiting, &Calendar::now()),
+            "Waiting for an agent slot"
+        );
+        let mut queued = waiting.clone();
+        queued.run = Some(crate::model::RunId::new());
+        assert_eq!(firing_state_label(&queued, &Calendar::now()), "Queued");
+
+        let automation = test_support::automation();
+        waiting.automation = automation.id;
+        let mut state = State {
+            rows: vec![automation.summary(None)],
+            selected: Some(automation),
+            ..Default::default()
+        };
+        state.update(Action::RunNow);
+        let generation = state.confirmation.as_ref().unwrap().generation;
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Confirm(generation))
+        else {
+            panic!("run request expected")
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Firing(waiting.clone()))),
+        });
+        assert_eq!(
+            state.notice.as_deref(),
+            Some(format!("Run requested. {diagnostic}").as_str())
+        );
+        // The list row beside it says the same, not "Queued".
+        state.rows[0].active_firing = Some(waiting.id);
+        assert_eq!(
+            state.last_label(&state.rows[0]),
+            "Waiting for an agent slot"
+        );
+        // Once the list says the run moved on, a later accepted run reads as
+        // queued until it is read again.
+        let mut finished = state.rows[0].clone();
+        finished.last_state = Some(FiringState::Succeeded);
+        finished.active_firing = None;
+        state.forget_slot_wait(&finished);
+        state.rows[0] = finished;
+        state.rows[0].last_state = Some(FiringState::Accepted);
+        state.rows[0].active_firing = Some(Uuid::new_v4());
+        assert_eq!(state.last_label(&state.rows[0]), "Queued");
     }
 
     #[test]
@@ -8384,6 +8467,7 @@ mod tests {
         let mut firing = history_firing(100, FiringState::Accepted);
         firing.automation = a.id;
         firing.trigger = Trigger::Manual { request };
+        firing.run = Some(crate::model::RunId::new());
         state.update(Action::Received {
             sequence,
             result: std::sync::Arc::new(Ok(Response::Firing(firing))),

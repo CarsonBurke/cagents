@@ -117,7 +117,7 @@ impl SlotFixture {
     fn waiting(&self, name: &str, now: u64) -> (crate::automations::Automation, Firing) {
         let automation = self.create(name);
         let firing = self.claim(&automation, now).firing;
-        assert!(awaits_agent_slot(&firing), "{firing:?}");
+        assert!(firing.awaits_agent_slot(), "{firing:?}");
         (automation, firing)
     }
 

@@ -97,7 +97,7 @@ fn a_firing_refused_for_the_agent_limit_waits_and_starts_once_a_slot_frees() {
     let claim = slot_wait_claim(&mut registry, automation.id, 200);
     assert!(claim.created && claim.accepted.is_none());
     let waiting = claim.firing;
-    assert!(awaits_agent_slot(&waiting));
+    assert!(waiting.awaits_agent_slot());
     assert_eq!(waiting.state, FiringState::Accepted);
     assert_eq!((waiting.agent, waiting.run), (None, None));
     assert_eq!(waiting.finished_ms, None);
@@ -107,9 +107,16 @@ fn a_firing_refused_for_the_agent_limit_waits_and_starts_once_a_slot_frees() {
             "Waiting for an agent slot: 1 of the 1 agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed."
         )
     );
+    assert_eq!(waiting.state_label(), "Waiting for an agent slot");
     let owner = registry.automation(automation.id).unwrap();
     assert_eq!(owner.active_firing, Some(waiting.id));
     assert_eq!((owner.reuse_agent, owner.channel), (None, None));
+    // Removing its worktree is refused as for a run that waits to start.
+    let target = owner.definition.agent.target.directory.clone();
+    assert_eq!(
+        registry.active_automation_directories().unwrap(),
+        [(target.clone(), true)]
+    );
     // The refused submission left nothing of its own behind.
     for table in ["agents", "agent_runs", "channels"] {
         assert_eq!(slot_wait_rows(&registry, table), 1, "{table}");
@@ -136,6 +143,11 @@ fn a_firing_refused_for_the_agent_limit_waits_and_starts_once_a_slot_frees() {
     assert_eq!(started.agent, Some(accepted.agent.id));
     assert_eq!(started.run, Some(accepted.run.id));
     assert_eq!(started.diagnostic.as_deref(), Some(SLOT_WAITED));
+    assert_eq!(started.state_label(), "Queued");
+    assert_eq!(
+        registry.active_automation_directories().unwrap(),
+        [(target, false)]
+    );
     assert_eq!(
         registry.automation(automation.id).unwrap().reuse_agent,
         Some(accepted.agent.id)
@@ -226,7 +238,7 @@ fn a_firing_waiting_for_a_slot_owns_its_automation_but_no_precheck_slot() {
             .is_none()
     );
     let waiting = registry.automation_firing(claim.firing.id).unwrap();
-    assert!(awaits_agent_slot(&waiting));
+    assert!(waiting.awaits_agent_slot());
     assert_eq!(
         registry.automation(automation.id).unwrap().active_firing,
         Some(waiting.id)
@@ -372,7 +384,7 @@ fn a_scheduled_firing_waiting_for_a_slot_keeps_its_schedule_and_skips_what_overl
     };
 
     let waiting = claim(&first, &second, 200).firing;
-    assert!(awaits_agent_slot(&waiting));
+    assert!(waiting.awaits_agent_slot());
     // The occurrence that passes while it waits is recorded as overlapping.
     let overlap = claim(&second, &third, 400).firing;
     assert_eq!(overlap.state, FiringState::Skipped);

@@ -24,7 +24,7 @@ use crate::{
     automations::{Firing, FiringState, SessionMode, Trigger},
     host::{
         agent_execution,
-        model::{Claimed, SlotRetry, awaits_agent_slot},
+        model::{Claimed, SlotRetry},
         state::{HostLock, SharedHost},
     },
 };
@@ -747,7 +747,7 @@ impl Handle {
                 checking |= claim.created
                     && claim.firing.state == FiringState::Prechecking
                     && claim.definition.precheck.is_some();
-                if claim.created && awaits_agent_slot(&claim.firing) {
+                if claim.created && claim.firing.awaits_agent_slot() {
                     // Refused just now: the next wake starts its timer.
                     slot_delay = Some(
                         slot_delay
@@ -838,7 +838,7 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .active_automation_firings()?
             .into_iter()
-            .filter(awaits_agent_slot)
+            .filter(|firing| firing.awaits_agent_slot())
             .collect();
         // Only this thread schedules retries, so its map is not held over
         // the registry or a launch.
