@@ -25,6 +25,10 @@ pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace
 /// what they start or change back.
 const WORKSPACE_HOLDS_START: &str =
     "This conversation can start once the shared workspace is ready. Try again then.";
+/// Why an automatic account switch refused at admission left the message
+/// unsent, in place of the daemon's internal reason.
+const SWITCH_WAITED_FOR_WORKSPACE: &str =
+    "The shared workspace was still reopening after an update. Send again once it's ready.";
 const WORKSPACE_HOLDS_CHANGE: &str =
     "This draft can change once the shared workspace is ready. Try again then.";
 /// What Enter and Send say while the shared workspace holds a first
@@ -10637,9 +10641,13 @@ impl Cagents {
                 chat::Recovery::Unresponsive => {
                     chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED.to_owned()
                 }
-                chat::Recovery::NotAdmitted => {
-                    chat::failure::account_switch_refused(&failure.message)
-                }
+                chat::Recovery::NotAdmitted => chat::failure::account_switch_refused(
+                    if failure.message == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE {
+                        SWITCH_WAITED_FOR_WORKSPACE
+                    } else {
+                        &failure.message
+                    },
+                ),
                 _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
             });
         }

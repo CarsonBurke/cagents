@@ -5623,20 +5623,28 @@ fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft
 #[test]
 fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_account() {
     const REASON: &str = "The conversation history could not be prepared on the alternate account: Transcript diverged from the existing account-switch copy";
-    for (recovery, message, notice, guidance, explained) in [
+    for (recovery, message, notice, guidance, detail) in [
         (
             chat::Recovery::Busy,
             crate::terminal_ipc::DAEMON_BUSY,
             chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
             "Send again in a moment.",
-            true,
+            None,
         ),
         (
             chat::Recovery::NotAdmitted,
             REASON,
             chat::failure::account_switch_refused(REASON),
             chat::failure::ACCOUNT_SWITCH_REFUSED_ACTION,
-            false,
+            Some(REASON),
+        ),
+        // The daemon's internal reason for a held workspace is not shown.
+        (
+            chat::Recovery::NotAdmitted,
+            crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
+            chat::failure::account_switch_refused(SWITCH_WAITED_FOR_WORKSPACE),
+            chat::failure::ACCOUNT_SWITCH_REFUSED_ACTION,
+            Some(SWITCH_WAITED_FOR_WORKSPACE),
         ),
     ] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -5694,15 +5702,15 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
         assert!(notice.summary.starts_with("Your message wasn't sent."));
         // A fixed outcome has no details that would only repeat it; the
         // daemon's own reason is kept under Details.
-        assert_eq!(notice.explained, explained, "{recovery:?}");
+        assert_eq!(notice.explained, detail.is_none(), "{recovery:?}");
         assert!(!notice.summary.contains("diverged"));
-        if !explained {
+        if let Some(detail) = detail {
             // Details carry only what the notice doesn't already say.
             let key = notice.key.clone();
             let runtime = app.chat_runtime_mut(target).unwrap();
             runtime.failure_ui.expanded.edit().insert(key.clone());
             runtime.cache_failure_preview(&key);
-            assert_eq!(runtime.failure_preview(&key), Some((REASON, false)));
+            assert_eq!(runtime.failure_preview(&key), Some((detail, false)));
         }
 
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
