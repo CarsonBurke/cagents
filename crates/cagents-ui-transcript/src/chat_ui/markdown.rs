@@ -98,6 +98,14 @@ impl Content {
         Self::default()
     }
 
+    /// Shows source whose surrounding Markdown context is unavailable.
+    pub fn literal(source: String) -> Self {
+        Self {
+            items: vec![Item::Paragraph(Text::literal(source))],
+            ..Self::default()
+        }
+    }
+
     /// Creates some new [`Content`] by parsing the given Markdown.
     #[cfg(any(test, feature = "test-support"))]
     pub fn parse(markdown: &str) -> Self {
@@ -124,6 +132,12 @@ impl Content {
         content.state.scope = scope;
         content.push_str(markdown);
         content
+    }
+
+    /// Supply the definitions found in other rows before parsing a paged
+    /// document. The caller restarts the parse if that set changes.
+    pub fn set_reference_definitions(&mut self, definitions: Option<Arc<ReferenceDefinitions>>) {
+        self.state.external_references = definitions;
     }
 
     /// The scope references by number are read in.
@@ -367,6 +381,7 @@ impl Content {
                     }
                     let mut state = State {
                         references: self.state.references.clone(),
+                        external_references: self.state.external_references.clone(),
                         labels: self.state.labels.clone(),
                         scope: self.state.scope.clone(),
                         ..State::default()
@@ -436,6 +451,7 @@ impl Content {
     pub fn discard_continuation(&mut self) {
         self.state.leftover = String::new();
         self.state.references = Arc::default();
+        self.state.external_references = None;
         self.incomplete = HashMap::new();
         self.open_fence = None;
         self.open_plain = false;
@@ -451,6 +467,7 @@ impl Content {
             || self.incomplete.capacity() != 0
             || self.state.leftover.capacity() != 0
             || self.state.references.capacity() != 0
+            || self.state.external_references.is_some()
             || self.state.images.capacity() != 0
             || self.open_fence.is_some()
     }
@@ -1339,16 +1356,74 @@ struct Reference {
     destination: Uri,
     title: String,
 }
+
+/// Definitions from separately rendered rows of one Markdown document.
+/// Supply rows in document order so the first definition of a label wins.
+#[derive(Debug, Default)]
+pub struct ReferenceDefinitions(HashMap<ReferenceLabel, Reference>);
+
+impl ReferenceDefinitions {
+    pub fn scan(markdown: &str) -> Self {
+        let parser = pulldown_cmark::Parser::new_ext(markdown, markdown_options());
+        let mut references = HashMap::new();
+        read_definitions(&mut references, parser.reference_definitions(), 0);
+        Self(references)
+    }
+
+    pub fn extend(&mut self, row: &Self) {
+        for (label, reference) in &row.0 {
+            self.0
+                .entry(label.clone())
+                .or_insert_with(|| reference.clone());
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct State {
     leftover: String,
     leftover_origin: usize,
     references: Arc<HashMap<ReferenceLabel, Reference>>,
+    external_references: Option<Arc<ReferenceDefinitions>>,
     images: HashSet<Uri>,
     /// How pull request links read; see [`super::pull_request_links`].
     labels: Arc<pull_request_links::Labels>,
     /// Which repository a reference by number is in.
     scope: Arc<pull_request_links::Scope>,
+}
+
+fn markdown_options() -> pulldown_cmark::Options {
+    pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
+        | pulldown_cmark::Options::ENABLE_TABLES
+        | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+        | pulldown_cmark::Options::ENABLE_TASKLISTS
+}
+
+fn read_definitions(
+    references: &mut HashMap<ReferenceLabel, Reference>,
+    definitions: &pulldown_cmark::RefDefs<'_>,
+    origin: usize,
+) {
+    for (label, definition) in definitions.iter() {
+        references
+            .entry(UniCase::new(label.to_owned()))
+            .or_insert_with(|| Reference {
+                origin: origin + definition.span.start,
+                destination: Arc::from(definition.dest.as_ref()),
+                title: definition.title.as_deref().unwrap_or("").to_owned(),
+            });
+    }
+}
+
+fn reference<'a>(
+    external: Option<&'a ReferenceDefinitions>,
+    local: &'a HashMap<ReferenceLabel, Reference>,
+    label: &ReferenceLabel,
+) -> Option<&'a Reference> {
+    external
+        .and_then(|external| external.0.get(label))
+        .or_else(|| local.get(label))
 }
 
 /// Whether `item` shows an image, itself or within its quotes, lists or
@@ -1833,41 +1908,28 @@ fn parse_with<'a>(
         ),
         None => state.borrow().references.clone(),
     };
-    let parser = pulldown_cmark::Parser::new_with_broken_link_callback(
-        markdown,
-        pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-            | pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
-            | pulldown_cmark::Options::ENABLE_TABLES
-            | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
-            | pulldown_cmark::Options::ENABLE_TASKLISTS,
-        {
+    let external = state.borrow().external_references.clone();
+    let parser =
+        pulldown_cmark::Parser::new_with_broken_link_callback(markdown, markdown_options(), {
             let references = inherited.clone();
             let reference_labels = reference_labels.clone();
+            let external = external.clone();
 
             Some(move |broken_link: pulldown_cmark::BrokenLink<'_>| {
                 let label = UniCase::new(broken_link.reference.into_string());
                 RefCell::borrow_mut(&reference_labels).insert(label.clone());
-                references.get(&label).map(|reference| {
+                reference(external.as_deref(), &references, &label).map(|reference| {
                     (
                         pulldown_cmark::CowStr::from(reference.destination.to_string()),
                         pulldown_cmark::CowStr::from(reference.title.clone()),
                     )
                 })
             })
-        },
-    );
+        });
 
     if let Some(origin) = origin {
         let mut references = inherited.as_ref().clone();
-        for (label, definition) in parser.reference_definitions().iter() {
-            references
-                .entry(UniCase::new(label.to_owned()))
-                .or_insert_with(|| Reference {
-                    origin: origin + definition.span.start,
-                    destination: Arc::from(definition.dest.as_ref()),
-                    title: definition.title.as_deref().unwrap_or("").to_owned(),
-                });
-        }
+        read_definitions(&mut references, parser.reference_definitions(), origin);
         state.borrow_mut().references = Arc::new(references);
     }
     let references = state.borrow().references.clone();
@@ -1951,7 +2013,7 @@ fn parse_with<'a>(
                 } else {
                     let label = UniCase::new(id.into_string());
                     RefCell::borrow_mut(&reference_labels).insert(label.clone());
-                    references.get(&label)
+                    reference(external.as_deref(), &references, &label)
                 };
                 link = Some(definition.map_or_else(
                     || Arc::from(dest_url.as_ref()),
@@ -1977,7 +2039,7 @@ fn parse_with<'a>(
                 } else {
                     let label = UniCase::new(id.into_string());
                     RefCell::borrow_mut(&reference_labels).insert(label.clone());
-                    references.get(&label)
+                    reference(external.as_deref(), &references, &label)
                 };
                 image = Some(definition.map_or_else(
                     || (Arc::from(dest_url.as_ref()), title.into_string()),
@@ -3100,6 +3162,31 @@ mod tests {
             }
         }
         output
+    }
+
+    #[test]
+    fn separate_rows_share_the_first_reference_definition_in_document_order() {
+        let first = "Open [the guide][Guide] and [missing][Missing].";
+        let second = "```\n[Missing]: /in-a-fence\n```\n\n[gUiDe]: /guide\n";
+        let third = "[guide]: /duplicate\n\nOpen [the guide][Guide] again.";
+        let mut definitions = ReferenceDefinitions::scan(second);
+        definitions.extend(&ReferenceDefinitions::scan(third));
+        let definitions = Arc::new(definitions);
+        for row in [first, third] {
+            let mut content = Content::new();
+            content.set_reference_definitions(Some(definitions.clone()));
+            content.push_str(row);
+            let links = reference_text(content.items())
+                .into_iter()
+                .filter_map(|(ch, target)| {
+                    target.map(|target| {
+                        assert_eq!(&*target, "/guide");
+                        ch
+                    })
+                })
+                .collect::<String>();
+            assert_eq!(links, "the guide");
+        }
     }
 
     #[test]

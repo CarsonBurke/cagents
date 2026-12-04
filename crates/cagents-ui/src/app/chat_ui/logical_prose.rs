@@ -15,7 +15,9 @@ use std::sync::Weak;
 
 mod page;
 use page::Page;
-pub(super) use page::{FenceContext, Scan as FenceCheckpoint};
+pub(super) use page::{FenceContext, FenceRewrite, PrefixScan};
+mod references;
+pub(super) use references::ReferenceRows;
 
 /// The largest message read whole. Every message presented costs the view
 /// work for each of its blocks on every frame; the store's window bounds that
@@ -112,19 +114,35 @@ pub(super) enum Seam {
     Forced,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ProseStart {
+    #[default]
+    Markdown,
+    Fence(FenceContext),
+    Literal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MissingPrefix {
+    Reading,
+    Unavailable,
+}
+
 /// Geometry and parser context owned by the presented snapshot, including
 /// while its raw parts and preparation caches are evicted.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Layout {
     pub(super) middle: Option<usize>,
     pub(super) continuations: HashMap<usize, Seam>,
     pub(super) fences: HashMap<usize, FenceContext>,
+    pub(super) missing_prefix: HashMap<usize, MissingPrefix>,
+    pub(super) references: HashMap<usize, Arc<ReferenceRows>>,
 }
 
-struct Prefix {
+struct PrefixRequest {
     source: chat::TextCopySource,
-    checkpoint: Option<FenceCheckpoint>,
-    attempts: u32,
+    attempt: u32,
+    parts: Arc<[Arc<chat::Item>]>,
 }
 
 #[derive(Default)]
@@ -132,10 +150,11 @@ pub(super) struct State {
     hydrated: HashMap<Key, Hydrated>,
     failures: HashMap<Key, u32>,
     request: Option<(chat::TextCopySource, u32)>,
-    prefix_request: Option<(chat::TextCopySource, u32)>,
-    prefix_result: Option<Prefix>,
+    prefix_request: Option<PrefixRequest>,
+    prefix_failures: HashMap<(Key, usize), u32>,
     merged: HashMap<String, Merged>,
     page: Page,
+    reference_rows: HashMap<Key, Arc<ReferenceRows>>,
     layout: Arc<Layout>,
     /// Spans of presented items that are still alive, by item address.
     spans: HashMap<usize, (Weak<chat::Item>, Span)>,
@@ -325,7 +344,9 @@ impl State {
         let mut projected_sources = Vec::with_capacity(sources.len());
         let mut merged = HashMap::new();
         let mut page = Page::default();
+        let mut reference_rows = HashMap::new();
         let mut prefix_request = None;
+        let mut prefix_failures = HashMap::new();
         let mut wanted = Vec::new();
         let mut needed = HashSet::new();
         let mut spans = Vec::new();
@@ -375,29 +396,34 @@ impl State {
                 && matches!(&hydrated, Some((None, false)))
             {
                 let raw_parts = &raw.items[run.parts.clone()];
+                let missing_prefix = run.start != 0 && !self.page.knows(key.as_ref(), run.start);
                 let prefix = source
-                    .filter(|_| run.start != 0 && run.start <= READ_BYTES)
+                    .filter(|_| missing_prefix)
                     .map(|source| chat::TextCopySource {
                         bytes: run.start as u64,
                         ..source.clone()
                     });
-                let initial = prefix.as_ref().and_then(|prefix| {
-                    if self.page.knows(key.as_ref(), run.start) {
-                        return None;
+                let mut awaiting_prefix = false;
+                if let (Some(prefix), Some(key)) = (prefix, &key) {
+                    let attempts = self
+                        .prefix_failures
+                        .get(&(key.clone(), run.start))
+                        .copied()
+                        .unwrap_or_default();
+                    if attempts != 0 {
+                        prefix_failures.insert((key.clone(), run.start), attempts);
                     }
-                    let previous = self
-                        .prefix_result
-                        .as_ref()
-                        .filter(|read| &read.source == prefix);
-                    if let Some(checkpoint) = previous.and_then(|read| read.checkpoint) {
-                        return Some(checkpoint);
-                    }
-                    let attempts = previous.map_or(0, |read| read.attempts);
                     if attempts < ATTEMPTS {
-                        prefix_request.get_or_insert_with(|| (prefix.clone(), attempts));
+                        awaiting_prefix = true;
+                        prefix_request.get_or_insert_with(|| PrefixRequest {
+                            source: prefix,
+                            attempt: attempts,
+                            parts: Arc::from(raw_parts),
+                        });
                     }
-                    None
-                });
+                }
+                let first_row = items.len();
+                let mut reference_candidates = Vec::new();
                 let mut at = run.start;
                 for (
                     offset,
@@ -406,9 +432,10 @@ impl State {
                         item,
                         fence,
                         seam,
+                        references,
                     },
                 ) in page
-                    .rows(&mut self.page, raw_parts, key.as_ref(), run.start, initial)
+                    .rows(&mut self.page, raw_parts, key.as_ref(), run.start)
                     .into_iter()
                     .enumerate()
                 {
@@ -420,6 +447,23 @@ impl State {
                     }
                     if let Some(fence) = fence {
                         layout.fences.insert(items.len(), fence);
+                    }
+                    if missing_prefix {
+                        layout.missing_prefix.insert(
+                            items.len(),
+                            if awaiting_prefix {
+                                MissingPrefix::Reading
+                            } else {
+                                MissingPrefix::Unavailable
+                            },
+                        );
+                    }
+                    // A growing row resolves its own definitions. Publish its
+                    // definitions to other rows once the row stops changing.
+                    if references
+                        && !(raw.busy && !raw.has_later && index + last == raw.items.len() - 1)
+                    {
+                        reference_candidates.push((item.clone(), fence));
                     }
                     let end = at + text(&item).expect("a page holds only text").0.len();
                     if let Some(key) = &key {
@@ -442,6 +486,19 @@ impl State {
                         projected_sources.push(source.cloned());
                     }
                     at = end;
+                }
+                if items.len() > first_row + 1
+                    && let Some(references) = ReferenceRows::reuse(
+                        reference_candidates,
+                        key.as_ref().and_then(|key| self.reference_rows.get(key)),
+                    )
+                {
+                    layout
+                        .references
+                        .extend((first_row..items.len()).map(|index| (index, references.clone())));
+                    if let Some(key) = key {
+                        reference_rows.insert(key, references);
+                    }
                 }
                 index = run.parts.end;
                 continue;
@@ -566,7 +623,10 @@ impl State {
         }
         self.merged = merged;
         self.page = page;
+        self.reference_rows = reference_rows;
         self.prefix_request = prefix_request;
+        self.prefix_failures = prefix_failures;
+        changed |= self.layout.missing_prefix != layout.missing_prefix;
         self.layout = Arc::new(layout);
         self.spans.retain(|_, (item, _)| item.strong_count() > 0);
         for (item, span) in spans {
@@ -678,20 +738,25 @@ impl State {
     pub(super) fn complete_prefix(
         &mut self,
         source: chat::TextCopySource,
-        checkpoint: Option<FenceCheckpoint>,
+        scanned: Option<PrefixScan>,
     ) -> bool {
-        let Some((_, attempt)) = self
+        let Some(request) = self
             .prefix_request
             .as_ref()
-            .filter(|(requested, _)| requested == &source)
+            .filter(|requested| requested.source == source)
         else {
             return false;
         };
-        self.prefix_result = Some(Prefix {
-            source,
-            checkpoint,
-            attempts: attempt + 1,
-        });
+        let Some(key) = Key::of(&source) else {
+            return false;
+        };
+        let at = source.bytes as usize;
+        if let Some(scanned) = scanned {
+            self.page.install_prefix(key, at, scanned);
+            self.prefix_failures.remove(&(key, at));
+        } else {
+            self.prefix_failures.insert((key, at), request.attempt + 1);
+        }
         self.prefix_request = None;
         self.epoch = self.epoch.wrapping_add(1);
         true
@@ -710,7 +775,7 @@ pub(super) struct Read {
     handle: Arc<ClientHandle>,
     source: chat::TextCopySource,
     attempt: u32,
-    prefix: bool,
+    prefix_parts: Option<Arc<[Arc<chat::Item>]>>,
     /// Not part of the read's identity.
     slots: Arc<tokio::sync::Semaphore>,
 }
@@ -720,7 +785,7 @@ impl PartialEq for Read {
             && Arc::ptr_eq(&self.handle, &other.handle)
             && self.source == other.source
             && self.attempt == other.attempt
-            && self.prefix == other.prefix
+            && self.prefix_parts.is_some() == other.prefix_parts.is_some()
     }
 }
 impl Eq for Read {}
@@ -734,21 +799,27 @@ impl std::hash::Hash for Read {
         self.source.revision.hash(state);
         self.source.bytes.hash(state);
         self.attempt.hash(state);
-        self.prefix.hash(state);
+        self.prefix_parts.is_some().hash(state);
     }
 }
 
 pub(super) fn subscriptions(runtime: &Runtime) -> Option<Subscription<Message>> {
-    let (source, attempt, prefix) = runtime
+    let (source, attempt, prefix_parts) = runtime
         .logical_prose
         .request()
-        .map(|(source, attempt)| (source, attempt, false))
+        .map(|(source, attempt)| (source, attempt, None))
         .or_else(|| {
             runtime
                 .logical_prose
                 .prefix_request
                 .as_ref()
-                .map(|(source, attempt)| (source, *attempt, true))
+                .map(|request| {
+                    (
+                        &request.source,
+                        request.attempt,
+                        Some(request.parts.clone()),
+                    )
+                })
         })?;
     let handle = runtime.handle()?.clone();
     Some(Subscription::run_with(
@@ -757,7 +828,7 @@ pub(super) fn subscriptions(runtime: &Runtime) -> Option<Subscription<Message>> 
             handle,
             source: source.clone(),
             attempt,
-            prefix,
+            prefix_parts,
             slots: read_slots(),
         },
         read,
@@ -775,15 +846,31 @@ fn read(read: &Read) -> std::pin::Pin<Box<dyn iced::futures::Stream<Item = Messa
         // The slot stays taken until the blocking read returns, even when a
         // hidden pane drops this subscription first.
         let slot = read.slots.clone().acquire_owned().await;
-        if read.prefix {
+        if let Some(parts) = read.prefix_parts {
+            struct CancelOnDrop(Arc<AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let _cancel_on_drop = CancelOnDrop(cancelled.clone());
             let checkpoint = tokio::task::spawn_blocking(move || {
                 let _slot = slot;
-                let bytes = source.bytes as usize;
+                let at = source.bytes as usize;
+                let mut scan = page::Scan::default();
                 handle
-                    .copy_text(source)
+                    .visit_conversation_text_pages(source, |text| {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        scan.push(text);
+                        true
+                    })
                     .ok()
-                    .filter(|text| text.len() == bytes)
-                    .map(|text| FenceCheckpoint::from_prefix(&text))
+                    .and_then(|()| {
+                        PrefixScan::new(scan, at, &parts, || cancelled.load(Ordering::Relaxed))
+                    })
             })
             .await
             .ok()
@@ -1293,6 +1380,8 @@ mod tests {
             Some(source(message.len())),
         );
         let mut state = State::default();
+        state.project(tail.clone());
+        finish_test_prefix(&mut state, &message);
         let projected = state.project(tail.clone());
         assert_eq!(projected.items.len(), 2);
         assert_eq!(projected.items[0].id, tail.items[0].id);
@@ -1352,6 +1441,8 @@ mod tests {
         // Arc addresses. Immutable source ranges still identify the rows.
         let next = raw(2..6);
         let mut state = State::default();
+        state.project(first.clone());
+        finish_test_prefix(&mut state, &message);
         let before = state.project(first.clone());
         let after = state.project(next);
 
@@ -1392,7 +1483,10 @@ mod tests {
                 parts("answer", &message, 1..3),
                 Some(source(READ_BYTES + PART)),
             );
-            let projected = State::default().project(page);
+            let mut state = State::default();
+            state.project(page.clone());
+            finish_test_prefix(&mut state, &message);
+            let projected = state.project(page);
             assert_eq!(
                 projected
                     .items
@@ -1496,28 +1590,97 @@ mod tests {
         );
     }
 
+    fn finish_test_prefix(state: &mut State, message: &str) {
+        let request = state
+            .prefix_request
+            .as_ref()
+            .expect("missing prefix request");
+        let offset = request.source.bytes as usize;
+        let mut scan = page::Scan::default();
+        let mut at = 0;
+        while at < offset {
+            let mut end = (at + PART).min(offset);
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            scan.push(&message[at..end]);
+            at = end;
+        }
+        let scanned = PrefixScan::new(scan, offset, &request.parts, || false).unwrap();
+        assert!(state.complete_prefix(request.source.clone(), Some(scanned)));
+    }
+
     #[test]
-    fn a_cold_window_can_recover_the_fence_that_opened_in_its_missing_prefix() {
-        let opener = "```rust\n";
-        let prefix = format!("{opener}{}\n", "x".repeat(PART - opener.len() - 1));
-        let message = format!("{prefix}More code.\n\n```\n\nAfter the fence.\n");
-        let copy = source(READ_BYTES + PART);
-        let raw = snapshot(parts("answer", &message, 1..2), Some(copy));
+    fn a_cold_window_beyond_three_mib_recovers_a_bare_fence() {
+        let start = READ_BYTES + PART;
+        let opener = "```\n";
+        let prefix = format!("{opener}{}\n", "x".repeat(start - opener.len() - 1));
+        let message = format!("{prefix}# Still a code comment.\n\n```\n\nAfter the fence.\n");
+        let raw = snapshot(
+            parts("answer", &message, start / PART..usize::MAX),
+            Some(source(message.len())),
+        );
         let mut state = State::default();
-        state.project(raw.clone());
-        let (request, attempt) = state.prefix_request.clone().unwrap();
-        assert_eq!(request.bytes as usize, PART);
-        assert_eq!(attempt, 0);
-        assert!(state.complete_prefix(request, Some(FenceCheckpoint::from_prefix(&prefix))));
+        let pending = state.project(raw.clone());
+        assert_eq!(pending.items.len(), 1);
+        assert!(state.layout().missing_prefix.get(&0) == Some(&MissingPrefix::Reading));
+        assert!(state.layout().fences.is_empty());
+        let request = state.prefix_request.as_ref().unwrap();
+        assert_eq!(request.source.bytes as usize, start);
+        assert_eq!(request.attempt, 0);
+        finish_test_prefix(&mut state, &message);
         let projected = state.project(raw);
         let body = body(&projected.items[0]);
-        assert_eq!(body, &message[PART..]);
+        assert_eq!(body, &message[start..]);
         let layout = state.layout();
+        assert!(layout.missing_prefix.is_empty());
         let parsed = markdown::Content::parse(&layout.fences[&0].add_opener(body));
         assert!(
-            matches!(parsed.items(), [markdown::Item::CodeBlock { language: Some(language), .. }, markdown::Item::Paragraph(text)]
-            if language == "rust" && text.plain().contains("After the fence."))
+            matches!(parsed.items(), [markdown::Item::CodeBlock { code, .. }, markdown::Item::Paragraph(text)]
+            if code.contains("# Still a code comment.") && text.plain().contains("After the fence."))
         );
+        assert!(state.prefix_request.is_none());
+    }
+
+    #[test]
+    fn prefix_proof_republishes_a_single_unmodified_prose_part() {
+        let message = format!("{}\n\nEnd of the report.", "x".repeat(READ_BYTES));
+        let raw = snapshot(
+            parts("answer", &message, READ_BYTES / PART..usize::MAX),
+            Some(source(message.len())),
+        );
+        let mut state = State::default();
+        let pending = state.project(raw.clone());
+        assert!(state.layout().missing_prefix.get(&0) == Some(&MissingPrefix::Reading));
+        finish_test_prefix(&mut state, &message);
+        let presented = state.project(raw);
+        assert!(state.layout().missing_prefix.is_empty());
+        assert!(Arc::ptr_eq(&pending.items[0], &presented.items[0]));
+        assert!(!Arc::ptr_eq(&pending, &presented));
+    }
+
+    #[test]
+    fn an_unavailable_prefix_keeps_one_literal_row_without_fence_context() {
+        let message = format!(
+            "{}\n```\n\nEnd of the report.",
+            "x".repeat(READ_BYTES + PART)
+        );
+        let raw = snapshot(
+            parts("answer", &message, READ_BYTES / PART..usize::MAX),
+            Some(source(message.len())),
+        );
+        let mut state = State::default();
+        for attempt in 0..ATTEMPTS {
+            state.project(raw.clone());
+            let request = state.prefix_request.as_ref().unwrap();
+            assert_eq!(request.attempt, attempt);
+            assert!(state.complete_prefix(request.source.clone(), None));
+        }
+        let projected = state.project(raw);
+        assert_eq!(projected.items.len(), 1);
+        assert_eq!(body(&projected.items[0]), &message[READ_BYTES..]);
+        assert!(state.layout().missing_prefix.get(&0) == Some(&MissingPrefix::Unavailable));
+        assert!(state.layout().fences.is_empty());
         assert!(state.prefix_request.is_none());
     }
 
