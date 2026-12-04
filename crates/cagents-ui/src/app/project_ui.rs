@@ -3,9 +3,7 @@ use crate::persistence::add_saved_owners;
 use crate::project_sessions::{
     ProjectSessionOwnership, ProjectSessionScope, shared_project_session_scope,
 };
-use crate::repository::{
-    CommandSpec, ProcessExecutor, RemovedWorktree, SystemProcessExecutor, refuse_nested_worktrees,
-};
+use crate::repository::{CommandSpec, ProcessExecutor, RemovedWorktree, refuse_nested_worktrees};
 use crate::{
     github::avatar::{self, OwnerKey},
     model::{ChannelId, WorktreeId},
@@ -3552,6 +3550,7 @@ mod close_edit_regression;
 #[cfg(test)]
 pub(in crate::app) mod tests {
     use super::*;
+    use crate::repository::SystemProcessExecutor;
     use crate::sidebar::RowDeletion;
 
     #[test]
