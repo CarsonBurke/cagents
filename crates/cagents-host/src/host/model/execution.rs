@@ -7806,6 +7806,7 @@ mod tests {
                 &codex.unnamed,
                 Some(thread.into()),
                 codex.named.native_continuity.clone(),
+                crate::host::agent_execution::IdentityPublication::Live,
             )
             .unwrap()
         };
@@ -7821,6 +7822,28 @@ mod tests {
             !confirm(&mut registry, &thread),
             "repeating changes nothing"
         );
+    }
+
+    #[test]
+    fn late_identity_confirmation_keeps_a_stopped_agent_stopped() {
+        use crate::host::agent_execution::{IdentityPublication, persist_confirmed_identity};
+
+        let (mut registry, _directory, mut request) = fixture();
+        let codex = unnamed_codex_agent(&mut registry, &mut request, "stopped-before-identity");
+        let source = HostedSession::Chat(codex.unnamed.clone());
+        assert!(registry.stop_agent_process(&source, 2).unwrap());
+
+        assert!(
+            !persist_confirmed_identity(
+                &mut registry,
+                &codex.unnamed,
+                codex.named.launch.session_id,
+                codex.named.native_continuity,
+                IdentityPublication::Live,
+            )
+            .unwrap()
+        );
+        assert!(registry.agent_process_ended(codex.agent).unwrap());
     }
 
     /// A Claude conversation can be cleared or replaced under the same process,

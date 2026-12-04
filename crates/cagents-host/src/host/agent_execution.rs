@@ -2,6 +2,7 @@
 //! SQLite never runs under HostState; provider callbacks carry the accepted
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
+    control_gate::OwnedShared,
     model::Registry,
     state::{ClientId, HostState, SharedHost},
 };
@@ -1039,10 +1040,11 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
 /// provider to become ready. Its prompt stays undelivered until that
 /// dispatcher reclaims it, so an interrupt in the meantime withdraws the run
 /// instead of interrupting a turn the provider never started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::host) struct Undelivered {
     run: RunId,
-    withdrawn: bool,
+    /// Withdrawal releases daemon admission while keeping this startup claim
+    /// for reconciliation until the dispatcher finishes waiting.
+    admission: Option<OwnedShared>,
 }
 
 /// Clears a dispatcher's claim if readiness polling unwinds, so a panic cannot
@@ -1079,9 +1081,9 @@ fn withdraw_undelivered(
     else {
         return Ok(false);
     };
-    if !claim.withdrawn {
+    if claim.admission.is_some() {
         let registry = registry(host)?;
-        claim.withdrawn = true;
+        let _admission = claim.admission.take();
         // A failed write still leaves the claim withdrawn: the dispatcher
         // then reports this cancellation and finish_failure retries it.
         if finish_failure_registry(
@@ -1229,7 +1231,7 @@ fn dispatch(
         .unwrap_or_else(|p| p.into_inner())
         .control_gate
         .clone();
-    let _control = control.shared();
+    let admission = control.shared();
     super::client::ensure_control_open(host).map_err(|error| before(error.message))?;
     let gate = agent_gate(host, accepted.agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -1478,8 +1480,9 @@ fn dispatch(
     // prompt, rather than making those wait through the readiness deadline.
     *dispatch = Some(Undelivered {
         run: accepted.run.id,
-        withdrawn: false,
+        admission: Some(admission.retain(Arc::clone(&control))),
     });
+    drop(admission);
     drop(dispatch);
     let ready = {
         let _unwind = ClaimUnwind {
@@ -1492,12 +1495,35 @@ fn dispatch(
     };
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let claim = dispatch.take_if(|claim| claim.run == accepted.run.id);
+    // A new thread is named before it reports ready. Save that now, so an
+    // agent no run update reaches again still keeps its conversation.
+    let save_identity = || {
+        save_confirmed_identity(
+            host,
+            &registry,
+            &session,
+            handle.confirmed_session_id(),
+            handle.native_continuity(),
+        );
+    };
+    let Some(_admission) = claim.and_then(|claim| claim.admission) else {
+        drop(dispatch);
+        // A withdrawn run can still learn its conversation ID after startup.
+        // Wait for admission outside the agent gate before publishing it.
+        if ready.is_ok()
+            && let Some(_admission) = control.shared_or_exit()
+            && super::client::ensure_control_open(host).is_ok()
+        {
+            let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+            save_identity();
+        }
+        return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
+    };
     // A turn began after the run was judged startable, such as one a
     // background task woke. Nothing was sent, so the prompt waits again for
     // that turn to end; an automation's run keeps its own refusal.
     if let Err((_, error)) = &ready
         && error == NOT_IDLE
-        && claim.is_some_and(|claim| !claim.withdrawn)
         && requeue_busy(&registry, accepted).map_err(before)?
     {
         drop(dispatch);
@@ -1505,18 +1531,7 @@ fn dispatch(
         return Ok(());
     }
     ready?;
-    // A new thread is named before it reports ready. Save that now, so an
-    // agent no run update reaches again still keeps its conversation.
-    save_confirmed_identity(
-        host,
-        &registry,
-        &session,
-        handle.confirmed_session_id(),
-        handle.native_continuity(),
-    );
-    if claim.is_none_or(|claim| claim.withdrawn) {
-        return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
-    }
+    save_identity();
     let automatic_dispatch_permitted =
         automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
     {
@@ -1686,6 +1701,7 @@ fn save_confirmed_identity(
         hosted,
         confirmed,
         continuity,
+        IdentityPublication::Live,
     );
     match learned {
         Ok(true) => announce(host, registry),
@@ -1698,11 +1714,17 @@ fn save_confirmed_identity(
     }
 }
 
+pub(super) enum IdentityPublication {
+    Live,
+    Reopened,
+}
+
 pub(super) fn persist_confirmed_identity(
     store: &mut Registry,
     hosted: &chat::Session,
     confirmed: Option<String>,
     continuity: chat::NativeContinuity,
+    publication: IdentityPublication,
 ) -> Result<bool, String> {
     let Some(confirmed) = confirmed else {
         return Ok(false);
@@ -1733,6 +1755,11 @@ pub(super) fn persist_confirmed_identity(
             return Ok(false);
         }
         return store.learn_saved_pane_identity(&bound);
+    }
+    // A late observation cannot revive an actor that a handoff or shutdown
+    // already stopped. A verified reopen can replace that stopped binding.
+    if matches!(publication, IdentityPublication::Live) && store.agent_process_ended(agent.id)? {
+        return Ok(false);
     }
     let mut learned = bound.clone();
     learned.launch.session_id = Some(confirmed);
