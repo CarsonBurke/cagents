@@ -281,9 +281,32 @@ pub enum Action {
     OpenDeviceWindow(usize),
     DeviceOpened {
         device: String,
-        result: Result<(), OpenFailure>,
+        result: Result<Option<SwitchPlacement>, OpenFailure>,
         replace: bool,
     },
+}
+
+/// The local slot whose saved device changes if the source commits to closing.
+#[derive(Debug, Clone)]
+pub struct SwitchPlacement {
+    origin: String,
+    device: String,
+}
+
+impl SwitchPlacement {
+    pub(super) async fn record(self) {
+        let result = tokio::task::spawn_blocking(move || {
+            crate::device::placement::record(&self.origin, Some(&self.device))
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not record which device this window shows")
+            }
+            Err(error) => tracing::warn!(%error, "window placement writer failed"),
+        }
+    }
 }
 
 /// Where the installer links the CLI on a device, read by the device's own
@@ -1228,6 +1251,17 @@ impl Cagents {
         }
     }
 
+    fn device_switch_blocker(&self) -> Option<&'static str> {
+        self.window_close_transient_blocker().or_else(|| {
+            self.cards
+                .values()
+                .any(|runtime| {
+                    matches!(runtime, CardRuntime::Repository(editor) if editor.blocks_navigation())
+                })
+                .then_some("Finish saving or resolve your editor changes.")
+        })
+    }
+
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
         if matches!(action, Action::OpenProject) && self.refuse_workspace_write() {
             return Task::none();
@@ -1253,8 +1287,6 @@ impl Cagents {
                 Action::Loaded { .. }
                     | Action::ImageLoaded { .. }
                     | Action::Diff(_)
-                    | Action::Device(_)
-                    | Action::OpenDeviceWindow(_)
                     | Action::DeviceOpened { .. }
                     | Action::ConfigSaved(_)
             )
@@ -1376,22 +1408,24 @@ impl Cagents {
                 replace,
             } => {
                 self.device_ui.busy = false;
-                // A completed switch keeps saying so while this window
-                // closes for the device's own.
-                if !(replace && result.is_ok()) {
-                    self.device_ui.switching = None;
-                }
+                self.device_ui.switching = None;
                 match result {
-                    Ok(()) if replace => {
-                        let exit = self.exit_after_language_servers();
-                        // A window that may not close yet stays on this
-                        // device, and says so.
-                        if self.exit.is_none() {
-                            self.device_ui.switching = None;
+                    Ok(placement) if replace => {
+                        if let Some(reason) = self.device_switch_blocker() {
+                            self.status = Some(
+                                TransientNotice::warning(format!(
+                                    "Opened {} in a separate window",
+                                    device_label(&device)
+                                ))
+                                .with_details(format!(
+                                    "{reason} Then choose the device again to finish switching."
+                                )),
+                            );
+                            return Task::none();
                         }
-                        return exit;
+                        return self.commit_application_exit(placement);
                     }
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(OpenFailure::Needs { need, blocked }) => {
                         return self.update_device_update(device_update_ui::Action::Offer {
                             device,
@@ -1419,8 +1453,11 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                if replace && (self.device_ui.dirty() || self.cards.values().any(|runtime| matches!(runtime, CardRuntime::Repository(editor) if editor.is_dirty() || editor.is_saving()))) {
-                    self.status = Some(TransientNotice::warning("Save or discard your editor changes before switching devices."));
+                if replace && let Some(reason) = self.device_switch_blocker() {
+                    self.status = Some(
+                        TransientNotice::warning("This window can't switch devices yet")
+                            .with_details(reason),
+                    );
                     return Task::none();
                 }
                 let source = (name
@@ -1428,10 +1465,6 @@ impl Cagents {
                         .map(|device| device.name.as_str())
                         .unwrap_or("local"))
                 .then(|| crate::instance::window_slot().to_owned());
-                if replace && let Some(message) = self.device_switch_chat_blocker() {
-                    self.status = Some(TransientNotice::warning(message));
-                    return Task::none();
-                }
                 self.persist();
                 self.device_ui.busy = true;
                 if replace {
@@ -2896,10 +2929,6 @@ impl State {
     }
 }
 
-/// Opens a window on `name` through the CLI. The new window leaves a startup
-/// failure to this one, which says what went wrong: when the reason is one the
-/// person can fix from here, another cagents version on the device or none,
-/// the offer to fix it, and otherwise what the new window reported.
 /// Which window a device window opens as.
 enum Target {
     /// Another window, copying navigation from `source` on the same device.
@@ -2922,7 +2951,9 @@ fn window_origin() -> Option<String> {
         .flatten()
 }
 
-fn open_device_window(name: &str, target: Target) -> Result<(), OpenFailure> {
+/// Opens the destination through the CLI. The source decides whether it can
+/// close and commit the replacement's placement once the destination is ready.
+fn open_device_window(name: &str, target: Target) -> Result<Option<SwitchPlacement>, OpenFailure> {
     let mut open = vec![
         "--device",
         name,
@@ -2942,13 +2973,13 @@ fn open_device_window(name: &str, target: Target) -> Result<(), OpenFailure> {
     let (opened, output) =
         cli_json(&open).map_err(|error| OpenFailure::Other(error.to_string()))?;
     if opened {
-        if let Target::Switch(Some(origin)) = &target
-            && let Err(error) = crate::device::placement::record(origin, Some(name))
-        {
-            // The switch happened; only where the window reopens is lost.
-            tracing::warn!(%error, "could not record which device this window shows");
-        }
-        return Ok(());
+        return Ok(match target {
+            Target::Switch(Some(origin)) => Some(SwitchPlacement {
+                origin,
+                device: name.to_owned(),
+            }),
+            _ => None,
+        });
     }
     Err(diagnose(
         name,
@@ -3062,6 +3093,98 @@ fn sentence(reason: &str) -> String {
 mod tests {
     use super::*;
     use crate::agent::Provider;
+
+    #[test]
+    fn an_unsaved_automation_blocks_switching_but_can_open_another_window() {
+        use crate::automation_ui::{Action as AutomationAction, Field};
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.devices = vec!["fixture-device".into()];
+        app.automation_ui.update(AutomationAction::New);
+        app.automation_ui.update(AutomationAction::Field(
+            Field::Name,
+            "Unsaved automation".into(),
+        ));
+
+        // Keep the task lazy. These tests replay the destination response
+        // without launching a device or touching this user's placement file.
+        drop(app.update(Message::Device(Action::Device(0))));
+        assert!(app.automation_ui.draft_dirty());
+        assert!(!app.device_ui.busy());
+        assert!(app.device_ui.switching.is_none());
+        assert!(app.notices.recent().any(|entry| {
+            entry
+                .notice
+                .details
+                .as_deref()
+                .is_some_and(|detail| detail.contains("automation has unsaved changes"))
+        }));
+
+        drop(app.update(Message::Device(Action::OpenDeviceWindow(0))));
+        assert!(app.device_ui.busy());
+        drop(app.update(Message::Device(Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Ok(None),
+            replace: false,
+        })));
+        assert!(app.automation_ui.draft_dirty());
+        assert!(app.exit.is_none());
+    }
+
+    #[test]
+    fn an_edit_during_switch_keeps_the_source_open_until_a_clean_retry() {
+        use super::super::tests::{editing_repository_app, repository_runtime};
+
+        let (mut app, card) = editing_repository_app();
+        let (mut editor, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "");
+        editor.set_auto_save(false);
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(editor)));
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        app.device_ui.devices = vec!["fixture-device".into()];
+        let ready = || Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Ok(Some(SwitchPlacement {
+                origin: "primary".into(),
+                device: "fixture-device".into(),
+            })),
+            replace: true,
+        };
+
+        drop(app.update(Message::Device(Action::Device(0))));
+        assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+        assert!(app.device_ui.busy());
+        drop(
+            app.update(Message::Repository(RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+            })),
+        );
+
+        drop(app.update(Message::Device(ready())));
+        assert!(app.exit.is_none());
+        assert_eq!(app.core.main_window_id(), Some(window));
+        assert_eq!(
+            repository_runtime(&app, card).editor_text().as_deref(),
+            Some("x")
+        );
+        assert!(repository_runtime(&app, card).is_dirty());
+        assert!(app.device_ui.switching.is_none());
+        assert!(!app.device_ui.busy());
+        assert!(
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message == "Opened fixture-device in a separate window")
+        );
+
+        drop(app.update(Message::Repository(RepositoryAction::DiscardEdits { card })));
+        drop(app.update(Message::Device(Action::Device(0))));
+        assert!(app.device_ui.busy());
+        drop(app.update(Message::Device(ready())));
+        assert!(app.exit.is_some());
+        assert!(app.core.main_window_id().is_none());
+    }
 
     #[test]
     fn refused_branch_worktree_creation_refocuses_the_preserved_draft() {

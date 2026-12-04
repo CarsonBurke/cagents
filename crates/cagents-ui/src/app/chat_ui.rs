@@ -12897,22 +12897,6 @@ impl Cagents {
         self.observe_agent_activity_for_card(card, None);
     }
 
-    pub(super) fn device_switch_chat_blocker(&self) -> Option<&'static str> {
-        self.cards
-            .values()
-            .filter_map(|card| match card {
-                CardRuntime::Chat(runtime) => runtime.transition_blocker(),
-                _ => None,
-            })
-            .chain(
-                self.chat_ui
-                    .parked
-                    .values()
-                    .filter_map(|runtime| runtime.transition_blocker()),
-            )
-            .next()
-    }
-
     pub(super) fn chat_forget(&mut self, card: CardId) {
         self.chat_ui.completed_queues.remove(&card);
         self.dictation_forget(card);

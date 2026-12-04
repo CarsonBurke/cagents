@@ -14919,15 +14919,15 @@ impl Cagents {
             ));
             return Task::none();
         }
-        self.commit_application_exit()
+        self.commit_application_exit(None)
     }
 
     /// Leaves the application: the window first, the process once the window
     /// is gone and the language servers have actually been reaped.
     ///
-    /// The window is the only part of the exit anyone sees, so it goes at
-    /// once. What follows - the reap below, the final session flush in
-    /// `Drop`, the renderer and runtime teardown after `run` returns - takes
+    /// The window is the only part of the exit anyone sees, so it goes as
+    /// soon as any device placement is committed. The reap below, final
+    /// session flush in `Drop`, and renderer and runtime teardown take
     /// seconds on a busy machine, and winit destroys a closed toplevel only on
     /// an event-loop pass after the close: an exit that reaches iced first
     /// leaves the window on screen, unresponsive, until the process is gone.
@@ -14938,7 +14938,10 @@ impl Cagents {
     /// `rust-analyzer` - and the proc-macro server it owns - from outliving the
     /// application that spawned it. The wait is bounded by the module's own
     /// reap timeout, so a server that refuses to die cannot hold the exit.
-    fn commit_application_exit(&mut self) -> Task<Message> {
+    fn commit_application_exit(
+        &mut self,
+        device_placement: Option<device_ui::SwitchPlacement>,
+    ) -> Task<Message> {
         if self.exit.is_some() {
             return Task::none();
         }
@@ -14979,14 +14982,24 @@ impl Cagents {
                 Message::ExitChatClosesTimedOut
             })
         };
-        let Some((window, close)) = close else {
-            return Task::batch([reap, chats]);
+        let shutdown = if let Some((window, close)) = close {
+            let close_timeout = cosmic::task::future(async move {
+                tokio::time::sleep(EXIT_WINDOW_CLOSE_TIMEOUT).await;
+                Message::WindowClosed(window)
+            });
+            Task::batch([close, reap, close_timeout, chats])
+        } else {
+            Task::batch([reap, chats])
         };
-        let close_timeout = cosmic::task::future(async move {
-            tokio::time::sleep(EXIT_WINDOW_CLOSE_TIMEOUT).await;
-            Message::WindowClosed(window)
-        });
-        Task::batch([close, reap, close_timeout, chats])
+        if let Some(placement) = device_placement {
+            // Update placement off the UI thread before the source disappears
+            // and the launcher can be asked to reopen it.
+            iced::Task::future(placement.record())
+                .discard()
+                .chain(shutdown)
+        } else {
+            shutdown
+        }
     }
 
     /// Records one half of the exit and ends the process once both are done.
@@ -15103,7 +15116,7 @@ impl Cagents {
         }
         if self.device_ui.dirty() {
             return Some(
-                "The device file has unsaved edits. Return to the file to save or discard them, then close the window again.",
+                "The device file has unsaved edits. Return to the file to save or discard them.",
             );
         }
         if self.device_ui.busy() {
@@ -19120,7 +19133,7 @@ impl Cagents {
             }
             // A session manager can end the process regardless of any close
             // question. Persist through the usual exit while it can finish.
-            Message::TerminationRequested => self.commit_application_exit(),
+            Message::TerminationRequested => self.commit_application_exit(None),
             Message::CancelTransientWorkClose => {
                 self.transient_work_close = None;
                 let target = if self.automation_ui.draft_dialog_open() {
