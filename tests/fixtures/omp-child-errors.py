@@ -18,6 +18,7 @@ leaves out; a copy holding that line holds the whole original. The prompt
 `late-child-end` sends a saved reply before the live end of that same reply.
 `hold-for-update` keeps a turn active until the client aborts it.
 `refuse-while-working` starts an extension turn before refusing the prompt.
+`/legacy-reservation` acknowledges an extension command without starting a turn.
 `yield-before-result` emits a background reply before the original prompt result.
 `late-failed-result` fails that prompt while the background reply succeeds.
 `late-failed-result-after-switch` moves the background reply to a new conversation.
@@ -233,6 +234,9 @@ class Peer:
         self.prompt_id = None if refuse else request.get("id")
         if not refuse:
             self.answer(request)
+        if prompt == "/legacy-reservation":
+            # An older peer accepted an extension command but never ran a turn.
+            return
         self.clock += 2
         command = prompt.partition(" ")[0]
         independent = command == "/offline-late-mcp" or (
