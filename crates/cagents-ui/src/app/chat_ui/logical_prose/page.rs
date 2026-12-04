@@ -732,6 +732,8 @@ impl Page {
 mod tests {
     use super::*;
 
+    const HTML_OPENERS: [&str; 4] = ["<pre>", "<!--", "<script>", "<style>"];
+
     fn rows(parts: &[&str]) -> Vec<String> {
         let items = parts
             .iter()
@@ -790,40 +792,54 @@ mod tests {
     #[test]
     fn a_line_starting_with_an_html_tag_allows_paragraph_cuts_on_both_sides() {
         let intro = "Introduction.\n\n";
-        let tag = "<pre> blocks keep whitespace.\n\n";
         let next = "The following paragraph is separate.\n";
-        assert_eq!(rows(&[intro, tag, next]), [intro, tag, next]);
-        let tag_line = tag.strip_suffix('\n').unwrap();
-        assert_eq!(
-            rows(&[&format!("{intro}{tag_line}"), next]),
-            [intro.to_owned(), format!("{tag_line}{next}")]
-        );
+        for opener in HTML_OPENERS {
+            let tag = format!("{opener} without a closer.\n\n");
+            assert_eq!(rows(&[intro, &tag, next]), [intro, &tag, next]);
+            let tag_line = tag.strip_suffix('\n').unwrap();
+            assert_eq!(
+                rows(&[&format!("{intro}{tag_line}"), next]),
+                [intro.to_owned(), format!("{tag_line}{next}")]
+            );
+        }
     }
 
     #[test]
     fn a_line_break_at_a_forced_cut_keeps_the_following_text_visible() {
         use super::super::{markdown, markdown_source};
 
-        let opener = "<pre> blocks keep whitespace.\n";
-        let first = format!(
-            "{opener}{}",
-            "x".repeat(TRANSCRIPT_PART_BYTES - opener.len())
-        );
         let second = "x".repeat(TRANSCRIPT_PART_BYTES);
         let third = format!("{}\n", "x".repeat(TRANSCRIPT_PART_BYTES - 1));
         let after_break = "This text follows a line break.";
         let tail = format!("<BR />\n{after_break}\n");
-        let rendered = rows(&[&first, &second, &third, &tail]);
-        assert_eq!(rendered.len(), 2);
-        assert_eq!(rendered[1], tail);
-        let markdown_source::Step::Append(source) =
-            markdown_source::Source::default().advance(&rendered[1], false)
-        else {
-            panic!("a new row starts with an empty parser");
+        let parse = |body: &str| {
+            let (markdown_source::Step::Append(source) | markdown_source::Step::Restart(source)) =
+                markdown_source::Source::default().advance(body, false);
+            markdown::Content::parse(&source)
         };
-        let parsed = markdown::Content::parse(&source);
-        assert!(matches!(parsed.items(), [markdown::Item::Paragraph(text)]
-            if text.plain().starts_with('\n') && text.plain().contains(after_break)));
+        let expected = format!("\n{after_break}");
+        for opener in HTML_OPENERS {
+            let prefix = format!("{opener} without a closer.\n");
+            let first = format!(
+                "{prefix}{}",
+                "x".repeat(TRANSCRIPT_PART_BYTES - prefix.len())
+            );
+            let rendered = rows(&[&first, &second, &third, &tail]);
+            assert_eq!(rendered.len(), 2, "{opener}");
+            assert_eq!(rendered[0].len(), ROW_BYTES, "{opener}");
+            assert_eq!(rendered[1], tail, "{opener}");
+            assert!(
+                matches!(parse(&rendered[1]).items(), [markdown::Item::Paragraph(text)]
+                    if text.plain().as_ref() == expected),
+                "{opener}"
+            );
+            let whole = format!("{}{tail}", rendered[0]);
+            assert!(
+                matches!(parse(&whole).items(), [markdown::Item::Paragraph(text)]
+                if text.plain().ends_with(&expected)),
+                "{opener}"
+            );
+        }
     }
 
     #[test]

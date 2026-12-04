@@ -230,7 +230,7 @@ struct Fence {
 }
 
 /// The block structure a line is read against: only as much of Markdown's as
-/// decides whether a line is code.
+/// decides whether to normalize a line as prose.
 #[derive(Debug, Clone)]
 struct Blocks {
     fence: Option<Fence>,
@@ -247,6 +247,11 @@ struct Blocks {
     /// Whether the previous line was blank. An indented line can only start a
     /// code block there, since anywhere else it continues a paragraph.
     blank: bool,
+    /// If the preceding line ended a block, the column of its container
+    /// relative to its quote markers.
+    ended_block: Option<usize>,
+    /// The preceding line's quote depth, to recognize a newly opened quote.
+    quote: usize,
     /// The length of the backtick run that opened a code span the paragraph's
     /// last line left open, or zero.
     span: usize,
@@ -259,6 +264,8 @@ impl Default for Blocks {
             indented: None,
             items: Vec::new(),
             blank: true,
+            ended_block: None,
+            quote: 0,
             span: 0,
         }
     }
@@ -285,6 +292,7 @@ impl Blocks {
                 if complete && fence.closed_by(inner) {
                     self.fence = None;
                     self.blank = false;
+                    self.ended_block = Some(fence.item);
                 }
                 out.push_str(line);
                 return Read::Final;
@@ -292,6 +300,7 @@ impl Blocks {
             // The line has left the quote or the list item, and is read as
             // any other.
             self.fence = None;
+            self.ended_block = Some(0);
             if fence.quote == 0 {
                 self.items.retain(|column| *column <= indent);
             }
@@ -301,6 +310,7 @@ impl Blocks {
         // A quote's own marker may end with the space set aside here.
         let text = if complete { text } else { text.trim_end() };
         let (quote, quoted) = quote_prefix(text, usize::MAX);
+        let previous_quote = std::mem::replace(&mut self.quote, quote);
         if text.trim().is_empty() {
             if !complete {
                 return Read::Final;
@@ -327,6 +337,7 @@ impl Blocks {
             out.push('\n');
             out.extend(std::iter::repeat_n('\n', blanks));
             self.indented = None;
+            self.ended_block = Some(0);
         } else if indent >= 4 && self.blank && self.items.is_empty() {
             out.push_str(FENCE);
             out.push('\n');
@@ -338,7 +349,8 @@ impl Blocks {
         }
         let (item, content) = list_prefix(&text[quoted..]);
         let content = quoted + content;
-        let column = content - quoted + indentation(&text[content..]);
+        let content_indent = indentation(&text[content..]);
+        let column = content - quoted + content_indent;
         let trimmed = text[content..].trim_start();
         let opener = fence_opener(trimmed);
         // The list items of a quote are not followed: their columns are
@@ -369,6 +381,7 @@ impl Blocks {
                 },
             });
             self.blank = false;
+            self.ended_block = None;
             self.span = 0;
             out.push_str(text);
             out.push_str(ending);
@@ -377,17 +390,45 @@ impl Blocks {
         if !continues(text) {
             self.span = 0;
         }
+        let trailing_indent = if quoted > 0 && text.as_bytes().get(content) == Some(&b'\t') {
+            // A quote marker can consume the first column of a tab, with
+            // the rest counting toward the indentation inside the quote.
+            let prefix = &text[..content];
+            let column = prefix.rsplit('\t').next().unwrap_or_default().len();
+            indentation_after(&text[content..], column)
+                .saturating_sub(usize::from(prefix.ends_with('>')))
+        } else {
+            content_indent
+        };
+        let tracked = if quote == 0 && !item {
+            self.items.last().copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let previous = self
+            .ended_block
+            .filter(|&column| !item && quote == previous_quote && column <= trailing_indent)
+            .unwrap_or(0);
+        let item_indent = tracked.max(previous);
+        let can_open_block = trailing_indent.saturating_sub(item_indent) < 4;
         let prose = Prose {
             complete,
             open: beyond.open,
-            block_start: (self.blank && trimmed.starts_with('<'))
-                .then_some(text.len() - trimmed.len()),
+            block_start: if can_open_block
+                && (self.blank || self.ended_block.is_some() || item || quote > previous_quote)
+            {
+                leading_angle(trimmed, item).map(|content| text.len() - content.len())
+            } else {
+                None
+            },
             // A heading is one line, and a table's cells are read apart, so
             // a code span left open in either does not run on.
             following: (!trimmed.starts_with('#') && !text.contains('|'))
                 .then_some(beyond.following),
         };
         self.blank = false;
+        self.ended_block = (trimmed.is_empty() || (can_open_block && single_line_block(trimmed)))
+            .then_some(if item { column } else { item_indent });
         let read = if let Some(rest) = text.strip_prefix("---")
             && rest.trim().is_empty()
         {
@@ -444,6 +485,51 @@ fn quote_prefix(line: &str, limit: usize) -> (usize, usize) {
         }
     }
     (depth, start)
+}
+
+/// The start of the paragraph may follow alternating quote and list markers
+/// or a task marker. An angle bracket there can open an HTML block.
+fn leading_angle(mut content: &str, mut item: bool) -> Option<&str> {
+    loop {
+        let after = match content.as_bytes() {
+            [b'<', ..] => return Some(content),
+            [b'>', ..] => &content[quote_prefix(content, usize::MAX).1..],
+            [b'[', b' ' | b'\t' | b'x' | b'X', b']', b' ' | b'\t', ..] if item => &content[3..],
+            _ => return None,
+        };
+        let (nested, prefix) = list_prefix(after);
+        let after = &after[prefix..];
+        if indentation(after) >= 4 {
+            return None;
+        }
+        content = after.trim_start();
+        item = nested;
+    }
+}
+
+/// Headings, underlines and thematic breaks leave the next line free to
+/// start a block. In an ordinary paragraph a leading `<br>` remains inline,
+/// where it can also occur inside a link destination or title.
+fn single_line_block(content: &str) -> bool {
+    let marker = content.as_bytes()[0];
+    match marker {
+        b'#' => {
+            let run = run_length(content.as_bytes(), marker);
+            run <= 6 && matches!(content.as_bytes().get(run), None | Some(b' ' | b'\t'))
+        }
+        b'=' => content
+            .trim_end_matches([' ', '\t'])
+            .bytes()
+            .all(|byte| byte == marker),
+        b'-' | b'*' | b'_' => {
+            let content = content.trim_end_matches([' ', '\t']);
+            let mut marks = content.bytes().filter(|byte| !matches!(byte, b' ' | b'\t'));
+            let enough = marks.clone().take(3).count() == 3
+                || (marker == b'-' && !content.contains([' ', '\t']));
+            enough && marks.all(|byte| byte == marker)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `line` can be the next line of the paragraph before it, which is
@@ -520,7 +606,11 @@ fn run_length(bytes: &[u8], marker: u8) -> usize {
 /// The column `line`'s text starts at, a tab reaching the next multiple of
 /// four.
 fn indentation(line: &str) -> usize {
-    let mut column = 0;
+    indentation_after(line, 0)
+}
+
+fn indentation_after(line: &str, start: usize) -> usize {
+    let mut column = start;
     for byte in line.bytes() {
         match byte {
             b' ' => column += 1,
@@ -528,7 +618,7 @@ fn indentation(line: &str) -> usize {
             _ => break,
         }
     }
-    column
+    column - start
 }
 
 /// `line` less the four columns that made it code.
@@ -926,6 +1016,10 @@ mod tests {
             ("[docs](<my file.md>)\n", "[docs](<my file.md>)\n"),
             ("[docs](\n<br>\n)\n", "[docs](\n<br>\n)\n"),
             (
+                "[docs](/a<br>b \"title\n<br>\nsuffix\")\n",
+                "[docs](/a<br>b \"title\n<br>\nsuffix\")\n",
+            ),
+            (
                 "[ref]: <https://example.com>\n",
                 "[ref]: <https://example.com>\n",
             ),
@@ -1116,6 +1210,7 @@ mod tests {
         "a ` lone <x>\nnext <y>\n\nb ``two <x>\nmore\n- item`` <z>\n",
         "> quoted <b>\n> \n> - item <c>\n>\n> ```\n> <code>\n> ```\n> \n\nafter <d>\n",
         "- ```\n  <a>\n```\n> ```\n<x>\n```\nVec<std::string> <br /> <https://a.b/c> <me@x.y\n",
+        "## Notes\n<BR />\nfollowing\n- <br>\n  nested\n> a\n>\n> <br>\n> following\n",
     ];
 
     /// The whole of `body`, an answer that may still grow, as the parser is

@@ -2343,7 +2343,9 @@ fn parse_with<'a>(
             );
             None
         }
-        pulldown_cmark::Event::SoftBreak if !metadata => {
+        // An HTML break (including its newline entity spelling) already
+        // advanced the line. The source newline adds no visible space.
+        pulldown_cmark::Event::SoftBreak if !metadata && !spans.text.ends_with('\n') => {
             spans.push(
                 " ".into(),
                 Attributes {
@@ -2695,6 +2697,113 @@ mod tests {
         match content.items() {
             [Item::Paragraph(text)] => text.clone(),
             other => panic!("expected paragraph: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prose_after_a_line_leading_html_break_remains_visible() {
+        for (body, expected) in [
+            ("<BR />\nfollowing", vec!["paragraph \nfollowing"]),
+            ("<br>text\nfollowing", vec!["paragraph \ntext following"]),
+            ("one<br>\nfollowing", vec!["paragraph one\nfollowing"]),
+            ("one\n<br>\nfollowing", vec!["paragraph one \nfollowing"]),
+            ("<br>\r\n<br>\r\nfollowing", vec!["paragraph \n\nfollowing"]),
+            (
+                "## Notes\n<br>\nfollowing",
+                vec!["heading H2 Notes", "paragraph \nfollowing"],
+            ),
+            (
+                "```\ncode\n```\n<br>\nfollowing",
+                vec!["code None code\n", "paragraph \nfollowing"],
+            ),
+            (
+                "***\n<br>\nfollowing",
+                vec!["rule", "paragraph \nfollowing"],
+            ),
+            (
+                "Notes\n=====\n<br>\nfollowing",
+                vec!["heading H1 Notes", "paragraph \nfollowing"],
+            ),
+            (
+                "- a\n- <br>\n  following",
+                vec![
+                    "list None",
+                    "bullet",
+                    "paragraph a",
+                    "/bullet",
+                    "bullet",
+                    "paragraph \nfollowing",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "para\n> <br>\n> following",
+                vec!["paragraph para", "quote", "paragraph \nfollowing", "/quote"],
+            ),
+            (
+                "para\n>\t<br>\n> following",
+                vec!["paragraph para", "quote", "paragraph \nfollowing", "/quote"],
+            ),
+            (
+                "> a\n>\n> <br>\n> following",
+                vec!["quote", "paragraph a", "paragraph \nfollowing", "/quote"],
+            ),
+            (
+                "- > <br>\n  > following",
+                vec![
+                    "list None",
+                    "bullet",
+                    "quote",
+                    "paragraph \nfollowing",
+                    "/quote",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "- [x] <br>\n  following",
+                vec![
+                    "list None",
+                    "task true",
+                    "paragraph \nfollowing",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "-    ## Notes\n      <br>\n     following",
+                vec![
+                    "list None",
+                    "bullet",
+                    "heading H2 Notes",
+                    "paragraph \nfollowing",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "> - ## Notes\n>     <br>\n>   following",
+                vec![
+                    "quote",
+                    "list None",
+                    "bullet",
+                    "heading H2 Notes",
+                    "paragraph \nfollowing",
+                    "/bullet",
+                    "/list",
+                    "/quote",
+                ],
+            ),
+        ] {
+            let (super::super::markdown_source::Step::Append(source)
+            | super::super::markdown_source::Step::Restart(source)) =
+                super::super::markdown_source::Source::default().advance(body, false);
+            assert_eq!(
+                native_outline(Content::parse(&source).items()),
+                expected,
+                "{body:?}"
+            );
         }
     }
 
