@@ -958,6 +958,24 @@ impl HostedTerminalHandle {
         )
     }
 
+    /// Attach the exact worker the device authenticated, including on
+    /// reconnect when the same terminal ID may have a different worker.
+    pub fn connect_to_worker_at(
+        socket: impl Into<PathBuf>,
+        terminal_id: TerminalId,
+        expected_host: HostSessionProof,
+        worker: uuid::Uuid,
+        wake: impl Fn(TerminalWake) + Send + Sync + 'static,
+    ) -> Result<Self, HostedTerminalStartError> {
+        Self::start(
+            socket.into(),
+            terminal_id,
+            ConnectionIntent::AttachWorker(worker),
+            Some(expected_host),
+            Arc::new(wake),
+        )
+    }
+
     /// Follow the current terminal descriptor and live events from its cursor.
     pub fn observe_at(
         socket: impl Into<PathBuf>,
@@ -1063,7 +1081,9 @@ impl HostedTerminalHandle {
         let (command_tx, command_rx) = crossbeam_channel::bounded(COMMAND_CAPACITY);
         let (event_tx, event_rx) = crossbeam_channel::bounded(EVENT_CAPACITY);
         let initially_visible = match &intent {
-            ConnectionIntent::Attach | ConnectionIntent::Observe => true,
+            ConnectionIntent::Attach
+            | ConnectionIntent::AttachWorker(_)
+            | ConnectionIntent::Observe => true,
             ConnectionIntent::Spawn(spawn) | ConnectionIntent::AuthorizedSpawn { spawn, .. } => {
                 spawn.options.initially_visible
             }
@@ -1418,6 +1438,7 @@ impl HostedTerminalHandle {
 #[derive(Clone, Debug)]
 enum ConnectionIntent {
     Attach,
+    AttachWorker(uuid::Uuid),
     Observe,
     Spawn(Box<SpawnIntent>),
     AuthorizedSpawn {
@@ -1762,12 +1783,16 @@ fn serve_connection(
         stop,
     } = context;
     let terminal_id = *terminal_id;
+    let checked_attachment = matches!(
+        intent,
+        ConnectionIntent::AuthorizedSpawn { .. } | ConnectionIntent::AttachWorker(_)
+    );
     published.clear_current_attachment();
     let connected_at = Instant::now();
     // Retire currentness on every EOF, retry, stop, or unwind before the next
     // connection can authenticate. The remembered proof remains unchanged.
     let _attachment = CurrentAttachment(published);
-    if matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) {
+    if checked_attachment {
         published
             .attachment
             .lock()
@@ -1796,9 +1821,8 @@ fn serve_connection(
         proof: None,
         request: ClientRequest::Connect {
             expected_host: published.proof(),
-            // Explicit callers must not confirm attachment before authentication.
-            // Trusted GUI connections keep their original atomic resume path.
-            resume: if matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) {
+            // A checked Attach must take place before restoring the stream.
+            resume: if checked_attachment {
                 Vec::new()
             } else {
                 vec![ResumeCursor {
@@ -1905,15 +1929,14 @@ fn serve_connection(
             ServerMessage::Response {
                 response: ServerResponse::Connected { proof, resumed },
             } => {
-                if matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) && !resumed.is_empty()
-                {
+                if checked_attachment && !resumed.is_empty() {
                     return reject_handshake(
                         events,
                         published,
                         stop,
                         ProtocolError::new(
                             ProtocolErrorCode::InvalidRequest,
-                            "Daemon resumed an explicit caller before authentication",
+                            "Daemon resumed a terminal before its attachment was checked",
                             false,
                         ),
                     );
@@ -2141,6 +2164,15 @@ fn serve_connection(
                     after_event_sequence: published.event_sequence.load(Ordering::Acquire),
                 },
             ),
+            ConnectionIntent::AttachWorker(worker) => (
+                PendingRequest::Attach,
+                ClientRequest::AttachTerminalWorker {
+                    terminal_id,
+                    worker: *worker,
+                    after_generation: published.snapshot_cursor(),
+                    after_event_sequence: published.event_sequence.load(Ordering::Acquire),
+                },
+            ),
             ConnectionIntent::Spawn(spawn) | ConnectionIntent::AuthorizedSpawn { spawn, .. } => {
                 let mut options = spawn.options.clone();
                 options.initially_visible = published.is_visible();
@@ -2185,17 +2217,12 @@ fn serve_connection(
     loop {
         // Exact attachment wakes its waiter, which may immediately stop this
         // explicit caller. Do not restore presentation after that stop.
-        if presentation_restore_pending
-            && matches!(intent, ConnectionIntent::AuthorizedSpawn { .. })
-            && stop.is_requested()
-        {
+        if presentation_restore_pending && checked_attachment && stop.is_requested() {
             published.clear_current_attachment();
             connection.close();
             return ConnectionEnd::Stop;
         }
-        if presentation_restore_pending
-            && (!matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) || attached)
-        {
+        if presentation_restore_pending && (!checked_attachment || attached) {
             if send_request(
                 connection.writer(),
                 &proof,
@@ -2236,7 +2263,7 @@ fn serve_connection(
         while pending.len() < MAX_IN_FLIGHT_REQUESTS && provisional_frames.is_empty() {
             // An explicit caller also waits for the exact source reply before
             // consuming queued input: inventory may change before Attach.
-            if matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) && !attached {
+            if checked_attachment && !attached {
                 break;
             }
             if stop.is_requested() {
@@ -2319,9 +2346,7 @@ fn serve_connection(
 
         let work = if attached && !provisional_frames.is_empty() {
             ClientWork::Server(provisional_frames.pop_front().unwrap())
-        } else if pending.len() < MAX_IN_FLIGHT_REQUESTS
-            && !(matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) && !attached)
-        {
+        } else if pending.len() < MAX_IN_FLIGHT_REQUESTS && (!checked_attachment || attached) {
             wait_for_client_work(stop, commands, connection.incoming(), published)
         } else {
             wait_for_server_or_stop(stop, connection.incoming(), published)
@@ -2357,10 +2382,8 @@ fn serve_connection(
         if envelope.proof != proof {
             return ConnectionEnd::Retry;
         }
-        if matches!(
-            intent,
-            ConnectionIntent::AuthorizedSpawn { .. } | ConnectionIntent::Observe
-        ) && !attached
+        if (checked_attachment || matches!(intent, ConnectionIntent::Observe))
+            && !attached
             && envelope.request_id.is_none()
             && matches!(
                 &envelope.message,
@@ -2439,6 +2462,20 @@ fn serve_connection(
                                 ProtocolError::new(
                                     ProtocolErrorCode::InvalidRequest,
                                     "Attached terminal has a different original source",
+                                    false,
+                                ),
+                            );
+                        }
+                        if let ConnectionIntent::AttachWorker(worker) = intent
+                            && !published.observe_worker(*worker)
+                        {
+                            return reject_handshake(
+                                events,
+                                published,
+                                stop,
+                                ProtocolError::new(
+                                    ProtocolErrorCode::ProofMismatch,
+                                    "The attached terminal worker changed",
                                     false,
                                 ),
                             );
@@ -3946,6 +3983,83 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn retry_attachment_pins_the_worker_before_sending_terminal_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let listener = cagents::descriptor::bind(&socket).unwrap();
+        let pinned = proof("device");
+        let terminal_id = TerminalId::new();
+        let worker = uuid::Uuid::new_v4();
+        let handle = HostedTerminalHandle::connect_to_worker_at(
+            socket,
+            terminal_id,
+            pinned.clone(),
+            worker,
+            |_| {},
+        )
+        .unwrap();
+        handle.input(b"must stay queued".to_vec()).unwrap();
+
+        for accept in [true, false] {
+            let mut stream = accept_connection(&listener);
+            let connect: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            assert_eq!(
+                connect.request,
+                ClientRequest::Connect {
+                    expected_host: Some(pinned.clone()),
+                    resume: vec![],
+                }
+            );
+            write_frame(
+                &mut stream,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(connect.request_id),
+                    proof: pinned.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: pinned.clone(),
+                            resumed: vec![],
+                        },
+                    },
+                },
+            )
+            .unwrap();
+            let attach: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            assert_eq!(
+                attach.request,
+                ClientRequest::AttachTerminalWorker {
+                    terminal_id,
+                    worker,
+                    after_generation: 0,
+                    after_event_sequence: 0,
+                }
+            );
+            if accept {
+                // The bridge went away before this reply. Reconnect must
+                // still validate the worker rather than optimistically resume.
+                continue;
+            }
+            write_frame(
+                &mut stream,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(attach.request_id),
+                    proof: pinned.clone(),
+                    message: ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::ProofMismatch,
+                        "The device terminal changed before this window could connect",
+                        false,
+                    )),
+                },
+            )
+            .unwrap();
+            assert_eq!(read_frame::<ClientEnvelope>(&mut stream).unwrap(), None);
+        }
+        assert!(handle.wait_until_attached(Duration::from_secs(2)).is_err());
     }
 
     #[test]

@@ -311,7 +311,8 @@ mod tests {
     /// works in the main checkout. Schema 32 adds automation attention
     /// resolution, schema 33 lineage predecessors, schema 34 project order,
     /// schema 35 chat-pane successions, schema 39 agent browser panes and
-    /// schema 42 local draft provenance all start empty for this fixture.
+    /// schema 42 local draft provenance and schema 43 Retry outcomes all
+    /// start empty for this fixture.
     fn rows_without_checkouts(db: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
         let mut rows = rows(db);
         for channel in rows.get_mut("channels").unwrap() {
@@ -319,6 +320,8 @@ mod tests {
         }
         for table in [
             "local_pane_chat_drafts",
+            "terminal_retry_acceptances",
+            "terminal_retry_receipts",
             "automation_attention_resolution",
             "session_lineage_predecessors",
             "project_order",

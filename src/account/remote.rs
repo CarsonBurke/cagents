@@ -251,20 +251,11 @@ pub fn login_recipe_with_path(
         program: account
             .provider
             .subcommand_program(program, std::path::Path::new("/"), path),
-        arguments: match account.provider {
-            Provider::Claude => vec!["auth".into(), "login".into(), "--claudeai".into()],
-            Provider::Codex => vec!["login".into(), "--device-auth".into()],
-            Provider::Antigravity => ["acp", "--login", "--disable-telemetry"]
-                .map(str::to_owned)
-                .into(),
-            Provider::Muse => vec!["login".into()],
-            Provider::Omp => {
-                return Err(format!(
-                    "{} manages its own sign-in",
-                    account.provider.label()
-                ));
-            }
-        },
+        arguments: super::login::arguments(account.provider, true)
+            .ok_or_else(|| format!("{} manages its own sign-in", account.provider.label()))?
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect(),
         working_directory: std::env::var_os("HOME")
             .ok_or("Remote HOME is unavailable")?
             .into(),

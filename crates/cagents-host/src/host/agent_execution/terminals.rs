@@ -63,6 +63,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ReadTerminalRemovalBasis { .. }
         | R::ReadCapturedTerminalRemovalBasis { .. }
         | R::Attach { .. }
+        | R::AttachTerminalWorker { .. }
         | R::Detach { .. }
         | R::SetVisibility { .. }
         | R::Hibernate { .. }

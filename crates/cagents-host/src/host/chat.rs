@@ -2432,6 +2432,11 @@ pub(super) fn require_unreserved_terminals(
     state: &HostState,
     session: &Session,
 ) -> Result<(), ProtocolError> {
+    if state.terminal_retry_reserves_chat(session) {
+        return Err(retryable_unavailable(
+            "A terminal Retry still owns the conversation",
+        ));
+    }
     state.ensure_retention_available(&[session.id])?;
     if let Some(terminal) = &session.terminal {
         state.ensure_retention_available(&[terminal.id])?;

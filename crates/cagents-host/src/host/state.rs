@@ -6,6 +6,7 @@ mod retention;
 pub(super) use retention::Retirement;
 mod setup_restore;
 mod subscriptions;
+mod terminal_retry;
 pub(super) use presentation::snapshot as client_snapshot;
 use std::{
     cell::Cell,
@@ -20,6 +21,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subscriptions::Subscriptions;
+pub(super) use terminal_retry::retry_terminal;
 
 #[cfg(test)]
 use crate::workspace_model::WorkspaceModel;
@@ -160,6 +162,7 @@ struct PendingPublication {
     pane: Option<crate::model::CardId>,
     original: PublicationSource,
     reservation: Option<super::workspace::PendingTerminal>,
+    retry: Option<terminal_retry::RetryStart>,
     #[cfg(target_os = "linux")]
     deferred_workspace: bool,
 }
@@ -266,6 +269,9 @@ pub(crate) struct HostState {
     /// What each terminal still spawning will run, so a Close can tell one
     /// about to start a Codex CLI on its conversation.
     spawning_terminals: BTreeMap<TerminalId, TerminalSession>,
+    /// A Retry owns its original source until the replacement and pane binding
+    /// are both published. Failed saves keep this fence with the exact worker.
+    terminal_retry_sources: BTreeMap<TerminalId, terminal_retry::RetryStart>,
     /// Terminal source and lineage protected while its retained chat closes.
     retained_terminal_closes: BTreeMap<TerminalId, TerminalId>,
     /// Terminals a chat is returning to, each by the chat whose claim covers
@@ -575,6 +581,7 @@ impl HostState {
             spawning: BTreeSet::new(),
             spawning_transcripts: BTreeMap::new(),
             spawning_terminals: BTreeMap::new(),
+            terminal_retry_sources: BTreeMap::new(),
             retained_terminal_closes: BTreeMap::new(),
             handoff_terminals: BTreeMap::new(),
             startup_custody: BTreeSet::new(),
@@ -2159,6 +2166,9 @@ impl HostState {
                 true,
             ));
         }
+        if self.retry_conflicts_with_spawn(terminal_id, spawned) {
+            return Err(pending_save_conflict());
+        }
         let local_startups = self
             .native_actor_startups
             .values()
@@ -2292,6 +2302,7 @@ impl HostState {
     }
 
     pub(crate) fn cancel_spawn(&mut self, terminal_id: TerminalId) {
+        self.terminal_retry_sources.remove(&terminal_id);
         self.browser_logins_spawning.remove(&terminal_id);
         self.spawning_transcripts.remove(&terminal_id);
         self.spawning_terminals.remove(&terminal_id);
@@ -3154,6 +3165,7 @@ impl HostState {
                 .is_some_and(|p| p.handle.same_worker(handle))
             {
                 self.publication_pending.remove(&id);
+                self.terminal_retry_sources.remove(&id);
             }
             if self.ordinary_exit_cleanup_pending {
                 // An adopted holder may have no local reaper credit. Exact
@@ -6104,6 +6116,7 @@ enum TerminalPaneStart<'a> {
     Unbound,
     Pending(CardId),
     Retry(&'a CapturedTerminalSource),
+    DeviceRetry(&'a terminal_retry::RetryStart, &'a dyn Fn() -> bool),
 }
 
 pub(crate) fn spawn_terminal(
@@ -6473,9 +6486,10 @@ fn start_terminal_view_owned_reserved(
     mut directory: Option<ManagedTerminalDirectory>,
     owner: Option<crate::agent_execution::Lineage>,
 ) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
-    let (pending_pane, retry) = match pane {
-        TerminalPaneStart::Unbound => (None, None),
-        TerminalPaneStart::Pending(pane) => (Some(pane), None),
+    let (pending_pane, retry, device_retry) = match pane {
+        TerminalPaneStart::Unbound => (None, None, None),
+        TerminalPaneStart::Pending(pane) => (Some(pane), None, None),
+        TerminalPaneStart::DeviceRetry(start, abandoned) => (None, None, Some((start, abandoned))),
         TerminalPaneStart::Retry(capture) => {
             let crate::model::CardKind::Terminal(source) = &capture.before.kind else {
                 return Err(pending_save_conflict());
@@ -6486,7 +6500,7 @@ fn start_terminal_view_owned_reserved(
             {
                 return Err(pending_save_conflict());
             }
-            (None, Some((capture, source)))
+            (None, Some((capture, source)), None)
         }
     };
     if shared
@@ -6507,8 +6521,9 @@ fn start_terminal_view_owned_reserved(
     // reads only that chat's frames and ends its presentation on anything
     // else. The window attaches the terminal on a terminal connection once it
     // has the handoff, so that requester never subscribes to it here.
-    let subscriber = execution_environment.is_none().then_some(client_id);
-    if owner.is_none() && retry.is_none() {
+    let subscriber =
+        (execution_environment.is_none() && device_retry.is_none()).then_some(client_id);
+    if owner.is_none() && retry.is_none() && device_retry.is_none() {
         let repair = {
             let state = shared.lock().unwrap_or_else(|p| p.into_inner());
             state
@@ -6630,6 +6645,7 @@ fn start_terminal_view_owned_reserved(
         && previous.is_some()
         && pending_pane.is_none()
         && retry.is_none()
+        && device_retry.is_none()
         && owner.is_none()
         && shared
             .lock()
@@ -6649,7 +6665,7 @@ fn start_terminal_view_owned_reserved(
             #[cfg(target_os = "linux")]
             Err(_) if may_defer_publication => None,
             #[cfg(test)]
-            Err(_) if pending_pane.is_none() && retry.is_none() => None,
+            Err(_) if pending_pane.is_none() && retry.is_none() && device_retry.is_none() => None,
             Err(error) => return Err(error),
         }
     };
@@ -6691,7 +6707,10 @@ fn start_terminal_view_owned_reserved(
         // SQL admission until HostState exposes the replacement reservation:
         // a Close that commits first removes the source, and a Close that
         // follows this reservation has to keep the pane.
-        let retry_admission = if let Some((capture, _)) = retry {
+        let retry_capture = retry
+            .map(|(capture, _)| capture)
+            .or_else(|| device_retry.map(|(start, _)| &start.publication.capture));
+        let retry_admission = if let Some(capture) = retry_capture {
             let admission = registry
                 .as_deref_mut()
                 .ok_or_else(missing_registry)?
@@ -6700,12 +6719,18 @@ fn start_terminal_view_owned_reserved(
             admission
                 .validate(capture)
                 .map_err(|_| pending_save_conflict())?;
+            if let Some((start, _)) = device_retry {
+                start.validate_pane(&admission)?;
+            }
             Some(admission)
         } else {
             None
         };
         let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pending) = state.publication_pending.get(&terminal_id) {
+            if device_retry.is_some() {
+                return Err(pending_save_conflict());
+            }
             if owner.is_some() {
                 return Err(super::agent_execution::terminals::used_terminal_id(
                     terminal_id,
@@ -6762,6 +6787,13 @@ fn start_terminal_view_owned_reserved(
         {
             return Err(pending_save_conflict());
         }
+        if let Some((start, abandoned)) = device_retry {
+            start.validate_source(&state, terminal_id, false)?;
+            state.ensure_retry_conversation_available(&start.source, &session, None)?;
+            if abandoned() {
+                return Err(terminal_retry::withdrawn());
+            }
+        }
         let executed = execution_recipe.as_ref().map_or_else(
             || session.clone(),
             |recipe| TerminalSession {
@@ -6779,6 +6811,11 @@ fn start_terminal_view_owned_reserved(
             Some(&executed),
             adoption.is_some(),
         )?;
+        if let Some((start, _)) = device_retry {
+            state
+                .terminal_retry_sources
+                .insert(terminal_id, start.clone());
+        }
         if crate::account::login::is_codex_browser(&session.launch) {
             let reserved = state.reserve_browser_login(terminal_id).and_then(|()| {
                 // An adopted process already owns its callback listener.
@@ -6826,6 +6863,29 @@ fn start_terminal_view_owned_reserved(
     if let Some(hook) = AFTER_SPAWN_RESERVATION.with(|slot| slot.borrow_mut().take()) {
         hook();
     }
+    if let Some((_, abandoned)) = device_retry
+        && abandoned()
+    {
+        shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cancel_spawn(terminal_id);
+        return Err(terminal_retry::withdrawn());
+    }
+    let mut acceptance = if let Some((start, abandoned)) = device_retry {
+        match start.accept(shared, &session, abandoned) {
+            Ok(acceptance) => Some(acceptance),
+            Err(error) => {
+                shared
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .cancel_spawn(terminal_id);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
 
     // Fresh holders receive this exact daemon-issued source. Retain it after
     // successful startup instead of the caller's proofless relaunch projection.
@@ -7042,6 +7102,9 @@ fn start_terminal_view_owned_reserved(
         }
         Ok(())
     };
+    if let Some(acceptance) = &mut acceptance {
+        acceptance.dispatched = true;
+    }
     let result = if parked {
         TerminalHandle::spawn_parked_for_update(
             session.clone(),
@@ -7084,6 +7147,11 @@ fn start_terminal_view_owned_reserved(
             ));
         }
         Err(error) => {
+            if matches!(error, crate::terminal::TerminalStartError::BeforeLaunch(_))
+                && let Some(acceptance) = &mut acceptance
+            {
+                acceptance.dispatched = false;
+            }
             let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
             if adopting {
                 state.settle_startup_custody(&terminal_id);
@@ -7142,6 +7210,13 @@ fn start_terminal_view_owned_reserved(
         if execution_recipe.is_some() && record.set_resume_hint(session.resume_hint.as_deref()) {
             state.inventory_generation += 1;
         }
+        if let Some((start, _)) = device_retry {
+            // install_startup_parent consumed the spawn reservation. Carry
+            // its source fence directly into the unpublished worker.
+            state
+                .terminal_retry_sources
+                .insert(terminal_id, start.clone());
+        }
         state.publication_pending.insert(
             terminal_id,
             PendingPublication {
@@ -7154,6 +7229,7 @@ fn start_terminal_view_owned_reserved(
                     PublicationSource::Observed(publication_source)
                 },
                 reservation: pending_reservation,
+                retry: device_retry.map(|(start, _)| start.clone()),
                 #[cfg(target_os = "linux")]
                 deferred_workspace,
             },
@@ -7222,6 +7298,17 @@ fn publish_installed_terminal(
     expected: &TerminalHandle,
     options: &TerminalSpawnOptions,
 ) -> Result<TerminalDescriptor, ProtocolError> {
+    publish_installed_terminal_with_retry(shared, client, id, expected, options, None)
+}
+
+fn publish_installed_terminal_with_retry(
+    shared: &SharedHost,
+    client: Option<ClientId>,
+    id: TerminalId,
+    expected: &TerminalHandle,
+    options: &TerminalSpawnOptions,
+    recovered_by: Option<&super::model::terminal_sources::RetryPublication>,
+) -> Result<TerminalDescriptor, ProtocolError> {
     let writer = super::workspace::writer(shared);
     #[cfg(test)]
     let writer = writer.ok();
@@ -7273,6 +7360,10 @@ fn publish_installed_terminal(
     if let (Some(reservation), Some(sql)) = (&pending.reservation, &sql) {
         reservation.validate(sql)?;
     }
+    if let Some(retry) = &pending.retry {
+        retry.validate_source(&state, id, true)?;
+        state.ensure_retry_conversation_available(&retry.source, &pending.source, Some(id))?;
+    }
     if state.shutting_down
         || state.ordinary_exit_cleanup_pending()
         || !state
@@ -7289,14 +7380,16 @@ fn publish_installed_terminal(
     };
     let started = std::time::Instant::now();
     let (permit, edges) = match sql {
-        Some(sql) => {
-            sql.publish(&canonical, &basis, pane, original)
-                .map_err(|error| match error {
-                    super::model::EditError::RemovalConflict
-                    | super::model::EditError::SourceConflict => pending_save_conflict(),
-                    error => model_unavailable(error.into()),
-                })?
+        Some(sql) => match &pending.retry {
+            Some(retry) => sql.publish_retry(&canonical, &basis, &retry.publication, recovered_by),
+            None => sql.publish(&canonical, &basis, pane, original),
         }
+        .map_err(|error| match error {
+            super::model::EditError::RemovalConflict | super::model::EditError::SourceConflict => {
+                pending_save_conflict()
+            }
+            error => model_unavailable(error.into()),
+        })?,
         #[cfg(test)]
         None => (
             super::model::terminal_sources::PublishedTerminal::fixture(),
@@ -7307,6 +7400,7 @@ fn publish_installed_terminal(
     };
     tracing::debug!(target: "cagents::pane_open", stage = "terminal_published", terminal = %id, elapsed_us = started.elapsed().as_micros());
     let _permit = permit;
+    let retried = pending.retry.is_some();
     state
         .published_terminal_workers
         .observe(id, expected.execution_instance());
@@ -7337,6 +7431,10 @@ fn publish_installed_terminal(
         state.announce_model_edit(0, receipt.sequence, &edit, &receipt.effects);
     }
     state.publication_pending.remove(&id);
+    state.terminal_retry_sources.remove(&id);
+    if retried {
+        state.announce_created(0, id);
+    }
     state.settle_startup_custody(&id);
     // Spawn/attachment responses carry the initial grid. A persistence-only
     // retry returns Accepted and grants no new snapshot acknowledgement.

@@ -663,6 +663,7 @@ impl Cagents {
         self.sidebar_state.forget_card_attention(card);
         let kept = self.keep_unsent_on_close(card);
         self.chat_discard(card);
+        self.forget_device_terminal_retry(card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
         Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
@@ -747,7 +748,11 @@ impl Cagents {
         if !self.prepare_shared_removal(card) {
             return Task::none();
         }
-        if let Some(session) = self.ended_terminal(card).cloned() {
+        if let Some(session) = self
+            .ended_terminal(card)
+            .or_else(|| self.completed_source_for_device_retry(card))
+            .cloned()
+        {
             let authority = self.terminal_cleanup_authority(card);
             self.completed_release = Some(card);
             let out_of_sight = if allow_active {
@@ -1157,6 +1162,7 @@ impl Cagents {
         self.retire_lsp_card(id);
         self.sidebar_state.forget_card_attention(id);
         self.chat_discard(id);
+        self.forget_device_terminal_retry(id);
         if kept {
             self.report_kept_chat_work();
         }

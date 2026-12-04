@@ -396,3 +396,212 @@ exit 1
     );
     assert_eq!(commands.next(), None);
 }
+
+fn retry_fixture() -> (super::TerminalRetryRequest, super::TerminalRetryResult) {
+    use crate::{
+        device_service::{TerminalRetryRequest, TerminalRetryResult},
+        model::{
+            CardId, CardKind, ChannelId, LaunchRecipe, TerminalContinuity, TerminalId,
+            TerminalSession,
+        },
+        workspace_model::views::{CapturedTerminalSource, Pane, Scope},
+    };
+
+    let launch = LaunchRecipe::shell("/fixture/project".into()).unwrap();
+    let source_id = TerminalId::new();
+    let source = TerminalSession {
+        id: source_id,
+        launch: launch.clone(),
+        transcript_path: None,
+        resume_hint: None,
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: launch,
+            last_exit: None,
+        },
+    };
+    let replacement = TerminalSession {
+        id: TerminalId::new(),
+        recovery_origin: Some(source_id),
+        predecessor: Some(source_id),
+        ..source.clone()
+    };
+    let request = TerminalRetryRequest {
+        capture: CapturedTerminalSource {
+            registry: uuid::Uuid::new_v4(),
+            repository: "/fixture/project".into(),
+            scope: Scope::Channel(ChannelId::new()),
+            view_revision: 1,
+            model_sequence: 2,
+            before: Box::new(Pane {
+                id: CardId::new(),
+                title: "Saved terminal".into(),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 1.0,
+                kind: CardKind::Terminal(source),
+                scope: None,
+            }),
+        },
+        operation: uuid::Uuid::new_v4(),
+        options: Default::default(),
+    };
+    (
+        request,
+        TerminalRetryResult {
+            session: replacement,
+            worker: uuid::Uuid::new_v4(),
+        },
+    )
+}
+
+#[test]
+fn terminal_retry_wire_preserves_the_capture_operation_and_worker() {
+    let (request, result) = retry_fixture();
+    let operation = Operation::RetryTerminal(Box::new(request));
+    let encoded = postcard::to_allocvec(&operation).unwrap();
+    assert_eq!(encoded[0], 26);
+    assert_eq!(
+        postcard::from_bytes::<Operation>(&encoded).unwrap(),
+        operation
+    );
+    let reply = Reply::TerminalRetried(Box::new(result));
+    let encoded = postcard::to_allocvec(&reply).unwrap();
+    assert_eq!(encoded[0], 22);
+    assert_eq!(postcard::from_bytes::<Reply>(&encoded).unwrap(), reply);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn terminal_retry_recovers_its_reply_through_an_existing_only_device_bridge() {
+    let Some(_) = std::env::var_os(ROLE) else {
+        let selector = thread::current().name().unwrap().to_owned();
+        child(&selector, "user", "absent");
+        return;
+    };
+
+    assert!(!crate::control::daemon_autostart_disabled());
+    let configuration = crate::device::configuration_path().unwrap();
+    fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    fs::write(
+        configuration,
+        r#"{"devices":[{"name":"fixture","host":"fixture.invalid","executable":"/fixture/cagents"}]}"#,
+    )
+    .unwrap();
+    let ssh = root().join("bin/ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+for argument do remote="$argument"; done
+printf '%s\n' "$remote" >> "$CAGENTS_TEST_DEVICE_NO_START_ENTRY_ROOT/ssh-commands"
+case "$remote" in
+    "'/fixture/cagents' --no-start daemon bridge --multiplex")
+        echo "error: unexpected argument '--multiplex' found" >&2
+        exit 2 ;;
+    "'/fixture/cagents' --no-start daemon bridge") ;;
+    *) exit 1 ;;
+esac
+exec /usr/bin/python3 -I -c '
+import os, select, socket, sys
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.connect(sys.argv[1])
+    while True:
+        for stream in select.select([0, peer], [], [])[0]:
+            if stream == 0:
+                data = os.read(0, 65536)
+                if not data:
+                    sys.exit(0)
+                peer.sendall(data)
+            else:
+                data = peer.recv(65536)
+                if not data:
+                    sys.exit(0)
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+' "$CAGENTS_TEST_DEVICE_NO_START_ENTRY_ROOT/retry-peer.sock"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (request, result) = retry_fixture();
+    let listener = UnixListener::bind(root().join("retry-peer.sock")).unwrap();
+    let worker = thread::spawn({
+        let request = request.clone();
+        let result = result.clone();
+        move || {
+            for reply in [None, Some(Reply::TerminalRetried(Box::new(result)))] {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+                assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+                response(
+                    &mut peer,
+                    &hello,
+                    ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: proof(),
+                            resumed: vec![],
+                        },
+                    },
+                );
+                let auth: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+                assert_eq!(
+                    auth.request,
+                    ClientRequest::Authenticate {
+                        authority: Authority::default()
+                    }
+                );
+                accepted(&mut peer, &auth);
+                let business: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+                assert_eq!(business.proof.as_ref(), Some(&proof()));
+                assert_eq!(
+                    business.request,
+                    ClientRequest::DeviceOperation {
+                        operation: Operation::RetryTerminal(Box::new(request.clone())),
+                    }
+                );
+                if let Some(reply) = reply {
+                    response(
+                        &mut peer,
+                        &business,
+                        ServerMessage::Response {
+                            response: ServerResponse::DeviceOperation { reply },
+                        },
+                    );
+                }
+            }
+        }
+    });
+
+    crate::device::select(Some("fixture")).unwrap();
+    let cleanup = crate::device::Cleanup;
+    assert!(
+        matches!(super::retry_terminal(request.clone()), Err(message) if message.contains("Choose Retry to check again"))
+    );
+    let retried = super::retry_terminal(request).unwrap();
+    assert_eq!(retried.session, result.session);
+    assert_eq!(retried.worker, result.worker);
+    assert_eq!(retried.proof, proof());
+    assert_eq!(
+        retried.socket,
+        crate::terminal::existing_daemon_socket_path().unwrap()
+    );
+    worker.join().unwrap();
+    drop(cleanup);
+    let commands = fs::read_to_string(root().join("ssh-commands")).unwrap();
+    assert_eq!(
+        commands
+            .lines()
+            .filter(|command| command.ends_with("--no-start daemon bridge"))
+            .count(),
+        2
+    );
+    assert!(
+        commands
+            .lines()
+            .all(|command| command.contains(" --no-start daemon bridge"))
+    );
+}

@@ -7932,6 +7932,14 @@
               "Container": "cagents::close_proof::RetainedCloseRequest"
             }
           }
+        ],
+        [
+          "RetryTerminal",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::TerminalRetryRequest"
+            }
+          }
         ]
       ]
     },
@@ -8160,6 +8168,14 @@
         [
           "TerminalRetainedClosed",
           "Unit"
+        ],
+        [
+          "TerminalRetried",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::TerminalRetryResult"
+            }
+          }
         ]
       ]
     },
@@ -8208,6 +8224,40 @@
               ]
             ]
           }
+        ]
+      ]
+    },
+    "cagents::device_service::TerminalRetryRequest": {
+      "Struct": [
+        [
+          "capture",
+          {
+            "Container": "cagents::workspace_model::views::CapturedTerminalSource"
+          }
+        ],
+        [
+          "operation",
+          "Bytes"
+        ],
+        [
+          "options",
+          {
+            "Container": "cagents::terminal::ipc::TerminalSpawnOptions"
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::TerminalRetryResult": {
+      "Struct": [
+        [
+          "session",
+          {
+            "Container": "cagents::model::TerminalSession"
+          }
+        ],
+        [
+          "worker",
+          "Bytes"
         ]
       ]
     },
@@ -11462,6 +11512,29 @@
                 {
                   "Container": "cagents::terminal::ipc::TerminalSpawnOptions"
                 }
+              ]
+            ]
+          }
+        ],
+        [
+          "AttachTerminalWorker",
+          {
+            "Struct": [
+              [
+                "terminal_id",
+                "Bytes"
+              ],
+              [
+                "worker",
+                "Bytes"
+              ],
+              [
+                "after_generation",
+                "U64"
+              ],
+              [
+                "after_event_sequence",
+                "U64"
               ]
             ]
           }

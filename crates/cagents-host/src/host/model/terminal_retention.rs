@@ -796,12 +796,14 @@ mod tests {
             // history, schema 32 automation attention resolution, schema 33
             // lineage predecessors, schema 34 project order, schema 35
             // chat-pane successions, schema 37 agent run continuations,
-            // schema 39 agent browser panes and schema 42 local draft
-            // provenance. These start empty for this fixture.
+            // schema 39 agent browser panes, schema 42 local draft
+            // provenance and schema 43 Retry outcomes. These start empty.
             for table in [
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "local_pane_chat_drafts",
+                "terminal_retry_acceptances",
+                "terminal_retry_receipts",
                 "deleted_channels",
                 "automation_attention_resolution",
                 "session_lineage_predecessors",

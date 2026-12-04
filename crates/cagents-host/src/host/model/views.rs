@@ -155,7 +155,7 @@ fn same_terminal_identity(
     expected == *after
 }
 
-fn terminal_source(
+pub(super) fn terminal_source(
     db: &Connection,
     id: crate::model::CardId,
 ) -> Result<Option<(crate::model::TerminalSession, crate::model::TerminalSession)>, String> {

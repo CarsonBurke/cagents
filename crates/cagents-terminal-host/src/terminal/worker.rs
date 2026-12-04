@@ -66,6 +66,9 @@ use visual::VisualResources;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TerminalStartError {
+    /// The startup never handed work to a holder.
+    #[error("terminal worker failed to start: {0}")]
+    BeforeLaunch(String),
     #[error("terminal worker failed to start: {0}")]
     Worker(String),
     #[error("terminal worker exited before startup completed")]
@@ -751,6 +754,7 @@ struct PublishedState {
     /// An adopted original has not proved its startup commit. Its raw prefix
     /// and parked reader remain on the original worker until explicit Close.
     startup_unresolved: AtomicBool,
+    startup_handed_to_holder: AtomicBool,
     /// An installed update still holds the promotion ticket. Even checked
     /// Close cannot act on the original before the ticket is released.
     startup_parked: AtomicBool,
@@ -912,6 +916,7 @@ impl PublishedState {
             #[cfg(target_os = "macos")]
             completed_screen_cached: AtomicBool::new(false),
             startup_unresolved: AtomicBool::new(false),
+            startup_handed_to_holder: AtomicBool::new(false),
             startup_parked: AtomicBool::new(false),
             startup_diagnostic: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -1753,8 +1758,8 @@ impl TerminalHandle {
         promotion: Option<WorkerPromotion>,
     ) -> Result<Self, TerminalStartError> {
         // Acquire the shared monitor before starting any holder/provider.
-        event_notifier().map_err(TerminalStartError::Worker)?;
-        super::reactor::runtime().map_err(TerminalStartError::Worker)?;
+        event_notifier().map_err(TerminalStartError::BeforeLaunch)?;
+        super::reactor::runtime().map_err(TerminalStartError::BeforeLaunch)?;
         let (command_tx, command_rx) = command_channel(config.command_capacity);
         // Semantic events are lossless and independent from visual wakes. They
         // are low-volume metadata; an unbounded queue avoids either dropping a
@@ -1768,7 +1773,7 @@ impl TerminalHandle {
         // holder or provider exists. A retired screen does not retain admission.
         let join_owner = joins::JoinOwner::new(
             published.clone(),
-            joins::reserve().map_err(TerminalStartError::Worker)?,
+            joins::reserve().map_err(TerminalStartError::BeforeLaunch)?,
         );
         let worker_owner = join_owner.clone();
         let worker_published = Arc::clone(&published);
@@ -1790,7 +1795,7 @@ impl TerminalHandle {
         };
         if let Err(error) = install(&handle) {
             published.settle_startup();
-            return Err(TerminalStartError::Worker(error));
+            return Err(TerminalStartError::BeforeLaunch(error));
         }
 
         let worker = thread::Builder::new()
@@ -1875,7 +1880,7 @@ impl TerminalHandle {
             })
             .map_err(|error| {
                 published.settle_startup();
-                TerminalStartError::Worker(error.to_string())
+                TerminalStartError::BeforeLaunch(error.to_string())
             })?;
         join_owner.install(worker);
         let _ = begin.send(());
@@ -1890,7 +1895,11 @@ impl TerminalHandle {
                     Some(std::time::Instant::now() + WORKER_JOIN_TIMEOUT),
                     true,
                 );
-                Err(TerminalStartError::Worker(error))
+                if published.startup_handed_to_holder.load(Ordering::Acquire) {
+                    Err(TerminalStartError::Worker(error))
+                } else {
+                    Err(TerminalStartError::BeforeLaunch(error))
+                }
             }
             Err(_) if published.startup_unresolved.load(Ordering::Acquire) => {
                 Err(TerminalStartError::CustodyRetained {
@@ -3891,6 +3900,9 @@ impl Worker {
         let (child_exit_tx, child_exit_rx) = crossbeam_channel::bounded(1);
         let (held, output, redraw_on_promotion) = match &config.adoption {
             Some(socket) => {
+                published
+                    .startup_handed_to_holder
+                    .store(true, Ordering::Release);
                 let adopted = if parked {
                     holder::attach_parked(socket, child_exit_tx, config.holder_recovery.clone())?
                         .prepare_worker()
@@ -3998,6 +4010,11 @@ impl Worker {
                 #[cfg(any(test, feature = "test-support"))]
                 let reservation = published.test_holder_reservation.lock().unwrap().take();
                 tracing::debug!(target: "cagents::pane_open", stage = "holder_start", terminal = %session.id);
+                // Once dispatch starts, cleanup may need to preserve a child
+                // even if the caller never receives a successful result.
+                published
+                    .startup_handed_to_holder
+                    .store(true, Ordering::Release);
                 #[cfg(any(test, feature = "test-support"))]
                 let held = if let Some(reservation) = reservation {
                     holder::spawn_reserved(

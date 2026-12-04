@@ -463,7 +463,10 @@ use crate::{
 /// operations and a spawn bound to the shared terminal pane being retried.
 /// Version 266 identifies a removed managed account and whether its home
 /// can be checked for restoration. An older client receives AccountRemoved.
-pub const PROTOCOL_VERSION: u16 = 266;
+/// Version 267 appends a device operation to retry a canonical terminal pane
+/// and recover the exact result after its reply is lost, and an attachment
+/// request that checks the returned worker identity before subscribing.
+pub const PROTOCOL_VERSION: u16 = 267;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
@@ -1132,6 +1135,13 @@ pub enum ClientRequest {
         capture: Box<crate::workspace_model::views::CapturedTerminalSource>,
         session: TerminalSession,
         options: TerminalSpawnOptions,
+    },
+    /// Attach only if the exact worker returned by Retry still owns this ID.
+    AttachTerminalWorker {
+        terminal_id: TerminalId,
+        worker: uuid::Uuid,
+        after_generation: u64,
+        after_event_sequence: u64,
     },
 }
 

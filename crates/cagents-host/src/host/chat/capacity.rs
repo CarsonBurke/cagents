@@ -381,6 +381,11 @@ impl Reservation {
         if state.shutting_down {
             return Err(retryable_unavailable("Daemon is shutting down"));
         }
+        if state.terminal_retry_reserves_chat(source) {
+            return Err(retryable_unavailable(
+                "A terminal Retry still owns the conversation",
+            ));
+        }
         if let Some(pending) = state.chat_spawning.get(&source.id) {
             if pending.launch != source.launch {
                 return Err(error("Pending chat has a different exact launch"));

@@ -2231,14 +2231,6 @@ fn terminal_session_with_id(launch: LaunchRecipe, id: TerminalId) -> TerminalSes
     }
 }
 
-fn terminal_transcript_path(id: TerminalId) -> Option<PathBuf> {
-    instance::project_dirs().map(|dirs| {
-        dirs.data_dir()
-            .join("transcripts")
-            .join(format!("{id}.log"))
-    })
-}
-
 fn terminal_exit(exit_code: u32, signal: Option<&str>) -> TerminalExit {
     TerminalExit {
         // A signalled end has no meaningful status of its own: the shell's
@@ -2266,104 +2258,18 @@ fn terminal_continuity(state: Option<&CardState>) -> Option<&TerminalContinuity>
     }
 }
 
-/// What relaunching a terminal starts in its place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Relaunch {
-    /// The agent's exact saved conversation.
-    Resume,
-    /// The agent's conversation picker, since the conversation its command
-    /// names may be one it has since left.
-    Picker(crate::agent::Provider),
-    /// The saved command, from the beginning.
-    Rerun,
-}
-
-/// The command that relaunches a terminal, given the one it saved. An exact
-/// conversation resumes. A saved command reruns, unless observation couldn't
-/// confirm the conversation it, or the agent observed inside it, names, as
-/// after `/clear`: rerunning it could reopen the conversation the agent left.
-/// Then the relaunch follows recovery's plan, the agent's picker, and refuses
-/// when there is none.
-fn terminal_relaunch(
-    session: &TerminalSession,
-    saved: &LaunchRecipe,
-) -> Result<(LaunchRecipe, Relaunch), String> {
-    if let Some(recipe) = session.agent_resume_recipe() {
-        return Ok((recipe, Relaunch::Resume));
-    }
-    if !session.resume_hint.as_deref().is_some_and(|hint| {
-        crate::model::agent_recovery::reopens_unconfirmed_conversation(hint, saved)
-    }) {
-        return Ok((saved.clone(), Relaunch::Rerun));
-    }
-    match crate::upgrade::recovery_plan(session) {
-        Ok((recipe, crate::upgrade::RecoveryKind::Picker)) => {
-            let provider = crate::agent::Provider::recognize_launch(&recipe)
-                .ok_or_else(|| terminal_failure::RETRY_UNAVAILABLE.to_owned())?;
-            Ok((recipe, Relaunch::Picker(provider)))
-        }
-        // A shell cagents made, which the agent ran inside.
-        Ok((recipe, crate::upgrade::RecoveryKind::Shell)) => Ok((recipe, Relaunch::Rerun)),
-        Ok((recipe, crate::upgrade::RecoveryKind::Exact)) => Ok((recipe, Relaunch::Resume)),
-        Err(_) => Err(terminal_failure::RETRY_UNAVAILABLE.into()),
-    }
-}
+use crate::terminal::retry::transcript_path as transcript_path_for;
+pub(super) use crate::terminal::retry::{Relaunch, relaunch_plan as terminal_relaunch_plan};
 
 fn terminal_relaunch_recipe(
     session: &TerminalSession,
     saved: &LaunchRecipe,
 ) -> Result<LaunchRecipe, String> {
-    terminal_relaunch(session, saved).map(|(recipe, _)| recipe)
-}
-
-/// What relaunching this terminal starts, or why it starts nothing.
-pub(super) fn terminal_relaunch_plan(session: &TerminalSession) -> Result<Relaunch, String> {
-    terminal_relaunch(session, &saved_relaunch(session).0).map(|(_, relaunch)| relaunch)
-}
-
-/// The command a relaunch falls back to, and the last exit it carries.
-fn saved_relaunch(session: &TerminalSession) -> (LaunchRecipe, Option<TerminalExit>) {
-    match &session.continuity {
-        TerminalContinuity::RelaunchAvailable { recipe, last_exit } => {
-            (recipe.clone(), last_exit.clone())
-        }
-        TerminalContinuity::Exited { last_exit } => {
-            (session.launch.clone(), Some(last_exit.clone()))
-        }
-        TerminalContinuity::Live { .. }
-        | TerminalContinuity::DetachedSameBoot { .. }
-        | TerminalContinuity::Failed { .. } => (session.launch.clone(), None),
-    }
+    crate::terminal::retry::relaunch(session, saved).map(|(recipe, _)| recipe)
 }
 
 fn fresh_terminal_relaunch(session: &TerminalSession) -> Result<TerminalSession, String> {
-    let (recipe, last_exit) = saved_relaunch(session);
-    let resume_recipe = session.agent_resume_recipe();
-    let resume_hint = resume_recipe
-        .as_ref()
-        .and_then(|_| session.resume_hint.clone());
-    let recipe = terminal_relaunch_recipe(session, &recipe)?;
-    let id = TerminalId::new();
-    Ok(TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: Some(session.recovery_origin.unwrap_or(session.id)),
-        predecessor: Some(session.id),
-        id,
-        launch: recipe.clone(),
-        transcript_path: transcript_path_for(&recipe, id),
-        resume_hint,
-        continuity: TerminalContinuity::RelaunchAvailable { recipe, last_exit },
-    })
-}
-
-/// Where a new, relaunched or cloned terminal records its output: nowhere
-/// for a provider sign-in, whose screen can carry a pasted authorization
-/// code.
-fn transcript_path_for(recipe: &LaunchRecipe, id: TerminalId) -> Option<PathBuf> {
-    if account_ui::is_sign_in(recipe) {
-        return None;
-    }
-    terminal_transcript_path(id)
+    crate::terminal::retry::replacement(session, TerminalId::new())
 }
 
 fn repository_refresh_targets(projects: &[SidebarProject]) -> Vec<(PathBuf, ProjectId)> {
@@ -6035,17 +5941,14 @@ impl Cagents {
             |state| matches!(&state.kind, CardKind::Terminal(session) if session.id == terminal),
         );
         if !accept {
-            if let Ok(started) = result
-                && started.spawned
-            {
-                let claimed = self.terminal_runtime_claims(started.session.id);
-                if claimed {
-                    // A stale operation may have started the same hosted PTY
-                    // a newer operation now holds or is attaching. Disconnect
-                    // its client without sending ShutdownTerminal to that PTY.
-                    self.retire_terminal_surface(started.handle, false);
-                } else {
+            if let Ok(started) = result {
+                if started.spawned && !self.terminal_runtime_claims(started.session.id) {
                     self.begin_terminal_teardown(started.handle);
+                } else {
+                    // A device Retry attaches to a terminal the daemon already
+                    // published. A stale reply only releases this window's
+                    // client, as does any other stale attach.
+                    self.retire_terminal_surface(started.handle, false);
                 }
             }
             // Nothing will claim this identity, so a held observation
@@ -9653,6 +9556,13 @@ impl Cagents {
             ));
             return Task::none();
         }
+        if crate::device::is_remote()
+            && let CardKind::Terminal(session) = &state.kind
+            && self.pane_is_shared(card)
+            && !self.terminal_never_started(card)
+        {
+            return self.retry_device_terminal(card, session.id);
+        }
         let retry_details = self.terminal_details(card);
         let terminal_replacement = if self.pending_terminal_reservation(card).is_none()
             && let CardKind::Terminal(session) = &mut state.kind
@@ -9714,7 +9624,7 @@ impl Cagents {
                 self.cards.insert(card, CardRuntime::Loading);
                 let task = self.start_terminal(card, session, exposure == Exposure::Visible, true);
                 if let Some(details) = retry_details {
-                    self.track_terminal_retry(card, details, task)
+                    self.track_terminal_retry(card, details, task, false)
                 } else {
                     task
                 }

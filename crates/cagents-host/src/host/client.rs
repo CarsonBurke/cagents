@@ -498,7 +498,11 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 ..
             }
         );
-        let hold = matches!(request, ClientRequest::Attach { .. }).then(|| delivery.replay_hold());
+        let hold = matches!(
+            request,
+            ClientRequest::Attach { .. } | ClientRequest::AttachTerminalWorker { .. }
+        )
+        .then(|| delivery.replay_hold());
         // Register even before ordinary exit starts: its writer can enter
         // after process_request releases control, before this reply is queued.
         // The final HostMutex seal closes acquisition before any handler effect.
@@ -517,6 +521,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 | ClientRequest::DeviceOperation {
                     operation: crate::device_service::Operation::CloseSessions(_)
                         | crate::device_service::Operation::CloseTerminalRetained(_)
+                        | crate::device_service::Operation::RetryTerminal(_)
                         | crate::device_service::Operation::Git {
                             operation:
                                 crate::device_service::GitOperation::CloseAndRemoveWorktree { .. },
@@ -691,6 +696,7 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
     if matches!(
         request,
         ClientRequest::Attach { .. }
+            | ClientRequest::AttachTerminalWorker { .. }
             | ClientRequest::Detach { .. }
             | ClientRequest::Snapshot { .. }
             | ClientRequest::TerminalAcknowledge { .. }
@@ -1010,6 +1016,9 @@ fn reserve_terminal_close(
     }
     let (mut reservation, previous) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.terminal_retry_source_reserved(terminal) {
+            return Err(source_cleanup_conflict());
+        }
         let pair_matches = match paired {
             Some(actor) => state.chats.get(&terminal).is_some_and(|record| {
                 record.handle.same_attachment(actor)
@@ -1658,14 +1667,15 @@ fn process_wire_request(
         // input behind it on its connection nor keeps the gate shared.
         None if matches!(request, ClientRequest::Snapshot { .. }) => (None, None),
         None if terminal_io_request(&request) => (None, Some(gate.terminal_io())),
-        // A pane close acknowledges quickly or refuses before it is admitted.
-        // Its request must never sit behind a writer and gain custody after a
-        // restarted window has read the receipt as missing.
+        // Pane Close and Retry must acknowledge quickly or refuse before
+        // admission. A request waiting behind a writer must not gain custody
+        // after a reconnected window has checked for its outcome.
         None if matches!(
             request,
             ClientRequest::BeginChatClose { .. }
                 | ClientRequest::DeviceOperation {
-                    operation: crate::device_service::Operation::CloseTerminalRetained(_),
+                    operation: crate::device_service::Operation::CloseTerminalRetained(_)
+                        | crate::device_service::Operation::RetryTerminal(_),
                 }
         ) =>
         {
@@ -1753,6 +1763,27 @@ fn process_wire_request(
         return Ok((
             ServerResponse::DeviceOperation {
                 reply: crate::device_service::Reply::TerminalRetainedClosed,
+            }
+            .into(),
+            Vec::new(),
+            false,
+        ));
+    }
+    if let ClientRequest::DeviceOperation {
+        operation: crate::device_service::Operation::RetryTerminal(retry),
+    } = &request
+    {
+        let abandoned = || stream.is_some_and(|stream| request_abandoned(stream, true));
+        let terminal = match super::state::retry_terminal(host, retry, abandoned) {
+            Err(error) if error.code == ProtocolErrorCode::NotAdmitted && abandoned() => {
+                return Err(WireFailure::Abandoned);
+            }
+            result => result?,
+        };
+        crate::daemon::wake();
+        return Ok((
+            ServerResponse::DeviceOperation {
+                reply: crate::device_service::Reply::TerminalRetried(Box::new(terminal)),
             }
             .into(),
             Vec::new(),
@@ -2927,13 +2958,38 @@ fn process_admitted_request(
             });
             Ok((ServerResponse::Spawned { terminal }, extras, false))
         }
-        ClientRequest::Attach {
-            terminal_id,
-            after_generation,
-            after_event_sequence,
-        } => {
+        request @ (ClientRequest::Attach { .. } | ClientRequest::AttachTerminalWorker { .. }) => {
+            let (terminal_id, after_generation, after_event_sequence, expected_worker) =
+                match request {
+                    ClientRequest::Attach {
+                        terminal_id,
+                        after_generation,
+                        after_event_sequence,
+                    } => (terminal_id, after_generation, after_event_sequence, None),
+                    ClientRequest::AttachTerminalWorker {
+                        terminal_id,
+                        worker,
+                        after_generation,
+                        after_event_sequence,
+                    } => (
+                        terminal_id,
+                        after_generation,
+                        after_event_sequence,
+                        Some(worker),
+                    ),
+                    _ => unreachable!(),
+                };
             let (terminal, events, worker) = {
                 let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(expected) = expected_worker
+                    && !matches!(state.worker_marker(terminal_id)?, ServerMessage::TerminalWorker { instance, .. } if instance == expected)
+                {
+                    return Err(ProtocolError::new(
+                        ProtocolErrorCode::ProofMismatch,
+                        "The device terminal changed before this window could connect",
+                        false,
+                    ));
+                }
                 let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
                 state.resume_presentation(client_id, terminal_id, after_generation);
                 let events = state.replay_events(terminal_id, after_event_sequence)?;
