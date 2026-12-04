@@ -3966,23 +3966,44 @@ enum QueueDraftPosition {
 
 /// What came back to the composer from a provider queue that did not survive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveredDelivery {
+    Uncertain,
+    Undelivered,
+}
+
+impl RecoveredDelivery {
+    fn for_provider_exit(provider: Provider) -> Self {
+        // ACP holds the input locally until the complete prompt frame is
+        // written. Its exact exit receipt contains only unsent input.
+        if provider.speaks_acp() {
+            Self::Undelivered
+        } else {
+            Self::Uncertain
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RestoredWaiting {
     count: usize,
     /// Whether every message came back whole; a provider lists only a
     /// preview of a long message or of input the composer cannot hold, and
     /// may list an attachment without a file it can name.
     whole: bool,
+    delivery: RecoveredDelivery,
 }
 
 impl RestoredWaiting {
     fn collect<'a>(
         messages: impl IntoIterator<Item = &'a chat::QueuedMessage>,
+        delivery: RecoveredDelivery,
     ) -> Option<(String, Vec<Attachment>, Self)> {
         let mut text = String::new();
         let mut attachments = Vec::new();
         let mut notice = Self {
             count: 0,
             whole: true,
+            delivery,
         };
         for message in messages {
             notice.count += 1;
@@ -4013,19 +4034,26 @@ impl RestoredWaiting {
         Self {
             count: self.count + previous.map_or(0, |notice| notice.count),
             whole: self.whole && previous.is_none_or(|notice| notice.whole),
+            delivery: if previous
+                .is_some_and(|notice| notice.delivery == RecoveredDelivery::Uncertain)
+            {
+                RecoveredDelivery::Uncertain
+            } else {
+                self.delivery
+            },
         }
     }
 
-    /// What the notice beside the draft says: what came back, that it was
-    /// not sent again, and that the agent may have it anyway.
     fn caption(self) -> String {
-        let mut text = if self.count == 1 {
-            "Back in your draft: a message that was still queued when this conversation stopped. It has not been resent; the agent may already have received it.".to_owned()
-        } else {
-            format!(
-                "Back in your draft: {} messages that were still queued when this conversation stopped. They have not been resent; the agent may already have received some of them.",
-                self.count
-            )
+        let mut text = match (self.delivery, self.count) {
+            (RecoveredDelivery::Undelivered, 1) =>
+                "The agent didn’t receive a queued message. It’s back in your draft.".to_owned(),
+            (RecoveredDelivery::Undelivered, count) =>
+                format!("The agent didn’t receive {count} queued messages. They’re back in your draft."),
+            (RecoveredDelivery::Uncertain, 1) =>
+                "Back in your draft: a message that was still queued when this conversation stopped. It has not been resent; the agent may already have received it.".to_owned(),
+            (RecoveredDelivery::Uncertain, count) =>
+                format!("Back in your draft: {count} messages that were still queued when this conversation stopped. They have not been resent; the agent may already have received some of them."),
         };
         if !self.whole {
             text.push_str(
@@ -5274,7 +5302,11 @@ impl Runtime {
             return false;
         }
 
-        self.restore_confirmed_queue(&snapshot, &snapshot.queued_messages)
+        self.restore_confirmed_queue(
+            &snapshot,
+            &snapshot.queued_messages,
+            RecoveredDelivery::for_provider_exit(self.session.launch.provider),
+        )
     }
 
     /// Reconcile the exact exit queue against the draft and transcript, then
@@ -5283,6 +5315,7 @@ impl Runtime {
         &mut self,
         snapshot: &Snapshot,
         queue: &[chat::QueuedMessage],
+        delivery: RecoveredDelivery,
     ) -> bool {
         if queue.is_empty() {
             return false;
@@ -5311,7 +5344,7 @@ impl Runtime {
             receipt_changed |= receipt.remember(&message.id);
         }
         let changed = receipt_changed || !restored.is_empty();
-        if let Some((text, attachments, notice)) = RestoredWaiting::collect(&restored) {
+        if let Some((text, attachments, notice)) = RestoredWaiting::collect(&restored, delivery) {
             self.insert_recovered_queue(&text, attachments);
             self.restored_waiting = Some(notice.including(self.restored_waiting));
         }
@@ -5389,7 +5422,9 @@ impl Runtime {
     /// was holding. They are never sent from here: the provider may have
     /// started on any of them before it went, so the reader decides.
     fn restore_waiting(&mut self, messages: Vec<chat::QueuedMessage>) {
-        if let Some((text, attachments, notice)) = RestoredWaiting::collect(&messages) {
+        if let Some((text, attachments, notice)) =
+            RestoredWaiting::collect(&messages, RecoveredDelivery::Uncertain)
+        {
             self.prepend_to_draft_with_selection(&text, attachments, true);
             self.restored_waiting = Some(notice.including(self.restored_waiting));
         }
@@ -12785,6 +12820,7 @@ impl Cagents {
         card: CardId,
         source: TerminalId,
         messages: &[chat::QueuedMessage],
+        delivery: RecoveredDelivery,
     ) {
         if messages.is_empty() {
             return;
@@ -12812,7 +12848,8 @@ impl Cagents {
             }
             true
         });
-        let Some((text, mut attachments, notice)) = RestoredWaiting::collect(restored) else {
+        let Some((text, mut attachments, notice)) = RestoredWaiting::collect(restored, delivery)
+        else {
             return;
         };
         if !text.is_empty() || !attachments.is_empty() {
@@ -12868,7 +12905,12 @@ impl Cagents {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
                 runtime.restore_waiting(queue.messages);
             } else {
-                self.restore_saved_exit_queue(card, source, &queue.messages);
+                self.restore_saved_exit_queue(
+                    card,
+                    source,
+                    &queue.messages,
+                    RecoveredDelivery::Uncertain,
+                );
             }
         }
     }
@@ -16659,6 +16701,7 @@ impl Cagents {
         let complete_current = current_attached && receipts.iter().any(|receipt| receipt.current);
         let mut messages = Vec::new();
         let mut releases = Vec::new();
+        let mut delivery = RecoveredDelivery::Undelivered;
         for receipt in receipts {
             let Some(key) = receipt.key else {
                 continue;
@@ -16669,6 +16712,11 @@ impl Cagents {
                 .map(|message| message.id.clone())
                 .collect();
             if !self.returned_chat_queue(card, key) {
+                if RecoveredDelivery::for_provider_exit(receipt.source.launch.provider)
+                    == RecoveredDelivery::Uncertain
+                {
+                    delivery = RecoveredDelivery::Uncertain;
+                }
                 messages.extend(receipt.messages);
                 self.checkpoint_returned_chat_queue(card, key, card);
             }
@@ -16681,10 +16729,10 @@ impl Cagents {
         };
         if let Some(runtime) = runtime {
             let snapshot = runtime.latest_snapshot();
-            runtime.restore_confirmed_queue(&snapshot, &messages);
+            runtime.restore_confirmed_queue(&snapshot, &messages, delivery);
             runtime.complete_exit_queue |= complete_current;
         } else {
-            self.restore_saved_exit_queue(card, source, &messages);
+            self.restore_saved_exit_queue(card, source, &messages, delivery);
         }
         if complete_current {
             self.chat_ui.waiting.remove(&card);
@@ -16736,11 +16784,13 @@ impl Cagents {
         &mut self,
         card: CardId,
         source: TerminalId,
+        provider: Provider,
         messages: &[chat::QueuedMessage],
     ) {
         let key = completed_queue_key(source, messages);
         let returned = key.is_some_and(|key| self.returned_chat_queue(card, key));
         let complete = messages.iter().all(|message| message.editable);
+        let delivery = RecoveredDelivery::for_provider_exit(provider);
         let runtime = match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&card),
@@ -16751,11 +16801,11 @@ impl Cagents {
             }
             if !returned {
                 let snapshot = runtime.latest_snapshot();
-                runtime.restore_confirmed_queue(&snapshot, messages);
+                runtime.restore_confirmed_queue(&snapshot, messages, delivery);
             }
             runtime.complete_exit_queue |= complete || returned;
         } else if !returned {
-            self.restore_saved_exit_queue(card, source, messages);
+            self.restore_saved_exit_queue(card, source, messages, delivery);
         }
         if complete || returned {
             self.chat_ui.waiting.remove(&card);
@@ -17612,7 +17662,12 @@ impl Cagents {
                                     chat::NativeContinuity::RetainedClaudeActor { .. }
                                 ))
                             .then(|| attempt.session.clone());
-                        self.restore_authenticated_chat_exit_queue(target.card, source, &messages);
+                        self.restore_authenticated_chat_exit_queue(
+                            target.card,
+                            source,
+                            attempt.session.launch.provider,
+                            &messages,
+                        );
                         archive_source
                             .zip(completed_queue_key(source, &messages))
                             .map_or_else(Task::none, |(session, key)| {
@@ -18125,8 +18180,11 @@ impl Cagents {
                         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                             draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                             if stopped_in_place {
-                                restored_waiting |=
-                                    runtime.restore_confirmed_queue(&snapshot, &waiting);
+                                restored_waiting |= runtime.restore_confirmed_queue(
+                                    &snapshot,
+                                    &waiting,
+                                    RecoveredDelivery::Uncertain,
+                                );
                             } else {
                                 runtime.restore_waiting(waiting);
                             }

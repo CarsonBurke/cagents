@@ -1519,7 +1519,7 @@ impl Store {
         &mut self,
         events: Vec<Event>,
         mut observe: impl FnMut(&Event),
-    ) -> Result<(Vec<crate::chat::QueuedMessage>, Vec<Event>), String> {
+    ) -> Result<(Vec<crate::chat::QueuedMessage>, Vec<Event>, Vec<String>), String> {
         let mut events = events.into_iter();
         let Some(Event::QueueChanged(queue)) = events.next() else {
             return Err("Missing queue update for the ACP queued turn".into());
@@ -1573,16 +1573,20 @@ impl Store {
                 return Err(error.into());
             }
         };
-        for write in writes {
-            self.account_item_write(&write);
-            self.changed(&write.id);
-            self.dirty = true;
-        }
+        let item_ids = writes
+            .into_iter()
+            .map(|write| {
+                self.account_item_write(&write);
+                self.changed(&write.id);
+                self.dirty = true;
+                write.id
+            })
+            .collect();
         if let Some(warning) = self.pending_text_warning.take() {
             projected.insert(0, nonfatal(warning));
         }
         self.trim_wal();
-        Ok((queue, projected))
+        Ok((queue, projected, item_ids))
     }
 
     /// Startup preserves whether a private-cache failure can be repaired

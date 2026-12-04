@@ -805,7 +805,7 @@ pub trait Adapter: Send {
     }
     /// The transport accepted the full successor prompt frame. This makes
     /// the input ineligible for replay, independent of provider consumption.
-    fn queued_turn_written(&mut self) {}
+    fn queued_turn_written(&mut self, _request: u64) {}
     /// Optional provider work that may start when a conversation is shown.
     fn refresh_visible_context(&mut self, _observed: &dyn Fn() -> bool) -> Option<Step> {
         None

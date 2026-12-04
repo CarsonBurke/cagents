@@ -463,11 +463,6 @@ struct Queued {
     bytes: usize,
 }
 
-enum QueuedTurn {
-    AfterSettlement,
-    Staging(Vec<QueuedInput>),
-}
-
 /// A text stream being written into one item.
 struct Segment {
     role: Role,
@@ -607,7 +602,10 @@ struct Acp {
     next_permission: u64,
     usage: chat::Usage,
     queued: Vec<Queued>,
-    queued_turn: Option<QueuedTurn>,
+    queued_turn_reserved: bool,
+    /// A reply can arrive before its request is fully written. Keep transport
+    /// custody separate from settlement, ordered by ACP request ID.
+    staged_queue: BTreeMap<u64, Vec<QueuedInput>>,
     next_queued: u64,
     /// Names this adapter's queued messages apart from those of the one
     /// before it, whose queue went with its process: removing one of those
@@ -659,7 +657,8 @@ impl Acp {
             next_permission: 0,
             usage: chat::Usage::default(),
             queued: Vec::new(),
-            queued_turn: None,
+            queued_turn_reserved: false,
+            staged_queue: BTreeMap::new(),
             next_queued: 0,
             queue_tag: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
         }
@@ -1312,7 +1311,7 @@ impl Acp {
         Ok(step)
     }
 
-    fn begin_turn(&mut self, blocks: Vec<Value>, items: Vec<Item>, step: &mut Step) {
+    fn begin_turn(&mut self, blocks: Vec<Value>, items: Vec<Item>, step: &mut Step) -> u64 {
         let params = json!({"sessionId": self.session_id(), "prompt": blocks});
         let (id, frame) = self.request("session/prompt", params, Pending::Prompt);
         step.writes.push(frame);
@@ -1337,6 +1336,7 @@ impl Acp {
         step.events.extend(items.into_iter().map(Event::Item));
         TurnBoundary::Started.publish(&mut step.events);
         step.events.push(self.activity.status("Working"));
+        id
     }
 
     fn confirm_turn_start(activity: &mut ParentActivity, events: &mut Vec<Event>) {
@@ -1667,7 +1667,7 @@ impl Acp {
         let follows = !queue_blocked && kind != Kind::Cancelled && !self.queued.is_empty();
         if follows {
             self.activity.set_reserved(true);
-            self.queued_turn = Some(QueuedTurn::AfterSettlement);
+            self.queued_turn_reserved = true;
         } else {
             step.events
                 .push(self.activity.status(if kind == Kind::Cancelled {
@@ -2748,12 +2748,12 @@ impl Adapter for Acp {
     }
 
     fn queued_turn_pending(&self) -> bool {
-        matches!(self.queued_turn, Some(QueuedTurn::AfterSettlement))
+        self.queued_turn_reserved
     }
 
     fn defer_queued_turn(&mut self) {
         debug_assert!(self.queued_turn_pending());
-        self.queued_turn = None;
+        self.queued_turn_reserved = false;
         self.activity.set_reserved(false);
     }
 
@@ -2770,28 +2770,25 @@ impl Adapter for Acp {
             items.extend(queued.items);
             staged.push(queued.input);
         }
-        self.queued_turn = Some(QueuedTurn::Staging(staged));
+        self.queued_turn_reserved = false;
 
         let mut step = Step::default();
         self.queue_changed(&mut step);
-        self.begin_turn(blocks, items, &mut step);
+        let request = self.begin_turn(blocks, items, &mut step);
+        self.staged_queue.insert(request, staged);
         self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, &mut step);
         Ok(step)
     }
 
-    fn queued_turn_written(&mut self) {
-        debug_assert!(matches!(self.queued_turn, Some(QueuedTurn::Staging(_))));
-        self.queued_turn = None;
+    fn queued_turn_written(&mut self, request: u64) {
+        self.staged_queue.remove(&request);
     }
 
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
-        let staged = match &self.queued_turn {
-            Some(QueuedTurn::Staging(inputs)) => inputs.as_slice(),
-            _ => &[],
-        };
         Some(
-            staged
-                .iter()
+            self.staged_queue
+                .values()
+                .flatten()
                 .chain(self.queued.iter().map(|queued| &queued.input))
                 .map(QueuedInput::recovery)
                 .collect(),

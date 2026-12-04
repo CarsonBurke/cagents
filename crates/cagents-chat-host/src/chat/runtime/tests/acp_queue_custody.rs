@@ -54,7 +54,7 @@ fn a_second_acp_item_failure_keeps_both_drafts_out_of_the_transcript() {
 }
 
 #[test]
-fn a_broken_acp_stdin_keeps_exact_drafts_after_their_projection_commits() {
+fn a_broken_acp_stdin_returns_exact_drafts_and_retracts_their_rows() {
     assert_successor(Successor::BrokenStdin {
         after_prefix: false,
     });
@@ -62,7 +62,7 @@ fn a_broken_acp_stdin_keeps_exact_drafts_after_their_projection_commits() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_partial_acp_prompt_write_keeps_exact_drafts() {
+fn a_partial_acp_prompt_write_returns_exact_drafts_and_retracts_their_rows() {
     assert_successor(Successor::BrokenStdin { after_prefix: true });
 }
 
@@ -287,9 +287,10 @@ fn assert_successor(successor: Successor) {
     };
     handle.close().unwrap();
     assert!(handle.is_completed());
-    if matches!(successor, Successor::SecondItem) {
+    let broken_stdin = matches!(successor, Successor::BrokenStdin { .. });
+    if broken_stdin || matches!(successor, Successor::SecondItem) {
         let db = rusqlite::Connection::open_with_flags(
-            transcript_db,
+            &transcript_db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )
         .unwrap();
@@ -317,7 +318,7 @@ fn assert_successor(successor: Successor) {
             "expected the successor projection to fail with {reason:?}, got {failure:?}",
         );
     }
-    if matches!(successor, Successor::BrokenStdin { .. }) {
+    if broken_stdin {
         let failure = handle.failure();
         // Exit readiness can arrive before the poll pass sees the broken pipe.
         assert!(
@@ -357,13 +358,8 @@ fn assert_successor(successor: Successor) {
         })
         .collect();
     let recovered = handle.exited_recovery_queue().unwrap();
-    let projected = accepted || matches!(successor, Successor::BrokenStdin { .. });
+    let projected = accepted || broken_stdin;
     if projected {
-        let [original, reply, first, second] = transcript.as_slice() else {
-            panic!("expected four transcript items, got {}", transcript.len());
-        };
-        assert_eq!([*original, *reply, *second], [PROMPT, REPLY, SECOND_DRAFT]);
-        assert!(first.starts_with(&expected[0].text));
         assert!(final_snapshot.queued_messages.is_empty());
         assert_eq!(final_snapshot.turn_generation, turn_generation + 1);
         let mut observed = false;
@@ -379,6 +375,11 @@ fn assert_successor(successor: Successor) {
         assert!(observed, "a reader should observe the successor projection");
     }
     if accepted {
+        let [original, reply, first, second] = transcript.as_slice() else {
+            panic!("expected four transcript items, got {}", transcript.len());
+        };
+        assert_eq!([*original, *reply, *second], [PROMPT, REPLY, SECOND_DRAFT]);
+        assert!(first.starts_with(&expected[0].text));
         assert!(final_snapshot.ready && !final_snapshot.exited);
         assert!(handle.failure().is_none());
         assert_eq!(prompts.len(), 2);
@@ -398,12 +399,12 @@ fn assert_successor(successor: Successor) {
             recovered.as_ref() == expected.as_slice(),
             "exact queued input must be recoverable"
         );
+        assert!(
+            transcript == [PROMPT, REPLY],
+            "only the first prompt was sent, but the transcript contains {} text items",
+            transcript.len()
+        );
         if !projected {
-            assert!(
-                transcript == [PROMPT, REPLY],
-                "only the first prompt was sent, but the transcript contains {} text items",
-                transcript.len()
-            );
             assert_eq!(final_snapshot.turn_generation, turn_generation);
             assert_eq!(final_snapshot.queued_messages, snapshot.queued_messages);
         }

@@ -1596,7 +1596,7 @@ fn a_message_queued_during_a_turn_waits_in_the_adapter() {
 fn stage_queued_turn(acp: &mut Acp) -> Step {
     assert!(acp.queued_turn_pending());
     let step = acp.prepare_queued_turn().unwrap();
-    acp.queued_turn_written();
+    acp.queued_turn_written(step.writes[0]["id"].as_u64().unwrap());
     step
 }
 
@@ -1664,7 +1664,7 @@ fn recovery_keeps_full_held_input_until_the_adapter_delivers_it() {
             .find(|frame| frame["method"] == "session/prompt")
             .unwrap();
         assert_eq!(prompt_texts(next), [text.as_str()]);
-        acp.queued_turn_written();
+        acp.queued_turn_written(next["id"].as_u64().unwrap());
         // A removal racing behind staging cannot make the same input
         // recoverable again.
         let removal = acp
@@ -1680,6 +1680,42 @@ fn recovery_keeps_full_held_input_until_the_adapter_delivers_it() {
         );
         assert_eq!(acp.recovery_queue(), Some(Vec::new()));
     }
+}
+
+#[test]
+fn an_early_reply_cannot_transfer_a_later_queued_prompts_custody() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let current = prompt(&mut acp, "working");
+    acp.command(send("first draft", PromptMode::Queue)).unwrap();
+    acp.receive(reply(&current, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let first = acp.prepare_queued_turn().unwrap();
+    let first = &first.writes[0];
+    let first_id = first["id"].as_u64().unwrap();
+
+    acp.command(send("second draft", PromptMode::Queue))
+        .unwrap();
+    let early = acp
+        .receive(reply(first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert_eq!(finished(&early), Some(Kind::Succeeded));
+    assert!(acp.queued_turn_pending());
+    let second = acp.prepare_queued_turn().unwrap();
+    let second_id = second.writes[0]["id"].as_u64().unwrap();
+    let receipt = acp.recovery_queue().unwrap();
+    assert_eq!(
+        receipt
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["first draft", "second draft"]
+    );
+
+    acp.queued_turn_written(first_id);
+    assert_eq!(acp.recovery_queue().as_deref(), Some(&receipt[1..]));
+    acp.queued_turn_written(second_id);
+    assert_eq!(acp.recovery_queue(), Some(Vec::new()));
 }
 
 #[test]
