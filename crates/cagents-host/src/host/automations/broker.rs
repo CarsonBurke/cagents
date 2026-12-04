@@ -531,7 +531,7 @@ impl Handle {
                     // Storage failures are reported only when the bounded
                     // local retry is due, never once per ordinary tick.
                     tracing::warn!(%error, "automation attention is awaiting durable acknowledgement");
-                    Some(attention.retry_remaining())
+                    Some(attention.retry_remaining(Instant::now()))
                 }
             }
         }
@@ -1283,7 +1283,7 @@ enum AttentionProgress {
 }
 
 impl AttentionTransfer {
-    fn defer_retry(&mut self) -> Duration {
+    fn defer_retry(&mut self, now: Instant) -> Duration {
         self.retry_delay = if self.retry_delay.is_zero() {
             Duration::from_secs(1)
         } else {
@@ -1291,13 +1291,13 @@ impl AttentionTransfer {
                 .saturating_mul(2)
                 .min(Duration::from_secs(30))
         };
-        self.retry_at = Some(Instant::now() + self.retry_delay);
+        self.retry_at = Some(now + self.retry_delay);
         self.retry_delay
     }
 
-    fn retry_remaining(&self) -> Duration {
+    fn retry_remaining(&self, now: Instant) -> Duration {
         self.retry_at
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .map(|deadline| deadline.saturating_duration_since(now))
             .unwrap_or(Duration::from_secs(1))
     }
 
@@ -1309,14 +1309,20 @@ impl AttentionTransfer {
         registry: &agent_execution::SharedRegistry,
         notifications: Option<&crate::host::notifications::Handle>,
     ) -> Result<Option<Duration>, String> {
-        if self
-            .retry_at
-            .is_some_and(|deadline| deadline > Instant::now())
-        {
+        self.pump_with_clock(registry, notifications, Instant::now)
+    }
+
+    fn pump_with_clock(
+        &mut self,
+        registry: &agent_execution::SharedRegistry,
+        notifications: Option<&crate::host::notifications::Handle>,
+        now: impl Fn() -> Instant,
+    ) -> Result<Option<Duration>, String> {
+        if self.retry_at.is_some_and(|deadline| deadline > now()) {
             // A send/storage cooldown never stops observing original receipt
             // completion. Defer database retries, not ownership bookkeeping.
             self.poll_receipts(registry, false)?;
-            let delay = self.retry_remaining();
+            let delay = self.retry_remaining(now());
             return Ok(Some(
                 if self
                     .in_flight
@@ -1331,7 +1337,7 @@ impl AttentionTransfer {
         }
         self.retry_at = None;
         match self.pump_ready(registry, notifications) {
-            Ok(AttentionProgress::Retry) => Ok(Some(self.defer_retry())),
+            Ok(AttentionProgress::Retry) => Ok(Some(self.defer_retry(now()))),
             Ok(AttentionProgress::Idle) => {
                 self.retry_delay = Duration::ZERO;
                 Ok(None)
@@ -1340,7 +1346,7 @@ impl AttentionTransfer {
             // Preserve prior failures until the durable handoff is idle.
             Ok(AttentionProgress::Waiting) => Ok(Some(Duration::from_millis(250))),
             Err(error) => {
-                self.defer_retry();
+                self.defer_retry(now());
                 Err(error)
             }
         }
