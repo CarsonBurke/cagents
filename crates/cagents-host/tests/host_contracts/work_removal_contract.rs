@@ -12,57 +12,76 @@ use std::{
 };
 
 #[test]
-fn work_rm_previews_an_empty_linked_checkout() {
+fn work_rm_with_an_empty_linked_checkout() {
     let fixture_environment = PrivateEnvironment {
         adopted_path: true,
         ..DEFAULT_CLI_ENVIRONMENT
     };
+    let timeout = Duration::from_secs(90);
     let mut fixture = PrivateHostFixture::new_unstarted(Options {
         daemon_environment: fixture_environment,
         cli_environment: DEFAULT_CLI_ENVIRONMENT,
-        readiness_timeout: Duration::from_secs(10),
-        command_timeout: Duration::from_secs(20),
+        readiness_timeout: Duration::from_secs(30),
+        command_timeout: timeout,
         close_timeout: Duration::from_secs(20),
     });
     fixture.init_project("main", true);
     let project = fixture.root.path().join("project");
     let checkout = project.join(".worktrees/empty");
-    let create_checkout = fixture_environment
+    let git = fixture_environment
         .spec(fixture.root.path(), Path::new("/usr/bin/git"))
         .cwd(&project)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "worktree",
-            "add",
-            "--quiet",
-            "-b",
-            "empty",
-            ".worktrees/empty",
-        ]);
-    let created = capture(create_checkout, Instant::now() + Duration::from_secs(20)).unwrap();
-    assert!(created.status.success(), "{created:?}");
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let run_git = |args: &[&str]| {
+        let output = capture(
+            git.clone().args(args.iter().copied()),
+            Instant::now() + timeout,
+        )
+        .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        output.stdout
+    };
+    run_git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "empty",
+        ".worktrees/empty",
+    ]);
 
     fixture.start_daemon();
-    fixture.cli(&["project", "open", project.to_str().unwrap()]);
-    let preview = fixture.cli(&[
-        "work",
-        "rm",
-        "empty",
-        "--project",
-        project.to_str().unwrap(),
-        "--dry-run",
-    ]);
+    let project_arg = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project_arg]);
+    let preview = fixture.cli(&["work", "rm", "empty", "--project", project_arg, "--dry-run"]);
     let plan: RemovalPlan = serde_json::from_value(preview["plan"].clone()).unwrap();
     assert_eq!(plan.inspection.path, checkout);
     assert_eq!(plan.inspection.verdict, Verdict::Landed);
-    assert!(
-        plan.inspection
-            .token
-            .as_deref()
-            .is_some_and(|token| !token.is_empty())
-    );
+    let token = plan.inspection.token.as_deref().expect("preview token");
+    assert!(!token.is_empty());
     assert!(plan.permits(Keep::Nothing, false).is_ok());
     assert!(preview["removed"].is_null());
     assert!(checkout.join(".git").is_file());
+
+    // Confirmed removal requires the live worktree process census on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        let result = fixture.cli(&[
+            "work",
+            "rm",
+            "empty",
+            "--project",
+            project_arg,
+            "--yes",
+            "--token",
+            token,
+        ]);
+        assert_eq!(result["removed"]["path"], checkout.to_str().unwrap());
+        assert!(!checkout.try_exists().unwrap());
+
+        let branch_head = run_git(&["rev-parse", "--verify", "refs/heads/empty"]);
+        let branch_head = std::str::from_utf8(&branch_head).unwrap().trim_end();
+        assert_eq!(plan.inspection.head.as_deref(), Some(branch_head));
+    }
 }
