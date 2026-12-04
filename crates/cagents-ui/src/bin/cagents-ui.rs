@@ -138,8 +138,12 @@ pub(crate) fn main_with_before_start(
 
     #[cfg(feature = "integrated-browser")]
     let _browser_cleanup = cagents_ui::browser::ProcessShutdown;
+    let send_diagnostics = cagents::diagnostics::start_chat_send_writer()
+        .inspect_err(|_| eprintln!("{PRODUCT}: chat send diagnostics are unavailable"))
+        .ok();
     let caller_reports_startup_failure = options.caller_reports_startup_failure;
     let result = run(options, false);
+    drop(send_diagnostics);
     // Whatever ended startup explains itself from here; the wait is over.
     cagents::instance::dismiss_startup_wait_notice();
     match &result {

@@ -22,6 +22,10 @@ use uuid::Uuid;
 mod daemon_trace;
 #[cfg(feature = "host")]
 pub use daemon_trace::install as install_daemon_tracing;
+mod chat_send;
+pub use chat_send::ChatSendRefusal;
+#[cfg(feature = "ui")]
+pub use chat_send::start_writer as start_chat_send_writer;
 
 pub const SCHEMA_VERSION: u16 = 1;
 const GENERATIONS: usize = 5;
@@ -329,6 +333,11 @@ pub enum Event {
         /// The pane, project or worktree, when the write concerns one.
         id: Option<Uuid>,
         check: Check,
+    },
+    ChatSendRefused {
+        card: crate::model::CardId,
+        generation: u64,
+        reason: ChatSendRefusal,
     },
     ProtocolMismatch,
     EventsSkipped {
@@ -971,6 +980,8 @@ pub struct Report {
     pub cli_protocol: u16,
     pub path: PathBuf,
     pub products: Vec<ProductReport>,
+    /// Separate from lifecycle evidence, which must survive chat retry bursts.
+    pub chat_send_records: Option<Vec<Record>>,
     pub transcript_caches: Option<crate::transcript_cache::Usage>,
     pub holders_readable: bool,
     pub holders: Vec<HolderReport>,
@@ -1055,6 +1066,23 @@ impl Report {
                     refusals.len() - REPORTED_REFUSALS
                 ));
             }
+        }
+        match &self.chat_send_records {
+            Some(records) => {
+                if let Some(record) = records
+                    .iter()
+                    .rev()
+                    .find(|record| matches!(record.event, Event::ChatSendRefused { .. }))
+                {
+                    lines.push(format!(
+                        "cagents-ui: {}, {}, window process {}",
+                        event_label(&record.event),
+                        relative_time(record.at_unix_ms, now),
+                        record.pid
+                    ));
+                }
+            }
+            None => lines.push("Chat send diagnostics unavailable".into()),
         }
         lines.push(if self.holders_readable {
             format!("Live holder observations: {}", self.holders.len())
@@ -1222,6 +1250,16 @@ fn event_label(value: &Event) -> String {
             Some(id) => format!("storage refused {} {id}: {}", write.label(), check.as_str()),
             None => format!("storage refused {}: {}", write.label(), check.as_str()),
         },
+        Event::ChatSendRefused {
+            card,
+            generation,
+            reason,
+        } => {
+            format!(
+                "chat send refused for pane {card}, generation {generation} ({})",
+                reason.label()
+            )
+        }
         Event::ProtocolMismatch => "protocol mismatch".into(),
         Event::EventsSkipped { count } => format!("{count} skipped events"),
     }
@@ -1262,12 +1300,18 @@ fn inspect_at(path: PathBuf) -> io::Result<Report> {
             None => ProductReport::from_records(product, readable, Vec::new()),
         })
         .collect();
+    let chat_send_records = match directory(&path.join(chat_send::DIRECTORY), false) {
+        Ok(dir) => read_product(&dir, Product::Ui).ok(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
+    };
     Ok(Report {
         schema_version: SCHEMA_VERSION,
         cli_version: crate::version(),
         cli_protocol: crate::terminal::ipc::PROTOCOL_VERSION,
         path,
         products,
+        chat_send_records,
         transcript_caches: None,
         holders_readable: true,
         holders: Vec::new(),
@@ -2016,6 +2060,43 @@ mod tests {
             }
             assert_eq!(std::fs::read(current).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn a_chat_send_refusal_is_retained_and_reported_without_changing_health() {
+        let (_root, path) = fixture();
+        let card = crate::model::CardId::new();
+        let mut recorder = Recorder::open(&path, Product::Ui).unwrap();
+        recorder.append(Event::Startup).unwrap();
+        recorder.append(Event::Exit { success: true }).unwrap();
+        let mut chat_sends = Recorder::open(&path.join(chat_send::DIRECTORY), Product::Ui).unwrap();
+        chat_sends
+            .append(Event::ChatSendRefused {
+                card,
+                generation: 4,
+                reason: ChatSendRefusal::FileChooserOpen,
+            })
+            .unwrap();
+
+        let report = inspect_at(path).unwrap();
+        let ui = &report.products[0];
+        assert_eq!(
+            ui.last_observed.as_ref().unwrap().clean_shutdown,
+            Some(true)
+        );
+        assert_eq!(ui.records.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&report.chat_send_records.as_ref().unwrap()[0].event).unwrap(),
+            serde_json::json!({
+                "kind": "chat_send_refused",
+                "card": card,
+                "generation": 4,
+                "reason": "file_chooser_open"
+            })
+        );
+        assert!(report.human().contains(&format!(
+            "chat send refused for pane {card}, generation 4 (file chooser open)"
+        )));
     }
 
     #[test]

@@ -11692,13 +11692,62 @@ fn queue_replaces_steer_during_the_same_pending_paste() {
     assert_eq!(chat_runtime(&app, card).followups.len(), 1);
 }
 
+pub(super) fn assert_send_refusal(
+    target: Target,
+    reason: SendRefusal,
+    draft: &str,
+    attempt: impl FnOnce(),
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("send.log");
+    let log = std::fs::File::create(&path).unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || log.try_clone().unwrap())
+        .finish();
+    crate::test_tracing::with_thread_subscriber(subscriber, attempt);
+    let log = std::fs::read_to_string(path).unwrap();
+    let refusals: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("cagents::chat::send:"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{log}");
+    let refusal = refusals[0];
+    assert!(refusal.contains(&format!("reason={reason:?}")), "{refusal}");
+    assert!(
+        refusal.contains(&format!("card={}", target.card)),
+        "{refusal}"
+    );
+    assert!(
+        refusal.contains(&format!("generation={}", target.generation)),
+        "{refusal}"
+    );
+    assert!(!refusal.contains(draft), "{refusal}");
+}
+
 #[test]
 fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
     let _admission = attachment_draft::test_admission();
     let (mut app, card, target) = live_app(Some("thread"));
     write(&mut app, card, "wait until the paste arrives");
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    let paste = app.chat_runtime_mut(target).unwrap().begin_text_paste();
+    drop(app.update(Message::ChatUi(Action::Paste(target))));
+    let clipboard = attachment_inserts::Work::from_pending(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .pending_clipboard()
+            .unwrap(),
+    );
+    drop(app.update(Message::ChatUi(Action::PastedImage(clipboard, None))));
+    let paste = attachment_inserts::Work::from_pending(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .pending_text()
+            .unwrap(),
+    );
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     assert!(
         chat_runtime(&app, card)
@@ -11712,10 +11761,17 @@ fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
         snapshot.turn_generation += 1;
     });
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
-    drop(app.update(Message::ChatUi(Action::PastedText(
-        paste,
-        Some(" until it does".into()),
-    ))));
+    assert_send_refusal(
+        target,
+        SendRefusal::TurnChanged,
+        "wait until the paste arrives",
+        || {
+            drop(app.update(Message::ChatUi(Action::PastedText(
+                paste,
+                Some(" until it does".into()),
+            ))));
+        },
+    );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.turn_under_way());
     assert!(runtime.commands.is_idle());
@@ -11730,6 +11786,55 @@ fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+}
+
+#[test]
+fn idle_send_after_a_turn_starts_explains_why_it_cannot_send() {
+    let draft = "Keep this message for later";
+    for (steer, queue, stopping, guidance) in [
+        (
+            true,
+            true,
+            false,
+            "Steer your message into it or queue it for the next turn.",
+        ),
+        (
+            false,
+            false,
+            false,
+            "Queue your message for the next turn or send it when this one finishes.",
+        ),
+        (
+            true,
+            false,
+            true,
+            "Queue your message for the next turn or send it when this one finishes.",
+        ),
+    ] {
+        let (mut app, card, target) = live_app(Some("thread"));
+        write(&mut app, card, draft);
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        republish(&handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.steer = steer;
+            snapshot.capabilities.queue = queue;
+            if stopping {
+                snapshot.detail = chat::TURN_STOPPING.into();
+            }
+        });
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        assert_send_refusal(target, SendRefusal::ModeUnavailable, draft, || {
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        });
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim_end(), draft);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.followups.is_empty());
+        assert_eq!(
+            runtime.composer_note().unwrap(),
+            format!("A turn is under way. {guidance}"),
+        );
+    }
 }
 
 #[test]
@@ -21420,6 +21525,28 @@ fn a_first_message_waits_for_its_provider_to_be_ready() {
         !handle.is_visible_for_test(),
         "once sent, the hidden card goes quiet again"
     );
+}
+
+#[test]
+fn draft_account_selection_keeps_an_already_queued_first_message() {
+    let (mut app, card, target) = starting_app();
+    let handle = fixture_handle(&app, card, None);
+    handle.replace_snapshot_for_test(Snapshot::default());
+    answer_start(&mut app, target, Ok(handle));
+    let runtime = chat_runtime(&app, card);
+    let target = runtime.target;
+    let account = Account::managed(
+        runtime.session.launch.provider,
+        uuid::Uuid::new_v4(),
+        runtime.session.launch.recipe.working_directory.clone(),
+    );
+    let (reason, note) = app
+        .select_chat_draft_account(target, &account, true)
+        .err()
+        .expect("an already queued message prevents an account change");
+    assert_eq!(reason, SendRefusal::FirstMessagePending);
+    assert_eq!(note, FIRST_MESSAGE_PENDING);
+    assert!(chat_runtime(&app, card).queued.is_some());
 }
 
 /// A ready provider's refusal of the first message is its answer, and

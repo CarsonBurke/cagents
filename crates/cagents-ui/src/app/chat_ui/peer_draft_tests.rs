@@ -1,6 +1,7 @@
 //! A window already showing a shared draft when another window sends its first
 //! message has to end up attached to that conversation, not left on a draft
 //! that offers to start it again.
+use super::tests::assert_send_refusal;
 use super::*;
 use crate::app::shared_views::PANE_KEPT;
 use crate::app::workspace_model_sync::{ModelUpdate, test_server};
@@ -2183,27 +2184,219 @@ fn sending_a_draft_another_window_started_attaches_it_with_its_message() {
 
 #[test]
 fn sending_a_draft_whose_pane_moves_says_so() {
+    let _admission = attachment_draft::test_admission();
     let mut peer = peer();
     write(&mut peer.app, peer.card, "first prompt");
+    let target = draft_runtime(&peer.app, peer.card).target;
+    let runtime = peer.app.chat_runtime_mut(target).unwrap();
+    runtime
+        .composer
+        .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+    let paste = runtime.begin_text_paste();
     peer.app.mark_pane_moving(peer.card);
 
-    drop(send(&mut peer));
+    assert_send_refusal(target, SendRefusal::PaneMoving, "first prompt", || {
+        drop(send(&mut peer));
+    });
 
     kept(&peer, "first prompt");
+    let runtime = draft_runtime(&peer.app, peer.card);
+    assert_eq!(runtime.composer_note(), Some(PANE_MOVING));
+    assert!(!runtime.attachment_inserts.admission.has_pending_send());
+
+    drop(peer.app.update(Message::ChatUi(Action::PastedText(
+        paste,
+        Some(" with pasted text".into()),
+    ))));
+    let runtime = draft_runtime(&peer.app, peer.card);
+    assert_eq!(
+        runtime.composer.text().trim_end(),
+        "first prompt with pasted text"
+    );
+    assert!(!peer.app.chat_start_pending(peer.card));
 }
 
 #[test]
 fn sending_a_draft_under_its_file_chooser_says_so() {
+    let _admission = attachment_draft::test_admission();
     let mut peer = peer();
     write(&mut peer.app, peer.card, "first prompt");
-    let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
-        unreachable!()
-    };
-    let _chooser = runtime.begin_attachment_choice().unwrap();
+    let target = draft_runtime(&peer.app, peer.card).target;
+    drop(peer.app.update(Message::ChatUi(Action::Attach(target))));
+    let choice = attachment_inserts::Work::from_pending(
+        draft_runtime(&peer.app, peer.card)
+            .attachment_inserts
+            .admission
+            .pending_chooser()
+            .expect("Attach opened the chooser"),
+    );
 
-    drop(send(&mut peer));
-
+    assert_send_refusal(target, SendRefusal::FileChooserOpen, "first prompt", || {
+        send_through_window(&mut peer);
+    });
     kept(&peer, "first prompt");
+    let runtime = draft_runtime(&peer.app, peer.card);
+    assert_eq!(runtime.composer_note(), Some(CHOOSING_REFUSAL));
+    assert!(!runtime.attachment_inserts.admission.has_pending_send());
+
+    drop(
+        peer.app
+            .update(Message::ChatUi(Action::Attached(choice, Ok(None)))),
+    );
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn a_send_from_a_replaced_composer_reports_where_it_stopped() {
+    for control in [false, true] {
+        let mut peer = peer();
+        write(&mut peer.app, peer.card, "Keep the current draft");
+        peer.app.card_state_mut(peer.card).unwrap().title = "Project chat".into();
+        peer.app.notices.clear();
+        let current = draft_runtime(&peer.app, peer.card).target;
+        let stale = Target {
+            generation: current.generation.wrapping_sub(1),
+            ..current
+        };
+        assert_send_refusal(
+            stale,
+            SendRefusal::StaleComposer,
+            "Keep the current draft",
+            || {
+                let action = if control {
+                    Action::SubmitControl(stale, PromptMode::Send)
+                } else {
+                    Action::Submit(stale, PromptMode::Send)
+                };
+                drop(peer.app.update(Message::ChatUi(action)));
+            },
+        );
+
+        let runtime = draft_runtime(&peer.app, peer.card);
+        assert_eq!(runtime.composer.text().trim_end(), "Keep the current draft");
+        assert!(runtime.composer_note().is_none());
+        assert!(!peer.app.chat_start_pending(peer.card));
+        let mut notices = peer.app.notices.recent();
+        let notice = notices.next().expect("the stale Send is reported");
+        assert_eq!(
+            notice.notice.message,
+            "Couldn’t send from “Project chat”. The composer has changed. Check your draft and try again."
+        );
+        assert_eq!(notice.repeats, 1);
+        assert!(notices.next().is_none());
+    }
+}
+
+#[test]
+fn sending_from_a_missing_card_has_its_own_refusal() {
+    let mut peer = peer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    assert_send_refusal(
+        target,
+        SendRefusal::CardStateMissing,
+        "unrelated draft",
+        || {
+            drop(
+                peer.app
+                    .update(Message::ChatUi(Action::Submit(target, PromptMode::Send))),
+            );
+        },
+    );
+    assert_eq!(
+        peer.app.notices.recent().next().unwrap().notice.message,
+        "Couldn’t send from another pane. The chat pane is unavailable."
+    );
+}
+
+#[test]
+fn a_parked_drafts_send_refusal_stays_with_its_composer() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "Keep the parked draft");
+    let Some(CardRuntime::Chat(runtime)) = peer.app.cards.remove(&peer.card) else {
+        panic!("expected the chat runtime to park");
+    };
+    let target = runtime.target;
+    peer.app.chat_ui.parked.insert(peer.card, runtime);
+    assert_send_refusal(
+        target,
+        SendRefusal::StaleComposer,
+        "Keep the parked draft",
+        || {
+            drop(
+                peer.app
+                    .handle_chat_ui(Action::Submit(target, PromptMode::Send)),
+            );
+        },
+    );
+    let parked = &peer.app.chat_ui.parked[&peer.card];
+    assert_eq!(parked.composer.text().trim_end(), "Keep the parked draft");
+    assert_eq!(parked.composer_note(), Some(STALE_COMPOSER));
+    assert!(peer.app.status.is_none());
+}
+
+#[test]
+fn starting_a_draft_while_the_workspace_reopens_is_reported() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "Keep the draft during reopening");
+    let target = draft_runtime(&peer.app, peer.card).target;
+    peer.app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    assert_send_refusal(
+        target,
+        SendRefusal::WorkspaceReopening,
+        "Keep the draft during reopening",
+        || {
+            drop(peer.app.start_chat_draft(target));
+        },
+    );
+    kept(&peer, "Keep the draft during reopening");
+    assert_eq!(
+        draft_runtime(&peer.app, peer.card).composer_note(),
+        Some(WORKSPACE_REFUSAL),
+    );
+}
+
+#[test]
+fn draft_account_selection_distinguishes_a_pending_start_and_a_provider_mismatch() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "Keep the draft while routing");
+    let target = draft_runtime(&peer.app, peer.card).target;
+    let account = Account::managed(
+        Provider::Codex,
+        uuid::Uuid::new_v4(),
+        peer._directory.path().into(),
+    );
+    let cases = [
+        (false, SendRefusal::AccountProviderMismatch),
+        (true, SendRefusal::Starting),
+    ];
+    for (starting, expected) in cases {
+        if starting {
+            peer.app
+                .chat_ui
+                .phases
+                .insert(peer.card, Phase::SavingDraft { target });
+        }
+        let (reason, note) = peer
+            .app
+            .select_chat_draft_account(target, &account, true)
+            .err()
+            .expect("the account change is refused");
+        assert_eq!(reason, expected);
+        assert_send_refusal(target, expected, "Keep the draft while routing", || {
+            drop(peer.app.decline_send(target, reason, &note));
+        });
+        let runtime = draft_runtime(&peer.app, peer.card);
+        assert_eq!(runtime.composer_note(), Some(note.as_str()));
+        assert_eq!(
+            runtime.composer.text().trim_end(),
+            "Keep the draft while routing"
+        );
+    }
 }
 
 #[test]
@@ -2263,7 +2456,10 @@ fn a_send_while_an_update_is_prepared_says_so() {
     write(&mut peer.app, peer.card, "first prompt");
     peer.app.update_prepared = true;
 
-    send_through_window(&mut peer);
+    let target = draft_runtime(&peer.app, peer.card).target;
+    assert_send_refusal(target, SendRefusal::UpdatePrepared, "first prompt", || {
+        send_through_window(&mut peer);
+    });
 
     kept(&peer, "first prompt");
 }
@@ -2314,7 +2510,10 @@ fn a_send_under_a_dialog_says_so() {
     peer.app.settings_reset_confirm = true;
     assert!(peer.app.modal_is_open());
 
-    send_through_window(&mut peer);
+    let target = draft_runtime(&peer.app, peer.card).target;
+    assert_send_refusal(target, SendRefusal::DialogOpen, "first prompt", || {
+        send_through_window(&mut peer);
+    });
 
     kept(&peer, "first prompt");
 }

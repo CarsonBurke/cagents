@@ -2105,10 +2105,19 @@ impl Cagents {
         &self,
         card: CardId,
         runtime: &Runtime,
-    ) -> Option<String> {
+    ) -> Option<(SendRefusal, String)> {
         let provider = runtime.session.launch.provider.label();
         let phase = self.chat_ui.phases.get(&card);
-        Some(match self.chat_pane_transition(card) {
+        let transition = self.chat_pane_transition(card);
+        let reason = match transition {
+            ViewTransition::WaitingForWorkspace => SendRefusal::WaitingForWorkspace,
+            ViewTransition::FirstStart | ViewTransition::Resuming | ViewTransition::Connecting => {
+                SendRefusal::Starting
+            }
+            ViewTransition::Closing => SendRefusal::PaneClosing,
+            _ => SendRefusal::ConversationTransition,
+        };
+        let note = match transition {
             ViewTransition::Idle => return None,
             ViewTransition::WaitingForWorkspace => {
                 "This conversation is waiting for the shared workspace. Try sending in a moment; your message is kept."
@@ -2166,7 +2175,8 @@ impl Cagents {
                 "This conversation is being updated. Try sending in a moment; your message is kept."
                     .into()
             }
-        })
+        };
+        Some((reason, note))
     }
 
     /// The branch the conversation works on; its channel and project are
@@ -3983,7 +3993,7 @@ impl Runtime {
             None,
             false,
             false,
-            self.send_refusal(fresh_available),
+            self.send_refusal(fresh_available).map(|(_, note)| note),
             true,
             None,
         )
