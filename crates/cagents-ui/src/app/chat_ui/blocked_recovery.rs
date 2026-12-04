@@ -37,6 +37,12 @@ pub(super) const UNSENDABLE: Unsendable = Unsendable {
     placeholder: "This conversation can't take new messages",
 };
 
+pub(super) struct PendingFreshStart {
+    pub(super) registry: uuid::Uuid,
+    operation: uuid::Uuid,
+    pub(super) draft: chat::Session,
+}
+
 /// Why a refused conversation's composer sends nothing, in its empty field;
 /// Enter and Send say it at the composer too (see `Runtime::send_refusal`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -798,32 +804,42 @@ impl Cagents {
                 .views
                 .iter()
                 .any(|view| view.panes.iter().any(|pane| pane.id == target.card));
-        self.chat_forget(target.card);
-        self.cards.insert(target.card, CardRuntime::Loading);
         if !shared {
+            self.chat_forget(target.card);
+            self.cards.insert(target.card, CardRuntime::Loading);
             self.replace_chat_conversation(target.card, replacement.clone());
             return self.start_chat(target.card, replacement, chat::Intent::Start, None, false);
         }
 
-        // Model edits and chat starts use different connections. The local
-        // snapshot and pending edit don't establish what the daemon shows.
-        self.chat_ui.fresh_starts.insert(
-            target.card,
-            (self.workspace_model.identity, replacement.clone()),
-        );
-        self.replace_chat_conversation(target.card, replacement);
-        self.settle_fresh_chat_starts()
+        // Keep the stopped pane and unsent composer until the daemon accepts
+        // its replacement. The model edit and the start use different connections.
+        if let Some(operation) =
+            self.queue_shared_fresh_chat(target.card, &requested, replacement.clone())
+        {
+            self.chat_ui.fresh_starts.insert(
+                target.card,
+                PendingFreshStart {
+                    registry: self.workspace_model.identity,
+                    operation,
+                    draft: replacement,
+                },
+            );
+        } else {
+            self.status = Some(TransientNotice::warning(
+                "The shared conversation couldn't be replaced. Try starting a new one again.",
+            ));
+        }
+        Task::none()
     }
 
     pub(in crate::app) fn is_pending_fresh_chat_edit(
         &self,
-        change: &crate::workspace_model::views::Change,
+        card: CardId,
+        operation: uuid::Uuid,
     ) -> bool {
-        matches!(change, crate::workspace_model::views::Change::Update { pane, .. }
-        if self.chat_ui.fresh_starts.get(&pane.id).is_some_and(|(registry, draft)| {
-            *registry == self.workspace_model.identity
-                && matches!(&pane.kind, CardKind::Chat(changed) if changed == draft)
-        }))
+        self.chat_ui.fresh_starts.get(&card).is_some_and(|pending| {
+            pending.registry == self.workspace_model.identity && pending.operation == operation
+        })
     }
 
     pub(in crate::app) fn settle_fresh_chat_starts(&mut self) -> Task<Message> {
@@ -831,43 +847,45 @@ impl Cagents {
             return Task::none();
         }
         let mut tasks = Vec::new();
-        for (card, (registry, draft)) in std::mem::take(&mut self.chat_ui.fresh_starts) {
-            if registry != self.workspace_model.identity {
+        for (card, pending) in std::mem::take(&mut self.chat_ui.fresh_starts) {
+            if pending.registry != self.workspace_model.identity {
                 continue;
             }
-            let Some(CardKind::Chat(current)) = self
+            let still_open = self
                 .card_state(card)
-                .filter(|state| state.existence.is_open())
-                .map(|state| &state.kind)
-            else {
-                continue;
-            };
-            let draft_kind = CardKind::Chat(draft.clone());
-            let same_draft = |kind: &CardKind| {
-                crate::workspace_model::views::same_source_kind(&draft_kind, kind)
-            };
-            if !same_draft(&CardKind::Chat(current.clone())) {
-                if matches!(self.cards.get(&card), Some(CardRuntime::Loading)) {
-                    tasks.push(self.attach_shared_chat(card, current.clone()));
-                }
+                .is_some_and(|state| state.existence.is_open()
+                    && matches!(&state.kind, CardKind::Chat(current) if current.id == pending.draft.id));
+            if !still_open {
                 continue;
             }
+            if self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(operation, _, _)| *operation == pending.operation)
+            {
+                self.chat_ui.fresh_starts.insert(card, pending);
+                continue;
+            }
+            let draft_kind = CardKind::Chat(pending.draft.clone());
             let published = self
                 .workspace_model
                 .views
                 .iter()
                 .flat_map(|view| &view.panes)
-                .find(|pane| pane.id == card && same_draft(&pane.kind))
+                .find(|pane| {
+                    pane.id == card
+                        && crate::workspace_model::views::same_source_kind(&draft_kind, &pane.kind)
+                })
                 .and_then(|pane| match &pane.kind {
                     CardKind::Chat(session) => Some(session.clone()),
                     _ => None,
                 });
             if let Some(saved) = published {
+                self.chat_forget(card);
+                self.cards.insert(card, CardRuntime::Loading);
+                self.replace_chat_conversation(card, saved.clone());
                 tasks.push(self.start_chat(card, saved, chat::Intent::Start, None, false));
-            } else if self.shared_views.has_pending_update(card) {
-                self.chat_ui.fresh_starts.insert(card, (registry, draft));
-            } else {
-                tasks.push(self.open_chat_draft(card, draft));
             }
         }
         Task::batch(tasks)

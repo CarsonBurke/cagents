@@ -1940,7 +1940,7 @@ pub(super) struct State {
     /// Starts refused as nonretryable before a runtime exists.
     blocked_starts: HashMap<CardId, blocked_recovery::BlockedStart>,
     /// Fresh starts that need the daemon to acknowledge their shared source edit.
-    fresh_starts: HashMap<CardId, (uuid::Uuid, chat::Session)>,
+    fresh_starts: HashMap<CardId, blocked_recovery::PendingFreshStart>,
     /// A message to resume a conversation's stopped work, held for a card
     /// reopening without a chat runtime until its conversation attaches.
     held_for_start: HashMap<CardId, HeldUpdateResume>,
@@ -13415,6 +13415,7 @@ impl Cagents {
     /// its runtime instead.
     pub(super) fn chat_offers_fresh_conversation(&self, card: CardId) -> bool {
         if self.chat_start_pending(card)
+            || self.chat_ui.fresh_starts.contains_key(&card)
             || self.pane_transfer_pending(card)
             || self
                 .card_state(card)

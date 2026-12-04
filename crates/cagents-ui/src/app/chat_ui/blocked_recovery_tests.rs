@@ -425,25 +425,44 @@ fn shared_fresh_app(
 
 #[test]
 fn shared_fresh_waits_for_the_daemon_to_publish_its_exact_draft() {
-    let (mut app, card, _requests) = shared_fresh_app(true);
-    let (registry, fresh) = app.chat_ui.fresh_starts[&card].clone();
+    use crate::app::workspace_model_sync::ModelUpdate;
+    use crate::workspace_model::delta::{EditReceipt, ViewChanges};
+
+    let (mut app, card, requests) = shared_fresh_app(true);
+    let edit = requests.unwrap().try_recv().unwrap();
+    let pending = &app.chat_ui.fresh_starts[&card];
+    let fresh = pending.draft.clone();
     assert!(fresh.is_unstarted());
     assert!(app.chat_ui.attempt(card).is_none());
-    assert_eq!(registry, app.workspace_model.identity);
-    assert_eq!(app.chat_ui.drafts[&card], "Keep this unsent note.");
+    assert_eq!(pending.registry, app.workspace_model.identity);
+    assert!(!app.chat_offers_fresh_conversation(card));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "Keep this unsent note."
+    );
 
-    let mut different = fresh.clone();
-    different
-        .launch
-        .recipe
-        .environment
-        .insert("OTHER_ACCOUNT".into(), "1".into());
-    app.workspace_model.views[0].panes[0].kind = CardKind::Chat(different);
-    drop(app.settle_fresh_chat_starts());
-    assert!(app.chat_ui.attempt(card).is_none());
+    drop(app.reconcile_shared_views());
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        app.workspace_model.views[0].panes[0].kind
+    );
 
-    app.workspace_model.views[0].panes[0].kind = CardKind::Chat(fresh.clone());
-    drop(app.settle_fresh_chat_starts());
+    let mut published = app.workspace_model.views[0].clone();
+    published.revision += 1;
+    published.panes[0].kind = CardKind::Chat(fresh.clone());
+    drop(app.apply_workspace_model_update(ModelUpdate::Committed {
+        receipt: EditReceipt {
+            identity: app.workspace_model.identity,
+            sequence: 1,
+            effects: Default::default(),
+        },
+        edit,
+        views: ViewChanges {
+            sequence: 1,
+            views: vec![published],
+            ..Default::default()
+        },
+    }));
     let attempt = app.chat_ui.attempt(card).unwrap();
     assert_eq!(attempt.intent, chat::Intent::Start);
     assert_eq!(attempt.session, fresh);
@@ -454,14 +473,25 @@ fn shared_fresh_waits_for_the_daemon_to_publish_its_exact_draft() {
 }
 
 #[test]
-fn a_shared_fresh_with_no_publisher_returns_to_its_draft() {
-    let (app, card, _requests) = shared_fresh_app(false);
+fn a_shared_fresh_with_no_publisher_keeps_the_stopped_pane_retryable() {
+    let (mut app, card, _requests) = shared_fresh_app(false);
     assert!(app.chat_ui.attempt(card).is_none());
     assert!(!app.chat_ui.fresh_starts.contains_key(&card));
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        app.workspace_model.views[0].panes[0].kind
+    );
     assert_eq!(
         chat_runtime(&app, card).composer.text(),
         "Keep this unsent note."
     );
+    assert!(app.chat_offers_fresh_conversation(card));
+    let (publisher, _requests) = crate::app::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    drop(app.handle_chat_ui(Action::StartFresh(card)));
+    let closing = fresh_close_request(&app, card);
+    drop(app.handle_chat_ui(fresh_close_answer(closing, Ok(()))));
+    assert!(app.chat_ui.fresh_starts.contains_key(&card));
 }
 
 #[test]
@@ -490,16 +520,35 @@ fn a_refused_shared_fresh_reports_the_reason_and_keeps_the_composer_text() {
     }));
     assert_eq!(app.status.as_ref().unwrap().message, error);
     assert!(!app.chat_ui.fresh_starts.contains_key(&card));
-    assert!(
-        app.chat_ui
-            .attempt(card)
-            .is_none_or(|attempt| attempt.intent != chat::Intent::Start)
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert!(app.chat_offers_fresh_conversation(card));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "Keep this unsent note."
     );
-    let draft = match &app.cards[&card] {
-        CardRuntime::Chat(runtime) => runtime.composer.text(),
-        _ => app.chat_ui.drafts[&card].clone(),
-    };
-    assert_eq!(draft, "Keep this unsent note.");
+}
+
+#[test]
+fn a_registry_change_releases_a_pending_fresh_without_starting_it() {
+    use crate::app::workspace_model_sync::ModelUpdate;
+
+    let (mut app, card, _requests) = shared_fresh_app(true);
+    let mut model = (*app.workspace_model).clone();
+    model.identity = uuid::Uuid::new_v4();
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model,
+            closed: Vec::new(),
+            proof: None,
+        }),
+    );
+    assert!(!app.chat_ui.fresh_starts.contains_key(&card));
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert!(app.chat_offers_fresh_conversation(card));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "Keep this unsent note."
+    );
 }
 
 #[test]

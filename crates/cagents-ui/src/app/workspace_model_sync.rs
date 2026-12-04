@@ -2051,6 +2051,9 @@ impl Cagents {
         projection = projection.widen(self.settle_observed_run(&mut tasks));
         phase.mark("run_settle");
         self.observed_run = enclosing;
+        if enclosing.is_none() {
+            tasks.push(self.settle_fresh_chat_starts());
+        }
         (Task::batch(tasks), projection)
     }
 
@@ -2119,11 +2122,15 @@ impl Cagents {
         } else {
             Task::batch([task, settled])
         };
-        let fresh = self.settle_fresh_chat_starts();
-        let task = if fresh.units() == 0 {
+        let task = if self.observed_run.is_some() {
             task
         } else {
-            Task::batch([task, fresh])
+            let fresh = self.settle_fresh_chat_starts();
+            if fresh.units() == 0 {
+                task
+            } else {
+                Task::batch([task, fresh])
+            }
         };
         (task, projection.widen(settled_projection))
     }
@@ -2792,7 +2799,7 @@ impl Cagents {
                     let closed =
                         matches!(change, Change::Remove { .. } | Change::RemoveSource { .. })
                             .then(|| change.pane_id());
-                    let fresh = self.is_pending_fresh_chat_edit(change);
+                    let fresh = self.is_pending_fresh_chat_edit(change.pane_id(), operation);
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
                     // The error is the registry's own wording, or a resend's
                     // deadline; the trace keeps it, and the person is told

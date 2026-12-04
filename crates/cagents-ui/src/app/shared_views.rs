@@ -855,6 +855,45 @@ impl State {
 }
 
 impl Cagents {
+    pub(super) fn queue_shared_fresh_chat(
+        &mut self,
+        card: CardId,
+        source: &crate::chat::Session,
+        draft: crate::chat::Session,
+    ) -> Option<uuid::Uuid> {
+        let Some((view, before)) = self.workspace_model.views.iter().find_map(|view| {
+            view.panes
+                .iter()
+                .find(|pane| pane.id == card)
+                .map(|pane| (view, pane))
+        }) else {
+            return None;
+        };
+        if !views::same_source_kind(&before.kind, &CardKind::Chat(source.clone())) {
+            return None;
+        }
+        let change = Change::Update {
+            before: before.clone(),
+            pane: Pane {
+                kind: CardKind::Chat(draft),
+                ..before.clone()
+            },
+        };
+        let operation = uuid::Uuid::new_v4();
+        let scope = view.scope.clone();
+        if !self.publish_model_edit(ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: view.revision,
+            operation,
+            change: change.clone(),
+        }) {
+            self.shared_views.refused(operation);
+            return None;
+        }
+        self.shared_views.pending.push((operation, scope, change));
+        Some(operation)
+    }
+
     pub(super) fn capture_view_update_source(&mut self, edit: &ModelEdit) {
         let ModelEdit::ChangeView {
             scope,
@@ -3139,7 +3178,6 @@ impl Cagents {
                     }
                     _ => None,
                 };
-                let fresh = self.is_pending_fresh_chat_edit(&change);
                 let operation = creation.map_or_else(uuid::Uuid::new_v4, |card| card.as_uuid());
                 self.shared_views
                     .pending
@@ -3168,12 +3206,6 @@ impl Cagents {
                             .retain(|(id, _, _)| *id != operation);
                         self.shared_views.unqueued_creations.insert(card);
                         unqueued.push(card);
-                    }
-                    None if fresh && !queued => {
-                        self.shared_views.refused(operation);
-                        self.status = Some(TransientNotice::warning(
-                            "The shared workspace is unavailable. The conversation didn't start.",
-                        ));
                     }
                     None => {}
                 }
@@ -3391,6 +3423,15 @@ impl Cagents {
         let mut discarded = HashSet::new();
         let mut stale_actor = false;
         let fenced = self.fenced_panes();
+        let fresh_operations: HashSet<_> = self
+            .shared_views
+            .pending
+            .iter()
+            .filter_map(|(operation, _, change)| {
+                self.is_pending_fresh_chat_edit(change.pane_id(), *operation)
+                    .then_some(*operation)
+            })
+            .collect();
         for (operation, scope, change) in &mut self.shared_views.pending {
             let (Change::Update { before, pane }
             | Change::UpdateTerminalSource { before, pane, .. }) = change
@@ -3398,7 +3439,9 @@ impl Cagents {
                 continue;
             };
             let card = pane.id;
-            if !moving.contains(&card) {
+            // Fresh is a checked replacement of this exact shared source.
+            // Let its original receipt settle if the pane moves meanwhile.
+            if !moving.contains(&card) || fresh_operations.contains(operation) {
                 continue;
             }
             if fenced.contains(&card) {
@@ -4210,6 +4253,7 @@ impl Cagents {
         let mut pending_by_scope = HashMap::<Scope, Vec<Change>>::new();
         for (operation, scope, change) in &self.shared_views.pending {
             if !matches!(change, Change::Transfer { .. })
+                && !self.is_pending_fresh_chat_edit(change.pane_id(), *operation)
                 && !refused.contains(operation)
                 && !self
                     .shared_views
