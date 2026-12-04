@@ -326,6 +326,31 @@ impl Omp {
         Ok(step)
     }
 
+    fn settle_execution_capture(
+        &mut self,
+        messages: &Value,
+        step: &mut Step,
+    ) -> Option<&mut Execution> {
+        let execution = self
+            .execution
+            .as_mut()
+            .filter(|execution| execution.observing && !execution.settled)?;
+        if let Some(usage) = run_boundary_usage(&execution.usage_before, messages) {
+            self.usage.input_tokens = usage.input_tokens;
+            self.usage.output_tokens = usage.output_tokens;
+            self.usage.cost_microusd = usage.cost_microusd;
+            step.events.push(Event::Usage(self.usage.clone()));
+        }
+        execution.turn_error = Some(std::mem::take(&mut self.turn_error));
+        execution.settled = true;
+        execution.observing = false;
+        step.events.push(Event::Execution {
+            run: execution.run,
+            event: crate::agent_execution::ProviderEvent::Settled,
+        });
+        Some(execution)
+    }
+
     fn finish_execution(
         &mut self,
         request: &str,
@@ -351,10 +376,18 @@ impl Omp {
             run: execution.run,
             event: ProviderEvent::Finished { outcome },
         });
-        step.events.push(Event::TurnFinished {
-            key: Some(format!("omp-request:{request}")),
-            outcome,
-        });
+        // A receipt can finish a yielded prompt while the conversation is
+        // still in the same parent turn. The terminal boundary settles that turn.
+        if execution.settled && self.activity.has_started_turn() {
+            if execution.turn_error.is_some_and(|error| !error.stale) {
+                self.turn_outcome = Some(outcome);
+            }
+        } else {
+            step.events.push(Event::TurnFinished {
+                key: Some(format!("omp-request:{request}")),
+                outcome,
+            });
+        }
     }
 
     fn request(&mut self, kind: &str) -> Value {
@@ -1775,10 +1808,12 @@ impl Adapter for Omp {
                 step.events.push(self.activity_status());
             }
             "agent_end" if agent_continues(&frame) => {
-                // OMP can yield for maintenance or asynchronous delivery and
-                // resume the same run. Older runtimes omit this field, so only
-                // an explicit false excludes the terminal boundary below.
+                // A model yield fixes the prompt's output even while the
+                // conversation can resume. Maintenance pauses keep capturing.
                 self.activity.continue_turn();
+                if frame["yielded"] == true {
+                    self.settle_execution_capture(&frame["messages"], &mut step);
+                }
                 self.legacy_continuation = frame
                     .get("yielded")
                     .is_none()
@@ -1796,19 +1831,6 @@ impl Adapter for Omp {
                     self.turn_error
                         .report(crate::notifications::Kind::Failed, None, &mut step);
                 }
-                if finished
-                    && let Some(execution) = self
-                        .execution
-                        .as_ref()
-                        .filter(|execution| !execution.settled)
-                    && let Some(usage) =
-                        terminal_run_usage(&execution.usage_before, &frame["messages"])
-                {
-                    self.usage.input_tokens = usage.input_tokens;
-                    self.usage.output_tokens = usage.output_tokens;
-                    self.usage.cost_microusd = usage.cost_microusd;
-                    step.events.push(Event::Usage(self.usage.clone()));
-                }
                 if finished {
                     step.events.push(Event::TurnSettled);
                 }
@@ -1819,23 +1841,12 @@ impl Adapter for Omp {
                     step.events.push(Event::TurnFinished { key: None, outcome });
                 }
                 if finished
-                    && let Some(execution) = self
-                        .execution
-                        .as_mut()
-                        .filter(|execution| execution.observing && !execution.settled)
+                    && let Some(execution) =
+                        self.settle_execution_capture(&frame["messages"], &mut step)
+                    && execution.acknowledged_start
+                    && let Some(outcome) = outcome
                 {
-                    execution.turn_error = Some(std::mem::take(&mut self.turn_error));
-                    execution.settled = true;
-                    execution.observing = false;
-                    if execution.acknowledged_start
-                        && let Some(outcome) = outcome
-                    {
-                        execution.completion_outcome = Some(outcome);
-                    }
-                    step.events.push(Event::Execution {
-                        run: execution.run,
-                        event: crate::agent_execution::ProviderEvent::Settled,
-                    });
+                    execution.completion_outcome = Some(outcome);
                 }
                 if finished
                     && let Some(execution) = self
@@ -1872,13 +1883,9 @@ impl Adapter for Omp {
                     let reason = frame["error"]["message"].as_str();
                     if let Some(error) = &mut execution.turn_error {
                         step.suppress_current_notification = error.stale;
-                        let receipt_reason = error.reply.is_none() && reason.is_some();
-                        if error.report(outcome, reason, &mut step)
-                            && outcome == Kind::Failed
-                            && receipt_reason
-                        {
-                            // This frame's sole error is the reason from the
-                            // exact result receipt for an already settled run.
+                        if error.report(outcome, reason, &mut step) && outcome == Kind::Failed {
+                            // This frame's sole error belongs to the frozen
+                            // prompt, including an assistant error saved at yield.
                             step.events.push(Event::Execution {
                                 run: execution.run,
                                 event: ProviderEvent::Scope,
@@ -1928,7 +1935,7 @@ fn has_diagnostic(reason: &str) -> bool {
         .is_empty()
 }
 
-fn terminal_run_usage(before: &chat::Usage, messages: &Value) -> Option<chat::Usage> {
+fn run_boundary_usage(before: &chat::Usage, messages: &Value) -> Option<chat::Usage> {
     let mut usage = before.clone();
     let mut observed = false;
     for message in messages
@@ -3720,16 +3727,19 @@ mod tests {
                 .any(|event| matches!(event, Event::Execution { .. }))
         );
         adapter.receive(json!({"type":"agent_start"})).unwrap();
-        let intermediate = adapter
-            .receive(json!({"type":"agent_end","isTerminal":false}))
-            .unwrap();
-        assert!(!intermediate.events.iter().any(|event| matches!(
-            event,
-            Event::Execution {
-                event: ProviderEvent::Settled | ProviderEvent::Finished { .. },
-                ..
-            }
-        )));
+        for pause in [
+            json!({"type":"agent_end","isTerminal":false}),
+            json!({"type":"agent_end","isTerminal":false,"yielded":false}),
+        ] {
+            let intermediate = adapter.receive(pause).unwrap();
+            assert!(!intermediate.events.iter().any(|event| matches!(
+                event,
+                Event::Execution {
+                    event: ProviderEvent::Settled | ProviderEvent::Finished { .. },
+                    ..
+                }
+            )));
+        }
         let end = adapter
             .receive(json!({"type":"agent_end","isTerminal":true}))
             .unwrap();
@@ -4159,7 +4169,138 @@ mod tests {
     }
 
     #[test]
+    fn yielded_prompt_freezes_its_receipt_while_the_conversation_keeps_working() {
+        for result_after_next_loop in [true, false] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                ..Omp::default()
+            };
+            let run = crate::model::RunId::new();
+            let prompt = adapter
+                .command_for_run(
+                    run,
+                    Command::Prompt {
+                        text: "Check the original work".into(),
+                        attachments: vec![],
+                        mode: PromptMode::Send,
+                    },
+                )
+                .unwrap();
+            let request = prompt.writes[0]["id"].clone();
+            let answer = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
+                "content":[{"type":"text","text":"Original answer."}],"usage":{"input":11,"output":3}});
+            let background = json!({"role":"assistant","timestamp":2,"stopReason":"stop",
+                "content":[{"type":"text","text":"Background answer."}],"usage":{"input":97,"output":61}});
+            let receipt = json!({"type":"prompt_result","id":request,"status":"completed",
+                "agentInvoked":true,"sessionSettled":false});
+            let mut frames = vec![
+                json!({"type":"response","id":request,"command":"prompt","success":true}),
+                json!({"type":"agent_start"}),
+                json!({"type":"message_end","message":answer}),
+                json!({"type":"agent_end","isTerminal":false,"yielded":true,
+                    "awaitingAsyncWork":true,"messages":[answer]}),
+            ];
+            if result_after_next_loop {
+                frames.extend([
+                    json!({"type":"agent_start"}),
+                    json!({"type":"message_end","message":background}),
+                ]);
+            }
+            frames.push(receipt);
+
+            let (snapshot, updates) = replay_managed_frames(&mut adapter, prompt, frames);
+            let [(finished_run, state, result)] = updates.as_slice() else {
+                panic!("expected one finished run, got {updates:?}");
+            };
+            assert_eq!(*finished_run, run);
+            assert_eq!(*state, State::Succeeded);
+            assert_eq!(result.text, "Original answer.");
+            assert_eq!(result.usage.input_tokens, 11);
+            assert_eq!(result.usage.output_tokens, 3);
+            assert!(snapshot.busy && snapshot.parent_turn_active);
+            let replies: Vec<_> = snapshot
+                .items
+                .iter()
+                .filter_map(|item| match &item.content {
+                    ItemContent::Text { text, .. } if item.role == Role::Assistant => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let expected = if result_after_next_loop {
+                &["Original answer.", "Background answer."][..]
+            } else {
+                &["Original answer."][..]
+            };
+            assert_eq!(replies, expected);
+        }
+    }
+
+    #[test]
+    fn an_exact_result_after_yield_sets_the_outcome_of_the_later_terminal_boundary() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        let (mut adapter, run, message) = captured_legacy_run(true, "stop");
+        let request = adapter.execution.as_ref().unwrap().request.clone();
+        let paused = adapter
+            .receive(
+                json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}),
+            )
+            .unwrap();
+        assert!(paused.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Settled,
+        }));
+        assert!(!paused.events.iter().any(|event| matches!(
+            event,
+            Event::Execution {
+                event: ProviderEvent::Finished { .. },
+                ..
+            } | Event::TurnSettled
+                | Event::TurnFinished { .. }
+        )));
+        let exact = adapter
+            .receive(
+                json!({"type":"prompt_result","id":request,"status":"error","agentInvoked":true,
+                "sessionSettled":false,"error":{"message":"The request reached its cost cap."}}),
+            )
+            .unwrap();
+        assert!(exact.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished {
+                outcome: Kind::Failed
+            },
+        }));
+        assert!(
+            !exact
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+        );
+        assert!(adapter.activity.is_busy());
+        let ended = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true,"messages":[message]}))
+            .unwrap();
+        assert!(ended.events.contains(&Event::TurnSettled));
+        assert!(ended.events.contains(&Event::TurnFinished {
+            key: None,
+            outcome: Kind::Failed,
+        }));
+        assert!(!adapter.activity.is_busy());
+    }
+
+    #[test]
     fn late_prompt_failure_reaches_the_frozen_run_without_changing_the_newer_turn() {
+        assert_late_prompt_failure(true, None);
+    }
+
+    #[test]
+    fn a_yielded_failure_keeps_the_original_assistant_diagnostic() {
+        assert_late_prompt_failure(false, Some("The original model request failed."));
+    }
+
+    fn assert_late_prompt_failure(is_terminal: bool, assistant_error: Option<&str>) {
         let mut adapter = Omp {
             ready: true,
             started: true,
@@ -4177,8 +4318,12 @@ mod tests {
             )
             .unwrap();
         let request = prompt.writes[0]["id"].clone();
-        let old_message = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
+        let mut old_message = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
             "content":[{"type":"text","text":"Old answer."}],"usage":{"input":11,"output":3}});
+        if let Some(reason) = assistant_error {
+            old_message["stopReason"] = "error".into();
+            old_message["errorMessage"] = reason.into();
+        }
         let newer_message = json!({"role":"assistant","timestamp":2,"stopReason":"stop",
             "content":[{"type":"text","text":"Newer answer."}],"usage":{"input":97,"output":61}});
         let reason = format!(
@@ -4191,7 +4336,7 @@ mod tests {
             json!({"type":"response","id":request,"command":"prompt","success":true}),
             json!({"type":"agent_start"}),
             json!({"type":"message_end","message":old_message}),
-            json!({"type":"agent_end","isTerminal":true,"messages":[old_message]}),
+            json!({"type":"agent_end","isTerminal":is_terminal,"yielded":true,"messages":[old_message]}),
             json!({"type":"agent_start"}),
             json!({"type":"message_end","message":newer_message}),
             json!({"type":"prompt_result","id":"different","status":"error",
@@ -4208,11 +4353,13 @@ mod tests {
         assert_eq!(result.text, "Old answer.");
         assert_eq!(result.usage.input_tokens, 11);
         assert_eq!(result.usage.output_tokens, 3);
-        let diagnostic = result.diagnostic.as_deref().unwrap();
-        assert!(diagnostic.starts_with("Cost cap reached at the next model request."));
-        assert!(reason.starts_with(diagnostic));
-        assert!(diagnostic.len() <= crate::agent_execution::MAX_DIAGNOSTIC_BYTES);
-        assert!(crate::agent_execution::MAX_DIAGNOSTIC_BYTES - diagnostic.len() < '雪'.len_utf8());
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some(
+                assistant_error
+                    .unwrap_or(&reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)])
+            )
+        );
         assert!(snapshot.busy && snapshot.parent_turn_active);
         assert_eq!(snapshot.error, None);
         assert!(snapshot.items.iter().any(|item| matches!(&item.content,
