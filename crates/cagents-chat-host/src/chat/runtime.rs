@@ -6483,6 +6483,7 @@ impl Actor {
         let child_changed = matches!(
             &event,
             Event::Subagent { .. }
+                | Event::SubagentRetired { .. }
                 | Event::SubagentItem { .. }
                 | Event::SubagentTextDelta { .. }
                 | Event::SubagentOutputDelta { .. }
@@ -6946,6 +6947,7 @@ fn apply_projected_event(
     let child_changed = matches!(
         &event,
         Event::Subagent { .. }
+            | Event::SubagentRetired { .. }
             | Event::SubagentItem { .. }
             | Event::SubagentTextDelta { .. }
             | Event::SubagentOutputDelta { .. }
@@ -7216,6 +7218,9 @@ fn apply_projected_event(
                 }
             }
         }
+        Event::SubagentRetired { id } => {
+            state.subagents.retain(|agent| agent.id != id);
+        }
         Event::SubagentMerged { from, into } => {
             if let Some(index) = state.subagents.iter().position(|agent| agent.id == from) {
                 let provisional = state.subagents.remove(index);
@@ -7298,8 +7303,9 @@ fn apply_projected_event(
             offset,
             delta,
         } => {
-            let agent = subagent(state, &id);
-            if let Some(item) = agent.items.iter_mut().find(|item| item.id == item_id) {
+            if let Some(agent) = state.subagents.iter_mut().find(|agent| agent.id == id)
+                && let Some(item) = agent.items.iter_mut().find(|item| item.id == item_id)
+            {
                 let item = Arc::make_mut(item);
                 if let ItemContent::Command { output, .. } | ItemContent::Tool { output, .. } =
                     &mut item.content
@@ -7310,8 +7316,8 @@ fn apply_projected_event(
                     item.started_at = item.started_at.or(item.at).or(at);
                     item.at = at;
                 }
+                trim_subagent(agent);
             }
-            trim_subagent(agent);
         }
         Event::SubagentItemsRemoved { id, ids } => {
             if let Some(agent) = state.subagents.iter_mut().find(|agent| agent.id == id) {
@@ -7548,16 +7554,18 @@ fn trim_subagents(state: &mut Snapshot) {
     // running or settled, neither evicts a followed child's transcript nor
     // is itself retired: its notice would then recreate it as a nameless
     // child that only looks like it is working.
+    let followed_history =
+        |agent: &Subagent| !agent.listed_only() && agent.detail != crate::chat::UNLOADED_CHILD;
     let mut followed = state
         .subagents
         .iter()
-        .filter(|agent| !agent.listed_only())
+        .filter(|agent| followed_history(agent))
         .count();
     while followed > RICH_HISTORY {
         let Some(finished) = state
             .subagents
             .iter()
-            .position(|agent| !agent.listed_only() && !agent.is_live())
+            .position(|agent| followed_history(agent) && !agent.is_live())
         else {
             break;
         };
@@ -7568,7 +7576,7 @@ fn trim_subagents(state: &mut Snapshot) {
         .subagents
         .iter_mut()
         .rev()
-        .filter(|agent| !agent.listed_only())
+        .filter(|agent| followed_history(agent))
         .skip(RICH_HISTORY)
     {
         agent.items.clear();
@@ -7586,6 +7594,8 @@ fn subagent<'a>(state: &'a mut Snapshot, id: &str) -> &'a mut Subagent {
         id: id.into(),
         kind: String::new(),
         description: String::new(),
+        // Claude and OMP can deliver live child output before child metadata.
+        // Codex declares an initial status when it admits a transcript.
         status: ToolStatus::Running,
         background: false,
         items: Vec::new(),

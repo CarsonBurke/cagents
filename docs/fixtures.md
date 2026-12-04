@@ -966,6 +966,12 @@ The `usage-resets` peer also exercises account usage and explicit reset
 consumption with invented credits. The other peers leave the app's account and
 usage-limit handling unexercised, and no peer verifies live account credentials.
 
+With `home/.codex/fixture-saturated-children` present, the `child-errors` peer
+starts with 32 followed children and one listed child. Send `Add a subagent`
+to exercise retirement while Atlas receives another transcript item. Then send
+`Restart Cedar` to see fresh activity from a listed child while all transcript
+slots are occupied.
+
 With `home/.codex/fixture-unnamed-child` present, the `tool-rows` peer's
 collaboration calls and thread listing report its child without a nickname,
 and only the child's own thread read names it Quinn: a child discovered before

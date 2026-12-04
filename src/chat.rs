@@ -5530,6 +5530,12 @@ pub enum Event {
         from: String,
         into: String,
     },
+    /// The adapter stopped following this child to make room for another.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    SubagentRetired {
+        id: String,
+    },
     /// Settle a scoped tool whose optional adapter body is unavailable.
     /// The actor applies this to its transcript before publishing a snapshot.
     #[cfg(feature = "host")]

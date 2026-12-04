@@ -44,7 +44,10 @@ pub(super) fn prepare(state: &mut Snapshot, event: &Event) -> Update {
                 child: None,
                 reconcile: matches!(
                     event,
-                    Event::Subagent { .. } | Event::SubagentMerged { .. } | Event::Reset { .. }
+                    Event::Subagent { .. }
+                        | Event::SubagentRetired { .. }
+                        | Event::SubagentMerged { .. }
+                        | Event::Reset { .. }
                 ),
             };
         }
