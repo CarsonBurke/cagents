@@ -1,5 +1,435 @@
 //! Automatic subscription routing uses provider-reported quota, never credentials.
-use super::{UsageSnapshot, UsageStatus, WindowKind, schedule};
+use std::{collections::BTreeMap, fmt, time::Duration};
+
+use super::{AccountId, UsageSnapshot, UsageStatus, UsageWindow, WindowKind, schedule};
+use crate::agent::Provider;
+
+const MIN_REMAINING: f32 = 0.10;
+const SESSION_COST_PER_RUN: f32 = 0.05;
+
+/// One command's launch options, in preference order. Antigravity requires
+/// an explicit model so its applicable quota pool can be identified.
+pub struct CommandVariant<'a> {
+    pub provider: Provider,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+}
+
+/// Evidence gathered by the caller for one registry account. Model catalogs
+/// must be validated against the account's sign-in and the supplied snapshot.
+pub struct CommandAccount<'a> {
+    pub id: &'a AccountId,
+    pub provider: Provider,
+    pub label: Option<&'a str>,
+    pub enabled: bool,
+    pub signed_in: bool,
+    pub usage: Option<&'a UsageSnapshot>,
+    pub antigravity_models: Option<&'a BTreeMap<String, Vec<String>>>,
+    pub runs_since_reading: u32,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct RoutingDecision {
+    candidates: Vec<RoutingCandidate>,
+    chosen: Option<usize>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct RoutingCandidate {
+    pub account: AccountId,
+    pub provider: Provider,
+    pub label: Option<String>,
+    /// Index in the command's variant list. Several variants can use one login.
+    pub variant: usize,
+    pub outcome: Result<RoutingBasis, RoutingRefusal>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RoutingBasis {
+    Pace(RoutingScore),
+    Unmeasured(UsageGap),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct RoutingScore {
+    pub window: WindowKind,
+    /// Allowance after deducting estimated session use since the reading.
+    pub remaining: f32,
+    pub time_left: Option<Duration>,
+    pub time_fraction: f32,
+    pub surplus: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageGap {
+    Missing,
+    Stale,
+    Incomplete,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RoutingRefusal {
+    OutsidePinnedSet,
+    Disabled,
+    NeedsLogin,
+    ModelNotOffered,
+    PoolUnconfirmed(UsageGap),
+    ProviderLimited,
+    LowAllowance {
+        window: String,
+        remaining: f32,
+        /// Unix milliseconds, where the provider named a reset.
+        resets_at: Option<u64>,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RoutingAlternative<'a> {
+    Refused(&'a RoutingRefusal),
+    LessSurplus,
+    LowerPreference,
+    Unmeasured(UsageGap),
+}
+
+impl RoutingDecision {
+    pub fn chosen(&self) -> Option<&RoutingCandidate> {
+        self.chosen.map(|index| &self.candidates[index])
+    }
+
+    pub fn alternatives(
+        &self,
+    ) -> impl Iterator<Item = (&RoutingCandidate, RoutingAlternative<'_>)> {
+        let winner = self
+            .chosen()
+            .and_then(|chosen| chosen.outcome.as_ref().ok());
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, candidate)| {
+                if Some(index) == self.chosen {
+                    return None;
+                }
+                let reason = match (&candidate.outcome, winner) {
+                    (Err(refusal), _) => RoutingAlternative::Refused(refusal),
+                    (Ok(RoutingBasis::Pace(score)), Some(RoutingBasis::Pace(best)))
+                        if score.surplus < best.surplus =>
+                    {
+                        RoutingAlternative::LessSurplus
+                    }
+                    (Ok(RoutingBasis::Unmeasured(gap)), Some(RoutingBasis::Pace(_))) => {
+                        RoutingAlternative::Unmeasured(*gap)
+                    }
+                    (Ok(_), _) => RoutingAlternative::LowerPreference,
+                };
+                Some((candidate, reason))
+            })
+    }
+
+    /// Suggest an explicit override only for a quota refusal. The earliest
+    /// reported reset is a time to recheck usage, not a guarantee of eligibility.
+    pub fn quota_override(&self) -> Option<(&RoutingCandidate, Option<u64>)> {
+        if self.chosen.is_some() {
+            return None;
+        }
+        self.candidates
+            .iter()
+            .filter_map(|candidate| match &candidate.outcome {
+                Err(RoutingRefusal::LowAllowance { resets_at, .. }) => {
+                    Some((candidate, *resets_at))
+                }
+                Err(RoutingRefusal::ProviderLimited) => Some((candidate, None)),
+                _ => None,
+            })
+            .min_by_key(|(_, reset)| reset.unwrap_or(u64::MAX))
+    }
+}
+
+/// Route one command using only the supplied observations and Unix milliseconds.
+/// Accounts are passed in registry order. `None` permits any account, and an empty
+/// pinned set permits none.
+pub fn route_command(
+    variants: &[CommandVariant<'_>],
+    accounts: &[CommandAccount<'_>],
+    pinned: Option<&[AccountId]>,
+    now: u64,
+) -> RoutingDecision {
+    let mut candidates = Vec::new();
+    let mut best = None;
+    for (variant_index, variant) in variants.iter().enumerate() {
+        for account in accounts
+            .iter()
+            .filter(|account| account.provider == variant.provider)
+        {
+            let outcome = if pinned.is_some_and(|ids| !ids.contains(account.id)) {
+                Err(RoutingRefusal::OutsidePinnedSet)
+            } else {
+                command_basis(variant, account, now)
+            };
+            if let Ok(basis) = &outcome {
+                let surplus = match basis {
+                    RoutingBasis::Pace(score) => Some(score.surplus),
+                    RoutingBasis::Unmeasured(_) => None,
+                };
+                if best.is_none_or(|(_, best_surplus)| surplus > best_surplus) {
+                    best = Some((candidates.len(), surplus));
+                }
+            }
+            candidates.push(RoutingCandidate {
+                account: account.id.clone(),
+                provider: account.provider,
+                label: account.label.map(str::to_owned),
+                variant: variant_index,
+                outcome,
+            });
+        }
+    }
+    RoutingDecision {
+        candidates,
+        chosen: best.map(|(index, _)| index),
+    }
+}
+
+fn command_basis(
+    variant: &CommandVariant<'_>,
+    account: &CommandAccount<'_>,
+    now: u64,
+) -> Result<RoutingBasis, RoutingRefusal> {
+    if !account.enabled {
+        return Err(RoutingRefusal::Disabled);
+    }
+    if !account.signed_in {
+        return Err(RoutingRefusal::NeedsLogin);
+    }
+    let antigravity = variant.provider == Provider::Antigravity;
+    let unmeasured = |gap| {
+        if antigravity {
+            Err(RoutingRefusal::PoolUnconfirmed(gap))
+        } else {
+            Ok(RoutingBasis::Unmeasured(gap))
+        }
+    };
+    let Some(snapshot) = account.usage else {
+        return unmeasured(UsageGap::Missing);
+    };
+    if snapshot.observed_at > now.saturating_add(schedule::CLOCK_SLACK)
+        || now.saturating_sub(snapshot.observed_at) >= schedule::DISPLAY_STALE_AFTER
+    {
+        return unmeasured(UsageGap::Stale);
+    }
+    if snapshot.status == UsageStatus::NeedsLogin {
+        return Err(RoutingRefusal::NeedsLogin);
+    }
+
+    let pool_group = if antigravity {
+        let Some((pool, model)) = variant
+            .model
+            .and_then(|model| AntigravityPool::for_model(model).map(|pool| (pool, model)))
+        else {
+            return Err(RoutingRefusal::ModelNotOffered);
+        };
+        let Some(models) = account.antigravity_models else {
+            return unmeasured(UsageGap::Incomplete);
+        };
+        if !offers(models, model, variant.effort) {
+            return Err(RoutingRefusal::ModelNotOffered);
+        }
+        let Some(group) = pool.group(snapshot) else {
+            return unmeasured(UsageGap::Incomplete);
+        };
+        Some(group)
+    } else {
+        None
+    };
+
+    let mut score_window = None;
+    let mut stale = false;
+    let mut incomplete = false;
+    let mut low: Option<(&UsageWindow, f32, Option<u64>)> = None;
+    for window in &snapshot.windows {
+        let kind = if let Some(pool_group) = pool_group {
+            let Some((group, bucket)) = AntigravityPool::bucket(window) else {
+                continue;
+            };
+            if group != pool_group {
+                continue;
+            }
+            AntigravityPool::window_kind(bucket, window.span_secs)
+        } else if window.kind == WindowKind::Scoped {
+            // Provider-specific scopes may belong to a different model or surface.
+            continue;
+        } else {
+            window.kind
+        };
+        let reset = window_reset_ms(window);
+        if reset.is_some_and(|reset| reset <= now) {
+            stale = true;
+            continue;
+        }
+        if !window.used.is_finite() || window.used < 0.0 {
+            incomplete = true;
+            continue;
+        }
+        let session_cost = if kind == WindowKind::Session {
+            SESSION_COST_PER_RUN * account.runs_since_reading as f32
+        } else {
+            0.0
+        };
+        let remaining = (window.left() - session_cost).max(0.0);
+        // An exact 10% left can round slightly below the threshold after
+        // subtracting the reported use and the estimated session cost.
+        if remaining + f32::EPSILON < MIN_REMAINING {
+            if low.is_none_or(|(_, _, earlier)| {
+                reset.unwrap_or(u64::MAX) < earlier.unwrap_or(u64::MAX)
+            }) {
+                low = Some((window, remaining, reset));
+            }
+        } else if matches!(
+            (kind, score_window.map(|(basis, ..)| basis)),
+            (WindowKind::Weekly, None | Some(WindowKind::Session)) | (WindowKind::Session, None)
+        ) {
+            score_window = Some((kind, window, remaining, reset));
+        }
+    }
+
+    if let Some((window, remaining, resets_at)) = low {
+        return Err(RoutingRefusal::LowAllowance {
+            window: window.label.clone(),
+            remaining,
+            resets_at,
+        });
+    }
+    // A reset can invalidate the usage figures behind a Limited status.
+    // An explicit provider denial is a separate observation.
+    if snapshot.ordinary_usage_allowed == Some(false)
+        || !stale && snapshot.status == UsageStatus::Limited
+    {
+        return Err(RoutingRefusal::ProviderLimited);
+    }
+    if stale {
+        return unmeasured(UsageGap::Stale);
+    }
+    let Some((kind, window, remaining, reset)) = score_window.filter(|_| {
+        !incomplete && matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
+    }) else {
+        return unmeasured(if snapshot.windows.is_empty() {
+            UsageGap::Missing
+        } else {
+            UsageGap::Incomplete
+        });
+    };
+    let time_left = reset.map(|at| Duration::from_millis(at - now));
+    // Without a reset or span, use a full window's time in the score.
+    // Unknown timing never gives an account credit for an impending reset.
+    let time_fraction = time_left
+        .zip(window.span_secs.filter(|span| *span > 0))
+        .map_or(1.0, |(left, span)| {
+            (left.as_secs_f64() / span as f64).min(1.0) as f32
+        });
+    Ok(RoutingBasis::Pace(RoutingScore {
+        window: kind,
+        remaining,
+        time_left,
+        time_fraction,
+        surplus: remaining - time_fraction,
+    }))
+}
+
+impl fmt::Display for UsageGap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "usage is unavailable",
+            Self::Stale => "usage is out of date",
+            Self::Incomplete => "usage figures are incomplete",
+        })
+    }
+}
+
+impl fmt::Display for RoutingRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutsidePinnedSet => f.write_str("Outside this command's pinned accounts"),
+            Self::Disabled => f.write_str("Account is disabled"),
+            Self::NeedsLogin => f.write_str("Sign-in needed"),
+            Self::ModelNotOffered => f.write_str("The requested model or effort is unavailable"),
+            Self::PoolUnconfirmed(gap) => {
+                write!(f, "Model allowance could not be verified because {gap}")
+            }
+            Self::ProviderLimited => f.write_str("The provider is limiting usage"),
+            Self::LowAllowance {
+                window, remaining, ..
+            } => {
+                write!(f, "{:.0}% left in {window}", (100.0 * remaining).floor())
+            }
+        }
+    }
+}
+
+impl fmt::Display for RoutingAlternative<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(refusal) => write!(f, "{refusal}"),
+            Self::LessSurplus => f.write_str("Less spare allowance before reset"),
+            Self::LowerPreference => f.write_str("Later in command or account order"),
+            Self::Unmeasured(gap) => {
+                write!(f, "Another account has current figures and {gap} here")
+            }
+        }
+    }
+}
+
+impl fmt::Display for RoutingDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(chosen) = self.chosen() else {
+            return f.write_str("No eligible account");
+        };
+        write!(f, "Routed to {}", chosen.provider.label())?;
+        if let Some(label) = &chosen.label {
+            write!(f, " · {label}")?;
+        }
+        match &chosen.outcome {
+            Ok(RoutingBasis::Pace(score)) => {
+                let period = if score.window == WindowKind::Weekly {
+                    "weekly"
+                } else {
+                    "session"
+                };
+                write!(
+                    f,
+                    " — {:.0}% of the {period} allowance left",
+                    100.0 * score.remaining
+                )?;
+                if let Some(left) = score.time_left {
+                    let minutes = left.as_secs().div_ceil(60).max(1);
+                    match minutes {
+                        1440.. => write!(f, ", resets in {}d", minutes / 1440),
+                        60..=1439 => write!(f, ", resets in {}h", minutes / 60),
+                        _ => write!(f, ", resets in {minutes}m"),
+                    }?;
+                }
+                Ok(())
+            }
+            Ok(RoutingBasis::Unmeasured(gap)) => write!(f, " — {gap}"),
+            Err(_) => unreachable!("refused accounts cannot be chosen"),
+        }
+    }
+}
+
+pub(super) fn offers(
+    models: &BTreeMap<String, Vec<String>>,
+    model: &str,
+    effort: Option<&str>,
+) -> bool {
+    // A literal model ID may end with the name of a reasoning level.
+    // The ACP adapter checks the literal ID before trying a combined one.
+    let levels = models.get(model).or_else(|| {
+        models.iter().find_map(|(base, levels)| {
+            crate::chat::acp_levels::split(model, levels, |name| name == base).map(|_| levels)
+        })
+    });
+    levels.is_some_and(|levels| {
+        effort.is_none_or(|effort| levels.iter().any(|level| level == effort))
+    })
+}
 
 /// Persisted with a native launch. Its absence pins legacy and explicitly
 /// selected sessions; only new automatically routed chats carry this marker.
@@ -142,14 +572,12 @@ pub fn select_cached(
         .unwrap_or(preferred)
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
 #[derive(Clone, Copy)]
 enum AntigravityPool {
     Gemini,
     ClaudeAndGpt,
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
 impl AntigravityPool {
     fn for_model(model: &str) -> Option<Self> {
         if model.starts_with("gemini-") {
@@ -161,10 +589,7 @@ impl AntigravityPool {
         }
     }
 
-    fn remaining(self, snapshot: &UsageSnapshot, now: u64) -> Option<f32> {
-        if !report_is_current(snapshot, now) {
-            return None;
-        }
+    fn group(self, snapshot: &UsageSnapshot) -> Option<&str> {
         // The provider's bucket IDs identify the group. All windows in
         // that group apply, including periods added by the provider.
         let mut groups =
@@ -181,9 +606,25 @@ impl AntigravityPool {
                     .then_some(group)
                 });
         let group = groups.next()?;
-        if groups.any(|other| other != group) {
+        groups.all(|other| other == group).then_some(group)
+    }
+
+    fn window_kind(bucket: &str, span_secs: Option<u64>) -> WindowKind {
+        const FIVE_HOURS: u64 = 5 * 3_600;
+        const SEVEN_DAYS: u64 = 7 * 86_400;
+        match (span_secs, bucket) {
+            (Some(FIVE_HOURS), _) | (None, "gemini-5h" | "3p-5h") => WindowKind::Session,
+            (Some(SEVEN_DAYS), _) | (None, "gemini-weekly" | "3p-weekly") => WindowKind::Weekly,
+            _ => WindowKind::Other,
+        }
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    fn remaining(self, snapshot: &UsageSnapshot, now: u64) -> Option<f32> {
+        if !report_is_current(snapshot, now) {
             return None;
         }
+        let group = self.group(snapshot)?;
         let mut remaining: f32 = 1.0;
         let mut complete = true;
         for window in snapshot
@@ -239,6 +680,10 @@ fn window_reset_ms(window: &super::UsageWindow) -> Option<u64> {
         .filter(|reset| *reset > 0)
         .map(|reset| reset.saturating_mul(1_000))
 }
+
+#[cfg(test)]
+#[path = "routing/command_tests.rs"]
+mod command_tests;
 
 #[cfg(test)]
 mod tests {
