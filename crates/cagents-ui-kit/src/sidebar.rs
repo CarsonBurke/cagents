@@ -1144,6 +1144,13 @@ impl SidebarProject {
         self
     }
 
+    pub fn set_name(&mut self, name: String) {
+        if self.name != name {
+            self.chrome = ProjectChrome::new(self.id, &name, &self.repository);
+            self.name = name;
+        }
+    }
+
     pub fn primary_worktree(&self) -> &Path {
         self.device_primary
             .as_deref()
@@ -1390,7 +1397,7 @@ impl Eq for Revision {}
 
 /// Presentation strings and widget identities a project determines. Building
 /// them per frame would allocate once per project per terminal wake, so they
-/// are derived exactly once, in `SidebarProject::new`.
+/// are derived when a project is created or renamed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProjectChrome {
     folded_name: Box<str>,
