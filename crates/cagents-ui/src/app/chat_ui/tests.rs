@@ -3609,6 +3609,276 @@ fn a_reader_off_the_end_holds_the_window_until_they_return() {
     );
 }
 
+fn live_history_scroll(top: f32) -> view::Scroll {
+    view::Scroll::new(top, 24_000.0, 400.0).with_unloaded(view::Unloaded {
+        before: 20_000.0,
+        after: 0.0,
+    })
+}
+
+fn scroll_off_live_end(app: &mut Cagents, target: Target) {
+    scrolled(
+        app,
+        target,
+        live_history_scroll(22_500.0),
+        Some(view::Page::Earlier),
+    );
+}
+
+fn publish_live_history(app: &mut Cagents, target: Target, handle: &ClientHandle) {
+    publish(app, target, handle, |snapshot| {
+        snapshot.has_earlier = true;
+        snapshot.history.before = 200;
+        snapshot.items = (0..128)
+            .map(|index| presentation_text(&format!("step-{index}"), "Ran 2 commands"))
+            .collect();
+    });
+}
+
+#[test]
+fn a_deferred_hold_uses_the_current_window_after_queued_commands() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    for mode in ["manual", "automatic"] {
+        drop(app.chat_send(
+            target,
+            Command::SetPermissionMode { mode: mode.into() },
+            false,
+        ));
+    }
+    // A newer scroll also takes precedence over a Latest snap waiting for
+    // these commands, when the window already contains the live end.
+    drop(app.handle_chat_ui(Action::Latest(target)));
+    scroll_off_live_end(&mut app, target);
+    // Streaming replaces the whole live window before either command answers.
+    // There is no later gesture to update the request.
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.before += 129;
+        snapshot.items = (129..257)
+            .map(|index| presentation_text(&format!("step-{index}"), "Streaming"))
+            .collect();
+    });
+
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::SetPermissionMode {
+        mode: "automatic".into()
+    }));
+    assert!(!runtime.window_held);
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 456 }));
+    assert!(runtime.window_held);
+    assert_eq!(runtime.scroll_memory.landing(), None);
+
+    settle(&mut app, card, Ok(()));
+    assert!(chat_runtime(&app, card).commands.is_idle());
+}
+
+#[test]
+fn a_deferred_hold_runs_after_the_first_prompt_is_acknowledged() {
+    let (mut app, card, _) = draft_app_for(Provider::Claude);
+    write(&mut app, card, "hello");
+    submit(&mut app, card);
+    let target = chat_runtime_attempt(&app, card);
+    let handle = fixture_handle(&app, card, None);
+    handle.replace_snapshot_for_test(Snapshot {
+        ready: true,
+        ..Snapshot::default()
+    });
+    answer_start(&mut app, target, Ok(handle.clone()));
+    assert_eq!(pending_step(&app, card), Some(QueuedStep::Prompt));
+    let target = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(target).unwrap().show(true);
+    publish_live_history(&mut app, target, &handle);
+    scroll_off_live_end(&mut app, target);
+
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.queued.is_none());
+    assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
+}
+
+#[test]
+fn a_deferred_hold_is_dropped_when_the_reader_returns_or_changes_panes() {
+    for movement in ["wheel", "latest", "layout", "subagent"] {
+        let (mut app, card, target, handle) = history_app();
+        publish_live_history(&mut app, target, &handle);
+        drop(app.chat_send(
+            target,
+            Command::SetPermissionMode {
+                mode: "manual".into(),
+            },
+            false,
+        ));
+        scroll_off_live_end(&mut app, target);
+        assert!(chat_runtime(&app, card).deferred_hold, "{movement}");
+
+        match movement {
+            "wheel" => scrolled(
+                &mut app,
+                target,
+                live_history_scroll(23_600.0),
+                Some(view::Page::Newer),
+            ),
+            "latest" => drop(app.handle_chat_ui(Action::Latest(target))),
+            "layout" => {
+                chat_runtime(&app, card)
+                    .observed_scroll
+                    .borrow_mut()
+                    .insert(None, live_history_scroll(23_600.0));
+            }
+            "subagent" => {
+                publish(&mut app, target, &handle, |snapshot| {
+                    snapshot.subagents = vec![subagent("child", chat::ToolStatus::Running, vec![])];
+                });
+                drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child".into()))));
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.selected_subagent.as_deref(), Some("child"));
+                assert!(!runtime.deferred_hold);
+                drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
+            }
+            _ => unreachable!(),
+        }
+
+        // A wheel, Latest, or a subagent selection cancels the stored
+        // intent at once. Passive geometry is checked at dispatch.
+        assert_eq!(
+            chat_runtime(&app, card).deferred_hold,
+            movement == "layout",
+            "{movement}"
+        );
+        settle(&mut app, card, Ok(()));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.deferred_hold, "{movement}");
+        assert!(runtime.commands.is_idle(), "{movement}");
+        assert!(!runtime.window_held, "{movement}");
+    }
+}
+
+#[test]
+fn a_deferred_hold_waits_for_the_pane_to_show_its_window_again() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.chat_send(target, Command::RefreshPermissions, false));
+    scroll_off_live_end(&mut app, target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.show(false);
+    runtime.cool();
+
+    settle(&mut app, card, Ok(()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.deferred_hold);
+    assert!(runtime.commands.is_idle());
+    runtime.show(true);
+    publish_live_history(&mut app, target, &handle);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
+    assert!(!runtime.deferred_hold);
+}
+
+#[test]
+fn a_hidden_pane_still_receiving_its_transcript_can_hold_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+    drop(app.chat_send(target, Command::RefreshPermissions, false));
+    scroll_off_live_end(&mut app, target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.followups.push(followup(1, "A later message", &[]));
+    runtime.show(false);
+    assert!(runtime.warm.is_some());
+    assert!(
+        handle.is_visible_for_test(),
+        "follow-ups keep the subscription"
+    );
+
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.is_visible());
+    assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
+    assert!(!runtime.deferred_hold);
+}
+
+#[test]
+fn a_disconnection_cancels_a_deferred_hold() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.chat_send(target, Command::RefreshPermissions, false));
+    scroll_off_live_end(&mut app, target);
+    assert!(chat_runtime(&app, card).deferred_hold);
+
+    handle.disconnect_for_test();
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::Disconnected("fixture: daemon went away".into()),
+    )));
+
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.disconnected);
+    assert!(!runtime.deferred_hold);
+}
+
+#[test]
+fn a_deferred_hold_runs_before_an_earlier_edge_fetch() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.chat_send(target, Command::RefreshPermissions, false));
+    scrolled(
+        &mut app,
+        target,
+        live_history_scroll(20_100.0).with_kept(Some(view::Kept {
+            older_end: 22_000.0,
+            newer_start: 22_000.0,
+        })),
+        Some(view::Page::Earlier),
+    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.deferred_hold);
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
+
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::LoadEarlier));
+    assert_eq!(runtime.deferred_page, None);
+}
+
+#[test]
+fn a_seek_supersedes_a_deferred_hold() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.chat_send(
+        target,
+        Command::SetPermissionMode {
+            mode: "manual".into(),
+        },
+        false,
+    ));
+    scroll_off_live_end(&mut app, target);
+    scrolled(
+        &mut app,
+        target,
+        live_history_scroll(0.0),
+        Some(view::Page::Earlier),
+    );
+    assert!(!chat_runtime(&app, card).deferred_hold);
+
+    settle(&mut app, card, Ok(()));
+    assert!(
+        chat_runtime(&app, card)
+            .commands
+            .repeats(&Command::Seek { index: 0 })
+    );
+    settle(&mut app, card, Err("history unavailable".into()));
+    assert!(chat_runtime(&app, card).commands.is_idle());
+}
+
 /// A reader held off the end who comes to rest at it without a gesture, as
 /// a page arriving or a wider pane can bring them there, follows the
 /// conversation again at the next update, even one in which what arrived
