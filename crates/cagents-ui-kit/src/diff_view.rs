@@ -272,9 +272,47 @@ pub struct SnippetHighlighter {
 
 impl SnippetHighlighter {
     pub fn new(token: &str, theme: crate::settings::EditorSyntaxTheme) -> Self {
+        Self::with_syntaxes(token, theme, syntax_lease())
+    }
+
+    /// Joins a live grammar only after it has coloured a snippet. A cold
+    /// syntax set or grammar goes to the Markdown worker.
+    pub(crate) fn try_warm(token: &str, theme: crate::settings::EditorSyntaxTheme) -> Option<Self> {
+        let cache = syntax_cache();
+        let mut current = cache.current.try_lock().ok()?;
+        let syntaxes = current.shared.upgrade()?;
+        if !current
+            .warmed
+            .contains(syntax_for(&syntaxes, token).name.as_str())
+        {
+            return None;
+        }
+        cache.keep(&mut current, &syntaxes);
+        drop(current);
+        Some(Self::with_syntaxes(
+            token,
+            theme,
+            SyntaxLease(syntaxes, cache.clone()),
+        ))
+    }
+
+    fn with_syntaxes(
+        token: &str,
+        theme: crate::settings::EditorSyntaxTheme,
+        syntaxes: SyntaxLease,
+    ) -> Self {
         Self {
-            parser: HighlightParser::new(token, theme),
+            parser: HighlightParser::with_syntaxes(token, theme, syntaxes),
             uncancelled: CancellationToken::new(),
+        }
+    }
+
+    pub(crate) fn remember_syntax(&self, token: &str) {
+        let lease = &self.parser.syntaxes;
+        let name = &syntax_for(lease.syntaxes(), token).name;
+        let mut current = lease.1.retained();
+        if !current.warmed.contains(name) {
+            current.warmed.insert(name.clone());
         }
     }
 
@@ -331,6 +369,7 @@ struct Retained {
     /// The grammar every live lease shares, which a new lease joins rather
     /// than loading another copy while any parser still holds it.
     shared: std::sync::Weak<parsing::SyntaxSet>,
+    warmed: std::collections::HashSet<String>,
     /// The cache's own hold, which keeps the grammar loaded between parsers.
     kept: Option<Arc<parsing::SyntaxSet>>,
     /// When `kept` is let go, unless a parser takes or returns a lease first.
@@ -354,6 +393,7 @@ impl SyntaxCache {
         let mut current = self.retained();
         let syntaxes = current.shared.upgrade().unwrap_or_else(|| {
             let syntaxes = Arc::new(two_face::syntax::extra_no_newlines());
+            current.warmed.clear();
             #[cfg(test)]
             self.loads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -445,9 +485,19 @@ pub(crate) fn syntect_theme(
     &THEMES.themes[syntect_theme_name(theme, dark)]
 }
 
-pub fn syntax_lease() -> SyntaxLease {
+fn syntax_cache() -> &'static Arc<SyntaxCache> {
     static CACHE: LazyLock<Arc<SyntaxCache>> = LazyLock::new(|| Arc::new(SyntaxCache::new(LINGER)));
-    CACHE.acquire()
+    &CACHE
+}
+
+pub fn syntax_lease() -> SyntaxLease {
+    syntax_cache().acquire()
+}
+
+fn syntax_for<'a>(syntaxes: &'a parsing::SyntaxSet, token: &str) -> &'a parsing::SyntaxReference {
+    syntaxes
+        .find_syntax_by_token(token)
+        .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
 }
 
 struct HighlightParser {
@@ -468,10 +518,7 @@ impl HighlightParser {
         theme: crate::settings::EditorSyntaxTheme,
         syntaxes: SyntaxLease,
     ) -> Self {
-        let syntax = syntaxes
-            .0
-            .find_syntax_by_token(token)
-            .unwrap_or_else(|| syntaxes.0.find_syntax_plain_text());
+        let syntax = syntax_for(syntaxes.syntaxes(), token);
         let parser = parsing::ParseState::new(syntax);
         Self {
             syntaxes,

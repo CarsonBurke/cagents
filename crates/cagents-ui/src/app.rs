@@ -3729,6 +3729,7 @@ fn repository_task(task: iced::Task<RepositoryAction>) -> Task<Message> {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    MarkdownFencesReady,
     Device(device_ui::Action),
     DeviceUpdate(device_update_ui::Action),
     Phone(phone_ui::Action),
@@ -17182,6 +17183,7 @@ impl Application for Cagents {
             part!("moved pane notice", self.pane_follow_subscription()),
             Subscription::run(crate::daemon_health::stream).map(Message::DaemonHealth),
             Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
+            Subscription::run(crate::code_fence::updates).map(|()| Message::MarkdownFencesReady),
             part!("refresh", self.refresh_subscription()),
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
@@ -20436,6 +20438,12 @@ impl Cagents {
                 // Every text cursor reads this on its next frame; the redraw
                 // that follows this message shows one turned steady mid-blink.
                 cosmic::iced::advanced::text::Blink::set_preferred(blink);
+                Task::none()
+            }
+            Message::MarkdownFencesReady => {
+                if !self.update_tail_may_close_or_commit() {
+                    projection = Projection::Unchanged;
+                }
                 Task::none()
             }
             Message::DaemonHealth(health) => {

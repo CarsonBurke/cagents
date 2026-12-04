@@ -236,6 +236,7 @@ struct FileOperationDialog {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    MarkdownFencesReady,
     Checkout(checkout::Action),
     Choose(bool),
     Chosen(u64, Result<Option<PathBuf>, String>),
@@ -3626,6 +3627,7 @@ impl Application for Editor {
                 return Task::none();
             }
             match message {
+                Message::MarkdownFencesReady => Task::none(),
                 Message::Notification(action) => self.notification_action(action),
                 Message::StartupWindowOpened => {
                     cagents::diagnostics::record(cagents::diagnostics::Event::Ready);
@@ -5201,6 +5203,8 @@ impl Application for Editor {
             refresh,
             frames,
             review_requests,
+            Subscription::run(cagents_ui_kit::code_fence::updates)
+                .map(|()| Message::MarkdownFencesReady),
             self.document_tone_subscription(),
             Subscription::batch(
                 self.tabs
