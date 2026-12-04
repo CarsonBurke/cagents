@@ -75,8 +75,7 @@ const MAX_SEGMENT_IDS: usize = 4096;
 /// The approvals that may be open at once; an agent asking for more is
 /// refused rather than piling them up in front of the reader.
 const MAX_PERMISSIONS: usize = 64;
-/// The messages that may wait for the next turn, and the bytes their
-/// prompts may hold between them, inline images included.
+/// Bound recoverable input until it reaches the transport, including inline images.
 const MAX_QUEUED: usize = 32;
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 /// Let the actor retire an unconfirmed start before its command wait expires.
@@ -463,6 +462,11 @@ struct Queued {
     bytes: usize,
 }
 
+struct StagedQueue {
+    inputs: Vec<QueuedInput>,
+    bytes: usize,
+}
+
 /// A text stream being written into one item.
 struct Segment {
     role: Role,
@@ -605,7 +609,7 @@ struct Acp {
     queued_turn_reserved: bool,
     /// A reply can arrive before its request is fully written. Keep transport
     /// custody separate from settlement, ordered by ACP request ID.
-    staged_queue: BTreeMap<u64, Vec<QueuedInput>>,
+    staged_queue: BTreeMap<u64, StagedQueue>,
     next_queued: u64,
     /// Names this adapter's queued messages apart from those of the one
     /// before it, whose queue went with its process: removing one of those
@@ -1410,8 +1414,14 @@ impl Acp {
             .iter()
             .map(|block| encoded_len(block, usize::MAX).unwrap_or_default())
             .sum::<usize>();
-        let held = self.queued.iter().map(|queued| queued.bytes).sum::<usize>();
-        if self.queued.len() >= MAX_QUEUED || held + bytes > MAX_QUEUED_BYTES {
+        let (count, held) = self.staged_queue.values().fold(
+            (
+                self.queued.len(),
+                self.queued.iter().map(|queued| queued.bytes).sum::<usize>(),
+            ),
+            |(count, held), staged| (count + staged.inputs.len(), held + staged.bytes),
+        );
+        if count >= MAX_QUEUED || held + bytes > MAX_QUEUED_BYTES {
             return Err(format!(
                 "{} has as many messages waiting as it can hold; wait for them to go, or remove one.",
                 self.profile.label
@@ -2764,11 +2774,15 @@ impl Adapter for Acp {
         // Only this transition can consume the queue's admission reservation.
         self.check_turn_admission(self.activity.turn_is_busy())?;
         let (mut blocks, mut items) = (Vec::new(), Vec::new());
-        let mut staged = Vec::with_capacity(self.queued.len());
+        let mut staged = StagedQueue {
+            inputs: Vec::with_capacity(self.queued.len()),
+            bytes: 0,
+        };
         for queued in std::mem::take(&mut self.queued) {
             blocks.extend(queued.blocks);
             items.extend(queued.items);
-            staged.push(queued.input);
+            staged.inputs.push(queued.input);
+            staged.bytes += queued.bytes;
         }
         self.queued_turn_reserved = false;
 
@@ -2788,7 +2802,7 @@ impl Adapter for Acp {
         Some(
             self.staged_queue
                 .values()
-                .flatten()
+                .flat_map(|staged| &staged.inputs)
                 .chain(self.queued.iter().map(|queued| &queued.input))
                 .map(QueuedInput::recovery)
                 .collect(),

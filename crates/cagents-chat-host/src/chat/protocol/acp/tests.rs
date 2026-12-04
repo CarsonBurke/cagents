@@ -1538,6 +1538,8 @@ fn statuses(step: &Step) -> Vec<(bool, &str)> {
 #[test]
 fn queued_byte_budget_counts_each_compact_block() {
     let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let current = prompt(&mut acp, "working");
     let blocks = vec![
         json!({"type":"text","text":"Interpret \"café\".\n"}),
         json!({"type":"image","mimeType":"image/png","data":"AAECAwQF"}),
@@ -1549,13 +1551,22 @@ fn queued_byte_budget_counts_each_compact_block() {
 
     // Account for earlier queued data without allocating a full size fixture.
     acp.queued[0].bytes = MAX_QUEUED_BYTES - block_bytes;
+    acp.receive(reply(&current, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let staged = acp.prepare_queued_turn().unwrap();
+    let request = staged.writes[0]["id"].as_u64().unwrap();
     acp.queue("fills budget".into(), vec![], blocks.clone(), vec![])
         .unwrap();
-    assert_eq!(acp.queued[1].bytes, block_bytes);
+    assert_eq!(acp.queued[0].bytes, block_bytes);
     assert!(
-        acp.queue("over budget".into(), vec![], blocks, vec![])
+        acp.queue("over budget".into(), vec![], blocks.clone(), vec![])
             .is_err()
     );
+    assert_eq!(acp.queued.len(), 1);
+
+    acp.queued_turn_written(request);
+    acp.queue("fits after write".into(), vec![], blocks, vec![])
+        .unwrap();
     assert_eq!(acp.queued.len(), 2);
 }
 
@@ -1716,6 +1727,37 @@ fn an_early_reply_cannot_transfer_a_later_queued_prompts_custody() {
     assert_eq!(acp.recovery_queue().as_deref(), Some(&receipt[1..]));
     acp.queued_turn_written(second_id);
     assert_eq!(acp.recovery_queue(), Some(Vec::new()));
+}
+
+#[test]
+fn staged_prompts_count_toward_the_recovery_queue_limit() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let current = prompt(&mut acp, "working");
+    for _ in 0..MAX_QUEUED - 1 {
+        acp.command(send("first batch", PromptMode::Queue)).unwrap();
+    }
+    acp.receive(reply(&current, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let first = acp.prepare_queued_turn().unwrap();
+    let first = &first.writes[0];
+    acp.command(send("second batch", PromptMode::Queue))
+        .unwrap();
+    acp.receive(reply(first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let second = acp.prepare_queued_turn().unwrap();
+    assert!(acp.command(send("over limit", PromptMode::Queue)).is_err());
+    assert_eq!(acp.recovery_queue().unwrap().len(), MAX_QUEUED);
+
+    acp.queued_turn_written(first["id"].as_u64().unwrap());
+    acp.command(send("fits after write", PromptMode::Queue))
+        .unwrap();
+    let recovery = acp.recovery_queue().unwrap();
+    assert_eq!(recovery.len(), 2);
+    assert_eq!(recovery[0].text, "second batch");
+    assert_eq!(recovery[1].text, "fits after write");
+    acp.queued_turn_written(second.writes[0]["id"].as_u64().unwrap());
+    assert_eq!(acp.recovery_queue().as_deref(), Some(&recovery[1..]));
 }
 
 #[test]
