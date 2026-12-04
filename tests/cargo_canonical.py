@@ -150,6 +150,15 @@ class CanonicalPaths(unittest.TestCase):
         self.assertEqual(list((slot / canonical.TARGET).iterdir()), [])
         self.assertEqual((path / "legacy.rlib").read_text(), "old")
 
+    def test_receipt_requires_symlink_targets_to_be_sealed(self):
+        slot = self.slot(0, "same")
+        source = slot / "src"
+        (source / "linked.rs").symlink_to("lib.rs")
+        with self.assertRaisesRegex(ValueError, "leaves sealed inputs"):
+            canonical.manifest(source, {b"linked.rs": "l:lib.rs"})
+        with_both = canonical.manifest(source, {b"linked.rs": "l:lib.rs", b"lib.rs": "same"})
+        self.assertEqual(with_both["linked.rs"][0], "l:lib.rs")
+
     def test_dedupe_checks_regular_files_and_uses_the_filesystems_comparison(self):
         left, right = self.root / "a", self.root / "b"
         left.write_bytes(b"same")

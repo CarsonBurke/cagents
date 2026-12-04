@@ -148,9 +148,9 @@ def manifest(source, digests):
     if not digests:
         raise ValueError("no sealed source manifest")
     source = source.resolve()
+    names = {os.fsdecode(name): digest for name, digest in digests.items()}
     result = {}
-    for encoded, digest in digests.items():
-        name = os.fsdecode(encoded)
+    for name, digest in names.items():
         path = Path(name)
         if path.is_absolute() or ".." in path.parts or not path.parts:
             raise ValueError("invalid source path")
@@ -158,8 +158,12 @@ def manifest(source, digests):
         if not isinstance(digest, str) or not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
             raise ValueError("unsupported source")
         if stat.S_ISLNK(info.st_mode):
-            resolved = (source / path).resolve(strict=True)
-            if not resolved.is_relative_to(source) or resolved.is_relative_to(source / "target"):
+            try:
+                resolved = (source / path).resolve(strict=True)
+            except (OSError, RuntimeError) as error:
+                raise ValueError("source link does not resolve") from error
+            if (not resolved.is_relative_to(source) or resolved.is_relative_to(source / "target")
+                    or str(resolved.relative_to(source)) not in names):
                 raise ValueError("source link leaves sealed inputs")
         result[name] = [digest, info.st_mtime_ns]
     return result
