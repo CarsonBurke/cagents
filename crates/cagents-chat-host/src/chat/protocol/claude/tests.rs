@@ -13912,6 +13912,71 @@ fn a_background_agent_ending_is_delivered_once_in_either_order() {
     );
 }
 
+#[test]
+fn a_background_agents_interim_and_final_reports_are_delivered_once_in_either_order() {
+    for replay_first in [false, true] {
+        let mut adapter = Claude::default();
+        notification_agent(&mut adapter, "tool", "task", true);
+        let [first_pause, second_pause] = interim_notifications("tool", "task");
+        let final_report = notification_frame("final", "tool", "task", "completed");
+        for (index, (mut replay, body, note, outcome)) in [
+            (
+                first_pause,
+                "So far",
+                INTERIM_NOTE_TEXT,
+                ToolStatus::Waiting,
+            ),
+            (
+                second_pause,
+                "So far",
+                INTERIM_NOTE_TEXT,
+                ToolStatus::Waiting,
+            ),
+            (
+                final_report,
+                "Exact report",
+                FINAL_NOTE_TEXT,
+                ToolStatus::Succeeded,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            replay["isReplay"] = json!(true);
+            let system = json!({"type":"system","subtype":"task_notification","uuid":format!("system-{index}"),
+                "task_id":"task","tool_use_id":"tool","status":"completed","summary":body,"note":note});
+            // Consecutive pauses can arrive in opposite orders in one run.
+            let replay_first_this_pair = replay_first ^ (index == 1);
+            let [first, second] = if replay_first_this_pair {
+                [replay.clone(), system]
+            } else {
+                [system, replay.clone()]
+            };
+            let shown = adapter.receive(first).unwrap();
+            assert_eq!(notification_agent_statuses(&shown, "tool"), [outcome]);
+            assert!(matches!(
+                &deliveries(&shown)[..],
+                [(Role::User, ItemContent::Delivery { kind: DeliveryKind::Report, body: shown, .. })]
+                    if shown == body
+            ));
+            let duplicate = adapter.receive(second).unwrap();
+            assert!(
+                !deliveries(&duplicate)
+                    .iter()
+                    .any(|(_, content)| { matches!(content, ItemContent::Delivery { .. }) })
+            );
+            if outcome == ToolStatus::Waiting && !replay_first_this_pair {
+                let resent = adapter.receive(replay).unwrap();
+                assert!(
+                    !deliveries(&resent)
+                        .iter()
+                        .any(|(_, content)| matches!(content, ItemContent::Delivery { .. }))
+                );
+            }
+        }
+    }
+}
+
 fn check_background_ending(
     name: &str,
     task_type: &str,

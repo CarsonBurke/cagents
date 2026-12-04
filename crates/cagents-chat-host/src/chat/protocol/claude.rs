@@ -3415,26 +3415,37 @@ impl Claude {
                 && frame["isReplay"] == true
                 && string(&frame["origin"], "kind") == "task-notification";
             for (index, mut content) in delivered.into_iter().enumerate() {
+                let item_id = format!("{id}:{index}");
                 if replay
                     && let Some(head) = heads.get(index)
                     && let ItemContent::Delivery { sender, .. } = &content
                     && !sender.is_empty()
                     && matches!(notification_tasks(head).as_slice(), [task] if task == sender)
-                    && let Some(TaskNotice::Ended(status)) = task_notice(head)
-                    && !self.show_task_ending(
-                        sender,
-                        status,
-                        string(&frame["origin"], "runId"),
-                        &notification_field(head, "tool-use-id").unwrap_or_default(),
-                        TaskNotificationSource::Replay,
-                        fresh_live_carrier,
-                    )
+                    && let Some(status) = task_notice(head).and_then(TaskNotice::report_status)
                 {
-                    continue;
+                    let show = if status == ToolStatus::Waiting && !fresh_live_carrier {
+                        // A paired-off replay must stay hidden if Claude
+                        // sends its carrier again.
+                        self.carrier_items
+                            .get(carrier)
+                            .is_none_or(|items| items.contains(&item_id))
+                    } else {
+                        self.show_task_ending(
+                            sender,
+                            status,
+                            string(&frame["origin"], "runId"),
+                            &notification_field(head, "tool-use-id").unwrap_or_default(),
+                            TaskNotificationSource::Replay,
+                            fresh_live_carrier,
+                        )
+                    };
+                    if !show {
+                        continue;
+                    }
                 }
                 self.deduplicate(&mut content);
                 step.events.push(Event::Item(Item {
-                    id: format!("{id}:{index}"),
+                    id: item_id,
                     role,
                     content,
                     started_at: None,
@@ -5184,9 +5195,26 @@ impl Claude {
         source: TaskNotificationSource,
         fresh: bool,
     ) -> bool {
-        if let Some(first) = self.delivered_task_endings.iter().rev().find(|ending| {
+        let matches = |ending: &DeliveredTaskEnding| {
             ending.task == task && ending.status == status && ending.same_run(run, tool)
-        }) {
+        };
+        if status == ToolStatus::Waiting {
+            // A run can pause more than once. Pair the two sources for each
+            // pause so the next one can arrive from either source.
+            if let Some(index) = self
+                .delivered_task_endings
+                .iter()
+                .position(|ending| matches(ending) && ending.source != source)
+            {
+                self.delivered_task_endings.remove(index);
+                return false;
+            }
+        } else if let Some(first) = self
+            .delivered_task_endings
+            .iter()
+            .rev()
+            .find(|ending| matches(ending))
+        {
             return first.source == source;
         }
         if fresh {
@@ -8231,6 +8259,16 @@ enum TaskNotice {
     Running,
 }
 
+impl TaskNotice {
+    fn report_status(self) -> Option<ToolStatus> {
+        match self {
+            Self::Ended(status) => Some(status),
+            Self::Waiting => Some(ToolStatus::Waiting),
+            Self::Elsewhere | Self::Running => None,
+        }
+    }
+}
+
 const WAITING_ON_BACKGROUND: &str =
     "Waiting on its own background work; the result so far may be interim";
 const ENDED_UNREPORTED: &str = "Stopped running without reporting how it went";
@@ -10304,9 +10342,9 @@ impl Claude {
                     let recorded = ["skip_transcript", "ambient"]
                         .iter()
                         .all(|key| frame.get(key).and_then(Value::as_bool) != Some(true));
-                    let outcome = task_status(string(patch, "status"), false).filter(|_| {
-                        ended != Some(ToolStatus::Waiting)
-                            && string(frame, "parent_tool_use_id").is_empty()
+                    let outcome = ended.filter(|_| {
+                        string(frame, "parent_tool_use_id").is_empty()
+                            && task_status(string(patch, "status"), false).is_some()
                     });
                     if !recorded
                         || outcome.is_some_and(|status| {
