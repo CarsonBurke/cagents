@@ -389,7 +389,9 @@ impl<Message> Widget<Message, Theme, Renderer> for StickyTree<'_, Message> {
                     );
                 });
             }
-            if let Some(clip) = header.bounds().intersection(viewport) {
+            // Out as far as a focused control's ring reaches, which a clip at
+            // the header's own bounds would cut top and bottom.
+            if let Some(clip) = crate::ui_controls::ring_clip(header.bounds(), viewport) {
                 renderer.with_layer(clip, |renderer| {
                     if header.bounds().y > layout.bounds().y {
                         renderer.fill_quad(
