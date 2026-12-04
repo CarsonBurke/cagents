@@ -973,6 +973,30 @@ fn send_now_follows_the_provider_and_ends_with_it() {
     assert_eq!(state.send_now, None);
 }
 
+/// Whether the provider is compacting is its to report, and ends with the
+/// conversation or the provider, or a fatal error, whatever it last said.
+#[test]
+fn compaction_follows_the_provider_and_ends_with_it() {
+    let mut state = Snapshot::default();
+    let mut indices = BTreeMap::new();
+    apply_event(&mut state, &mut indices, Event::Compacting(true));
+    assert!(state.compacting);
+    apply_event(&mut state, &mut indices, Event::Compacting(false));
+    assert!(!state.compacting);
+    let reset = Event::Reset {
+        reason: "reset".into(),
+    };
+    let fatal = Event::Error {
+        message: "gone".into(),
+        fatal: true,
+    };
+    for end in [reset, fatal, Event::Exited { code: None }] {
+        apply_event(&mut state, &mut indices, Event::Compacting(true));
+        apply_event(&mut state, &mut indices, end.clone());
+        assert!(!state.compacting, "{end:?}");
+    }
+}
+
 #[test]
 fn identity_only_frames_preserve_a_name_until_actual_session_change_or_reset() {
     let mut state = Snapshot::default();
@@ -4126,7 +4150,10 @@ fn notification_waiting_context_revises_without_an_activity_transition() {
 
 #[test]
 fn presentation_serves_multiple_readers_and_resyncs_missed_revisions() {
-    struct Updates;
+    #[derive(Default)]
+    struct Updates {
+        compacting: bool,
+    }
     impl Adapter for Updates {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
@@ -4139,13 +4166,17 @@ fn presentation_serves_multiple_readers_and_resyncs_missed_revisions() {
             })
         }
         fn command(&mut self, _: Command) -> Result<Step, String> {
+            self.compacting = !self.compacting;
             Ok(Step {
-                events: vec![Event::TextDelta {
-                    id: "live".into(),
-                    role: Role::Assistant,
-                    thinking: false,
-                    delta: " world".into(),
-                }],
+                events: vec![
+                    Event::TextDelta {
+                        id: "live".into(),
+                        role: Role::Assistant,
+                        thinking: false,
+                        delta: " world".into(),
+                    },
+                    Event::Compacting(self.compacting),
+                ],
                 ..Step::default()
             })
         }
@@ -4165,7 +4196,7 @@ fn presentation_serves_multiple_readers_and_resyncs_missed_revisions() {
         working_directory: std::env::temp_dir(),
         environment: BTreeMap::new(),
     };
-    let mut adapter: Box<dyn Adapter> = Box::new(Updates);
+    let mut adapter: Box<dyn Adapter> = Box::new(Updates::default());
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
@@ -4180,6 +4211,7 @@ fn presentation_serves_multiple_readers_and_resyncs_missed_revisions() {
     };
     assert!(postcard::to_stdvec(&update).unwrap().len() < 4096);
     let first = update.clone().apply(&baseline).unwrap();
+    assert!(first.compacting);
     assert!(
         Arc::ptr_eq(&fixed, &first.items[0]),
         "unchanged payload is shared across snapshots"
@@ -4187,6 +4219,14 @@ fn presentation_serves_multiple_readers_and_resyncs_missed_revisions() {
     // A console/full-snapshot reader at the same revision must not
     // erase the incremental patch another subscriber is about to read.
     assert_eq!(handle.snapshot(None).unwrap().generation, first.generation);
+    let Some(crate::terminal_ipc::ServerResponse::ChatSnapshot {
+        snapshot: Some(reattached),
+        ..
+    }) = handle.presentation(id, None)
+    else {
+        panic!("expected a snapshot for the reattaching pane");
+    };
+    assert!(reattached.compacting);
     let Some(crate::terminal_ipc::ServerResponse::ChatUpdate {
         update: mut second, ..
     }) = handle.presentation(id, Some(baseline.generation))
@@ -4200,13 +4240,14 @@ fn presentation_serves_multiple_readers_and_resyncs_missed_revisions() {
     second.metadata.sampled_at = update.metadata.sampled_at;
     assert_eq!(update, second);
     handle.command(Command::Refresh).unwrap();
-    assert!(matches!(
-        handle.presentation(id, Some(baseline.generation)),
-        Some(crate::terminal_ipc::ServerResponse::ChatSnapshot {
-            snapshot: Some(_),
-            ..
-        })
-    ));
+    let Some(crate::terminal_ipc::ServerResponse::ChatSnapshot {
+        snapshot: Some(resynced),
+        ..
+    }) = handle.presentation(id, Some(baseline.generation))
+    else {
+        panic!("expected a snapshot after missing an update");
+    };
+    assert!(!resynced.compacting);
     assert!(matches!(
         handle.presentation(id, None),
         Some(crate::terminal_ipc::ServerResponse::ChatSnapshot {

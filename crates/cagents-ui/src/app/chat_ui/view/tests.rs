@@ -12763,6 +12763,39 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     );
 }
 
+#[test]
+fn stop_mentions_earlier_delivery_only_after_send_now_is_pressed() {
+    use iced::advanced::Layout;
+
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.compacting = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "First".into())];
+
+    for send_now in [None, Some(chat::SendNow::Delivering)] {
+        Arc::make_mut(&mut runtime.snapshot).send_now = send_now;
+        let mut stop = runtime.stop_control(true);
+        let (tree, node) = laid_out(&mut stop, &renderer, iced::Size::new(400.0, 200.0));
+        let accessible = stop.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let stop = a11y_nodes(&accessible)
+            .find(|node| node.node().label() == Some("Cancel active turn"))
+            .expect("Stop can cancel the compacting turn");
+        let description = stop.node().description().unwrap();
+        assert!(description.contains("discards the unfinished summary"));
+        assert_eq!(
+            description.contains("Queued messages may go sooner"),
+            send_now.is_some()
+        );
+    }
+}
+
 /// An agent started, a step, a thought and a report are each a line of the
 /// timeline by the one rule, so the space between any two of them is the
 /// one gap between lines, the same gap a group of steps puts between its
@@ -13621,40 +13654,61 @@ fn a_held_queue_row_has_its_own_glyph() {
 }
 
 /// While a Send now is under way, each queued row says when its message
-/// goes as the heading does, rather than at the turn's end.
+/// goes as the heading does, rather than at the turn's end, and that it
+/// waits for a compaction the provider reports.
 #[test]
 fn queued_rows_follow_a_send_now_under_way() {
+    use SendNowStanding::{AfterCompaction, Declined, Delivering, Requested, Stopped, Stopping};
     use chat::QueueDelivery::{NextStep, NextTurn};
-    use chat::SendNow::{Declined, Delivering, Requested, Stopped};
     let timing = QueueTiming::of_provider_message;
     for delivery in [NextStep, NextTurn] {
         assert_eq!(
-            timing(delivery, false, false, Some(Delivering)),
+            timing(delivery, false, false, Some(Delivering), false),
             QueueTiming::NextStep
+        );
+        assert_eq!(
+            timing(delivery, false, false, Some(AfterCompaction), true),
+            QueueTiming::AfterCompaction
+        );
+        assert_eq!(
+            timing(delivery, false, false, Some(Stopping), true),
+            QueueTiming::Stopping
         );
         for state in [Requested, Stopped] {
             assert_eq!(
-                timing(delivery, false, false, Some(state)),
+                timing(delivery, false, false, Some(state), false),
                 QueueTiming::Leaving
             );
         }
         // One on its way back is leaving whatever Send now does.
         assert_eq!(
-            timing(delivery, true, false, Some(Delivering)),
+            timing(delivery, true, false, Some(AfterCompaction), true),
             QueueTiming::Leaving
         );
     }
-    // Declined, or none asked for, leaves each as it was queued.
+    // Declined, or none asked for, leaves each as it was queued; one for
+    // the next step waits for a compaction too.
     for send_now in [None, Some(Declined)] {
         assert_eq!(
-            timing(NextTurn, false, false, send_now),
+            timing(NextTurn, false, false, send_now, false),
             QueueTiming::NextTurn
         );
         assert_eq!(
-            timing(NextStep, false, false, send_now),
+            timing(NextTurn, false, false, send_now, true),
+            QueueTiming::NextTurn
+        );
+        assert_eq!(
+            timing(NextStep, false, false, send_now, false),
             QueueTiming::NextStep
         );
-        assert_eq!(timing(NextTurn, false, true, send_now), QueueTiming::Held);
+        assert_eq!(
+            timing(NextStep, false, false, send_now, true),
+            QueueTiming::AfterCompaction
+        );
+        assert_eq!(
+            timing(NextTurn, false, true, send_now, false),
+            QueueTiming::Held
+        );
     }
 }
 
@@ -13691,10 +13745,25 @@ fn a_disabled_send_now_says_why_on_hover() {
     snapshot.capabilities.send_queued_now = true;
     snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "First".into())];
     snapshot.busy = true;
-    snapshot.detail = "Claude is compacting the conversation".into();
+    snapshot.detail = "Claude is working".into();
+    snapshot.compacting = true;
+    // The prior turn's stop and any recent transcript activity must not
+    // override the compaction reported by a newly attached snapshot.
+    snapshot.finished_at = Some(1);
+    snapshot.items = vec![Arc::new(chat::Item {
+        id: "previous".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Previous reply".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        at: None,
+        started_at: None,
+    })];
     snapshot.send_now = Some(chat::SendNow::Delivering);
-    let reason = "It goes in at Claude Code's next step, which can wait for work already under \
-                  way, such as compacting the conversation.";
+    let reason = "It waits for Claude Code to finish compacting the conversation.\n\
+                  Stop can send it sooner by canceling the turn and discarding the unfinished summary.";
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(900.0, 400.0);
     let mut element = runtime.queue_view().unwrap();
@@ -13767,8 +13836,78 @@ fn a_disabled_send_now_says_why_on_hover() {
             iced::Size::new(900.0, 400.0)
         )
         .iter()
-        .any(|text| text == "Queued · 1 · goes in at Claude Code's next step")
+        .any(|text| text == "Queued · 1 · sends after compaction")
     );
+    assert_eq!(
+        runtime.conversation_status_base(false).1,
+        chat::CLAUDE_COMPACTING
+    );
+
+    drop(element);
+    for state in [
+        chat::SendNow::Requested,
+        chat::SendNow::Delivering,
+        chat::SendNow::Stopped,
+    ] {
+        Arc::make_mut(&mut runtime.snapshot).send_now = Some(state);
+        assert_eq!(
+            runtime.send_now_standing(1),
+            Some(SendNowStanding::AfterCompaction)
+        );
+        assert_eq!(
+            runtime.queue_title(1),
+            "Queued · 1 · sends after compaction"
+        );
+    }
+    assert_eq!(
+        QueueTiming::AfterCompaction.mark(),
+        Some((
+            Icon::Send,
+            "Goes in when the agent finishes compacting the conversation"
+        ))
+    );
+
+    // A Stop under way says that instead: the turn takes nothing more.
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    assert!(!runtime.compaction_holds_queue());
+    assert!(
+        texts(
+            &mut runtime.queue_view().unwrap(),
+            iced::Size::new(900.0, 400.0)
+        )
+        .iter()
+        .any(|text| text == "Queued · 1 · waiting for the turn to stop")
+    );
+    assert_eq!(
+        runtime.conversation_status_base(false).1,
+        chat::TURN_STOPPING
+    );
+    {
+        let mut element = runtime.send_now_control().unwrap();
+        let (tree, node) = laid_out(&mut element, &renderer, size);
+        let accessible =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let send_now = a11y_nodes(&accessible)
+            .find(|node| node.node().label() == Some("Send the queued message now"))
+            .unwrap();
+        assert!(send_now.node().is_disabled());
+        assert_eq!(
+            send_now.node().description(),
+            Some("Send it once Claude Code stops this turn.")
+        );
+    }
+
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.compacting = false;
+    snapshot.send_now = Some(chat::SendNow::Delivering);
+    snapshot.detail = "Claude is working".into();
+    assert_eq!(
+        runtime.queue_title(1),
+        "Queued · 1 · goes in at Claude Code's next step"
+    );
+    assert_eq!(runtime.conversation_status_base(false).1, "Responding");
 }
 
 #[test]

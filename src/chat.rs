@@ -2683,6 +2683,15 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_history_extents"
     )]
     pub history: HistoryExtent,
+    /// The provider reported that it is compacting the conversation, by
+    /// itself or when asked to, and has not said that it is done. What the
+    /// running turn is to take in, such as a Send now's messages, waits for
+    /// it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_compacting_status"
+    )]
+    pub compacting: bool,
 }
 
 impl Serialize for Snapshot {
@@ -2694,17 +2703,20 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, HISTORY_EXTENTS, SEND_QUEUED_NOW, WithoutTrailing,
-            decoding_before,
+            ACP_REASONING_OBSERVATIONS, COMPACTING_STATUS, HISTORY_EXTENTS, SEND_QUEUED_NOW,
+            WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(HISTORY_EXTENTS) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(COMPACTING_STATUS) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -4165,6 +4177,9 @@ pub const TURN_INTERRUPTED: &str = "Turn interrupted";
 /// older client offering Send now to a turn that cannot take it.
 pub const TURN_STOPPING: &str = "Stopping";
 
+/// The status while Claude Code compacts the conversation.
+pub const CLAUDE_COMPACTING: &str = "Claude is compacting the conversation";
+
 /// Where the person stopped a turn: a quiet marker in the timeline, in place
 /// of the provider's own record of the interruption, which reads as a
 /// message the person never typed or as a failure when nothing failed.
@@ -5236,6 +5251,10 @@ pub enum Event {
     /// How a request to send what is queued now stands, or `None` once it is
     /// over: the messages it named left the queue or the turn ended.
     SendNow(Option<SendNow>),
+    /// Whether the provider is compacting the conversation
+    /// ([`Snapshot::compacting`]). The adapter says when it ends, as when its
+    /// turn ends; a reset, an exit or a fatal error ends it too.
+    Compacting(bool),
     /// Published until the provider has answered the asynchronous history
     /// request, independently of the command acknowledgement.
     HistoryLoading(bool),

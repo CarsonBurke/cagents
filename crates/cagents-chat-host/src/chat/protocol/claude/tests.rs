@@ -16777,13 +16777,22 @@ fn tracked_compaction_requires_a_manual_boundary_in_its_root_result() {
             ..Claude::default()
         };
         assert!(adapter.tracked_compaction().unwrap().compaction.is_none());
+        let started = adapter
+            .receive(json!({"type":"system","subtype":"status","status":"compacting"}))
+            .unwrap();
+        assert!(started.events.contains(&Event::Compacting(true)));
         let boundary = adapter.receive(json!({"type":"system","subtype":"compact_boundary",
             "parent_tool_use_id":parent,"compact_metadata":{"trigger":trigger},"uuid":"compaction"
         })).unwrap();
         assert!(boundary.compaction.is_none());
+        assert_eq!(
+            boundary.events.contains(&Event::Compacting(false)),
+            parent.is_none()
+        );
         let result = adapter
             .receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"result"}))
             .unwrap();
+        assert!(!adapter.compacting);
         if success {
             assert_eq!(result.compaction, Some(CompactionOutcome::Completed));
         } else {

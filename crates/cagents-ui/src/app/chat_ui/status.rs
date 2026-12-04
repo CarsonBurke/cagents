@@ -34,6 +34,7 @@ struct State {
     /// it: the same judgment that marks its tab and sidebar row.
     limited: bool,
     busy: bool,
+    compacting: bool,
     activity: &'static str,
     finished: Option<&'static str>,
     draft: bool,
@@ -167,7 +168,7 @@ impl Runtime {
     }
 
     pub(super) fn status_is_working(&self) -> bool {
-        self.snapshot.busy || {
+        self.snapshot.busy || self.snapshot.compacting || {
             let children = self.status_children();
             children.working > 0 || children.waiting > 0
         }
@@ -217,7 +218,8 @@ impl Runtime {
     fn status_inputs(&self, memo: &mut Memo) -> (State, Text<&str>) {
         let snapshot = &self.snapshot;
         let (wait, children, first_failed) = memo.snapshot_facts(snapshot);
-        let working = snapshot.busy || children.working + children.waiting > 0;
+        let working =
+            snapshot.busy || snapshot.compacting || children.working + children.waiting > 0;
         let choosing_attachments = self.choosing_attachments();
         let state = State {
             provider: self.session.launch.provider,
@@ -237,6 +239,7 @@ impl Runtime {
             wait,
             limited: self.usage_limit.is_some(),
             busy: snapshot.busy,
+            compacting: snapshot.compacting,
             activity: view::activity_label(snapshot),
             finished: snapshot.finished_at.map(|at| {
                 self.finished_stamp
@@ -367,6 +370,15 @@ impl State {
             (state.glyph(), state.look().label)
         } else if self.busy && text.detail == chat::TURN_STOPPING {
             (Some(Icon::AgentWorking), chat::TURN_STOPPING)
+        } else if self.compacting {
+            (
+                Some(Icon::AgentWorking),
+                if self.provider == Provider::Claude {
+                    chat::CLAUDE_COMPACTING
+                } else {
+                    "Compacting the conversation"
+                },
+            )
         } else if self.busy && text.detail == chat::WAITING_ON_BACKGROUND_WORK {
             (
                 Some(Icon::AgentBackground),

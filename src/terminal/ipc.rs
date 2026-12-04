@@ -463,7 +463,9 @@ use crate::{
 /// operations and a spawn bound to the shared terminal pane being retried.
 /// Version 266 identifies a removed managed account and whether its home
 /// can be checked for restoration. An older client receives AccountRemoved.
-pub const PROTOCOL_VERSION: u16 = 266;
+/// Version 267 appends to a chat snapshot whether the provider is compacting
+/// the conversation. An older client is sent it without.
+pub const PROTOCOL_VERSION: u16 = 267;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
@@ -498,13 +500,13 @@ pub use failure::{Admission, FailureClass, RetryAdvice};
 mod peer_encoding;
 pub use peer_encoding::{
     ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
-    CHOICES_ONLY, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS,
-    NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS,
-    PROJECT_ORDER, PULL_REQUEST_READS, QUEUE_HOLDS, RESUMED_PANE_MOVES, SEND_QUEUED_NOW,
-    SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WithoutTrailing,
-    before_acp_reasoning_observations, before_browser_agents, before_choices_only,
-    before_conversation_taking, before_history_extents, before_project_order,
-    before_pull_request_reads, before_queue_holds, before_resumed_pane_moves,
+    CHOICES_ONLY, COMPACTING_STATUS, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS,
+    HISTORY_EXTENTS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS,
+    PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS, QUEUE_HOLDS, RESUMED_PANE_MOVES,
+    SEND_QUEUED_NOW, SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
+    WithoutTrailing, before_acp_reasoning_observations, before_browser_agents, before_choices_only,
+    before_compacting_status, before_conversation_taking, before_history_extents,
+    before_project_order, before_pull_request_reads, before_queue_holds, before_resumed_pane_moves,
     before_send_queued_now, before_side_questions, decoding_before, decoding_from, encoding_before,
     encoding_for,
 };

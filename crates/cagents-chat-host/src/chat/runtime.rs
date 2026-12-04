@@ -5962,6 +5962,7 @@ fn apply_projected_event(
         }
         Event::QueueChanged(messages) => state.queued_messages = messages,
         Event::SendNow(send_now) => state.send_now = send_now,
+        Event::Compacting(compacting) => state.compacting = compacting,
         Event::QueueRemoval(removal) => {
             state.queue_removals.push(removal);
             let excess = state
@@ -5987,6 +5988,7 @@ fn apply_projected_event(
             state.queued_messages.clear();
             state.queue_removals.clear();
             state.send_now = None;
+            state.compacting = false;
             state.items.clear();
             state.subagents.clear();
             indices.clear();
@@ -6433,6 +6435,7 @@ fn apply_projected_event(
             if fatal {
                 state.prompt_suggestion = None;
                 state.busy = false;
+                state.compacting = false;
                 state.history_loading = false;
             }
         }
@@ -6441,6 +6444,7 @@ fn apply_projected_event(
             state.exited = true;
             // No turn is left to take what is queued.
             state.send_now = None;
+            state.compacting = false;
             for agent in &mut state.subagents {
                 if agent.status == ToolStatus::Waiting {
                     agent.status = ToolStatus::Stopped;

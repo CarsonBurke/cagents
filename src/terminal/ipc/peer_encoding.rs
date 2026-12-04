@@ -161,6 +161,17 @@ pub fn before_pull_request_reads<T>(_: &T) -> bool {
     encoding_before(PULL_REQUEST_READS)
 }
 
+/// The first protocol whose chat snapshots say that the provider is
+/// compacting the conversation (`Snapshot::compacting`). A client from before
+/// it is sent snapshots without it, which says so only in the status's words,
+/// and an update source from before it is read as not compacting.
+pub const COMPACTING_STATUS: u16 = 267;
+
+/// Omit the trailing compaction from older wire layouts.
+pub fn before_compacting_status<T>(_: &T) -> bool {
+    encoding_before(COMPACTING_STATUS)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -554,6 +565,7 @@ mod tests {
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
             )),
+            compacting: true,
             ..Snapshot::default()
         };
         for protocol in [
@@ -561,6 +573,8 @@ mod tests {
             ACP_REASONING_OBSERVATIONS - 1,
             HISTORY_EXTENTS - 1,
             HISTORY_EXTENTS,
+            COMPACTING_STATUS - 1,
+            COMPACTING_STATUS,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -569,6 +583,9 @@ mod tests {
                 postcard::from_bytes::<(Snapshot, u8)>(&bytes).unwrap()
             });
             let mut expected = snapshot.clone();
+            if protocol < COMPACTING_STATUS {
+                expected.compacting = false;
+            }
             if protocol < HISTORY_EXTENTS {
                 expected.history = HistoryExtent::default();
             }
