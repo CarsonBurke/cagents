@@ -2663,7 +2663,9 @@ fn start_with_execution(
         None,
         None,
     )?;
-    let response = start.into_response(host)?;
+    // Keep the startup reservation while clearing its receipt. A provider can
+    // exit immediately after attachment, and the pane may then be replaced.
+    let (response, _published) = start.into_response(host)?;
     finish_start(host, id, &response);
     Ok(response)
 }
@@ -2685,10 +2687,13 @@ enum StartPublication {
 }
 
 impl StartPublication {
-    fn into_response(self, host: &SharedHost) -> Result<ServerResponse, ProtocolError> {
+    fn into_response(
+        self,
+        host: &SharedHost,
+    ) -> Result<(ServerResponse, Option<PublishedStart>), ProtocolError> {
         match self {
-            Self::Attached(response, _) => Ok(response),
-            Self::Confirming(mut pending) => pending.wait(host),
+            Self::Attached(response, published) => Ok((response, published)),
+            Self::Confirming(mut pending) => pending.wait(host).map(|response| (response, None)),
         }
     }
 }
@@ -5308,7 +5313,7 @@ pub(in crate::host) fn resume_direct(
             ..current
         },
     )?;
-    let response = start_publishing(
+    let (response, published) = start_publishing(
         host,
         client,
         session,
@@ -5323,6 +5328,7 @@ pub(in crate::host) fn resume_direct(
         Some((&ended, &resume, retry_origin)),
     )?
     .into_response(host)?;
+    drop(published);
     if let ServerResponse::ChatAttached { session, .. } = &response {
         super::agent_execution::follow_restart(host, session);
     }
