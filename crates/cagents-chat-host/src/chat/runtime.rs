@@ -117,6 +117,9 @@ const STARTUP_LIMIT: Duration = Duration::from_secs(300);
 // Pipe EOF may precede the kernel's child-exit publication. Do not turn that
 // short interval into an uncertain provider owner, or wait for a live writer.
 pub(super) const PROTOCOL_EXIT_GRACE: Duration = Duration::from_millis(100);
+/// How long a provider whose input closed for a restart may take to exit on
+/// its own, saving its conversation, before it is stopped.
+const RESTART_EXIT_GRACE: Duration = Duration::from_secs(2);
 const PRESENT_INTERVAL: Duration = Duration::from_millis(50);
 /// Frames parsed per poll iteration: bounded so a provider flood cannot starve
 /// the stdin writer or queued UI commands.
@@ -4032,20 +4035,31 @@ impl Actor {
         provider_process: &Mutex<Option<crate::daemon::holder_registry::Process>>,
         provider_policy: &Mutex<ProviderPolicy>,
     ) -> Result<Step, String> {
-        // The old process stops before a new one opens the same
-        // conversation. A guard that cannot prove it stopped stays here,
-        // so the actor's teardown reports it.
-        if let Some(child) = self.child.as_mut() {
-            child.terminate().map_err(|error| {
-                format!("The provider could not be stopped to change its permission mode: {error}")
-            })?;
-        }
-        self.stdout_reserve = None;
-        restart.apply(&mut spec.arguments)?;
+        let mut arguments = spec.arguments.clone();
+        let applied = restart.apply(&mut arguments);
         let super::protocol::ProviderRestart {
             adapter, initial, ..
         } = restart;
+        // The new adapter holds the conversation's queue from here, so a
+        // failure below leaves it for the exited actor's recovery.
         self.adapter = adapter;
+        applied?;
+        // The old process stops before a new one opens the same
+        // conversation: its input has closed, so it may finish writing the
+        // conversation first. A guard that cannot prove it stopped stays
+        // here, so the actor's teardown reports it.
+        if let Some(child) = self.child.as_mut() {
+            child
+                .observe_exit_within(RESTART_EXIT_GRACE)
+                .and_then(|_| child.terminate())
+                .map_err(|error| {
+                    format!(
+                        "The provider could not be stopped to change its permission mode: {error}"
+                    )
+                })?;
+        }
+        self.stdout_reserve = None;
+        spec.arguments = arguments;
         self.output.clear();
         self.scanned = 0;
         self.pending.clear();
@@ -4056,8 +4070,6 @@ impl Actor {
         self.output_read = false;
         self.write_started = None;
         self.started = Instant::now();
-        *provider_policy.lock().unwrap_or_else(|p| p.into_inner()) =
-            ProviderPolicy::of(self.adapter.as_ref());
         let child = spawn_provider(spec, &self.stop, wake, self.adapter.needs_private_temp())?
             .ok_or("Provider process unavailable")?;
         *provider_process.lock().unwrap_or_else(|p| p.into_inner()) = Some(
@@ -4065,6 +4077,8 @@ impl Actor {
                 .map_err(|error| error.to_string())?,
         );
         self.child = Some(child);
+        *provider_policy.lock().unwrap_or_else(|p| p.into_inner()) =
+            ProviderPolicy::of(self.adapter.as_ref());
         Ok(initial)
     }
 
@@ -4300,10 +4314,15 @@ impl Actor {
                         self.restart = Some(restart);
                         return Ok(());
                     }
-                    Err(message) => self.apply(Event::Error {
-                        message,
-                        fatal: false,
-                    }),
+                    // The process stays in its mode; what was queued behind
+                    // the turn the change waited on goes now.
+                    Err(message) => self.provider_step(Step {
+                        events: vec![Event::Error {
+                            message,
+                            fatal: false,
+                        }],
+                        ..Step::default()
+                    })?,
                 }
             }
             // Only a genuinely incomplete line is on the framing deadline.

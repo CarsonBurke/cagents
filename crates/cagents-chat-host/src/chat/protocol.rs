@@ -931,7 +931,8 @@ pub fn create_for_terminal_handoff(
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     if launch.provider != crate::agent::Provider::Muse {
         let pinned_launch = pin_unreported_antigravity_terminal_mode(launch);
-        return create_for_start(pinned_launch.as_ref().unwrap_or(launch));
+        // The live terminal's mode is newer than any the chat saved.
+        return create_for_start_following(pinned_launch.as_ref().unwrap_or(launch), false);
     }
     let (spec, adapter) = acp::muse::create(launch, false)
         .map_err(SetupError::Invalid)
@@ -955,11 +956,21 @@ fn pin_unreported_antigravity_terminal_mode(launch: &Launch) -> Option<Launch> {
 }
 
 pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    create_for_start_following(launch, true)
+}
+
+/// Starts `launch`, where an Antigravity conversation `follows_choice` of a
+/// mode the person chose for it after it started, over its launch's.
+fn create_for_start_following(
+    launch: &Launch,
+    follows_choice: bool,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     match launch.provider {
         crate::agent::Provider::Codex => codex::create_for_start(launch),
         crate::agent::Provider::Claude => claude::create_for_start(launch),
         crate::agent::Provider::Antigravity => {
-            acp::create_antigravity_for_start(launch, false).map_err(SetupError::Invalid)
+            acp::create_antigravity_for_start(launch, false, follows_choice)
+                .map_err(SetupError::Invalid)
         }
         _ => return create(launch).map_err(SetupError::Invalid),
     }
@@ -971,7 +982,7 @@ pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter
 pub fn create_for_antigravity_restart(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
-    acp::create_antigravity_for_start(launch, true)
+    acp::create_antigravity_for_start(launch, true, true)
         .map(|created| pinned(launch, created))
         .map_err(SetupError::Invalid)
 }
@@ -980,7 +991,7 @@ pub fn create_for_antigravity_login_resume(
     launch: &Launch,
     policy: &acp::antigravity::StartupPermissionPolicy,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
-    acp::create_antigravity_with_policy(launch, false, Some(policy))
+    acp::create_antigravity_with_policy(launch, false, false, Some(policy))
         .map(|created| pinned(launch, created))
         .map_err(SetupError::Invalid)
 }

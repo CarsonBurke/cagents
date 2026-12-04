@@ -229,17 +229,24 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
 pub(super) fn create_antigravity_for_start(
     launch: &Launch,
     restore_confirmed: bool,
+    follows_choice: bool,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
-    create_antigravity_with_policy(launch, restore_confirmed, None)
+    create_antigravity_with_policy(launch, restore_confirmed, follows_choice, None)
 }
 
 pub(super) fn create_antigravity_with_policy(
     launch: &Launch,
     restore_confirmed: bool,
+    follows_choice: bool,
     previous: Option<&antigravity::StartupPermissionPolicy>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let records = antigravity_records::Records::for_launch(&launch.recipe);
-    let startup = antigravity::startup_for_chat(launch, records.as_ref(), restore_confirmed)?;
+    let startup = antigravity::startup_following_choice(
+        launch,
+        records.as_ref(),
+        restore_confirmed,
+        follows_choice,
+    )?;
     let mode = if startup.bypass {
         BYPASS
     } else {
@@ -264,6 +271,10 @@ pub(super) fn create_antigravity_with_policy(
             previous.and_then(|policy| policy.pinned.as_deref()),
         )?);
         adapter.permission_arguments = spec.arguments[start..].to_vec();
+        adapter.asking_settings = adapter
+            .permission_settings
+            .as_ref()
+            .map(|settings| settings.document.clone());
     }
     adapter.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
         mode,
@@ -616,6 +627,10 @@ struct Acp {
     /// This adapter took over a conversation from a process it replaced in
     /// place: the transcript already shows what `session/load` replays.
     resumed_in_place: bool,
+    /// The private settings the conversation last asked under, which a
+    /// return from Always proceed keeps rather than reading the account's
+    /// settings again.
+    asking_settings: Option<Arc<antigravity::SettingsDocument>>,
     calls: tools::Calls,
     subagents: subagents::Subagents,
     segment: Option<Segment>,
@@ -679,6 +694,7 @@ impl Acp {
             chosen_mode: None,
             restart_to: None,
             resumed_in_place: false,
+            asking_settings: None,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
             segment: None,
@@ -914,14 +930,10 @@ impl Acp {
     /// What the reader is told while a mode change waits on the turn.
     fn restart_notice(&self) -> Option<String> {
         let mode = self.restart_to.as_deref()?;
-        let label = if mode == BYPASS {
-            "Always proceed"
-        } else {
-            "asking"
-        };
         Some(format!(
-            "{} switches to {label} when this turn ends",
-            self.profile.label
+            "{} switches to {} when this turn ends",
+            self.profile.label,
+            restart_mode_label(mode)
         ))
     }
 
@@ -962,14 +974,17 @@ impl Acp {
             startup,
             self.antigravity_records.clone(),
         )?;
+        fresh.asking_settings = self.asking_settings.clone();
         if !bypass {
             let mut arguments = base;
             let start = arguments.len();
-            fresh.permission_settings = Some(antigravity::pin_permission_settings(
+            let settings = antigravity::pin_permission_settings(
                 &launch,
                 &mut arguments,
-                None,
-            )?);
+                self.asking_settings.as_deref(),
+            )?;
+            fresh.asking_settings = Some(settings.document.clone());
+            fresh.permission_settings = Some(settings);
             fresh.permission_arguments = arguments.split_off(start);
         }
         fresh.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
@@ -1003,12 +1018,8 @@ impl Acp {
             [
                 Event::Ready(false),
                 fresh.activity.status(format!(
-                    "Restarting {label} to {}",
-                    if bypass {
-                        "always proceed"
-                    } else {
-                        "ask again"
-                    }
+                    "Restarting {label} in {}",
+                    restart_mode_label(target)
                 )),
             ],
         );
@@ -3683,7 +3694,25 @@ impl Adapter for Acp {
             return None;
         }
         let target = self.restart_to.take()?;
-        Some(self.restarted(&target))
+        let restarted = self.restarted(&target);
+        if restarted.is_err() && !self.queued.is_empty() {
+            // The turn this change waited on held the queue back for it.
+            self.activity.set_reserved(true);
+            self.queued_turn_reserved = true;
+        }
+        Some(restarted)
+    }
+}
+
+/// What the reader calls Antigravity's mode `meaning`, as its picker says.
+fn restart_mode_label(meaning: &str) -> &str {
+    match meaning {
+        BYPASS => "Always proceed",
+        "default" => "Ask before edits",
+        "acceptEdits" => "Auto-accept edits",
+        "auto" => "Auto",
+        "plan" => "Plan",
+        other => other,
     }
 }
 

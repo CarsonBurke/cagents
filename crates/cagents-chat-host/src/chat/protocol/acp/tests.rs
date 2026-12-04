@@ -6684,6 +6684,15 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     reopened.session_id = Some(session.clone());
     let restored = antigravity::startup_for_chat(&reopened, Some(&records), true).unwrap();
     assert!(restored.bypass);
+    // So does one a later daemon starts from the card's saved launch, though
+    // not a terminal's newer launch handed to chat.
+    let follows = |launch: &Launch, follows| {
+        let startup =
+            antigravity::startup_following_choice(launch, Some(&records), false, follows).unwrap();
+        (startup.bypass, startup.settings.mode)
+    };
+    assert_eq!(follows(&reopened, true), (true, None));
+    assert_eq!(follows(&reopened, false), (false, Some("default".into())));
 
     // Asking again restarts it without the switch, in the chosen mode.
     let back = fresh
@@ -6704,6 +6713,17 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     let restored = antigravity::startup_for_chat(&reopened, Some(&records), true).unwrap();
     assert!(!restored.bypass);
     assert_eq!(restored.settings.mode.as_deref(), Some("plan"));
+
+    // Asking that the reader chose wins over a launch that named the switch.
+    let mut switched = reopened.clone();
+    switched.recipe.arguments = vec![switch.into()];
+    assert!(
+        records
+            .save_permission_mode(&session, "default", true)
+            .unwrap()
+    );
+    assert_eq!(follows(&switched, true), (false, Some("default".into())));
+    assert_eq!(follows(&switched, false), (true, None));
 }
 
 #[test]

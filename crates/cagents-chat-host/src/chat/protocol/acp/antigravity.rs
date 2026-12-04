@@ -133,9 +133,30 @@ pub(super) fn startup_for_chat(
     records: Option<&Records>,
     restore_confirmed: bool,
 ) -> Result<Startup, String> {
+    startup_following_choice(launch, records, restore_confirmed, false)
+}
+
+/// As [`startup_for_chat`], where a saved conversation's launch also gives
+/// way to a mode the person chose for it after it started, such as asking
+/// again after Always proceed. A live terminal's observed launch does not.
+pub(super) fn startup_following_choice(
+    launch: &Launch,
+    records: Option<&Records>,
+    restore_confirmed: bool,
+    follows_choice: bool,
+) -> Result<Startup, String> {
     let mut startup = (PROFILE.launch)(launch)?;
     let named_mode = startup.settings.mode.is_some() || startup.bypass;
     if named_mode && !restore_confirmed {
+        if follows_choice
+            && let Some((mode, true)) = launch
+                .session_id
+                .as_deref()
+                .and_then(|id| records?.permission_choice(id))
+        {
+            startup.bypass = mode == chat::ANTIGRAVITY_BYPASS;
+            startup.settings.mode = (!startup.bypass).then(|| PROFILE.own_mode(&mode).into());
+        }
         return Ok(startup);
     }
     // Account settings are a default for a new conversation only. A saved

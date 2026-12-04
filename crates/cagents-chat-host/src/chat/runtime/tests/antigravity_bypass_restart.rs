@@ -156,13 +156,32 @@ fn an_open_antigravity_chat_restarts_to_and_from_always_proceed() {
             mode: ANTIGRAVITY_BYPASS.into(),
         })
         .unwrap();
+    // A message queued meanwhile goes to the new process, which no longer
+    // asks before the edit.
+    handle
+        .command(Command::Prompt {
+            text: format!("Queued {edit}"),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
     assert_eq!(launches(&state).len(), 1);
+    let users = |snapshot: &Snapshot| {
+        snapshot
+            .items
+            .iter()
+            .filter(|item| item.role == Role::User)
+            .count()
+    };
     let switched = eventually(&handle, |snapshot| {
         snapshot.turn_generation > before
             && snapshot.ready
             && !snapshot.busy
+            && snapshot.queued_messages.is_empty()
+            && users(snapshot) == 3
             && snapshot.permission_mode.as_deref() == Some(ANTIGRAVITY_BYPASS)
     });
+    assert!(switched.requests.is_empty());
     assert_eq!(switched.session_id, session);
     assert!(switched.error.is_none(), "{:?}", switched.error);
     let started = launches(&state);
@@ -217,11 +236,6 @@ fn an_open_antigravity_chat_restarts_to_and_from_always_proceed() {
     let last = finished(before);
 
     // The transcript holds each message once: no reopening repeated it.
-    let sent = last
-        .items
-        .iter()
-        .filter(|item| item.role == Role::User)
-        .count();
-    assert_eq!(sent, 4, "{:?}", last.items);
+    assert_eq!(users(&last), 5, "{:?}", last.items);
     assert!(last.error.is_none(), "{:?}", last.error);
 }
