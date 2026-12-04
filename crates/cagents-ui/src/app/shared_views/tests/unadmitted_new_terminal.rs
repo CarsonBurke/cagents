@@ -302,6 +302,7 @@ fn a_new_terminal_that_fails_to_start_says_it_did_not_open_and_why() {
     let pane = window.app.notice_pane_name(card).unwrap();
     let reason = "terminal worker failed to start: pin terminal launch directory /repo: No such file or directory (os error 2)";
     drop(window.app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Open,
         card,
         terminal,
         result: Err(reason.into()),
@@ -357,6 +358,7 @@ fn a_restored_terminal_that_fails_still_reads_as_one_to_restore() {
     let terminal = session.id;
     assert!(!window.app.terminal_never_started(card));
     drop(window.app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Background,
         card,
         terminal,
         result: Err("the daemon closed the connection before responding".into()),
@@ -443,6 +445,7 @@ fn an_admitted_new_terminal_that_failed_to_start_closes_when_asked() {
     };
     let terminal = session.id;
     drop(window.app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Open,
         card,
         terminal,
         result: Err("terminal worker failed to start".into()),
@@ -492,6 +495,7 @@ fn a_failed_terminal_close_keeps_the_original_pending_start_through_handoff() {
     };
     let terminal = session.id;
     drop(window.app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Open,
         card,
         terminal,
         result: Err("terminal worker failed to start".into()),

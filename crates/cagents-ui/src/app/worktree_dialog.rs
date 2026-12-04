@@ -729,7 +729,7 @@ pub(super) fn worktree_dialog_focus_id() -> widget::Id {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::WorktreeOperationState;
+    use crate::repository::{WorktreeCreationOutcome, WorktreeOperationState};
 
     struct Fixture {
         app: Cagents,
@@ -959,10 +959,14 @@ mod tests {
                 ));
                 let active = app.active_workspace.clone();
                 let count = app.sidebar_model.project(project).unwrap().worktrees.len();
+                let WorktreeCreationOutcome::Created { worktree, warnings } = outcome else {
+                    unreachable!();
+                };
                 drop(app.update(Message::PrWorktreeCreated {
                     origin,
                     repository: request.repository,
-                    outcome,
+                    worktree,
+                    warnings,
                 }));
                 assert_eq!(app.active_workspace, active);
                 assert_eq!(
@@ -1873,11 +1877,7 @@ mod tests {
             assert_eq!(recorded.base.revision_argument(), full_ref);
             assert_eq!(recorded.setup_intent, setup_intent);
             let publication = creation_message(fixture.app.update(finished)).await;
-            let Message::WorktreeCreated {
-                result: Ok(WorktreeCreationOutcome::Created { worktree, .. }),
-                ..
-            } = &publication
-            else {
+            let Message::WorktreeCreated { worktree, .. } = &publication else {
                 panic!("actual generic completion must publish its created worktree");
             };
             let created = worktree.id;

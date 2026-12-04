@@ -459,7 +459,7 @@ pub struct State {
     resolving: Option<(ChannelId, Consent)>,
     /// Deletions under way. Each runs behind its channel's row rather than a
     /// dialog, so the rest of the window stays usable meanwhile.
-    deleting: HashMap<ChannelId, Instant>,
+    deleting: HashMap<ChannelId, PendingDeletion>,
     /// Exact local targets retained until the matching close worker completes.
     closing: HashMap<ChannelId, ChannelCloseAttempt>,
     /// Deletions that failed, with why, until retried or declined.
@@ -623,6 +623,12 @@ pub(super) enum ClosedCardHome {
     Retired(ChannelId),
     /// A worktree or folder strip, or a channel that is gone for good.
     Strip,
+}
+
+#[derive(Debug)]
+struct PendingDeletion {
+    deadline: Instant,
+    requested_here: bool,
 }
 
 #[derive(Debug)]
@@ -939,7 +945,11 @@ impl Cagents {
                 return Task::none();
             }
             let attempt = self.channel_ui.closing.remove(&id).unwrap();
-            self.channel_ui.deleting.remove(&id);
+            let requested_here = self
+                .channel_ui
+                .deleting
+                .remove(&id)
+                .is_some_and(|deletion| deletion.requested_here);
             // The registry can remove the channel while its sessions close:
             // removing its project removes all the project's channels there,
             // and this window retires each as a peer's deletion. The deletion
@@ -949,9 +959,14 @@ impl Cagents {
                 && !self.durable.channels.iter().any(|channel| channel.id == id)
             {
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(format!(
-                        "The channel was removed, but closing its sessions failed: {error}"
-                    )));
+                    self.status = Some(
+                        TransientNotice::error(
+                            "The channel was removed, but closing its sessions failed",
+                        )
+                        .with_workspace_error(error)
+                        .with_key(NoticeKey::ChannelDelete(id))
+                        .answering_request_if(requested_here),
+                    );
                 }
                 return Task::none();
             }
@@ -997,9 +1012,12 @@ impl Cagents {
                             )
                         })
                         .unwrap_or(Cow::Borrowed("the channel"));
-                    self.status = Some(TransientNotice::error(format!(
-                        "Could not delete {title}: {error}"
-                    )));
+                    self.status = Some(
+                        TransientNotice::error(format!("Could not delete {title}"))
+                            .with_workspace_error(error.clone())
+                            .with_key(NoticeKey::ChannelDelete(id))
+                            .answering_request_if(requested_here),
+                    );
                     self.channel_ui.failed.insert(id, error);
                     self.refresh_sidebar_channels();
                     Task::none()
@@ -1027,6 +1045,7 @@ impl Cagents {
             }
             Action::DismissFailed(id) => {
                 if self.channel_ui.failed.remove(&id).is_some() {
+                    self.resolve_notice(NoticeKey::ChannelDelete(id));
                     self.refresh_sidebar_channels();
                 }
                 Task::none()
@@ -1360,15 +1379,21 @@ impl Cagents {
             match write {
                 DeferredChannelWrite::CloseAccepted(operation) => tasks
                     .push(self.handle_channel_ui(Action::SessionsClosed(id, operation, Ok(())))),
-                DeferredChannelWrite::WaitingToClose { target, deadline }
-                    if self.channel_ui.deleting.get(&id) == Some(&deadline) =>
-                {
+                DeferredChannelWrite::WaitingToClose { target, deadline } => {
+                    if !self
+                        .channel_ui
+                        .deleting
+                        .get(&id)
+                        .is_some_and(|deletion| deletion.deadline == deadline)
+                    {
+                        continue;
+                    }
                     if self.deferred_channel_deletion_current(id, &target) {
                         // Waiting for the workspace does not spend a session's
                         // separate deadline to finish opening.
                         let now = Instant::now();
                         let deadline = now + CHANNEL_DELETE_START_TIMEOUT;
-                        self.channel_ui.deleting.insert(id, deadline);
+                        self.channel_ui.deleting.get_mut(&id).unwrap().deadline = deadline;
                         tasks.push(self.poll_channel_deletion(id, deadline, now));
                     } else {
                         self.channel_ui.deleting.remove(&id);
@@ -1377,7 +1402,6 @@ impl Cagents {
                         self.refresh_sidebar_channels();
                     }
                 }
-                DeferredChannelWrite::WaitingToClose { .. } => {}
                 DeferredChannelWrite::EditorsResolved(target) => {
                     if self.deferred_channel_deletion_current(id, &target) {
                         tasks.push(self.resume_channel_deletion(id));
@@ -2324,7 +2348,7 @@ impl Cagents {
         if !self.channel_ui.was_deleted(id) && self.refuse_workspace_write() {
             return Task::none();
         }
-        self.delete_channels(vec![id])
+        self.delete_channels(vec![id], true)
     }
 
     /// Deletes each of `ids` as [`Self::delete_channel`] deletes one, in one
@@ -2336,19 +2360,19 @@ impl Cagents {
     /// shows them all deleting, the workspace leaves the active one for a
     /// channel that stays, and the channels with no session to close retire
     /// together, with one projection and one save.
-    fn delete_channels(&mut self, ids: Vec<ChannelId>) -> Task<Message> {
+    fn delete_channels(&mut self, ids: Vec<ChannelId>, requested_here: bool) -> Task<Message> {
         let mut started = Vec::with_capacity(ids.len());
         for id in ids {
             if self.channel_ui.is_deleting(id) {
                 self.channel_ui.deferred_project_deletions.remove(&id);
                 continue;
             }
-            let Some(cards) = self
+            let Some((cards, project)) = self
                 .durable
                 .channels
                 .iter()
                 .find(|channel| channel.id == id)
-                .map(|channel| channel.cards.clone())
+                .map(|channel| (channel.cards.clone(), channel.project_id))
             else {
                 self.channel_ui.deferred_project_deletions.remove(&id);
                 continue;
@@ -2359,7 +2383,13 @@ impl Cagents {
             }
             self.channel_ui.deferred_project_deletions.remove(&id);
             let deadline = Instant::now() + CHANNEL_DELETE_START_TIMEOUT;
-            self.channel_ui.deleting.insert(id, deadline);
+            self.channel_ui.deleting.insert(
+                id,
+                PendingDeletion {
+                    deadline,
+                    requested_here: requested_here || self.project_cleanup_requested_here(project),
+                },
+            );
             // A channel the user deleted stays deleted; reopening one of its
             // cards does not bring it back.
             self.fail_channel_reopen(
@@ -2368,6 +2398,8 @@ impl Cagents {
             );
             self.forget_channel_revival(id);
             self.channel_ui.failed.remove(&id);
+            // This attempt answers for itself; the last one's report is stale.
+            self.resolve_notice(NoticeKey::ChannelDelete(id));
             started.push((id, cards, deadline));
         }
         if started.is_empty() {
@@ -2431,7 +2463,11 @@ impl Cagents {
         deadline: Instant,
         now: Instant,
     ) -> Task<Message> {
-        if self.channel_ui.deleting.get(&id) != Some(&deadline)
+        if self
+            .channel_ui
+            .deleting
+            .get(&id)
+            .is_none_or(|deletion| deletion.deadline != deadline)
             || self.channel_ui.closing.contains_key(&id)
         {
             return Task::none();
@@ -2466,7 +2502,8 @@ impl Cagents {
         }) {
             self.channel_ui.deleting.remove(&id);
             self.channel_ui.failed.insert(id, reason.into());
-            self.status = Some(TransientNotice::warning(reason));
+            self.status =
+                Some(TransientNotice::warning(reason).with_key(NoticeKey::ChannelDelete(id)));
             self.refresh_sidebar_channels();
             Task::none()
         } else if starting {
@@ -2649,7 +2686,7 @@ impl Cagents {
         self.channel_ui
             .deferred_project_deletions
             .extend(ids.iter().copied());
-        self.delete_channels(ids)
+        self.delete_channels(ids, false)
     }
 
     /// Resume checked cleanup once the local blocker clears. A replacement
@@ -2672,7 +2709,7 @@ impl Cagents {
             })
             .map(|channel| channel.id)
             .collect::<Vec<_>>();
-        (!ready.is_empty()).then(|| self.delete_channels(ready))
+        (!ready.is_empty()).then(|| self.delete_channels(ready, false))
     }
 
     /// A closing project has already lost its registry channels. Keep local
@@ -4523,7 +4560,13 @@ pub(in crate::app) mod tests {
             assert!(channel_exists(&app, doomed) && !app.channel_ui.is_deleting(doomed));
             assert!(app.editor_holds_unsaved_work(editor));
             let deadline = Instant::now() + CHANNEL_DELETE_START_TIMEOUT;
-            app.channel_ui.deleting.insert(doomed, deadline);
+            app.channel_ui.deleting.insert(
+                doomed,
+                PendingDeletion {
+                    deadline,
+                    requested_here: true,
+                },
+            );
             drop(app.handle_channel_ui(Action::RetryDelete(doomed, deadline)));
             assert!(channel_exists(&app, doomed) && app.editor_holds_unsaved_work(editor));
             assert!(
@@ -4884,7 +4927,7 @@ pub(in crate::app) mod tests {
     fn channel_deletion_times_out_a_start_and_can_retry_after_it_settles() {
         let (mut app, doomed, card) = channel_with_starting_terminal();
         drop(app.delete_channel(doomed));
-        let deadline = app.channel_ui.deleting[&doomed];
+        let deadline = app.channel_ui.deleting[&doomed].deadline;
         drop(app.poll_channel_deletion(doomed, deadline, deadline - Duration::from_millis(1)));
         assert!(app.channel_ui.is_deleting(doomed));
         assert!(!app.channel_ui.closing_sessions(doomed));
@@ -4896,7 +4939,7 @@ pub(in crate::app) mod tests {
         assert!(app.card_state(card).unwrap().existence.is_open());
 
         drop(app.handle_channel_ui(Action::RetryFailed(doomed)));
-        let retry = app.channel_ui.deleting[&doomed];
+        let retry = app.channel_ui.deleting[&doomed].deadline;
         assert!(!app.channel_ui.failed.contains_key(&doomed));
         drop(app.poll_channel_deletion(doomed, deadline, retry));
         assert!(
@@ -4920,7 +4963,7 @@ pub(in crate::app) mod tests {
             .shared = true;
         app.workspace_model.identity = uuid::Uuid::new_v4();
         drop(app.close_shared_project(Path::new("/repo"), &[]));
-        let deadline = app.channel_ui.deleting[&doomed];
+        let deadline = app.channel_ui.deleting[&doomed].deadline;
         drop(app.poll_channel_deletion(doomed, deadline, deadline));
         drop(app.reconcile_workspace_model());
         assert!(channel_exists(&app, doomed));
@@ -5242,7 +5285,11 @@ pub(in crate::app) mod tests {
             Err("the daemon refused".into()),
         )));
         let notice = app.status.as_ref().expect("the failed close is reported");
-        assert!(notice.message.contains("the daemon refused"), "{notice:?}");
+        assert_eq!(
+            notice.details.as_deref(),
+            Some("the daemon refused"),
+            "{notice:?}"
+        );
     }
 
     /// Clicking down the channel list changes where this window is and
@@ -5525,8 +5572,13 @@ pub(in crate::app) mod tests {
             Some(RowDeletion::Failed("the daemon is unreachable".into()))
         );
         assert_eq!(
-            app.status.as_ref().map(|notice| notice.message.as_str()),
-            Some("Could not delete Investigation: the daemon is unreachable")
+            app.status
+                .as_ref()
+                .map(|notice| (notice.message.as_str(), notice.details.as_deref())),
+            Some((
+                "Could not delete Investigation",
+                Some("the daemon is unreachable")
+            ))
         );
         assert!(app.durable.channels.iter().any(|row| row.id == doomed));
 
@@ -5561,6 +5613,74 @@ pub(in crate::app) mod tests {
     /// A failed deletion the user decides to live with is put away from its
     /// row: the channel stays, and its row stops asking. One still under way
     /// is not the row's to dismiss.
+    #[test]
+    fn channel_close_transport_failure_keeps_the_local_request_visible() {
+        use crate::app::tests::{DAEMON_OUTAGE, DAEMON_OUTAGE_ERROR};
+
+        for (requested, already_removed) in [(true, false), (true, true), (false, false)] {
+            let (mut app, doomed, _, _) = channel_with_a_conversation();
+            if requested {
+                drop(app.handle_channel_ui(Action::Delete(doomed)));
+                drop(app.handle_channel_ui(Action::ConfirmDelete));
+            } else {
+                drop(app.delete_project_channels(vec![doomed]));
+            }
+            if already_removed {
+                drop(app.retire_peer_channel(doomed));
+            }
+            drop(app.handle_channel_ui(Action::SessionsClosed(
+                doomed,
+                app.channel_ui.close_operation(doomed),
+                Err(DAEMON_OUTAGE_ERROR.into()),
+            )));
+            let notice = app.status.take().unwrap();
+            let heading = if already_removed {
+                "The channel was removed, but closing its sessions failed"
+            } else {
+                "Could not delete Investigation"
+            };
+            assert!(notice.message.starts_with(heading));
+            assert_eq!(notice.replaced_by(&DAEMON_OUTAGE), !requested);
+        }
+    }
+
+    /// Retrying a failed deletion withdraws the last attempt's report, so a
+    /// retry that then succeeds leaves no failure behind in the notices.
+    #[test]
+    fn retrying_a_failed_channel_deletion_withdraws_its_report() {
+        use crate::app::tests::DAEMON_OUTAGE_ERROR;
+
+        let (mut app, doomed, _, _) = channel_with_a_conversation();
+        drop(app.handle_channel_ui(Action::Delete(doomed)));
+        drop(app.handle_channel_ui(Action::ConfirmDelete));
+        drop(app.handle_channel_ui(Action::SessionsClosed(
+            doomed,
+            app.channel_ui.close_operation(doomed),
+            Err(DAEMON_OUTAGE_ERROR.into()),
+        )));
+        let report = app.status.take().unwrap();
+        assert_eq!(report.key, Some(NoticeKey::ChannelDelete(doomed)));
+        assert_eq!(
+            report.details.as_deref(),
+            Some(format!("Try again once cagents reconnects.\n{DAEMON_OUTAGE_ERROR}").as_str())
+        );
+        app.notices.record(report.clone());
+
+        drop(app.handle_channel_ui(Action::RetryFailed(doomed)));
+        assert!(app.channel_ui.is_deleting(doomed));
+        assert!(app.notices.entries.is_empty() && app.status.is_none());
+
+        // Declining the retry from the row puts its report away too.
+        drop(app.handle_channel_ui(Action::SessionsClosed(
+            doomed,
+            app.channel_ui.close_operation(doomed),
+            Err(DAEMON_OUTAGE_ERROR.into()),
+        )));
+        app.notices.record(app.status.take().unwrap());
+        drop(app.handle_channel_ui(Action::DismissFailed(doomed)));
+        assert!(app.notices.entries.is_empty());
+    }
+
     #[test]
     fn a_failed_channel_deletion_is_dismissed_from_its_row() {
         let (mut app, doomed, _, _) = channel_with_a_conversation();

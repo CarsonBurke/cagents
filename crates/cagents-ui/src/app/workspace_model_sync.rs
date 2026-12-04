@@ -250,10 +250,6 @@ pub enum ModelUpdate {
     /// Optional naming yielded after temporary admission pressure. The next
     /// real wake may retry this exact current candidate; this is not a timer.
     TitleDeferred(ModelEdit),
-    PaneTransferFailed {
-        operation: uuid::Uuid,
-        error: String,
-    },
     /// A seed receipt follows the delta path only while this local offer owns
     /// the scope. The attempt is never serialized to the daemon.
     SeedCommitted {
@@ -1221,13 +1217,24 @@ fn publish_with_mirror(
         if !may_resend(&request.edit, first, std::time::SystemTime::now()) {
             tracing::warn!("a pane change waited too long for the daemon and was not resent");
             if let ModelEdit::ChangeView {
-                scope, operation, ..
+                scope,
+                operation,
+                change,
+                ..
             } = &request.edit
             {
+                let reason = if matches!(
+                    change,
+                    crate::workspace_model::views::Change::Transfer { .. }
+                ) {
+                    "The pane move timed out while waiting for cagents. Check where the pane is before trying again."
+                } else {
+                    "The pane change waited too long for the daemon to be resent"
+                };
                 let _ = updates.send_blocking(ModelUpdate::ViewRefused {
                     scope: scope.clone(),
                     operation: *operation,
-                    error: "The pane change waited too long for the daemon to be resent".into(),
+                    error: reason.into(),
                 });
             }
             continue;
@@ -2750,10 +2757,6 @@ impl Cagents {
                 self.defer_channel_title_suggestion(&edit);
                 Task::none()
             }
-            ModelUpdate::PaneTransferFailed { operation, error } => {
-                self.reject_pane_transfer(operation, error);
-                self.reconcile_shared_views()
-            }
             ModelUpdate::SeedRefused {
                 scope,
                 attempt,
@@ -2835,7 +2838,7 @@ impl Cagents {
             ModelUpdate::NavigationFailed(error) => {
                 self.status = Some(
                     TransientNotice::warning("Could not reorder the sidebar")
-                        .with_details(error)
+                        .with_workspace_error(error)
                         .answering_request(),
                 );
                 Task::none()
@@ -2878,7 +2881,7 @@ impl Cagents {
                     .retain(|_, path| path != &repository);
                 self.status = Some(
                     TransientNotice::error("Could not reopen project")
-                        .with_details(error)
+                        .with_workspace_error(error)
                         .answering_request(),
                 );
                 self.apply_closed_project_tombstones()

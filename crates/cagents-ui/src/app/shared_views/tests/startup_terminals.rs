@@ -745,7 +745,7 @@ fn terminal_dispatch_during_reopening_allows_only_existing_owners() {
     let card = saved.id;
     observe_reopening(&mut app);
 
-    let retry = app.start_terminal(card, session.clone(), true, true);
+    let retry = app.start_terminal(card, session.clone(), true, TerminalStartIntent::Retry);
     assert!(iced::runtime::task::into_stream(retry).is_none());
 
     let mut view = View::empty(channel);
@@ -753,12 +753,12 @@ fn terminal_dispatch_during_reopening_allows_only_existing_owners() {
     reservation.pending_terminal_start = true;
     view.panes.push(reservation);
     app.workspace_model.views.push(view);
-    let create = app.start_terminal(card, session.clone(), true, false);
+    let create = app.start_terminal(card, session.clone(), true, TerminalStartIntent::Background);
     assert!(iced::runtime::task::into_stream(create).is_none());
     assert!(!app.terminal_start_in_flight(card));
 
     app.workspace_model.views.last_mut().unwrap().panes[0].pending_terminal_start = false;
-    let attach = app.start_terminal(card, session, true, false);
+    let attach = app.start_terminal(card, session, true, TerminalStartIntent::Background);
     assert!(iced::runtime::task::into_stream(attach).is_some());
     assert!(app.terminal_start_in_flight(card));
 }

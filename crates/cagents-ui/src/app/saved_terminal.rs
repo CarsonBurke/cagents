@@ -740,7 +740,12 @@ impl Cagents {
                     }
                 };
                 self.register_presence(card, exposure, residency);
-                self.terminal_started(card, source.id, Ok(*started))
+                self.terminal_started(
+                    card,
+                    TerminalStartIntent::Background,
+                    source.id,
+                    Ok(*started),
+                )
             }
             result => {
                 let entry = self.saved_terminals.entries.get_mut(&card).unwrap();

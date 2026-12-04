@@ -1209,6 +1209,7 @@ impl Cagents {
                 card,
                 terminal,
                 result,
+                ..
             }) => cosmic::Action::App(Message::TerminalFailure(Action::RetryFinished {
                 card,
                 operation,
@@ -1379,7 +1380,7 @@ impl Cagents {
                     card,
                     terminal,
                     result.map(|started| *started),
-                    current_operation,
+                    current_operation.then_some(TerminalStartIntent::Retry),
                 );
                 let (Some(prior), Some(refusal)) = (prior, refusal) else {
                     return task;
@@ -1418,7 +1419,8 @@ impl Cagents {
                             &format!("Retry didn't start anything. {message}"),
                         ))
                         .with_details(refusal)
-                        .with_key(NoticeKey::TerminalStart(card)),
+                        .with_key(NoticeKey::TerminalStart(card))
+                        .answering_request(),
                     );
                 } else {
                     if details.consequence == RECONNECT {
@@ -1478,6 +1480,7 @@ mod tests {
         app.fail_terminal_creation(
             card,
             "The workspace refused launch with token backend-secret",
+            true,
         );
         let report = app.terminal_details(card).unwrap().copy_text();
         assert!(report.contains("Code: start_failed"));
@@ -1491,6 +1494,7 @@ mod tests {
         app.fail_terminal_creation(
             card,
             "terminal worker failed to start: pin terminal launch directory /repo: No such file or directory (os error 2)",
+            true,
         );
         let details = app.terminal_details(card).unwrap();
         let report = details.copy_text();
@@ -1758,6 +1762,44 @@ mod tests {
         details.consequence = RETRY_RESUME.into();
         assert_eq!(details.attempt_caption(), RETRY_RESUME);
     }
+    #[test]
+    fn terminal_creation_and_retry_notices_keep_user_requests_during_an_outage() {
+        use crate::app::tests::{DAEMON_OUTAGE, DAEMON_OUTAGE_ERROR};
+
+        for requested in [false, true] {
+            let (mut app, card, _) = app_and_session();
+            app.fail_terminal_creation(card, DAEMON_OUTAGE_ERROR, requested);
+            let notice = app.status.take().unwrap();
+            assert_eq!(notice.key, Some(NoticeKey::TerminalStart(card)));
+            assert_eq!(notice.details.as_deref(), Some(DAEMON_OUTAGE_ERROR));
+            assert_eq!(notice.replaced_by(&DAEMON_OUTAGE), !requested);
+        }
+
+        let (mut app, card, _) = app_and_session();
+        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+            unreachable!()
+        };
+        session.continuity = TerminalContinuity::Live {
+            host_session_id: crate::model::HostSessionId::new("old-host"),
+            boot_id: crate::model::BootId::new("old-boot"),
+            host_incarnation: crate::model::HostIncarnation::new("old"),
+        };
+        let terminal = session.id;
+        app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
+        drop(app.retry_card(card));
+        let operation = app.terminal_failure.attempts[&card].operation;
+        drop(app.update_terminal_failure(Action::RetryFinished {
+            card,
+            operation,
+            terminal,
+            result: Err(DAEMON_OUTAGE_ERROR.into()),
+        }));
+        let notice = app.status.take().unwrap();
+        assert!(notice.message.contains("Retry didn't start anything."));
+        assert_eq!(notice.details.as_deref(), Some(DAEMON_OUTAGE_ERROR));
+        assert!(!notice.replaced_by(&DAEMON_OUTAGE));
+    }
+
     #[test]
     fn a_refused_retry_keeps_what_the_pane_knew_and_says_this_press_did_nothing() {
         for (message, code) in [

@@ -1993,6 +1993,7 @@ fn local_relaunch_retires_old_unread_without_acknowledging_it_or_same_session_re
             "old unread belongs to the old actor"
         );
         drop(app.update(Message::TerminalStarted {
+            intent: TerminalStartIntent::Background,
             card,
             terminal: original.id,
             result: Err("late predecessor attachment".into()),
@@ -2017,6 +2018,7 @@ fn local_relaunch_retires_old_unread_without_acknowledging_it_or_same_session_re
             "new actor's unread remains usable"
         );
         drop(app.update(Message::TerminalStarted {
+            intent: TerminalStartIntent::Background,
             card,
             terminal: current.id,
             result: Err("current relaunch unavailable".into()),

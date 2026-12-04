@@ -1510,6 +1510,7 @@ pub enum Action {
     /// through the daemon, or could not.
     OffstripClosed {
         card: CardId,
+        requested: bool,
         source: TerminalSession,
         result: Result<(), String>,
     },
@@ -4164,10 +4165,14 @@ impl Cagents {
                 let snapshot = match result {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
+                        let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
-                        self.status = Some(TransientNotice::error(format!(
-                            "The device accounts could not be read: {error}"
-                        )));
+                        self.status = Some(
+                            TransientNotice::error(format!(
+                                "The device accounts could not be read: {error}"
+                            ))
+                            .answering_request_if(requested),
+                        );
                         return Task::none();
                     }
                 };
@@ -4780,6 +4785,7 @@ impl Cagents {
             }
             Action::OffstripClosed {
                 card,
+                requested,
                 source,
                 result,
             } => {
@@ -4792,9 +4798,12 @@ impl Cagents {
                     // With its original card gone, the sign-in counts as ended.
                     Ok(()) => Task::batch([self.retire_offstrip_card(card), self.check_logins()]),
                     Err(error) => {
-                        self.status = Some(TransientNotice::error(format!(
-                            "The sign-in could not be stopped: {error}"
-                        )));
+                        self.status = Some(
+                            TransientNotice::error(format!(
+                                "The sign-in could not be stopped: {error}"
+                            ))
+                            .answering_request_if(requested),
+                        );
                         Task::none()
                     }
                 }
@@ -4830,7 +4839,7 @@ impl Cagents {
                     // Its strip is not on screen, so there is no card close
                     // to run: the daemon stops the login and the card is
                     // retired, which the next check takes as the end.
-                    Some(card) => self.close_offstrip_sign_in(card),
+                    Some(card) => self.close_offstrip_sign_in(card, true),
                     None => self.check_logins(),
                 }
             }
@@ -5972,7 +5981,7 @@ impl Cagents {
     /// Closes a sign-in card that is not on the strip on screen, which has
     /// no card close to run: the daemon closes its terminal - a no-op for
     /// one that has ended - and the card is then retired.
-    fn close_offstrip_sign_in(&mut self, card: CardId) -> Task<Message> {
+    fn close_offstrip_sign_in(&mut self, card: CardId, requested: bool) -> Task<Message> {
         let hosted = match self.card_state(card) {
             Some(CardState {
                 kind: CardKind::Terminal(session),
@@ -5995,6 +6004,7 @@ impl Cagents {
                 .and_then(|result| result);
             Message::AccountUi(Action::OffstripClosed {
                 card,
+                requested,
                 source,
                 result,
             })
@@ -6006,7 +6016,7 @@ impl Cagents {
     fn close_settled_sign_in(&mut self, provider: Provider, home: &Path) -> Task<Message> {
         match self.sign_in_card(provider, home) {
             Some(card) if !self.workspace.order().any(|id| id == card) => {
-                self.close_offstrip_sign_in(card)
+                self.close_offstrip_sign_in(card, false)
             }
             Some(card)
                 if self.ended_terminal(card).is_some()
@@ -10312,6 +10322,7 @@ mod app_tests {
         };
         let _ = app.update(Message::AccountUi(Action::OffstripClosed {
             card,
+            requested: false,
             source: source.clone(),
             result: Err("unreachable".into()),
         }));
@@ -10321,6 +10332,7 @@ mod app_tests {
         );
         let _ = app.update(Message::AccountUi(Action::OffstripClosed {
             card,
+            requested: false,
             source,
             result: Ok(()),
         }));
@@ -10380,7 +10392,7 @@ mod app_tests {
         });
         drop(app.select_worktree("/elsewhere".into(), false));
         assert!(!app.workspace.order().any(|id| id == card));
-        drop(app.close_offstrip_sign_in(card));
+        drop(app.close_offstrip_sign_in(card, false));
         (app, card, source)
     }
 
@@ -10421,6 +10433,7 @@ mod app_tests {
         for result in [Ok(()), Err("old close failed".into())] {
             let task = app.update(Message::AccountUi(Action::OffstripClosed {
                 card,
+                requested: false,
                 source: source.clone(),
                 result,
             }));
@@ -10500,6 +10513,7 @@ mod app_tests {
             for result in [Ok(()), Err("stale failure".into())] {
                 let task = app.update(Message::AccountUi(Action::OffstripClosed {
                     card,
+                    requested: false,
                     source: source.clone(),
                     result,
                 }));
@@ -10527,6 +10541,7 @@ mod app_tests {
         let (mut app, card, source) = offstrip_close_fixture();
         let task = app.update(Message::AccountUi(Action::OffstripClosed {
             card,
+            requested: false,
             source,
             result: Err("original unavailable".into()),
         }));
@@ -10546,6 +10561,7 @@ mod app_tests {
         assert!(app.workspace.order().any(|id| id == card));
         let task = app.update(Message::AccountUi(Action::OffstripClosed {
             card,
+            requested: false,
             source,
             result: Ok(()),
         }));
@@ -10575,6 +10591,7 @@ mod app_tests {
             assert_eq!(current.launch, source.launch);
             let task = app.update(Message::AccountUi(Action::OffstripClosed {
                 card,
+                requested: false,
                 source,
                 result: Ok(()),
             }));
@@ -16064,6 +16081,56 @@ mod app_tests {
                 state.usage().snapshot.as_ref().unwrap().detail.as_deref(),
                 Some("history")
             );
+        }
+    }
+
+    #[test]
+    fn device_account_transport_failure_answers_a_queued_manual_refresh() {
+        use crate::app::tests::{DAEMON_OUTAGE, DAEMON_OUTAGE_ERROR};
+
+        for requested in [false, true] {
+            let mut app = context_inspector_test_app(false);
+            let id = Account::system(Provider::Codex).id();
+            if requested {
+                let owner = app.account_ui.account(&id).unwrap().owner;
+                app.account_ui.discovery_manual.insert(id, owner);
+            }
+            let generation = app.account_ui.discovery_generation;
+            drop(app.update_account_ui(Action::RemoteLoaded(
+                generation,
+                Err(DAEMON_OUTAGE_ERROR.into()),
+            )));
+            let notice = app.status.take().unwrap();
+            assert!(
+                notice
+                    .message
+                    .starts_with("The device accounts could not be read")
+            );
+            assert_eq!(notice.replaced_by(&DAEMON_OUTAGE), !requested);
+            assert!(app.account_ui.discovery_manual.is_empty());
+        }
+    }
+
+    #[test]
+    fn offstrip_sign_in_transport_failure_answers_cancel_only() {
+        use crate::app::tests::{DAEMON_OUTAGE, DAEMON_OUTAGE_ERROR};
+
+        for requested in [false, true] {
+            let (mut app, card, source) = offstrip_close_fixture();
+            drop(app.update_account_ui(Action::OffstripClosed {
+                card,
+                requested,
+                source,
+                result: Err(DAEMON_OUTAGE_ERROR.into()),
+            }));
+            let notice = app.status.take().unwrap();
+            assert!(
+                notice
+                    .message
+                    .starts_with("The sign-in could not be stopped")
+            );
+            assert_eq!(notice.replaced_by(&DAEMON_OUTAGE), !requested);
+            assert!(app.card_state(card).unwrap().existence.is_open());
         }
     }
 
