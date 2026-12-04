@@ -6,6 +6,9 @@ use std::path::PathBuf;
 /// A window-related event.
 #[derive(PartialEq, Clone, Debug)]
 pub enum Event {
+    /// The native keyboard layout changed.
+    KeyboardLayoutChanged(Option<crate::keyboard::Layout>),
+
     /// A window was opened.
     Opened {
         /// The position of the opened window. This is relative to the top-left corner of the desktop

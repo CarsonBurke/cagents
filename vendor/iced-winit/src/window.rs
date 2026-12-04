@@ -87,6 +87,8 @@ where
                     f64::from(resize_border),
                 ),
                 raw: window,
+                #[cfg(wayland_platform)]
+                keyboard_layout: None,
                 state,
                 exit_on_close_request,
                 surface,
@@ -196,6 +198,8 @@ where
     P::Theme: theme::Base,
 {
     pub raw: Arc<dyn winit::window::Window>,
+    #[cfg(wayland_platform)]
+    pub(crate) keyboard_layout: Option<winit_wayland::KeyboardLayout>,
     pub state: State<P>,
     pub viewport_version: u64,
     pub drag_resize_window_func: Option<

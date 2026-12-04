@@ -255,6 +255,11 @@ impl Window {
     }
 
     #[inline]
+    pub(crate) fn keyboard_layout(&self) -> Option<crate::KeyboardLayout> {
+        self.window_state.lock().unwrap().keyboard_layout.clone()
+    }
+
+    #[inline]
     pub fn xdg_window_state(&self) -> Option<sctk::reexports::csd_frame::WindowState> {
         self.window_state.lock().unwrap().last_configure.as_ref().map(|c| c.state)
     }
