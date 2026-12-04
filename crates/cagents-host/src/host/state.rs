@@ -23,6 +23,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subscriptions::Subscriptions;
+#[cfg(test)]
+pub(super) use transcript::before_metadata_read;
 pub(super) use transcript::{DescriptorProjection, resolve_current_transcript};
 
 #[cfg(test)]
