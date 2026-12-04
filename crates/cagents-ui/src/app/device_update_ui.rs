@@ -53,8 +53,9 @@ struct Offer {
     need: Need,
     /// Why this computer cannot send its cagents there, when it cannot.
     blocked: Option<String>,
-    /// Whether opening it would have replaced this window, as a switch does.
-    replace: bool,
+    /// Whether a retry should replace this window. An intervening successful
+    /// open clears the retry while allowing the update to report its result.
+    retry_replace: Option<bool>,
 }
 
 struct Run {
@@ -114,6 +115,17 @@ struct Subject<'a> {
 }
 
 impl Cagents {
+    pub(super) fn device_window_opened(&mut self, device: &str) {
+        if let Some(offer) = self
+            .device_update_ui
+            .offer
+            .as_mut()
+            .filter(|offer| offer.device == device)
+        {
+            offer.retry_replace = None;
+        }
+    }
+
     fn device_update_subject(&self) -> Option<Subject<'_>> {
         let state = &self.device_update_ui;
         if let Some(offer) = &state.offer {
@@ -189,7 +201,7 @@ impl Cagents {
                     device,
                     need,
                     blocked,
-                    replace,
+                    retry_replace: Some(replace),
                 });
                 Task::none()
             }
@@ -257,6 +269,9 @@ impl Cagents {
                         else {
                             return Task::none();
                         };
+                        let Some(replace) = offer.retry_replace else {
+                            return Task::none();
+                        };
                         let Some(index) = self
                             .device_ui
                             .devices
@@ -266,7 +281,7 @@ impl Cagents {
                             return Task::none();
                         };
                         self.report_status_notice();
-                        self.update_device(if offer.replace {
+                        self.update_device(if replace {
                             device_ui::Action::Device(index)
                         } else {
                             device_ui::Action::OpenDeviceWindow(index)

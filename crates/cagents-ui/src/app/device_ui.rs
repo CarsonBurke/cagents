@@ -1599,6 +1599,9 @@ impl Cagents {
             } => {
                 self.device_ui.busy = false;
                 self.device_ui.switching = None;
+                if result.is_ok() {
+                    self.device_window_opened(&device);
+                }
                 match result {
                     Ok(Some(opened)) => {
                         if let Some(reason) = self.device_switch_blocker() {
