@@ -5209,6 +5209,13 @@ fn unix_websocket_rejects_oversized_frame_before_receiving_its_payload() {
 // production launcher supplies its explicit child environment; this test
 // never changes caller authority or performs discovery or authentication.
 fn claude_initialization_pipe(body: &str) -> (tempfile::TempDir, LocalHandle) {
+    claude_pipe_with_updates(body, |_| {})
+}
+
+fn claude_pipe_with_updates(
+    body: &str,
+    notify: impl Fn(Update) + Send + Sync + 'static,
+) -> (tempfile::TempDir, LocalHandle) {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let provider = directory.path().join("claude");
@@ -5231,7 +5238,7 @@ fn claude_initialization_pipe(body: &str) -> (tempfile::TempDir, LocalHandle) {
     let (spec, mut adapter) = super::super::protocol::claude::create(&launch).unwrap();
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
-    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, notify).unwrap();
     (directory, handle)
 }
 
@@ -5406,6 +5413,70 @@ sys.stdin.read()
     let shown = until(&handle, |snapshot| snapshot.usage.context_tokens == 20);
     assert_eq!(shown.usage.context_budget(), 80);
     handle.close().unwrap();
+}
+
+#[test]
+fn claude_missing_stop_reply_finishes_the_managed_run_while_the_pipe_is_idle() {
+    use crate::agent_execution::{State, Update as RunUpdate};
+
+    let (send, receive) = crossbeam_channel::unbounded();
+    let (_directory, handle) = claude_pipe_with_updates(
+        r#"def send(frame): print(json.dumps(frame), flush=True)
+send({'type': 'control_response', 'response': {'subtype': 'success',
+      'request_id': request['request_id'], 'response': {}}})
+assert json.loads(sys.stdin.readline())['type'] == 'user'
+send({'type': 'assistant', 'uuid': 'answer', 'message': {'id': 'answer',
+      'role': 'assistant', 'content': [{'type': 'text', 'text': 'Partial answer'}]}})
+assert json.loads(sys.stdin.readline())['request']['subtype'] == 'interrupt'
+send({'type': 'result', 'uuid': 'first-result', 'subtype': 'error_during_execution',
+      'terminal_reason': 'aborted_streaming', 'is_error': True,
+      'errors': ['[ede_diagnostic] Turn cut short'],
+      'usage': {'input_tokens': 12, 'output_tokens': 5}})
+send({'type': 'keep_alive'})
+assert json.loads(sys.stdin.readline())['type'] == 'user'
+send({'type': 'result', 'uuid': 'second-result', 'subtype': 'success', 'is_error': False})
+sys.stdin.read()
+"#,
+        move |update| {
+            if let Update::Execution {
+                run,
+                update: RunUpdate::Finished { state, result },
+            } = update
+            {
+                let _ = send.send((run, state, result));
+            }
+        },
+    );
+    until(&handle, |snapshot| snapshot.ready);
+    let prompt = |text: &str| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode: crate::chat::PromptMode::Send,
+    };
+    let first = crate::model::RunId::new();
+    handle.command_for_run(first, prompt("First")).unwrap();
+    handle.command(Command::Interrupt).unwrap();
+
+    let (run, state, result) = receive.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert_eq!((run, state), (first, State::Failed));
+    assert_eq!(result.text, "Partial answer");
+    assert_eq!(
+        (result.usage.input_tokens, result.usage.output_tokens),
+        (12, 5)
+    );
+    assert_eq!(
+        result.diagnostic.as_deref(),
+        Some("Claude ended the turn before confirming Stop. [ede_diagnostic] Turn cut short")
+    );
+
+    let second = crate::model::RunId::new();
+    handle.command_for_run(second, prompt("Second")).unwrap();
+    let (run, state, _) = receive
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap();
+    assert_eq!((run, state), (second, State::Succeeded));
+    handle.close().unwrap();
+    assert!(handle.failure().is_none());
 }
 
 // A visible conversation's automatic context request is expendable. A

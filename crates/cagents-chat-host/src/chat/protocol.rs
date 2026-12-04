@@ -1,7 +1,7 @@
 //! Provider JSON protocols used by daemon-owned pipe and Unix WebSocket transports.
 use super::{Command, Event, Launch};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
 pub mod acp;
 pub mod claude;
@@ -666,9 +666,17 @@ pub trait Adapter: Send {
     }
     /// Whether a settled turn's outcome still waits on a provider reply, such
     /// as the acknowledgement of an interrupt sent before its result arrived.
-    /// Closing keeps reading the provider until that reply decides it.
+    /// Closing keeps reading while the outcome is pending.
     fn outcome_pending(&self) -> bool {
         false
+    }
+    /// The first pending outcome that can settle without another frame.
+    fn outcome_deadline(&self) -> Option<Instant> {
+        None
+    }
+    /// Settle one due outcome in its own step so its turn keeps its scope.
+    fn expire_outcome(&mut self, _now: Instant) -> Option<Step> {
+        None
     }
     /// Exact inputs still known to be held, in the order they would run.
     /// `None` means this adapter has no verified recovery queue to report.

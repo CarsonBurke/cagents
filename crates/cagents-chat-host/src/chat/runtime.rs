@@ -3719,6 +3719,18 @@ fn accepts_courier_steer(state: &Snapshot) -> bool {
 }
 
 impl Actor {
+    fn poll_timeout_at(timeout: i32, deadline: Option<Instant>) -> i32 {
+        let Some(at) = deadline else { return timeout };
+        let delay = at.saturating_duration_since(Instant::now());
+        let millis = delay.as_nanos().div_ceil(1_000_000);
+        let retry = i32::try_from(millis).unwrap_or(i32::MAX);
+        if timeout < 0 {
+            retry
+        } else {
+            timeout.min(retry)
+        }
+    }
+
     fn metadata_poll(&self, timeout: i32) -> ([libc::pollfd; 2], i32) {
         let wake = self.adapter.metadata_wake().unwrap_or_default();
         let watches = wake.watches.map(|watch| libc::pollfd {
@@ -3726,18 +3738,7 @@ impl Actor {
             events: libc::POLLIN,
             revents: 0,
         });
-        let mut timeout = timeout;
-        if let Some(at) = wake.retry_at {
-            let delay = at.saturating_duration_since(Instant::now());
-            let millis = delay.as_nanos().div_ceil(1_000_000);
-            let retry = i32::try_from(millis).unwrap_or(i32::MAX);
-            timeout = if timeout < 0 {
-                retry
-            } else {
-                timeout.min(retry)
-            };
-        }
-        (watches, timeout)
+        (watches, Self::poll_timeout_at(timeout, wake.retry_at))
     }
 
     fn refresh_metadata(&mut self, changed: bool) -> Result<(), String> {
@@ -3872,9 +3873,8 @@ impl Actor {
                         Err(error) => interrupt_error = error,
                     }
                 }
-                // A result that arrives before the interrupt's acknowledgement
-                // settles the turn, but only that acknowledgement says whether
-                // it was cancelled. Returning before it drops the outcome.
+                // Keep draining while a settled turn's outcome is pending,
+                // so a matching reply still has a chance to confirm Stop.
                 let settled = self.pending.is_empty()
                     && (courier_only || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy);
                 if settled && !self.adapter.outcome_pending() {
@@ -3994,6 +3994,11 @@ impl Actor {
             }
             if self.output.len() > FRAME_LIMIT {
                 return Err("Provider stdout frame exceeds 32 MiB".into());
+            }
+            // Check every bounded parse pass, even with more frames ready.
+            let now = Instant::now();
+            while let Some(step) = self.adapter.expire_outcome(now) {
+                self.provider_step(step)?;
             }
             if !frames_ready
                 && !stdout_eof
@@ -4131,6 +4136,7 @@ impl Actor {
                 -1
             };
             let ([first, second], poll_timeout) = self.metadata_poll(timeout);
+            let poll_timeout = Self::poll_timeout_at(poll_timeout, self.adapter.outcome_deadline());
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
