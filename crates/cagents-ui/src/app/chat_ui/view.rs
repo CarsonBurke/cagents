@@ -10874,6 +10874,8 @@ fn model_list<'a>(
 mod frame_cost;
 #[cfg(test)]
 mod issue1506_tests;
+#[cfg(test)]
+mod keyboard_tests;
 
 #[cfg(test)]
 mod gallery_tests;
