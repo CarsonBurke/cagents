@@ -19,8 +19,7 @@ fn a_worktree_creation_error_survives_the_daemon_health_banner() {
         },
     );
     let notice = &app.notices.recent().next().unwrap().notice;
-    assert_eq!(notice.message, "Could not create the worktree");
-    assert_eq!(notice.details.as_deref(), Some(reason));
+    assert_eq!(notice.message, reason);
 }
 
 #[test]
