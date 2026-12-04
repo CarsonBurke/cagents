@@ -6582,7 +6582,7 @@ mod tests {
     }
 
     fn replay_prompt_steps(
-        send: Command,
+        send_prompt: Command,
         prompt: Step,
         decoded: impl IntoIterator<Item = Step>,
     ) -> ManagedReplay {
@@ -6664,7 +6664,7 @@ mod tests {
         )
         .unwrap();
         handle.check_update_readiness().unwrap();
-        handle.command(send).unwrap();
+        handle.command(send_prompt).unwrap();
         for _ in 1..count {
             handle.command(Command::Refresh).unwrap();
         }
