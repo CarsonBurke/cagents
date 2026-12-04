@@ -19,7 +19,7 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -4121,17 +4121,34 @@ impl ClientHandle {
     pub fn proof(&self) -> Option<HostSessionProof> {
         Some(self.inner.proof.clone())
     }
+    fn lock_pending_reply<'a, T>(
+        &self,
+        replies: &'a Mutex<BTreeMap<u64, T>>,
+        disconnected: &'static str,
+    ) -> Result<MutexGuard<'a, BTreeMap<u64, T>>, &'static str> {
+        #[cfg(test)]
+        tests::pause_before_reply_admission();
+        let pending = replies.lock().unwrap_or_else(|p| p.into_inner());
+        // The reader marks the connection dead before draining this same map.
+        // Check under its lock so no request can register after the drain.
+        if !self.is_connected() {
+            return Err(disconnected);
+        }
+        Ok(pending)
+    }
+
     fn request_response(
         &self,
         request: ClientRequest,
     ) -> Result<Option<crate::model::TerminalSession>, StartFailure> {
-        if !self.inner.alive.load(Ordering::Acquire) {
-            return Err("Chat is disconnected; exact reattachment is required".into());
+        let disconnected = "Chat is disconnected; exact reattachment is required";
+        if !self.is_connected() {
+            return Err(disconnected.into());
         }
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = crossbeam_channel::bounded(1);
         {
-            let mut pending = self.inner.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut pending = self.lock_pending_reply(&self.inner.pending, disconnected)?;
             if pending.len() >= 64 {
                 return Err("Chat client command capacity reached".into());
             }
@@ -4193,17 +4210,14 @@ impl ClientHandle {
         if !command.queries_file_changes() {
             return Err("Expected a file changes cache query".into());
         }
-        if !self.inner.alive.load(Ordering::Acquire) {
-            return Err("Chat is disconnected; retained file pages remain readable".into());
+        let disconnected = "Chat is disconnected; retained file pages remain readable";
+        if !self.is_connected() {
+            return Err(disconnected.into());
         }
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = crossbeam_channel::bounded(1);
         {
-            let mut pending = self
-                .inner
-                .file_pending
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut pending = self.lock_pending_reply(&self.inner.file_pending, disconnected)?;
             if pending.len() >= 64 {
                 return Err("File changes request capacity reached".into());
             }
@@ -4254,25 +4268,18 @@ impl ClientHandle {
         let mut text = String::new();
         text.try_reserve_exact(source.bytes as usize)
             .map_err(|_| "Could not allocate text copy buffer".to_string())?;
+        let disconnected = "Chat is disconnected; text copy is unavailable";
         loop {
-            if !self.inner.alive.load(Ordering::Acquire) {
-                return Err("Chat is disconnected; text copy is unavailable".into());
+            if !self.is_connected() {
+                return Err(disconnected.into());
             }
             text_copy_remaining(deadline)?;
             let offset = text.len() as u64;
             let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
             let (reply, response) = crossbeam_channel::bounded(1);
             {
-                let mut pending = self
-                    .inner
-                    .text_copy_pending
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                // Disconnect sets alive before draining this same map. Recheck
-                // under its lock so a request cannot be stranded after the drain.
-                if !self.inner.alive.load(Ordering::Acquire) {
-                    return Err("Chat is disconnected; text copy is unavailable".into());
-                }
+                let mut pending =
+                    self.lock_pending_reply(&self.inner.text_copy_pending, disconnected)?;
                 pending.insert(id, reply);
             }
             let result = transmit_text_copy(
