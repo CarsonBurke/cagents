@@ -187,11 +187,17 @@ struct Omp {
 struct StateRequest {
     id: String,
     activity: ActivityStamp,
+    stop_probe: bool,
 }
 
 /// Old OMP can stop between loops without emitting a terminal agent_end.
 /// Parent boundaries and session changes retire any pending stop proof.
-enum LegacyContinuation {
+struct LegacyContinuation {
+    run: Option<crate::model::RunId>,
+    stop: LegacyStop,
+}
+
+enum LegacyStop {
     Paused,
     Aborting(String),
     AwaitingIdle,
@@ -364,6 +370,12 @@ impl Omp {
             self.state_request = Some(StateRequest {
                 id: id.clone(),
                 activity: self.activity.stamp(),
+                stop_probe: self
+                    .legacy_continuation
+                    .as_ref()
+                    .is_some_and(|continuation| {
+                        matches!(continuation.stop, LegacyStop::AwaitingIdle)
+                    }),
             });
             if let Some((probe, _)) = self
                 .execution
@@ -1076,9 +1088,8 @@ impl Adapter for Omp {
             }
             Command::Interrupt => {
                 let request = self.request("abort");
-                // The conversation-level ACK has no managed prompt outcome.
-                if self.legacy_continuation.is_some() && self.execution.is_none() {
-                    self.legacy_continuation = Some(LegacyContinuation::Aborting(text(&request, "id").into()));
+                if let Some(continuation) = &mut self.legacy_continuation {
+                    continuation.stop = LegacyStop::Aborting(text(&request, "id").into());
                 }
                 step.writes.push(request);
             }
@@ -1186,6 +1197,11 @@ impl Adapter for Omp {
                     else {
                         return Ok(step);
                     };
+                    // A Stop probe samples the paused turn. Its metadata can
+                    // also be stale once live activity has advanced.
+                    if request.stop_probe && request.activity != self.activity.stamp() {
+                        return Ok(step);
+                    }
                     Some(request)
                 } else {
                     None
@@ -1206,13 +1222,19 @@ impl Adapter for Omp {
                 }
                 let tracked_compaction =
                     command == "compact" && std::mem::take(&mut self.track_compaction);
-                let continuation_abort = command == "abort"
-                    && matches!(&self.legacy_continuation, Some(LegacyContinuation::Aborting(id))
-                        if frame["id"].as_str() == Some(id.as_str()));
-                if continuation_abort {
-                    self.legacy_continuation = Some(LegacyContinuation::Paused);
-                }
                 let success = frame["success"].as_bool();
+                if command == "abort"
+                    && let Some(continuation) = &mut self.legacy_continuation
+                    && matches!(&continuation.stop, LegacyStop::Aborting(id)
+                        if frame["id"].as_str() == Some(id.as_str()))
+                {
+                    if success == Some(true) {
+                        continuation.stop = LegacyStop::AwaitingIdle;
+                        step.writes.push(self.request("get_state"));
+                        return Ok(step);
+                    }
+                    continuation.stop = LegacyStop::Paused;
+                }
                 if success != Some(true) {
                     let error = text(&frame, "error");
                     if tracked_compaction {
@@ -1276,10 +1298,6 @@ impl Adapter for Omp {
                 }
                 match command {
                     "negotiate_protocol" => step = self.refresh(),
-                    "abort" if continuation_abort => {
-                        self.legacy_continuation = Some(LegacyContinuation::AwaitingIdle);
-                        step.writes.push(self.request("get_state"));
-                    }
                     "follow_up" => {
                         step.writes.push(self.request("get_state"));
                     }
@@ -1359,19 +1377,35 @@ impl Adapter for Omp {
                         let streaming = data["isStreaming"].as_bool();
                         let compacting = data["isCompacting"].as_bool();
                         let idle = streaming == Some(false) && compacting == Some(false);
+                        // OMP added isSettled and prompt_result together. A modern
+                        // idle snapshot can precede the exact prompt outcome.
+                        let legacy = data.get("isSettled").is_none();
                         if let Some(requested_at) = requested_at {
-                            let stopped = idle
-                                && self.activity.stamp() == requested_at
-                                && matches!(
-                                    self.legacy_continuation,
-                                    Some(LegacyContinuation::AwaitingIdle)
-                                );
                             self.activity
                                 .observe_snapshot(requested_at, streaming, compacting);
-                            if stopped {
-                                self.legacy_continuation = None;
-                                if self.activity.end_turn() {
-                                    step.events.push(Event::TurnSettled);
+                            if idle
+                                && self.activity.stamp() == requested_at
+                                && let Some(continuation) =
+                                    self.legacy_continuation.take_if(|continuation| {
+                                        matches!(continuation.stop, LegacyStop::AwaitingIdle)
+                                    })
+                                && (legacy || continuation.run.is_none())
+                                && self.activity.end_turn()
+                            {
+                                self.turn_outcome = None;
+                                step.events.push(Event::TurnSettled);
+                                if let Some(execution) =
+                                    self.execution.as_ref().filter(|execution| {
+                                        Some(execution.run) == continuation.run
+                                            && execution.session.as_deref() == Some(id)
+                                    })
+                                {
+                                    let request = execution.request.clone();
+                                    self.finish_execution(
+                                        &request,
+                                        crate::notifications::Kind::Cancelled,
+                                        &mut step,
+                                    );
                                 }
                             }
                         }
@@ -1433,10 +1467,8 @@ impl Adapter for Omp {
                         self.usage.context_tokens = usage["tokens"].as_u64().unwrap_or(0);
                         self.usage.context_limit = usage["contextWindow"].as_u64().unwrap_or(0);
                         step.events.push(Event::Usage(self.usage.clone()));
-                        // OMP added isSettled and prompt_result together. A modern
-                        // idle snapshot can precede the exact prompt outcome.
                         if idle
-                            && data.get("isSettled").is_none()
+                            && legacy
                             && let Some((request, outcome)) =
                                 self.execution.as_ref().and_then(|execution| {
                                     let (probe, outcome) = execution.completion_probe.as_ref()?;
@@ -1776,13 +1808,22 @@ impl Adapter for Omp {
             }
             "agent_end" if agent_continues(&frame) => {
                 // OMP can yield for maintenance or asynchronous delivery and
-                // resume the same run. Older runtimes omit this field, so only
-                // an explicit false excludes the terminal boundary below.
+                // resume the same run. The legacy event omits `yielded`.
                 self.activity.continue_turn();
-                self.legacy_continuation = frame
-                    .get("yielded")
-                    .is_none()
-                    .then_some(LegacyContinuation::Paused);
+                let execution = self.execution.as_ref();
+                // A start before the prompt acknowledgement could belong to
+                // another turn. Only remember a run we can associate with this pause.
+                self.legacy_continuation = (frame.get("yielded").is_none()
+                    && execution.is_none_or(|execution| {
+                        execution.observing
+                            && execution.acknowledged_start
+                            && execution.session.is_some()
+                            && execution.session == self.session_id
+                    }))
+                .then(|| LegacyContinuation {
+                    run: execution.map(|execution| execution.run),
+                    stop: LegacyStop::Paused,
+                });
                 step.events.push(self.activity_status());
             }
             "agent_end" => {
@@ -4711,29 +4752,90 @@ mod tests {
     }
 
     #[test]
-    fn an_abort_ack_does_not_replace_a_managed_runs_exact_outcome() {
+    fn an_abort_ack_preserves_the_exact_outcome_on_modern_omp() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
         let (mut adapter, run, _) = captured_legacy_run(true, "stop");
+        let prompt = adapter.execution.as_ref().unwrap().request.clone();
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":false}))
+            .unwrap();
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        let acknowledged = adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+        let mut state = state_reply(
+            &acknowledged.writes[0],
+            adapter.session_id.as_deref().unwrap(),
+        );
+        state["data"]["isSettled"] = true.into();
+        let idle = adapter.receive(state).unwrap();
+        assert!(adapter.activity.is_busy());
+        assert!(!idle.events.iter().any(|event| matches!(
+            event,
+            Event::Execution { .. } | Event::TurnSettled | Event::TurnFinished { .. }
+        )));
+        let result = adapter
+            .receive(json!({"type":"prompt_result","id":prompt,"status":"completed"}))
+            .unwrap();
+        assert!(result.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished {
+                outcome: Kind::Succeeded
+            },
+        }));
+    }
+
+    #[test]
+    fn stale_legacy_abort_proof_cannot_settle_a_resumed_managed_turn() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        for acknowledge_before_resume in [false, true] {
+            let (mut adapter, run, _) = captured_legacy_run(true, "stop");
+            let prompt = adapter.execution.as_ref().unwrap().request.clone();
+            adapter
+                .receive(json!({"type":"agent_end","isTerminal":false}))
+                .unwrap();
+            let interrupt = adapter.command(Command::Interrupt).unwrap();
+            let ack = abort_reply(&interrupt.writes[0]);
+            let probe = acknowledge_before_resume.then(|| {
+                let step = adapter.receive(ack.clone()).unwrap();
+                state_reply(&step.writes[0], adapter.session_id.as_deref().unwrap())
+            });
+
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            let stale = adapter.receive(probe.unwrap_or(ack)).unwrap();
+            assert!(stale.writes.is_empty());
+            assert!(stale.events.is_empty());
+            assert!(adapter.activity.is_busy());
+            let result = adapter
+                .receive(json!({"type":"prompt_result","id":prompt,"status":"completed"}))
+                .unwrap();
+            assert!(result.events.contains(&Event::Execution {
+                run,
+                event: ProviderEvent::Finished {
+                    outcome: Kind::Succeeded
+                },
+            }));
+        }
+    }
+
+    #[test]
+    fn a_legacy_abort_does_not_attribute_an_unacknowledged_turn_to_a_managed_prompt() {
+        let (mut adapter, _, _) = captured_legacy_run(false, "stop");
+        let prompt = adapter.execution.as_ref().unwrap().request.clone();
+        adapter
+            .receive(json!({"type":"response","id":prompt,"command":"prompt","success":true}))
+            .unwrap();
         adapter
             .receive(json!({"type":"agent_end","isTerminal":false}))
             .unwrap();
         let interrupt = adapter.command(Command::Interrupt).unwrap();
         let acknowledged = adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
         assert!(acknowledged.writes.is_empty());
-        let probe = adapter.request("get_state");
-        let session = adapter.session_id.clone().unwrap();
-        let idle = adapter.receive(state_reply(&probe, &session)).unwrap();
         assert!(adapter.activity.is_busy());
-        assert!(!idle.events.iter().any(|event| matches!(
-            event,
-            Event::Execution { .. } | Event::TurnSettled | Event::TurnFinished { .. }
-        )));
-        assert!(
+        assert_eq!(
             adapter
                 .execution
                 .as_ref()
-                .is_some_and(|execution| execution.run == run
-                    && execution.observing
-                    && !execution.settled)
+                .map(|execution| execution.request.as_str()),
+            Some(prompt.as_str()),
         );
     }
 
