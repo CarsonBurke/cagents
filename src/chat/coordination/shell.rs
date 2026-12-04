@@ -23,6 +23,16 @@ pub(crate) struct Simple {
     /// Whether it runs only if the command before it failed, as after `||`,
     /// so the line does not say that it ran.
     pub(crate) guarded: bool,
+    /// How this command can pass its result to the next one.
+    pub(crate) next_result: NextResult,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum NextResult {
+    #[default]
+    None,
+    Pipe,
+    OnSuccess,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -45,7 +55,10 @@ enum Token {
     /// ends a simple command.
     Separator(&'static str),
     /// A redirection operator; the word after it is its target.
-    Redirect(&'static str),
+    Redirect {
+        operator: &'static str,
+        stdout: bool,
+    },
 }
 
 /// The simple commands in `line`, in order, unwrapping `sh -c SCRIPT` and its
@@ -69,60 +82,7 @@ const RESERVED: &[&str] = &[
 const MAX_NESTING: usize = 4;
 
 fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
-    let (tokens, mut heredocs) = lex(line, depth)?;
-    let mut simples = Vec::new();
-    let mut current = Simple::default();
-    let mut assignments = true;
-    let mut tokens = tokens.into_iter();
-    let finish = |current: &mut Simple, simples: &mut Vec<Simple>| {
-        let simple = std::mem::take(current);
-        if !simple.argv.is_empty() {
-            simples.push(simple);
-        }
-    };
-    while let Some(token) = tokens.next() {
-        match token {
-            Token::Word(word) => {
-                if assignments && is_assignment(&word) {
-                    continue;
-                }
-                assignments = false;
-                current.argv.push(word);
-            }
-            Token::Redirect(operator) => {
-                let target = match tokens.next() {
-                    Some(Token::Word(word)) => word,
-                    _ => return None,
-                };
-                match operator {
-                    "<<" | "<<-" => {
-                        // `lex` gives every heredoc operator a body.
-                        let body = if heredocs.is_empty() {
-                            String::new()
-                        } else {
-                            heredocs.remove(0)
-                        };
-                        current.stdin = Stdin::Text(body);
-                    }
-                    "<<<" => current.stdin = Stdin::Text(format!("{target}\n")),
-                    "<" => current.stdin = Stdin::File(target),
-                    _ => {}
-                }
-            }
-            // A pipeline may go on past the end of a line.
-            Token::Separator("\n") if current.argv.is_empty() && current.stdin == Stdin::Pipe => {}
-            Token::Separator(separator) => {
-                finish(&mut current, &mut simples);
-                assignments = true;
-                match separator {
-                    "|" => current.stdin = Stdin::Pipe,
-                    "||" => current.guarded = true,
-                    _ => {}
-                }
-            }
-        }
-    }
-    finish(&mut current, &mut simples);
+    let (simples, _) = simple_commands(line, depth, true)?;
     if simples
         .iter()
         .any(|simple| RESERVED.contains(&simple.argv[0].as_str()))
@@ -142,8 +102,115 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
     Some(unwrapped)
 }
 
+/// Reads command words without reading stdin or descending into shell wrappers.
+/// The flag says whether the final command supplies the script's exit status
+/// and can print to its output.
+pub(crate) fn commands_without_stdin(line: &str) -> Option<(Vec<Simple>, bool)> {
+    simple_commands(line, 0, false)
+}
+
+fn simple_commands(line: &str, depth: usize, capture_stdin: bool) -> Option<(Vec<Simple>, bool)> {
+    let (tokens, heredocs) = lex(line, depth, capture_stdin)?;
+    let mut heredocs = heredocs.into_iter();
+    let mut simples = Vec::new();
+    let mut current = Simple::default();
+    let mut assignments = true;
+    let mut has_command = false;
+    let mut final_status = false;
+    let mut tokens = tokens.into_iter();
+    let mut redirected_output = false;
+    // The result of a command inside an optional subshell does not establish
+    // that the subshell ran, even when an inner command followed `&&`.
+    let mut groups = Vec::new();
+    let finish = |current: &mut Simple, simples: &mut Vec<Simple>| {
+        let simple = std::mem::take(current);
+        if !simple.argv.is_empty() {
+            simples.push(simple);
+        }
+    };
+    while let Some(token) = tokens.next() {
+        match token {
+            Token::Word(word) => {
+                has_command = true;
+                if capture_stdin && assignments && is_assignment(&word) {
+                    continue;
+                }
+                assignments = false;
+                current.argv.push(word);
+            }
+            Token::Redirect { operator, stdout } => {
+                has_command = true;
+                let target = match tokens.next() {
+                    Some(Token::Word(word)) => word,
+                    _ => return None,
+                };
+                redirected_output |= stdout;
+                match operator {
+                    _ if !capture_stdin && operator.starts_with('<') => {
+                        current.stdin = Stdin::Unknown;
+                    }
+                    _ if !capture_stdin => {}
+                    "<<" | "<<-" => {
+                        // `lex` gives every heredoc operator a body.
+                        current.stdin = Stdin::Text(heredocs.next().unwrap_or_default());
+                    }
+                    "<<<" => current.stdin = Stdin::Text(format!("{target}\n")),
+                    "<" => current.stdin = Stdin::File(target),
+                    _ => {}
+                }
+            }
+            // A pipeline may go on past the end of a line.
+            Token::Separator("\n")
+                if !has_command && (current.stdin == Stdin::Pipe || current.guarded) => {}
+            Token::Separator(separator) => {
+                let guarded = current.guarded || groups.last().copied().unwrap_or(false);
+                if has_command {
+                    let reports = !current.argv.is_empty() && !guarded && !redirected_output;
+                    final_status = reports && matches!(separator, ";" | "\n" | ")");
+                    if reports {
+                        current.next_result = match separator {
+                            "|" => NextResult::Pipe,
+                            "&&" => NextResult::OnSuccess,
+                            _ => NextResult::None,
+                        };
+                    }
+                } else if matches!(separator, "&" | "|" | "||" | "&&") {
+                    // An operator after `)` can still hide the group's result.
+                    final_status = false;
+                }
+                finish(&mut current, &mut simples);
+                assignments = true;
+                has_command = false;
+                redirected_output = false;
+                match separator {
+                    "|" => current.stdin = Stdin::Pipe,
+                    "||" => current.guarded = true,
+                    "(" => {
+                        groups.push(guarded);
+                        final_status = false;
+                    }
+                    ")" if groups.pop().is_none() => final_status = false,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if has_command {
+        final_status = !current.argv.is_empty() && !current.guarded && !redirected_output;
+    }
+    finish(&mut current, &mut simples);
+    if !groups.is_empty()
+        || simples
+            .iter()
+            .any(|simple| simple.argv[0] == "!" || RESERVED.contains(&simple.argv[0].as_str()))
+    {
+        final_status = false;
+    }
+    Some((simples, final_status))
+}
+
 /// The script of `sh -c SCRIPT`, `bash -lc SCRIPT` and the like.
-fn script(argv: &[String]) -> Option<&str> {
+pub(crate) fn script(argv: &[String]) -> Option<&str> {
     let (program, arguments) = argv.split_first()?;
     if !matches!(
         program.rsplit('/').next(),
@@ -153,6 +220,12 @@ fn script(argv: &[String]) -> Option<&str> {
     }
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
+        if matches!(
+            argument.as_str(),
+            "--noprofile" | "--norc" | "--posix" | "--login"
+        ) {
+            continue;
+        }
         let flags = argument.strip_prefix('-')?;
         if flags.starts_with('-') || flags.is_empty() {
             return None;
@@ -196,9 +269,11 @@ fn is_assignment(word: &str) -> bool {
 
 /// The tokens of `line`, and the bodies of its heredocs in the order their
 /// operators appear.
-fn lex(line: &str, depth: usize) -> Option<(Vec<Token>, Vec<String>)> {
+fn lex(line: &str, depth: usize, capture_stdin: bool) -> Option<(Vec<Token>, Vec<String>)> {
     let mut lexer = Lexer {
         depth,
+        capture_stdin,
+        substitutions: 0,
         chars: line.chars().collect(),
         at: 0,
         tokens: Vec::new(),
@@ -207,23 +282,31 @@ fn lex(line: &str, depth: usize) -> Option<(Vec<Token>, Vec<String>)> {
     };
     lexer.run()?;
     // A heredoc whose body the line never reached still has an operator.
-    let missing = lexer.pending.len();
-    lexer
-        .heredocs
-        .extend(std::iter::repeat_n(String::new(), missing));
+    if capture_stdin {
+        lexer
+            .heredocs
+            .extend(std::iter::repeat_n(String::new(), lexer.pending.len()));
+    }
     Some((lexer.tokens, lexer.heredocs))
 }
 
 struct Lexer {
     /// How deeply the line being lexed is nested in others.
     depth: usize,
+    capture_stdin: bool,
+    substitutions: usize,
     chars: Vec<char>,
     at: usize,
     tokens: Vec<Token>,
     heredocs: Vec<String>,
-    /// Heredocs whose operator has been read and whose body starts on the
-    /// next line: their delimiter, and whether leading tabs are stripped.
-    pending: Vec<(String, bool)>,
+    /// Heredocs whose body starts on the next line.
+    pending: Vec<Heredoc>,
+}
+
+struct Heredoc {
+    delimiter: String,
+    strip_tabs: bool,
+    quoted: bool,
 }
 
 impl Lexer {
@@ -249,7 +332,7 @@ impl Lexer {
                 '|' | '&' | ';' | '(' | ')' => self.separator(),
                 // `<(…)` and `>(…)` are process substitutions: words.
                 '<' | '>' if self.peek(1) == Some('(') => self.word()?,
-                '<' | '>' => self.redirect()?,
+                '<' | '>' => self.redirect(true)?,
                 _ => self.word()?,
             }
         }
@@ -266,7 +349,7 @@ impl Lexer {
             (Some('|'), Some('&')) => ("|", 2),
             (Some('&'), Some('>')) => {
                 self.at += 1;
-                let _ = self.redirect();
+                let _ = self.redirect(true);
                 return;
             }
             (Some('|'), _) => ("|", 1),
@@ -280,7 +363,7 @@ impl Lexer {
     }
 
     /// A redirection starting at `<` or `>`, past any descriptor before it.
-    fn redirect(&mut self) -> Option<()> {
+    fn redirect(&mut self, default_or_stdout: bool) -> Option<()> {
         let rest: String = self.chars[self.at..].iter().take(3).collect();
         let operator = ["<<<", "<<-", "<<", "<&", "<>", "<", ">>", ">&", ">|", ">"]
             .into_iter()
@@ -303,6 +386,12 @@ impl Lexer {
                 self.at += 1;
             }
             if self.at > start && ends(self.peek(0)) {
+                self.tokens.push(Token::Redirect {
+                    operator,
+                    stdout: default_or_stdout && operator.starts_with('>'),
+                });
+                self.tokens
+                    .push(Token::Word(self.chars[start..self.at].iter().collect()));
                 return Some(());
             }
             self.at = start;
@@ -310,15 +399,37 @@ impl Lexer {
                 return Some(());
             }
         }
-        let target = self.read_word()?;
-        // Whether the delimiter was quoted only decides whether the body is
-        // expanded, and nothing here is expanded either way.
-        if matches!(operator, "<<" | "<<-") {
-            self.pending.push((target.clone(), operator == "<<-"));
-        }
-        self.tokens.push(Token::Redirect(operator));
+        let target = if matches!(operator, "<<" | "<<-") {
+            let heredoc = self.heredoc(operator == "<<-")?;
+            let target = heredoc.delimiter.clone();
+            self.pending.push(heredoc);
+            target
+        } else {
+            self.read_word()?
+        };
+        self.tokens.push(Token::Redirect {
+            operator,
+            stdout: default_or_stdout && operator.starts_with('>'),
+        });
         self.tokens.push(Token::Word(target));
         Some(())
+    }
+
+    fn heredoc(&mut self, strip_tabs: bool) -> Option<Heredoc> {
+        let start = self.at;
+        let delimiter = self.read_word()?;
+        let spelling = &self.chars[start..self.at];
+        let quoted = spelling
+            .iter()
+            .any(|&character| matches!(character, '\'' | '"'))
+            || spelling
+                .windows(2)
+                .any(|pair| pair[0] == '\\' && pair[1] != '\n');
+        Some(Heredoc {
+            delimiter,
+            strip_tabs,
+            quoted,
+        })
     }
 
     /// Reads the bodies of the heredocs opened on the line just ended.
@@ -330,10 +441,16 @@ impl Lexer {
 
     /// Reads the bodies of `pending` heredocs, in order, from the start of a
     /// line.
-    fn read_bodies(&mut self, pending: Vec<(String, bool)>) -> Vec<String> {
-        let mut bodies = Vec::with_capacity(pending.len());
-        for (delimiter, strip_tabs) in pending {
+    fn read_bodies(&mut self, pending: Vec<Heredoc>) -> Vec<String> {
+        let mut bodies = Vec::new();
+        for Heredoc {
+            delimiter,
+            strip_tabs,
+            quoted,
+        } in pending
+        {
             let mut body = String::new();
+            let mut continued = String::new();
             loop {
                 if self.at >= self.chars.len() {
                     break;
@@ -342,20 +459,54 @@ impl Lexer {
                     .iter()
                     .position(|character| *character == '\n')
                     .map_or(self.chars.len(), |offset| self.at + offset);
-                let line: String = self.chars[self.at..end].iter().collect();
+                let line = &self.chars[self.at..end];
                 self.at = (end + 1).min(self.chars.len());
-                let line = if strip_tabs {
-                    line.trim_start_matches('\t').to_owned()
+                let line = if strip_tabs && continued.is_empty() {
+                    &line[line
+                        .iter()
+                        .take_while(|&&character| character == '\t')
+                        .count()..]
                 } else {
                     line
                 };
-                if line == delimiter {
-                    break;
+                // In an unquoted body the shell joins escaped newlines
+                // before testing for the closing delimiter.
+                let joins = !quoted
+                    && end < self.chars.len()
+                    && line
+                        .iter()
+                        .rev()
+                        .take_while(|&&character| character == '\\')
+                        .count()
+                        % 2
+                        == 1;
+                if joins {
+                    continued.extend(&line[..line.len() - 1]);
+                    continue;
                 }
-                body.push_str(&line);
-                body.push('\n');
+                if !continued.is_empty() {
+                    continued.extend(line);
+                    if continued == delimiter {
+                        break;
+                    }
+                    if self.capture_stdin {
+                        body.push_str(&continued);
+                        body.push('\n');
+                    }
+                    continued.clear();
+                } else {
+                    if line.iter().copied().eq(delimiter.chars()) {
+                        break;
+                    }
+                    if self.capture_stdin {
+                        body.extend(line);
+                        body.push('\n');
+                    }
+                }
             }
-            bodies.push(body);
+            if self.capture_stdin {
+                bodies.push(body);
+            }
         }
         bodies
     }
@@ -367,8 +518,9 @@ impl Lexer {
             .take_while(|character| character.is_ascii_digit())
             .count();
         if digits > 0 && matches!(self.peek(digits), Some('<' | '>')) {
+            let stdout = self.chars[self.at..self.at + digits] == ['1'];
             self.at += digits;
-            return self.redirect();
+            return self.redirect(stdout);
         }
         let word = self.read_word()?;
         self.tokens.push(Token::Word(word));
@@ -386,7 +538,11 @@ impl Lexer {
                     match self.peek(1) {
                         Some('\n') => {}
                         Some(escaped) => word.push(escaped),
-                        None => word.push('\\'),
+                        None => {
+                            word.push('\\');
+                            self.at += 1;
+                            break;
+                        }
                     }
                     self.at += 2;
                 }
@@ -481,6 +637,16 @@ impl Lexer {
     /// quotes and heredocs are its own. Only a `$(…)` that is nothing but
     /// `cat` reading a heredoc is replaced, by what it would print.
     fn substitution(&mut self, word: &mut String) -> Option<()> {
+        if self.substitutions >= MAX_NESTING {
+            return None;
+        }
+        self.substitutions += 1;
+        let result = self.substitution_word(word);
+        self.substitutions -= 1;
+        result
+    }
+
+    fn substitution_word(&mut self, word: &mut String) -> Option<()> {
         let start = self.at;
         let arithmetic = self.peek(2) == Some('(');
         self.at += 2;
@@ -505,6 +671,10 @@ impl Lexer {
                 }
                 // A heredoc's body is not shell: its quotes and parentheses
                 // are text, and it starts on the next line.
+                '<' if !arithmetic && self.peek(1) == Some('<') && self.peek(2) == Some('<') => {
+                    self.at += 3;
+                    continue;
+                }
                 '<' if !arithmetic && self.peek(1) == Some('<') && self.peek(2) != Some('<') => {
                     self.at += 2;
                     let strip_tabs = self.peek(0) == Some('-');
@@ -514,7 +684,7 @@ impl Lexer {
                     while matches!(self.peek(0), Some(' ' | '\t')) {
                         self.at += 1;
                     }
-                    pending.push((self.read_word()?, strip_tabs));
+                    pending.push(self.heredoc(strip_tabs)?);
                     continue;
                 }
                 '\n' if !pending.is_empty() => {
@@ -526,6 +696,12 @@ impl Lexer {
                 _ => {}
             }
             self.at += 1;
+        }
+        if !self.capture_stdin {
+            // The expansion's value is unknown. Its script and any heredoc
+            // bodies are not words of the surrounding command.
+            word.push_str("$(…)");
+            return Some(());
         }
         let written: String = self.chars[start..self.at].iter().collect();
         let output = written
@@ -548,7 +724,11 @@ impl Lexer {
             }
         }
         self.at += 1;
-        word.extend(&self.chars[start..self.at]);
+        if self.capture_stdin {
+            word.extend(&self.chars[start..self.at]);
+        } else {
+            word.push_str("`…`");
+        }
         Some(())
     }
 }

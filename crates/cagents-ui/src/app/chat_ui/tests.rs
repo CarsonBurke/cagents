@@ -12676,6 +12676,7 @@ impl PullRequestSurfaces {
         let mut list = pull_request_links::fixture::fixture_list();
         list.forge_error = Some("GitHub could not be read".into());
         list.pull_requests.retain(|row| row.number == 20);
+        list.pull_requests[0].observed_at_unix_ms = read.map(|read| read.at_unix_ms);
         list.pull_requests[0].pull_request = Some(Self::daemon_row(state, minute, read));
         drop(self.app.update(Message::PullRequestUi(
             crate::app::pull_request_ui::Action::Conversation(
@@ -12737,21 +12738,18 @@ impl PullRequestSurfaces {
         );
     }
 
-    /// What the chat's link, the projects' rows, the inspector and the Work
-    /// board each show.
+    /// What the chat link, Projects, inspector and Work board show.
     fn shown(&mut self) -> [Option<crate::sidebar::WorktreePullRequestState>; 4] {
-        use crate::sidebar::WorktreePullRequestState as Shown;
-        drop(self.app.update(Message::ChatUi(Action::Tick)));
+        self.shown_at(unix_ms())
+    }
+
+    fn shown_at(&mut self, now: u64) -> [Option<crate::sidebar::WorktreePullRequestState>; 4] {
+        self.app.sync_pull_request_labels_at(now);
         let key = crate::github_identity::PullRequestKey::from_url(
             "https://github.com/acme/widgets/pull/20",
         )
         .unwrap();
         let runtime = chat_runtime(&self.app, self.card);
-        let of_row = |row: &crate::work::PullRequest| match row.state {
-            PullRequestState::Open => Shown::Open,
-            PullRequestState::Closed => Shown::Closed,
-            PullRequestState::Merged => Shown::Merged,
-        };
         [
             runtime.pull_request_labels.label(&key).glyph,
             self.app
@@ -12760,15 +12758,21 @@ impl PullRequestSurfaces {
                 .last()
                 .unwrap()
                 .display_pull_requests()[0]
-                .state,
+                .displayed_state(),
             self.app
                 .pull_request_inspector
                 .conversation_list(runtime.session.id)
-                .and_then(|list| list.pull_requests[0].pull_request.as_ref().map(of_row)),
+                .and_then(|list| {
+                    crate::app::pull_request_ui::displayed_pull_request_state(
+                        &list.pull_requests[0],
+                        now,
+                    )
+                }),
             self.app
                 .work_ui
                 .board()
-                .and_then(|board| board.items[0].pull_request.as_ref().map(of_row)),
+                .and_then(|board| board.items[0].pull_request.as_ref())
+                .and_then(|row| crate::work_ui::displayed_pull_request_state(row, None, now)),
         ]
     }
 }
@@ -12780,7 +12784,8 @@ fn pull_request_read(account: &str, at_unix_ms: u64) -> Option<crate::work::Read
 #[test]
 fn every_surface_shows_the_newest_read_of_a_pull_request_whoever_made_it() {
     use crate::sidebar::WorktreePullRequestState::{Closed, Merged, Open};
-    let me = |at| pull_request_read("me", at);
+    let base = unix_ms();
+    let me = |offset| pull_request_read("me", base + offset);
     let mut window = PullRequestSurfaces::new();
     // The daemon is behind: the window's poll has seen the merge.
     window.poll("OPEN", 1, me(1_000));
@@ -12814,24 +12819,48 @@ fn every_surface_shows_the_newest_read_of_a_pull_request_whoever_made_it() {
 }
 
 #[test]
-fn a_link_drops_a_state_its_polls_stopped_confirming() {
-    use crate::sidebar::WorktreePullRequestState::{Merged, Open};
-    const HOUR: u64 = 60 * 60 * 1000;
-    for (state, shown, kept) in [("OPEN", Open, None), ("MERGED", Merged, Some(Merged))] {
+fn all_surfaces_age_out_together_and_resume_after_an_unchanged_read() {
+    use crate::sidebar::WorktreePullRequestState::{Closed, Merged, Open};
+    let base = unix_ms();
+    let later = base + 60 * 60 * 1000;
+    for (state, status, glyph, expired) in [
+        ("OPEN", PullRequestState::Open, Open, None),
+        ("CLOSED", PullRequestState::Closed, Closed, None),
+        ("MERGED", PullRequestState::Merged, Merged, Some(Merged)),
+    ] {
         let mut window = PullRequestSurfaces::new();
-        window.poll(state, 1, pull_request_read("me", 1_000));
-        assert_eq!(window.shown()[0], Some(shown));
-        assert!(window.app.refresh_ui.labels_lapse_at.is_some());
-        // The polls since failed or never ran, and nothing else read it.
-        let project = window.project;
-        window
-            .app
-            .refresh_ui
-            .set_listed(project, unix_ms().saturating_sub(HOUR));
-        assert_eq!(window.shown()[0], kept);
-        // A poll that answers, with nothing new, confirms it again.
-        window.poll(state, 1, pull_request_read("me", 1_000));
-        assert_eq!(window.shown()[0], Some(shown));
+        let old_read = pull_request_read("me", base - 2 * 60 * 60 * 1000);
+        window.app.refresh_ui.listing_clock = Some(base);
+        window.poll(state, 1, old_read);
+        window.list(status, 1, old_read);
+        window.board(status, 1, old_read);
+        let due = glyph.confirmed_until(window.app.refresh_ui.listed_at(window.project));
+        let at = if glyph == Merged { later } else { due };
+        assert_eq!(window.shown_at(at - 1), [Some(glyph); 4]);
+        if glyph != Merged {
+            assert_eq!(window.app.refresh_ui.labels_lapse_at, Some(due));
+        }
+        assert_eq!(window.shown_at(at), [expired; 4]);
+        let item = &window.app.work_ui.board().unwrap().items[0];
+        assert_eq!(item.key, crate::work::ItemKey::Branch("retry".into()));
+        assert_eq!(item.pull_request.as_ref().unwrap().state, status);
+
+        // The window's conditional read confirms the old payload again.
+        window.app.refresh_ui.listing_clock = Some(at);
+        window.poll(state, 1, old_read);
+        assert_eq!(window.shown_at(at), [Some(glyph); 4]);
+        let row = window.app.work_ui.board().unwrap().items[0]
+            .pull_request
+            .as_ref()
+            .unwrap();
+        assert_eq!(row.read.unwrap().at_unix_ms, old_read.unwrap().at_unix_ms);
+
+        if glyph != Merged {
+            let next = glyph.confirmed_until(Some(at));
+            assert_eq!(window.shown_at(next), [None; 4]);
+            window.board(status, 1, pull_request_read("me", next));
+            assert_eq!(window.shown_at(next), [Some(glyph); 4]);
+        }
     }
 }
 
@@ -12875,10 +12904,11 @@ fn a_link_drops_a_state_only_an_old_daemon_read_gives() {
 #[test]
 fn what_one_account_saw_of_a_pull_request_is_not_shown_as_another_s() {
     use crate::sidebar::WorktreePullRequestState::{Merged, Open};
-    for other in [pull_request_read("other", 9_000), None] {
+    let now = unix_ms();
+    for other in [pull_request_read("other", now), None] {
         let mut window = PullRequestSurfaces::new();
-        window.list(PullRequestState::Open, 1, pull_request_read("me", 1_000));
-        window.board(PullRequestState::Open, 1, pull_request_read("me", 1_000));
+        window.list(PullRequestState::Open, 1, pull_request_read("me", now));
+        window.board(PullRequestState::Open, 1, pull_request_read("me", now));
         window.poll("MERGED", 5, other);
         let [link, projects, inspector, board] = window.shown();
         assert_eq!([link, projects], [Some(Merged); 2]);

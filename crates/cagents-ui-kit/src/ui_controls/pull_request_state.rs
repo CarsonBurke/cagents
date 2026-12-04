@@ -47,6 +47,18 @@ impl WorktreePullRequestState {
         }
     }
 
+    /// How long a read confirms this state. An open pull request outlives
+    /// the slowest healthy per-branch poll (15 minutes); a closed one is
+    /// checked less often. A merge is permanent.
+    pub fn confirmed_until(self, read_at: Option<u64>) -> u64 {
+        let minutes = match self {
+            Self::Merged => return u64::MAX,
+            Self::Closed => 60,
+            Self::Open | Self::Draft => 20,
+        };
+        read_at.map_or(0, |at| at.saturating_add(minutes * 60 * 1000))
+    }
+
     pub const fn icon(self) -> Icon {
         match self {
             Self::Open => Icon::PullRequest,
@@ -80,6 +92,27 @@ impl WorktreePullRequestState {
     pub fn color(self, theme: &cosmic::Theme) -> Color {
         self.tone()(theme)
     }
+}
+
+/// What a stale state says on hover and to assistive technology.
+pub fn unknown_pull_request_state(last_confirmed_at: Option<u64>) -> String {
+    let Some(at) = last_confirmed_at.and_then(super::timestamp_ms) else {
+        return "State unknown".into();
+    };
+    let zone = jiff::tz::TimeZone::system();
+    let now = jiff::Timestamp::now().to_zoned(zone.clone());
+    let at = at.to_zoned(zone);
+    let format = if at.date() == now.date() {
+        "%H:%M"
+    } else if at.year() == now.year() {
+        "%a %b %-d at %H:%M"
+    } else {
+        "%a %b %-d, %Y at %H:%M"
+    };
+    format!(
+        "State unknown · GitHub not read since {}",
+        at.strftime(format)
+    )
 }
 
 /// A pull request's state as a tinted glyph of `size`; `None` when its state

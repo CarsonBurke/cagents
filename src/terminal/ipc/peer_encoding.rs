@@ -161,6 +161,14 @@ pub fn before_pull_request_reads<T>(_: &T) -> bool {
     encoding_before(PULL_REQUEST_READS)
 }
 
+/// The first protocol to date lifecycle confirmation separately from the
+/// payload that supplies check and review details.
+pub const PULL_REQUEST_CONFIRMATION: u16 = 267;
+
+pub fn before_pull_request_confirmation<T>(_: &T) -> bool {
+    encoding_before(PULL_REQUEST_CONFIRMATION)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -278,6 +286,39 @@ mod tests {
     use crate::terminal_ipc::{
         CANDIDATE_LINE_PROTOCOL, ProtocolError, ProtocolErrorCode, ServerMessage,
     };
+
+    #[test]
+    fn pull_request_reads_keep_the_payload_date_for_an_older_peer() {
+        use crate::work::Read;
+
+        let older = PULL_REQUEST_CONFIRMATION - 1;
+        let payload = Read::new("forge", 2_000);
+        let read = payload.with_state_confirmation(3_000);
+        let newer = (read, 7u8);
+        let historical = postcard::to_stdvec(&((payload.at_unix_ms, payload.reader), 7u8)).unwrap();
+        assert_eq!(
+            encoding_for(older, || postcard::to_stdvec(&newer).unwrap()),
+            historical
+        );
+        let decoded = decoding_from(older, || postcard::from_bytes::<(Read, u8)>(&historical));
+        assert_eq!(decoded.unwrap(), (payload, 7));
+        let encoded = postcard::to_stdvec(&newer).unwrap();
+        assert_eq!(postcard::from_bytes::<(Read, u8)>(&encoded).unwrap(), newer);
+        assert_eq!(read.state_confirmed_at(), 3_000);
+        assert_eq!(payload.state_confirmed_at(), 2_000);
+        assert_eq!(read.with_state_confirmation(2_000), payload);
+        assert_eq!(
+            payload.with_state_confirmation(1_000).state_confirmed_at(),
+            1_000
+        );
+        assert_eq!(
+            serde_json::from_value::<Read>(
+                serde_json::json!({ "at_unix_ms": payload.at_unix_ms, "reader": payload.reader })
+            )
+            .unwrap(),
+            payload
+        );
+    }
 
     /// Each error code a later protocol appended reaches an older client as
     /// the code it knows, with its sentence and retryability, while the

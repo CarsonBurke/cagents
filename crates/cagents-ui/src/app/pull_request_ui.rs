@@ -8,6 +8,8 @@
 use super::*;
 
 mod conversation;
+#[cfg(test)]
+pub(super) use conversation::displayed_pull_request_state;
 
 pub(super) use conversation::{Phase as WorkPhase, WorkKey};
 // The inspected conversation's chats label their links from the same list.
@@ -138,6 +140,13 @@ impl State {
             .max_by_key(|(_, revision, _)| *revision)
             .map(|(_, _, list)| list)
     }
+
+    pub(super) fn refresh_pull_request_freshness(&mut self, now: u64) -> Option<u64> {
+        self.conversations
+            .values_mut()
+            .filter_map(|state| state.refresh_pull_request_freshness(now))
+            .min()
+    }
 }
 
 impl Cagents {
@@ -150,6 +159,13 @@ impl Cagents {
         if !take(Arc::make_mut(&mut self.pull_request_observations)) {
             return;
         }
+        self.show_pull_request_observations();
+    }
+
+    /// Rechecks all presentations when lifecycle facts change or when a
+    /// prior confirmation reaches its deadline. Ordinary unchanged reads
+    /// update the index without rebuilding unrelated rows.
+    pub(super) fn show_pull_request_observations(&mut self) {
         let seen = &self.pull_request_observations;
         for project in &mut self.sidebar_model.projects {
             project.show_newest_pull_requests(seen);
@@ -183,8 +199,14 @@ impl Cagents {
             ..
         } = availability
         {
+            // A successful validator probe confirms the listing again even
+            // when its payload came from the cache.
+            let read = read
+                .zip(self.refresh_ui.listed_at(project))
+                .map(|(read, at)| read.with_state_confirmation(at.max(read.state_confirmed_at())))
+                .or(*read);
             self.observe_pull_requests(|seen| {
-                seen.take_listed(pull_requests.iter().map(|(found, _)| (found, *read)))
+                seen.take_listed(pull_requests.iter().map(|(found, _)| (found, read)))
             });
         }
         if let Some(project) = self

@@ -643,7 +643,7 @@ impl ProjectFacts {
                 found.head_ref_oid.as_str(),
                 finished_at(found),
             ),
-            Newest::Observed(observation, found) => (
+            Newest::Observed(observation, found, _) => (
                 found.state == crate::work::PullRequestState::Open,
                 found.head_oid.as_str(),
                 observation.finished_at_unix_ms,
@@ -728,7 +728,7 @@ enum Newest<'a> {
     /// The board's listing.
     Listed(&'a crate::github::PullRequest),
     /// A lookup of the pull request itself.
-    Observed(&'a Observed, &'a PullRequest),
+    Observed(&'a Observed, &'a PullRequest, Option<u64>),
 }
 
 /// The newer of what the board lists for `key` and what a lookup found. The
@@ -769,13 +769,25 @@ fn newest<'a>(
                     > (updated(&listed.updated_at), listed_at)
             };
             Some(if newer {
-                Newest::Observed(observation, found)
+                // The probe can confirm the same lifecycle without replacing
+                // the newer check payload from the individual lookup.
+                let confirmation = read.zip(found.read).and_then(|(listing, lookup)| {
+                    (listing.reader == lookup.reader
+                        && updated(&listed.updated_at) == updated(&found.updated_at)
+                        && listed.work_state() == found.state
+                        && listed.is_draft == found.draft
+                        && listed.head_ref_oid == found.head_oid
+                        && listed.title == found.title
+                        && listing.state_confirmed_at() > lookup.state_confirmed_at())
+                    .then(|| listing.state_confirmed_at())
+                });
+                Newest::Observed(observation, found, confirmation)
             } else {
                 Newest::Listed(listed)
             })
         }
         (Some((_, listed)), None) => Some(Newest::Listed(listed)),
-        (None, Some((observation, found))) => Some(Newest::Observed(observation, found)),
+        (None, Some((observation, found))) => Some(Newest::Observed(observation, found, None)),
         (None, None) => None,
     }
 }
@@ -1907,26 +1919,34 @@ fn assemble(
                 matches!(reference, Reference::PullRequest(other) if *other == key)
             });
             let (pull_request, detail, observed_at_unix_ms) = match known {
-                // The board's listing is as old as its last sync, which a
-                // later pass does not change; one looked up by its branch is
-                // as old as that lookup, which later syncs reuse.
+                // Date the details by their payload. A conditional listing
+                // probe can confirm the lifecycle without fetching details.
                 Some(Newest::Listed(found)) => (
                     project
                         .and_then(|project| project.snapshot.as_deref())
                         .map(|snapshot| snapshot.to_work(found, false)),
                     Detail::of(found),
-                    project.and_then(|project| match project.snapshot.as_deref() {
-                        Some(snapshot) if snapshot.is_other(found) => {
-                            snapshot.read_of(found).map(|read| read.at_unix_ms)
-                        }
-                        _ => project.synced_at_unix_ms,
+                    project.and_then(|project| {
+                        let snapshot = project.snapshot.as_deref()?;
+                        snapshot
+                            .read_of(found)
+                            .map(|read| read.at_unix_ms)
+                            .or(project
+                                .synced_at_unix_ms
+                                .filter(|_| !snapshot.is_other(found)))
                     }),
                 ),
-                Some(Newest::Observed(observation, found)) => (
-                    Some(found.clone()),
-                    observation.detail.clone(),
-                    observation.observed_at_unix_ms,
-                ),
+                Some(Newest::Observed(observation, found, confirmation)) => {
+                    let mut found = found.clone();
+                    if let Some((read, at)) = found.read.zip(confirmation) {
+                        found.read = Some(read.with_state_confirmation(at));
+                    }
+                    (
+                        Some(found),
+                        observation.detail.clone(),
+                        observation.observed_at_unix_ms,
+                    )
+                }
                 None => (None, Detail::default(), None),
             };
             if pull_request.is_none() && named_by_number && !current_branch {

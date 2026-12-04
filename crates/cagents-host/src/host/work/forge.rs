@@ -63,7 +63,8 @@ pub(super) struct Snapshot {
     pub pull_requests: Vec<PullRequest>,
     /// Pull requests for checked-out branches that someone else opened.
     pub others: BTreeMap<String, PullRequest>,
-    /// When and as whom `pull_requests` was read.
+    /// When and as whom `pull_requests` was read, with a separate clock for
+    /// a later probe that confirmed its lifecycle data.
     #[serde(default)]
     pub read: Option<Read>,
     /// When and as whom each of `others` was.
@@ -291,6 +292,8 @@ struct Listing {
     at: Instant,
     /// When it was read by this clock, to compare with GitHub's dates.
     read_at: jiff::Timestamp,
+    /// Last successful listing or probe that confirmed its lifecycle state.
+    confirmed_at: jiff::Timestamp,
     pull_requests: Vec<PullRequest>,
     /// Who `@me` was, whose pull requests the probe asks about.
     viewer: String,
@@ -306,8 +309,9 @@ struct Listing {
 
 impl Listing {
     fn read(&self, key: &ListingKey) -> Read {
-        let at = u64::try_from(self.read_at.as_millisecond()).unwrap_or(0);
-        Read::new(&key.credential, at)
+        let millis = |at: jiff::Timestamp| u64::try_from(at.as_millisecond()).unwrap_or(0);
+        Read::new(&key.credential, millis(self.read_at))
+            .with_state_confirmation(millis(self.confirmed_at).max(millis(self.read_at)))
     }
 }
 
@@ -640,6 +644,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
     }
     // Asked before the listing is read, so a change landing between the two
     // shows as a change next time rather than hiding under a new validator.
+    let asked_at = jiff::Timestamp::now();
     let answer = ask(gh, repository, &previous, cancellation);
     // Do not let another local checkout immediately repeat an unavailable or
     // failed revalidation. It can reuse this listing until the next cadence.
@@ -650,7 +655,16 @@ fn listing<E: crate::repository::ProcessExecutor>(
         && previous.at.elapsed() < relist_after(freshness)
         && !checks_settling(&previous.pull_requests)
     {
+        if cancellation.is_cancelled() {
+            return Err("GitHub listing was cancelled".to_owned().into());
+        }
+        if !crate::github_status::credential_fingerprint()
+            .is_ok_and(|current| current == key.credential)
+        {
+            return Ok((previous.pull_requests, None));
+        }
         previous.probe = probe.clone();
+        previous.confirmed_at = asked_at;
         let pull_requests = previous.pull_requests.clone();
         let read = previous.read(&key);
         memory.listings.put(key, CachedListing::Ready(previous));
@@ -757,6 +771,7 @@ fn read_listing<E: crate::repository::ProcessExecutor>(
     Ok(Listing {
         at: Instant::now(),
         read_at,
+        confirmed_at: read_at,
         pull_requests: merge(read.all, read.open),
         viewer: read.viewer,
         probe,
@@ -1100,6 +1115,51 @@ mod tests {
         assert!(cancellation.is_cancelled());
         assert_eq!(forge.take(), ["listing"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn an_unchanged_probe_renews_confirmation_without_replacing_the_payload() {
+        let forge = Forge::new();
+        let gh = GitHubService::new("gh", forge.clone());
+        let repository = key("me");
+        let cancellation = CancellationToken::new();
+        let mut memory = Memory::default();
+        let cache_key = ListingKey {
+            repository: repository.clone(),
+            credential: crate::github_status::credential_fingerprint().unwrap(),
+        };
+        let (original, original_read) = listing(
+            &gh,
+            &repository,
+            &mut memory,
+            Freshness::Watched,
+            &cancellation,
+        )
+        .unwrap();
+        forge.take();
+        let mut payload_at = None;
+        memory.listings.listing_mut(&cache_key, |listing| {
+            payload_at = Some(listing.read_at);
+            listing.confirmed_at = jiff::Timestamp::UNIX_EPOCH;
+            listing.probed_at = Instant::now().checked_sub(PROBE_FOR).unwrap();
+        });
+        let (confirmed, read) = listing(
+            &gh,
+            &repository,
+            &mut memory,
+            Freshness::Watched,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(forge.take(), ["probe"]);
+        assert_eq!(confirmed, original);
+        let read = read.unwrap();
+        assert_eq!(read.at_unix_ms, original_read.unwrap().at_unix_ms);
+        assert!(read.state_confirmed_at() >= read.at_unix_ms);
+        memory.listings.listing_mut(&cache_key, |listing| {
+            assert_eq!(Some(listing.read_at), payload_at);
+            assert_ne!(listing.confirmed_at, jiff::Timestamp::UNIX_EPOCH);
+        });
     }
 
     #[test]
@@ -1516,6 +1576,7 @@ mod tests {
         let listing = |listed: &[(u64, &str)], read_at: &str| Listing {
             at: Instant::now(),
             read_at: read_at.parse().unwrap(),
+            confirmed_at: read_at.parse().unwrap(),
             pull_requests: listed
                 .iter()
                 .map(|&(number, updated)| pull_request(number, "a", "a", "OPEN", updated))

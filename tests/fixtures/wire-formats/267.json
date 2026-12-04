@@ -15480,6 +15480,12 @@
         [
           "reader",
           "U64"
+        ],
+        [
+          "confirmed_at_unix_ms",
+          {
+            "Option": "U64"
+          }
         ]
       ]
     },

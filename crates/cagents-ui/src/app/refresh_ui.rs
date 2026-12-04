@@ -138,6 +138,8 @@ pub(super) struct State {
     /// `subscription()`, so unrelated messages preserve the timer identity.
     reconciliation_due: Option<Instant>,
     schedule: ProjectSchedule,
+    #[cfg(test)]
+    pub(super) listing_clock: Option<u64>,
     /// When, by Unix milliseconds, a pull request link next shows a state
     /// nothing has confirmed for too long.
     pub(super) labels_lapse_at: Option<u64>,
@@ -337,17 +339,15 @@ impl State {
 
     /// A read answered with `project`'s pull requests as they are now.
     pub(super) fn listed(&mut self, project: ProjectId) {
-        self.schedule.listed.insert(project, unix_ms());
+        let now = unix_ms();
+        #[cfg(test)]
+        let now = self.listing_clock.unwrap_or(now);
+        self.schedule.listed.insert(project, now);
     }
 
     /// When a read last did.
     pub(super) fn listed_at(&self, project: ProjectId) -> Option<u64> {
         self.schedule.listed.get(&project).copied()
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_listed(&mut self, project: ProjectId, at: u64) {
-        self.schedule.listed.insert(project, at);
     }
 
     #[cfg(test)]

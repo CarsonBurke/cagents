@@ -542,12 +542,36 @@ pub struct PullRequest {
 
 /// One read of GitHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Read {
-    /// When it was asked for, by the reader's clock.
+    /// When the payload was asked for, by the reader's clock.
     pub at_unix_ms: u64,
     /// Whose credentials it was read with. Reads with other credentials may
     /// see other things, so they never stand in for each other.
     pub reader: u64,
+    /// A separate confirmation of the pull request's lifecycle, when known.
+    /// A conditional listing probe confirms the state without reading checks.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_pull_request_confirmation"
+    )]
+    pub confirmed_at_unix_ms: Option<u64>,
+}
+
+impl Serialize for Read {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Read {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use crate::terminal_ipc::{PULL_REQUEST_CONFIRMATION, WithoutTrailing, decoding_before};
+        if decoding_before(PULL_REQUEST_CONFIRMATION) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
 }
 
 impl Read {
@@ -561,6 +585,22 @@ impl Read {
         Self {
             at_unix_ms,
             reader: u64::from_le_bytes(*prefix),
+            confirmed_at_unix_ms: None,
+        }
+    }
+
+    /// The lifecycle confirmation date, or the payload date when a single
+    /// read supplied both.
+    pub fn state_confirmed_at(self) -> u64 {
+        self.confirmed_at_unix_ms.unwrap_or(self.at_unix_ms)
+    }
+
+    /// Records the date of the lifecycle without changing the check payload's
+    /// date, which can come from a different read of the same state.
+    pub fn with_state_confirmation(self, at_unix_ms: u64) -> Self {
+        Self {
+            confirmed_at_unix_ms: (at_unix_ms != self.at_unix_ms).then_some(at_unix_ms),
+            ..self
         }
     }
 }

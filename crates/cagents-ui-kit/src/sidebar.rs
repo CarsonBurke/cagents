@@ -587,6 +587,9 @@ pub struct SidebarProject {
     /// from them can tell it is current without comparing them. See
     /// [`Self::pull_requests_revision`].
     pull_requests_revision: Revision,
+    /// Which listing the displayed freshness was computed from, and when
+    /// the next row expires even without a new listing.
+    pull_request_freshness: Option<(u64, Option<u64>, Option<u64>)>,
     chrome: ProjectChrome,
 }
 
@@ -918,6 +921,7 @@ impl SidebarProject {
             unreachable: None,
             reloading: false,
             pull_requests_revision: Revision::next(),
+            pull_request_freshness: None,
             chrome,
         }
     }
@@ -1082,8 +1086,71 @@ impl SidebarProject {
                 && seen.show_sidebar(&mut row)
             {
                 worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
+                self.pull_request_freshness = None;
             }
         }
+    }
+
+    pub fn refresh_pull_request_freshness(
+        &mut self,
+        listed_at: Option<u64>,
+        now: u64,
+    ) -> Option<u64> {
+        if let Some((revision, listed, next)) = self.pull_request_freshness
+            && revision == self.pull_requests_revision()
+            && listed == listed_at
+            && next.is_none_or(|next| next > now)
+        {
+            return next;
+        }
+
+        let cached = self.cached_display.as_mut().map(|cached| &mut cached.rows);
+        let rows = cached.unwrap_or(&mut self.pull_requests);
+        let mut changed = false;
+        let mut next = None;
+        let mut refresh = |row: &mut SidebarPullRequest| {
+            let last_confirmed = row.state_confirmed_at(listed_at);
+            let state = row.state.map(|state| state.confirmed_until(last_confirmed));
+            let details = row
+                .state
+                .map(|state| state.confirmed_until(row.details_read_at.or(listed_at)));
+            next = next
+                .into_iter()
+                .chain(state)
+                .chain(details)
+                .filter(|&until| until > now && until != u64::MAX)
+                .min();
+            let expired = (
+                state.is_some_and(|until| until <= now),
+                details.is_some_and(|until| until <= now),
+            );
+            let lapsed_at = last_confirmed.filter(|_| expired.0);
+            let changed = (row.state_expired, row.details_expired) != expired
+                || row.lapsed_read_at != lapsed_at;
+            (row.state_expired, row.details_expired) = expired;
+            row.lapsed_read_at = lapsed_at;
+            changed
+        };
+        for row in rows {
+            changed |= refresh(row);
+        }
+        for worktree in &mut self.worktrees {
+            if let Some(row) = &mut worktree.chrome.pull_request
+                && refresh(row)
+            {
+                worktree.refresh_status_chrome();
+            }
+        }
+        if changed {
+            self.pull_requests_revision = Revision::next();
+        }
+        self.pull_request_freshness = Some((self.pull_requests_revision(), listed_at, next));
+        next
+    }
+
+    /// Associations can change even while the project's listing stays put.
+    pub fn pull_request_associations_changed(&mut self) {
+        self.pull_request_freshness = None;
     }
 
     pub fn display_pull_requests(&self) -> &[SidebarPullRequest] {
@@ -1468,14 +1535,16 @@ impl SidebarWorktree {
         );
         if let Some(pr) = &self.chrome.pull_request {
             use std::fmt::Write as _;
-            let state = match pr.state {
-                Some(WorktreePullRequestState::Draft) => "draft",
-                Some(WorktreePullRequestState::Open) => "open",
-                Some(WorktreePullRequestState::Closed) => "closed",
-                Some(WorktreePullRequestState::Merged) => "merged",
-                None => "unknown state",
-            };
-            let _ = write!(status, ", pull request #{} {state}", pr.number,);
+            let _ = write!(status, ", pull request #{}", pr.number);
+            match pr.displayed_state() {
+                Some(WorktreePullRequestState::Draft) => status.push_str(" draft"),
+                Some(WorktreePullRequestState::Open) => status.push_str(" open"),
+                Some(WorktreePullRequestState::Closed) => status.push_str(" closed"),
+                Some(WorktreePullRequestState::Merged) => status.push_str(" merged"),
+                None => {
+                    let _ = write!(status, ", {}", pr.unknown_state_text());
+                }
+            }
             if let Some(checks) = pr.active_checks() {
                 let _ = write!(status, ", checks {}", check_description(checks));
             }
@@ -1634,15 +1703,20 @@ pub struct SidebarPullRequest {
     pub needs_review: bool,
     pub review_requested_again: bool,
     pub head_oid: Option<String>,
-    /// Whose credentials read it, when known.
-    pub reader: Option<u64>,
+    /// When and with whose credentials the displayed lifecycle was read.
+    pub(crate) read: Option<crate::work::Read>,
+    details_read_at: Option<u64>,
+    state_expired: bool,
+    details_expired: bool,
+    lapsed_read_at: Option<u64>,
 }
 
 impl SidebarPullRequest {
     /// Read with the credentials of `read`.
     pub fn read_by(self, read: Option<crate::work::Read>) -> Self {
         Self {
-            reader: read.map(|read| read.reader),
+            details_read_at: read.map(|read| read.at_unix_ms),
+            read,
             ..self
         }
     }
@@ -1671,7 +1745,11 @@ impl SidebarPullRequest {
             needs_review: false,
             review_requested_again: false,
             head_oid: None,
-            reader: None,
+            read: None,
+            details_read_at: None,
+            state_expired: false,
+            details_expired: false,
+            lapsed_read_at: None,
         }
     }
 
@@ -1723,14 +1801,33 @@ impl SidebarPullRequest {
         )
     }
 
+    pub fn displayed_state(&self) -> Option<WorktreePullRequestState> {
+        self.state.filter(|_| !self.state_expired)
+    }
+
+    pub(crate) fn unknown_state_text(&self) -> String {
+        crate::ui_controls::unknown_pull_request_state(self.lapsed_read_at)
+    }
+
+    pub fn state_confirmed_at(&self, listed_at: Option<u64>) -> Option<u64> {
+        self.read
+            .map(crate::work::Read::state_confirmed_at)
+            .or(listed_at)
+    }
+
+    pub fn state_confirmed_until(&self, listed_at: Option<u64>) -> Option<u64> {
+        self.state
+            .map(|state| state.confirmed_until(self.state_confirmed_at(listed_at)))
+    }
+
     // Keep the last remote facts for a later refresh or reopening, but do not
     // present them as outstanding work after the pull request has finished.
     pub(crate) fn review_requested(&self) -> bool {
-        self.needs_review && !self.is_terminal()
+        self.needs_review && !self.is_terminal() && !self.state_expired && !self.details_expired
     }
 
     pub(crate) fn active_checks(&self) -> Option<CheckStatus> {
-        (!self.is_terminal()).then_some(self.checks)
+        (!self.is_terminal() && !self.state_expired && !self.details_expired).then_some(self.checks)
     }
 
     fn has_pending_checks(&self) -> bool {
@@ -1751,7 +1848,7 @@ pub fn pull_request_visual(pr: &SidebarPullRequest) -> (widget::icon::Handle, co
 
 /// The glyph a pull request draws. No theme decides it.
 fn pull_request_icon(pr: &SidebarPullRequest) -> widget::icon::Handle {
-    pr.state
+    pr.displayed_state()
         .map_or(Icon::PullRequest, WorktreePullRequestState::icon)
         .handle()
 }
@@ -1770,11 +1867,11 @@ enum PullRequestTone {
 }
 
 fn pull_request_tone(pr: &SidebarPullRequest) -> PullRequestTone {
-    match pr.state {
+    match pr.displayed_state() {
         Some(WorktreePullRequestState::Merged) => PullRequestTone::Merged,
         Some(WorktreePullRequestState::Closed) => PullRequestTone::Danger,
         _ if pr.review_requested() => PullRequestTone::Review,
-        _ if pr.draft => PullRequestTone::Draft,
+        _ if pr.draft && !pr.state_expired => PullRequestTone::Draft,
         _ => PullRequestTone::Neutral,
     }
 }
@@ -10204,7 +10301,7 @@ fn worktree_view(
     let quick_delete = !primary
         && worktree
             .pull_request()
-            .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
+            .is_some_and(|pr| pr.displayed_state() == Some(WorktreePullRequestState::Merged));
     // A worktree's badges follow its status, so the delete covers them as
     // well as the end of its name.
     let grid = RowGrid::child(compact);
@@ -10970,17 +11067,17 @@ fn worktree_status_icon(
     crate::interaction::tooltip(
         worktree_status_glyph(worktree, update, ink),
         if update {
-            "Unread agent update"
+            Cow::Borrowed("Unread agent update")
         } else if let Some(pr) = &worktree.chrome.pull_request {
-            match pr.state {
-                Some(WorktreePullRequestState::Merged) => "Merged pull request",
-                Some(WorktreePullRequestState::Closed) => "Closed pull request",
-                Some(WorktreePullRequestState::Draft) => "Draft pull request",
-                Some(WorktreePullRequestState::Open) => "Open pull request",
-                None => "Pull request status",
+            match pr.displayed_state() {
+                Some(WorktreePullRequestState::Merged) => Cow::Borrowed("Merged pull request"),
+                Some(WorktreePullRequestState::Closed) => Cow::Borrowed("Closed pull request"),
+                Some(WorktreePullRequestState::Draft) => Cow::Borrowed("Draft pull request"),
+                Some(WorktreePullRequestState::Open) => Cow::Borrowed("Open pull request"),
+                None => Cow::Owned(pr.unknown_state_text()),
             }
         } else {
-            "Worktree status"
+            Cow::Borrowed("Worktree status")
         },
     )
 }

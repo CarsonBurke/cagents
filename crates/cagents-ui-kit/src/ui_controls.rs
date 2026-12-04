@@ -76,7 +76,8 @@ pub use popover::{
 pub use pull_request_state::{
     ChecksSummary, UNPUSHED_LABEL, WorktreePullRequestState, check_state_glyph, check_state_label,
     check_state_look, checks_glyph, pull_request_review_glyph, pull_request_state_glyph,
-    review_label, review_look, uncommitted_glyph, uncommitted_label, unpushed_glyph,
+    review_label, review_look, uncommitted_glyph, uncommitted_label, unknown_pull_request_state,
+    unpushed_glyph,
 };
 pub use reserved::reserved;
 pub use responsive::responsive;
