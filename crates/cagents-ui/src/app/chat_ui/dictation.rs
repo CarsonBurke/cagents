@@ -808,16 +808,24 @@ impl Cagents {
         let Some(card) = self.workspace.focused() else {
             return Task::none();
         };
-        if !crate::dictation::available()
-            || self.chat_start_pending(card)
-            || self.pane_content_inputs_blocked(card)
-        {
+        if !crate::dictation::available() || self.pane_content_inputs_blocked(card) {
             return Task::none();
         }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
-        if runtime.composer_read_only(false) {
+        // The microphone is disabled on these terms; its shortcut says why.
+        // Dictation already under way here still stops from it, keeping its
+        // words.
+        let under_way = matches!(
+            runtime.dictation,
+            Some(Pane::Session(_) | Pane::Consent(_) | Pane::Downloading(_))
+        );
+        if !under_way && (self.chat_start_pending(card) || runtime.composer_read_only(false)) {
+            self.say_in_chat(
+                card,
+                "This message box takes no typing now, so dictation can't start.",
+            );
             return Task::none();
         }
         let target = runtime.target;

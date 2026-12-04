@@ -1551,6 +1551,17 @@ impl Action {
             _ => None,
         }
     }
+
+    fn settings_choice(&self) -> Option<Target> {
+        match self {
+            Self::DraftModel(target, ..)
+            | Self::ChooseAccount(target, _)
+            | Self::Model(target, _)
+            | Self::Reasoning(target, ..)
+            | Self::PermissionMode(target, _) => Some(*target),
+            _ => None,
+        }
+    }
 }
 
 struct AccountRecovery {
@@ -6330,6 +6341,21 @@ impl Runtime {
             )
     }
 
+    /// Whether this conversation can be forked now: it is settled, between
+    /// turns, with nothing of its own on the way that a fork would leave
+    /// behind. Fork and its fork points are offered on these terms, so a
+    /// press is never dropped for a reason they don't show.
+    pub(super) fn can_fork(&self, transitioning: bool) -> bool {
+        let snapshot = &self.snapshot;
+        self.composer_available(transitioning)
+            && snapshot.ready
+            && !snapshot.exited
+            && snapshot.read_only_reason.is_none()
+            && snapshot.capabilities.branch
+            && self.commands.is_idle()
+            && !self.turn_under_way()
+    }
+
     /// The `+` menu's rows in the order it lists them, each with whether it
     /// can be pressed now. Attaching stays listed while a draft cannot take
     /// one, as the paperclip it replaced stayed visible but disabled.
@@ -6361,7 +6387,11 @@ impl Runtime {
                 ComposerRow::Steering,
                 available,
             ),
-            (snapshot.capabilities.branch, ComposerRow::Fork, commands),
+            (
+                snapshot.capabilities.branch,
+                ComposerRow::Fork,
+                self.can_fork(transitioning),
+            ),
             (
                 snapshot.capabilities.compact,
                 ComposerRow::Compact,
@@ -6651,6 +6681,31 @@ impl Runtime {
     /// has not started, and its first message is not on its way.
     fn choosing(&self) -> bool {
         self.is_draft() && self.queued.is_none() && !self.choosing_attachments()
+    }
+
+    /// Why this draft's `what` (its model, its permissions) can't change
+    /// now, said at the composer when one is chosen. `None` when it can, or
+    /// this is no draft.
+    fn draft_choice_refusal(&self, what: &str) -> Option<String> {
+        if !self.is_draft() || self.choosing() {
+            return None;
+        }
+        Some(if self.choosing_attachments() {
+            format!("Finish or cancel the file chooser before changing {what}.")
+        } else {
+            format!("Your first message is still being sent. Change {what} after it.")
+        })
+    }
+
+    fn permission_change_waits_for_turn(&self) -> bool {
+        self.session.launch.provider == Provider::Codex && self.turn_under_way()
+    }
+
+    fn permission_change_turn_refusal(&self) -> String {
+        format!(
+            "{} takes a permission change between turns. Choose it once this turn ends.",
+            self.session.launch.provider.label()
+        )
     }
 
     fn inherits_antigravity_permissions(&self) -> bool {
@@ -9756,6 +9811,26 @@ impl Cagents {
         ) && !self.chat_ui.phases.contains_key(&card)
     }
 
+    fn chat_settings_unavailable(&self, card: CardId) -> Option<&'static str> {
+        if self.chat_closed_elsewhere(card) {
+            return Some(
+                "This conversation was closed in another window, so its settings can't change here.",
+            );
+        }
+        match self.chat_ui.phases.get(&card) {
+            Some(Phase::Returning { .. }) => Some(
+                "This conversation is going back to its terminal, so its settings can't change here.",
+            ),
+            Some(Phase::Closing { .. }) => {
+                Some("This conversation is closing, so its settings can't change.")
+            }
+            _ if self.chat_start_pending(card) => {
+                Some("This conversation's settings can change once it is ready. Try again then.")
+            }
+            _ => None,
+        }
+    }
+
     /// Keyboard and palette commands use the same pickers as the composer.
     /// Respect the control's availability before capturing a selection gesture.
     pub(super) fn open_chat_control(
@@ -9766,13 +9841,23 @@ impl Cagents {
         let Some(card) = self.workspace.focused() else {
             return Task::none();
         };
-        if self.chat_start_pending(card) || self.pane_content_inputs_blocked(card) {
+        if self.pane_content_inputs_blocked(card) {
             return Task::none();
         }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
+        if runtime.awaiting_admission() {
+            return Task::none();
+        }
         let target = runtime.target;
+        // A shortcut for a picker the pane can't open says why there, as a
+        // press on it would.
+        if let Some(note) = self.chat_settings_unavailable(card) {
+            self.say_in_chat(card, note);
+            return Task::none();
+        }
+        let provider = runtime.session.launch.provider.label();
         let action = match command {
             GlobalShortcut::ChatAccount
                 if runtime.choosing()
@@ -9794,10 +9879,40 @@ impl Cagents {
             }
             GlobalShortcut::ChatPermissions
                 if !runtime.snapshot.capabilities.permission_modes.is_empty()
-                    && !(runtime.session.launch.provider == Provider::Codex
-                        && runtime.snapshot.busy) =>
+                    && !runtime.permission_change_waits_for_turn() =>
             {
                 Action::PermissionPicker(target, !runtime.permission_picker)
+            }
+            GlobalShortcut::ChatAccount => {
+                let note = runtime
+                    .draft_choice_refusal("the account")
+                    .unwrap_or_else(|| {
+                        if runtime.is_draft() {
+                            format!("There is no other {provider} account to choose.")
+                        } else {
+                            "This conversation's account can't be changed from here.".into()
+                        }
+                    });
+                self.say_in_chat(card, note);
+                return Task::none();
+            }
+            GlobalShortcut::ChatModel => {
+                let note = if runtime.snapshot.capabilities.model_selection {
+                    format!("{provider} hasn't listed its models yet.")
+                } else {
+                    format!("{provider} can't change this conversation's model.")
+                };
+                self.say_in_chat(card, note);
+                return Task::none();
+            }
+            GlobalShortcut::ChatPermissions => {
+                let note = if runtime.snapshot.capabilities.permission_modes.is_empty() {
+                    format!("{provider} offers no permission modes here.")
+                } else {
+                    runtime.permission_change_turn_refusal()
+                };
+                self.say_in_chat(card, note);
+                return Task::none();
             }
             _ => return Task::none(),
         };
@@ -10049,26 +10164,30 @@ impl Cagents {
         if self.chat_start_pending(target.card) {
             return Task::none();
         }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.model_picker = None;
+        let refusal = if runtime.is_draft() {
+            runtime.draft_choice_refusal("the model")
+        } else {
+            Some("This conversation has started. Choose from the models it offers now.".into())
+        };
+        if let Some(refusal) = refusal {
+            runtime.note_attempt(refusal);
+            return Task::none();
+        }
+        let directory = runtime.session.launch.recipe.working_directory.clone();
         let models = self
             .account_ui
             .catalog(provider)
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default();
-        let Some(directory) = self
-            .chat_runtime_mut(target)
-            .map(|runtime| runtime.session.launch.recipe.working_directory.clone())
-        else {
-            return Task::none();
-        };
         let account = self.default_account_for_directory(provider, &directory);
         let automatic = self.automatic_accounts_for_directory(provider, &directory);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        if !runtime.choosing() {
-            return Task::none();
-        }
-        runtime.model_picker = None;
         // Re-picking the current choice names the same refused launch.
         let changed =
             runtime.session.launch.provider != provider || runtime.snapshot.selected_model != model;
@@ -10196,7 +10315,26 @@ impl Cagents {
 
     /// Points a draft at account `id` of its own provider.
     fn choose_chat_account(&mut self, target: Target, id: AccountId) -> Task<Message> {
-        self.known_account(&id)
+        let account = self.known_account(&id);
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let refusal = if !runtime.is_draft() {
+            Some("This conversation's account can't be changed from here.".into())
+        } else if account
+            .as_ref()
+            .is_none_or(|account| account.provider != runtime.session.launch.provider)
+        {
+            Some("That account is no longer available for this conversation.".into())
+        } else {
+            runtime.draft_choice_refusal("the account")
+        };
+        if let Some(refusal) = refusal {
+            runtime.close_account_picker();
+            runtime.note_attempt(refusal);
+            return Task::none();
+        }
+        account
             .and_then(|account| self.select_chat_draft_account(target, &account, false))
             .unwrap_or_else(Task::none)
     }
@@ -10551,8 +10689,12 @@ impl Cagents {
 
     fn new_chat_on_available_account(&mut self, target: Target) -> Task<Message> {
         if (self.pane_is_shared(target.card) || self.draft_start_scope(target.card).is_some())
-            && self.refuse_chat_workspace_write(target.card)
+            && self.workspace_write_held()
         {
+            self.say_in_chat(
+                target.card,
+                "A new conversation can start once the shared workspace is ready. Try again then.",
+            );
             return Task::none();
         }
         if !self.chat_provider_available(Provider::Antigravity) {
@@ -10594,7 +10736,10 @@ impl Cagents {
             })
             .unwrap_or_else(|| ANTIGRAVITY_ASK.into());
         if let Some(reason) = self.deleting_worktree_reason(&directory) {
-            self.say_in_chat(target.card, reason);
+            self.say_in_chat(
+                target.card,
+                format!("{reason} A new conversation can't start there."),
+            );
             return Task::none();
         }
         let mut session = match fresh_chat_session(
@@ -10670,10 +10815,18 @@ impl Cagents {
         replacement.id = TerminalId::new();
         replacement.proof = None;
         replacement.terminal = None;
-        if bind_chat_account(&mut replacement.launch.recipe, &account).is_err() {
+        if let Err(error) = bind_chat_account(&mut replacement.launch.recipe, &account) {
+            self.say_in_chat(
+                card,
+                format!("Couldn’t move this conversation to that account. {error}"),
+            );
             return Task::none();
         }
         if !chat::is_account_recovery(&source, &replacement) {
+            self.say_in_chat(
+                card,
+                "This conversation can’t move to that account while keeping its launch settings.",
+            );
             return Task::none();
         }
         // What answered an earlier send, such as a refused switch, no longer
@@ -13535,17 +13688,7 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        let snapshot = &runtime.snapshot;
-        (!self.chat_start_pending(card)
-            && !runtime.disconnected
-            && !snapshot.exited
-            && runtime.commands.is_idle()
-            && runtime.queued.is_none()
-            && snapshot.ready
-            && !runtime.turn_under_way()
-            && snapshot.read_only_reason.is_none()
-            && snapshot.capabilities.branch)
-            .then_some(runtime.target)
+        (!self.chat_start_pending(card) && runtime.can_fork(false)).then_some(runtime.target)
     }
 
     pub(super) fn chat_changes_target(&self, card: CardId) -> Option<Target> {
@@ -16432,6 +16575,67 @@ impl Cagents {
             .unwrap_or_else(Task::none)
     }
 
+    /// Sends a model or permission `command` chosen in `target`'s pane, or
+    /// says at its composer why the conversation can't take it now.
+    fn send_chat_choice(&mut self, target: Target, command: Command) -> Task<Message> {
+        if let Some(refusal) = self.chat_choice_refusal(target, &command) {
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                // The picker it was chosen in closes, so the note shows.
+                match command {
+                    Command::SetPermissionMode { .. } => runtime.permission_picker = false,
+                    _ => runtime.model_picker = None,
+                }
+                runtime.note_attempt(refusal);
+            }
+            return Task::none();
+        }
+        self.chat_send(target, command, false)
+    }
+
+    /// Why a started conversation can't take this choice, including how to
+    /// reconnect when the pane offers a way back.
+    fn chat_choice_refusal(&self, target: Target, command: &Command) -> Option<String> {
+        let runtime = self.chat_runtime(target)?;
+        let permissions = matches!(command, Command::SetPermissionMode { .. });
+        let what = if permissions {
+            "its permissions"
+        } else {
+            "the model"
+        };
+        if runtime.queued.is_some() {
+            return Some(format!(
+                "Your first message is still being sent. Change {what} after it."
+            ));
+        }
+        if runtime.disconnected
+            || runtime.handle().is_none()
+            || (permissions && runtime.provider_stopped())
+        {
+            let fresh = self.chat_offers_fresh_conversation(target.card);
+            return Some(match runtime.way_back("choose again", fresh) {
+                Some(step) => step,
+                None if runtime.provider_stopped() => format!(
+                    "{} stopped, and this tab can't start it again, so {what} can't change here.",
+                    runtime.session.launch.provider.label()
+                ),
+                None => format!(
+                    "This conversation isn't connected, so {what} can't change until it is."
+                ),
+            });
+        }
+        if permissions {
+            if runtime.snapshot.read_only_reason.is_some() {
+                return Some(
+                    "This conversation is read-only here, so its permissions can't change.".into(),
+                );
+            }
+            if runtime.permission_change_waits_for_turn() {
+                return Some(runtime.permission_change_turn_refusal());
+            }
+        }
+        None
+    }
+
     fn enqueue_chat_command(
         &mut self,
         target: Target,
@@ -17038,15 +17242,7 @@ impl Cagents {
         if self.chat_submit_workspace_hold(&action) {
             return Task::none();
         }
-        let edits_draft = match &action {
-            Action::DraftModel(target, ..)
-            | Action::ChooseAccount(target, _)
-            | Action::PermissionMode(target, _)
-            | Action::Model(target, _)
-            | Action::Reasoning(target, ..) => Some(*target),
-            _ => None,
-        };
-        if let Some(target) = edits_draft
+        if let Some(target) = action.settings_choice()
             && self.workspace_write_held()
             && self.pane_is_shared(target.card)
             && self
@@ -17076,6 +17272,22 @@ impl Cagents {
                 || self.chat_start_pending(target.card))
         {
             self.refuse_send(*target);
+            return Task::none();
+        }
+        if let Some(target) = action.settings_choice()
+            && let Some(note) = self.chat_settings_unavailable(target.card)
+        {
+            if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                match action {
+                    Action::ChooseAccount(..) => runtime.close_account_picker(),
+                    Action::PermissionMode(..) => {
+                        runtime.permission_picker = false;
+                        runtime.composer_actions = false;
+                    }
+                    _ => runtime.model_picker = None,
+                }
+                runtime.note_attempt(note);
+            }
             return Task::none();
         }
         if let Some(target) = action.mutation_target()
@@ -19661,6 +19873,17 @@ impl Cagents {
                     return Task::none();
                 };
                 let Some(entry) = entry.or_else(|| runtime.newest_take_back()) else {
+                    // Up while the latest is already coming back: its row
+                    // says it is leaving, and it lands in the composer.
+                    if runtime.recalling.iter().any(|recall| recall.returns) {
+                        runtime.note_attempt(
+                            "That message is already on its way back to the composer.",
+                        );
+                    } else if !runtime.recalling.is_empty() {
+                        runtime.note_attempt(
+                            "That message is being removed from the queue, so it can't be taken back.",
+                        );
+                    }
                     return Task::none();
                 };
                 let focus =
@@ -19745,25 +19968,42 @@ impl Cagents {
             }
             Action::RemoveQueued(target, entry) => match entry {
                 QueueEntry::Local(id) => {
-                    if let Some(runtime) = self.chat_runtime_mut(target)
-                        && !runtime.followup_sending(id)
-                    {
+                    let Some(runtime) = self.chat_runtime_mut(target) else {
+                        return Task::none();
+                    };
+                    if runtime.followup_sending(id) {
+                        runtime.note_attempt(
+                            "That message is already being sent, so it can't be removed.",
+                        );
+                    } else if runtime.followups.iter().any(|followup| followup.id == id) {
                         runtime.followups.retain(|followup| followup.id != id);
                         let _ = runtime.present();
+                    } else {
+                        runtime.note_attempt(
+                            "That message has already been sent, so it can't be removed.",
+                        );
                     }
                 }
                 QueueEntry::Provider(id) => {
                     let Some(runtime) = self.chat_runtime_mut(target) else {
                         return Task::none();
                     };
+                    // One already leaving says so on its own row.
+                    if runtime.is_recalling(&id) {
+                        return Task::none();
+                    }
                     let Some(message) = runtime
                         .snapshot
                         .queued_messages
                         .iter()
                         .find(|message| message.id == id)
-                        .filter(|message| !runtime.is_recalling(&message.id))
                         .cloned()
                     else {
+                        // Started on, or taken back elsewhere, since the
+                        // press was offered.
+                        runtime.note_attempt(
+                            "That message has left the queue, so it can't be removed.",
+                        );
                         return Task::none();
                     };
                     // Removing races the agent starting on the message as
@@ -20092,6 +20332,15 @@ impl Cagents {
                     return Task::none();
                 };
                 if runtime.provider_stopped() {
+                    return Task::none();
+                }
+                // Stop pressed again, as with Escape, while the first is on
+                // its way: the control says so, and so does the composer
+                // until that stop has gone.
+                if runtime.commands.stopping() {
+                    let provider = runtime.session.launch.provider.label();
+                    runtime
+                        .note_still_stopping(format!("{provider} is already stopping this turn."));
                     return Task::none();
                 }
                 if runtime.interrupt_casualties() > 0 && runtime.interrupt_armed.is_none() {
@@ -21458,6 +21707,8 @@ impl Cagents {
                 runtime.model_picker = None;
                 let Some(model) = runtime.snapshot.models.iter().find(|model| model.id == id)
                 else {
+                    runtime
+                        .note_attempt("That model is no longer available. Choose a model again.");
                     return Task::none();
                 };
                 let reasoning = runtime
@@ -21474,7 +21725,7 @@ impl Cagents {
                     model: id,
                     reasoning,
                 };
-                return self.chat_send(target, command, false);
+                return self.send_chat_choice(target, command);
             }
             Action::Reasoning(target, model_id, reasoning) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -21487,12 +21738,20 @@ impl Cagents {
                     .model(&runtime.snapshot)
                     .filter(|model| model.id == model_id)
                 else {
+                    runtime.model_picker = None;
+                    runtime.note_attempt(
+                        "The selected model has changed. Choose its reasoning effort again.",
+                    );
                     return Task::none();
                 };
                 if reasoning
                     .as_ref()
                     .is_some_and(|effort| !model.reasoning.contains(effort))
                 {
+                    runtime.model_picker = None;
+                    runtime.note_attempt(
+                        "That reasoning effort is no longer available for this model.",
+                    );
                     return Task::none();
                 }
                 let model = model.id.clone();
@@ -21506,7 +21765,9 @@ impl Cagents {
                     Task::none()
                 };
                 if runtime.is_draft() {
-                    if !runtime.choosing() {
+                    if let Some(refusal) = runtime.draft_choice_refusal("the model") {
+                        runtime.model_picker = None;
+                        runtime.note_attempt(refusal);
                         return Task::none();
                     }
                     runtime.draft_model_chosen = true;
@@ -21523,12 +21784,21 @@ impl Cagents {
                     return Task::batch([self.save_snapshot_soon(), refocus]);
                 }
                 let command = Command::SetModel { model, reasoning };
+                if let Some(refusal) = self.chat_choice_refusal(target, &command) {
+                    if let Some(runtime) = self.chat_runtime_mut(target) {
+                        runtime.model_picker = None;
+                        runtime.note_attempt(refusal);
+                    }
+                    return Task::none();
+                }
                 return Task::batch([self.chat_send(target, command, false), refocus]);
             }
             Action::PermissionMode(target, mode) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                // Closed whether or not the choice is taken, so a refusal's
+                // note shows.
                 runtime.permission_picker = false;
                 runtime.composer_actions = false;
                 if !runtime
@@ -21537,6 +21807,26 @@ impl Cagents {
                     .permission_modes
                     .contains(&mode)
                 {
+                    let provider = runtime.session.launch.provider.label();
+                    runtime.note_attempt(format!(
+                        "{provider} doesn't offer that permission mode here."
+                    ));
+                    return Task::none();
+                }
+                let draft = runtime.is_draft();
+                let refusal = if draft {
+                    runtime.draft_choice_refusal("its permissions")
+                } else {
+                    self.chat_choice_refusal(
+                        target,
+                        &Command::SetPermissionMode { mode: mode.clone() },
+                    )
+                };
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                if let Some(refusal) = refusal {
+                    runtime.note_attempt(refusal);
                     return Task::none();
                 }
                 // Leaving plan mode from the `+` menu returns to the mode it
@@ -21549,10 +21839,7 @@ impl Cagents {
                 {
                     runtime.mode_before_plan = Some(current);
                 }
-                if runtime.is_draft() {
-                    if !runtime.choosing() {
-                        return Task::none();
-                    }
+                if draft {
                     let provider = runtime.session.launch.provider;
                     let before = runtime.session.launch.recipe.clone();
                     set_draft_permission_mode(&mut runtime.session.launch.recipe, provider, &mode);

@@ -8834,14 +8834,14 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         true,
         crate::settings::EditorSyntaxTheme::default(),
     );
-    assert!(runtime.queue_view().is_none());
+    assert!(runtime.queue_view(false).is_none());
     runtime.followups.push(super::super::Followup::new(
         0,
         "Local follow-up".into(),
         Vec::new(),
         None,
     ));
-    assert!(runtime.queue_view().is_some());
+    assert!(runtime.queue_view(false).is_some());
     runtime.selected_subagent = Some("child".into());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.queue_remove = true;
@@ -8851,7 +8851,7 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         .collect();
     let renderer = crate::app::tests::headless_renderer();
     for width in [320.0, 400.0, 960.0] {
-        let mut element = runtime.queue_view().unwrap();
+        let mut element = runtime.queue_view(false).unwrap();
         let mut tree = iced::advanced::widget::Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -13697,7 +13697,7 @@ fn a_disabled_send_now_says_why_on_hover() {
                   way, such as compacting the conversation.";
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(900.0, 400.0);
-    let mut element = runtime.queue_view().unwrap();
+    let mut element = runtime.queue_view(false).unwrap();
     let (mut tree, node) = laid_out(&mut element, &renderer, size);
     let accessible =
         element
@@ -13763,7 +13763,7 @@ fn a_disabled_send_now_says_why_on_hover() {
     assert!(messages.is_empty(), "hovering sends nothing");
     assert!(
         texts(
-            &mut runtime.queue_view().unwrap(),
+            &mut runtime.queue_view(false).unwrap(),
             iced::Size::new(900.0, 400.0)
         )
         .iter()
@@ -13864,7 +13864,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert_eq!(runtime.send_now_count(), 2);
     assert!(runtime.can_send_now());
     assert_eq!(runtime.queue_title(2), "Queued · 2 · waiting for you");
-    assert!(runtime.queue_view().is_some());
+    assert!(runtime.queue_view(false).is_some());
     // Without a turn running Send now needs no say-so to steer.
     Arc::make_mut(&mut runtime.snapshot)
         .capabilities
@@ -13885,7 +13885,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert_eq!(runtime.submit_modes()[0], PromptMode::Steer);
     Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
     assert!(!runtime.can_send_now());
-    assert!(runtime.send_now_control().is_some());
+    assert!(runtime.send_now_control(false).is_some());
     assert_eq!(
         runtime.queue_title(1),
         "Queued · 1 · waiting for the turn to stop"
@@ -13901,7 +13901,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     // The control fits beside the heading at narrow and wide widths.
     let renderer = crate::app::tests::headless_renderer();
     for width in [320.0, 960.0] {
-        let mut element = runtime.queue_view().unwrap();
+        let mut element = runtime.queue_view(false).unwrap();
         let mut tree = iced::advanced::widget::Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -14869,4 +14869,64 @@ fn unloaded_history_space_includes_what_the_provider_still_holds() {
         unfetched: None,
     };
     assert_eq!(runtime.unloaded_history(), Unloaded::default());
+}
+
+/// A Stop already on its way is not offered again: the control says it is
+/// stopping, and can't be pressed until the provider has taken it.
+#[test]
+fn a_stop_on_its_way_says_so_and_is_not_offered_again() {
+    use iced::advanced::Layout;
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.ready = true;
+    snapshot.busy = true;
+    let stop = |app: &Cagents| {
+        let mut element = view_at(chat_runtime(app, target.card), 960.0);
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+        let accessible = element.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        a11y_nodes(&accessible)
+            .map(|node| node.node())
+            .filter(|node| node.role() == iced_accessibility::accesskit::Role::Button)
+            .map(|node| {
+                (
+                    node.label().unwrap_or_default().to_owned(),
+                    node.is_disabled(),
+                )
+            })
+            .find(|(label, _)| label.starts_with("Cancel active turn") || label == "Stopping…")
+    };
+    assert_eq!(stop(&app), Some(("Cancel active turn".into(), false)));
+    drop(app.handle_chat_ui(Action::Interrupt(target)));
+    assert!(chat_runtime(&app, target.card).commands.stopping());
+    assert_eq!(stop(&app), Some(("Stopping…".into(), true)));
+    // Escape, which still reaches the handler, says the same at the composer.
+    let sent = chat_runtime(&app, target.card).commands.iter().count();
+    drop(app.handle_chat_ui(Action::Interrupt(target)));
+    let runtime = chat_runtime(&app, target.card);
+    // No second stop is asked for.
+    assert_eq!(runtime.commands.iter().count(), sent);
+    assert!(
+        runtime
+            .composer_note()
+            .is_some_and(|note| note.ends_with("is already stopping this turn.")),
+        "{:?}",
+        runtime.composer_note()
+    );
+    assert_eq!(stop(&app), Some(("Stopping…".into(), true)));
+    // Once that stop has gone, the note goes with it.
+    drop(app.chat_runtime_mut(target).unwrap().commands.abandon());
+    assert_eq!(chat_runtime(&app, target.card).composer_note(), None);
+    drop(app.handle_chat_ui(Action::Interrupt(target)));
+    let runtime = chat_runtime(&app, target.card);
+    assert!(runtime.commands.stopping());
+    assert_eq!(
+        runtime.composer_note(),
+        None,
+        "a later stop has not been repeated"
+    );
 }

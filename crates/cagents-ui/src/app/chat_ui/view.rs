@@ -2098,9 +2098,24 @@ impl Cagents {
     fn chat_pane_transition(&self, card: CardId) -> ViewTransition<'_> {
         if self.waiting_workspace_chat_transition(card) {
             ViewTransition::WaitingForWorkspace
+        } else if self.first_send_held(card) {
+            // A first message waiting for its channel or project to load has
+            // begun the first start: its draft is fixed until it goes, and
+            // the message says what it waits on.
+            ViewTransition::FirstStart
         } else {
             self.chat_view_transition(card)
         }
+    }
+
+    /// Whether `card`'s composer is drawn read-only now.
+    #[cfg(test)]
+    pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
+        let transitioning = !matches!(self.chat_pane_transition(card), ViewTransition::Idle);
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime)) if runtime.composer_read_only(transitioning)
+        )
     }
 
     /// What Enter and Send say while `card`'s pane is in the middle of a
@@ -3384,7 +3399,7 @@ impl Runtime {
 
     /// Send now, beside the queue's heading while the turn could take what
     /// the provider holds. It names how many go, since it sends them all.
-    fn send_now_control(&self) -> Option<Element<'_, Message>> {
+    fn send_now_control(&self, transitioning: bool) -> Option<Element<'_, Message>> {
         let count = self.send_now_count();
         // Nothing to send, or a conversation that can take nothing now
         // (disconnected, ended or read-only), offers no Send now; one asked
@@ -3413,6 +3428,10 @@ impl Runtime {
         };
         let provider = self.session.launch.provider.label();
         let tooltip: Cow<'_, str> = match self.snapshot.send_now {
+            _ if transitioning => {
+                "Wait for the conversation to finish changing before sending queued messages."
+                    .into()
+            }
             _ if self.snapshot.stopping() => {
                 format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
             }
@@ -3457,7 +3476,7 @@ impl Runtime {
                 .into()
             }
         };
-        let enabled = self.can_send_now();
+        let enabled = self.can_send_now() && !transitioning;
         let control = crate::ui_controls::button::secondary(label)
             .icon(Icon::Send)
             .id(card_control_id(self.target.card, "chat-send-now"))
@@ -5400,7 +5419,7 @@ impl Runtime {
             widget::container(
                 widget::column::with_children(vec![
                     widget::column::with_children(
-                        self.queue_view()
+                        self.queue_view(transitioning)
                             .into_iter()
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())
@@ -5883,7 +5902,12 @@ impl Runtime {
             (true, false) => Some("Send now delivers queued messages without cancelling the turn."),
             (false, _) => None,
         };
-        let tooltip = if armed {
+        // A Stop on its way is not asked for twice: the control says it is
+        // under way until the provider has taken it.
+        let stopping = self.commands.stopping();
+        let tooltip = if stopping {
+            crate::interaction::RichTip::new("Stopping…")
+        } else if armed {
             crate::interaction::RichTip::new(format!(
                 "Confirm: cancel the active turn and stop {at_stake} background {subagents}"
             ))
@@ -5899,16 +5923,24 @@ impl Runtime {
         }
         .shortcut("Escape");
         let tooltip = match instead {
-            Some(instead) => tooltip.note(instead),
-            None => tooltip,
+            Some(instead) if !stopping => tooltip.note(instead),
+            _ => tooltip,
         };
         let mut control = crate::ui_controls::icon_button(Icon::Stop, tooltip)
             .id(card_control_id(target.card, "chat-stop"))
-            .on_press_maybe(available.then(|| action(Action::Interrupt(target))));
+            .on_press_maybe((available && !stopping).then(|| action(Action::Interrupt(target))));
         if armed {
             control = control
                 .selected(true)
                 .tone(crate::design::Tone::Themed(design::destructive_color));
+        }
+        // Disabled while the stop is on its way, it still says so on hover.
+        if stopping {
+            let provider = self.session.launch.provider.label();
+            return crate::interaction::disabled_tooltip(
+                control,
+                format!("{provider} is stopping this turn."),
+            );
         }
         control.into()
     }
@@ -6115,9 +6147,6 @@ impl Runtime {
             return None;
         }
         let open = self.composer_actions || self.branch_picker;
-        let available = self.composer_available(transitioning);
-        let enabled =
-            available && snapshot.ready && !snapshot.busy && snapshot.read_only_reason.is_none();
         let label = if rows.iter().any(|(row, _)| *row == ComposerRow::Attach) {
             "Attach files and more actions"
         } else {
@@ -6129,7 +6158,9 @@ impl Runtime {
             .on_press(action(Action::ComposerActions(target, !open)));
         let popup = open.then(|| {
             let content: Element<'_, Message> = if self.branch_picker {
-                let enabled = enabled && !waiting_for_workspace;
+                // Until the fork points are listed, the ones shown are the
+                // last listing's, and nothing forks while that is asked.
+                let enabled = self.can_fork(transitioning) && !waiting_for_workspace;
                 let mut choices: Vec<Element<'_, Message>> = Vec::new();
                 let codex = self.session.launch.provider == Provider::Codex;
                 choices.push(design::heading("Fork chat").into());
@@ -6412,7 +6443,7 @@ impl Runtime {
             let modes = &snapshot.capabilities.permission_modes;
             let chosen = self.chosen_permission_mode();
             let selected = modes.iter().position(|mode| Some(mode.as_str()) == chosen);
-            if transitioning || (self.session.launch.provider == Provider::Codex && snapshot.busy) {
+            if transitioning || self.permission_change_waits_for_turn() {
                 controls.push(footer_cell(design::caption(
                     selected.map_or("Permissions", |index| {
                         permission_mode_label(self.session.launch.provider, &modes[index])
@@ -8201,10 +8232,14 @@ impl Runtime {
     /// row is a glance rather than the message, so the list stays a list at
     /// a hundred entries; revising one takes it back into the composer, the
     /// one place that edits text and files.
-    fn queue_view(&self) -> Option<Element<'_, Message>> {
+    ///
+    /// While the pane is `transitioning` its entries stay listed, but nothing
+    /// in them can be pressed, as for the composer's other controls: the
+    /// conversation takes no change then.
+    fn queue_view(&self, transitioning: bool) -> Option<Element<'_, Message>> {
         let target = self.target;
         let caps = &self.snapshot.capabilities;
-        let available = !self.disconnected && !self.provider_stopped();
+        let available = !transitioning && !self.disconnected && !self.provider_stopped();
         let control = |name, label: &'static str, enabled: bool, message: Action| {
             crate::ui_controls::icon_button(name, label)
                 .compact()
@@ -8364,13 +8399,13 @@ impl Runtime {
                         control(
                             Icon::Edit,
                             "Take back to edit",
-                            !sending,
+                            !sending && !transitioning,
                             Action::TakeBackQueued(target, Some(entry.clone())),
                         ),
                         control(
                             Icon::Close,
                             "Remove from the queue",
-                            !sending,
+                            !sending && !transitioning,
                             Action::RemoveQueued(target, entry),
                         ),
                     ])
@@ -8407,7 +8442,7 @@ impl Runtime {
                 },
             ));
         }
-        header.extend(self.send_now_control());
+        header.extend(self.send_now_control(transitioning));
         Some(
             widget::container(
                 widget::column::with_children(vec![

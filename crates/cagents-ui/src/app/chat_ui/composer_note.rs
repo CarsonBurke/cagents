@@ -36,6 +36,9 @@ enum Answers {
     Settling,
     /// The draft at this revision.
     Revision(u64),
+    /// No draft: Stop pressed again while the first stop is on its way. The
+    /// note goes once that stop has reached the provider.
+    Stopping,
 }
 
 /// A state of the pane the composer tells of until it ends.
@@ -95,6 +98,7 @@ impl Runtime {
             .filter(|(_, answers)| match answers {
                 Answers::Settling => true,
                 Answers::Revision(revision) => *revision == self.revision,
+                Answers::Stopping => self.commands.stopping(),
             })
             .map(|(note, _)| note.as_str())
     }
@@ -104,6 +108,13 @@ impl Runtime {
     /// change to the draft puts it away.
     pub(super) fn note_attempt(&mut self, note: impl Into<String>) {
         self.composer_notes.attempt = Some((note.into(), Answers::Settling));
+        self.composer_notes.insert = None;
+    }
+
+    /// Says Stop, pressed again, has nothing to add while the first stop
+    /// is on its way, until that stop has gone.
+    pub(super) fn note_still_stopping(&mut self, note: impl Into<String>) {
+        self.composer_notes.attempt = Some((note.into(), Answers::Stopping));
         self.composer_notes.insert = None;
     }
 
@@ -122,8 +133,12 @@ impl Runtime {
     /// so what the update itself changed in the draft doesn't put it away.
     /// Runs before and after each chat update.
     pub(super) fn settle_composer_note(&mut self) {
-        if let Some((_, answers @ Answers::Settling)) = &mut self.composer_notes.attempt {
-            *answers = Answers::Revision(self.revision);
+        match &mut self.composer_notes.attempt {
+            Some((_, answers @ Answers::Settling)) => *answers = Answers::Revision(self.revision),
+            Some((_, Answers::Stopping)) if !self.commands.stopping() => {
+                self.composer_notes.attempt = None;
+            }
+            _ => {}
         }
     }
 
