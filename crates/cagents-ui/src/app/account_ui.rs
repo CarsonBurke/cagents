@@ -9111,9 +9111,9 @@ mod tests {
             gauge.text()
         );
 
-        // A window refilled since may have lifted the limit, as the status
-        // bar's chip reads it too.
-        let mut weekly = window(0.99, Some(now - 60));
+        // The exhausted weekly window refilled, so it can explain why the
+        // provider's earlier denial no longer applies.
+        let mut weekly = window(1.0, Some(now - 60));
         weekly.kind = WindowKind::Weekly;
         weekly.label = "Weekly".into();
         let mut usage = snapshot(vec![window(0.3, Some(now + 3_600)), weekly], NOW - 120_000);
@@ -17017,7 +17017,10 @@ mod app_tests {
 
     async fn lifecycle_message(task: Task<Message>) -> Message {
         use cosmic::iced::futures::StreamExt;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // The local link test runs an `agy --version` subprocess with its own
+        // deadline, then waits for registry work. Leave headroom for both on a
+        // busy host so this guard only catches a stuck lifecycle task.
+        tokio::time::timeout(Duration::from_secs(60), async {
             let mut stream = iced::runtime::task::into_stream(task).expect("lifecycle task");
             let action = stream.next().await.expect("one completion");
             assert!(
@@ -17030,7 +17033,7 @@ mod app_tests {
             }
         })
         .await
-        .expect("finite synthetic lifecycle reply")
+        .expect("account lifecycle task did not finish within 60 seconds")
     }
 
     #[tokio::test]
