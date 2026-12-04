@@ -50,6 +50,49 @@ impl From<&str> for AuthorityError {
     }
 }
 
+/// Whether an observation can be tried again with the same registry data.
+#[derive(Debug, thiserror::Error)]
+pub(in crate::host) enum NativeObservationError {
+    #[error("{0}")]
+    Retry(String),
+    #[error("{0}")]
+    Reject(String),
+}
+
+impl From<String> for NativeObservationError {
+    fn from(message: String) -> Self {
+        Self::Retry(message)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ExecutionRecordError {
+    #[error(transparent)]
+    Query(#[from] rusqlite::Error),
+    #[error("{0}")]
+    Decode(String),
+}
+
+impl From<ExecutionRecordError> for String {
+    fn from(error: ExecutionRecordError) -> Self {
+        error.to_string()
+    }
+}
+
+impl From<ExecutionRecordError> for NativeObservationError {
+    fn from(error: ExecutionRecordError) -> Self {
+        match error {
+            ExecutionRecordError::Decode(_)
+            | ExecutionRecordError::Query(
+                rusqlite::Error::QueryReturnedNoRows
+                | rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::FromSqlConversionFailure(..),
+            ) => Self::Reject(error.to_string()),
+            ExecutionRecordError::Query(_) => Self::Retry(error.to_string()),
+        }
+    }
+}
+
 /// What [`Registry::save_checkpoint_identities`] did with an abandoned
 /// checkpoint's conversation IDs. Chats already holding theirs, or no longer
 /// shown anywhere, are in neither list.
@@ -2240,11 +2283,11 @@ impl Registry {
     }
 
     pub(crate) fn agent_run(&self, id: RunId) -> Result<Run, String> {
-        read_agent_run(&self.db, id)
+        Ok(read_agent_run(&self.db, id)?)
     }
 
     pub(crate) fn agent(&self, id: AgentId) -> Result<Agent, String> {
-        read_agent(&self.db, id)
+        Ok(read_agent(&self.db, id)?)
     }
 
     /// Match durable agent, session and lineage IDs without loading records.
@@ -3582,7 +3625,7 @@ impl Registry {
         id: RunId,
         update: &Update,
         now_ms: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, NativeObservationError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3715,15 +3758,12 @@ fn advance_agent_run_in(
     apply_run_update(tx, run, update, now_ms, settler)
 }
 
-fn read_agent_run(db: &Connection, id: RunId) -> Result<Run, String> {
-    let record: String = db
-        .query_row(
-            "SELECT record FROM agent_runs WHERE id = ?1",
-            [id.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    decode(&record)
+fn read_agent_run(db: &Connection, id: RunId) -> Result<Run, ExecutionRecordError> {
+    read_execution_record(
+        db,
+        "SELECT record FROM agent_runs WHERE id = ?1",
+        id.to_string(),
+    )
 }
 
 fn validate_run_update(run: &Run, update: &Update) -> Result<(), &'static str> {
@@ -4121,15 +4161,21 @@ enum ProcessEnd {
     Stopped,
 }
 
-fn read_agent(db: &Connection, id: AgentId) -> Result<Agent, String> {
-    let record: String = db
-        .query_row(
-            "SELECT record FROM agents WHERE id = ?1",
-            [id.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    decode(&record)
+fn read_agent(db: &Connection, id: AgentId) -> Result<Agent, ExecutionRecordError> {
+    read_execution_record(
+        db,
+        "SELECT record FROM agents WHERE id = ?1",
+        id.to_string(),
+    )
+}
+
+fn read_execution_record<T: serde::de::DeserializeOwned>(
+    db: &Connection,
+    query: &str,
+    key: String,
+) -> Result<T, ExecutionRecordError> {
+    let record: String = db.query_row(query, [key], |row| row.get(0))?;
+    decode(&record).map_err(ExecutionRecordError::Decode)
 }
 
 /// The linked worktree at `path`, by its canonical path, or `None` for the

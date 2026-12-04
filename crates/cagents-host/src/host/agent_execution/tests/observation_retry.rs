@@ -52,6 +52,101 @@ fn stop_preserves_a_completed_actors_pending_result() {
 }
 
 #[test]
+fn poisoned_observation_leaves_later_results_and_close_available() {
+    let name = "host::agent_execution::tests::observation_retry::poisoned_observation_leaves_later_results_and_close_available";
+    if isolated(name).is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let (session, handle, instance) = local_actor(&host, first.agent.id);
+    eventually(
+        || handle.is_idle(),
+        "the first turn did not release the actor",
+    );
+    let next = busy_agent(
+        &host,
+        Submit {
+            destination: Destination::Existing(first.agent.id),
+            idempotency_key: "after-poison".into(),
+            ..request
+        },
+        root,
+    );
+    // A late observation of the earlier run cannot decode this row. The
+    // second run's real provider result still has the same actor instance.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE agent_runs SET record = '{}' WHERE id = ?1",
+        [first.run.id.to_string()],
+    )
+    .unwrap();
+    observed(
+        &host,
+        session.id,
+        instance,
+        first.run.id,
+        Update::Finished {
+            state: State::Succeeded,
+            result: Default::default(),
+        },
+    );
+    finish_held_prompt(&handle, root);
+    let result = settled(&host, next.run.id);
+    assert_eq!(result.state, State::Succeeded);
+    assert_eq!(result.result.text, "SERVICE_RESULT_2");
+    assert!(
+        close(&host, &Authority::default(), first.agent.id)
+            .unwrap()
+            .closed
+    );
+    assert!(!host.lock().unwrap().chats.contains_key(&session.id));
+}
+
+#[test]
+fn failed_upgrade_cleanup_keeps_the_actor_until_its_result_commits() {
+    let name = "host::agent_execution::tests::observation_retry::failed_upgrade_cleanup_keeps_the_actor_until_its_result_commits";
+    if isolated(name).is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = busy_agent(&host, request, root);
+    let (session, handle, instance) = local_actor(&host, first.agent.id);
+    let checkpoint = crate::upgrade::handoff::Chat {
+        launch: session.launch.clone(),
+        source: session.clone(),
+        previous_sources: Vec::new(),
+    };
+    let db = rusqlite::Connection::open(&path).unwrap();
+    reject_updates_to(&db, "succeeded");
+    finish_held_prompt(&handle, root);
+    assert!(
+        crate::host::chat::stop_failed_upgrade_restore(&host, &checkpoint, true)
+            .unwrap_err()
+            .contains("injected provider observation write failure")
+    );
+    assert!(handle.is_completed());
+    assert_eq!(
+        host.lock().unwrap().chats[&session.id].execution_instance,
+        instance
+    );
+
+    let store = registry(&host).unwrap();
+    let before = store.lock().unwrap().agent_run(first.run.id).unwrap();
+    assert_eq!(before.state, State::Running);
+    db.execute_batch("DROP TRIGGER reject_observation").unwrap();
+    crate::host::chat::stop_failed_upgrade_restore(&host, &checkpoint, true).unwrap();
+    let finished = store.lock().unwrap().agent_run(first.run.id).unwrap();
+    assert_eq!(finished.state, State::Succeeded);
+    assert_eq!(finished.result.text, "SERVICE_RESULT_1");
+    assert_eq!(finished.revision, before.revision + 1);
+    assert!(!host.lock().unwrap().chats.contains_key(&session.id));
+}
+
+#[test]
 fn queued_outcome_cannot_settle_a_replacement_actor() {
     let name = "host::agent_execution::tests::observation_retry::queued_outcome_cannot_settle_a_replacement_actor";
     if isolated(name).is_some() {

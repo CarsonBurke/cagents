@@ -317,7 +317,7 @@ fn restore_with_policy_for_start(
     }
     // Main's durable holder format has no immutable account-home proof.
     super::super::account_lifecycle::ensure_idle(host)?;
-    let proof = {
+    let (proof, predecessor) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         require_unreserved_terminals(&state, source)?;
         if state.shutting_down
@@ -370,8 +370,18 @@ fn restore_with_policy_for_start(
         }
         capacity::Reservation::install(&mut admission, host, &mut state, source)?;
         state.inventory_changed();
-        state.proof().clone()
+        (
+            state.proof().clone(),
+            state
+                .chats
+                .get(&source.id)
+                .map(|record| record.execution_instance),
+        )
     };
+    if let Some(instance) = predecessor {
+        super::super::agent_execution::flush_observations(host, source.id, instance)
+            .map_err(retryable_unavailable)?;
+    }
     let result = restore_reserved(host, client, source, &proof).map_err(setup_error);
     drop(admission);
     result
