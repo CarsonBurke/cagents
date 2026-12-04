@@ -295,6 +295,7 @@ class BtrfsSpace(unittest.TestCase):
             self.assertFalse(space.can_share_extents())
             device.return_value = 4 * btrfs.GIB
             self.assertTrue(space.can_share_extents())
+            device.return_value = 2**20
             (metadata / "bytes_may_use").write_text(str(4 * btrfs.GIB))
             self.assertEqual(space.levels()[0], "pressure")
             self.assertFalse(space.can_share_extents())
@@ -302,6 +303,20 @@ class BtrfsSpace(unittest.TestCase):
             self.assertEqual(space.levels()[0], "critical")
             (metadata / "bytes_used").unlink()
             self.assertIn("could not be verified", space.levels()[1])
+            self.assertFalse(space.can_share_extents())
+            (metadata / "bytes_used").write_text(str(10 * btrfs.GIB))
+            metadata.rename(root / "allocation/mixed")
+            device.return_value = 20 * btrfs.GIB
+            self.assertEqual(space.levels()[0], "ok")
+            self.assertFalse(space.can_share_extents())
+
+    def test_an_empty_btrfs_can_grow_metadata_for_ordinary_builds(self):
+        space = btrfs.Space.__new__(btrfs.Space)
+        space.unknown = False
+        chunk = 256 * 2**20
+        headroom = btrfs.Headroom(chunk, chunk // 2, 20 * btrfs.GIB, 2 * chunk, chunk)
+        with patch.object(space, "headroom", return_value=headroom):
+            self.assertEqual(space.levels()[0], "ok")
             self.assertFalse(space.can_share_extents())
 
 

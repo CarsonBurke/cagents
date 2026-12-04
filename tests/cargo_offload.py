@@ -2983,7 +2983,7 @@ class RemoteRun(unittest.TestCase):
         """)
         source = offload.REMOTE_AGENT.replace("\nBOOTSTRAP_CODE =", "\n" + mount + "\nBOOTSTRAP_CODE =", 1)
         with self.slots() as base:
-            lease, lines = self.lease(base, slots=1, kind="check:1")
+            lease, lines = self.lease(base, slots=1, kind="check:1", canonical=True)
             slot = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
             cargo = Path(base, "fake-cargo")
             cargo.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""
@@ -3017,7 +3017,7 @@ class RemoteRun(unittest.TestCase):
         mount = "canonical.Namespace.prepare = lambda *args, **options: None"
         source = offload.REMOTE_AGENT.replace("\nBOOTSTRAP_CODE =", "\n" + mount + "\nBOOTSTRAP_CODE =", 1)
         with self.slots() as base:
-            lease, lines = self.lease(base, slots=1, kind="check:1")
+            lease, lines = self.lease(base, slots=1, kind="check:1", canonical=True)
             slot = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
             command = self.agent(self.scope, "run-client", slot["path"], ".", "unused-cargo", "check",
                                  source=source, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -3346,6 +3346,19 @@ class RemoteRun(unittest.TestCase):
             self.assertEqual(lines.next(HANG_GUARD), "wait")
             self.assertEqual(lines.next(HANG_GUARD), "refuse-metadata 0.16 GiB Btrfs metadata available")
             self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def test_existing_legacy_slots_cannot_spend_the_same_canonical_room(self):
+        with self.slots() as base:
+            for index in (0, 1):
+                Path(base, f"slot-{index}/src").mkdir(parents=True)
+            free = os.statvfs(base)
+            slot_disk = int(free.f_bavail * free.f_frsize * 0.6)
+            first, lines = self.lease(base, slot_disk=slot_disk, canonical=True)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            self.assertTrue(Path(base, "slot-0/made-canonical").is_file())
+            second, lines = self.lease(base, slot_disk=slot_disk, canonical=True)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
+            self.assertFalse(Path(base, "slot-1/made-canonical").exists())
 
     def test_no_further_slot_is_made_without_disk_for_one_or_beyond_the_most(self):
         for slots, slot_disk in ((2, 2**62), (1, 0)):

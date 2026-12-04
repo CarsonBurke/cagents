@@ -648,7 +648,8 @@ class CanonicalPass:
             helper = ("import os, sys; "
                       "print(os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD', ''), flush=True); "
                       "sys.stdin.read()")
-            hold_environment = environment | {"CAGENTS_BUILD_REMOTE_LOOPBACK": "1"}
+            hold_environment = environment | {"CAGENTS_BUILD_REMOTE_LOOPBACK": "1",
+                                              "CAGENTS_BUILD_CANONICAL": "1"}
             hold_environment.setdefault("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", "3600" if self.required else "120")
             try:
                 self.holder = subprocess.Popen(

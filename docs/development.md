@@ -1464,12 +1464,15 @@ Cargo products on idle slots. `--apply` compares whole files of up to
 16 MiB using Btrfs and shares identical extents under both slot locks.
 The byte and time budgets bound each run. It reports logical shared bytes
 separately from net free space, which includes other filesystem activity.
-New canonical slots budget for both the canonical and ordinary targets.
+New canonical slots budget for both targets. An existing slot needs room
+for its first canonical target before switching layouts.
 
 On Btrfs, metadata headroom accounts for current reservations, pinned
 space and space unavailable for allocation. At less than 10% or 2 GiB
 available, whichever is larger, the ordinary guard requests an early trim.
-It refuses below 5% or 1 GiB after reclaim. Publishing, seeding and dedupe
+It refuses below 5% or 1 GiB after reclaim. Ordinary admission can count
+known growable space on a single writable device while leaving a full
+metadata chunk unallocated. Publishing, seeding and dedupe
 also require known unallocated device space sufficient for a metadata
 chunk, including its replicas, and at least 2 GiB. Space already assigned
 to data blocks does not count toward that threshold.

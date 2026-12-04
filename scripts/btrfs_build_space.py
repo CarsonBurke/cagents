@@ -24,18 +24,28 @@ class Headroom:
     available: int
     unallocated: int
     chunk: int
+    logical_chunk: int
+    separate_metadata: bool = True
 
     @property
     def critical(self):
-        return self.available < max(GIB, self.total // 20)
+        relative = self.total // 20 if self.separate_metadata else 0
+        return self.available < max(GIB, relative)
 
     @property
     def pressured(self):
-        return self.available < max(2 * GIB, self.total // 10)
+        relative = self.total // 10 if self.separate_metadata else 0
+        return self.available < max(2 * GIB, relative)
 
     @property
     def can_share_extents(self):
-        return not self.pressured and self.unallocated >= max(2 * GIB, self.chunk)
+        return self.separate_metadata and not self.pressured and self.unallocated >= max(2 * GIB, self.chunk)
+
+    def with_growth(self):
+        """Budget complete chunks for ordinary builds, leaving one free."""
+        chunks = max(0, self.unallocated // self.chunk - 1) if self.chunk else 0
+        return Headroom(self.total, self.available + chunks * self.logical_chunk,
+                        self.unallocated, self.chunk, self.logical_chunk, self.separate_metadata)
 
 
 def is_btrfs(path, mountinfo=Path("/proc/self/mountinfo")):
@@ -92,6 +102,8 @@ def counter(path):
 def read_headroom(filesystem, path=None):
     allocation = filesystem / "allocation"
     metadata = allocation / "metadata"
+    if not metadata.is_dir():
+        metadata = allocation / "mixed"
     total = counter(metadata / "total_bytes")
     taken = sum(counter(metadata / field) for field in (
         "bytes_used", "bytes_reserved", "bytes_pinned", "bytes_may_use",
@@ -99,7 +111,7 @@ def read_headroom(filesystem, path=None):
     ))
     if not total:
         raise ValueError("empty Btrfs metadata allocation")
-    physical_chunk = unallocated = 0
+    chunk = physical_chunk = unallocated = 0
     try:
         chunk = counter(metadata / "chunk_size")
         disk_metadata = counter(metadata / "disk_total")
@@ -108,7 +120,8 @@ def read_headroom(filesystem, path=None):
             unallocated = unallocated_device_bytes(path, filesystem)
     except (OSError, ValueError):
         pass
-    return Headroom(total, total - taken, unallocated, physical_chunk)
+    separate = metadata.name == "metadata"
+    return Headroom(total, total - taken, unallocated, physical_chunk, chunk, separate)
 
 
 class Space:
@@ -135,7 +148,10 @@ class Space:
                 headroom = self.headroom(device=False)
                 if headroom is None:
                     return "ok", ""
-                level = "critical" if headroom.critical else "pressure" if headroom.pressured else "ok"
+                # A new filesystem can grow its initially small metadata
+                # pool. Optional extent sharing still needs existing room.
+                effective = self.headroom().with_growth() if headroom.pressured else headroom
+                level = "critical" if effective.critical else "pressure" if effective.pressured else "ok"
                 return level, f"{headroom.available / GIB:.2f} GiB Btrfs metadata available"
         except (OSError, ValueError):
             pass

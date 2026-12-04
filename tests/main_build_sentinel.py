@@ -49,7 +49,8 @@ if events:
         if os.environ.get('SENTINEL_HOLD_UNAVAILABLE') == '1':
             record(['unavailable'])
             sys.exit(124)
-        record(['hold', os.environ.get('CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS')])
+        record(['hold', os.environ.get('CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS'),
+                os.environ.get('CAGENTS_BUILD_CANONICAL')])
         print(json.dumps({'generation': 'one-slot'}), flush=True)
         sys.stdin.read()
         record(['release'])
@@ -325,7 +326,7 @@ with open({str(self.prunes)!r}, 'a') as out:
             self.assertIsNone(sentinel.read_verdict(self.state, tip))
             self.assertTrue(sentinel.canonical_qualified(self.state))
             recorded = [json.loads(line) for line in events.read_text().splitlines()]
-            self.assertEqual(recorded[0], ["hold", "3600"])
+            self.assertEqual(recorded[0], ["hold", "3600", "1"])
             self.assertEqual(recorded[-1], ["release"])
             self.assertEqual([event[0] for event in recorded[1:-1]],
                              ["clippy"] * len(sentinel.LANES) + ["test"] * len(sentinel.TEST_LANES))
@@ -338,7 +339,7 @@ with open({str(self.prunes)!r}, 'a') as out:
             self.now += sentinel.TEST_PASS_COOLDOWN + 120
             self.tick()
             recorded = [json.loads(line) for line in events.read_text().splitlines()]
-            self.assertEqual(recorded[0], ["hold", "10"])
+            self.assertEqual(recorded[0], ["hold", "10", "1"])
             self.assertEqual(recorded[-1], ["release"])
             self.assertEqual(len(recorded), 2 + len(sentinel.LANES) + len(sentinel.TEST_LANES))
             self.assertTrue(all(event[1:] == [{"generation": "one-slot"}, "1", "0"]
@@ -352,7 +353,7 @@ with open({str(self.prunes)!r}, 'a') as out:
                 lane = held.lane_environment(checkout, environment)
                 self.assertNotIn("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", lane)
             self.assertEqual([json.loads(line) for line in events.read_text().splitlines()],
-                             [["hold", "120"], ["release"]])
+                             [["hold", "120", "1"], ["release"]])
 
     def test_a_failed_canonical_hold_uses_the_local_watcher_and_cannot_qualify(self):
         events = self.root / "holds"

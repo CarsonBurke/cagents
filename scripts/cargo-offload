@@ -2234,6 +2234,18 @@ if command == "lease":
     def free():
         stat = os.statvfs(base)
         return stat.f_bavail * stat.f_frsize
+
+    def room_for_targets(existing):
+        def growing(index, marker):
+            try:
+                made = os.stat(os.path.join(base, f"slot-{index}", marker)).st_mtime
+            except OSError:
+                return False
+            return time.time() - made < SLOT_FILLS
+        pending = SLOT_DISK * sum(growing(index, marker) for index in existing
+                                 for marker in ("made", "made-canonical"))
+        return free() - floor - pending
+
     def candidates():
         existing = slot_indices(base)
         # The same build, running: once it ends, this one has nothing left
@@ -2246,19 +2258,9 @@ if command == "lease":
         if same:
             return same, set(), True
         indices = existing[:]
-        # The first slot is always made; the disk floor below governs it. A
-        # further one needs room for its build output beyond what the slots
-        # made lately have yet to take as they fill.
-        def growing(index, marker):
-            try:
-                made = os.stat(os.path.join(base, f"slot-{index}", marker)).st_mtime
-            except OSError:
-                return False
-            return time.time() - made < SLOT_FILLS
-        pending = SLOT_DISK * sum(growing(index, marker) for index in existing
-                                 for marker in ("made", "made-canonical"))
+        # A new layout needs room beyond what recent targets have yet to take.
         required = SLOT_DISK * (2 if canonical_request else 1)
-        if not existing or (len(existing) < slots and free() - floor - pending >= required
+        if not existing or (len(existing) < slots and room_for_targets(existing) >= required
                             and metadata_space.levels()[0] == "ok"):
             indices.append(max(existing, default=-1) + 1)
         owners = {index: owner(index) for index in indices}
@@ -2404,9 +2406,11 @@ if command == "lease":
     with open(os.path.join(slot, "claim.new"), "w") as file:
         json.dump({"build": build, "key": key, "own": own, "kind": kind}, file)
     os.replace(os.path.join(slot, "claim.new"), os.path.join(slot, "claim"))
-    if canonical_request:
+    canonical_marker = Path(slot, "made-canonical")
+    if (canonical_request and not canonical_marker.exists() and metadata_space.levels()[0] == "ok"
+            and room_for_targets(slot_indices(base)) >= SLOT_DISK):
         try:
-            with open(os.path.join(slot, "made-canonical"), "x"):
+            with canonical_marker.open("x"):
                 pass
         except OSError:
             pass
@@ -2484,6 +2488,11 @@ if command == "lease":
         # This slot's build output is the one this build may discard.
         say("wait")
         shutil.rmtree(os.path.join(slot, "src", "target"), ignore_errors=True)
+        try:
+            if not Path(slot, canonical.TARGET).exists():
+                canonical_marker.unlink(missing_ok=True)
+        except OSError:
+            pass
         metadata_level, metadata_details = metadata_space.levels()
         if metadata_level == "critical":
             say("refuse-metadata", metadata_details)
@@ -2864,12 +2873,16 @@ elif command in ("run", "run-client"):
         environment.setdefault("MISE_DATA_DIR", os.path.dirname(shims))
     namespace = None
     if request.get("canonical") is True and request.get("metadata") is not None:
-        namespace = canonical.Namespace.prepare(base, temporary, tests=request.get("runs_tests", False))
+        allowance = Path(base, "made-canonical").is_file()
+        if allowance:
+            namespace = canonical.Namespace.prepare(base, temporary, tests=request.get("runs_tests", False))
         if namespace is None:
+            reason = "canonical build paths unavailable" if allowance else "no disk allowance for a canonical target"
             if request.get("canonical_required") is True:
-                print("cargo-offload: canonical build paths are required for this pass", file=sys.stderr, flush=True)
+                print(f"cargo-offload: {reason}; canonical build paths are required for this pass",
+                      file=sys.stderr, flush=True)
                 os._exit(EXPIRED)
-            print("cargo-offload: canonical build paths unavailable; using the legacy target",
+            print(f"cargo-offload: {reason}; using the legacy target",
                   file=sys.stderr, flush=True)
     directories = {}
     if request.get("metadata") is not None:
