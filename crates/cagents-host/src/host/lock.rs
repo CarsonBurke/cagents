@@ -46,6 +46,8 @@ pub(crate) struct HostMutex<T> {
     acquisitions: AtomicU64,
     /// Where the newest acquisition was requested, for the stall report.
     site: AtomicPtr<Location<'static>>,
+    /// Contended callers that have yet to acquire the mutex. The watcher
+    /// parks indefinitely at zero and is woken by the first registration.
     waiters: AtomicUsize,
     watcher: OnceLock<Thread>,
 }
@@ -118,8 +120,9 @@ impl<T> HostMutex<T> {
     }
 
     fn register_waiter(&self) -> Waiting<'_> {
-        self.waiters.fetch_add(1, Ordering::AcqRel);
-        if let Some(watcher) = self.watcher.get() {
+        if self.waiters.fetch_add(1, Ordering::AcqRel) == 0
+            && let Some(watcher) = self.watcher.get()
+        {
             watcher.unpark();
         }
         Waiting(&self.waiters)
@@ -318,8 +321,25 @@ mod tests {
             thread::spawn(move || drop(host.lock()))
         };
         reported.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(host.waiters.load(Ordering::Relaxed), 1);
         drop(held);
         waiter.join().unwrap();
+        assert_eq!(host.waiters.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_waiter_registered_before_the_watcher_starts_is_reported() {
+        let host = Arc::new(HostMutex::new(()));
+        let _held = host.lock().unwrap();
+        let _waiting = host.register_waiter();
+        let (stalled, reported) = mpsc::channel();
+        let _watch = host
+            .watch_with(Duration::from_millis(80), move || {
+                let _ = stalled.send(());
+            })
+            .unwrap();
+
+        reported.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]
