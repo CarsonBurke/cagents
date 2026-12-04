@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import re
 import select
 import shutil
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from threading import Thread
 import time
 import unittest
 from unittest import mock
@@ -1157,6 +1159,50 @@ class ResolvedProviderWrites(Home):
             finally:
                 if agent.poll() is None:
                     agent.kill()
+
+    def test_acp_fixture_settles_after_closing_its_prompt_pipe(self):
+        self.marked()
+        command = self.prepare_case(Case("fixture-acp.sh", "HOME", "acp", "agy"))
+        with self.running_acp(command) as (agent, session):
+            state = Path(self.env["FAKE_ACP_STATE"])
+            hold_exit = state / "hold-broken-pipe-exit"
+            hold_exit.touch()
+            frames = Queue()
+
+            def collect():
+                for line in agent.stdout:
+                    frames.put(json.loads(line))
+
+            reader = Thread(target=collect, daemon=True)
+            reader.start()
+            prompt = [{"type": "text", "text": "Reproduce a broken ACP pipe."}]
+            request = {"id": 2, "method": "session/prompt",
+                       "params": {"sessionId": session, "prompt": prompt}}
+            agent.stdin.write(json.dumps(request) + "\n")
+            agent.stdin.flush()
+            for _ in range(8):
+                frame = frames.get(timeout=10)
+                update = frame.get("params", {}).get("update", {})
+                if update.get("content", {}).get("text") == "Ready for a queued follow-up.":
+                    break
+            else:
+                self.fail("ACP never reached the broken-pipe gate")
+            self.assertIsNone(agent.poll())
+
+            (state / "release-broken-pipe").touch()
+            for _ in range(8):
+                reply = frames.get(timeout=10)
+                if reply.get("id") == 2:
+                    break
+            else:
+                self.fail("ACP never settled the first turn")
+            self.assertEqual(reply["result"]["stopReason"], "end_turn")
+            self.assertIsNone(agent.poll(), "the peer must still be running after it settles")
+            with self.assertRaises(BrokenPipeError):
+                os.write(agent.stdin.fileno(), b"queued follow-up\n")
+            hold_exit.unlink()
+            self.assertEqual(agent.wait(timeout=10), 0, agent.stderr.read())
+            reader.join(timeout=10)
 
     def test_codex_peers_refuse_a_redirected_rollout_directory(self):
         self.marked()

@@ -57,6 +57,12 @@ word:
 
 Anything else is answered with a short thought and a streamed reply.
 
+The exact prompt "Reproduce a broken ACP pipe." waits for "release-broken-pipe"
+under FAKE_ACP_STATE. It then closes stdin before settling the turn, so an
+already queued follow-up encounters a broken pipe.
+The "hold-broken-pipe-exit" marker holds the process after the reply until
+removed, allowing the fixture test to observe the closed input before exit.
+
 A prompt sent while a turn runs is answered as Antigravity 1.5.17 answers
 one: the running prompt ends at once with `end_turn`, and the turn goes on
 under the new prompt, answering it before the turn's own reply. Muse's shape
@@ -199,6 +205,10 @@ AGY_DATA = (Path(AGY_HOME) if AGY_HOME else Path.home() / ".gemini") / APP_DATA
 PROBE_DATA = AGY_DATA if APP_DATA != "antigravity-cli" else None
 # The tokens Antigravity reports in each prompt's reply.
 USAGE = {"totalTokens": 30, "inputTokens": 20, "outputTokens": 10}
+BROKEN_PIPE_PROMPT = [{"type": "text", "text": "Reproduce a broken ACP pipe."}]
+BROKEN_PIPE_RELEASE = "release-broken-pipe"
+BROKEN_PIPE_HOLD_EXIT = "hold-broken-pipe-exit"
+BROKEN_PIPE_WAIT_SECONDS = 180
 
 AGY_MODES = [
     ("default", "Default", "Ask before edits and commands, per your permission settings."),
@@ -319,6 +329,15 @@ def keyring_only():
 
 def marked(name):
     return os.path.exists(os.path.join(MARKS, name))
+
+
+def wait_for_pipe_marker(path, present):
+    deadline = time.monotonic() + BROKEN_PIPE_WAIT_SECONDS
+    while path.is_file() != present:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
 
 
 def agy_proceeds_without_asking():
@@ -497,6 +516,8 @@ class Agent:
         # messages sent into the turn that it has yet to answer.
         self.owed = {}
         self.steered = {}
+        self.prompt_pipe_closed = threading.Event()
+        self.broken_pipe_exit_gate = None
         # Whether the client offered form elicitation in `initialize`.
         self.forms = False
 
@@ -516,6 +537,20 @@ class Agent:
                 except ValueError:
                     continue
                 if isinstance(frame, dict):
+                    if (frame.get("method") == "session/prompt"
+                            and (frame.get("params") or {}).get("prompt") == BROKEN_PIPE_PROMPT):
+                        state = Path(os.environ.get("FAKE_ACP_STATE") or MARKS)
+                        release = require_fixture_home("FAKE_ACP_STATE", state / BROKEN_PIPE_RELEASE)
+                        self.broken_pipe_exit_gate = require_fixture_home(
+                            "FAKE_ACP_STATE", state / BROKEN_PIPE_HOLD_EXIT
+                        )
+                        self.inbox.put(frame)
+                        if wait_for_pipe_marker(release, True):
+                            # Closing from the reader leaves no blocked read
+                            # on the pipe when the turn settles.
+                            os.close(sys.stdin.fileno())
+                            self.prompt_pipe_closed.set()
+                        return
                     self.inbox.put(frame)
         except SystemExit as refusal:
             end = refusal
@@ -798,6 +833,13 @@ class Agent:
         if after is not None:
             after()
 
+    def leave_broken_pipe(self):
+        if self.broken_pipe_exit_gate.is_file():
+            wait_for_pipe_marker(self.broken_pipe_exit_gate, False)
+        else:
+            # Give the client time to attempt its queued write.
+            time.sleep(1)
+
     def turn(self, session, params):
         id = self.owed[session.id]
         blocks = params.get("prompt") or []
@@ -814,7 +856,14 @@ class Agent:
             return signed_out(id)
         if "allowance" in words:
             return no_allowance(id)
-        if text.strip().startswith("/compact"):
+        if blocks == BROKEN_PIPE_PROMPT:
+            session.update({"sessionUpdate": "agent_message_chunk",
+                            "messageId": str(uuid.uuid4()),
+                            "content": {"type": "text", "text": "Ready for a queued follow-up."}})
+            if not self.prompt_pipe_closed.wait(BROKEN_PIPE_WAIT_SECONDS):
+                return fail(id, -32000, "The broken-pipe fixture was not released")
+            after = self.leave_broken_pipe
+        elif text.strip().startswith("/compact"):
             self.say(session, "Compacted the conversation.")
         elif "thoughts" in words:
             stop = self.thoughts(session)
