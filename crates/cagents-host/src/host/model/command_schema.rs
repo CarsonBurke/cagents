@@ -11,13 +11,13 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "CREATE TABLE commands (
              id TEXT PRIMARY KEY,
-             name_key TEXT NOT NULL CHECK(length(name_key) > 0),
+             name_key TEXT COLLATE NOCASE NOT NULL CHECK(length(name_key) > 0),
              current_revision INTEGER NOT NULL CHECK(current_revision > 0),
              removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0, 1)),
              FOREIGN KEY(id, current_revision) REFERENCES command_revisions(command, revision)
                  DEFERRABLE INITIALLY DEFERRED
          ) STRICT;
-         CREATE INDEX listed_commands ON commands(id, current_revision) WHERE removed = 0;
+         CREATE INDEX listed_commands ON commands(name_key, id) WHERE removed = 0;
          CREATE UNIQUE INDEX command_live_names ON commands(name_key COLLATE NOCASE)
              WHERE removed = 0;
          CREATE TABLE command_revisions (

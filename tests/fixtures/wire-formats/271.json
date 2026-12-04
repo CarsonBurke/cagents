@@ -7550,7 +7550,7 @@
         [
           "definition",
           {
-            "Container": "cagents::commands::Definition"
+            "Container": "cagents::commands::versioned::Payload<cagents::commands::Definition>"
           }
         ],
         [
@@ -7693,13 +7693,13 @@
         [
           "requested",
           {
-            "Container": "cagents::commands::Definition"
+            "Container": "cagents::commands::versioned::Payload<cagents::commands::Definition>"
           }
         ],
         [
           "definition",
           {
-            "Container": "cagents::commands::Definition"
+            "Container": "cagents::commands::versioned::Payload<cagents::commands::Definition>"
           }
         ],
         [
@@ -7919,7 +7919,7 @@
               [
                 "definition",
                 {
-                  "Container": "cagents::commands::Definition"
+                  "Container": "cagents::commands::versioned::Payload<cagents::commands::Definition>"
                 }
               ]
             ]
@@ -7944,7 +7944,7 @@
               [
                 "definition",
                 {
-                  "Container": "cagents::commands::Definition"
+                  "Container": "cagents::commands::versioned::Payload<cagents::commands::Definition>"
                 }
               ]
             ]
@@ -7969,7 +7969,7 @@
           "Run",
           {
             "Newtype": {
-              "Container": "cagents::commands::RunRequest"
+              "Container": "cagents::commands::versioned::Payload<cagents::commands::RunRequest>"
             }
           }
         ],
@@ -8105,9 +8105,7 @@
           "Listed",
           {
             "Newtype": {
-              "Seq": {
-                "Container": "cagents::commands::Summary"
-              }
+              "Container": "cagents::commands::versioned::Payload<alloc::vec::Vec<cagents::commands::Summary>>"
             }
           }
         ],
@@ -8711,6 +8709,30 @@
           {
             "Option": "Str"
           }
+        ],
+        [
+          "providers",
+          {
+            "Seq": {
+              "Container": "cagents::agent::Provider"
+            }
+          }
+        ],
+        [
+          "created_by",
+          {
+            "Container": "cagents::commands::CreatedBy"
+          }
+        ],
+        [
+          "updated_at",
+          "U64"
+        ],
+        [
+          "last_run_at",
+          {
+            "Option": "U64"
+          }
         ]
       ]
     },
@@ -8738,6 +8760,44 @@
           "permission_mode",
           {
             "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::versioned::Payload<alloc::vec::Vec<cagents::commands::Summary>>": {
+      "Enum": [
+        [
+          "V1",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::commands::Summary"
+              }
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::commands::versioned::Payload<cagents::commands::Definition>": {
+      "Enum": [
+        [
+          "V1",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::Definition"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::commands::versioned::Payload<cagents::commands::RunRequest>": {
+      "Enum": [
+        [
+          "V1",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::RunRequest"
+            }
           }
         ]
       ]

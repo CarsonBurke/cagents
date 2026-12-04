@@ -1,8 +1,11 @@
 //! Saved command contracts shared by the daemon, CLI and windows.
 //!
-//! IPC uses postcard. Append enum variants and leave existing fields and tags
-//! in place. A command run wraps the ordinary execution receipt so existing
-//! agent IPC and persisted run records keep their layouts.
+//! IPC uses postcard. Definitions, listed summaries and run requests each
+//! carry a payload version. Freeze the fields inside each released version.
+//! To grow one, keep its original layout as V1, add a new payload version, and
+//! use the negotiated peer protocol to select a version the peer understands.
+//! JSON uses named fields and defaults for new optional data. A command run
+//! wraps the ordinary execution receipt to preserve its existing layout.
 
 use std::{fmt, path::PathBuf, time::UNIX_EPOCH};
 
@@ -38,19 +41,21 @@ pub enum Request {
     },
     Create {
         request: Uuid,
+        #[serde(with = "versioned")]
         definition: Definition,
     },
     Edit {
         request: Uuid,
         id: Uuid,
         revision: u64,
+        #[serde(with = "versioned")]
         definition: Definition,
     },
     Remove {
         id: Uuid,
         revision: u64,
     },
-    Run(RunRequest),
+    Run(#[serde(with = "versioned")] RunRequest),
     History {
         command: Uuid,
         before: Option<HistoryCursor>,
@@ -87,7 +92,7 @@ pub enum Request {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
-    Listed(Vec<Summary>),
+    Listed(#[serde(with = "versioned")] Vec<Summary>),
     Command(Box<Command>),
     Removed,
     Run(Box<RunOutcome>),
@@ -103,6 +108,7 @@ pub enum Response {
 pub struct Command {
     pub id: Uuid,
     pub revision: u64,
+    #[serde(with = "versioned")]
     pub definition: Definition,
     pub created_by: CreatedBy,
 }
@@ -115,6 +121,12 @@ pub struct Summary {
     pub description: String,
     pub accepts: Accepts,
     pub input_label: Option<String>,
+    pub providers: Vec<Provider>,
+    pub created_by: CreatedBy,
+    /// Unix milliseconds when the current revision was published.
+    pub updated_at: u64,
+    /// Unix milliseconds when the most recent run was accepted.
+    pub last_run_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,8 +198,10 @@ pub struct Proposal {
     pub revision: u64,
     pub owner: Lineage,
     pub change: Change,
+    #[serde(with = "versioned")]
     pub requested: Definition,
     /// The definition with the proposer's permission ceiling applied.
+    #[serde(with = "versioned")]
     pub definition: Definition,
     pub created_ms: u64,
     pub state: ProposalState,
@@ -231,13 +245,44 @@ pub struct RunRequest {
     pub revision: u64,
     pub subject: Option<Subject>,
     pub input: Option<String>,
-    /// Selected project or CLI working project. With a repository subject,
-    /// this must be one of the matching projects.
+    /// Selected project or CLI working project. For a subject URL, a matching
+    /// project takes precedence.
     pub project: Option<PathBuf>,
     pub agent: Option<AgentId>,
     pub idempotency_key: Uuid,
     /// An explicit account choice for this run, within the command's accounts.
     pub account: Option<AccountId>,
+}
+
+mod versioned {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    enum Payload<T> {
+        V1(T),
+    }
+
+    pub(super) fn serialize<T: Serialize, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            value.serialize(serializer)
+        } else {
+            Payload::V1(value).serialize(serializer)
+        }
+    }
+
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        if deserializer.is_human_readable() {
+            T::deserialize(deserializer)
+        } else {
+            let Payload::V1(value) = Payload::deserialize(deserializer)?;
+            Ok(value)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
