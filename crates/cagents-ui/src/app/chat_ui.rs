@@ -563,7 +563,7 @@ pub enum Action {
     CarriedPastePrepared(
         attachment_inserts::Work<draft_input::Text>,
         Arc<String>,
-        attachment_inserts::CarriedImages,
+        Result<attachment_inserts::CarriedImages, Vec<Attachment>>,
     ),
     /// A clipboard image the chat cannot take, offered without any text to
     /// paste in its place.
