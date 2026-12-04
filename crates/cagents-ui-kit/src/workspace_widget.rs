@@ -156,6 +156,22 @@ impl ShortcutScope {
             ),
         }
     }
+
+    /// Whether the actions can run with the same pane focused.
+    pub fn overlaps(self, other: Self) -> bool {
+        [
+            FocusedPane::Terminal,
+            FocusedPane::Review,
+            FocusedPane::Chat,
+            FocusedPane::NoInspector,
+            FocusedPane::Browser { inspector: false },
+            FocusedPane::Browser { inspector: true },
+            FocusedPane::Other,
+            FocusedPane::None,
+        ]
+        .into_iter()
+        .any(|focused| self.applies_to(focused) && other.applies_to(focused))
+    }
 }
 
 /// The kind of the focused pane, as far as shortcut scopes care.
