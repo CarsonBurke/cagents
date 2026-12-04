@@ -1787,17 +1787,13 @@ impl Adapter for Omp {
             "queue_update" => {
                 step.writes.push(self.request("get_state"));
             }
-            "message_start" | "message_end" => {
-                if text(&frame, "type") == "message_start"
-                    && text(&frame["message"], "role") == "user"
-                {
+            kind @ ("message_start" | "message_end") => {
+                if kind == "message_start" && text(&frame["message"], "role") == "user" {
                     step.writes.push(self.request("get_state"));
                 }
                 // Only an assistant stop reason describes the turn outcome;
                 // a failed tool can be recovered from in the same turn.
-                if text(&frame, "type") == "message_end"
-                    && text(&frame["message"], "role") == "assistant"
-                {
+                if kind == "message_end" && text(&frame["message"], "role") == "assistant" {
                     use crate::notifications::Kind;
                     self.turn_outcome = match text(&frame["message"], "stopReason") {
                         "error" => Some(Kind::Failed),
@@ -1809,7 +1805,7 @@ impl Adapter for Omp {
                         assistant_error_reason(&frame["message"]).map(str::to_owned);
                 }
                 let message = &frame["message"];
-                let key = self.messages.live(&frame, message);
+                let key = self.messages.live(kind, message);
                 step.events.extend(
                     self.message_items(message, &key)
                         .into_iter()
@@ -1821,7 +1817,7 @@ impl Adapter for Omp {
                 let kind = text(event, "type");
                 let message = stream_message(&frame);
                 if matches!(kind, "text_delta" | "thinking_delta") {
-                    let key = self.messages.live(&frame, message);
+                    let key = self.messages.live("message_update", message);
                     step.events.push(Event::TextDelta {
                         id: format!("{key}:{}", event["contentIndex"].as_u64().unwrap_or(0)),
                         role: Role::Assistant,
@@ -2239,6 +2235,16 @@ fn child_history_overlaps(messages: &[Value], frames: &[ChildFrame]) -> Vec<Opti
             continue;
         };
         let kind = text(frame, "type");
+        if kind == "agent_end" {
+            if let Some(message) = child_exchange(frame) {
+                // The summary can repeat a completion earlier in the buffer.
+                // Match it without consuming another saved occurrence.
+                *found = messages[..before]
+                    .iter()
+                    .rposition(|saved| child_history_message_matches(saved, message, true));
+            }
+            continue;
+        }
         if !matches!(kind, "message_start" | "message_update" | "message_end") {
             continue;
         }
@@ -2256,20 +2262,8 @@ fn child_history_overlaps(messages: &[Value], frames: &[ChildFrame]) -> Vec<Opti
             {
                 return None;
             }
-            let live_id = provider_message_key(message, frame);
             messages[..before].iter().rposition(|saved| {
-                text(saved, "role") == role
-                    && saved["timestamp"] == message["timestamp"]
-                    && match (provider_message_key(saved, &Value::Null), &live_id) {
-                        (Some(saved), Some(live)) => &saved == live,
-                        _ => {
-                            message.get("content").is_some()
-                                && saved["content"] == message["content"]
-                                && (kind != "message_end"
-                                    || (saved["stopReason"] == message["stopReason"]
-                                        && saved["errorMessage"] == message["errorMessage"]))
-                        }
-                    }
+                child_history_message_matches(saved, message, kind == "message_end")
             })
         });
         *found = *matched;
@@ -2283,6 +2277,23 @@ fn child_history_overlaps(messages: &[Value], frames: &[ChildFrame]) -> Vec<Opti
         }
     }
     matches
+}
+
+fn child_history_message_matches(saved: &Value, live: &Value, completed: bool) -> bool {
+    text(saved, "role") == text(live, "role")
+        && saved["timestamp"] == live["timestamp"]
+        && live.get("content").is_some()
+        && saved["content"] == live["content"]
+        && (!completed
+            || (saved["stopReason"] == live["stopReason"]
+                && saved["errorMessage"] == live["errorMessage"]
+                // Completed responses can disambiguate equal bodies in the
+                // overlap without changing their row keys.
+                && compatible_response_ids(text(saved, "responseId"), text(live, "responseId"))))
+}
+
+fn compatible_response_ids(first: &str, second: &str) -> bool {
+    first.is_empty() || second.is_empty() || first == second
 }
 
 // A partial with its own start and no end in the buffer is still live. A
@@ -2314,11 +2325,12 @@ struct Child {
 struct ExchangeIdentity {
     role: Role,
     timestamp: Option<u64>,
-    provider_key: Option<String>,
+    failed: bool,
+    response_id: String,
 }
 
 impl ExchangeIdentity {
-    fn new(message: &Value, frame: &Value) -> Self {
+    fn new(message: &Value) -> Self {
         Self {
             role: if text(message, "role") == "user" {
                 Role::User
@@ -2326,14 +2338,16 @@ impl ExchangeIdentity {
                 Role::Assistant
             },
             timestamp: message["timestamp"].as_u64(),
-            provider_key: provider_message_key(message, frame),
+            failed: assistant_error_reason(message).is_some(),
+            response_id: text(message, "responseId").into(),
         }
     }
 
     fn matches(&self, other: &Self) -> bool {
         self.role == other.role
             && self.timestamp == other.timestamp
-            && !matches!((&self.provider_key, &other.provider_key), (Some(a), Some(b)) if a != b)
+            && self.failed == other.failed
+            && compatible_response_ids(&self.response_id, &other.response_id)
     }
 }
 
@@ -2358,18 +2372,23 @@ impl Child {
             "agent_end" => {
                 if !older_than_history && !agent_continues(&frame) {
                     if let Some(message) = child_exchange(&frame) {
-                        let exchange = ExchangeIdentity::new(message, &Value::Null);
-                        if !self
-                            .last_exchange
-                            .as_ref()
-                            .is_some_and(|last| last.matches(&exchange))
+                        let exchange = ExchangeIdentity::new(message);
+                        let active = self.adapter.messages.close(message, saved_key);
+                        if active.is_some()
+                            || !self
+                                .last_exchange
+                                .as_ref()
+                                .is_some_and(|last| last.matches(&exchange))
                         {
-                            let key = self
-                                .adapter
-                                .messages
-                                .occurrences
-                                .next(message, &Value::Null);
-                            self.pending_error = AssistantError::new(message, &key);
+                            // A summary only publishes a row when it supplies
+                            // a failure notice. Reuse a saved or active key.
+                            self.pending_error =
+                                assistant_error_reason(message).map(|reason| AssistantError {
+                                    key: saved_key.map(str::to_owned).or(active).unwrap_or_else(
+                                        || self.adapter.messages.live("message_end", message),
+                                    ),
+                                    reason: reason.into(),
+                                });
                             self.last_exchange = Some(exchange);
                         }
                     }
@@ -2386,12 +2405,17 @@ impl Child {
             }
         };
         let key = match saved_key {
-            Some(key) => key.to_owned(),
-            None => self.adapter.messages.live(&frame, message),
+            Some(key) => {
+                if kind == "message_end" {
+                    let _ = self.adapter.messages.close(message, Some(key));
+                }
+                key.to_owned()
+            }
+            None => self.adapter.messages.live(kind, message),
         };
         if !older_than_history && kind == "message_end" && is_exchange_message(message) {
             self.pending_error = AssistantError::new(message, &key);
-            self.last_exchange = Some(ExchangeIdentity::new(message, &frame));
+            self.last_exchange = Some(ExchangeIdentity::new(message));
         }
         if saved_key.is_none() {
             self.append_message(id, message, &key, step);
@@ -2428,7 +2452,7 @@ impl Child {
         }
         if let Some(index) = last_exchange {
             self.pending_error = last_error;
-            self.last_exchange = Some(ExchangeIdentity::new(&messages[index], &Value::Null));
+            self.last_exchange = Some(ExchangeIdentity::new(&messages[index]));
         }
         (last_exchange, keys)
     }
@@ -2551,18 +2575,7 @@ impl MessageOccurrences {
         *occurrence
     }
 
-    fn next(&mut self, message: &Value, frame: &Value) -> String {
-        let role = text(message, "role");
-        if role == "toolResult" {
-            return String::new();
-        }
-        let timestamp = message["timestamp"].as_u64();
-        let occurrence = self.advance(role, timestamp);
-        provider_message_key(message, frame)
-            .unwrap_or_else(|| Self::fallback(role, timestamp, occurrence))
-    }
-
-    fn fallback(role: &str, timestamp: Option<u64>, occurrence: usize) -> String {
+    fn key(role: &str, timestamp: Option<u64>, occurrence: usize) -> String {
         let timestamp = timestamp.map_or_else(|| "missing".into(), |value| value.to_string());
         if occurrence == 1 {
             format!("{role}:{timestamp}")
@@ -2570,27 +2583,6 @@ impl MessageOccurrences {
             format!("{role}:{timestamp}:occurrence:{occurrence}")
         }
     }
-}
-
-fn wire_message_id<'a>(message: &'a Value, frame: &'a Value) -> Option<&'a str> {
-    [&frame["messageId"], &message["messageId"], &message["id"]]
-        .into_iter()
-        .find_map(|value| value.as_str().filter(|id| !id.is_empty()))
-}
-
-fn provider_message_key(message: &Value, frame: &Value) -> Option<String> {
-    if let Some(id) = wire_message_id(message, frame) {
-        return Some(format!("message:id:{id}"));
-    }
-    if text(message, "role") == "assistant"
-        && let Some(id) = message["responseId"].as_str().filter(|id| !id.is_empty())
-    {
-        return Some(format!(
-            "message:response:{}:{id}",
-            text(message, "provider")
-        ));
-    }
-    None
 }
 
 #[derive(Default)]
@@ -2602,7 +2594,12 @@ struct MessageKeys {
 struct ActiveMessage {
     key: String,
     timestamp: Option<u64>,
-    wire_id: Option<String>,
+}
+
+impl ActiveMessage {
+    fn matches_timestamp(&self, timestamp: Option<u64>) -> bool {
+        !matches!((self.timestamp, timestamp), (Some(a), Some(b)) if a != b)
+    }
 }
 
 impl MessageKeys {
@@ -2617,44 +2614,48 @@ impl MessageKeys {
         // reserve its occurrences before live messages can follow this page.
         let live = self.occurrences.count(role, timestamp);
         *live = (*live).max(count);
-        provider_message_key(message, &Value::Null)
-            .unwrap_or_else(|| MessageOccurrences::fallback(role, timestamp, count))
+        MessageOccurrences::key(role, timestamp, count)
     }
 
-    fn live(&mut self, frame: &Value, message: &Value) -> String {
+    fn close(&mut self, message: &Value, expected_key: Option<&str>) -> Option<String> {
+        let role = text(message, "role");
+        let timestamp = message["timestamp"].as_u64();
+        if self.active.get(role).is_some_and(|active| {
+            active.matches_timestamp(timestamp) && expected_key.is_none_or(|key| active.key == key)
+        }) {
+            return self.active.remove(role).map(|active| active.key);
+        }
+        None
+    }
+
+    fn live(&mut self, kind: &str, message: &Value) -> String {
         let role = text(message, "role");
         if role == "toolResult" {
             return String::new();
         }
-        let kind = text(frame, "type");
         let timestamp = message["timestamp"].as_u64();
-        let wire_id = wire_message_id(message, frame);
-        if kind != "message_start"
-            && let Some(active) = self.active.get_mut(role)
-            && !matches!((active.timestamp, timestamp), (Some(a), Some(b)) if a != b)
-            && !matches!((active.wire_id.as_deref(), wire_id), (Some(a), Some(b)) if a != b)
+        if kind == "message_end"
+            && let Some(key) = self.close(message, None)
         {
-            // The first frame chooses the row. A response ID may only arrive
-            // once text has already streamed into it.
-            if active.wire_id.is_none() {
-                active.wire_id = wire_id.map(str::to_owned);
-            }
+            return key;
+        }
+        if kind == "message_update"
+            && let Some(active) = self.active.get_mut(role)
+            && active.matches_timestamp(timestamp)
+        {
             active.timestamp = timestamp.or(active.timestamp);
-            if kind == "message_end" {
-                return self.active.remove(role).expect("active message").key;
-            }
             return active.key.clone();
         }
         let occurrence = self.occurrences.advance(role, timestamp);
-        let key = provider_message_key(message, frame)
-            .unwrap_or_else(|| MessageOccurrences::fallback(role, timestamp, occurrence));
+        // RPC message IDs are only on live envelopes. Use the same identity
+        // for live frames and saved messages even when responseId arrives late.
+        let key = MessageOccurrences::key(role, timestamp, occurrence);
         if kind != "message_end" {
             self.active.insert(
                 role.into(),
                 ActiveMessage {
                     key: key.clone(),
                     timestamp,
-                    wire_id: wire_id.map(str::to_owned),
                 },
             );
         }
@@ -3792,23 +3793,28 @@ mod tests {
 
     #[test]
     fn buffered_child_failure_at_the_saved_reply_timestamp_stays_superseded() {
-        let mut adapter = Omp::default();
-        let requested = child_progress(&mut adapter, "running");
-        let failed = child_reply(3, "error", "Recovered failure");
-        let mut succeeded = child_reply(3, "stop", "");
-        succeeded["content"] = json!([{"type":"text","text":"Recovered reply"}]);
-        child_frame(&mut adapter, json!({"type":"message_end","message":failed}));
-        child_frame(
-            &mut adapter,
-            json!({"type":"agent_end","messages":[failed]}),
-        );
-        child_failed(&mut adapter);
-        let hydrated = child_history_response(&mut adapter, &requested, &[failed, succeeded], true);
-        assert!(child_failure_notices(&hydrated).is_empty());
-        assert!(hydrated.events.iter().any(|event| matches!(event,
-            Event::SubagentItem { item: Item { content: ItemContent::Text { text, .. }, .. }, .. }
-                if text == "Recovered reply"
-        )));
+        for saw_message_end in [false, true] {
+            let mut adapter = Omp::default();
+            let requested = child_progress(&mut adapter, "running");
+            let failed = child_reply(3, "error", "Recovered failure");
+            let mut succeeded = child_reply(3, "stop", "");
+            succeeded["content"] = json!([{"type":"text","text":"Recovered reply"}]);
+            if saw_message_end {
+                child_frame(&mut adapter, json!({"type":"message_end","message":failed}));
+            }
+            child_frame(
+                &mut adapter,
+                json!({"type":"agent_end","messages":[failed]}),
+            );
+            child_failed(&mut adapter);
+            let hydrated =
+                child_history_response(&mut adapter, &requested, &[failed, succeeded], true);
+            assert!(child_failure_notices(&hydrated).is_empty());
+            assert!(hydrated.events.iter().any(|event| matches!(event,
+                Event::SubagentItem { item: Item { content: ItemContent::Text { text, .. }, .. }, .. }
+                    if text == "Recovered reply"
+            )));
+        }
     }
 
     #[test]
@@ -3861,14 +3867,132 @@ mod tests {
     #[test]
     fn child_history_reuses_keys_for_content_seen_before_metadata() {
         let mut adapter = Omp::default();
-        let message = json!({"role":"assistant","timestamp":123,"content":[{"type":"text","text":"Early reply"}]});
+        let mut message = child_reply(123, "error", "API quota exhausted");
+        message["provider"] = "anthropic".into();
+        message["responseId"] = "msg_early".into();
+        message["content"] = json!([{"type":"text","text":"Early reply"}]);
+        let start = json!({"role":"assistant","timestamp":123,"provider":"anthropic","content":[]});
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_start","message":start}),
+        );
+        let mut partial = start;
+        partial["content"] = message["content"].clone();
+        let update = child_frame(
+            &mut adapter,
+            json!({"type":"message_update","assistantMessageEvent":{"partial":partial}}),
+        );
         let live = child_frame(
             &mut adapter,
             json!({"type":"message_end","message":message}),
         );
-        let requested = child_progress(&mut adapter, "running");
+        assert_eq!(update.events, live.events);
+        let terminal = child_frame(
+            &mut adapter,
+            json!({"type":"agent_end","messages":[message]}),
+        );
+        assert_eq!(
+            child_failure_notices(&terminal),
+            [("assistant:123:provider-error", "API quota exhausted")]
+        );
+        let requested = child_progress(&mut adapter, "failed");
         let saved = child_history_response(&mut adapter, &requested, &[message], true);
-        assert_eq!(live.events, saved.events);
+        assert_eq!([live.events, terminal.events].concat(), saved.events);
+    }
+
+    #[test]
+    fn child_history_overlap_keeps_a_distinct_completed_response_with_equal_text() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        let saved = json!({"role":"assistant","timestamp":123,"responseId":"msg_saved",
+            "content":[{"type":"text","text":"Same reply"}],"stopReason":"stop"});
+        let mut live = saved.clone();
+        live["responseId"] = "msg_live".into();
+        child_frame(&mut adapter, json!({"type":"message_end","message":live}));
+        let hydrated = child_history_response(&mut adapter, &requested, &[saved], true);
+        let ids: Vec<_> = hydrated
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentItem { item, .. } => Some(item.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["assistant:123:0", "assistant:123:occurrence:2:0"]);
+    }
+
+    #[test]
+    fn replayed_child_end_closes_a_message_started_before_metadata() {
+        let mut adapter = Omp::default();
+        let start = json!({"role":"assistant","timestamp":123,"content":[]});
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_start","message":start}),
+        );
+        let requested = child_progress(&mut adapter, "running");
+        let first = json!({"role":"assistant","timestamp":123,"stopReason":"stop",
+            "content":[{"type":"text","text":"First reply"}]});
+        child_frame(&mut adapter, json!({"type":"message_end","message":first}));
+        child_history_response(&mut adapter, &requested, &[first], true);
+
+        let next = child_frame(
+            &mut adapter,
+            json!({"type":"message_end","message":{"role":"assistant","timestamp":123,
+                "content":[{"type":"text","text":"Second reply"}]}}),
+        );
+        assert!(
+            matches!(next.events.as_slice(), [Event::SubagentItem { item, .. }]
+            if item.id == "assistant:123:occurrence:2:0")
+        );
+    }
+
+    #[test]
+    fn child_summary_without_a_row_leaves_the_next_occurrence_available() {
+        let mut adapter = Omp::default();
+        let summary = child_frame(
+            &mut adapter,
+            json!({"type":"agent_end","messages":[child_reply(123, "stop", "")]}),
+        );
+        assert!(summary.events.is_empty());
+
+        let mut failed = child_reply(123, "error", "API quota exhausted");
+        failed["content"] = json!([{"type":"text","text":"Failed reply"}]);
+        let live = child_frame(&mut adapter, json!({"type":"message_end","message":failed}));
+        let terminal = child_frame(
+            &mut adapter,
+            json!({"type":"agent_end","messages":[failed]}),
+        );
+        assert_eq!(
+            child_failure_notices(&terminal),
+            [("assistant:123:provider-error", "API quota exhausted")]
+        );
+        let requested = child_progress(&mut adapter, "failed");
+        let saved = child_history_response(&mut adapter, &requested, &[failed], true);
+        assert_eq!([live.events, terminal.events].concat(), saved.events);
+    }
+
+    #[test]
+    fn summary_only_child_failures_reuse_active_keys_and_distinguish_completed_responses() {
+        let mut adapter = Omp::default();
+        let start = json!({"role":"assistant","timestamp":123,"content":[]});
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_start","message":start}),
+        );
+        for (response_id, expected) in [
+            ("msg_first", "assistant:123:provider-error"),
+            ("msg_second", "assistant:123:occurrence:2:provider-error"),
+        ] {
+            let mut failed = child_reply(123, "error", "API quota exhausted");
+            failed["responseId"] = response_id.into();
+            let terminal = json!({"type":"agent_end","messages":[failed]});
+            let step = child_frame(&mut adapter, terminal.clone());
+            assert_eq!(
+                child_failure_notices(&step),
+                [(expected, "API quota exhausted")]
+            );
+            assert!(child_frame(&mut adapter, terminal).events.is_empty());
+        }
     }
 
     fn child_retry_cannot_start(adapter: &mut Omp, failed: &Value) {
@@ -6567,23 +6691,23 @@ mod tests {
     }
 
     #[test]
-    fn provider_message_ids_survive_live_updates_and_history() {
+    fn late_response_ids_and_live_rpc_ids_share_saved_occurrence_keys() {
         use crate::chat::runtime::history_test::HistoryHarness;
 
         let mut adapter = Omp::default();
         let mut live = HistoryHarness::default();
-        let first = json!({"role":"assistant","timestamp":123,"provider":"example",
+        let first = json!({"role":"assistant","timestamp":123,"provider":"anthropic",
             "responseId":"reply-one","content":[{"type":"text","text":"First reply"}]});
-        let second = json!({"role":"assistant","timestamp":123,"id":"reply-two",
+        let second = json!({"role":"assistant","timestamp":123,
             "content":[{"type":"text","text":"Second reply"}]});
         for frame in [
             json!({"type":"message_start","message":{"role":"assistant","timestamp":123,
-                "provider":"example","responseId":"reply-one"}}),
+                "provider":"anthropic","content":[]}}),
             json!({"type":"message_update","message":{"role":"assistant","timestamp":123},
                 "assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"First reply"}}),
             json!({"type":"message_end","message":first}),
             json!({"type":"message_start","messageId":"reply-two","message":{"role":"assistant","timestamp":123}}),
-            json!({"type":"message_end","message":second}),
+            json!({"type":"message_end","messageId":"reply-two","message":second}),
         ] {
             live.apply_step(adapter.receive(frame).unwrap());
         }
@@ -6593,10 +6717,7 @@ mod tests {
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "message:response:example:reply-one:0",
-                "message:id:reply-two:0"
-            ]
+            ["assistant:123:0", "assistant:123:occurrence:2:0"]
         );
 
         let mut reopened = Omp::default();
