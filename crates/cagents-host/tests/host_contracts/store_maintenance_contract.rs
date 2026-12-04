@@ -659,7 +659,7 @@ fn terminal_exchange(client: &mut ControlClient, id: TerminalId, phase: &str) {
         .unwrap();
 }
 
-fn start_terminal(client: &mut ControlClient, root: &Path) -> TerminalId {
+fn terminal_fixture_session(root: &Path) -> TerminalSession {
     let recipe = LaunchRecipe {
         program: "/bin/sh".into(),
         arguments: vec![
@@ -677,25 +677,25 @@ done"#
         environment: Default::default(),
         unset_environment: Default::default(),
     };
-    let terminal = TerminalId::new();
-    client
-        .spawn(
-            TerminalSession {
-                id: terminal,
-                launch: recipe.clone(),
-                owned_codex_listener: None,
-                recovery_origin: None,
-                predecessor: None,
-                transcript_path: None,
-                resume_hint: None,
-                continuity: TerminalContinuity::RelaunchAvailable {
-                    recipe,
-                    last_exit: None,
-                },
-            },
-            Default::default(),
-        )
-        .unwrap();
+    TerminalSession {
+        id: TerminalId::new(),
+        launch: recipe.clone(),
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        transcript_path: None,
+        resume_hint: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: None,
+        },
+    }
+}
+
+fn start_terminal(client: &mut ControlClient, root: &Path) -> TerminalId {
+    let session = terminal_fixture_session(root);
+    let terminal = session.id;
+    client.spawn(session, Default::default()).unwrap();
     client
         .wait_for_text(terminal, "PTY listening", WAIT)
         .unwrap();
@@ -882,6 +882,8 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
         .unwrap();
     let terminal = start_terminal(&mut client, &root);
     terminal_exchange(&mut client, terminal, "before");
+    let pending_start = terminal_fixture_session(&root);
+    let pending_id = pending_start.id;
     let terminal_pids = fs::read_to_string(root.join("terminal-pids")).unwrap();
     let original_terminal_owner = holder_owner(terminal, holder_registry::Kind::Terminal)
         .unwrap()
@@ -925,6 +927,19 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     let candidate_proof = client.proof().clone();
     assert_ne!(candidate_proof, source_proof);
     assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
+    // A start dispatched before the window observed reopening still needs the writer.
+    assert!(matches!(
+        client.spawn(pending_start, Default::default()),
+        Err(ControlError::Remote { code: ProtocolErrorCode::Internal, message, .. })
+            if message == cagents::workspace_model::WORKSPACE_WRITER_UNAVAILABLE
+    ));
+    assert!(
+        client
+            .list()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.session.id != pending_id)
+    );
     let mut observer = ControlClient::connect(&paths.socket).unwrap();
     assert!(matches!(
         observer.watch_workspace_state(),

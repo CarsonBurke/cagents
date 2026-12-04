@@ -4935,6 +4935,15 @@ fn admit_account_recovery(
     replacement: &Session,
     automatic: bool,
 ) -> Result<Option<AdmittedSwitch>, ProtocolError> {
+    // A window may have dispatched this request before learning about the hold.
+    // Check before staging history or closing the original actor.
+    if super::workspace_reopening(host) {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::StoreBusy,
+            crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
+            true,
+        ));
+    }
     if !chat::is_account_recovery(source, replacement)
         || replacement.proof.is_some()
         || replacement.owned_codex_listener.is_some()

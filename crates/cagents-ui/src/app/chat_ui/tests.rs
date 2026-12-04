@@ -22817,6 +22817,21 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             CardKind::Chat(source.clone())
         );
         let system = Account::system(Provider::Codex).id();
+        app.set_workspace_reopening(Some(
+            super::super::shared_views::WorkspaceReopening::Unverified,
+        ));
+        drop(app.update(Message::ChatUi(Action::RecoverAccount(
+            card,
+            system.clone(),
+        ))));
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(source.clone())
+        );
+        assert!(app.chat_ui.removed_accounts.contains(&card));
+        app.set_workspace_reopening(None);
+
         let _ = app.update(Message::ChatUi(Action::RecoverAccount(
             card,
             system.clone(),

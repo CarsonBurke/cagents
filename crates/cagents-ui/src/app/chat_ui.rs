@@ -10540,6 +10540,10 @@ impl Cagents {
         if !chat::is_account_recovery(&source, &replacement) {
             return Task::none();
         }
+        if self.workspace_holds_chat_start(card) {
+            self.say_in_chat(card, WAITING_FOR_WORKSPACE);
+            return Task::none();
+        }
         // What answered an earlier send, such as a refused switch, no longer
         // describes this attempt, which may take as long to answer.
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
