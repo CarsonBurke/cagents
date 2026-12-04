@@ -758,8 +758,15 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
     };
     let viewport = Rectangle::with_size(Size::new(720.0, 400.0));
     let limits = layout::Limits::new(Size::ZERO, viewport.size());
-    let mut final_tops = vec![];
-    for pending in [false, true] {
+    let lines = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
+    let pixels = mouse::ScrollDelta::Pixels { x: 0.0, y: -0.25 };
+    for (pending, saved_top, delta, expected) in [
+        (false, 1_100.0, lines, 1_160.0),
+        (true, 1_100.0, lines, 1_160.0),
+        (false, 1_100.0, pixels, 1_100.25),
+        (true, 1_100.0, pixels, 1_100.25),
+        (true, 1_100.25, pixels, 1_100.5),
+    ] {
         let memory = Memory::default();
         let make = |pending| {
             Observed {
@@ -779,7 +786,13 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
             let node = initial
                 .as_widget_mut()
                 .layout(&mut tree, &renderer, &limits);
-            operated(&mut initial, &mut tree, &node, &renderer, SetBottom(500.0));
+            operated(
+                &mut initial,
+                &mut tree,
+                &node,
+                &renderer,
+                SetBottom(1_600.0 - saved_top),
+            );
         }
         let mut reader = make(pending);
         let mut tree = Tree::new(&reader);
@@ -787,14 +800,12 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
         let before = operated(&mut reader, &mut tree, &node, &renderer, ReadTop::default());
         assert_eq!(
             before.0,
-            Some(if pending { 1_600.0 } else { 1_100.0 }),
+            Some(if pending { 1_600.0 } else { saved_top.round() }),
             "cold native default is deliberately different from the saved middle"
         );
         reader.as_widget_mut().update(
             &mut tree,
-            &Event::Mouse(mouse::Event::WheelScrolled {
-                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
-            }),
+            &Event::Mouse(mouse::Event::WheelScrolled { delta }),
             Layout::new(&node),
             mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
             &renderer,
@@ -805,17 +816,21 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
         let mut ready = make(false);
         tree.diff(ready.as_widget_mut());
         let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let after = operated(&mut ready, &mut tree, &node, &renderer, ReadTop::default());
-        final_tops.push(after.0.unwrap());
+        let logical = operated(
+            &mut ready,
+            &mut tree,
+            &node,
+            &renderer,
+            ReadAnchorTop::default(),
+        );
+        let painted = operated(&mut ready, &mut tree, &node, &renderer, ReadTop::default());
+        assert_eq!(
+            logical.0,
+            Some(expected),
+            "{delta:?} from {saved_top}, pending: {pending}"
+        );
+        assert_eq!(painted.0, Some(expected.round()));
     }
-    assert!(
-        final_tops[0] > 1_100.0 && final_tops[0] < 1_600.0,
-        "real native wheel actually moves the visible control toward the end"
-    );
-    assert_eq!(
-        final_tops[0], final_tops[1],
-        "pending return preserves exactly the same reader-relative wheel movement"
-    );
 }
 
 #[test]
@@ -1506,43 +1521,53 @@ fn actual_native_wheel_survives_tree_drop_before_the_next_layout() {
         ))
     };
     let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
-    {
+    let viewport = Rectangle::with_size(limits.max());
+    let expected = {
         let mut element = make();
         let mut tree = Tree::new(&element);
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        element.as_widget_mut().update(
-            &mut tree,
-            &Event::Mouse(mouse::Event::WheelScrolled {
-                delta: mouse::ScrollDelta::Lines { x: 0.0, y: 5.0 },
-            }),
-            Layout::new(&node),
-            mouse::Cursor::Available(iced::Point::new(100.0, 100.0)),
-            &renderer,
-            &mut iced::advanced::clipboard::Null,
-            &mut Shell::new(&mut vec![]),
-            &Rectangle::with_size(Size::new(720.0, 400.0)),
-        );
-    }
-    let expected = observations.borrow()[&None].offset_from_top();
-    assert!(
-        expected < 1600.0 && expected > 0.0,
-        "the real native wheel must move the reader"
-    );
+        let mut wheel = |delta| {
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::WheelScrolled { delta }),
+                Layout::new(&node),
+                mouse::Cursor::Available(iced::Point::new(100.0, 100.0)),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut vec![]),
+                &viewport,
+            );
+            observations.borrow()[&None].offset_from_top()
+        };
+        let whole = wheel(mouse::ScrollDelta::Lines { x: 0.0, y: 5.0 });
+        assert!(whole < 1600.0 && whole > 0.0 && whole == whole.round());
+        wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: 0.25 });
+        whole - 0.25
+    };
     let mut restored = make();
     let mut tree = Tree::new(&restored);
     let node = restored
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let actual = operated(
+    let logical = operated(
+        &mut restored,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadAnchorTop::default(),
+    );
+    let painted = operated(
         &mut restored,
         &mut tree,
         &node,
         &renderer,
         ReadTop::default(),
     );
-    assert_eq!(actual.0, Some(expected));
+    assert_eq!(logical.0, Some(expected));
+    assert_eq!(painted.0, Some(expected.round()));
+    assert_eq!(observations.borrow()[&None].offset_from_top(), expected);
 }
 
 #[test]

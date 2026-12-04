@@ -1872,9 +1872,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for InputCapture<'_> {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct ReadTop(Option<f32>);
 
+#[cfg(test)]
 impl Operation for ReadTop {
     fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
 
@@ -1890,9 +1892,9 @@ impl Operation for ReadTop {
     }
 }
 
-/// The logical viewport top for anchoring. Both transcript and tool readers
-/// anchor their native scrollables at the bottom. The painted top is rounded
-/// for drawing and hit testing, but anchoring must keep fractional movement.
+/// The logical viewport top used to save and restore a reader's position.
+/// Transcript and tool readers both anchor their native scrollables at the
+/// bottom. Native drawing and hit testing round the top to a pixel.
 #[derive(Default)]
 struct ReadAnchorTop(Option<f32>);
 
@@ -2293,7 +2295,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         renderer: &cosmic::Renderer,
         operation: &mut dyn Operation,
     ) {
-        let mut before = ReadTop::default();
+        let mut before = ReadAnchorTop::default();
         if self.target.is_some() {
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
@@ -2311,7 +2313,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
         if self.target.is_some() {
-            let mut after = ReadTop::default();
+            let mut after = ReadAnchorTop::default();
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
                 layout,
@@ -2465,7 +2467,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 &mut SetBottom(travel - top.clamp(0.0, travel)),
             );
         }
-        let mut before = ReadTop::default();
+        let mut before = ReadAnchorTop::default();
         if self.target.is_some() {
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
@@ -2516,7 +2518,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         if self.target.is_none() {
             return;
         }
-        let mut top = ReadTop::default();
+        let mut top = ReadAnchorTop::default();
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut top);
@@ -2543,8 +2545,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         .find(|context| context.subagent.as_deref() == self.subagent)
                 {
                     context.edge = None;
-                    let top = (saved_top + top - before.0.unwrap_or(top))
-                        .clamp(0.0, saved_geometry.travel());
+                    let movement = top - before.0.unwrap_or(top);
+                    let top = (saved_top + movement).clamp(0.0, saved_geometry.travel());
                     context.top = Some(top);
                     let scroll = self.with_page_geometry(
                         Scroll::new(
