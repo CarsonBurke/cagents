@@ -769,12 +769,18 @@ impl Project {
         change: &mut Change,
     ) {
         let acquired = |path: &Path| registered.get(path).is_some_and(|watch| watch.acquired);
-        let previous = before.and_then(|project| project.administration.as_ref());
         let mut discovery = acquired(&self.common_dir.join("worktrees"))
             || self.administration.as_ref().is_some_and(|administration| {
                 administration.pending.iter().any(|(path, identity)| {
+                    // Compare pending identities only across two plans.
                     acquired(path)
-                        || previous.and_then(|admin| admin.pending.get(path)) != Some(identity)
+                        || before.is_some_and(|previous| {
+                            previous
+                                .administration
+                                .as_ref()
+                                .and_then(|admin| admin.pending.get(path))
+                                != Some(identity)
+                        })
                 })
             });
         for worktree in &self.worktrees {
@@ -1669,11 +1675,69 @@ impl Registrations {
 
 const FIRST_LINK_CHECK: Duration = Duration::from_secs(2);
 const MAX_LINK_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const LINK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_LINK_PROBES: usize = 4;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LinkProbe {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+type LinkProbeAnswer = mpsc::Receiver<(Instant, bool)>;
+
+// A stat blocked on a mount can outlive both its deadline and its monitor.
+// Keep its permit until it returns. A replaced link has its own identity.
+static ACTIVE_LINK_PROBES: Mutex<BTreeSet<LinkProbe>> = Mutex::new(BTreeSet::new());
+
+struct LinkProbePermit(LinkProbe);
+
+impl Drop for LinkProbePermit {
+    fn drop(&mut self) {
+        ACTIVE_LINK_PROBES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.0);
+    }
+}
+
+impl LinkProbe {
+    fn start(
+        path: &Path,
+        identity: (u64, u64),
+        is_directory: impl FnOnce(&Path) -> bool + Send + 'static,
+    ) -> Option<LinkProbeAnswer> {
+        let probe = Self {
+            path: path.to_owned(),
+            identity,
+        };
+        {
+            let mut active = ACTIVE_LINK_PROBES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if active.len() >= MAX_LINK_PROBES || !active.insert(probe.clone()) {
+                return None;
+            }
+        }
+        let permit = LinkProbePermit(probe);
+        let (answer, result) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("git-link-probe".into())
+            .spawn(move || {
+                let available = is_directory(&permit.0.path);
+                let _ = answer.send((Instant::now(), available));
+                drop(permit);
+            })
+            .ok()?;
+        Some(result)
+    }
+}
 
 struct LinkCheck {
     identity: (u64, u64),
     deadline: Instant,
     interval: Duration,
+    answer: Option<LinkProbeAnswer>,
 }
 
 /// An unresolved administrative link has no directory to watch. Check just
@@ -1697,6 +1761,7 @@ impl LinkChecks {
                         identity,
                         deadline: now + FIRST_LINK_CHECK,
                         interval: FIRST_LINK_CHECK,
+                        answer: None,
                     });
                 self.0.insert(key, check);
             }
@@ -1710,7 +1775,7 @@ impl LinkChecks {
     fn check_due(
         &mut self,
         clock: impl Fn() -> Instant,
-        mut is_directory: impl FnMut(&Path) -> bool,
+        mut start_probe: impl FnMut(&Path, (u64, u64)) -> Option<LinkProbeAnswer>,
     ) -> BTreeSet<ProjectId> {
         let now = clock();
         let mut ready = BTreeSet::new();
@@ -1718,7 +1783,18 @@ impl LinkChecks {
             if check.deadline > now {
                 continue;
             }
-            if is_directory(path) {
+            let available = if let Some(answer) = check.answer.take() {
+                answer.try_recv().is_ok_and(|(finished_at, available)| {
+                    available && finished_at <= check.deadline
+                })
+            } else if let Some(answer) = start_probe(path, check.identity) {
+                check.answer = Some(answer);
+                check.deadline = clock() + LINK_PROBE_TIMEOUT;
+                continue;
+            } else {
+                false
+            };
+            if available {
                 ready.insert(*project);
                 // Give the owner time to install the next plan. Retry if
                 // the scan raced another outage or could not finish.
@@ -1780,9 +1856,23 @@ impl Monitor {
 
     fn with_watcher<W: Watcher + Send + 'static>(
         wake: impl Fn() + Send + Sync + 'static,
+        create: impl FnMut(Box<dyn FnMut(notify::Result<Event>) + Send>) -> notify::Result<W>
+        + Send
+        + 'static,
+    ) -> std::io::Result<Self> {
+        Self::with_watcher_and_link_probe(wake, create, |path, identity| {
+            LinkProbe::start(path, identity, |path| {
+                std::fs::metadata(path).is_ok_and(|target| target.is_dir())
+            })
+        })
+    }
+
+    fn with_watcher_and_link_probe<W: Watcher + Send + 'static>(
+        wake: impl Fn() + Send + Sync + 'static,
         mut create: impl FnMut(Box<dyn FnMut(notify::Result<Event>) + Send>) -> notify::Result<W>
         + Send
         + 'static,
+        mut start_probe: impl FnMut(&Path, (u64, u64)) -> Option<LinkProbeAnswer> + Send + 'static,
     ) -> std::io::Result<Self> {
         let (commands, requests) = mpsc::sync_channel(1);
         let configuration = Arc::new(Mutex::new(Configuration::default()));
@@ -1818,10 +1908,7 @@ impl Monitor {
                         .deadline()
                         .is_some_and(|deadline| deadline <= Instant::now())
                     {
-                        // Filesystem I/O stays outside the pending lock.
-                        let ready = links.check_due(Instant::now, |path| {
-                            std::fs::metadata(path).is_ok_and(|target| target.is_dir())
-                        });
+                        let ready = links.check_due(Instant::now, &mut start_probe);
                         if !ready.is_empty() {
                             let mut pending = state.lock().unwrap_or_else(|p| p.into_inner());
                             for project in ready {
@@ -2606,6 +2693,9 @@ mod tests {
                 acquired: false,
             },
         )]);
+        let mut baseline = Change::default();
+        partial.catch_up_administrative_watches(None, &registered, &mut baseline);
+        assert!(!baseline.topology && !baseline.membership);
         let mut catch_up = Change::default();
         partial.catch_up_administrative_watches(Some(&omitted), &registered, &mut catch_up);
         assert!(catch_up.topology && catch_up.membership);
@@ -2662,30 +2752,49 @@ mod tests {
         let mut checks = LinkChecks::default();
         checks.configure(&projects, now);
         assert_eq!(checks.deadline(), Some(now + FIRST_LINK_CHECK));
-        for seconds in [4, 8, 16, 32, 60, 60] {
+        for (attempt, seconds) in [4, 8, 16, 32, 60, 60].into_iter().enumerate() {
             let deadline = checks.deadline().unwrap();
             assert!(
                 checks
-                    .check_due(|| now, |_| panic!("checked early"))
+                    .check_due(|| now, |_, _| panic!("checked early"))
                     .is_empty()
             );
-            let mut paths = Vec::new();
+            let (answer, result) = mpsc::sync_channel(1);
+            let mut result = Some(result);
             assert!(
                 checks
                     .check_due(
                         || deadline,
-                        |path| {
-                            paths.push(path.to_owned());
-                            false
+                        |path, identity| {
+                            assert_eq!(path, link);
+                            assert_eq!(identity, (0, 2));
+                            result.take()
                         }
                     )
                     .is_empty()
             );
-            assert_eq!(paths, [link.clone()]);
-            let next = deadline + Duration::from_secs(seconds);
+            assert!(result.is_none());
+            let timeout = deadline + LINK_PROBE_TIMEOUT;
+            assert_eq!(checks.deadline(), Some(timeout));
+            match attempt {
+                // No answer by the deadline.
+                0 => {}
+                // The coordinator was late too. A buffered result from after
+                // the deadline still does not count.
+                1 => answer
+                    .send((timeout + Duration::from_millis(1), true))
+                    .unwrap(),
+                _ => answer.send((deadline, false)).unwrap(),
+            }
+            now = timeout + Duration::from_millis(2);
+            assert!(
+                checks
+                    .check_due(|| now, |_, _| panic!("started another probe"))
+                    .is_empty()
+            );
+            let next = now + Duration::from_secs(seconds);
             assert_eq!(checks.deadline(), Some(next));
             // Routine reconfiguration retains the backoff of the same link.
-            now = deadline;
             checks.configure(&projects, now);
             assert_eq!(checks.deadline(), Some(next));
         }
@@ -2698,6 +2807,74 @@ mod tests {
             .unresolved_links = BTreeMap::from([(link, (0, 3))]);
         checks.configure(&BTreeMap::from([(id, Arc::new(replacement))]), now);
         assert_eq!(checks.deadline(), Some(now + FIRST_LINK_CHECK));
+    }
+
+    #[test]
+    fn blocked_link_probe_leaves_other_projects_registerable_and_monitor_stoppable() {
+        let directory = tempfile::tempdir().unwrap();
+        let make_project = |name: &str| {
+            let mut project = project(&directory.path().join(name));
+            project.worktrees.truncate(1);
+            std::fs::create_dir_all(project.common_dir.join("worktrees")).unwrap();
+            project
+        };
+        let mut blocked = make_project("blocked");
+        let link = blocked.common_dir.join("worktrees/unresolved");
+        blocked.administration = Some(LinkedAdministration {
+            root: (0, 1),
+            pending: BTreeMap::new(),
+            unresolved_links: BTreeMap::from([(link.clone(), (0, 2))]),
+        });
+        let healthy = make_project("healthy");
+        let healthy_id = healthy.id;
+        let blocked = Arc::new(blocked);
+        let (probe_started, started) = mpsc::sync_channel(1);
+        let (release, wait_for_release) = mpsc::sync_channel::<()>(0);
+        let mut wait_for_release = Some(wait_for_release);
+        let (wake, events) = mpsc::sync_channel(1);
+        let monitor = Monitor::with_watcher_and_link_probe(
+            move || {
+                let _ = wake.try_send(());
+            },
+            |_| {
+                Ok(LimitedWatcher {
+                    capacity: MAX_DIRECTORIES,
+                    ..Default::default()
+                })
+            },
+            move |path, identity| {
+                let probe_started = probe_started.clone();
+                let wait_for_release = wait_for_release.take()?;
+                LinkProbe::start(path, identity, move |_| {
+                    let _ = probe_started.send(());
+                    let _ = wait_for_release.recv();
+                    true
+                })
+            },
+        )
+        .unwrap();
+        // Release the probe before the monitor is dropped during unwinding.
+        let release_on_failure = release;
+        monitor.configure(vec![blocked.clone()]);
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        let initial = monitor.drain();
+        assert_eq!(initial[&blocked.id].coverage, Some(true));
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Removing the project while stat is blocked must not let a new
+        // monitor start a duplicate probe of the same registration.
+        monitor.configure(vec![Arc::new(healthy)]);
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        let registered = monitor.drain();
+        assert_eq!(registered[&healthy_id].coverage, Some(true));
+        let (stopped, shutdown) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            drop(monitor);
+            let _ = stopped.send(());
+        });
+        shutdown.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(LinkProbe::start(&link, (0, 2), |_| true).is_none());
+        drop(release_on_failure);
     }
 
     #[test]
