@@ -150,7 +150,7 @@ fn default_claude_projects_keep_legacy_facts_after_their_grace_period() {
 }
 
 #[test]
-fn a_persistent_forward_jump_defers_age_and_preserves_the_clock_anchor() {
+fn a_persistent_forward_jump_rebases_without_aging_older_records() {
     let data = tempfile::tempdir().unwrap();
     let now = SystemTime::now();
     let old = legacy(data.path(), QUESTIONS, QUESTION, "old", now);
@@ -166,10 +166,11 @@ fn a_persistent_forward_jump_defers_age_and_preserves_the_clock_anchor() {
     let future = now + MAX_AGE + CLOCK_JUMP;
 
     prune(data.path(), future, BUDGET).unwrap();
-    prune(data.path(), future + ORPHAN_GRACE, BUDGET).unwrap();
-    assert!(old.exists() && upgrading.exists());
     let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
-    assert_eq!(last_pass(&locks).unwrap().unwrap().trusted.wall, now);
+    let anchor = last_pass(&locks).unwrap().unwrap();
+    assert_eq!(anchor.trusted.wall, now);
+    assert_eq!(anchor.rebased.map(|pass| pass.wall), Some(future));
+    assert_eq!(anchor.age_floor, Some(future));
     assert_eq!(
         fs::metadata(upgrading.parent().unwrap().join(ACCESSED))
             .unwrap()
@@ -177,6 +178,109 @@ fn a_persistent_forward_jump_defers_age_and_preserves_the_clock_anchor() {
             .unwrap(),
         now
     );
+
+    prune(data.path(), future + ORPHAN_GRACE, BUDGET).unwrap();
+    assert!(old.exists() && upgrading.exists());
+    let anchor = last_pass(&locks).unwrap().unwrap();
+    assert_eq!(anchor.trusted.wall, future + ORPHAN_GRACE);
+    assert!(anchor.rebased.is_none());
+    assert_eq!(anchor.age_floor, Some(future));
+}
+
+#[test]
+fn age_cleanup_resumes_after_a_long_power_off_without_pre_boot_writes() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let off = now - MAX_AGE - 2 * CLOCK_JUMP;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", off - MAX_AGE);
+    stamp_access(&old, off - MAX_AGE);
+    stamp_pass(
+        data.path(),
+        &PassTime {
+            wall: off,
+            boot: Some((crate::model::BootId::from("previous"), ORPHAN_GRACE)),
+        },
+    );
+    let back = off + 2 * CLOCK_JUMP;
+    let boot = crate::model::BootId::from("current");
+    let pass = |elapsed: Duration| PassTime {
+        wall: back + elapsed,
+        boot: Some((boot.clone(), ORPHAN_GRACE + elapsed)),
+    };
+
+    // Nothing corroborates the gap, so age cleanup restarts from this pass.
+    prune_at(data.path(), pass(Duration::ZERO), BUDGET).unwrap();
+    prune_at(data.path(), pass(ORPHAN_GRACE), BUDGET).unwrap();
+    assert!(old.exists());
+    prune_at(data.path(), pass(MAX_AGE), BUDGET).unwrap();
+    assert!(!old.exists());
+}
+
+#[test]
+fn a_pre_boot_write_does_not_confirm_a_gap_from_a_rebased_clock() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    // A clock that ran far behind rebased the anchor and dated a record.
+    let behind = now - 2 * CLOCK_JUMP - MAX_AGE;
+    let dated = legacy(data.path(), QUESTIONS, QUESTION, "dated", behind);
+    stamp_access(&dated, behind);
+    let pre_boot = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "pre boot", now);
+    stamp_access(&pre_boot, now);
+    let later = now + ORPHAN_GRACE;
+    let root = data_root(data.path(), false).unwrap();
+    let locks = locks(&root).unwrap();
+    let boot = |name: &str| Some((crate::model::BootId::from(name), ORPHAN_GRACE / 2));
+    save_clock_anchor(
+        &locks,
+        &ClockAnchor {
+            trusted: PassTime {
+                wall: now - 2 * ORPHAN_GRACE,
+                boot: boot("trusted"),
+            },
+            rebased: Some(PassTime {
+                wall: behind,
+                boot: boot("behind"),
+            }),
+            age_floor: Some(behind),
+        },
+    )
+    .unwrap();
+
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: later,
+            boot: boot("corrected"),
+        },
+        BUDGET,
+    )
+    .unwrap();
+    assert!(dated.exists());
+    let anchor = last_pass(&locks).unwrap().unwrap();
+    assert_eq!(anchor.rebased.map(|pass| pass.wall), Some(later));
+    assert_eq!(anchor.age_floor, Some(later));
+}
+
+#[test]
+fn a_clock_anchor_stays_readable_by_older_daemons() {
+    let boot = crate::model::BootId::from("8c5f0a5e-0f6c-4a59-9d3e-7e2c4b1f9a01");
+    let time = |wall| PassTime {
+        wall,
+        boot: Some((
+            boot.clone(),
+            Duration::new(u64::from(u32::MAX), 999_999_999),
+        )),
+    };
+    let now = SystemTime::now();
+    let bytes = serde_json::to_vec(&ClockAnchor {
+        trusted: time(now),
+        rebased: Some(time(now + MAX_AGE)),
+        age_floor: Some(now + MAX_AGE),
+    })
+    .unwrap();
+    assert!(bytes.len() < 512, "{} bytes", bytes.len());
+    let older: PassTime = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(older.wall, now);
 }
 
 #[test]
@@ -196,7 +300,8 @@ fn time_elapsed_on_the_same_boot_confirms_a_long_gap_between_passes() {
     };
     let anchor = ClockAnchor {
         trusted: previous,
-        suspect_since: None,
+        rebased: None,
+        age_floor: None,
     };
     assert!(matches!(
         jumped.age_evidence(Some(&anchor)),
@@ -251,7 +356,7 @@ fn a_post_boot_write_does_not_validate_a_forward_jump() {
 }
 
 #[test]
-fn a_write_during_a_rejected_clock_jump_cannot_validate_it_after_reboot() {
+fn records_from_before_a_rejected_clock_jump_age_only_from_the_jump() {
     let data = tempfile::tempdir().unwrap();
     let jumped = SystemTime::now();
     let trusted = jumped - MAX_AGE - CLOCK_JUMP;
@@ -278,10 +383,7 @@ fn a_write_during_a_rejected_clock_jump_cannot_validate_it_after_reboot() {
     let bytes = read_bytes(&locks, OsStr::new(LAST_PASS), 512).unwrap();
     let downgrade: PassTime = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(downgrade.wall, trusted);
-    assert_eq!(
-        last_pass(&locks).unwrap().unwrap().suspect_since,
-        Some(jumped - ORPHAN_GRACE / 2)
-    );
+    assert_eq!(last_pass(&locks).unwrap().unwrap().age_floor, Some(jumped));
     let recent = legacy(
         data.path(),
         QUESTIONS,
@@ -300,19 +402,25 @@ fn a_write_during_a_rejected_clock_jump_cannot_validate_it_after_reboot() {
     )
     .unwrap();
     assert!(old.exists() && recent.exists());
-    assert_eq!(last_pass(&locks).unwrap().unwrap().trusted.wall, trusted);
+    assert_eq!(
+        last_pass(&locks).unwrap().unwrap().trusted.wall,
+        jumped + ORPHAN_GRACE
+    );
 
+    // Correcting the clock back rebases again rather than aging from the jump.
     prune_at(
         data.path(),
         PassTime {
             wall: trusted + ORPHAN_GRACE,
-            boot: Some((crate::model::BootId::from("rebooted"), ORPHAN_GRACE / 2)),
+            boot: Some((crate::model::BootId::from("rebooted"), ORPHAN_GRACE)),
         },
         BUDGET,
     )
     .unwrap();
-    assert!(old.exists());
-    assert_eq!(last_pass(&locks).unwrap().unwrap().suspect_since, None);
+    assert!(old.exists() && recent.exists());
+    let anchor = last_pass(&locks).unwrap().unwrap();
+    assert_eq!(anchor.trusted.wall, jumped + ORPHAN_GRACE);
+    assert_eq!(anchor.age_floor, Some(trusted + ORPHAN_GRACE));
 }
 
 #[test]

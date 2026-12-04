@@ -39,11 +39,21 @@ struct PassTime {
 
 #[derive(Serialize, Deserialize)]
 struct ClockAnchor {
+    /// The last pass whose clock was trusted. Older daemons read only this.
     #[serde(flatten)]
     trusted: PassTime,
-    /// The first time a rejected interval could have started dating writes.
+    /// A pass that rejected a large clock change. Later passes measure from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    suspect_since: Option<SystemTime>,
+    rebased: Option<PassTime>,
+    /// Records age no earlier than the most recent rejected clock change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    age_floor: Option<SystemTime>,
+}
+
+impl ClockAnchor {
+    fn baseline(&self) -> &PassTime {
+        self.rebased.as_ref().unwrap_or(&self.trusted)
+    }
 }
 
 impl PassTime {
@@ -64,10 +74,8 @@ impl PassTime {
         let Some(anchor) = anchor else {
             return Trusted;
         };
-        let previous = &anchor.trusted;
+        let previous = anchor.baseline();
         let Ok(wall) = self.wall.duration_since(previous.wall) else {
-            // Preserve the trusted baseline so correcting this clock later
-            // does not look like a large forward jump.
             return Untrusted;
         };
         if wall <= CLOCK_JUMP {
@@ -93,28 +101,32 @@ impl PassTime {
         if wall.saturating_sub(*now) <= CLOCK_JUMP {
             return Trusted;
         }
-        let Some(boot_wall) = self.inferred_boot_wall() else {
+        // A file written in a rebased clock's frame cannot confirm the
+        // gap from it, so rebase again instead.
+        if anchor.rebased.is_some() {
             return Untrusted;
-        };
-        let cutoff = anchor
-            .suspect_since
-            .map_or(boot_wall, |since| since.min(boot_wall));
-        match (
-            boot_wall.duration_since(SystemTime::UNIX_EPOCH),
-            cutoff.duration_since(SystemTime::UNIX_EPOCH),
-        ) {
-            (Ok(boot_wall), Ok(cutoff)) => AgeEvidence::NeedsPreBootWrite { boot_wall, cutoff },
-            _ => Untrusted,
+        }
+        match self
+            .inferred_boot_wall()
+            .and_then(|boot_wall| boot_wall.duration_since(SystemTime::UNIX_EPOCH).ok())
+        {
+            Some(boot_wall) => AgeEvidence::NeedsPreBootWrite { boot_wall },
+            None => Untrusted,
+        }
+    }
+
+    /// Whether the clock moved further than a skipped pass can wait out.
+    fn moved_far_from(&self, baseline: &Self) -> bool {
+        match self.wall.duration_since(baseline.wall) {
+            Ok(forward) => forward > CLOCK_JUMP,
+            Err(backward) => backward.duration() > CLOCK_JUMP,
         }
     }
 }
 
 enum AgeEvidence {
     Trusted,
-    NeedsPreBootWrite {
-        boot_wall: Duration,
-        cutoff: Duration,
-    },
+    NeedsPreBootWrite { boot_wall: Duration },
     Untrusted,
 }
 
@@ -123,12 +135,13 @@ impl AgeEvidence {
         // A write after a jump on this boot cannot corroborate the jump.
         // Check ctime too so a newly published file with a backdated mtime
         // (including our own access marker) cannot supply that evidence.
-        if let Self::NeedsPreBootWrite { boot_wall, cutoff } = *self
+        if let Self::NeedsPreBootWrite { boot_wall } = *self
             && let Ok(modified) = modified.duration_since(SystemTime::UNIX_EPOCH)
-            && modified < cutoff
+            && modified < boot_wall
             && boot_wall - modified <= CLOCK_JUMP
             && u64::try_from(file.ctime()).is_ok_and(|seconds| {
-                (seconds, file.ctime_nsec()) < (cutoff.as_secs(), i64::from(cutoff.subsec_nanos()))
+                (seconds, file.ctime_nsec())
+                    < (boot_wall.as_secs(), i64::from(boot_wall.subsec_nanos()))
             })
         {
             *self = Self::Trusted;
@@ -343,8 +356,14 @@ impl Conversation {
         evidence
     }
 
-    fn expired(&self, evidence: Evidence, now: SystemTime) -> bool {
-        let age = now.duration_since(self.latest).unwrap_or_default();
+    /// How long the conversation has gone unused, counting no earlier than `floor`.
+    fn age(&self, now: SystemTime, floor: Option<SystemTime>) -> Duration {
+        now.duration_since(floor.map_or(self.latest, |floor| self.latest.max(floor)))
+            .unwrap_or_default()
+    }
+
+    fn expired(&self, evidence: Evidence, now: SystemTime, floor: Option<SystemTime>) -> bool {
+        let age = self.age(now, floor);
         match evidence {
             _ if !self.has_facts => age >= ORPHAN_GRACE,
             Evidence::Missing => age >= ORPHAN_GRACE,
@@ -731,7 +750,7 @@ fn prune<G>(
         return Ok(TranscriptPrune::Deferred);
     };
     drop(roster_guard);
-    let mut previous = last_pass(&locks)?;
+    let previous = last_pass(&locks)?;
     let mut age_evidence = time.age_evidence(previous.as_ref());
     let system = Root::open(Path::new("/"))?;
     let mut conversations = HashMap::new();
@@ -771,27 +790,25 @@ fn prune<G>(
     }
 
     let allow_age = matches!(age_evidence, AgeEvidence::Trusted);
+    // A floor older than any expiry no longer protects anything.
+    let age_floor = previous
+        .as_ref()
+        .and_then(|anchor| anchor.age_floor)
+        .filter(|floor| {
+            now.duration_since(*floor)
+                .map_or(true, |age| age <= MAX_AGE)
+        });
     let stamp = if allow_age {
         now
     } else {
         tracing::warn!("Skipping age-based transcript cleanup because the clock changed");
-        let anchor = previous
-            .as_mut()
-            .expect("untrusted time requires a prior pass");
-        let wall = anchor.trusted.wall;
-        if now
-            .duration_since(wall)
-            .is_ok_and(|elapsed| elapsed > CLOCK_JUMP)
-        {
-            // Keep the trusted baseline and remember the rejected interval.
-            // A fact written on this boot must not validate the jump after reboot.
-            let cutoff = time.inferred_boot_wall().unwrap_or(wall).max(wall);
-            if anchor.suspect_since.is_none_or(|since| cutoff < since) {
-                anchor.suspect_since = Some(cutoff);
-                save_clock_anchor(&locks, anchor)?;
-            }
-        }
-        wall
+        // Stamp markers in the trusted frame: older daemons treat a recent
+        // file as evidence that a jump was real.
+        previous
+            .as_ref()
+            .expect("untrusted time requires a prior pass")
+            .trusted
+            .wall
     };
     let mut usage = Usage::default();
     for conversation in conversations.values_mut() {
@@ -806,9 +823,7 @@ fn prune<G>(
         !conversation.scopes.is_empty()
             && !conversation.legacy()
             && !initial_hosted.contains(conversation)
-            && (under_pressure
-                || (allow_age
-                    && now.duration_since(conversation.latest).unwrap_or_default() >= ORPHAN_GRACE))
+            && (under_pressure || (allow_age && conversation.age(now, age_floor) >= ORPHAN_GRACE))
     };
     let default_present = default_claude_transcripts(
         &system,
@@ -842,7 +857,7 @@ fn prune<G>(
     let mut retained = Vec::new();
     for conversation in conversations.into_values().filter(eligible) {
         let evidence = conversation.evidence(&system, default_present.contains(&conversation.name));
-        if allow_age && conversation.expired(evidence, now) {
+        if allow_age && conversation.expired(evidence, now, age_floor) {
             match evict(&conversation) {
                 Eviction::Skipped => {}
                 Eviction::Deferred => status = TranscriptPrune::Deferred,
@@ -899,7 +914,21 @@ fn prune<G>(
             &locks,
             &ClockAnchor {
                 trusted: time,
-                suspect_since: None,
+                rebased: None,
+                age_floor,
+            },
+        )?;
+    } else if let Some(anchor) = previous
+        && time.moved_far_from(anchor.baseline())
+    {
+        // Measure later passes from this clock, but age nothing from
+        // before it. Older daemons keep reading the trusted baseline.
+        save_clock_anchor(
+            &locks,
+            &ClockAnchor {
+                trusted: anchor.trusted,
+                rebased: Some(time),
+                age_floor: Some(now),
             },
         )?;
     }
