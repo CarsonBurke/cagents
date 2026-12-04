@@ -3846,6 +3846,7 @@ pub enum Message {
         generation: u64,
         result: Result<crate::device_service::Navigation, crate::device_service::ReadFailure>,
     },
+    EnterDeviceProject(u64),
     RepositoryLoaded {
         open_cards: bool,
         project_id: ProjectId,
@@ -5272,6 +5273,7 @@ impl Cagents {
         if self.workspace.focused() != Some(id) {
             return Task::none();
         }
+        self.cancel_device_project_entry();
         self.hover_focus = None;
         self.acknowledge_active_pane()
     }
@@ -14886,22 +14888,30 @@ impl Cagents {
         )
     }
 
-    fn release_deferred_navigation_if_unblocked(&mut self) -> Task<Message> {
-        let repository_blocks = self.workspace.focused().is_some_and(|card| {
+    fn navigation_completion_blocked(&self) -> bool {
+        self.modal_is_open() || self.workspace.focused().is_some_and(|card| {
             matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
-        });
-        let navigation_blocked = self.modal_is_open() || repository_blocks;
-        let covered = self.pull_request_restore_covered();
+        })
+    }
+
+    fn release_deferred_navigation_if_unblocked(&mut self) -> Task<Message> {
         // This runs after every update: leave a queue nothing can leave alone.
-        if self.deferred_navigation.is_empty() || (navigation_blocked && covered) {
+        if self.deferred_navigation.is_empty() {
+            return Task::none();
+        }
+        let navigation_blocked = self.navigation_completion_blocked();
+        let covered = self.pull_request_restore_covered();
+        if navigation_blocked && covered {
             return Task::none();
         }
         let mut ready = Vec::new();
         for message in std::mem::take(&mut self.deferred_navigation) {
-            let blocked = if matches!(&message, Message::RestorePullRequestDialog { .. }) {
-                covered
-            } else {
-                navigation_blocked
+            let blocked = match &message {
+                Message::RestorePullRequestDialog { .. } => covered,
+                Message::EnterDeviceProject(_) => {
+                    navigation_blocked || self.device_project_entry_held()
+                }
+                _ => navigation_blocked,
             };
             if blocked {
                 self.deferred_navigation.push_back(message);
@@ -18288,6 +18298,7 @@ impl Cagents {
                 generation,
                 result,
             } => self.device_project_loaded(project_id, generation, result),
+            Message::EnterDeviceProject(generation) => self.resume_device_project_entry(generation),
             Message::RepositoryLoaded {
                 open_cards,
                 project_id,
@@ -19325,8 +19336,8 @@ impl Cagents {
                 let task = self.apply_viewport(update, false, DurableChange::None);
                 // A press chooses the pane even where the pointer had already
                 // focused it, and reads it.
-                let read = if matches!(event, WorkspaceViewportEvent::PointerFocused { .. }) {
-                    self.acknowledge_active_pane()
+                let read = if let WorkspaceViewportEvent::PointerFocused { card, .. } = event {
+                    self.note_chosen(card)
                 } else {
                     Task::none()
                 };
@@ -20102,6 +20113,9 @@ impl Cagents {
                 let previous = self.workspace.focused();
                 match self.workspace.focus_adjacent(direction) {
                     Ok(update) => {
+                        if self.workspace.focused().is_some() {
+                            self.cancel_device_project_entry();
+                        }
                         let task = self.apply_viewport(update, true, DurableChange::None);
                         if previous != self.workspace.focused() {
                             self.latency.commit(crate::performance::Action::CardFocus);

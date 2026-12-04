@@ -742,6 +742,7 @@ impl Cagents {
         if self.project_ui.is_reopening(repository) {
             return Task::none();
         }
+        self.cancel_device_project_entry_for(repository);
         self.project_ui.removing.remove(repository);
         self.project_ui.remove_requests.remove(repository);
         let confirmed_here = self.project_ui.confirmed_local_channels.remove(repository);
