@@ -37,7 +37,7 @@ def durations(rows, value, scale=1):
     return result
 
 
-def cohort(rows):
+def completed_cohort(rows):
     phases = [row["phases"] for row in rows if isinstance(row.get("phases"), dict)]
     return {
         "completed": len(rows),
@@ -102,11 +102,11 @@ def summarize(slots, start, end):
         "leases": len(granted),
         "leases_per_hour": round(len(granted) * 3600 / (end - start), 2),
         "slot_wait": {
-            cohort: durations([row for row in granted if row.get("own") is own],
-                              lambda row: row.get("queue_ms"), 1000)
-            for cohort, own in (("own", True), ("moved", False))
+            label: durations([row for row in granted if row.get("own") is own],
+                             lambda row: row.get("queue_ms"), 1000)
+            for label, own in (("own", True), ("moved", False))
         },
-        "completed_by_kind": {kind: {name: cohort(rows) for name, rows in group.items()}
+        "completed_by_kind": {kind: {name: completed_cohort(rows) for name, rows in group.items()}
                               for kind, group in sorted(groups.items())},
         "metadata_shadow": shadow(slots, start, end),
     }

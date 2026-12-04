@@ -46,7 +46,7 @@ class BuildThroughput(unittest.TestCase):
             log(root / "slot-1/metadata-shadow.jsonl", [observation(102, "equal"), observation(110, "different")])
             command = Path(timing.__file__).with_name("build-throughput")
             result = subprocess.check_output(
-                [str(command), str(root), "--since", "1970-01-01T00:01:40Z",
+                [sys.executable, str(command), str(root), "--since", "1970-01-01T00:01:40Z",
                  "--until", "1970-01-01T00:03:20Z"], text=True)
             report = json.loads(result)
             self.assertEqual(report["leases_per_hour"], 108)
