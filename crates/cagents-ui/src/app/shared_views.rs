@@ -3526,7 +3526,7 @@ impl Cagents {
                         .get(&view.scope)
                         .is_none_or(Vec::is_empty)
             })
-            .map(|(index, view)| (index, view.scope.clone()))
+            .map(|(index, _)| index)
             .collect::<Vec<_>>();
         if candidates.is_empty() {
             return;
@@ -3534,9 +3534,13 @@ impl Cagents {
         // Eligibility reads the mounted order without taking a durable save
         // snapshot. A repository's admission must not snapshot another scope
         // or scan every saved card to normalize unrelated channel membership.
-        let mut projected = match topology {
-            Some(topology) => self.local_views_with_topology(selected, topology),
-            None => self.local_views_in(selected),
+        let mut projected = match (selected, topology) {
+            // A complete reconciliation will need this same discovery again
+            // when it publishes. Its settled scopes are already initialized
+            // and never candidates for admission.
+            (None, Some(_)) => self.kept_local_views(),
+            (_, Some(topology)) => self.local_views_with_topology(selected, topology),
+            (_, None) => self.local_views_in(selected),
         };
         if self.active_workspace.is_some()
             && self.durable.active_channel.is_some_and(|id| {
@@ -3545,7 +3549,10 @@ impl Cagents {
             && let Some((id, mut order)) = self.active_channel_order()
         {
             let scope = Scope::Channel(id);
-            if let Some(members) = projected.cards.get_mut(&scope) {
+            if let (Some(members), Some(panes)) = (
+                projected.cards.get_mut(&scope),
+                projected.panes.get_mut(&scope),
+            ) {
                 let open = members.iter().copied().collect::<HashSet<_>>();
                 order.retain(|id| open.contains(id));
                 let positions = order
@@ -3553,11 +3560,7 @@ impl Cagents {
                     .enumerate()
                     .map(|(index, id)| (*id, index))
                     .collect::<HashMap<_, _>>();
-                projected
-                    .panes
-                    .get_mut(&scope)
-                    .unwrap()
-                    .sort_by_key(|pane| positions[&pane.id]);
+                panes.sort_by_key(|pane| positions[&pane.id]);
                 *members = order;
             }
         }
@@ -3570,24 +3573,25 @@ impl Cagents {
         }
         let candidate_count = candidates.len();
         let mut admitted = 0;
-        for (index, scope) in candidates {
-            if pending_scopes.contains(&scope)
-                || matches!(&scope, Scope::Channel(id)
+        for index in candidates {
+            let view = &self.workspace_model.views[index];
+            let scope = &view.scope;
+            if pending_scopes.contains(scope)
+                || matches!(scope, Scope::Channel(id)
                     if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
             {
                 continue;
             }
             let (Some(members), Some(panes)) =
-                (projected.cards.get(&scope), projected.panes.get(&scope))
+                (projected.cards.get(scope), projected.panes.get(scope))
             else {
                 continue;
             };
-            if !members.iter().copied().eq(panes.iter().map(|pane| pane.id))
-                || *panes != self.workspace_model.views[index].panes
+            if !members.iter().copied().eq(panes.iter().map(|pane| pane.id)) || *panes != view.panes
             {
                 continue;
             }
-            let active = match &scope {
+            let active = match scope {
                 Scope::Channel(id) => self.durable.active_channel == Some(*id),
                 Scope::Worktree { path, .. } => {
                     self.durable.active_channel.is_none()
@@ -3615,7 +3619,7 @@ impl Cagents {
             self.shared_views
                 .baseline
                 .insert(scope.clone(), panes.clone());
-            self.shared_views.initialized.insert(scope);
+            self.shared_views.initialized.insert(scope.clone());
             admitted += 1;
         }
         tracing::debug!(
@@ -3692,23 +3696,21 @@ impl Cagents {
                     .insert(Scope::Channel(channel.id));
             }
         }
-        let mut scopes_by_path = HashMap::<&Path, Vec<&Scope>>::new();
-        for scope in discovery.scopes.iter().map(|scope| &**scope) {
-            if let Scope::Worktree { path, .. } = scope {
-                scopes_by_path
-                    .entry(path.as_path())
-                    .or_default()
-                    .push(scope);
+        // Only paths that hold a local pane can contribute an ownership
+        // edge. Most discovered worktrees are empty historical views.
+        let mut local_cards_by_path = HashMap::<&Path, Vec<CardId>>::new();
+        for (card, path) in discovery.worktree_cards {
+            if shows_in_worktree(card) {
+                local_cards_by_path.entry(path).or_default().push(card.id);
             }
         }
-        for (card, path) in discovery.worktree_cards {
-            if shows_in_worktree(card)
-                && let Some(scopes) = scopes_by_path.get(path)
+        for scope in discovery.scopes.iter().map(|scope| &**scope) {
+            if let Scope::Worktree { path, .. } = scope
+                && let Some(cards) = local_cards_by_path.get(path.as_path())
             {
-                owners
-                    .entry(card.id)
-                    .or_default()
-                    .extend(scopes.iter().map(|scope| (*scope).clone()));
+                for id in cards {
+                    owners.entry(*id).or_default().insert(scope.clone());
+                }
             }
         }
         for (scope, panes) in &self.shared_views.baseline {
