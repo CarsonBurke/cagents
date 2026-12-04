@@ -2575,7 +2575,7 @@ fn a_regrown_final_answer_reuses_its_unchanged_fence_highlights() {
     body.push_str("\n\nAnother final paragraph.");
     let next = item(&body);
     state.stage_reusing(
-        (&next.id, &next),
+        (&next.id, &next, None),
         false,
         theme,
         |_, _| true,
@@ -2619,7 +2619,7 @@ fn a_regrown_final_answer_highlights_only_its_changed_fence() {
     body.push_str("\n\nAnother final paragraph.");
     let next = item(&body);
     state.stage_reusing(
-        (&next.id, &next),
+        (&next.id, &next, None),
         false,
         theme,
         |_, _| false,
@@ -2649,7 +2649,7 @@ fn open_blocks_are_not_reused() {
     cached.extend(body, true, theme);
     assert!(!cached.fences.is_settled());
     state.stage_reusing(
-        (&source.id, &source),
+        (&source.id, &source, None),
         false,
         theme,
         |_, _| false,
@@ -2678,7 +2678,7 @@ fn a_streamed_answer_turning_final_reuses_its_fences() {
             .unwrap(),
     );
     state.stage_reusing(
-        (&source.id, &source),
+        (&source.id, &source, None),
         false,
         theme,
         |_, _| true,

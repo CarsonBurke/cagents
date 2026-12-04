@@ -62,6 +62,7 @@ impl Input {
 #[derive(Clone)]
 struct Request {
     input: Input,
+    fence: Option<super::logical_prose::FenceContext>,
     provider: Provider,
     growing: bool,
     version: u64,
@@ -598,6 +599,7 @@ impl State {
                 shared: Arc::new(Shared::new(SharedData {
                     latest: Mutex::new(Request {
                         input: Input::Local(source.clone()),
+                        fence: None,
                         provider: Provider::Claude,
                         growing: false,
                         version: 1,
@@ -861,7 +863,7 @@ impl State {
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
     ) -> bool {
         self.stage_reusing(
-            (&item.id, item),
+            (&item.id, item, None),
             growing,
             theme,
             append,
@@ -874,7 +876,11 @@ impl State {
     /// new lineage and cancels both queued and currently parsing old input.
     pub(super) fn stage_reusing(
         &mut self,
-        (key, item): (&str, &Arc<chat::Item>),
+        (key, item, fence): (
+            &str,
+            &Arc<chat::Item>,
+            Option<super::logical_prose::FenceContext>,
+        ),
         growing: bool,
         theme: crate::settings::EditorSyntaxTheme,
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
@@ -918,10 +924,11 @@ impl State {
                 .input
                 .transcript()
                 .is_some_and(|previous| Arc::ptr_eq(previous, item));
-            if same && latest.growing == growing && latest.theme == theme {
+            if same && latest.growing == growing && latest.theme == theme && latest.fence == fence {
                 return false;
             }
             if latest.theme == theme
+                && latest.fence == fence
                 && (same
                     || (latest.input.transcript().is_some_and(|previous| {
                         same_kind(previous, item) && append(previous, item)
@@ -930,6 +937,7 @@ impl State {
             {
                 *latest = Request {
                     input: Input::Transcript(item.clone()),
+                    fence,
                     provider: self.provider.unwrap_or(Provider::Claude),
                     growing,
                     version: latest.version.wrapping_add(1),
@@ -969,6 +977,7 @@ impl State {
                 shared: Arc::new(Shared::new(SharedData {
                     latest: Mutex::new(Request {
                         input: Input::Transcript(item.clone()),
+                        fence,
                         provider: self.provider.unwrap_or(Provider::Claude),
                         growing,
                         version: 1,
@@ -2152,9 +2161,19 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         && literal.is_none()
         && let Some(body) = CachedItem::prose(&item.content)
     {
+        // The synthetic delimiter of a partial code line can change when
+        // the row grows. Parse the bounded row again if its input can change
+        // before the appended suffix.
+        if request
+            .fence
+            .is_some_and(super::logical_prose::FenceContext::mid_line)
+        {
+            canonical.parsed = Parsed::default();
+        }
+        let fenced = request.fence.map(|fence| fence.add_opener(body));
         parse_publication(
             &mut canonical.parsed,
-            body,
+            fenced.as_deref().unwrap_or(body),
             request.growing,
             &request.labels,
             &shared.cancelled,

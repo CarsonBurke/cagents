@@ -48,6 +48,8 @@ parser.add_argument("--working", type=int, default=0, metavar="N",
                     help="run N commands per exchange, each with its hook records")
 parser.add_argument("--final-bytes", type=int, default=0, metavar="N",
                     help="make the last answer N bytes of numbered lines")
+parser.add_argument("--final-code", action="store_true",
+                    help="interleave numbered report lines with fenced code in the last answer")
 args = parser.parse_args()
 home = require_fixture_home("HOME")
 config = require_fixture_home("CLAUDE_CONFIG_DIR", home / ".claude")
@@ -202,7 +204,14 @@ with path.open("w") as transcript:
             lines = []
             size = 0
             while size < args.final_bytes:
-                lines.append(f"Final report line {line:06d}: every check passed.\n\n")
+                paragraph = f"Final report line {line:06d}: every check passed.\n\n"
+                if args.final_code:
+                    code_lines = "\n".join(
+                        f"    let result_{row} = validate_checkpoint({line}, {row})?;"
+                        for row in range(144)
+                    )
+                    paragraph += f"```rust\n{code_lines}\n```\n\n"
+                lines.append(paragraph)
                 size += len(lines[-1])
                 line += 1
             answer += "".join(lines)

@@ -653,6 +653,11 @@ pub enum Action {
     ),
     /// A complete message read for a window that shows only part of it.
     LogicalProseRead(Target, chat::TextCopySource, Result<String, String>),
+    LogicalProsePrefix(
+        Target,
+        chat::TextCopySource,
+        Option<logical_prose::FenceCheckpoint>,
+    ),
     MarkdownPrepared(Target, String, u64, preparation::Ready),
     LocalPromptPrepared(Target, u64, preparation::Ready),
     RetryMarkdown(Target),
@@ -1070,6 +1075,7 @@ impl Action {
             | Self::FlowRequest(target, ..)
             | Self::FlowReady(target, ..)
             | Self::LogicalProseRead(target, ..)
+            | Self::LogicalProsePrefix(target, ..)
             | Self::MarkdownPrepared(target, ..)
             | Self::LocalPromptPrepared(target, ..)
             | Self::DraftPermissionResolved(target, ..)
@@ -1230,6 +1236,7 @@ impl Action {
             Self::CopyStep(..) => "CopyStep",
             Self::MessageCopied(..) => "MessageCopied",
             Self::LogicalProseRead(..) => "LogicalProseRead",
+            Self::LogicalProsePrefix(..) => "LogicalProsePrefix",
             Self::MarkdownPrepared(..) => "MarkdownPrepared",
             Self::LocalPromptPrepared(..) => "LocalPromptPrepared",
             Self::RetryMarkdown(..) => "RetryMarkdown",
@@ -1396,6 +1403,7 @@ impl Action {
                 | Self::ChangedFileResolved(..)
                 | Self::MessageCopied(..)
                 | Self::LogicalProseRead(..)
+                | Self::LogicalProsePrefix(..)
                 | Self::Attached(..)
                 | Self::PastedImage(..)
                 | Self::PastedText(..)
@@ -4106,6 +4114,7 @@ pub(super) struct Runtime {
     fork_requested: bool,
     fork_seen: Option<String>,
     snapshot: Arc<Snapshot>,
+    prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,
     source_clock: Option<chat::client::SourceClock>,
     status: std::cell::RefCell<status::Memo>,
@@ -5834,6 +5843,7 @@ impl Runtime {
             branch_picker: false,
             changes: changes::State::default(),
             logical_prose: logical_prose::State::default(),
+            prose_layout: Arc::default(),
             fork_requested: false,
             fork_seen: None,
             file_suggestions: Default::default(),
@@ -7220,7 +7230,14 @@ impl Runtime {
                 // worker; the last proven prefix remains visible meanwhile.
                 if !metadata_reused && (pending || !exact || report_reveal) {
                     let replaced = self.preparation.stage_reusing(
-                        (key, item),
+                        (
+                            key,
+                            item,
+                            context
+                                .is_none()
+                                .then(|| self.prose_layout.fences.get(&index).copied())
+                                .flatten(),
+                        ),
                         growing && (!reader_only || coordinated),
                         theme,
                         |old, new| known_append(handle.as_ref(), &self.logical_prose, old, new),
@@ -7575,6 +7592,7 @@ impl Runtime {
             return;
         }
         let snapshot = self.logical_prose.project(snapshot);
+        self.prose_layout = self.logical_prose.layout();
         // A publication installed again projects to the one already shown,
         // whose work is already named.
         if !Arc::ptr_eq(&self.snapshot, &snapshot) {
@@ -8368,6 +8386,7 @@ impl Runtime {
         self.release_transcript_caches();
         self.logical_prose.release();
         Arc::make_mut(&mut self.snapshot).evict_transcript();
+        self.prose_layout = Arc::default();
         self.history.release_if_idle();
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
             resident_bytes = 0usize, cache_entries = 0usize, evicted_bytes = bytes,
@@ -20797,6 +20816,15 @@ impl Cagents {
                 {
                     let clock = runtime.source_clock;
                     runtime.install_snapshot(raw, clock);
+                }
+            }
+            Action::LogicalProsePrefix(target, source, checkpoint) => {
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && runtime.logical_prose.complete_prefix(source, checkpoint)
+                    && runtime.visible.load(Ordering::Relaxed)
+                    && let Some(raw) = runtime.logical_prose.raw()
+                {
+                    runtime.install_snapshot(raw, runtime.source_clock);
                 }
             }
             Action::Copy(target, row, part) => {
