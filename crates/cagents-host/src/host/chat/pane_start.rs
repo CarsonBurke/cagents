@@ -1206,7 +1206,11 @@ for line in sys.stdin:
             ..
         } = fixture;
         drop(host);
-        assert_eq!(Registry::downgrade_at(&path, 41).unwrap(), Some(42));
+        let source_schema = Registry::stored_schema_at(&path).unwrap().unwrap();
+        assert_eq!(
+            Registry::downgrade_at(&path, 41).unwrap(),
+            Some(source_schema)
+        );
         assert_eq!(Registry::stored_schema_at(&path).unwrap(), Some(41));
 
         {
