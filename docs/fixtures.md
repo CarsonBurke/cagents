@@ -1116,6 +1116,7 @@ does not sandbox the real executable's network access.
 | A populated saved Claude conversation before starting a provider | [`tests/fixtures/claude-resume-history.py`](#saved-claude-history) |
 | A permanent startup refusal for an already retired synthetic Claude actor | [`tests/fixtures/native-retired-ownership.py`](#a-permanent-retired-actor-refusal) |
 | A pane Close the registry refuses and keeps the pane through | [`.cagents-fixture-refuse-close`](#a-refused-pane-close) |
+| A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
 
 ### A refused pane close
@@ -1126,6 +1127,16 @@ holds `.cagents-fixture-refuse-close`. The marker is removed, so the Close
 after it goes through. Create it between steps, for example with
 `scripts/native-evidence env sh -c 'touch "$HOME/.cagents-fixture-refuse-close"'`,
 then close a pane to see the window keep it and say so.
+
+### A refused scrollback clear
+
+In a native-evidence session with an ordinary shell, select terminal text and
+open Find on a term in scrollback. Run `scripts/native-evidence env sh -c
+'touch "$CAGENTS_EVIDENCE_FIXTURE/refuse-clear-scrollback"'` to make the fixture
+daemon refuse the next Clear scrollback with a full-queue reply. Choose
+**Clear scrollback** from the terminal context menu. The pane, selection and
+Find results stay in place and a notice reports the refusal. Choose
+**Clear scrollback** again to verify the normal clear.
 
 ### Close a hosted legacy Codex actor without removing its pane
 

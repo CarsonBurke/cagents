@@ -1,3 +1,5 @@
+use cagents_terminal_client::TerminalCommandRefusal;
+
 use super::*;
 
 /// The multiline paste question's answers.
@@ -577,6 +579,75 @@ mod tests {
     }
 
     #[test]
+    fn clear_scrollback_local_refusal_preserves_selection_and_find() {
+        for (refusal, notice) in [
+            (
+                TerminalCommandRefusal::Busy,
+                "Couldn't clear scrollback because the terminal is busy. Try again.",
+            ),
+            (
+                TerminalCommandRefusal::Stopped,
+                "Couldn't clear scrollback because the terminal has stopped.",
+            ),
+        ] {
+            let mut app = super::super::tests::context_inspector_test_app(true);
+            let card = app.workspace.focused().unwrap();
+            let terminal = TerminalId::new();
+            let (handle, keep_receiver) =
+                cagents_terminal_client::HostedTerminalHandle::blocked_commands_for_test(terminal);
+            let mut keep_receiver = Some(keep_receiver);
+            if refusal == TerminalCommandRefusal::Stopped {
+                drop(keep_receiver.take());
+            }
+            app.cards.insert(card, CardRuntime::Terminal(handle.into()));
+            let matches: Arc<[_]> = vec![crate::terminal::SearchMatch {
+                start_row: 1,
+                start_column: 0,
+                end_row: 1,
+                end_column: 6,
+            }]
+            .into();
+            app.terminal_find.insert(
+                card,
+                Find {
+                    open: true,
+                    query: "needle".into(),
+                    request: 7,
+                    selection_reset: 3,
+                    matches: matches.clone(),
+                    refresh_pending: Some(4),
+                    ..Find::default()
+                },
+            );
+            drop(app.update(Message::TerminalFind(Action::Context(
+                card,
+                iced::Point::ORIGIN,
+                Some(matches[0]),
+                None,
+            ))));
+            assert!(app.terminal_context.is_some());
+            drop(app.update(Message::TerminalFind(Action::Clear(card))));
+
+            assert!(app.terminal_context.is_none());
+            assert!(
+                matches!(app.cards.get(&card), Some(CardRuntime::Terminal(surface)) if surface.terminal_id() == terminal)
+            );
+            let find = &app.terminal_find[&card];
+            assert_eq!(find.selection_reset, 3);
+            assert_eq!(find.request, 7);
+            assert_eq!(find.refresh_pending, Some(4));
+            assert_eq!(find.matches, matches);
+            assert!(
+                app.notices
+                    .entries
+                    .iter()
+                    .any(|entry| entry.notice.message == notice)
+            );
+            drop(keep_receiver);
+        }
+    }
+
+    #[test]
     fn local_clipboard_refusals_report_direct_and_confirmed_pastes_without_losing_focus_or_runtime()
     {
         use iced::futures::StreamExt;
@@ -953,19 +1024,8 @@ impl Cagents {
             }
             Action::Clear(_) => {
                 self.terminal_context = None;
-                let _ = handle.clear_scrollback();
-                // History rows are rebased by clearing scrollback.
-                find.selection_reset = find.selection_reset.wrapping_add(1);
-                find.invalidate_refresh();
-                // Clearing rebases history; the acknowledgement's snapshot
-                // will schedule a refresh even when no new PTY output arrives.
-                find.searched_content = None;
-                find.request = find.request.wrapping_add(1);
-                find.matches = Arc::default();
-                find.selected = 0;
-                find.truncated = false;
-                if find.open {
-                    let _ = handle.search(find.request, find.query.clone(), find.case_sensitive);
+                if let Err(error) = handle.clear_scrollback() {
+                    self.report_scrollback_clear_refusal(error);
                 }
                 return Task::none();
             }
@@ -1029,6 +1089,41 @@ impl Cagents {
             ]);
         }
         focus
+    }
+
+    pub(super) fn report_scrollback_clear_refusal(&mut self, refusal: TerminalCommandRefusal) {
+        let message = match refusal {
+            TerminalCommandRefusal::Busy => {
+                "Couldn't clear scrollback because the terminal is busy. Try again."
+            }
+            TerminalCommandRefusal::Stopped => {
+                "Couldn't clear scrollback because the terminal has stopped."
+            }
+        };
+        self.report_notice(TransientNotice::error(message));
+    }
+
+    pub(super) fn terminal_scrollback_clear_accepted(&mut self, card: CardId) {
+        let Some(find) = self.terminal_find.get_mut(&card) else {
+            return;
+        };
+        // The cleared snapshot can arrive before or after this admission reply.
+        // Snapshots carry no clear identity, so Find and the explicit selection
+        // reset can land on a different frame. Search behind the admitted clear
+        // and let the regular refresh cover its new snapshot.
+        find.selection_reset = find.selection_reset.wrapping_add(1);
+        find.invalidate_refresh();
+        find.searched_content = None;
+        find.request = find.request.wrapping_add(1);
+        find.matches = Arc::default();
+        find.selected = 0;
+        find.truncated = false;
+        if find.open
+            && !find.query.is_empty()
+            && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
+        {
+            let _ = handle.search(find.request, find.query.clone(), find.case_sensitive);
+        }
     }
 
     pub(super) fn refresh_completed_terminal_find(&mut self, card: CardId) {

@@ -11284,7 +11284,7 @@ impl Cagents {
         if self.chat_start_pending(card) {
             return (Task::none(), Projection::Unchanged);
         }
-        let (proof, worker, collected) = {
+        let (proof, worker, collected, clear) = {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
@@ -11293,8 +11293,15 @@ impl Cagents {
                 handle.host_proof(),
                 handle.execution_instance(),
                 events.try_iter().collect::<Vec<_>>(),
+                handle.take_scrollback_clear_updates(),
             )
         };
+        if clear.accepted {
+            self.terminal_scrollback_clear_accepted(card);
+        }
+        if let Some(reason) = clear.refusal {
+            self.report_scrollback_clear_refusal(reason);
+        }
         if let Some((instance, owner)) = worker.zip(proof.clone())
             && let Some(CardKind::Terminal(source)) = self.card_state(card).map(|s| &s.kind)
         {
