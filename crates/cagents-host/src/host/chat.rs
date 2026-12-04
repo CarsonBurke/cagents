@@ -6127,10 +6127,20 @@ fn completed_queue_page(
             queue_transfer::ReceiptLookup::Found(bytes) => Some(bytes),
             queue_transfer::ReceiptLookup::MissingExecution => None,
             queue_transfer::ReceiptLookup::MissingSource => {
-                if let Some(mismatch) = &mismatch {
+                let stopped = if execution.is_none() && owner.is_none() {
+                    crate::upgrade::floor::exited_queue(source)
+                        .map_err(retryable_unavailable)?
+                        .map(|queue| queue_transfer::encode(&queue))
+                        .transpose()?
+                } else {
+                    None
+                };
+                if stopped.is_none()
+                    && let Some(mismatch) = &mismatch
+                {
                     return Err(mismatch.clone());
                 }
-                None
+                stopped
             }
         }
     } else {

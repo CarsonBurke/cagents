@@ -141,11 +141,22 @@ fn add_missing_history(current: &mut Record, mut history: Record) -> bool {
         .iter()
         .map(|saved| saved.source.id)
         .collect();
+    let current_queues: BTreeSet<_> = current
+        .exited_queues
+        .iter()
+        .map(|saved| saved.current.id)
+        .collect();
+    let missing_queues: BTreeSet<_> = history
+        .exited_queues
+        .iter()
+        .map(|saved| saved.current.id)
+        .filter(|id| !current_queues.contains(id))
+        .collect();
     let missing: BTreeSet<_> = history
         .chats
         .iter()
         .filter(|chat| {
-            !pages.contains(&chat.id)
+            (!pages.contains(&chat.id) || missing_queues.contains(&chat.id))
                 && present
                     .get(&chat.id)
                     .is_none_or(|current| *current == *chat)
@@ -163,7 +174,7 @@ fn add_missing_history(current: &mut Record, mut history: Record) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{Item, ItemContent, Role, Snapshot};
+    use crate::chat::{Item, ItemContent, QueuedMessage, Role, Snapshot};
     use std::{os::unix::fs::PermissionsExt, sync::Arc};
 
     #[test]
@@ -206,6 +217,13 @@ mod tests {
         alias.launch.session_id = None;
         mixed.aliases.push(alias.clone());
         mixed.snapshots = vec![page(&closed), page(&open), page(&unclaimed)];
+        mixed.aliases.push(open.clone());
+        let held = ExitedQueue {
+            messages: vec![QueuedMessage::new("held".into(), "Survive rollback".into())],
+            account_scope: None,
+            confirmed_session: open.launch.session_id.clone(),
+        };
+        assert!(mixed.retain_exited_queue(&open, held.clone()));
         mixed.write_to(&root).unwrap();
         let mut single = Record::new(
             closed_only.proof.clone().unwrap(),
@@ -221,6 +239,10 @@ mod tests {
         // rewrite a mixed record or unlink a whole record with closed chats.
         let open_claims = BTreeSet::from([open.id, terminal]);
         prune_at(directory, &open_claims, |_| false).unwrap();
+        let mixed_path = directory.join(mixed.file_name().unwrap());
+        let mut old_writer = read_record(&root, &mixed_path, true).unwrap();
+        old_writer.exited_queues.clear();
+        old_writer.write_to(&root).unwrap();
         let ledger = load_at(directory).unwrap();
         assert!(ledger.source(closed.id).is_none());
         assert!(ledger.source(closed_only.id).is_none());
@@ -244,6 +266,13 @@ mod tests {
         assert_eq!(ledger.resume_source(&closed_only), Some(&closed_only));
         assert!(ledger.blocks_terminal(terminal));
         assert!(!ledger.blocks_id(unclaimed.id));
+        assert_eq!(
+            read_record(&root, &mixed_path, true)
+                .unwrap()
+                .exited_queue(&open)
+                .unwrap(),
+            Some(held)
+        );
         for (expected, record) in [(&closed, &mixed), (&closed_only, &single), (&open, &mixed)] {
             let path = directory.join(record.file_name().unwrap());
             let restored = read_record(&root, &path, true).unwrap();

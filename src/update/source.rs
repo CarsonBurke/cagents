@@ -636,6 +636,16 @@ impl Client {
         }
         Ok(consumable)
     }
+
+    pub(crate) fn commit_exited_chat_queue(
+        &mut self,
+        session: crate::chat::Session,
+        queue_ids: Vec<String>,
+    ) -> Result<(), UpdateError> {
+        self.verified()?
+            .commit_exited_chat_queue(session, queue_ids)
+            .map_err(|error| invalid(error.to_string()))
+    }
 }
 
 pub(super) struct InstalledIdentity {
@@ -809,6 +819,11 @@ pub const LIFECYCLE_SINCE: &[(&str, &str, u16)] = &[
     (
         "ServerResponse",
         "chat_exited_queue",
+        crate::terminal_ipc::EXITED_QUEUE_PROTOCOL,
+    ),
+    (
+        "ClientRequest",
+        "ChatCommitExitedQueue",
         crate::terminal_ipc::EXITED_QUEUE_PROTOCOL,
     ),
     (
@@ -1772,6 +1787,30 @@ mod prepare_receipt_tests {
                 ClientRequest::ChatReadRetiredQueueAttestation { source: retired },
             ] if consumable == &session && retired == &session
         ));
+    }
+
+    #[test]
+    fn update_acknowledges_the_exact_saved_queue() {
+        let mut session = retired_queue_session();
+        session.native_continuity = Default::default();
+        let mut source = leased_source(
+            vec![ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            }],
+            None,
+        );
+        let ids = vec!["first-held".to_owned(), "second-held".to_owned()];
+        source
+            .client
+            .commit_exited_chat_queue(session.clone(), ids.clone())
+            .unwrap();
+        assert_eq!(
+            source.finish(),
+            [ClientRequest::ChatCommitExitedQueue {
+                source: session,
+                queue_ids: ids
+            }]
+        );
     }
 
     #[test]
