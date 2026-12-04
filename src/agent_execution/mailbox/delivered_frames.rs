@@ -5,17 +5,21 @@ use crate::{
     agent_execution::mailbox::{FrameEvidence, Recognizer, Seal},
     model::TerminalId,
 };
-use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, ffi, params};
+use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, Statement, ffi, params};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-// Replay probes run synchronously per courier prompt. Tolerate a brief
-// commit without letting each contended probe stall history for seconds.
-const READER_BUSY_TIMEOUT: Duration = Duration::from_millis(25);
+// A DELETE-mode writer can hold the exclusive lock through a synchronous
+// commit. Let SQLite retry the lock while bounding the wait on the helper's
+// actor thread. A history page acquires a single read transaction.
+const READER_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+const WARNING_INTERVAL: Duration = Duration::from_secs(60);
+const LOOKUP_LENGTHS: &str =
+    "SELECT lengths FROM delivered_frames WHERE recipient = ?1 AND digest = ?2";
 
 pub struct DeliveredFrames {
     path: PathBuf,
@@ -88,6 +92,7 @@ impl DeliveredFrames {
             deliveries: Some(RecipientFrames {
                 frames: FrameStore::Writer(self.clone()),
                 recipients,
+                last_warning: Mutex::new(None),
             }),
         }
     }
@@ -108,6 +113,7 @@ impl DeliveryScope {
                 db: Mutex::new(None),
             }),
             recipients: self.recipients,
+            last_warning: Mutex::new(None),
         }
     }
 }
@@ -150,25 +156,12 @@ impl ReceiptReader {
         })();
 
         match result.as_ref().err().and_then(|error| error.sqlite_error()) {
-            Some(error)
-                if matches!(
-                    error.extended_code,
-                    ffi::SQLITE_READONLY_ROLLBACK | ffi::SQLITE_READONLY_RECOVERY
-                ) =>
-            {
+            Some(error) if error.extended_code == ffi::SQLITE_READONLY_ROLLBACK => {
                 drop(db.take());
                 query(&self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?)
             }
-            Some(error)
-                if error.code == ffi::ErrorCode::CannotOpen
-                    || error.extended_code == ffi::SQLITE_BUSY_RECOVERY =>
-            {
+            Some(error) if error.code == ffi::ErrorCode::CannotOpen => {
                 drop(db.take());
-                let reopened = self.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                let result = query(&reopened);
-                if result.is_ok() {
-                    *db = Some(reopened);
-                }
                 result
             }
             _ => result,
@@ -197,6 +190,7 @@ fn database_moved(db: &Connection) -> rusqlite::Result<bool> {
 pub(super) struct RecipientFrames {
     frames: FrameStore,
     recipients: Vec<TerminalId>,
+    last_warning: Mutex<Option<Instant>>,
 }
 
 impl RecipientFrames {
@@ -213,13 +207,10 @@ impl RecipientFrames {
 
     fn lookup(
         &self,
-        db: &Connection,
+        query: &mut Statement<'_>,
         seal: &Seal,
         digest: &[u8; 32],
     ) -> rusqlite::Result<Option<Vec<u32>>> {
-        let mut query = db.prepare_cached(
-            "SELECT lengths FROM delivered_frames WHERE recipient = ?1 AND digest = ?2",
-        )?;
         for &recipient in &self.recipients {
             let key = seal.delivery_key(recipient, digest);
             let lengths = query
@@ -233,7 +224,32 @@ impl RecipientFrames {
     }
 
     pub(super) fn lengths(&self, seal: &Seal, digest: &[u8; 32]) -> Option<Vec<u32>> {
-        let lookup = |db: &Connection| self.lookup(db, seal, digest);
+        self.read(|db| {
+            let mut query = db.prepare_cached(LOOKUP_LENGTHS)?;
+            self.lookup(&mut query, seal, digest)
+        })?
+    }
+
+    pub(super) fn batch_lengths<'a>(
+        &self,
+        seal: &Seal,
+        digests: impl Iterator<Item = &'a [u8; 32]> + Clone,
+    ) -> Option<Vec<Option<Vec<u32>>>> {
+        self.read(|db| {
+            let transaction = db.unchecked_transaction()?;
+            let results = {
+                let mut query = transaction.prepare_cached(LOOKUP_LENGTHS)?;
+                digests
+                    .clone()
+                    .map(|digest| self.lookup(&mut query, seal, digest))
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            transaction.commit()?;
+            Ok(results)
+        })
+    }
+
+    fn read<T>(&self, lookup: impl Fn(&Connection) -> rusqlite::Result<T>) -> Option<T> {
         let result = match &self.frames {
             FrameStore::Writer(frames) => {
                 lookup(&frames.db.lock().unwrap_or_else(|p| p.into_inner()))
@@ -241,12 +257,23 @@ impl RecipientFrames {
             FrameStore::Reader(reader) => reader.read(lookup),
         };
         match result {
-            Ok(lengths) => lengths,
+            Ok(value) => Some(value),
             Err(error) => {
-                tracing::warn!(%error, "cannot verify a delivered mailbox prompt");
+                if self.should_warn(Instant::now()) {
+                    tracing::warn!(%error, "cannot verify a delivered mailbox prompt");
+                }
                 None
             }
         }
+    }
+
+    fn should_warn(&self, now: Instant) -> bool {
+        let mut last = self.last_warning.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|last| now.saturating_duration_since(last) < WARNING_INTERVAL) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 }
 
@@ -311,6 +338,63 @@ mod tests {
     }
 
     #[test]
+    fn reader_waits_out_an_exclusive_receipt_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("frames.sqlite3");
+        let recipient = TerminalId::new();
+        let seal = Seal::new([23; 32]);
+        let digest = [31; 32];
+        let frames = writer(&path);
+        let reader = reader(&path, recipient);
+        assert_eq!(reader.lengths(&seal, &digest), None);
+
+        let db = frames.db.lock().unwrap();
+        db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        db.execute(
+            "INSERT INTO delivered_frames VALUES (?1, ?2, ?3)",
+            params![
+                recipient.as_uuid().as_bytes(),
+                seal.delivery_key(recipient, &digest),
+                11u32.to_le_bytes()
+            ],
+        )
+        .unwrap();
+
+        let (started, begin) = std::sync::mpsc::sync_channel(0);
+        let (found, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                started.send(()).unwrap();
+                found.send(reader.lengths(&seal, &digest)).unwrap();
+            });
+            begin.recv().unwrap();
+            let before_commit = result.recv_timeout(Duration::from_millis(75));
+            db.execute_batch("COMMIT").unwrap();
+            assert_eq!(
+                before_commit,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            assert_eq!(result.recv().unwrap(), Some(vec![11]));
+        });
+    }
+
+    #[test]
+    fn read_failures_are_rate_limited_per_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("missing.sqlite3");
+        let recipient = TerminalId::new();
+        let first = reader(&path, recipient);
+        let second = reader(&path, recipient);
+        let now = Instant::now();
+        assert_eq!(first.lengths(&Seal::new([23; 32]), &[31; 32]), None);
+        let warned_at = first.last_warning.lock().unwrap().unwrap();
+        assert!(warned_at >= now);
+        assert!(!first.should_warn(warned_at + Duration::from_secs(1)));
+        assert!(second.should_warn(warned_at));
+        assert!(first.should_warn(warned_at + WARNING_INTERVAL));
+    }
+
+    #[test]
     fn reader_recovers_a_hot_journal_then_returns_to_read_only() {
         const DATABASE: &str = "CAGENTS_TEST_HOT_RECEIPT_JOURNAL";
         if let Some(path) = std::env::var_os(DATABASE) {
@@ -344,7 +428,11 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let raw_reader = DeliveredFrames::connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let error = reader.lookup(&raw_reader, &seal, &digest).unwrap_err();
+        let error = raw_reader
+            .query_row("SELECT count(*) FROM delivered_frames", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap_err();
         assert_eq!(
             error.sqlite_error().unwrap().extended_code,
             ffi::SQLITE_READONLY_ROLLBACK
@@ -358,9 +446,5 @@ mod tests {
         };
         let db = reader.db.into_inner().unwrap().unwrap();
         assert!(db.is_readonly("main").unwrap());
-        let timeout: u64 = db
-            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-            .unwrap();
-        assert_eq!(u128::from(timeout), READER_BUSY_TIMEOUT.as_millis());
     }
 }

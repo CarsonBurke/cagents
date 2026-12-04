@@ -3067,10 +3067,14 @@ impl RemoteActor {
         &self,
         recognizer: Arc<crate::agent_execution::mailbox::Recognizer>,
     ) {
-        if !has_frame_capability(
-            &self.0.identity.record,
-            crate::agent_execution::mailbox::FRAMES_CAPABILITY,
-        ) {
+        // Some already-running helpers advertised seal recognition after
+        // receiving a legacy startup without access to recorded receipts.
+        if !self.accepts_mailbox_evidence()
+            || !has_frame_capability(
+                &self.0.identity.record,
+                crate::agent_execution::mailbox::FRAMES_CAPABILITY,
+            )
+        {
             let _ = self.0.frames.set(recognizer);
         }
     }
@@ -3694,7 +3698,6 @@ impl Server {
             .map(|recognition| recognition.into_recognizer(control, startup.mailbox_batches))
             .transpose()?
             .map(Arc::new);
-        let recognizes_legacy_mail = spec.messages.is_some();
         let recognizes_recorded_mail = spec
             .messages
             .as_ref()
@@ -3784,12 +3787,10 @@ impl Server {
                 .push(crate::agent_execution::mailbox::INTERNAL_PROMPTS_CAPABILITY.into());
             #[cfg(target_os = "macos")]
             build.capabilities.push(SCOPED_CLOSE.into());
-            if recognizes_legacy_mail {
+            if recognizes_recorded_mail {
                 build
                     .capabilities
                     .push(crate::agent_execution::mailbox::FRAMES_CAPABILITY.into());
-            }
-            if recognizes_recorded_mail {
                 build
                     .capabilities
                     .push(crate::agent_execution::mailbox::EVIDENCE_CAPABILITY.into());
@@ -5767,42 +5768,42 @@ mod frame_capability_tests {
     }
 
     #[test]
-    fn the_daemon_opens_frames_only_for_a_helper_built_before_them() {
-        let older = RemoteActor::completed_failure_fixture();
+    fn the_daemon_opens_frames_for_helpers_without_receipt_lookup() {
+        use crate::agent_execution::mailbox::{
+            DeliveredFrames, EVIDENCE_CAPABILITY, FRAMES_CAPABILITY, FramedPrompt, Message, Party,
+            State,
+        };
+        use crate::model::{MessageId, TerminalId};
+
+        let mut older = RemoteActor::completed_failure_fixture();
         let mut record = older.identity().record;
         record.build = None;
         assert!(
-            !has_frame_capability(
-                &record,
-                crate::agent_execution::mailbox::EVIDENCE_CAPABILITY
-            ),
+            !has_frame_capability(&record, EVIDENCE_CAPABILITY),
             "a record without a build"
         );
         record.build = Some(registry::BuildIdentity::current(Kind::Native));
         assert!(
-            !has_frame_capability(
-                &record,
-                crate::agent_execution::mailbox::EVIDENCE_CAPABILITY
-            ),
+            !has_frame_capability(&record, EVIDENCE_CAPABILITY),
             "a build before the frames"
         );
+        // The key-only helper used to advertise frames despite having no receipts.
         record
             .build
             .as_mut()
             .unwrap()
             .capabilities
-            .push(crate::agent_execution::mailbox::EVIDENCE_CAPABILITY.into());
-        assert!(has_frame_capability(
-            &record,
-            crate::agent_execution::mailbox::EVIDENCE_CAPABILITY
-        ));
-        let seal = crate::agent_execution::mailbox::Seal::new([2; 32]);
-        older.open_mailbox_frames(Arc::new(seal.recognizer()));
+            .push(FRAMES_CAPABILITY.into());
+        Arc::get_mut(&mut older.0).unwrap().identity.record = record.clone();
+        let seal = Seal::new([2; 32]);
+        let recipient = record.terminal;
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("frames.sqlite3");
+        File::create(&db).unwrap();
+        let frames = Arc::new(DeliveredFrames::open(&db, TIMEOUT).unwrap());
+        let recognize = Arc::new(frames.recognizer(&seal, vec![recipient]));
+        older.open_mailbox_frames(recognize.clone());
         assert!(older.opens_frames_for_helper());
-
-        // What that helper shows reaches a window opened.
-        use crate::agent_execution::mailbox::{Message, Party, State};
-        use crate::model::{MessageId, TerminalId};
         let sent = Message {
             id: MessageId::new(),
             from: Party {
@@ -5817,14 +5818,17 @@ mod frame_capability_tests {
             state: State::Pending,
             created_ms: 0,
         };
-        let framed = seal.seal(&sent, 0);
+        let framed = FramedPrompt::batch([&sent], 0);
+        frames
+            .record(recipient, &framed.evidence(&seal, recipient))
+            .unwrap();
         let shown = Snapshot {
             generation: 3,
             items: vec![Arc::new(crate::chat::Item {
                 id: "prompt".into(),
                 role: crate::chat::Role::User,
                 content: crate::chat::ItemContent::Text {
-                    text: framed,
+                    text: framed.text,
                     thinking: false,
                     phase: Default::default(),
                 },
@@ -5839,5 +5843,16 @@ mod frame_capability_tests {
             read.items[0].content,
             crate::chat::ItemContent::Delivery { .. }
         ));
+
+        let mut current = RemoteActor::completed_failure_fixture();
+        record
+            .build
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .push(EVIDENCE_CAPABILITY.into());
+        Arc::get_mut(&mut current.0).unwrap().identity.record = record;
+        current.open_mailbox_frames(recognize);
+        assert!(!current.opens_frames_for_helper());
     }
 }

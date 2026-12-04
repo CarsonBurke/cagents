@@ -1300,9 +1300,7 @@ impl Store {
         mut append: super::super::protocol::HistoryAppend,
     ) -> Result<Vec<String>, String> {
         self.flush_text()?;
-        for item in &mut append.items {
-            self.recognize(item);
-        }
+        self.recognize_history(&mut append.items);
         let after = if let Some(id) = append.after {
             if self.ordinal(&id)?.is_some() {
                 Some(id)
@@ -1452,6 +1450,15 @@ impl Store {
             && let Some(seal) = &self.messages
         {
             seal.recognize(item);
+        }
+    }
+
+    fn recognize_history(&self, items: &mut [crate::chat::Item]) {
+        for item in &mut *items {
+            crate::chat::recognize_internal_prompt(item);
+        }
+        if let Some(seal) = &self.messages {
+            seal.recognize_history(items);
         }
     }
 
@@ -1636,11 +1643,10 @@ impl Store {
 
     fn apply_event(&mut self, mut event: Event) -> Result<Vec<Event>, StoreError> {
         self.diagnostics.observe(&mut event);
-        let recognize = |item: &mut crate::chat::Item| self.recognize(item);
         match &mut event {
-            Event::Item(item) => recognize(item),
+            Event::Item(item) => self.recognize(item),
             Event::History { items, .. } | Event::LatestHistory { items, .. } => {
-                items.iter_mut().for_each(recognize);
+                self.recognize_history(items);
             }
             _ => {}
         }

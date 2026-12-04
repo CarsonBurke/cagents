@@ -1028,13 +1028,43 @@ impl Recognizer {
     }
 
     fn recognized_content(&self, item: &crate::chat::Item) -> Option<crate::chat::ItemContent> {
-        if !may_be_frame(item) {
-            return None;
+        self.open_all(frame_text(item)?).map(delivery)
+    }
+
+    /// Verify the recorded prompts on a history page against one receipt
+    /// snapshot. Hash and open the text outside the read transaction.
+    pub fn recognize_history(&self, items: &mut [crate::chat::Item]) {
+        let mut recorded = Vec::new();
+        for item in items {
+            let Some(text) = frame_text(item) else {
+                continue;
+            };
+            if looks_like_recorded(text) {
+                if self.deliveries.is_some() {
+                    recorded.push((digest(text.strip_suffix('\n').unwrap_or(text)), item));
+                }
+            } else if let Some(opened) = open_all(text, self) {
+                item.content = delivery(opened);
+            }
         }
-        let crate::chat::ItemContent::Text { text, .. } = &item.content else {
-            return None;
+        let Some(receipts) = self.deliveries.as_ref().filter(|_| !recorded.is_empty()) else {
+            return;
         };
-        self.open_all(text).map(delivery)
+        let Some(lengths) = receipts.batch_lengths(
+            &Seal::new(self.key),
+            recorded.iter().map(|(digest, _)| digest),
+        ) else {
+            return;
+        };
+        for ((_, item), lengths) in recorded.into_iter().zip(lengths) {
+            if let Some(lengths) = lengths
+                && let Some(text) = frame_text(item)
+                && let Some(opened) =
+                    open_recorded(text.strip_suffix('\n').unwrap_or(text), &lengths)
+            {
+                item.content = delivery(opened);
+            }
+        }
     }
 
     /// Opens the frames among `snapshot`'s items, copying only those it
@@ -1168,9 +1198,19 @@ pub fn present_internal_prompts(
 /// opens as one. Only a seal makes it one.
 #[cfg(feature = "host")]
 pub(crate) fn may_be_frame(item: &crate::chat::Item) -> bool {
-    item.role == crate::chat::Role::User
-        && matches!(&item.content, crate::chat::ItemContent::Text { text, thinking: false, .. }
-            if text.starts_with(OPENING))
+    frame_text(item).is_some()
+}
+
+#[cfg(feature = "host")]
+fn frame_text(item: &crate::chat::Item) -> Option<&str> {
+    match &item.content {
+        crate::chat::ItemContent::Text {
+            text,
+            thinking: false,
+            ..
+        } if item.role == crate::chat::Role::User && text.starts_with(OPENING) => Some(text),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "host")]
@@ -1273,6 +1313,60 @@ mod tests {
             recognizer
                 .open_all(&prompt.text.replace("🎉", "📝"))
                 .is_none()
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_history_page_opens_scoped_receipts_and_legacy_seals() {
+        use crate::chat::{Item, ItemContent, Role};
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("mailbox-frames.sqlite3");
+        std::fs::File::create(&db).unwrap();
+        let frames = std::sync::Arc::new(
+            DeliveredFrames::open(&db, std::time::Duration::from_secs(1)).unwrap(),
+        );
+        let seal = Seal::new([7; 32]);
+        let recipient = TerminalId::new();
+        let predecessor = TerminalId::new();
+        let sibling = TerminalId::new();
+        let posted = message();
+        let continued = message();
+        let unrelated = message();
+        let prompt = |message, recipient| {
+            let prompt = FramedPrompt::batch([message], 0);
+            frames
+                .record(recipient, &prompt.evidence(&seal, recipient))
+                .unwrap();
+            prompt.text
+        };
+        let item = |id: &str, role, text| Item {
+            id: id.into(),
+            role,
+            content: ItemContent::Text {
+                text,
+                thinking: false,
+                phase: Default::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let current = prompt(&posted, recipient);
+        let mut page = [
+            item("current", Role::User, format!("{current}\n")),
+            item("sibling", Role::User, prompt(&unrelated, sibling)),
+            item("legacy", Role::User, seal.seal(&message(), 0)),
+            item("quoted", Role::Assistant, current),
+            item("predecessor", Role::User, prompt(&continued, predecessor)),
+        ];
+        frames
+            .recognizer(&seal, vec![recipient, predecessor])
+            .delegate_to_retained_owner()
+            .into_recognizer()
+            .recognize_history(&mut page);
+        assert_eq!(
+            page.map(|item| matches!(item.content, ItemContent::Delivery { .. })),
+            [true, false, true, false, true],
         );
     }
 
