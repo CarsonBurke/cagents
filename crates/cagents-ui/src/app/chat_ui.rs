@@ -122,6 +122,7 @@ mod diagnostic_chronology_tests;
 mod dictation;
 mod disclosure;
 mod failure;
+mod file_suggestions;
 mod find_navigation;
 mod flow_layout;
 #[cfg(test)]
@@ -767,7 +768,11 @@ pub enum Action {
         Arc<[patch_view::PatchModel]>,
         crate::settings::EditorSyntaxTheme,
     ),
-    Files(Target, PathBuf, Arc<Vec<String>>),
+    Files(
+        Target,
+        file_suggestions::Request,
+        Result<file_suggestions::ReadResult, String>,
+    ),
     Find(Target, String),
     FindNext(Target, bool),
     FindAvailable,
@@ -1074,6 +1079,7 @@ impl Action {
             | Self::Composer(target, ..)
             | Self::ReadComposer(target, ..)
             | Self::ComposerCursor(target, ..)
+            | Self::Files(target, ..)
             | Self::Scrolled(target, ..)
             | Self::HistoryRetryViewportChanged(target)
             | Self::CompletionScrolled(target, ..)
@@ -1791,7 +1797,6 @@ pub(super) struct State {
     /// The image viewer as a dialog, for an image no conversation shows. A
     /// conversation's own images open in its pane: [`Runtime::image_viewer`].
     pub(super) image_dialog: Option<images::Gallery>,
-    files: HashMap<PathBuf, Arc<Vec<String>>>,
     sender: async_channel::Sender<(Target, Wake)>,
     receiver: async_channel::Receiver<(Target, Wake)>,
     generation: u64,
@@ -1933,7 +1938,6 @@ impl Default for State {
             image_dialog: None,
             channel_names: HashMap::new(),
             opening_names: HashMap::new(),
-            files: HashMap::new(),
             sender,
             receiver,
             generation: 0,
@@ -3985,12 +3989,6 @@ impl RestoredWaiting {
 const CAPACITY_GUIDANCE: &str =
     "Close a chat you have finished with, then retry. Your message and conversation are kept.";
 
-struct FileCompletionMemo {
-    files: Arc<Vec<String>>,
-    query: String,
-    indices: Vec<usize>,
-}
-
 /// A plan waiting for the reader's answer: its Markdown, parsed once when it
 /// arrives rather than on every frame, with the text it was parsed from, and
 /// what the reader is writing should change.
@@ -4034,8 +4032,7 @@ pub(super) struct Runtime {
     /// until it is pressed again or lapses.
     pub(super) interrupt_armed: Option<Instant>,
     drop_hover: bool,
-    files: Option<Arc<Vec<String>>>,
-    file_completion: std::cell::RefCell<Option<FileCompletionMemo>>,
+    file_suggestions: file_suggestions::State,
     pub(super) target: Target,
     pub(super) session: chat::Session,
     connection: Connection,
@@ -4180,8 +4177,6 @@ pub(super) struct Runtime {
     detached_attachments: Vec<draft_images::Detached>,
     /// Occurrences of inline image tokens in the current draft.
     reference_counts: Option<draft_images::ReferenceCounts>,
-    /// The next composer action checks for file mentions after a bulk edit.
-    scan_for_file_mentions: bool,
     /// Undo and redo for the composer's text, and with it the images its
     /// references hold and the tiles taken off the draft.
     composer_undo: draft_images::History,
@@ -4517,16 +4512,14 @@ fn known_append(
 }
 
 impl Runtime {
-    /// The word the caret is naming something with and the rows offered for
-    /// it, or `None` while there is nothing to offer.
-    fn completion(&self) -> Option<(completion::Token, Vec<completion::Candidate<'_>>)> {
+    fn completion_token(&self) -> Option<completion::Token> {
         let caret = self.composer.cursor();
         // A selection is text the reader is about to act on, not a word they
         // are still spelling.
         if caret.selection.is_some() {
             return None;
         }
-        let mut token = self.composer.with_line(caret.position.line, |line| {
+        let token = self.composer.with_line(caret.position.line, |line| {
             completion::Token::at(
                 &line.text,
                 caret.position,
@@ -4540,30 +4533,67 @@ impl Runtime {
                 },
             )
         })??;
-        if self.completion.dismissed == Some((token.line, token.start)) {
-            return None;
-        }
+        (self.completion.dismissed != Some((token.line, token.start))).then_some(token)
+    }
+
+    /// The word the caret is naming something with and the rows offered for
+    /// it, or `None` while there is nothing to offer.
+    fn completion(&self) -> Option<(completion::Token, Vec<completion::Candidate<'_>>)> {
+        let mut token = self.completion_token()?;
         let rows = if token.sigil == '@' {
-            if let Some(files) = &self.files {
-                let mut memo = self.file_completion.borrow_mut();
-                if !memo.as_ref().is_some_and(|memo| {
-                    Arc::ptr_eq(&memo.files, files) && memo.query == token.query
-                }) {
-                    *memo = Some(FileCompletionMemo {
-                        files: Arc::clone(files),
-                        query: token.query.clone(),
-                        indices: completion::file_matches(files, &token.query),
-                    });
-                }
-                completion::file_candidates(files, &memo.as_ref().unwrap().indices)
-            } else {
-                Vec::new()
-            }
+            self.file_suggestions
+                .candidates(&self.session.launch.recipe.working_directory, &token.query)
         } else {
             completion::candidates(&self.snapshot, &token)
         };
         token.fit(&rows);
         (!rows.is_empty()).then_some((token, rows))
+    }
+
+    /// A new listing can move the highlighted path while the reader browses.
+    fn finish_file_suggestions(
+        &mut self,
+        request: file_suggestions::Request,
+        result: Result<file_suggestions::ReadResult, String>,
+    ) -> Option<f32> {
+        let checkout = &self.session.launch.recipe.working_directory;
+        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(_))) {
+            self.completion_token().filter(|token| token.sigil == '@')
+        } else {
+            None
+        };
+        let highlighted = token.as_ref().and_then(|token| {
+            let rows = self.file_suggestions.candidates(checkout, &token.query);
+            let index = self
+                .completion
+                .highlighted
+                .min(rows.len().saturating_sub(1));
+            rows.get(index).map(|row| row.name.to_owned())
+        });
+        if !self
+            .file_suggestions
+            .finish(checkout, request, result, Instant::now())
+        {
+            return None;
+        }
+
+        let token = token?;
+        let rows = self.file_suggestions.candidates(checkout, &token.query);
+        let Some(index) = highlighted.and_then(|path| rows.iter().position(|row| row.name == path))
+        else {
+            return self.completion.restart(false).then_some(0.0);
+        };
+        self.completion.highlighted = index;
+        let (row, viewport, inset) = view::completion_extent(rows.len());
+        let offset = crate::interaction::selection_offset(
+            inset + index as f32 * row,
+            row,
+            viewport,
+            rows.len() as f32 * row + 2.0 * inset,
+            self.completion.offset,
+        );
+        let previous = std::mem::replace(&mut self.completion.offset, offset);
+        (offset != previous).then_some(offset)
     }
 
     /// Puts `insertion` over `token` as one edit of the draft, which ends any
@@ -4633,9 +4663,8 @@ impl Runtime {
     /// Every edit is measured: the undo history records it, pending image
     /// insertions follow it, and the images whose references it touched
     /// follow the text.
-    fn composer_action(&mut self, action: text_editor::Action) -> bool {
+    fn composer_action(&mut self, action: text_editor::Action) {
         let scrolled = matches!(action, text_editor::Action::Scroll { .. });
-        let mut inserted_file_mention = false;
         match action {
             text_editor::Action::Edit(edit) => {
                 let revision_before = self.revision;
@@ -4659,7 +4688,6 @@ impl Runtime {
                     self.refresh_reference_counts();
                 }
                 if let Some(change) = attachment_draft::edit(&mut self.composer, edit) {
-                    inserted_file_mention = self.files.is_none() && change.inserted.contains('@');
                     self.reconcile_changed_references(&change);
                     self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
                     self.dictation_edited(&change);
@@ -4711,20 +4739,6 @@ impl Runtime {
         if !scrolled {
             self.follow_caret_reference();
         }
-        inserted_file_mention
-    }
-
-    /// File suggestions load once. An edit can introduce a mention; after
-    /// replacing or replaying a draft, also check what was already there.
-    fn needs_file_completion(&mut self, inserted_mention: bool) -> bool {
-        self.files.is_none()
-            && (inserted_mention
-                || (std::mem::take(&mut self.scan_for_file_mentions)
-                    && (0..self.composer.line_count()).any(|index| {
-                        self.composer
-                            .with_line(index, |line| line.text.contains('@'))
-                            == Some(true)
-                    })))
     }
 
     /// The numbers of the draft's images, which the caret and selection keep
@@ -4859,7 +4873,6 @@ impl Runtime {
 
     /// Brings the attachments in line with the text after a bulk edit.
     fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>) {
-        self.scan_for_file_mentions = true;
         self.refresh_reference_counts();
         if let Some(inline) = inline {
             self.reconcile_named_references(&inline);
@@ -5724,6 +5737,7 @@ impl Runtime {
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
+            self.file_suggestions.clear();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
@@ -5742,7 +5756,6 @@ impl Runtime {
         // Its history and the images it set aside describe the old text.
         self.composer_undo.clear();
         self.detached_attachments.clear();
-        self.scan_for_file_mentions = true;
         self.refresh_reference_counts();
         self.caret_reference = None;
         self.completion = completion::State::default();
@@ -5806,8 +5819,7 @@ impl Runtime {
             logical_prose: logical_prose::State::default(),
             fork_requested: false,
             fork_seen: None,
-            files: None,
-            file_completion: Default::default(),
+            file_suggestions: Default::default(),
             find: None,
             find_matches: indexmap::IndexSet::new(),
             find_disclosure: find::Disclosure::default(),
@@ -5851,7 +5863,6 @@ impl Runtime {
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
             reference_counts: None,
-            scan_for_file_mentions: true,
             composer_undo: draft_images::History::new(),
             caret_reference: None,
             opening_attachment: None,
@@ -8163,6 +8174,7 @@ impl Runtime {
 
     pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
         if !visible {
+            self.file_suggestions.clear();
             // A strip that is no longer drawn hears no pointer leave it, so
             // the hold the pointer took on it ends here instead.
             self.child_strip_hold = None;
@@ -9820,35 +9832,32 @@ impl Cagents {
         runtime.reveal_child_find_match(&key);
         self.begin_find_navigation(target, Some(key))
     }
-    fn load_chat_files(&mut self, target: Target, directory: PathBuf) -> Task<Message> {
+    fn refresh_file_suggestions(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if !runtime.is_visible()
+            || !runtime
+                .completion_token()
+                .is_some_and(|token| token.sigil == '@')
+        {
+            return Task::none();
+        }
         if crate::device::is_remote() {
-            return self.update_device(super::device_ui::Action::Open);
+            return if runtime.file_suggestions.show_device_notice() {
+                self.update_device(super::device_ui::Action::Open)
+            } else {
+                Task::none()
+            };
         }
-        if let Some(files) = self.chat_ui.files.get(&directory).cloned() {
-            return self.handle_chat_ui(Action::Files(target, directory, files));
-        }
+        let checkout = &runtime.session.launch.recipe.working_directory;
+        let Some(request) = runtime.file_suggestions.begin(checkout, Instant::now()) else {
+            return Task::none();
+        };
+        let previous = runtime.file_suggestions.paths(checkout);
         cosmic::task::future(async move {
-            let working = directory.clone();
-            let files = tokio::task::spawn_blocking(move || {
-                std::process::Command::new("git")
-                    .args(["ls-files", "-z", "--cached"])
-                    .current_dir(working)
-                    .output()
-                    .ok()
-                    .filter(|output| output.status.success())
-                    .map(|output| {
-                        output
-                            .stdout
-                            .split(|byte| *byte == 0)
-                            .filter(|path| !path.is_empty())
-                            .filter_map(|path| String::from_utf8(path.to_vec()).ok())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            Message::ChatUi(Action::Files(target, directory, Arc::new(files)))
+            let result = request.read(previous).await;
+            Message::ChatUi(Action::Files(target, request, result))
         })
     }
     /// Points a draft at `model` of `provider`, or at that provider's
@@ -16641,6 +16650,22 @@ impl Cagents {
             self.chat_runtime_mut(*target)
                 .is_some_and(|runtime| runtime.attachment_inserts.count() != 0)
         });
+        let file_suggestions = match &action {
+            Action::Composer(target, event)
+                if !matches!(event, text_editor::Action::Scroll { .. }) =>
+            {
+                Some(*target)
+            }
+            Action::ComposerCursor(target, _)
+            | Action::ComposerUp(target)
+            | Action::ComposerUndo(target, _)
+            | Action::HistoryOlder(target)
+            | Action::HistoryNewer(target)
+            | Action::AppendProviderDraft(target)
+            | Action::AcceptSuggestion(target, _) => Some(*target),
+            Action::PastedText(job, ..) => Some(job.target()),
+            _ => None,
+        };
         let failed_start_cleanup = match &action {
             Action::Ready(target, ready)
                 if self.chat_ui.completed_queues.contains_key(&target.card)
@@ -16687,6 +16712,10 @@ impl Cagents {
                 Task::batch([task, self.adopt_stored_draft_session(target.card)])
             }
             _ => task,
+        };
+        let task = match file_suggestions {
+            Some(target) => Task::batch([task, self.refresh_file_suggestions(target)]),
+            None => task,
         };
         self.reconcile_chat_failure_presentations();
         // A refusal said in this update answers the draft as it left it.
@@ -19002,7 +19031,6 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                let mut files = None;
                 // The editor's own menu pastes here rather than through
                 // `Action::Paste`.
                 let carried = match (&action, &self.chat_ui.copied_images) {
@@ -19019,24 +19047,11 @@ impl Cagents {
                     // anything that can change that word starts them afresh.
                     let rescroll = !matches!(action, text_editor::Action::Scroll { .. })
                         && runtime.completion.restart(action.is_edit());
-                    let inserted_file_mention = runtime.composer_action(action);
+                    runtime.composer_action(action);
                     runtime.carry_images(&carried);
-                    if runtime.needs_file_completion(inserted_file_mention) {
-                        runtime.files = Some(Arc::new(Vec::new()));
-                        files = Some(runtime.session.launch.recipe.working_directory.clone());
-                    }
                     if rescroll {
-                        return Task::batch([
-                            stop,
-                            view::completion_scroll(target, 0.0),
-                            files.map_or_else(Task::none, |directory| {
-                                self.load_chat_files(target, directory)
-                            }),
-                        ]);
+                        return Task::batch([stop, view::completion_scroll(target, 0.0)]);
                     }
-                }
-                if let Some(directory) = files {
-                    return Task::batch([stop, self.load_chat_files(target, directory)]);
                 }
                 return stop;
             }
@@ -19586,12 +19601,11 @@ impl Cagents {
                     false,
                 );
             }
-            Action::Files(target, directory, files) => {
-                self.chat_ui.files.insert(directory.clone(), files.clone());
+            Action::Files(target, request, result) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && runtime.session.launch.recipe.working_directory == directory
+                    && let Some(offset) = runtime.finish_file_suggestions(request, result)
                 {
-                    runtime.files = Some(files);
+                    return view::completion_scroll(target, offset);
                 }
             }
             Action::Find(target, query) => {

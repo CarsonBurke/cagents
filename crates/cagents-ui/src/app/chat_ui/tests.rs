@@ -9034,53 +9034,6 @@ fn default_pane_keeps_attached_files() {
 }
 
 #[test]
-fn file_completion_reuses_matches_until_files_or_query_change() {
-    let (mut app, card, _) = draft_app();
-    write(&mut app, card, "@sr");
-    let target = chat_runtime(&app, card).target;
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    let paths = vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()];
-    runtime.files = Some(Arc::new(paths.clone()));
-    let before = completion::FILE_MATCHES.with(std::cell::Cell::get);
-    for _ in 0..3 {
-        assert!(runtime.completion().is_some());
-    }
-    assert_eq!(
-        completion::FILE_MATCHES.with(std::cell::Cell::get),
-        before + 1
-    );
-
-    runtime.files = Some(Arc::new(paths));
-    assert!(runtime.completion().is_some());
-    assert_eq!(
-        completion::FILE_MATCHES.with(std::cell::Cell::get),
-        before + 2
-    );
-
-    runtime
-        .composer
-        .perform(text_editor::Action::Edit(text_editor::Edit::Insert('c')));
-    assert!(runtime.completion().is_some());
-    assert_eq!(
-        completion::FILE_MATCHES.with(std::cell::Cell::get),
-        before + 3
-    );
-
-    let files = runtime.files.take();
-    assert!(runtime.completion().is_none());
-    assert_eq!(
-        completion::FILE_MATCHES.with(std::cell::Cell::get),
-        before + 3
-    );
-    runtime.files = files;
-    assert!(runtime.completion().is_some());
-    assert_eq!(
-        completion::FILE_MATCHES.with(std::cell::Cell::get),
-        before + 3
-    );
-}
-
-#[test]
 fn a_draft_completes_a_skill_and_queues_it_without_starting_early() {
     const INVOCATION: &str = "[$review](/skills/review/SKILL.md)";
     let (mut app, card, _) = draft_app();
@@ -9871,20 +9824,29 @@ fn dropped_mentions_restart_completion_and_promote_the_recalled_prompt() {
     drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
     {
         let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.set_visible(true).unwrap();
         runtime.composer.perform(text_editor::Action::Select(
             text_editor::Motion::DocumentEnd,
         ));
         runtime.completion.dismissed = Some((0, 0));
-        assert!(runtime.files.is_none());
     }
-    drop(app.update(Message::ChatUi(Action::Dropped(
+    drop(app.handle_chat_ui(Action::Dropped(
         target,
         file_drop::Payload::new("text/plain".into(), b"@src".to_vec()),
-    ))));
-    let runtime = chat_runtime(&app, card);
+    )));
+    let runtime = chat_runtime_mut(&mut app, card);
     assert_eq!(runtime.composer.text(), "@src");
     assert_eq!(runtime.completion.dismissed, None);
-    assert!(runtime.files.is_some());
+    assert!(
+        runtime
+            .file_suggestions
+            .begin(
+                &runtime.session.launch.recipe.working_directory,
+                Instant::now(),
+            )
+            .is_none(),
+        "the dropped mention already requested a listing"
+    );
     assert!(!runtime.history.is_browsing());
     assert_eq!(app.persistent_workspace().chat_drafts[&card], "@src");
 }
