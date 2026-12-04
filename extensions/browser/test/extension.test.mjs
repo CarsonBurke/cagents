@@ -97,7 +97,7 @@ test("PR detail runs the selected command from the keyboard with bounded inline 
   await page.keyboard.press("Escape");
   assert.equal(await control.evaluate((button) => document.activeElement === button), true);
 
-  const runWithFocus = async (input) => {
+  const runWithFocus = async (input, shortcut) => {
     await control.press("Enter");
     await panelControl(page, menu, ".choice", "Review pull request");
     await page.keyboard.press("Tab");
@@ -106,18 +106,25 @@ test("PR detail runs the selected command from the keyboard with bounded inline 
     await page.keyboard.insertText(input);
     await panelControl(page, menu, "button.run", "Run", { syntheticClick: true });
     assert.equal(await page.locator(menu).count(), 1);
+    if (shortcut) {
+      await panelControl(page, menu, "textarea", "", { syntheticKey: { key: "Enter", ctrlKey: true } });
+      await panelControl(page, menu, "button", "Back", { syntheticClick: true });
+      assert.equal((await panelControl(page, menu, "textarea")).focused, true);
+      await page.keyboard.press(shortcut);
+      return;
+    }
     await page.keyboard.press("Tab");
     await page.keyboard.press("Tab");
     await page.keyboard.press("Enter");
   };
 
-  await runWithFocus("🙂".repeat(1025));
+  await runWithFocus("🙂".repeat(1025), "Control+Enter");
   assert.match((await panelControl(page, menu, ".input-error")).text, /4 KiB/);
   assert.equal((await app.requests()).filter(({ op }) => op === "run_command").length, 0);
   await page.keyboard.press("Escape");
 
-  for (let index = 0; index < 2; index++) {
-    await runWithFocus(replay.run_command.request.params.input);
+  for (const shortcut of ["Control+Enter", "Meta+Enter", null]) {
+    await runWithFocus(replay.run_command.request.params.input, shortcut);
     const success = await panelControl(page, notices, ".notice:last-child [role='status']", 'Started "Review with a focus"');
     assert.match(success.text, /on #10020 · Open in cagents$/);
   }
@@ -129,13 +136,37 @@ test("PR detail runs the selected command from the keyboard with bounded inline 
   });
   const runs = frames.filter(({ op }) => op === "run_command");
   const { idempotency_key: _, ...expected } = replay.run_command.request.params;
-  assert.equal(runs.length, 2);
+  assert.equal(runs.length, 3);
   for (const { params: { idempotency_key: key, ...params } } of runs) {
     assert.match(key, /^[a-f0-9-]{36}$/);
     assert.deepEqual(params, expected);
   }
-  assert.notEqual(runs[0].params.idempotency_key, runs[1].params.idempotency_key);
+  assert.equal(new Set(runs.map(({ params }) => params.idempotency_key)).size, runs.length);
   assert.deepEqual(consoleErrors, []);
+});
+
+test("command choices support wrapping arrows, Home and End alongside Tab", async (t) => {
+  const app = await launchExtension();
+  t.after(app.close);
+  const { page } = app;
+  await page.goto(`${github}/cli/cli/pull/10020`);
+  await open(page, 10020).press("Enter");
+  const first = "Review pull request";
+  const last = "Review with a focus";
+  assert.equal((await panelControl(page, menu, ".choice", first)).focused, true);
+
+  for (const [key, expected] of [
+    ["ArrowUp", last], ["ArrowDown", first], ["ArrowDown", last], ["ArrowUp", first],
+    ["End", last], ["End", last], ["Home", first], ["Home", first], ["Tab", last], ["Shift+Tab", first],
+  ]) {
+    await page.keyboard.press(key);
+    assert.equal((await panelControl(page, menu, ".choice", expected)).focused, true, key);
+  }
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  const back = await panelControl(page, menu, "button", "Back");
+  await page.mouse.click(back.x, back.y);
+  assert.equal((await panelControl(page, menu, ".choice", "Review with a focus")).focused, true);
 });
 
 test("issue detail uses dark theme colors and explains run failures", async (t) => {

@@ -92,7 +92,7 @@ export async function launchExtension({ host = true, response = "", viewport } =
 
 // Inspect the actual closed shadow root through DevTools, while mouse and
 // keyboard actions still travel through the browser's normal event path.
-export async function panelControl(page, hostSelector, selector, text = "", { syntheticClick = false } = {}) {
+export async function panelControl(page, hostSelector, selector, text = "", { syntheticClick = false, syntheticKey } = {}) {
   await page.locator(hostSelector).first().waitFor({ state: "attached" });
   const session = await page.context().newCDPSession(page);
   try {
@@ -102,7 +102,7 @@ export async function panelControl(page, hostSelector, selector, text = "", { sy
     const { object } = await session.send("DOM.resolveNode", { backendNodeId: node.shadowRoots[0].backendNodeId });
     const { result, exceptionDetails } = await session.send("Runtime.callFunctionOn", {
       objectId: object.objectId,
-      functionDeclaration: `async function(selector, text, syntheticClick) {
+      functionDeclaration: `async function(selector, text, syntheticClick, syntheticKey) {
         const lookup = () => [...this.querySelectorAll(selector)].find((node) => node.textContent.includes(text));
         let node = lookup();
         if (!node) node = await new Promise((resolve, reject) => {
@@ -121,13 +121,14 @@ export async function panelControl(page, hostSelector, selector, text = "", { sy
           observer.observe(this, { childList: true, subtree: true, characterData: true });
         });
         if (syntheticClick) node.click();
+        if (syntheticKey) node.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, ...syntheticKey }));
         const { x, y, width, height } = node.getBoundingClientRect();
         return {
           x: x + width / 2, y: y + height / 2, text: node.textContent, href: node.getAttribute("href"),
           focused: this.activeElement === node,
         };
       }`,
-      arguments: [{ value: selector }, { value: text }, { value: syntheticClick }],
+      arguments: [{ value: selector }, { value: text }, { value: syntheticClick }, { value: syntheticKey ?? null }],
       returnByValue: true,
       awaitPromise: true,
     });

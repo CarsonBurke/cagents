@@ -310,6 +310,19 @@ function showCommands(menu, commands, focusIndex = 0) {
       if (command.input) showPrompt(menu, command, () => showCommands(menu, commands, index));
       else void run(menu, command);
     });
+    choice.addEventListener("keydown", (event) => {
+      if (!event.isTrusted || event.altKey || event.ctrlKey || event.metaKey) return;
+      let next;
+      switch (event.key) {
+        case "ArrowUp": next = (index + choices.length - 1) % choices.length; break;
+        case "ArrowDown": next = (index + 1) % choices.length; break;
+        case "Home": next = 0; break;
+        case "End": next = choices.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      choices[next].focus();
+    });
     return choice;
   });
   menu.root.replaceChildren(...choices);
@@ -333,9 +346,14 @@ function showPrompt(menu, command, back) {
   const backButton = button("Back");
   const submit = button("Run", "run");
   submit.setAttribute("aria-label", `Run ${command.name}`);
-  backButton.addEventListener("click", back);
-  submit.addEventListener("click", (event) => {
+  submit.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
+  submit.title = "Ctrl+Enter or Cmd+Enter";
+  backButton.addEventListener("click", (event) => {
+    if (event.isTrusted) back();
+  });
+  const submitInput = (event) => {
     if (!event.isTrusted) return;
+    event.preventDefault();
     if (byteLength(field.value) > maxInputBytes) {
       field.setAttribute("aria-invalid", "true");
       error.textContent = "Enter 4 KiB of text or less.";
@@ -345,6 +363,10 @@ function showPrompt(menu, command, back) {
       return;
     }
     void run(menu, command, field.value);
+  };
+  submit.addEventListener("click", submitInput);
+  field.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) submitInput(event);
   });
   field.addEventListener("input", () => {
     if (!error.hidden && byteLength(field.value) <= maxInputBytes) {
