@@ -301,7 +301,7 @@ impl SettingsField {
             Self::Confirm(settings::Confirmation::CloseActiveTerminal) => "Active processes",
             Self::UseProvider(provider) => provider.label(),
             Self::FocusFollowsMouse => "Pane focus",
-            Self::LinkOpenGesture => "System browser gesture",
+            Self::LinkOpenGesture => "System default gesture",
             Self::PullRequestOpenTarget => "Open pull requests in",
             Self::ShortcutNewTerminal => "New terminal",
             Self::ShortcutNewChannel => "New channel",

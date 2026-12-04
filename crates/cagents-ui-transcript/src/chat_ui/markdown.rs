@@ -1531,7 +1531,7 @@ impl SpanBuffer {
                 let fragment = &text[start..run.end];
                 start = run.end;
                 if run.link.is_none() && run.attributes.code {
-                    run.link = destination(fragment);
+                    run.link = destination(fragment, true);
                     None
                 } else if run.link.is_none() && references(fragment).next().is_some() {
                     Some(index)
@@ -1547,7 +1547,7 @@ impl SpanBuffer {
                     let end = run.end;
                     let fragment = &text[start..end];
                     if run.link.is_none() && run.attributes.code {
-                        run.link = destination(fragment);
+                        run.link = destination(fragment, true);
                         linked.push(run);
                     } else if run.link.is_none() {
                         let mut copied = 0;
@@ -2452,7 +2452,7 @@ fn linked(spans: impl Iterator<Item = Span>) -> Vec<Span> {
             ..
         } = &mut span
         {
-            *link = destination(text);
+            *link = destination(text, true);
             out.push(span);
             continue;
         }
@@ -2526,7 +2526,7 @@ fn references(text: &str) -> impl Iterator<Item = (usize, usize, Uri)> + '_ {
                 }
             }
             let reference = &inner[..end];
-            destination(reference).map(|destination| (start, start + end, destination))
+            destination(reference, false).map(|destination| (start, start + end, destination))
         })
 }
 
@@ -2567,14 +2567,33 @@ const EXTENSIONLESS_FILES: [&str; 12] = [
     "Jenkinsfile",
 ];
 
-/// What a bare reference opens: a web address, or a file at a line.
+/// Extensions a file name in a code span, with no directory or line, is
+/// taken to have. Without a directory, `config.toml` names a file while
+/// `self.state` and `runtime.session` read a field, so only extensions that
+/// name a kind of file count; a file at a line, or in a directory, needs no
+/// list.
+const FILE_EXTENSIONS: [&str; 64] = [
+    "html", "htm", "xhtml", "pdf", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico",
+    "bmp", "mp4", "webm", "mov", "mp3", "wav", "ogg", "csv", "tsv", "txt", "log", "md", "mdx",
+    "rst", "json", "jsonl", "toml", "yaml", "yml", "xml", "ini", "lock", "rs", "ts", "tsx", "js",
+    "jsx", "mjs", "cjs", "py", "ipynb", "go", "java", "kt", "swift", "rb", "php", "c", "h", "cpp",
+    "hpp", "cs", "css", "scss", "sh", "bash", "fish", "sql", "zip", "gz", "tar", "patch",
+];
+
+/// What a bare reference opens: a web address, or a file.
 ///
-/// A file position needs a line and a file name that reads as one: an
-/// extension that starts with a letter, a dotfile, or a conventional
-/// extensionless name in a directory, such as `docker/Dockerfile`. So a time
-/// such as `12:30`, `issue:42`, and an image tag such as `bitnami/redis:7`
-/// stay text.
-fn destination(reference: &str) -> Option<Uri> {
+/// A file needs a name that reads as one: an extension that starts with a
+/// letter, a dotfile, or a conventional extensionless name in a directory,
+/// such as `docker/Dockerfile`. It also needs one of:
+/// - a line, as in `src/lib.rs:12`, so a time such as `12:30`, `issue:42`,
+///   and an image tag such as `bitnami/redis:7` stay text;
+/// - a directory, as in `docs/report.html` or `/tmp/out.pdf`, so `and/or`
+///   and `I/O` stay text;
+/// - in a code span, a [`FILE_EXTENSIONS`] extension, as in `index.html`.
+///
+/// Bare names in prose stay text, since `Node.js` names a project as often
+/// as a file.
+fn destination(reference: &str, code: bool) -> Option<Uri> {
     // A code span holding a command (`cargo test src/a.rs:3`) is not a link.
     if reference.is_empty() || reference.contains(char::is_whitespace) {
         return None;
@@ -2591,7 +2610,6 @@ fn destination(reference: &str) -> Option<Uri> {
         return None;
     }
     let (path, position) = crate::document_link::file_position(reference);
-    position?;
     // `api.example.com:5432` and `ghcr.io/org/app:2` name a host's port or an
     // image's tag, not a line of a file.
     // No host starts with a dot, and dotfiles such as `.env.local` end in one.
@@ -2603,12 +2621,24 @@ fn destination(reference: &str) -> Option<Uri> {
     {
         return None;
     }
+    if path.contains(':')
+        || path.contains([
+            '?', '#', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`', ',', '=', '|', '*',
+        ])
+    {
+        return None;
+    }
     let name = path.rsplit('/').next().unwrap_or(path);
-    let file = EXTENSIONLESS_FILES.contains(&name)
-        || name.rsplit_once('.').is_some_and(|(_, extension)| {
-            extension.starts_with(|ch: char| ch.is_ascii_alphabetic())
+    let extension = name
+        .rsplit_once('.')
+        .filter(|(_, extension)| extension.starts_with(|ch: char| ch.is_ascii_alphabetic()));
+    let file = EXTENSIONLESS_FILES.contains(&name) || extension.is_some();
+    let directory = path.contains('/') && !name.is_empty();
+    let named = code
+        && extension.is_some_and(|(stem, extension)| {
+            !stem.is_empty() && FILE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
         });
-    (file && !path.contains(':')).then(|| Arc::from(reference))
+    (file && (position.is_some() || directory || named)).then(|| Arc::from(reference))
 }
 
 #[cfg(test)]
@@ -2911,6 +2941,34 @@ mod tests {
         assert_eq!(
             links(&content),
             pairs(&[("the docs", "https://display.example")])
+        );
+    }
+
+    /// A file an answer names opens without a line: in prose when it is in
+    /// a directory, and in a code span when its extension names a kind of
+    /// file. Fields, projects, and words with slashes stay text.
+    #[test]
+    fn files_without_a_line_are_links_where_they_read_as_files() {
+        let pairs = |list: &[&str]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|text| (text.to_string(), text.to_string()))
+                .collect()
+        };
+        let content = Content::parse(
+            "Wrote docs/report.html and /tmp/out.pdf; see ./notes.md, and/or I/O, \
+             Node.js, e.g. this, example.com/page.html and docs/ itself.",
+        );
+        assert_eq!(
+            links(&content),
+            pairs(&["docs/report.html", "/tmp/out.pdf", "./notes.md"])
+        );
+        let content = Content::parse(
+            "Open `index.html`, `Cargo.lock` or `config.toml`, not `self.state`, \
+             `runtime.session`, `.env`, `foo.bar()` or `a.b = c`.",
+        );
+        assert_eq!(
+            links(&content),
+            pairs(&["index.html", "Cargo.lock", "config.toml"])
         );
     }
 

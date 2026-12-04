@@ -1,6 +1,15 @@
 use super::*;
 use crate::document_link::{self, DocumentLink};
 
+/// Where a clicked file link opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileOpener {
+    /// A file pane in this window.
+    Editor,
+    /// The application the system opens the file with.
+    System,
+}
+
 impl Cagents {
     /// All file links share the editor path, independently of web-link preferences.
     pub(super) fn open_document_link(
@@ -47,6 +56,34 @@ impl Cagents {
         document: Option<&Path>,
         target: &str,
     ) -> Task<Message> {
+        self.open_document_link_in(source, document, target, FileOpener::Editor)
+    }
+
+    /// [`Self::open_document_link_from`] for a link the person clicked: the
+    /// gesture that sends a web link to the system browser sends a file to
+    /// the application the system opens it with, as an HTML page in the
+    /// person's browser. A plain click opens it here, as before.
+    pub(super) fn open_clicked_document_link_from(
+        &mut self,
+        source: Option<CardId>,
+        document: Option<&Path>,
+        target: &str,
+    ) -> Task<Message> {
+        let opener = if self.clicked_link_gesture() == Some(self.settings.link_open_gesture) {
+            FileOpener::System
+        } else {
+            FileOpener::Editor
+        };
+        self.open_document_link_in(source, document, target, opener)
+    }
+
+    fn open_document_link_in(
+        &mut self,
+        source: Option<CardId>,
+        document: Option<&Path>,
+        target: &str,
+        opener: FileOpener,
+    ) -> Task<Message> {
         if source.is_some_and(|card| self.workspace.card(card).is_none()) {
             return Task::none();
         }
@@ -65,7 +102,19 @@ impl Cagents {
             document_link::resolve(document.unwrap_or(Path::new("/")), target)
         };
         match resolved {
+            Ok(DocumentLink::Local { path, .. })
+                if opener == FileOpener::System && !crate::device::is_remote() =>
+            {
+                self.open_file_in_system(path)
+            }
             Ok(DocumentLink::Local { path, fragment }) => {
+                if opener == FileOpener::System {
+                    // The file is on the device this window works on, which
+                    // this computer's applications cannot reach.
+                    self.status = Some(TransientNotice::warning(
+                        "Files on another device open here: this computer's apps can't reach them.",
+                    ));
+                }
                 if crate::device::is_remote() && path.as_os_str().as_encoded_bytes().ends_with(b"/")
                 {
                     self.update_device(super::device_ui::Action::OpenAt(path))
@@ -84,6 +133,26 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// Opens a local file, or folder, with the application the system
+    /// chooses for it, through the same opener as a web link.
+    pub(super) fn open_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        let Ok(url) = Url::from_file_path(&path) else {
+            self.status = Some(TransientNotice::error(
+                "The link does not name a local file",
+            ));
+            return Task::none();
+        };
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let opened = self.system_url_opener.open(url);
+        cosmic::task::future(async move { Message::SystemFileOpened(name, opened.await) })
     }
 
     /// Open a provider-reported filesystem path without applying URL semantics.
@@ -494,6 +563,67 @@ mod tests {
             worktree.join("src/lib.rs")
         );
         assert_eq!(file.cursor_position().map(|at| at.line), Some(11));
+    }
+
+    /// The gesture that sends a web link to the system browser sends a file
+    /// an agent names to the application the system opens it with; the
+    /// other gesture, and a plain click, open it here.
+    #[tokio::test]
+    async fn the_system_gesture_opens_a_chat_file_in_its_default_app() {
+        use super::super::chat_ui::{Action, Target};
+        use cosmic::iced::keyboard::Modifiers;
+        let directory = tempfile::tempdir().unwrap();
+        let worktree = directory.path().to_path_buf();
+        std::fs::write(worktree.join("index.html"), "<p>report</p>").unwrap();
+        for (modifiers, gesture, system) in [
+            (Modifiers::CTRL, LinkOpenGesture::ControlClick, true),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                LinkOpenGesture::ControlShiftClick,
+                true,
+            ),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                LinkOpenGesture::ControlClick,
+                false,
+            ),
+            (Modifiers::empty(), LinkOpenGesture::ControlClick, false),
+        ] {
+            let mut app = app();
+            let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+            app.system_url_opener =
+                cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+            app.settings.link_open_gesture = gesture;
+            drop(app.new_native_chat(crate::agent::Provider::Codex, Some(worktree.clone())));
+            let source = app.workspace.focused().unwrap();
+            let target: Target = match app.cards.get(&source).unwrap() {
+                CardRuntime::Chat(runtime) => runtime.target,
+                _ => panic!("draft chat"),
+            };
+            app.keyboard_modifiers = modifiers;
+            let cards = app.workspace.cards().len();
+            let click =
+                Action::OpenDocumentFrom(target, Some(worktree.join(".chat")), "index.html".into());
+            let task = app.handle_chat_ui(click);
+            settle(&mut app, task).await;
+            let case = format!("{modifiers:?} with {gesture:?}");
+            if system {
+                assert_eq!(
+                    *opened.lock().unwrap(),
+                    [Url::from_file_path(worktree.join("index.html")).unwrap()],
+                    "{case}"
+                );
+                assert_eq!(app.workspace.cards().len(), cards, "{case}: no pane opens");
+            } else {
+                assert!(opened.lock().unwrap().is_empty(), "{case}");
+                let file = runtime(&app, app.workspace.focused().unwrap());
+                assert_eq!(
+                    file.descriptor.worktree.join(file.selected_path().unwrap()),
+                    worktree.join("index.html"),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
