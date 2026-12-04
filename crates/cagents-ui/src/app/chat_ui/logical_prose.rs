@@ -8,8 +8,8 @@
 //! some of them, the complete message is read through the same cache-only
 //! source reads that Copy uses, and shown once it is whole; until then the
 //! parts that are present are joined as they are. A message larger than a
-//! whole window is never read whole: like the rest of the transcript, it is
-//! paged, and only the parts the window holds are joined.
+//! whole window is never read whole: the loaded text is divided at paragraph
+//! separators so its interior rows can be reused when the window slides.
 use super::*;
 use std::sync::Weak;
 
@@ -80,11 +80,27 @@ struct Merged {
 }
 
 #[derive(Default)]
+struct Page {
+    cuts: HashMap<usize, Option<usize>>,
+    rows: HashMap<PageSlice, Arc<chat::Item>>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct PageSlice {
+    parts: Vec<usize>,
+    skip: usize,
+    stop: usize,
+}
+
+#[derive(Default)]
 pub(super) struct State {
     hydrated: HashMap<Key, Hydrated>,
     failures: HashMap<Key, u32>,
     request: Option<(chat::TextCopySource, u32)>,
     merged: HashMap<String, Merged>,
+    page: Page,
+    /// The presented row containing the store's paging pivot.
+    middle: Option<usize>,
     /// Spans of presented items that are still alive, by item address.
     spans: HashMap<usize, (Weak<chat::Item>, Span)>,
     /// The last publication projected, the state it was projected under, and
@@ -109,6 +125,114 @@ fn text(item: &chat::Item) -> Option<(&str, bool, chat::Phase)> {
             phase,
         } => Some((text, *thinking, *phase)),
         _ => None,
+    }
+}
+
+/// A blank line ends a paragraph, including when it contains indentation or
+/// uses CRLF. The first line of a storage part can be a partial line.
+fn last_paragraph_end(body: &str) -> Option<usize> {
+    let mut newlines = memchr::memrchr_iter(b'\n', body.as_bytes());
+    let mut end = newlines.next()?;
+    for start in newlines {
+        if body.as_bytes()[start + 1..end]
+            .iter()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
+        {
+            let tail = &body[end + 1..];
+            // The last blank line might still be inside a block. Keep the
+            // part together when its tail could close a fence or HTML block,
+            // continue a list or indented block, or use a link definition
+            // from before the blank line.
+            let line = tail.lines().next().unwrap_or_default();
+            return (!tail.contains("```")
+                && !tail.contains("~~~")
+                && !tail.contains('<')
+                && !body[..end].contains("]:")
+                && !line.starts_with([' ', '\t', '>', '-', '+', '*'])
+                && !line
+                    .trim_start_matches(|ch: char| ch.is_ascii_digit())
+                    .starts_with(['.', ')']))
+            .then_some(end + 1);
+        }
+        end = start;
+    }
+    None
+}
+
+impl Page {
+    /// Use the last complete separator in each part and carry its unfinished
+    /// paragraph into the next row. Parts without a separator stay together.
+    /// A row keeps the ID of the part it starts at (before borrowing its
+    /// predecessor's tail), and overlapping windows reuse the same rows.
+    fn rows(
+        &mut self,
+        previous: &mut Self,
+        parts: &[Arc<chat::Item>],
+    ) -> Vec<(usize, Arc<chat::Item>)> {
+        let mut rows = Vec::with_capacity(parts.len());
+        let mut first = 0;
+        let mut skip = 0;
+        for (index, part) in parts.iter().enumerate() {
+            let (body, thinking, phase) = text(part).expect("a run holds only text");
+            let stop = if index + 1 == parts.len() {
+                body.len()
+            } else {
+                let address = Arc::as_ptr(part) as usize;
+                let cut = previous
+                    .cuts
+                    .remove(&address)
+                    .unwrap_or_else(|| last_paragraph_end(body));
+                self.cuts.insert(address, cut);
+                let Some(cut) = cut else { continue };
+                cut
+            };
+            let anchor = &parts[if skip == 0 { first } else { first + 1 }];
+            if first == index && skip == 0 && stop == body.len() {
+                rows.push((index, part.clone()));
+            } else {
+                let inputs = &parts[first..=index];
+                let slice = PageSlice {
+                    parts: inputs
+                        .iter()
+                        .map(|part| Arc::as_ptr(part) as usize)
+                        .collect(),
+                    skip,
+                    stop,
+                };
+                let row = previous.rows.remove(&slice).unwrap_or_else(|| {
+                    let mut joined = String::new();
+                    for (offset, part) in inputs.iter().enumerate() {
+                        let (body, ..) = text(part).expect("a run holds only text");
+                        let start = if offset == 0 { skip } else { 0 };
+                        let end = if offset + 1 == inputs.len() {
+                            stop
+                        } else {
+                            body.len()
+                        };
+                        joined.push_str(&body[start..end]);
+                    }
+                    Arc::new(chat::Item {
+                        id: anchor.id.clone(),
+                        role: anchor.role,
+                        at: anchor.at,
+                        started_at: anchor.started_at,
+                        content: ItemContent::Text {
+                            text: joined,
+                            thinking,
+                            phase,
+                        },
+                    })
+                });
+                self.rows.insert(slice, row.clone());
+                rows.push((index, row));
+            }
+            (first, skip) = if stop == body.len() {
+                (index + 1, 0)
+            } else {
+                (index, stop)
+            };
+        }
+        rows
     }
 }
 
@@ -268,10 +392,13 @@ impl State {
         let mut items = Vec::with_capacity(raw.items.len());
         let mut projected_sources = Vec::with_capacity(sources.len());
         let mut merged = HashMap::new();
+        let mut page = Page::default();
         let mut wanted = Vec::new();
         let mut needed = HashSet::new();
         let mut spans = Vec::new();
         let mut changed = false;
+        let raw_middle = raw.items.len() / 2;
+        let mut middle = None;
         let mut index = 0;
         while index < raw.items.len() {
             let source = aligned_sources.and_then(|sources| sources[index].as_ref());
@@ -308,14 +435,46 @@ impl State {
                     .is_some_and(|failed| *failed >= ATTEMPTS);
                 (hydrated, readable && !exhausted)
             });
+            if let Some(run) = &run
+                && run.start > 0
+                && run.parts.len() > 1
+                && run.end - run.start <= preparation::SOURCE_BYTES
+                && matches!(&hydrated, Some((None, false)))
+            {
+                let raw_parts = &raw.items[run.parts.clone()];
+                let mut at = run.start;
+                for (offset, (last, item)) in
+                    page.rows(&mut self.page, raw_parts).into_iter().enumerate()
+                {
+                    if index + last >= raw_middle {
+                        middle.get_or_insert(items.len());
+                    }
+                    let end = at + text(&item).expect("a page holds only text").0.len();
+                    if let Some(key) = &key {
+                        spans.push((
+                            item.clone(),
+                            Span {
+                                item: run.item.to_owned(),
+                                key: key.clone(),
+                                start: at,
+                                end,
+                            },
+                        ));
+                    }
+                    changed |= raw_parts
+                        .get(offset)
+                        .is_none_or(|part| !Arc::ptr_eq(part, &item));
+                    items.push(item);
+                    if aligned {
+                        projected_sources.push(source.cloned());
+                    }
+                    at = end;
+                }
+                index = run.parts.end;
+                continue;
+            }
             let mut unjoined = index + 1;
-            // Joining never makes a message larger than preparation accepts,
-            // and never presents one message twice: such a run's parts all
-            // stay separate. Nor does it join a run that starts inside a
-            // message that will not be read whole: parsed from a cut, one
-            // structure misread at the start would run through the whole
-            // window, and each slide of the window would prepare it all again.
-            // Its parts stay separate, each preparing on its own.
+            // A whole row must fit preparation and appear only once.
             let run = run.zip(hydrated).filter(|(run, (hydrated, readable))| {
                 if run.start > 0 && hydrated.is_none() && !readable {
                     unjoined = run.parts.end;
@@ -337,6 +496,9 @@ impl State {
             });
             let Some((run, (hydrated, _))) = run else {
                 for (offset, item) in raw.items[index..unjoined].iter().enumerate() {
+                    if index + offset >= raw_middle {
+                        middle.get_or_insert(items.len());
+                    }
                     let key = aligned_sources
                         .and_then(|sources| sources[index + offset].as_ref())
                         .and_then(Key::of);
@@ -417,6 +579,9 @@ impl State {
                     item: item.clone(),
                 },
             );
+            if run.parts.end > raw_middle {
+                middle.get_or_insert(items.len());
+            }
             items.push(item);
             if aligned {
                 projected_sources.push(sources[run.parts.start].clone());
@@ -425,6 +590,8 @@ impl State {
             index = run.parts.end;
         }
         self.merged = merged;
+        self.page = page;
+        self.middle = middle;
         self.spans.retain(|_, (item, _)| item.strong_count() > 0);
         for (item, span) in spans {
             self.record(&item, span);
@@ -526,6 +693,10 @@ impl State {
     /// The raw publication last presented, to project again after a read.
     pub(super) fn raw(&self) -> Option<Arc<Snapshot>> {
         self.last.as_ref().map(|(raw, ..)| raw.clone())
+    }
+
+    pub(super) fn middle(&self) -> Option<usize> {
+        self.middle
     }
 
     /// Drops every body this state holds: a hidden pane keeps none.
@@ -914,9 +1085,20 @@ mod tests {
             state.project(raw.clone());
         }
         assert!(state.request().is_none());
-        // Once none will, they are parsed one by one rather than from the cut.
+        // Once none will, the loaded text is divided at paragraph ends.
         let exhausted = state.project(raw.clone());
-        assert!(Arc::ptr_eq(&exhausted, &raw));
+        assert_eq!(
+            exhausted
+                .items
+                .iter()
+                .map(|item| body(item))
+                .collect::<String>(),
+            &message[text_part(&raw.items[0].id, body(&raw.items[0]).len())
+                .unwrap()
+                .fields[0]
+                .0..]
+        );
+        assert_eq!(exhausted.items[0].id, raw.items[0].id);
         assert!(state.request().is_none());
         let mut rewritten = source(message.len());
         rewritten.revision += 1;
@@ -1074,13 +1256,22 @@ mod tests {
     fn a_message_larger_than_a_window_is_paged_not_read_whole() {
         let message = "word ".repeat((READ_BYTES + PART) / 5);
         let count = message.len().div_ceil(PART);
-        // A window that starts inside it keeps its parts as they are.
+        // The window holds one unbroken paragraph, which needs one row even
+        // though it takes several storage parts.
         let tail = snapshot(
             parts("answer", &message, count - 4..count),
             Some(source(message.len())),
         );
         let mut state = State::default();
-        assert!(Arc::ptr_eq(&state.project(tail.clone()), &tail));
+        let projected = state.project(tail.clone());
+        assert_eq!(projected.items.len(), 1);
+        assert_eq!(projected.items[0].id, tail.items[0].id);
+        assert_eq!(state.middle(), Some(0));
+        assert_eq!(body(&projected.items[0]), &message[(count - 4) * PART..]);
+        assert_eq!(
+            projected.text_copy_sources.conversation,
+            [Some(source(message.len()))]
+        );
         assert!(state.request().is_none());
         // A window holding its start joins what it holds.
         let head = snapshot(parts("answer", &message, 0..4), Some(source(message.len())));
@@ -1088,6 +1279,82 @@ mod tests {
         assert_eq!(projected.items.len(), 1);
         assert_eq!(body(&projected.items[0]), &message[..4 * PART]);
         assert!(state.request().is_none());
+    }
+
+    #[test]
+    fn a_paged_answer_keeps_split_sentences_together_and_reuses_interior_rows() {
+        let separator = "\r\n \t\r\n";
+        let sentence = "Final report line 089224: every check passed 🦀.";
+        let mut message = String::new();
+        for cut in 1..=5 {
+            let before = format!("Report {cut}{separator}");
+            let split = sentence.find('🦀').unwrap() + 1;
+            message.push_str(&"x".repeat(cut * PART - split - before.len() - message.len()));
+            message.push_str(&before);
+            message.push_str(sentence);
+            message.push_str(separator);
+        }
+        // The rest is outside both pages and too large to hydrate.
+        let source = source(READ_BYTES + PART);
+        let raw = |window| snapshot(parts("answer", &message, window), Some(source.clone()));
+        let first = raw(1..5);
+        let next = Arc::new(Snapshot {
+            items: first.items[1..]
+                .iter()
+                .cloned()
+                .chain(parts("answer", &message, 5..6))
+                .collect(),
+            text_copy_sources: raw(2..6).text_copy_sources.clone(),
+            ..Snapshot::default()
+        });
+        let mut state = State::default();
+        let before = state.project(first.clone());
+        let after = state.project(next);
+
+        for (projected, original) in [(before.as_ref(), raw(1..5)), (after.as_ref(), raw(2..6))] {
+            let joined: String = projected.items.iter().map(|item| body(item)).collect();
+            assert_eq!(
+                joined,
+                original
+                    .items
+                    .iter()
+                    .map(|item| body(item))
+                    .collect::<String>()
+            );
+            assert_eq!(
+                projected.text_copy_sources.conversation,
+                original.text_copy_sources.conversation
+            );
+            // Each internal seam falls inside the same sentence in the store.
+            // The renderer gets the complete sentence, including its emoji.
+            for row in &projected.items[1..] {
+                assert!(markdown::Content::parse(body(row)).items().iter().any(|block| {
+                    matches!(block, markdown::Item::Paragraph(text) if text.plain().contains(sentence))
+                }));
+            }
+        }
+        assert!(Arc::ptr_eq(&before.items[2], &after.items[1]));
+        assert!(state.proves(&before.items[2], &after.items[1]));
+        assert!(state.request().is_none());
+    }
+
+    #[test]
+    fn a_blank_line_inside_a_fence_does_not_cut_the_block() {
+        let fence = "\n\n```python\nfirst()\n\nlast()\n```\n";
+        let message = format!(
+            "{}{fence}Next paragraph.\n\n",
+            "x".repeat(2 * PART - fence.len())
+        );
+        let page = snapshot(
+            parts("answer", &message, 1..3),
+            Some(source(READ_BYTES + PART)),
+        );
+        let projected = State::default().project(page);
+        assert_eq!(projected.items.len(), 1);
+        let parsed = markdown::Content::parse(body(&projected.items[0]));
+        assert!(matches!(parsed.items(), [markdown::Item::Paragraph(_),
+            markdown::Item::CodeBlock { code, .. }, markdown::Item::Paragraph(_)]
+            if code.as_ref() == "first()\n\nlast()\n"));
     }
 
     #[test]

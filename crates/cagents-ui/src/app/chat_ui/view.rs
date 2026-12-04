@@ -4651,10 +4651,13 @@ impl Runtime {
                                 earlier: snapshot.has_earlier,
                                 later: snapshot.has_later,
                             },
-                            // The store's `middle` cursor is the window's
-                            // item at `len / 2` too (`Store::window_reusing`).
+                            // A presented row may span several of the store's
+                            // parts. Prefetch around the row containing its pivot.
                             pivot: (!snapshot.items.is_empty()).then(|| scroll::Pivot {
-                                index: snapshot.items.len() / 2,
+                                index: self
+                                    .logical_prose
+                                    .middle()
+                                    .unwrap_or(snapshot.items.len() / 2),
                                 items: snapshot.items.len(),
                             }),
                             unloaded,
