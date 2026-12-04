@@ -856,7 +856,8 @@ fn prune<G>(
         retained.push((evidence, conversation));
     }
 
-    if usage.exceeds(budget) {
+    // Give a deferred eviction another pass before reclaiming from a lower priority.
+    if status == TranscriptPrune::Complete && usage.exceeds(budget) {
         retained.sort_unstable_by(|(left_evidence, left), (right_evidence, right)| {
             (left_evidence, left.latest, left.provider, &left.name).cmp(&(
                 right_evidence,
@@ -871,7 +872,10 @@ fn prune<G>(
             }
             match evict(&conversation) {
                 Eviction::Skipped => {}
-                Eviction::Deferred => status = TranscriptPrune::Deferred,
+                Eviction::Deferred => {
+                    status = TranscriptPrune::Deferred;
+                    break;
+                }
                 Eviction::Removed(removed) => {
                     quota.add(removed);
                     usage.subtract(removed);

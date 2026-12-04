@@ -705,6 +705,33 @@ fn a_busy_roster_defers_collection_at_either_check() {
 }
 
 #[test]
+fn quota_retries_a_deferred_candidate_before_deleting_newer_facts() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let old_time = now - ORPHAN_GRACE / 2;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", old_time);
+    stamp_access(&old, old_time);
+    let new = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "new", now);
+    stamp_access(&new, now);
+    let checks = Cell::new(0);
+    let budget = Usage {
+        bytes: u64::MAX,
+        entries: 3,
+    };
+    let result = super::prune(data.path(), wall(now), budget, None, || {
+        let step = checks.get();
+        checks.set(step + 1);
+        (step != 1).then_some((HostedTranscriptSessions::default(), ()))
+    })
+    .unwrap();
+
+    assert_eq!(result, TranscriptPrune::Deferred);
+    assert!(old.exists() && new.exists());
+    prune(data.path(), now, budget).unwrap();
+    assert!(!old.exists() && new.exists());
+}
+
+#[test]
 fn another_pass_holding_the_maintenance_lock_defers_collection() {
     let data = tempfile::tempdir().unwrap();
     let root = data_root(data.path(), false).unwrap();
