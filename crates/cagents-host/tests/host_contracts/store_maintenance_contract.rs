@@ -357,6 +357,23 @@ fn delivery_ledger_unavailability_does_not_block_managed_workspace_readiness() {
     assert!(outcome.status.success(), "{outcome:?}: {receipt}");
     assert_eq!(receipt["outcome"]["state"], "usable");
     assert!(ledger.is_dir(), "the separate ledger stayed unavailable");
+    drop(guard);
+
+    let chat = retained_chat(&fixture, &RuntimePaths::discover().unwrap().socket);
+    wait_for_chat(&chat, "ready provider", |snapshot| snapshot.ready);
+    let paused = chat
+        .send_once(prompt("This must stay unsent"), uuid::Uuid::new_v4())
+        .unwrap_err();
+    assert_eq!(
+        paused,
+        chat::failure::delivery::DELIVERY_HISTORY_UNAVAILABLE
+    );
+    begin_chat(&chat);
+    assert_eq!(
+        fs::read_to_string(fixture.join("prompts")).unwrap(),
+        "prompt\n"
+    );
+    chat.close().unwrap();
 }
 
 #[test]

@@ -5736,8 +5736,9 @@ fn chat_command(
         use chat::failure::delivery::{DELIVERY_HISTORY_UNAVAILABLE, DELIVERY_NOT_SENT};
         // Without history we cannot distinguish a fresh key from a retry
         // of work that the previous daemon already gave to the provider.
-        let deliveries =
-            deliveries.ok_or_else(|| retryable_unavailable(DELIVERY_HISTORY_UNAVAILABLE))?;
+        let deliveries = deliveries
+            .or_else(|| super::available_chat_deliveries(host))
+            .ok_or_else(|| retryable_unavailable(DELIVERY_HISTORY_UNAVAILABLE))?;
         // Explicit resume can allocate a new chat ID for the same lineage.
         // Look it up outside the host lock, just like the ledger writes.
         let lineage = match registry {

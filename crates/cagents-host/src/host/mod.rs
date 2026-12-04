@@ -977,54 +977,142 @@ fn save_agent_pane_identities(host: &SharedHost) {
     }
 }
 
-fn open_chat_deliveries(host: &SharedHost, require_durable_workspace: bool) -> io::Result<bool> {
-    use crate::chat::runtime::Deliveries;
+const CHAT_DELIVERY_REOPEN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const CHAT_DELIVERY_REOPEN_SERVICE: &str = "cagents-chat-deliveries";
 
-    // Publish the ledger only after it has opened and recovered old reservations.
-    fn open_and_install(host: &SharedHost) -> Result<(), String> {
-        let deliveries = Deliveries::open()?;
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chat_deliveries = Some(Arc::new(deliveries));
-        Ok(())
+/// Startup recovery and sends share one opener. SQLite and the filesystem
+/// stay outside HostState, and a shutdown cannot publish a late open.
+fn reopen_chat_deliveries(
+    host: &SharedHost,
+    now: std::time::Instant,
+    open: impl FnOnce() -> Result<crate::chat::runtime::Deliveries, String>,
+) -> Result<Option<Arc<crate::chat::runtime::Deliveries>>, String> {
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if state.shutting_down {
+        return Ok(None);
     }
+    if state.chat_deliveries.is_some() {
+        return Ok(state.chat_deliveries.clone());
+    }
+    if !state.chat_delivery_reopen.is_some_and(|next| now >= next) {
+        return Ok(None);
+    }
+    state.chat_delivery_reopen = None;
+    drop(state);
 
-    match open_and_install(host) {
-        Ok(()) => return Ok(true),
+    let opened = service::attempt(CHAT_DELIVERY_REOPEN_SERVICE, open);
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state.chat_delivery_reopen = Some(now + CHAT_DELIVERY_REOPEN_INTERVAL);
+    if state.shutting_down {
+        return Ok(None);
+    }
+    let opened = Arc::new(opened?);
+    state.chat_deliveries = Some(Arc::clone(&opened));
+    Ok(Some(opened))
+}
+
+fn available_chat_deliveries(host: &SharedHost) -> Option<Arc<crate::chat::runtime::Deliveries>> {
+    match reopen_chat_deliveries(
+        host,
+        std::time::Instant::now(),
+        crate::chat::runtime::Deliveries::open,
+    ) {
+        Ok(deliveries) => deliveries,
+        Err(error) => {
+            tracing::debug!(%error, "message delivery history is still unavailable");
+            None
+        }
+    }
+}
+
+fn open_chat_deliveries(host: &SharedHost, require_durable_workspace: bool) -> io::Result<bool> {
+    let now = std::time::Instant::now();
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chat_delivery_reopen = Some(now);
+    match reopen_chat_deliveries(host, now, crate::chat::runtime::Deliveries::open) {
+        Ok(Some(_)) => return Ok(true),
+        Ok(None) => return Ok(false),
         Err(error) if require_durable_workspace => {
             return Err(io::Error::other(format!(
                 "Cannot reopen the message delivery ledger: {error}"
             )));
         }
         Err(error) => {
-            tracing::warn!(%error, "cannot open the message delivery ledger; keyed sends are paused")
+            tracing::warn!(%error, "cannot open the message delivery ledger; keyed sends are paused");
         }
     }
+
     let host = Arc::downgrade(host);
-    let interval = std::time::Duration::from_secs(1);
-    let mut backoff = service::Backoff::new(interval);
-    let mut wait = backoff.fail();
-    if let Err(error) = service::spawn("cagents-chat-deliveries", interval, move || {
-        thread::sleep(wait);
-        let Some(host) = host.upgrade() else {
-            return service::Next::Stop;
-        };
-        match open_and_install(&host) {
-            Ok(()) => {
+    if let Err(error) = service::spawn(
+        CHAT_DELIVERY_REOPEN_SERVICE,
+        CHAT_DELIVERY_REOPEN_INTERVAL,
+        move || {
+            thread::sleep(CHAT_DELIVERY_REOPEN_INTERVAL);
+            let Some(host) = host.upgrade() else {
+                return service::Next::Stop;
+            };
+            if available_chat_deliveries(&host).is_some() {
                 tracing::info!("the persistent message delivery ledger is available again");
                 service::Next::Stop
-            }
-            Err(error) => {
-                wait = backoff.fail();
-                tracing::warn!(%error, retry_seconds = wait.as_secs(),
-                               "the message delivery ledger is still unavailable; keyed sends are paused");
+            } else {
                 service::Next::Continue
             }
-        }
-    }) {
+        },
+    ) {
         tracing::error!(%error, "cannot schedule reopening the message delivery ledger");
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod chat_delivery_recovery_tests {
+    use super::*;
+    use crate::chat::runtime::Deliveries;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn sends_share_one_opener_and_retry_when_due() {
+        let host = service::test_host();
+        let now = Instant::now();
+        host.lock().unwrap().chat_delivery_reopen = Some(now);
+        let busy = reopen_chat_deliveries(&host, now, || {
+            let concurrent = reopen_chat_deliveries(&host, now, || panic!("concurrent open"));
+            assert!(concurrent.unwrap().is_none());
+            Err("ledger busy".into())
+        });
+        assert_eq!(busy.err().as_deref(), Some("ledger busy"));
+
+        let due = now + CHAT_DELIVERY_REOPEN_INTERVAL;
+        assert!(
+            reopen_chat_deliveries(&host, due - Duration::from_millis(1), || {
+                panic!("opened before the retry interval")
+            })
+            .unwrap()
+            .is_none()
+        );
+        let opened = reopen_chat_deliveries(&host, due, Deliveries::in_memory)
+            .unwrap()
+            .unwrap();
+        let cached = reopen_chat_deliveries(&host, due, || panic!("ledger is already open"))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&opened, &cached));
+    }
+
+    #[test]
+    fn shutdown_does_not_publish_a_concurrent_open() {
+        let host = service::test_host();
+        let now = Instant::now();
+        host.lock().unwrap().chat_delivery_reopen = Some(now);
+        let opened = reopen_chat_deliveries(&host, now, || {
+            host.lock().unwrap().request_shutdown();
+            Deliveries::in_memory()
+        })
+        .unwrap();
+        assert!(opened.is_none());
+        assert!(host.lock().unwrap().chat_deliveries.is_none());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2128,15 +2216,19 @@ enum OrdinaryExit {
 /// The shutdown latch and an upgrade's final admission share HostState.
 /// Keep inspection open while previously admitted operations still finish.
 fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryExit {
-    let gate = {
+    let (gate, deliveries) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.has_committed_upgrade() {
             return OrdinaryExit::CommittedUpgrade;
         }
         state.begin_ordinary_exit_control();
         chat::retained_actor::cancel_startups_for_exit(&state);
-        Arc::clone(&state.control_gate)
+        (
+            Arc::clone(&state.control_gate),
+            state.chat_deliveries.take(),
+        )
     };
+    drop(deliveries);
     let Some(_control) = gate.exit_exclusive(listener_available) else {
         return OrdinaryExit::WaitingForControl;
     };

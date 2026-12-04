@@ -415,6 +415,8 @@ pub(crate) struct HostState {
     pub(super) prompt_cache: Arc<super::agent_execution::prompt_cache::Calibration>,
     /// Keyed sends survive replacement of a chat's process or attachment.
     pub(super) chat_deliveries: Option<Arc<crate::chat::runtime::Deliveries>>,
+    /// Earliest next open attempt. Absent before startup or while opening.
+    pub(super) chat_delivery_reopen: Option<Instant>,
     pub(super) chats: BTreeMap<TerminalId, super::chat::Record>,
     /// The attached windows holding follow-ups the person wrote for each
     /// conversation's next turn, which the courier lets go first.
@@ -650,6 +652,7 @@ impl HostState {
             native_chat_capacity: crate::native_chat_capacity::DEFAULT_LIMIT as usize,
             prompt_cache: Arc::new(super::agent_execution::prompt_cache::Calibration::in_memory()),
             chat_deliveries: None,
+            chat_delivery_reopen: None,
             chats: BTreeMap::new(),
             held_followups: BTreeMap::new(),
             background_chat_closes: None,
@@ -3784,7 +3787,10 @@ fn prepare_upgrade_with_carry_policy(
         prepared_input,
     });
     state.shutting_down = true;
+    let deliveries = state.chat_deliveries.take();
     state.shutdown_capabilities.clear();
+    drop(state);
+    drop(deliveries);
     Ok(counts)
 }
 

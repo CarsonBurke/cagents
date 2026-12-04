@@ -1019,13 +1019,18 @@ fn chat_delivery_waits_for_its_ledger_after_daemon_restart() {
     assert_eq!(fs::read_to_string(&order).unwrap(), "1\n");
     drop(ledger_lock);
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Allow for either a background reopen or an open driven by one of
+    // these requests. No assertion depends on which request reopens it.
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match deliver(&mut wire, first, first_text) {
             Ok(ServerResponse::Accepted) => break,
             Err(error) if error.message == DELIVERY_HISTORY_UNAVAILABLE && error.retryable => {
-                assert!(Instant::now() < deadline, "the ledger never reopened");
-                thread::sleep(Duration::from_millis(50));
+                assert!(
+                    Instant::now() < deadline,
+                    "keyed sends stayed paused after unlock"
+                );
+                thread::sleep(Duration::from_millis(100));
             }
             outcome => panic!("unexpected delivery outcome: {outcome:?}"),
         }
