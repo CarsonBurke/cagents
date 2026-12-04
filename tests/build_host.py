@@ -602,18 +602,24 @@ class ExtraShares(BuildHostFixture):
         scopes = self.root / "slice"
         scope = scopes / f"cagents-build-{first.name}-42.scope"
         scope.mkdir(parents=True)
-        self.assertEqual(other.outstanding(scopes), 4 * self.GiB)
+        self.assertEqual(other.outstanding(scopes)[first.name], (4 * self.GiB, 4 * self.GiB))
         self.assertFalse(abandoned.exists())
         for current, outstanding in ((3, 1), (4, 0), (5, 0)):
             with self.subTest(current=current):
                 self.write(scope / "memory.current", str(current * self.GiB))
-                self.assertEqual(other.outstanding(scopes), outstanding * self.GiB)
+                self.write(scope / "memory.stat", f"anon {current * self.GiB}\n")
+                self.assertEqual(other.outstanding(scopes)[first.name], (outstanding * self.GiB,) * 2)
+        self.write(scope / "memory.current", str(4 * self.GiB))
+        self.write(scope / "memory.stat", f"anon {self.GiB}\nfile {3 * self.GiB}\n")
+        self.assertEqual(other.outstanding(scopes)[first.name], (3 * self.GiB, 0))
 
-    def test_admission_checks_a_scope_that_shrank_during_the_readings(self):
-        self.memory(available=12 * self.GiB)
+    def test_admission_keeps_each_scopes_larger_reservation(self):
+        self.memory(available=16 * self.GiB)
+        amount = (4 * self.GiB,) * 2
+        readings = iter(({"a": amount, "b": (0, 0)}, {"a": (0, 0), "b": amount}))
         with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
             self.assertTrue(build_host.memory_allows(4 * self.GiB, None))
-            self.assertFalse(build_host.memory_allows(4 * self.GiB, None, recheck=lambda: 8 * self.GiB))
+            self.assertFalse(build_host.memory_allows(4 * self.GiB, None, outstanding=lambda: next(readings)))
 
     def test_legacy_share_range_and_new_extras_share_the_same_locks(self):
         for index in range(self.slots, self.slots + 2):

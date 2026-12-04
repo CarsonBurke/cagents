@@ -862,11 +862,13 @@ is set, as for a lock used as a mutex). A build takes extra shares only when
 they complete what it needs. The incoming peak estimate plus the unspent
 reservations for other admitted builds must fit in `MemAvailable` less
 8 GiB and under the build slice's `MemoryHigh`. Memory pressure (PSI "some"
-over 10 seconds) must be at most 1%. A build's reservation decreases as
-its scope's recorded use increases. The estimate uses the maximum recent
+over 10 seconds) must be at most 1%. The slice credits each scope's
+`memory.current`. The host credits unreclaimable memory because
+`MemAvailable` already treats reclaimable cache as available. The estimate uses the maximum recent
 kernel `memory.peak` for the same command kind and share count with 25%
-headroom, at least 2 GiB per share. Idle builds and commands with fewer
-than six recent observations reserve 4 GiB per share. The extra
+headroom, at least 2 GiB per share. Idle builds, combined doctests and
+commands with fewer than six recent observations reserve 4 GiB per share.
+The extra
 shares overcommit the slice's `MemoryHigh`, below: where builds run in scopes,
 it throttles builds whose peaks coincide after all.
 
