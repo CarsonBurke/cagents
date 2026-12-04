@@ -1,0 +1,441 @@
+//! Commits and stopped Git operations for local and device checkouts.
+
+use cagents::{
+    repository::{
+        CancellationToken, CommandSpec, CommitOutcome, CommitRequest, MutationFailure,
+        MutationOutcome, MutationScope, Oid, OperationKind, ProcessExecutor, RepositoryError,
+        RepositoryService, ValidationError, git_failure, repository_warning,
+    },
+    worktree_cleanup,
+};
+use std::{ffi::OsString, fs, path::Path};
+
+#[cfg(test)]
+mod tests;
+
+/// Writes local history using the checkout's configured Git executor.
+pub struct HistoryMutations<'a, E> {
+    repository: &'a RepositoryService<E>,
+}
+
+impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
+    pub fn new(repository: &'a RepositoryService<E>) -> Self {
+        Self { repository }
+    }
+
+    pub fn commit_command(&self, request: &CommitRequest) -> Result<CommandSpec, ValidationError> {
+        if request.message.trim().is_empty() {
+            return Err(ValidationError::EmptyCommitMessage);
+        }
+        Ok(self
+            .repository
+            .git_mutation(
+                &request.worktree,
+                // The message travels on stdin so that no length limit,
+                // quoting rule, or temporary file is involved.
+                //
+                // `whitespace`, not `strip`, and for the same reason Git itself
+                // defaults `--file` to it: `strip` removes every line beginning
+                // with `core.commentChar`, which is what an editor session
+                // needs and is silent data loss for a message that was never in
+                // an editor. A message beginning `#42 fix the thing` would be
+                // committed without its first line, and one written entirely in
+                // such lines would be committed as empty.
+                ["commit", "--file=-", "--cleanup=whitespace"],
+            )
+            .stdin(request.message.clone().into_bytes()))
+    }
+
+    /// Abandons the operation the worktree stopped in, restoring what it
+    /// held before the operation began. Resolutions already made are lost,
+    /// which is why the panel asks first.
+    ///
+    /// `expected` is the operation the user saw; a worktree that has since
+    /// moved on to a different one, or finished, is refused rather than
+    /// having whatever it is in now abandoned.
+    pub fn abort_operation(
+        &self,
+        worktree: &Path,
+        expected: OperationKind,
+        cancellation: &CancellationToken,
+    ) -> Result<MutationOutcome, RepositoryError> {
+        let _protection = worktree_cleanup::protect(worktree)
+            .map_err(|error| ValidationError::Io(error.to_string()))?;
+        if let Some(refusal) = self.operation_refusal(worktree, expected, cancellation)? {
+            return Ok(refusal);
+        }
+        let command = self
+            .repository
+            .git_mutation(worktree, [expected.command(), "--abort"]);
+        Ok(self.repository.run_mutation(
+            &command,
+            Vec::new(),
+            MutationScope::AllOrNothing,
+            cancellation,
+        ))
+    }
+
+    /// Resumes the operation the worktree stopped in, once its conflicts are
+    /// resolved and staged: `git <operation> --continue`, which commits the
+    /// staged step and applies the rest.
+    ///
+    /// Git asks an editor for the message of the step it commits, and there
+    /// is no terminal to show one in. The editor given instead writes
+    /// `message` once, when there is one, so the first commit records what
+    /// the user wrote and any later step, such as a `reword`, keeps the
+    /// message Git prepared for it.
+    ///
+    /// A step that commits and then stops at the next conflict exits
+    /// non-zero, yet HEAD has moved on: that is progress, and is reported as
+    /// applied rather than as a failure.
+    pub fn continue_operation(
+        &self,
+        worktree: &Path,
+        expected: OperationKind,
+        message: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<MutationOutcome, RepositoryError> {
+        let _protection = worktree_cleanup::protect(worktree)
+            .map_err(|error| ValidationError::Io(error.to_string()))?;
+        if let Some(refusal) = self.operation_refusal(worktree, expected, cancellation)? {
+            return Ok(refusal);
+        }
+        // The message goes to the first commit Git opens an editor for,
+        // which is this step's only when something is staged for it. With
+        // nothing staged Git commits nothing here, or drops the step, and
+        // the first editor would be a later reword or squash step's.
+        let message = match message
+            .map(str::trim_end)
+            .filter(|message| !message.is_empty())
+        {
+            Some(message) if self.repository.has_staged_changes(worktree, cancellation)? => {
+                Some(message)
+            }
+            _ => None,
+        };
+        let staging = message
+            .map(|message| -> Result<_, RepositoryError> {
+                let directory =
+                    tempfile::tempdir().map_err(|error| ValidationError::Io(error.to_string()))?;
+                let path = directory.path().join("message");
+                fs::write(&path, format!("{message}\n"))
+                    .map_err(|error| ValidationError::Io(error.to_string()))?;
+                Ok((directory, path))
+            })
+            .transpose()?;
+        let mut command = self
+            .repository
+            .git_mutation(worktree, [expected.command(), "--continue"])
+            .env("GIT_SEQUENCE_EDITOR", "true");
+        command = match &staging {
+            // Git runs an editor containing shell syntax as `sh -c '<editor>
+            // "$@"'`, so `$1` is the file it asks to have edited.
+            Some((_, path)) => command
+                .env(
+                    "GIT_EDITOR",
+                    r#"m=$CAGENTS_CONTINUE_MESSAGE; if test -f "$m"; then mv -f "$m" "$1"; fi; :"#,
+                )
+                .env("CAGENTS_CONTINUE_MESSAGE", path.as_os_str()),
+            None => command.env("GIT_EDITOR", "true"),
+        };
+        self.run_step(worktree, &command, cancellation)
+    }
+
+    /// Drops the step a cherry-pick, revert or rebase stopped at and goes on
+    /// with the rest: `git <operation> --skip`. This is how a pick whose
+    /// changes are already present, so that nothing is left to commit, is
+    /// concluded; Git refuses to commit it empty.
+    pub fn skip_operation(
+        &self,
+        worktree: &Path,
+        expected: OperationKind,
+        cancellation: &CancellationToken,
+    ) -> Result<MutationOutcome, RepositoryError> {
+        let _protection = worktree_cleanup::protect(worktree)
+            .map_err(|error| ValidationError::Io(error.to_string()))?;
+        if expected == OperationKind::Merge {
+            return Ok(MutationOutcome::NotApplied {
+                failure: MutationFailure::Rejected {
+                    reason: "a merge has no step to skip".into(),
+                },
+            });
+        }
+        if let Some(refusal) = self.operation_refusal(worktree, expected, cancellation)? {
+            return Ok(refusal);
+        }
+        let command = self
+            .repository
+            .git_mutation(worktree, [expected.command(), "--skip"])
+            .env("GIT_EDITOR", "true")
+            .env("GIT_SEQUENCE_EDITOR", "true");
+        self.run_step(worktree, &command, cancellation)
+    }
+
+    /// Runs a command that advances a stopped operation. One that exits
+    /// non-zero after moving HEAD stopped at a later step's conflict, which
+    /// the next snapshot shows; only one that left HEAD where it was failed.
+    fn run_step(
+        &self,
+        worktree: &Path,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<MutationOutcome, RepositoryError> {
+        let before = self.repository.resolve_head(worktree, cancellation)?;
+        let outcome = self.repository.run_mutation(
+            command,
+            Vec::new(),
+            MutationScope::AllOrNothing,
+            cancellation,
+        );
+        if matches!(outcome, MutationOutcome::Applied { .. }) {
+            return Ok(outcome);
+        }
+        if !matches!(self.repository.resolve_head(worktree, cancellation), Ok(after) if after != before)
+        {
+            return Ok(outcome);
+        }
+        // HEAD moved, so at least one step was committed. Stopping at the
+        // next step's conflict is how a sequence asks for help, not a
+        // failure; anything else that stopped it is reported with the
+        // progress.
+        let unmerged = self.repository.run_checked(
+            &self
+                .repository
+                .git_literal_read(worktree, ["ls-files", "--unmerged", "-z"]),
+            cancellation,
+        );
+        Ok(match (outcome, unmerged) {
+            (_, Ok(output)) if !output.stdout.is_empty() => {
+                MutationOutcome::Applied { paths: Vec::new() }
+            }
+            (
+                MutationOutcome::NotApplied { failure }
+                | MutationOutcome::OutcomeUnknown { failure },
+                _,
+            ) => MutationOutcome::PartiallyApplied {
+                paths: Vec::new(),
+                failures: vec![failure],
+            },
+            (outcome, _) => outcome,
+        })
+    }
+
+    /// A refusal when the worktree is not in the `expected` operation.
+    fn operation_refusal(
+        &self,
+        worktree: &Path,
+        expected: OperationKind,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MutationOutcome>, RepositoryError> {
+        let current = self.repository.operation_kind(worktree, cancellation)?;
+        if current == Some(expected) {
+            return Ok(None);
+        }
+        let reason = match current {
+            Some(current) => format!(
+                "the worktree is in a {} now, not a {}",
+                current.noun(),
+                expected.noun()
+            ),
+            None => format!("there is no {} in progress", expected.noun()),
+        };
+        Ok(Some(MutationOutcome::NotApplied {
+            failure: MutationFailure::Rejected { reason },
+        }))
+    }
+
+    /// Commits the index, reconciling the outcome against HEAD.
+    pub fn commit(
+        &self,
+        request: &CommitRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<CommitOutcome, RepositoryError> {
+        self.commit_with_amend(request, false, cancellation)
+    }
+
+    pub fn commit_with_amend(
+        &self,
+        request: &CommitRequest,
+        amend: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<CommitOutcome, RepositoryError> {
+        // Keep the actual mutation protected even if its UI task is dropped.
+        let _protection = worktree_cleanup::protect(&request.worktree)
+            .map_err(|error| ValidationError::Io(error.to_string()))?;
+        let mut command = self.commit_command(request)?;
+        if amend {
+            command = command.arg("--amend");
+        }
+        if !amend
+            && !self
+                .repository
+                .has_staged_changes(&request.worktree, cancellation)?
+            && !self
+                .repository
+                .has_pending_merge(&request.worktree, cancellation)?
+        {
+            return Ok(CommitOutcome::NotCreated {
+                failure: MutationFailure::Rejected {
+                    reason: "there are no staged changes to commit".into(),
+                },
+            });
+        }
+        let before = self
+            .repository
+            .resolve_head(&request.worktree, cancellation)?;
+        let failure = match self.repository.run(&command, cancellation) {
+            Ok(output) if output.success => None,
+            Ok(output) => Some(MutationFailure::from(git_failure(&command, output))),
+            // A process that never started cannot have committed.
+            Err(failure) if !failure.started => {
+                return Ok(CommitOutcome::NotCreated {
+                    failure: failure.into(),
+                });
+            }
+            Err(failure) => Some(MutationFailure::from(failure)),
+        };
+        // HEAD is the only authority on whether the commit exists: a failing
+        // post-commit hook, or a cancellation after `git commit` already wrote
+        // the object, both leave a real commit behind. The reconciliation runs
+        // under a fresh token so a cancelled operation still learns the truth.
+        let reconciliation = CancellationToken::new();
+        let after = match self
+            .repository
+            .resolve_head(&request.worktree, &reconciliation)
+        {
+            Ok(after) => after,
+            Err(error) => {
+                return Ok(CommitOutcome::OutcomeUnknown {
+                    failure: failure.unwrap_or_else(|| {
+                        MutationFailure::Process(repository_warning(&command.program, error))
+                    }),
+                });
+            }
+        };
+        let moved = match &after {
+            Some(oid) if Some(oid) != before.as_ref() => Some(oid),
+            // An identical amend can produce the same object within one second.
+            Some(oid) if amend && failure.is_none() => Some(oid),
+            _ => None,
+        };
+        let Some(oid) = moved else {
+            return Ok(match failure {
+                Some(failure) => CommitOutcome::NotCreated { failure },
+                None => CommitOutcome::OutcomeUnknown {
+                    failure: MutationFailure::Rejected {
+                        reason: "git reported success but HEAD did not move".into(),
+                    },
+                },
+            });
+        };
+        let Some(failure) = failure else {
+            // Git exited 0, which is Git saying it made this commit, and the
+            // ref it moved is the one it made. A hook is entitled to rewrite
+            // the message Git stored — prepending a ticket prefix is the whole
+            // purpose of `prepare-commit-msg`, and reflowing one is a
+            // `commit-msg` hook's — so no comparison against the message this
+            // call sent can be the authority here. Making one the authority
+            // reported every commit in such a repository as a failure.
+            return Ok(CommitOutcome::Created {
+                oid: oid.clone(),
+                warnings: Vec::new(),
+            });
+        };
+        // Git failed and HEAD moved anyway. Either this call's commit object
+        // was written before whatever failed — a cancellation arriving after
+        // `git commit` had already updated the ref — or the user's own
+        // terminal committed in this worktree, which `MutationLocks` cannot
+        // exclude, and claiming that object id would attribute a stranger's
+        // commit, with a stranger's message and contents, to this call.
+        //
+        // The stored message is the only evidence there is, and it points one
+        // way only: finding the message this call sent identifies the commit
+        // as this call's, while not finding it establishes nothing, because a
+        // hook may have rewritten it. So a match is reported as created with
+        // the failure demoted to a warning, and everything else — a mismatch,
+        // or a reconciliation read that failed itself — is the unknown outcome
+        // it really is, rather than a claim in either direction. A read is
+        // never allowed to turn a mutation that completed into an error.
+        if matches!(
+            self.carries_sent_message(&request.worktree, oid, &request.message, &reconciliation),
+            Ok(true)
+        ) {
+            return Ok(CommitOutcome::Created {
+                oid: oid.clone(),
+                warnings: vec![failure],
+            });
+        }
+        Ok(CommitOutcome::OutcomeUnknown { failure })
+    }
+
+    /// True when the commit at `oid` carries the message this call sent.
+    ///
+    /// Positive evidence of authorship and nothing more. A `commit-msg` hook
+    /// may append to a message — a `Change-Id` trailer is the common case — so
+    /// the sent message is looked for as a prefix rather than as an equal, and
+    /// both sides are cleaned the way `--cleanup=whitespace` cleaned the one
+    /// Git stored. A hook that *prepends*, *reflows* or replaces the message
+    /// makes this false for a commit this call did write, which is why a false
+    /// answer is never read as "someone else wrote it".
+    fn carries_sent_message(
+        &self,
+        worktree: &Path,
+        oid: &Oid,
+        message: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let command = self.repository.git_read(
+            worktree,
+            [
+                OsString::from("log"),
+                OsString::from("-z"),
+                OsString::from("--max-count=1"),
+                OsString::from("--format=%B"),
+                OsString::from("--end-of-options"),
+                OsString::from(oid.as_str()),
+            ],
+        );
+        let output = self.repository.run_checked(&command, cancellation)?;
+        // `-z` terminates the record, so the stored message is exactly what
+        // precedes the NUL and no trailing newline has to be guessed at.
+        let stored = output.stdout.strip_suffix(&[0]).unwrap_or(&output.stdout);
+        Ok(cleanup_whitespace(&String::from_utf8_lossy(stored))
+            .starts_with(&cleanup_whitespace(message)))
+    }
+}
+
+/// Applies Git's `--cleanup=whitespace` to a commit message.
+///
+/// Trailing whitespace goes from every line, leading and trailing empty lines
+/// go, and a run of empty lines becomes one. Comment lines are kept, which is
+/// the whole difference from `strip`. Used to compare a message this service
+/// sent against the one Git stored, so both sides are reduced by the same rule
+/// that Git already applied to one of them — which is why "whitespace" has to
+/// mean exactly what `git stripspace` means by it, and no more:
+/// `strbuf_stripspace` right-trims each line with Git's own `isspace`, whose
+/// `sane_ctype` table holds space, tab, LF and CR and deliberately leaves out
+/// vertical tab and form feed, so `is_ascii_whitespace` is the wrong set.
+/// `str::lines` takes one CR as part of a CRLF terminator and leaves any
+/// others, so a line ending `\r\r\n` needs the second one taken here.
+fn cleanup_whitespace(message: &str) -> String {
+    let mut cleaned = String::with_capacity(message.len());
+    let mut pending_blank = false;
+    for line in message.lines() {
+        let line = line.trim_end_matches([' ', '\t', '\r']);
+        if line.is_empty() {
+            // Only remembered, so leading and trailing runs never reach the
+            // output and an interior run collapses to one.
+            pending_blank = !cleaned.is_empty();
+            continue;
+        }
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        if pending_blank {
+            cleaned.push('\n');
+            pending_blank = false;
+        }
+        cleaned.push_str(line);
+    }
+    cleaned
+}
