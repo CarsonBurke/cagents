@@ -241,6 +241,12 @@ fn recolor(
 /// component's fill.
 #[cfg(feature = "ui")]
 const COMPONENT_HOVER_SHARE: f32 = 0.1;
+/// How many hover steps a selected component sits off its fill. COSMIC
+/// gives selected the hover's own color, so in a menu the toolkit draws the
+/// item under the pointer looked chosen; the shell's controls keep selected
+/// at twice hover's step, and the toolkit's follow them.
+#[cfg(feature = "ui")]
+const COMPONENT_SELECTED_STEPS: f32 = 2.0;
 /// How far COSMIC moves a component's pressed state off its fill.
 #[cfg(feature = "ui")]
 const COMPONENT_PRESSED_SHARE: f32 = 0.2;
@@ -252,7 +258,8 @@ const COMPONENT_PRESSED_SHARE: f32 = 0.2;
 /// states landed on the fill itself: a hovered menu item or a selected row
 /// on a popover looked like the rest. Where a component's states lean away
 /// from its ink, or do not move off an opaque fill at all, they are moved
-/// toward the ink instead, by COSMIC's own shares. A dark theme's lean
+/// toward the ink instead, by COSMIC's own shares. Selected then moves a
+/// step past hover in every theme, as the shell's controls do. A dark theme's lean
 /// toward it and are kept, as are a translucent container's states that do
 /// not move, which COSMIC makes with clear overlays; a theme with nothing to
 /// change is returned as it came.
@@ -287,6 +294,16 @@ fn component_states_toward_ink(theme: cosmic::cosmic_theme::Theme) -> cosmic::co
             base.alpha,
         )
     }
+    /// `steps` of the step from `base` to `to`, past `to` when above one.
+    fn beyond(base: Srgba, to: Srgba, steps: f32) -> Srgba {
+        let step = |from: f32, to: f32| (from + (to - from) * steps).clamp(0.0, 1.0);
+        Srgba::new(
+            step(base.red, to.red),
+            step(base.green, to.green),
+            step(base.blue, to.blue),
+            to.alpha,
+        )
+    }
     // The containers are private to cosmic_theme; their serialized form is
     // the only way to set them, as the theme fade in `interaction` does. The
     // theme's colors serialize as hex, so a theme that changes comes back
@@ -312,12 +329,18 @@ fn component_states_toward_ink(theme: cosmic::cosmic_theme::Theme) -> cosmic::co
         let (base, ink) = (component.base, component.on);
         let lean = lean(base, component.hover, ink);
         let translucent = key.starts_with("transparent_");
-        if lean > 0.0 || (translucent && lean == 0.0) {
+        if translucent && lean == 0.0 {
             continue;
         }
-        component.hover = toward(base, ink, COMPONENT_HOVER_SHARE);
-        component.selected = component.hover;
-        component.pressed = toward(base, ink, COMPONENT_PRESSED_SHARE);
+        if lean <= 0.0 {
+            component.hover = toward(base, ink, COMPONENT_HOVER_SHARE);
+            component.pressed = toward(base, ink, COMPONENT_PRESSED_SHARE);
+        }
+        let selected = beyond(base, component.hover, COMPONENT_SELECTED_STEPS);
+        if selected == component.selected && lean > 0.0 {
+            continue;
+        }
+        component.selected = selected;
         if let Ok(value) = serde_json::to_value(&component) {
             serialized[key]["component"] = value;
             changed = true;
@@ -4641,12 +4664,51 @@ mod tests {
     }
 
     /// A theme whose component states already lean toward the ink, as
-    /// COSMIC's dark theme's do, comes back exactly as it was.
+    /// COSMIC's dark theme's do, keeps its hover and pressed states; only
+    /// selected, which COSMIC gives the hover's color, moves a step on.
     #[cfg(feature = "ui")]
     #[test]
     fn component_states_that_lean_toward_the_ink_are_kept() {
         let dark = cosmic::cosmic_theme::Theme::dark_default();
-        assert_eq!(component_states_toward_ink(dark.clone()), dark);
+        let kept = component_states_toward_ink(dark.clone());
+        for (before, after) in [
+            (dark.background(false), kept.background(false)),
+            (dark.primary(false), kept.primary(false)),
+        ] {
+            let (before, after) = (&before.component, &after.component);
+            assert_eq!(after.hover, before.hover);
+            assert_eq!(after.pressed, before.pressed);
+            assert_ne!(after.selected, after.hover);
+        }
+    }
+
+    /// In every theme, a selected component stands further off its fill than
+    /// a hovered one, so a menu's chosen item and the item under the pointer
+    /// never look alike.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_selected_component_stands_further_off_its_fill_than_a_hovered_one() {
+        let distance = |from: cosmic::cosmic_theme::palette::Srgba,
+                        to: cosmic::cosmic_theme::palette::Srgba| {
+            (to.red - from.red).abs() + (to.green - from.green).abs() + (to.blue - from.blue).abs()
+        };
+        for theme in [
+            cosmic::cosmic_theme::Theme::dark_default(),
+            cosmic::cosmic_theme::Theme::light_default(),
+        ] {
+            let theme = component_states_toward_ink(theme);
+            for container in [theme.background(false), theme.primary(false)] {
+                let component = &container.component;
+                let (hovered, selected) = (
+                    distance(component.base, component.hover),
+                    distance(component.base, component.selected),
+                );
+                assert!(
+                    hovered > 0.0 && selected > hovered * 1.5,
+                    "hovered {hovered}, selected {selected}"
+                );
+            }
+        }
     }
 
     /// An opaque component whose states sit on its fill, as a desktop theme
