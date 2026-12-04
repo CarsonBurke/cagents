@@ -41,6 +41,8 @@ mod named;
 mod project_sessions;
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
+#[cfg(feature = "development")]
+pub(super) use reply_fixture::refuse_chat_cache_read;
 mod terminal_recovery;
 mod terminal_retained_close;
 
