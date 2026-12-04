@@ -44,10 +44,14 @@ pub(super) enum Source {
         cwd: PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inode: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<u64>,
     },
     Antigravity {
         home: PathBuf,
         inode: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<u64>,
         session: uuid::Uuid,
     },
 }
@@ -57,13 +61,18 @@ impl Source {
         // Use the provider directory itself for later no-follow probes. The
         // launch spelling can pass through an account or home symlink.
         let config = config.canonicalize().unwrap_or(config);
-        let inode = (|| {
+        let metadata = (|| {
             let system = Root::open(Path::new("/")).ok()?;
             let relative = system_relative(&config).ok()?;
             let home = fs_safety::open_directory_beneath(&system, &relative).ok()?;
-            Some(home.metadata().ok()?.ino())
+            home.metadata().ok()
         })();
-        Self::Claude { config, cwd, inode }
+        Self::Claude {
+            config,
+            cwd,
+            inode: metadata.as_ref().map(MetadataExt::ino),
+            device: metadata.as_ref().map(MetadataExt::dev),
+        }
     }
 }
 

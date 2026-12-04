@@ -71,6 +71,7 @@ pub(super) struct Records {
 struct FingerprintedHome {
     directory: PathBuf,
     inode: u64,
+    device: u64,
     digest: Sha256,
 }
 
@@ -115,6 +116,7 @@ impl Records {
         Ok(Some(FingerprintedHome {
             directory: home,
             inode: metadata.ino(),
+            device: metadata.dev(),
             digest: scope,
         }))
     }
@@ -184,6 +186,7 @@ impl Records {
             .map(|(session, home)| saved::Source::Antigravity {
                 home: home.directory.clone(),
                 inode: home.inode,
+                device: Some(home.device),
                 session,
             });
         if let Err(error) = saved::save(

@@ -234,6 +234,7 @@ fn missing_backing_sessions_expire_after_grace_and_linked_locations_are_ambiguou
         Some(&Source::Antigravity {
             home: home.clone(),
             inode: fs::metadata(&home).unwrap().ino(),
+            device: Some(fs::metadata(&home).unwrap().dev()),
             session: uuid::Uuid::try_parse(AGY).unwrap(),
         }),
     )
@@ -356,7 +357,9 @@ fn quota_prefers_provider_evidence_before_age() {
         b"history",
         now,
     );
-    let inode = fs::metadata(&home).unwrap().ino();
+    let metadata = fs::metadata(&home).unwrap();
+    let inode = metadata.ino();
+    let device = Some(metadata.dev());
     let present = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     let unknown = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     let missing = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
@@ -366,6 +369,7 @@ fn quota_prefers_provider_evidence_before_age() {
             Source::Antigravity {
                 home: home.clone(),
                 inode,
+                device,
                 session: present_id,
             },
             30,
@@ -375,6 +379,7 @@ fn quota_prefers_provider_evidence_before_age() {
             Source::Antigravity {
                 home: home.join("unavailable"),
                 inode,
+                device,
                 session: missing_id,
             },
             20,
@@ -384,6 +389,7 @@ fn quota_prefers_provider_evidence_before_age() {
             Source::Antigravity {
                 home: home.clone(),
                 inode,
+                device,
                 session: missing_id,
             },
             0,
@@ -513,11 +519,14 @@ fn antigravity_replacement_home_does_not_prove_the_original_session_is_missing()
     let provider = tempfile::tempdir().unwrap();
     let home = provider.path().join("antigravity-cli");
     fs::create_dir(&home).unwrap();
-    let inode = fs::metadata(&home).unwrap().ino();
+    let metadata = fs::metadata(&home).unwrap();
+    let inode = metadata.ino();
+    let device = Some(metadata.dev());
     let session = uuid::Uuid::try_parse(AGY).unwrap();
     let source = Source::Antigravity {
         home: home.clone(),
         inode,
+        device,
         session,
     };
     saved::save(
@@ -715,6 +724,58 @@ fn collecting_abandoned_temporary_files_does_not_renew_old_facts() {
     assert!(fact.exists() && temp.exists());
     prune(data.path(), now + ORPHAN_GRACE, BUDGET).unwrap();
     assert!(!fact.exists() && !temp.exists());
+}
+
+#[test]
+fn an_inode_without_a_matching_device_cannot_prove_absence() {
+    let provider = tempfile::tempdir().unwrap();
+    let system = Root::open(Path::new("/")).unwrap();
+    let home = provider.path();
+    let metadata = fs::metadata(home).unwrap();
+    let session = uuid::Uuid::try_parse(AGY).unwrap();
+    for device in [None, Some(metadata.dev() ^ 1), Some(metadata.dev())] {
+        let claude = Source::Claude {
+            config: home.into(),
+            cwd: "/my/project".into(),
+            inode: Some(metadata.ino()),
+            device,
+        };
+        let antigravity = Source::Antigravity {
+            home: home.into(),
+            inode: metadata.ino(),
+            device,
+            session,
+        };
+        for (provider, scope, source, path) in [
+            (
+                Provider::Claude,
+                CLAUDE,
+                claude,
+                transcript_file(home, "-my-project"),
+            ),
+            (
+                Provider::Antigravity,
+                QUESTION,
+                antigravity,
+                home.join("conversations").join(format!("{session}.db")),
+            ),
+        ] {
+            // With no device, this round trip uses the legacy source format.
+            let source = serde_json::from_slice(&serde_json::to_vec(&source).unwrap()).unwrap();
+            private(&path, b"history", SystemTime::now());
+            assert_eq!(
+                provider.source_presence(&system, scope, &source),
+                TranscriptPresence::Present
+            );
+            fs::remove_file(path).unwrap();
+            let expected = if device == Some(metadata.dev()) {
+                TranscriptPresence::Missing
+            } else {
+                TranscriptPresence::Unknown
+            };
+            assert_eq!(provider.source_presence(&system, scope, &source), expected);
+        }
+    }
 }
 
 #[test]

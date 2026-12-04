@@ -231,36 +231,46 @@ impl Provider {
             return Unknown;
         };
         match source {
-            Source::Claude { cwd, inode, .. } => {
+            Source::Claude {
+                cwd, inode, device, ..
+            } => {
                 let presence = crate::agent::claude::transcript_presence(&home, cwd, name);
                 // An unmounted directory can leave another inode at the same
                 // path. Its files can establish presence, but not absence.
-                if presence == Missing
-                    && !home
-                        .metadata()
-                        .is_ok_and(|metadata| Some(metadata.ino()) == *inode)
-                {
+                if presence == Missing && !same_provider_root(&home, *inode, *device) {
                     Unknown
                 } else {
                     presence
                 }
             }
-            Source::Antigravity { inode, session, .. } => {
-                if !home
-                    .metadata()
-                    .is_ok_and(|metadata| metadata.ino() == *inode)
-                {
+            Source::Antigravity {
+                inode,
+                device,
+                session,
+                ..
+            } => {
+                let Ok(metadata) = home.metadata() else {
+                    return Unknown;
+                };
+                if metadata.ino() != *inode {
                     return Unknown;
                 }
                 let path = Path::new("conversations").join(format!("{session}.db"));
                 match fs_safety::metadata_beneath(&home, &path) {
                     Ok(metadata) if metadata.is_file() => Present,
-                    Err(error) if error.is_not_found() => Missing,
+                    Err(error) if error.is_not_found() && *device == Some(metadata.dev()) => {
+                        Missing
+                    }
                     _ => Unknown,
                 }
             }
         }
     }
+}
+
+fn same_provider_root(home: &Root, inode: Option<u64>, device: Option<u64>) -> bool {
+    home.metadata()
+        .is_ok_and(|metadata| Some((metadata.ino(), metadata.dev())) == inode.zip(device))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
