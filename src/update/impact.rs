@@ -283,6 +283,16 @@ pub struct SessionReview {
     pub warns_about_agent_run: bool,
 }
 
+impl SessionReview {
+    pub fn label(&self) -> &'static str {
+        if self.wait_reason == Some(WaitReason::TerminalInput) {
+            "Waits for input"
+        } else {
+            self.disposition.label()
+        }
+    }
+}
+
 impl SessionImpact {
     pub fn wait_reason(&self) -> Option<WaitReason> {
         match self.disposition {
@@ -365,7 +375,11 @@ impl SessionImpact {
                 if wait_reason == Some(WaitReason::PendingDelivery) {
                     "Messages sent to it are still being delivered; the update waits for them.".into()
                 } else if wait_reason == Some(WaitReason::TerminalInput) {
-                    "Input sent to it hasn't reached its program yet; the update waits so none of it is lost. Cancel the update if its program isn't reading input.".into()
+                    let terminal = match self.kind {
+                        SessionKind::Terminal => "this terminal",
+                        SessionKind::NativeChat => "this conversation's terminal",
+                    };
+                    format!("Input sent to {terminal} hasn't reached its program yet. The update waits so none of it is lost. Cancel the update if the program isn't reading input.")
                 } else if self.reason == SessionCause::BackgroundUnstoppable {
                     // Nothing lists these, since the update stops none of
                     // them; the review names every live one it knows.
@@ -782,27 +796,27 @@ pub struct Waiting {
     pub terminal: bool,
 }
 
-/// "1 turn still finishing", "2 terminals still delivering input", or
+/// "1 conversation still finishing", "2 terminals still delivering input", or
 /// both, joined: what a confirmed update waits for, counted. `None` when it
 /// waits for nothing.
-pub fn waiting_label(turns: usize, terminals: usize) -> Option<String> {
-    let turns = match turns {
+pub fn waiting_label(conversations: usize, terminals: usize) -> Option<String> {
+    let conversations = match conversations {
         0 => None,
-        1 => Some("1 turn still finishing".to_owned()),
-        count => Some(format!("{count} turns still finishing")),
+        1 => Some("1 conversation still finishing".to_owned()),
+        count => Some(format!("{count} conversations still finishing")),
     };
     let terminals = match terminals {
         0 => None,
         1 => Some("1 terminal still delivering input".to_owned()),
         count => Some(format!("{count} terminals still delivering input")),
     };
-    match (turns, terminals) {
-        (Some(turns), Some(terminals)) => Some(format!("{turns} and {terminals}")),
-        (turns, terminals) => turns.or(terminals),
+    match (conversations, terminals) {
+        (Some(conversations), Some(terminals)) => Some(format!("{conversations} and {terminals}")),
+        (conversations, terminals) => conversations.or(terminals),
     }
 }
 
-/// "1 turn still finishing: Fix login", "4 turns still finishing: A, B, C
+/// "1 conversation still finishing: Fix login", "4 conversations still finishing: A, B, C
 /// and 1 more", for what a confirmed update waits for, in order, counted as
 /// [`waiting_label`] counts it. `None` when there is nothing.
 pub fn finishing_summary<'a>(waiting: impl IntoIterator<Item = &'a Waiting>) -> Option<String> {
@@ -1106,7 +1120,7 @@ pub(super) mod tests {
         assert_eq!(finishing_summary(&[]), None);
         assert_eq!(
             finishing_summary(&[item("Fix login", false)]).unwrap(),
-            "1 turn still finishing: Fix login"
+            "1 conversation still finishing: Fix login"
         );
         assert_eq!(
             finishing_summary(&[item("zsh", true)]).unwrap(),
@@ -1120,7 +1134,7 @@ pub(super) mod tests {
                 item("C", false)
             ])
             .unwrap(),
-            "3 turns still finishing and 1 terminal still delivering input: A, B, zsh and 1 more"
+            "3 conversations still finishing and 1 terminal still delivering input: A, B, zsh and 1 more"
         );
         assert_eq!(
             waiting_label(0, 2).unwrap(),
@@ -1825,7 +1839,7 @@ impl Preview {
             .collect()
     }
 
-    /// What a confirmed update still waits for, at a glance: "2 turns still
+    /// What a confirmed update still waits for, at a glance: "2 conversations still
     /// finishing: Fix login, Audit the parser". `None` once nothing is left.
     pub fn finishing_summary(&self) -> Option<String> {
         finishing_summary(&self.waiting_for_idle())

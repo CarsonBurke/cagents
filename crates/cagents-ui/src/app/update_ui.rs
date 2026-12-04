@@ -480,7 +480,7 @@ fn preview_details(preview: &crate::update::impact::Preview) -> String {
             details.push_str(&format!(
                 "\n{} — {}\n{}\n",
                 session.title,
-                session.disposition.label(),
+                session.label(),
                 session.reason
             ));
         }
@@ -893,6 +893,12 @@ impl Cagents {
             actions.push(
                 crate::ui_controls::button::primary("Update and reopen")
                     .instead("Continue in terminal", terminal_confirmation)
+                    .instead(
+                        "Update after input arrives",
+                        preview.daemon.as_ref().is_some_and(
+                            crate::update::impact::DaemonImpact::settling_terminal_input,
+                        ),
+                    )
                     .instead("Update when idle", waits_for_idle(preview))
                     .id(confirm_id())
                     .on_press_maybe(
@@ -934,6 +940,7 @@ impl Cagents {
             && session.disposition == Disposition::WaitsForIdle
             && session.wait_reason() != Some(WaitReason::TerminalInput);
         let review = preview.session_review(session);
+        let label = if working { "Working" } else { review.label() };
         let mut header = vec![
             widget::selectable_text(review.title)
                 .size(design::TEXT_HEADING)
@@ -941,14 +948,7 @@ impl Cagents {
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .width(Length::Fill)
                 .into(),
-            crate::ui_controls::badge(
-                if working {
-                    "Working"
-                } else {
-                    session.disposition.label()
-                },
-                disposition_tone(session.disposition),
-            ),
+            crate::ui_controls::badge(label, disposition_tone(session.disposition)),
         ];
         if session.disposition == Disposition::Blocked && self.session_card(session.id).is_some() {
             header.push(
@@ -3029,6 +3029,15 @@ pub(in crate::app) mod tests {
         assert!(initial_interruptions(&confirmation).is_none());
         assert!(interruptions_available(&confirmation).is_none());
         assert!(policy_choice(confirmation.preview.daemon.as_ref().unwrap()).is_none());
+        let details = preview_details(&confirmation.preview);
+        assert!(
+            details.contains("Code review — Waits for input"),
+            "{details}"
+        );
+        assert!(
+            details.contains("Input sent to this conversation's terminal"),
+            "{details}"
+        );
     }
 
     #[test]
@@ -3101,7 +3110,7 @@ pub(in crate::app) mod tests {
         };
         assert_eq!(
             wait.label(),
-            "1 turn still finishing and 1 terminal still delivering input"
+            "1 conversation still finishing and 1 terminal still delivering input"
         );
         assert_eq!(
             waiting_summary(2, 1),
@@ -3153,9 +3162,12 @@ pub(in crate::app) mod tests {
         assert!(!other.modal_is_open());
         assert_eq!(
             other.idle_wait().unwrap().label(),
-            "2 turns still finishing"
+            "2 conversations still finishing"
         );
-        assert_eq!(app.idle_wait().unwrap().label(), "2 turns still finishing");
+        assert_eq!(
+            app.idle_wait().unwrap().label(),
+            "2 conversations still finishing"
+        );
         let ids = custom_widget_ids(&mut app.view());
         assert_eq!(
             ids.iter()
@@ -3186,7 +3198,7 @@ pub(in crate::app) mod tests {
         poll(&mut app, &job);
         assert!(app.update_popup_is_open());
         let wait = app.idle_wait().unwrap();
-        assert_eq!(wait.label(), "1 turn still finishing");
+        assert_eq!(wait.label(), "1 conversation still finishing");
         assert_eq!(
             wait.remaining()
                 .into_iter()

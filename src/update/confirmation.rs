@@ -1425,7 +1425,7 @@ mod tests {
         let held = message(true);
         assert!(
             held.contains(
-                "Update not installed after waiting 2 hours; 1 turn still finishing: Working agent. Nothing was interrupted, and work held for the update is sent now."
+                "Update not installed after waiting 2 hours; 1 conversation still finishing: Working agent. Nothing was interrupted, and work held for the update is sent now."
             ),
             "{held}"
         );

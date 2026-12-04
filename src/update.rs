@@ -4924,17 +4924,17 @@ mod tests {
         let two = named(&[(lead, "lead"), (build, "build")]);
         assert_eq!(
             idle_wait_progress(Some(&all), &two).unwrap(),
-            "review finished.\n2 turns still finishing: lead, build.\n"
+            "review finished.\n2 conversations still finishing: lead, build.\n"
         );
         let one = named(&[(lead, "lead")]);
         assert_eq!(
             idle_wait_progress(Some(&two), &one).unwrap(),
-            "build finished.\n1 turn still finishing: lead.\n"
+            "build finished.\n1 conversation still finishing: lead.\n"
         );
         let joined = named(&[(lead, "lead"), (review, "review")]);
         assert_eq!(
             idle_wait_progress(Some(&one), &joined).unwrap(),
-            "Also waiting for:\n  review\n2 turns still finishing: lead, review.\n"
+            "Also waiting for:\n  review\n2 conversations still finishing: lead, review.\n"
         );
         assert_eq!(
             idle_wait_progress(Some(&one), &[]).unwrap(),
@@ -4963,7 +4963,7 @@ mod tests {
         );
         assert_eq!(
             idle_wait_progress(Some(&both), std::slice::from_ref(&lead)).unwrap(),
-            "zsh's program has read its input.\n1 turn still finishing: lead.\n"
+            "zsh's program has read its input.\n1 conversation still finishing: lead.\n"
         );
     }
 
