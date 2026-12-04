@@ -19,6 +19,9 @@ leaves out; a copy holding that line holds the whole original. The prompt
 `yield-before-result` emits a background reply before the original prompt result.
 `fixture-omp-stale-roster` in the fixture's .config replays a roster reply
 that arrives after its detached worker has finished.
+`same-timestamp` delivers two queued user messages in the same millisecond.
+`fixture-omp-same-timestamp` in the fixture home config includes that turn in
+the saved history.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
 new one.
 
@@ -85,8 +88,15 @@ def message(role, timestamp, text=None, error=None):
     return value
 
 
+def same_timestamp_messages(timestamp):
+    return [
+        message("user", timestamp, "Please keep the first queued message."),
+        message("user", timestamp, "Please keep the second queued message."),
+    ]
+
+
 class Peer:
-    def __init__(self, session, large_history, stale_roster):
+    def __init__(self, session, large_history, stale_roster, saved_same_timestamp):
         self.session = session
         self.large_history = large_history
         self.stale_roster = stale_roster and not large_history
@@ -106,6 +116,11 @@ class Peer:
                 message("user", 1, "Check the saved records in the background."),
                 message("assistant", 2, "I delegated the check to a background worker."),
             ]
+        if saved_same_timestamp:
+            self.clock += 2
+            self.history.append(message("user", self.clock - 1, "same-timestamp"))
+            self.history.extend(same_timestamp_messages(self.clock))
+            self.history.append(message("assistant", self.clock + 1, "The queued messages were delivered."))
 
     def send(self, frame):
         encoded = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
@@ -188,6 +203,15 @@ class Peer:
         self.send({"type": "agent_start"})
         self.send({"type": "message_start", "message": user})
         self.send({"type": "message_end", "message": user})
+        if prompt == "same-timestamp":
+            queued = same_timestamp_messages(self.clock)
+            for queued_user in queued:
+                self.history.append(queued_user)
+                self.send({"type": "message_start", "message": queued_user})
+                self.send({"type": "message_end", "message": queued_user})
+            reply = message("assistant", self.clock + 1, "The queued messages were delivered.")
+            self.finish(user, reply, queued=queued)
+            return
         if prompt == "hold-for-update":
             self.held_turn = user
             return
@@ -223,11 +247,11 @@ class Peer:
         self.send({"type": "prompt_result", "id": request["id"], "status": "completed",
                    "agentInvoked": True, "sessionSettled": False})
 
-    def finish(self, user, reply, *, announce_retry=False):
+    def finish(self, user, reply, *, announce_retry=False, queued=()):
         self.emit_reply(reply)
         if announce_retry:
             self.send({"type": "subagent_lifecycle", "payload": self.retry_worker()})
-        self.send({"type": "agent_end", "isTerminal": True, "messages": [user, reply]})
+        self.send({"type": "agent_end", "isTerminal": True, "messages": [user, *queued, reply]})
 
     def abort(self, request):
         self.answer(request)
@@ -369,7 +393,8 @@ def main(arguments):
             session = argument.split("=", 1)[1]
     config = home / ".config"
     peer = Peer(session, (config / "fixture-omp-large-history").is_file(),
-                (config / "fixture-omp-stale-roster").is_file())
+                (config / "fixture-omp-stale-roster").is_file(),
+                (config / "fixture-omp-same-timestamp").is_file())
     peer.send({"type": "ready"})
     for line in sys.stdin:
         line = line.strip()
