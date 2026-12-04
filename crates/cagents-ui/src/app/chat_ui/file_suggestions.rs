@@ -93,7 +93,10 @@ impl Request {
             let stderr = String::from_utf8_lossy(&output.stderr);
             // Git also uses exit 128 for errors such as unsafe ownership,
             // broken worktree metadata, and failure to enter the directory.
-            let reason = match stderr.lines().next().unwrap_or_default() {
+            // Warnings, such as one about the configuration, can precede
+            // the fatal line.
+            let fatal = stderr.lines().find(|line| line.starts_with("fatal: "));
+            let reason = match fatal.unwrap_or_default() {
                 line if output.status.code() == Some(128)
                     && (line
                         == "fatal: not a git repository (or any of the parent directories): .git"
@@ -196,8 +199,14 @@ impl State {
         }
         if let Some(finished) = &mut self.finished {
             // Reopening a failed mention is a chance to discover `git init`.
-            // More letters in the same mention cannot restart that probe.
-            if opened && finished.failure.is_some() {
+            // More letters in the same mention cannot restart that probe. A
+            // listing that timed out keeps its backoff: each new mention
+            // would otherwise restart a scan that already took the deadline.
+            if opened
+                && finished
+                    .failure
+                    .is_some_and(|failure| failure != Failure::TimedOut)
+            {
                 finished.next_retry_delay = INITIAL_RETRY_DELAY;
             } else if finished.failure == Some(Failure::NotRepository) || now < finished.refresh_at
             {
@@ -435,6 +444,25 @@ mod tests {
         assert!(
             state
                 .begin(checkout, now + INITIAL_RETRY_DELAY, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_new_mention_does_not_restart_a_timed_out_listing() {
+        let checkout = Path::new("/checkout");
+        let mut state = State::default();
+        let now = Instant::now();
+        let request = state.begin(checkout, now, true).unwrap();
+        let timed_out = Err(ReadError {
+            reason: Failure::TimedOut,
+            detail: "timed out".into(),
+        });
+        state.finish(checkout, request, timed_out, now);
+        assert!(state.begin(checkout, now, true).is_none());
+        assert!(
+            state
+                .begin(checkout, now + INITIAL_RETRY_DELAY, true)
                 .is_some()
         );
     }
