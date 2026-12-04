@@ -1258,6 +1258,10 @@ impl Cagents {
                     | Action::DeviceOpened { .. }
                     | Action::ConfigSaved(_)
             )
+            && !matches!(
+                (&action, &self.device_ui.pending),
+                (Action::Edit(_), Some(Operation::Write { .. }))
+            )
             && !(matches!(&action, Action::Close) && self.device_ui.can_close())
         {
             return Task::none();
@@ -1611,9 +1615,7 @@ impl Cagents {
                 return Task::none();
             }
             Action::Edit(action) => {
-                if !self.device_ui.busy {
-                    self.device_ui.content.perform(action);
-                }
+                self.device_ui.content.perform(action);
                 return Task::none();
             }
             Action::Browse => Some(Operation::List {
@@ -1837,7 +1839,11 @@ impl Cagents {
                         }
                     }
                     Ok(reply @ (Reply::Saved | Reply::SavedUnconfirmed { .. })) => {
-                        self.device_ui.original = self.device_ui.content.text();
+                        let Some(Operation::Write { content, .. }) = pending else {
+                            self.device_ui.notice = Some("Unexpected device response".into());
+                            return Task::none();
+                        };
+                        self.device_ui.original = content;
                         self.device_ui.notice = Some(match reply {
                             Reply::SavedUnconfirmed { error } => format!(
                                 "Saved on device; durability could not be confirmed: {error}"
@@ -1952,6 +1958,7 @@ impl Cagents {
         self.device_ui.generation = self.device_ui.generation.wrapping_add(1);
         self.device_ui.notice = None;
         let generation = self.device_ui.generation;
+        let writing_file = matches!(operation, Operation::Write { .. });
         let request = if matches!(
             operation,
             Operation::Git {
@@ -1963,7 +1970,7 @@ impl Cagents {
         } else {
             crate::device_service::request
         };
-        Task::perform(
+        let load = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || request(operation))
                     .await
@@ -1972,7 +1979,15 @@ impl Cagents {
             move |result| {
                 cosmic::Action::App(Message::Device(Action::Loaded { generation, result }))
             },
-        )
+        );
+        if writing_file {
+            Task::batch([
+                iced::widget::operation::focus(file_editor_id()).map(cosmic::Action::App),
+                load,
+            ])
+        } else {
+            load
+        }
     }
     fn open_device_image(&mut self, path: PathBuf) -> Task<Message> {
         if !path.is_absolute() {
@@ -4676,32 +4691,54 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_save_advances_baseline_and_shows_a_durability_warning() {
-        let mut app = loaded_file();
-        drop(app.update_device(Action::Save));
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Ok(Reply::SavedUnconfirmed {
-                error: "directory sync failed".into(),
-            }),
-        }));
-        assert!(!app.device_ui.busy);
-        assert!(
-            !app.device_ui.dirty(),
-            "published bytes are the saved baseline"
-        );
-        assert_eq!(app.device_ui.original, "unsaved draft");
-        assert!(
-            app.device_ui.notice.as_deref().unwrap().contains(
-                "Saved on device; durability could not be confirmed: directory sync failed"
-            )
-        );
-        app.device_ui.content = text_editor::Content::with_text("next edit");
-        drop(app.update_device(Action::Save));
-        assert!(matches!(&app.device_ui.pending,
-            Some(Operation::Write { expected, content, .. })
-                if expected == "unsaved draft" && content == "next edit"
-        ));
+    fn save_acknowledgement_leaves_edits_made_during_the_write_dirty() {
+        for (reply, notice) in [
+            (Reply::Saved, "Saved on device"),
+            (
+                Reply::SavedUnconfirmed {
+                    error: "directory sync failed".into(),
+                },
+                "Saved on device; durability could not be confirmed: directory sync failed",
+            ),
+        ] {
+            let mut app = loaded_file();
+            drop(app.update_device(Action::Save));
+            let generation = app.device_ui.generation;
+            drop(app.update_device(Action::Edit(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ))));
+            drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+                text_editor::Edit::Insert('!'),
+            ))));
+            assert_eq!(app.device_ui.content.text(), "unsaved draft!");
+
+            drop(app.update_device(Action::Save));
+            assert_eq!(app.device_ui.generation, generation);
+            assert!(matches!(&app.device_ui.pending,
+                Some(Operation::Write { expected, content, .. })
+                    if expected == "original" && content == "unsaved draft"
+            ));
+            drop(app.update_device(Action::Loaded {
+                generation,
+                result: Ok(reply),
+            }));
+            assert!(!app.device_ui.busy);
+            assert_eq!(app.device_ui.notice.as_deref(), Some(notice));
+            assert_eq!(app.device_ui.content.text(), "unsaved draft!");
+            assert!(app.device_ui.dirty());
+
+            drop(app.update_device(Action::Save));
+            assert!(matches!(&app.device_ui.pending,
+                Some(Operation::Write { expected, content, .. })
+                    if expected == "unsaved draft" && content == "unsaved draft!"
+            ));
+            drop(app.update_device(Action::Loaded {
+                generation: app.device_ui.generation,
+                result: Ok(Reply::Saved),
+            }));
+            assert_eq!(app.device_ui.content.text(), "unsaved draft!");
+            assert!(!app.device_ui.dirty());
+        }
     }
 
     #[test]
