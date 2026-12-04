@@ -114,7 +114,7 @@ class Peer:
     def __init__(self, session, large_history, stale_roster, saved_same_timestamp, home):
         self.session = session
         self.home = home
-        self.output = threading.Lock()
+        self.output = threading.RLock()
         self.extension_thread = None
         self.large_history = large_history
         self.stale_roster = stale_roster and not large_history
@@ -143,23 +143,24 @@ class Peer:
             self.history.append(message("assistant", self.clock + 1, "The queued messages were delivered."))
 
     def send(self, frame):
-        encoded = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
-        if self.large_history and frame.get("command") == "get_messages_page":
-            body = encoded.encode()
-            if len(body) + 1 > RPC_FRAME_BYTES:
-                self.chunk_id += 1
-                count = (len(body) + RPC_CHUNK_BYTES - 1) // RPC_CHUNK_BYTES
-                for index, offset in enumerate(range(0, len(body), RPC_CHUNK_BYTES)):
-                    self.send({
-                        "type": "rpc_chunk",
-                        "chunkId": f"rpc-{self.chunk_id}",
-                        "index": index,
-                        "count": count,
-                        "byteLength": len(body),
-                        "data": b64encode(body[offset:offset + RPC_CHUNK_BYTES]).decode(),
-                    })
-                return
         with self.output:
+            # A late receipt must wait until an entire chunk sequence is sent.
+            encoded = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+            if self.large_history and frame.get("command") == "get_messages_page":
+                body = encoded.encode()
+                if len(body) + 1 > RPC_FRAME_BYTES:
+                    self.chunk_id += 1
+                    count = (len(body) + RPC_CHUNK_BYTES - 1) // RPC_CHUNK_BYTES
+                    for index, offset in enumerate(range(0, len(body), RPC_CHUNK_BYTES)):
+                        self.send({
+                            "type": "rpc_chunk",
+                            "chunkId": f"rpc-{self.chunk_id}",
+                            "index": index,
+                            "count": count,
+                            "byteLength": len(body),
+                            "data": b64encode(body[offset:offset + RPC_CHUNK_BYTES]).decode(),
+                        })
+                    return
             sys.stdout.write(encoded + "\n")
             sys.stdout.flush()
 
