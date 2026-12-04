@@ -5579,6 +5579,26 @@ pub(super) fn process(
     client: ClientId,
     request: ClientRequest,
 ) -> Result<ServerResponse, ProtocolError> {
+    process_admitted(host, client, request, &mut None)
+}
+
+pub(super) fn process_admitted(
+    host: &SharedHost,
+    client: ClientId,
+    request: ClientRequest,
+    shared: &mut Option<Shared<'_>>,
+) -> Result<ServerResponse, ProtocolError> {
+    let request = match request {
+        ClientRequest::ChatCommand { chat_id, command }
+        | ClientRequest::ChatDeliver {
+            chat_id, command, ..
+        } if reads_chat_cache(&command) => {
+            // Cache reads leave agent ownership unchanged. They also must not
+            // hold an agent's dispatch lock while an exclusive request runs.
+            return chat_command(host, client, chat_id, command, None, shared.take());
+        }
+        request => request,
+    };
     #[cfg(target_os = "linux")]
     if let ClientRequest::ChatCommand { chat_id, command }
     | ClientRequest::ChatDeliver {
@@ -5686,16 +5706,35 @@ pub(super) fn read_presentation(
         .map_err(read_failure)?;
     // A close, detach, replacement actor, or visibility change during
     // hydration must not publish data under the old attachment.
+    require_current_read_attachment(
+        host,
+        client,
+        chat_id,
+        &handle,
+        "Chat attachment changed while preparing its transcript",
+    )?;
+    Ok(response)
+}
+
+fn require_current_read_attachment(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+    handle: &Handle,
+    changed: &str,
+) -> Result<(), ProtocolError> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let current = attached(&state, client, chat_id)?;
-    if !current.handle.same_attachment(&handle)
+    if !current.handle.same_attachment(handle)
         || !current.subscribers.get(&client).copied().unwrap_or(false)
     {
-        return Err(error(
-            "Chat attachment changed while preparing its transcript",
-        ));
+        return Err(error(changed));
     }
-    Ok(response)
+    Ok(())
+}
+
+fn reads_chat_cache(command: &chat::Command) -> bool {
+    command.queries_file_changes() || matches!(command, chat::Command::ReadTextCopy { .. })
 }
 
 /// Runs `command` in the chat `chat_id`, once under `delivery` where it has
@@ -5706,7 +5745,9 @@ fn chat_command(
     chat_id: crate::model::TerminalId,
     command: crate::chat::Command,
     delivery: Option<crate::chat::DeliveryKey>,
+    shared: Option<Shared<'_>>,
 ) -> Result<ServerResponse, ProtocolError> {
+    let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
     let delivery = delivery.filter(|_| gives_work);
     let (handle, deliveries, registry, reopening) = {
@@ -5714,7 +5755,13 @@ fn chat_command(
         if state.shutting_down {
             return Err(unavailable("Daemon is shutting down"));
         }
-        let handle = attached(&state, client, chat_id)?.handle.clone();
+        let record = attached(&state, client, chat_id)?;
+        if reads_cache && !record.subscribers.get(&client).copied().unwrap_or(false) {
+            return Err(error(
+                "Make the chat visible before reading its cached content",
+            ));
+        }
+        let handle = record.handle.clone();
         let deliveries = delivery.and_then(|_| state.chat_deliveries.clone());
         let reopening = input_has_deferred_authority(&state, client, chat_id);
         let registry = delivery.and_then(|_| state.execution_registry.clone());
@@ -5722,24 +5769,31 @@ fn chat_command(
     };
     #[cfg(not(target_os = "linux"))]
     let _ = reopening;
-    if let crate::chat::Command::ReadTextCopy { source, offset } = &command {
-        let page = handle.text_copy(source, *offset).map_err(unavailable)?;
-        return Ok(ServerResponse::ChatTextCopy { chat_id, page });
-    }
-    // Only the changed files panel's queries go to the cache: asking
-    // the helper about any other command would hold a message or a
-    // stop behind a round trip it could fail. The panel shows a query
-    // that fails; the transcript does not.
-    if command.queries_file_changes() {
-        let reply = handle.file_query(&command).map_err(read_failure)?;
-        return Ok(match reply {
-            crate::chat::FileChangeReply::Files(summary) => {
-                ServerResponse::ChatFileChanges { chat_id, summary }
+    if reads_cache {
+        // These reads leave daemon custody unchanged, like a transcript read.
+        drop(shared);
+        let response = match &command {
+            chat::Command::ReadTextCopy { source, offset } => {
+                let page = handle.text_copy(source, *offset).map_err(unavailable)?;
+                ServerResponse::ChatTextCopy { chat_id, page }
             }
-            crate::chat::FileChangeReply::Patches(page) => {
-                ServerResponse::ChatFileChangePatches { chat_id, page }
-            }
-        });
+            _ => match handle.file_query(&command).map_err(read_failure)? {
+                chat::FileChangeReply::Files(summary) => {
+                    ServerResponse::ChatFileChanges { chat_id, summary }
+                }
+                chat::FileChangeReply::Patches(page) => {
+                    ServerResponse::ChatFileChangePatches { chat_id, page }
+                }
+            },
+        };
+        require_current_read_attachment(
+            host,
+            client,
+            chat_id,
+            &handle,
+            "Chat attachment changed while reading its cached content",
+        )?;
+        return Ok(response);
     }
     let outcome = if let Some(key) = delivery {
         use chat::failure::delivery::DELIVERY_NOT_SENT;
@@ -6516,13 +6570,13 @@ fn process_inner(
             Ok(ServerResponse::Detached)
         }
         ClientRequest::ChatCommand { chat_id, command } => {
-            chat_command(host, client, chat_id, command, None)
+            chat_command(host, client, chat_id, command, None, None)
         }
         ClientRequest::ChatDeliver {
             chat_id,
             command,
             delivery,
-        } => chat_command(host, client, chat_id, command, Some(delivery)),
+        } => chat_command(host, client, chat_id, command, Some(delivery), None),
         ClientRequest::ChatAcknowledge { chat_id, epoch } => {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // An attached terminal can explicitly acknowledge its conversation.
