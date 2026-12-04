@@ -128,7 +128,8 @@ fn assert_successor(successor: Successor) {
     let self_handle = Arc::new(OnceLock::<Weak<Inner>>::new());
     let notify_handle = self_handle.clone();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
-        if matches!(update, Update::FailureChanged | Update::PromptAvailable)
+        // Activity is still published if close wins before prompt admission.
+        if matches!(update, Update::FailureChanged | Update::Activity { .. })
             && let Some(inner) = notify_handle.get().and_then(Weak::upgrade)
         {
             let snapshot = LocalHandle(inner).snapshot(None).unwrap();
