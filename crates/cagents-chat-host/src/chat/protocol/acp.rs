@@ -630,7 +630,7 @@ struct Acp {
     /// The private settings the conversation last asked under, which a
     /// return from Always proceed keeps rather than reading the account's
     /// settings again.
-    asking_settings: Option<Arc<antigravity::SettingsDocument>>,
+    asking_settings: Option<std::sync::Arc<antigravity::SettingsDocument>>,
     calls: tools::Calls,
     subagents: subagents::Subagents,
     segment: Option<Segment>,
