@@ -3,7 +3,7 @@ use crate::{
     RenderError, SwashCache, SwashContent, TextArea, TextAtlas, Viewport,
 };
 use std::{num::NonZeroU64, slice};
-use wgpu::util::{RenderEncoder, StagingBelt};
+use wgpu::util::StagingBelt;
 use wgpu::{
     Buffer, BufferDescriptor, BufferUsages, COPY_BUFFER_ALIGNMENT, CommandEncoder,
     DepthStencilState, Device, Extent3d, MultisampleState, Origin3d, Queue, RenderBundleEncoder,
@@ -405,16 +405,23 @@ impl TextRenderer {
     }
 
     /// Renders all layouts that were previously provided to `prepare`.
-    pub fn render<'a>(
-        &'a self,
+    pub fn render(
+        &self,
         atlas: &TextAtlas,
         viewport: &Viewport,
-        pass: &mut RenderPass<'a>,
+        pass: &mut RenderPass<'_>,
     ) -> Result<(), RenderError> {
-        self.encode(pass, |pass| {
-            pass.set_bind_group(0, &atlas.bind_group, &[]);
-            pass.set_bind_group(1, &viewport.bind_group, &[]);
-        })
+        if self.glyphs_to_render == 0 {
+            return Ok(());
+        }
+
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &atlas.bind_group, &[]);
+        pass.set_bind_group(1, &viewport.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.draw(0..4, 0..self.glyphs_to_render);
+
+        Ok(())
     }
 
     /// Records prepared glyph draws in a bundle.
@@ -424,27 +431,15 @@ impl TextRenderer {
         viewport: &Viewport,
         bundle: &mut RenderBundleEncoder<'a>,
     ) -> Result<(), RenderError> {
-        self.encode(bundle, |bundle| {
-            bundle.set_bind_group(0, &atlas.bind_group, &[]);
-            bundle.set_bind_group(1, &viewport.bind_group, &[]);
-        })
-    }
-
-    // The concrete encoders accept bind groups borrowed for a single call.
-    // Keep that shorter borrow when the atlas is behind a read guard.
-    fn encode<'a, E: RenderEncoder<'a>>(
-        &'a self,
-        pass: &mut E,
-        bind: impl FnOnce(&mut E),
-    ) -> Result<(), RenderError> {
         if self.glyphs_to_render == 0 {
             return Ok(());
         }
 
-        pass.set_pipeline(&self.pipeline);
-        bind(pass);
-        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..4, 0..self.glyphs_to_render);
+        bundle.set_pipeline(&self.pipeline);
+        bundle.set_bind_group(0, &atlas.bind_group, &[]);
+        bundle.set_bind_group(1, &viewport.bind_group, &[]);
+        bundle.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        bundle.draw(0..4, 0..self.glyphs_to_render);
 
         Ok(())
     }

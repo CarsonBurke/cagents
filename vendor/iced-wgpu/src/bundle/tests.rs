@@ -15,15 +15,57 @@ use std::time::Duration;
 #[derive(Debug)]
 struct PrepareProbe(Arc<AtomicUsize>);
 
-struct ProbePipeline;
+struct ProbePipeline(wgpu::RenderPipeline);
+
+const SPIN_PERIOD: Duration = Duration::from_secs(1);
 
 impl primitive::Pipeline for ProbePipeline {
     fn new(
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
         _queue: &wgpu::Queue,
-        _format: wgpu::TextureFormat,
+        format: wgpu::TextureFormat,
     ) -> Self {
-        Self
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bundle test custom primitive"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+                @vertex
+                fn vs(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4f {
+                    let positions = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+                    return vec4f(positions[vertex], 0, 1);
+                }
+
+                @fragment
+                fn fs() -> @location(0) vec4f {
+                    return vec4f(1, 0, 1, 1);
+                }
+                "#.into(),
+            ),
+        });
+
+        Self(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("bundle test custom primitive"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into())],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            }),
+        )
     }
 }
 
@@ -43,9 +85,11 @@ impl Primitive for PrepareProbe {
 
     fn draw(
         &self,
-        _pipeline: &Self::Pipeline,
-        _render_pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &Self::Pipeline,
+        render_pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
+        render_pass.set_pipeline(&pipeline.0);
+        render_pass.draw(0..3, 0..1);
         true
     }
 }
@@ -106,6 +150,7 @@ fn fill_scene(
     viewport: &Viewport,
     show_text: bool,
     probe: &Arc<AtomicUsize>,
+    since: core::time::Instant,
 ) {
     let whole = Rectangle::with_size(viewport.logical_size());
     renderer.reset(whole);
@@ -167,12 +212,10 @@ fn fill_scene(
             PrepareProbe(Arc::clone(probe)),
         );
 
-        // A zero period makes direct and retained frames comparable, while
-        // the prepared image layer still takes the animation path.
         renderer.draw_svg(
             svg.spin(svg::Spin {
-                since: core::time::Instant::now(),
-                period: Duration::ZERO,
+                since,
+                period: SPIN_PERIOD,
             }),
             bounds(8.0, 21.0, 16.0, 16.0),
             whole,
@@ -188,31 +231,39 @@ fn fill_scene(
 }
 
 #[test]
+#[ignore = "requires a headless WGPU adapter"]
 fn retained_commands_match_direct_drawing_and_invalidate_after_prepare() {
-    let Some(mut renderer) =
-        native_ready(<Renderer as renderer::Headless>::new(
-            Font::DEFAULT,
-            Pixels(12.0),
-            None,
-        ))
-    else {
-        eprintln!("skipped: no headless WGPU adapter");
-        return;
-    };
-    eprintln!("drawing clipped replay on a headless WGPU adapter");
+    let mut renderer = native_ready(<Renderer as renderer::Headless>::new(
+        Font::DEFAULT,
+        Pixels(12.0),
+        None,
+    ))
+    .expect("headless WGPU adapter for the bundle pixel test");
 
     let viewport = Viewport::with_physical_size(Size::new(112, 80), 1.25);
     let probe = Arc::new(AtomicUsize::new(0));
-    fill_scene(&mut renderer, &viewport, false, &probe);
-    let without_text = renderer.screenshot(&viewport, Color::BLACK);
-    fill_scene(&mut renderer, &viewport, true, &probe);
-    let direct = renderer.screenshot(&viewport, Color::BLACK);
+    let now = core::time::Instant::now();
+    let same_pose = now + SPIN_PERIOD;
+    fill_scene(&mut renderer, &viewport, false, &probe, now);
+    let without_text = renderer.screenshot_at(&viewport, Color::BLACK, now);
+    fill_scene(&mut renderer, &viewport, true, &probe, now);
+    let direct = renderer.screenshot_at(&viewport, Color::BLACK, now);
     assert!(direct != without_text, "the fixture must paint its text");
-    assert!(renderer.bundles.is_none());
+    let pixel = 4 * (12 * viewport.physical_width() as usize + 16);
+    assert_eq!(&direct[pixel..pixel + 4], &[255, 0, 255, 255]);
+    assert!(matches!(renderer.bundles, Bundles::Cold));
 
     let before_prepare = probe.load(Ordering::Relaxed);
-    let replay = renderer.screenshot(&viewport, Color::BLACK);
-    let bundles = renderer.bundles.as_ref().expect("cached layer commands");
+    assert_eq!(
+        direct,
+        renderer.screenshot_at(&viewport, Color::BLACK, same_pose)
+    );
+    assert!(matches!(renderer.bundles, Bundles::Repeated));
+
+    let replay = renderer.screenshot_at(&viewport, Color::BLACK, same_pose);
+    let Bundles::Recorded(bundles) = &renderer.bundles else {
+        panic!("the second retained frame should record bundles");
+    };
     assert_eq!(bundles.len(), 1);
     assert_eq!(
         bundles[0].layers,
@@ -220,42 +271,73 @@ fn retained_commands_match_direct_drawing_and_invalidate_after_prepare() {
         "only the two visible, stable layers with the same scissor share a bundle"
     );
     assert!(direct == replay, "bundling must preserve order and clips");
-    assert_eq!(probe.load(Ordering::Relaxed), before_prepare + 1);
-    assert_eq!(direct, renderer.screenshot(&viewport, Color::BLACK));
     assert_eq!(probe.load(Ordering::Relaxed), before_prepare + 2);
+
+    let commands = bundles[0].commands.clone();
+    let turned_pose = same_pose + SPIN_PERIOD / 4;
+    let turned = renderer.screenshot_at(&viewport, Color::BLACK, turned_pose);
+    assert_ne!(
+        replay, turned,
+        "the retained frame should advance the spinner"
+    );
+    assert_eq!(probe.load(Ordering::Relaxed), before_prepare + 3);
+    let Bundles::Recorded(bundles) = &renderer.bundles else {
+        panic!("the new spinner pose should reuse the existing bundle");
+    };
+    assert_eq!(commands, bundles[0].commands);
 
     // Another window's full prepare and trim invalidate this renderer's
     // shared atlas resources without changing its own layer stack.
     let mut peer =
         Renderer::new(renderer.engine.clone(), Font::DEFAULT, Pixels(12.0));
-    fill_scene(&mut peer, &viewport, true, &probe);
-    let _ = peer.screenshot(&viewport, Color::BLACK);
-    assert_eq!(direct, renderer.screenshot(&viewport, Color::BLACK));
-    assert!(renderer.bundles.is_none());
-    assert_eq!(direct, renderer.screenshot(&viewport, Color::BLACK));
-    assert!(renderer.bundles.is_some());
+    fill_scene(&mut peer, &viewport, true, &probe, now);
+    assert_eq!(
+        turned,
+        peer.screenshot_at(&viewport, Color::BLACK, turned_pose),
+        "the reused bundle must match a fresh draw at the turned pose",
+    );
+    assert_eq!(direct, renderer.screenshot_at(&viewport, Color::BLACK, now));
+    assert!(matches!(renderer.bundles, Bundles::Cold));
+    assert_eq!(direct, renderer.screenshot_at(&viewport, Color::BLACK, now));
+    assert!(matches!(renderer.bundles, Bundles::Repeated));
+    assert_eq!(direct, renderer.screenshot_at(&viewport, Color::BLACK, now));
+    assert!(matches!(renderer.bundles, Bundles::Recorded(_)));
 
     let scaled = Viewport::with_physical_size(Size::new(112, 80), 1.5);
-    let scaled_direct = renderer.screenshot(&scaled, Color::BLACK);
-    assert!(renderer.bundles.is_none());
+    let scaled_direct = renderer.screenshot_at(&scaled, Color::BLACK, now);
+    assert!(matches!(renderer.bundles, Bundles::Cold));
     assert_eq!(
         scaled_direct,
-        renderer.screenshot(&scaled, Color::BLACK),
+        renderer.screenshot_at(&scaled, Color::BLACK, now)
+    );
+    assert_eq!(
+        scaled_direct,
+        renderer.screenshot_at(&scaled, Color::BLACK, now),
         "the same physical target at a new scale needs new commands",
+    );
+    assert!(
+        matches!(renderer.bundles, Bundles::Recorded(ref runs) if !runs.is_empty())
     );
 
     let resized = Viewport::with_physical_size(Size::new(96, 72), 1.5);
-    let resized_direct = renderer.screenshot(&resized, Color::BLACK);
-    assert!(renderer.bundles.is_none());
+    let resized_direct = renderer.screenshot_at(&resized, Color::BLACK, now);
+    assert!(matches!(renderer.bundles, Bundles::Cold));
     assert_eq!(
         resized_direct,
-        renderer.screenshot(&resized, Color::BLACK),
+        renderer.screenshot_at(&resized, Color::BLACK, now)
+    );
+    assert_eq!(
+        resized_direct,
+        renderer.screenshot_at(&resized, Color::BLACK, now),
         "a resized and rescaled target must record its own commands",
+    );
+    assert!(
+        matches!(renderer.bundles, Bundles::Recorded(ref runs) if !runs.is_empty())
     );
 
     renderer.reset(Rectangle::with_size(resized.logical_size()));
-    let cleared = renderer.screenshot(&resized, Color::BLACK);
-    assert!(renderer.bundles.is_none());
+    let cleared = renderer.screenshot_at(&resized, Color::BLACK, now);
+    assert!(matches!(renderer.bundles, Bundles::Cold));
     assert_ne!(resized_direct, cleared);
-    assert_eq!(cleared, renderer.screenshot(&resized, Color::BLACK));
+    assert_eq!(cleared, renderer.screenshot_at(&resized, Color::BLACK, now));
 }

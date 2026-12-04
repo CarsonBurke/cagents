@@ -102,7 +102,15 @@ pub struct Renderer {
     /// What the layers were last prepared for. Presenting them again,
     /// unchanged, for the same target prepares only what changes with time.
     prepared: Option<Prepared>,
-    bundles: Option<Vec<bundle::Run>>,
+    bundles: Bundles,
+}
+
+#[derive(Default)]
+enum Bundles {
+    #[default]
+    Cold,
+    Repeated,
+    Recorded(Vec<bundle::Run>),
 }
 
 /// The target a layer stack was prepared for.
@@ -153,7 +161,7 @@ impl Renderer {
             ),
 
             prepared: None,
-            bundles: None,
+            bundles: Bundles::Cold,
 
             engine,
         }
@@ -164,17 +172,13 @@ impl Renderer {
         clear_color: Option<Color>,
         target: &wgpu::TextureView,
         viewport: &Viewport,
+        now: core::time::Instant,
     ) -> wgpu::CommandEncoder {
         let mut encoder = self.engine.device.create_command_encoder(
             &wgpu::CommandEncoderDescriptor {
                 label: Some("iced_wgpu encoder"),
             },
         );
-
-        // Drawings that change with time alone, such as a spinning SVG, are
-        // worked out for this instant. A window may present the same layers
-        // again for their next frame without drawing its widgets.
-        let now = core::time::Instant::now();
 
         let prepared = Prepared {
             physical_size: viewport.physical_size(),
@@ -191,10 +195,17 @@ impl Renderer {
         // so nothing is trimmed: a trim would evict what they still draw.
         if self.prepared == Some(prepared) {
             self.prepare_animations(&mut encoder, viewport, now);
-            if self.bundles.is_none() {
-                self.bundles = Some(bundle::record(self, viewport));
-            }
             graphics::present::lap(graphics::present::Stage::Prepare);
+            // A single repeat can occur between successive stream updates.
+            // Draw it inline before spending time recording any bundles.
+            match self.bundles {
+                Bundles::Cold => self.bundles = Bundles::Repeated,
+                Bundles::Repeated => {
+                    self.bundles =
+                        Bundles::Recorded(bundle::record(self, viewport));
+                }
+                Bundles::Recorded(_) => {}
+            }
             self.render(&mut encoder, target, clear_color, viewport);
             graphics::present::lap(graphics::present::Stage::Render);
 
@@ -203,7 +214,7 @@ impl Renderer {
 
         // The next prepare can replace resources that the bundles reference,
         // even when the new layer stack and its clips look identical.
-        self.bundles = None;
+        self.bundles = Bundles::Cold;
         self.layers.merge();
         self.prepare(&mut encoder, viewport, now);
         graphics::present::lap(graphics::present::Stage::Prepare);
@@ -243,7 +254,8 @@ impl Renderer {
         frame: &wgpu::TextureView,
         viewport: &Viewport,
     ) -> wgpu::SubmissionIndex {
-        let encoder = self.draw(clear_color, frame, viewport);
+        let encoder =
+            self.draw(clear_color, frame, viewport, core::time::Instant::now());
 
         self.staging_belt.finish();
         let commands = encoder.finish();
@@ -261,6 +273,19 @@ impl Renderer {
         &mut self,
         viewport: &Viewport,
         background_color: Color,
+    ) -> Vec<u8> {
+        self.screenshot_at(
+            viewport,
+            background_color,
+            core::time::Instant::now(),
+        )
+    }
+
+    fn screenshot_at(
+        &mut self,
+        viewport: &Viewport,
+        background_color: Color,
+        now: core::time::Instant,
     ) -> Vec<u8> {
         #[derive(Clone, Copy, Debug)]
         struct BufferDimensions {
@@ -313,7 +338,8 @@ impl Renderer {
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut encoder = self.draw(Some(background_color), &view, viewport);
+        let mut encoder =
+            self.draw(Some(background_color), &view, viewport, now);
 
         let texture = crate::color::convert(
             &self.engine.device,
@@ -616,12 +642,11 @@ impl Renderer {
 
         let mut batches = bundle::Batches::default();
         let mut mesh_layer = 0;
-        let mut bundles = self
-            .bundles
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .peekable();
+        let bundles = match &self.bundles {
+            Bundles::Cold | Bundles::Repeated => &[][..],
+            Bundles::Recorded(runs) => runs.as_slice(),
+        };
+        let mut bundles = bundles.iter().peekable();
 
         let scale_factor = viewport.scale_factor();
         let physical_bounds = Rectangle::<f32>::from(Rectangle::with_size(
@@ -635,6 +660,7 @@ impl Renderer {
         while let Some(layer) = layers.get(index) {
             if let Some(run) = bundles.next_if(|run| run.layers.start == index)
             {
+                let render_span = debug::time("Render bundle");
                 let clip = run.scissor;
                 render_pass.set_scissor_rect(
                     clip.x,
@@ -643,6 +669,7 @@ impl Renderer {
                     clip.height,
                 );
                 render_pass.execute_bundles([&run.commands]);
+                render_span.finish();
                 batches = run.next;
                 index = run.layers.end;
                 continue;
