@@ -771,7 +771,7 @@ pub enum Action {
     Files(
         Target,
         file_suggestions::Request,
-        Result<Arc<[String]>, String>,
+        Result<file_suggestions::ReadResult, String>,
     ),
     Find(Target, String),
     FindNext(Target, bool),
@@ -4548,6 +4548,52 @@ impl Runtime {
         };
         token.fit(&rows);
         (!rows.is_empty()).then_some((token, rows))
+    }
+
+    /// A new listing can move the highlighted path while the reader browses.
+    fn finish_file_suggestions(
+        &mut self,
+        request: file_suggestions::Request,
+        result: Result<file_suggestions::ReadResult, String>,
+    ) -> Option<f32> {
+        let checkout = &self.session.launch.recipe.working_directory;
+        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(_))) {
+            self.completion_token().filter(|token| token.sigil == '@')
+        } else {
+            None
+        };
+        let highlighted = token.as_ref().and_then(|token| {
+            let rows = self.file_suggestions.candidates(checkout, &token.query);
+            let index = self
+                .completion
+                .highlighted
+                .min(rows.len().saturating_sub(1));
+            rows.get(index).map(|row| row.name.to_owned())
+        });
+        if !self
+            .file_suggestions
+            .finish(checkout, request, result, Instant::now())
+        {
+            return None;
+        }
+
+        let token = token?;
+        let rows = self.file_suggestions.candidates(checkout, &token.query);
+        let Some(index) = highlighted.and_then(|path| rows.iter().position(|row| row.name == path))
+        else {
+            return self.completion.restart(false).then_some(0.0);
+        };
+        self.completion.highlighted = index;
+        let (row, viewport, inset) = view::completion_extent(rows.len());
+        let offset = crate::interaction::selection_offset(
+            inset + index as f32 * row,
+            row,
+            viewport,
+            rows.len() as f32 * row + 2.0 * inset,
+            self.completion.offset,
+        );
+        let previous = std::mem::replace(&mut self.completion.offset, offset);
+        (offset != previous).then_some(offset)
     }
 
     /// Puts `insertion` over `token` as one edit of the draft, which ends any
@@ -9804,18 +9850,13 @@ impl Cagents {
                 Task::none()
             };
         }
-        let Some(request) = runtime.file_suggestions.begin(
-            &runtime.session.launch.recipe.working_directory,
-            Instant::now(),
-        ) else {
+        let checkout = &runtime.session.launch.recipe.working_directory;
+        let Some(request) = runtime.file_suggestions.begin(checkout, Instant::now()) else {
             return Task::none();
         };
+        let previous = runtime.file_suggestions.paths(checkout);
         cosmic::task::future(async move {
-            let read = request.clone();
-            let result = tokio::task::spawn_blocking(move || read.read())
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result.map_err(|error| error.to_string()));
+            let result = request.read(previous).await;
             Message::ChatUi(Action::Files(target, request, result))
         })
     }
@@ -19561,12 +19602,10 @@ impl Cagents {
                 );
             }
             Action::Files(target, request, result) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.file_suggestions.finish(
-                        &runtime.session.launch.recipe.working_directory,
-                        request,
-                        result,
-                    );
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && let Some(offset) = runtime.finish_file_suggestions(request, result)
+                {
+                    return view::completion_scroll(target, offset);
                 }
             }
             Action::Find(target, query) => {
