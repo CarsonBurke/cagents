@@ -47,6 +47,7 @@ pub mod inspector;
 pub mod interaction;
 #[cfg(feature = "latency-harness")]
 pub mod latency_fixture;
+pub mod launch_form;
 pub mod lifecycle;
 pub mod lsp;
 pub mod operation_recovery;

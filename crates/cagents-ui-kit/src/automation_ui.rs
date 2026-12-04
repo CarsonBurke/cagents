@@ -10,7 +10,6 @@ use crate::{
         Automation, Definition, Firing, HistoryCursor, Request, Response, RunDetail, Schedule,
         SchedulePattern, SessionMode, Summary,
     },
-    chat::Model,
     design::space,
     ui_controls::Calendar,
 };
@@ -58,16 +57,8 @@ pub struct AccountChoice {
     pub id: AccountId,
 }
 
-/// The models each provider last listed: the catalog the chat composer
-/// offers. A provider absent here has not listed any yet.
-pub type Models = BTreeMap<Provider, Vec<Model>>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModelChoice {
-    Default,
-    Listed(String),
-    Custom,
-}
+pub use crate::launch_form::{ModelChoice, Models};
+use crate::launch_form::{ModelSelection, PROVIDERS as AUTOMATION_PROVIDERS};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Field {
@@ -318,10 +309,8 @@ pub struct Draft {
     baseline: Option<DraftValues>,
     base: Option<(Uuid, u64)>,
     name: String,
-    model: String,
-    /// Whether the model is typed rather than chosen from the catalog.
-    custom_model: bool,
-    effort: Option<String>,
+    /// The model and reasoning effort, for the chosen provider.
+    launch: ModelSelection,
     permission: String,
     timezone: String,
     /// The saved automation's timezone exactly as stored. The daemon treats
@@ -367,9 +356,7 @@ impl Draft {
             baseline: None,
             base: None,
             name: String::new(),
-            model: String::new(),
-            custom_model: false,
-            effort: None,
+            launch: ModelSelection::default(),
             permission: String::new(),
             timezone: crate::automations::schedule::system_timezone()
                 .unwrap_or_else(|| "UTC".into()),
@@ -399,8 +386,10 @@ impl Draft {
             value.base = Some((automation.id, automation.revision));
             value.surface = definition.agent.surface;
             value.name = definition.name.clone();
-            value.model = definition.agent.model.clone().unwrap_or_default();
-            value.effort = definition.agent.reasoning_effort.clone();
+            value.launch = ModelSelection::saved(
+                definition.agent.model.as_deref(),
+                definition.agent.reasoning_effort.as_deref(),
+            );
             value.permission = definition.agent.permission_mode.clone().unwrap_or_default();
             value.advanced = !value.permission.is_empty() || definition.precheck.is_some();
             value.timezone = definition.schedule.timezone.clone();
@@ -502,8 +491,8 @@ impl Draft {
     fn values(&self) -> DraftValues {
         DraftValues {
             name: self.name.clone(),
-            model: self.model.clone(),
-            effort: self.effort.clone(),
+            model: self.launch.model.clone(),
+            effort: self.launch.effort.clone(),
             permission: self.permission.clone(),
             timezone: self.timezone.clone(),
             hour: self.hour.clone(),
@@ -561,61 +550,18 @@ impl Draft {
             .map(|(index, _)| index);
     }
 
-    /// The listed model this draft names, whose efforts it chooses among.
-    fn listed<'a>(&self, models: &'a Models) -> Option<&'a Model> {
-        let id = self.model.trim();
-        models
-            .get(&provider(self.provider))?
-            .iter()
-            .find(|model| model.id == id)
-    }
-
-    /// Whether the model is a typed ID: chosen as one, or saved as one the
-    /// provider does not list.
+    #[cfg(test)]
     fn custom(&self, models: &Models) -> bool {
-        self.custom_model || (!self.model.trim().is_empty() && self.listed(models).is_none())
+        self.launch.is_custom(provider(self.provider), models)
     }
 
-    /// The efforts the picker offers: the listed model's own, as the chat
-    /// composer offers them, and a saved effort it does not list, which stays
-    /// visible so that it can be reviewed and cleared.
+    #[cfg(test)]
     fn efforts(&self, models: &Models) -> Vec<String> {
-        let mut efforts = self
-            .listed(models)
-            .map(|model| model.reasoning.clone())
-            .unwrap_or_default();
-        if let Some(effort) = &self.effort
-            && !efforts.contains(effort)
-        {
-            efforts.push(effort.clone());
-        }
-        efforts
+        self.launch.efforts(provider(self.provider), models)
     }
 
     fn choose_model(&mut self, choice: ModelChoice, models: &Models) {
-        match choice {
-            ModelChoice::Default => {
-                self.model.clear();
-                self.custom_model = false;
-            }
-            ModelChoice::Listed(id) => {
-                self.model = id;
-                self.custom_model = false;
-            }
-            ModelChoice::Custom => self.custom_model = true,
-        }
-        // An effort carries over to a model that offers it, as it does in the
-        // composer. A typed model's efforts are unknown, so it keeps its own.
-        let offered = match self.listed(models) {
-            Some(model) => self
-                .effort
-                .as_ref()
-                .is_some_and(|effort| model.reasoning.contains(effort)),
-            None => self.custom(models),
-        };
-        if !offered {
-            self.effort = None;
-        }
+        self.launch.choose(choice, provider(self.provider), models);
     }
 
     /// The schedule as entered, with a timezone the database knows. The daemon
@@ -664,14 +610,7 @@ impl Draft {
     }
 
     fn definition(&self, models: &Models) -> Result<Definition, String> {
-        if let (Some(model), Some(effort)) = (self.listed(models), &self.effort)
-            && !model.reasoning.contains(effort)
-        {
-            return Err(format!(
-                "{} does not offer the {effort} reasoning effort; choose one it lists",
-                model.label
-            ));
-        }
+        self.launch.check(provider(self.provider), models)?;
         let schedule = self.schedule()?;
         let account = self
             .account
@@ -690,9 +629,9 @@ impl Draft {
                 account: Some(account.id.clone()),
                 target: target.target.clone(),
                 surface: self.surface,
-                model: optional(&self.model),
+                model: self.launch.model(),
                 permission_mode: optional(&self.permission),
-                reasoning_effort: self.effort.clone(),
+                reasoning_effort: self.launch.effort.clone(),
             },
             schedule,
             session_mode: if self.reuse {
@@ -1898,7 +1837,7 @@ impl State {
                 if let Some(draft) = &mut self.draft {
                     *match field {
                         Field::Name => &mut draft.name,
-                        Field::Model => &mut draft.model,
+                        Field::Model => &mut draft.launch.model,
                         Field::Permission => &mut draft.permission,
                         Field::Timezone => &mut draft.timezone,
                         Field::Hour => &mut draft.hour,
@@ -1931,7 +1870,7 @@ impl State {
             }
             Action::Effort(effort) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.effort = effort;
+                    draft.launch.effort = effort;
                 }
             }
             Action::Account(index) => {
@@ -3308,29 +3247,7 @@ impl Draft {
     }
 }
 
-fn form_section<'a>(
-    title: &'static str,
-    subtitle: &'static str,
-    content: Element<'a, Action>,
-) -> Element<'a, Action> {
-    widget::container(
-        widget::column::with_children(vec![
-            crate::design::heading(title).into(),
-            crate::design::caption(subtitle).into(),
-            crate::design::horizontal_rule(),
-            content,
-        ])
-        .spacing(space::M),
-    )
-    .padding(space::L)
-    .width(Length::Fill)
-    .class(crate::design::surface(
-        Some(crate::design::raised),
-        [crate::design::RADIUS_M; 4],
-        false,
-    ))
-    .into()
-}
+use crate::launch_form::section as form_section;
 
 impl Draft {
     /// The timezone is typed to search the system's zones; a match fills it.
@@ -3379,98 +3296,16 @@ impl Draft {
         crate::design::caption(text).into()
     }
 
-    /// The provider's listed models, as the composer offers them, or a typed
-    /// ID for one it does not list. Before a provider has listed any, the
-    /// model is typed.
     fn model_picker<'a>(&'a self, models: &'a Models) -> Element<'a, Action> {
-        let listed = models
-            .get(&provider(self.provider))
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        if listed.is_empty() {
-            return input(
-                "Model (blank uses provider default)",
-                &self.model,
-                Field::Model,
-            );
-        }
-        let custom = self.custom(models);
-        let labels = std::iter::once("Provider default".to_owned())
-            .chain(listed.iter().map(|model| model.label.clone()))
-            .chain(std::iter::once("Custom model ID…".to_owned()))
-            .collect::<Vec<_>>();
-        let selected = if custom {
-            labels.len() - 1
-        } else {
-            self.listed(models)
-                .and_then(|model| listed.iter().position(|entry| entry.id == model.id))
-                .map_or(0, |index| index + 1)
-        };
-        let ids = listed
-            .iter()
-            .map(|model| model.id.clone())
-            .collect::<Vec<_>>();
-        let mut column = widget::column::with_children(vec![
-            crate::design::body("Model").into(),
-            crate::ui_controls::field::select(labels, Some(selected), move |index| {
-                Action::Model(match index {
-                    0 => ModelChoice::Default,
-                    index => ids
-                        .get(index - 1)
-                        .cloned()
-                        .map_or(ModelChoice::Custom, ModelChoice::Listed),
-                })
+        self.launch
+            .model_picker(provider(self.provider), models, Action::Model, |value| {
+                Action::Field(Field::Model, value)
             })
-            .into(),
-        ])
-        .spacing(space::XS);
-        if custom {
-            column = column.push(
-                crate::ui_controls::field::text("Model ID", &self.model)
-                    .on_input(|value| Action::Field(Field::Model, value)),
-            );
-        }
-        column.into()
     }
 
-    /// The efforts the chosen model advertises. The provider default, or a
-    /// model that advertises none, runs at the provider's default effort.
     fn effort_picker<'a>(&'a self, models: &'a Models) -> Element<'a, Action> {
-        let efforts = self.efforts(models);
-        if efforts.is_empty() {
-            return widget::column::with_children(vec![
-                crate::design::body("Reasoning effort").into(),
-                crate::design::caption(if self.listed(models).is_some() {
-                    "Provider default. This model does not offer a choice."
-                } else {
-                    "Provider default. Choose a listed model to pick an effort."
-                })
-                .into(),
-            ])
-            .spacing(space::XS)
-            .into();
-        }
-        let selected = self
-            .effort
-            .as_ref()
-            .and_then(|effort| efforts.iter().position(|entry| entry == effort))
-            .map_or(0, |index| index + 1);
-        let labels = std::iter::once("Provider default".to_owned())
-            .chain(efforts.iter().cloned())
-            .collect::<Vec<_>>();
-        widget::column::with_children(vec![
-            crate::design::body("Reasoning effort").into(),
-            crate::ui_controls::field::select(labels, Some(selected), move |index| {
-                Action::Effort(
-                    index
-                        .checked_sub(1)
-                        .and_then(|index| efforts.get(index).cloned()),
-                )
-            })
-            .into(),
-        ])
-        .spacing(space::XS)
-        .into()
+        self.launch
+            .effort_picker(provider(self.provider), models, Action::Effort)
     }
 }
 
@@ -3806,16 +3641,6 @@ fn firing_state_label(firing: &Firing, calendar: &Calendar) -> String {
     }
 }
 
-/// The providers an automation can run, in the order the editor lists them:
-/// those with native chat, which every scheduled agent runs as.
-const AUTOMATION_PROVIDERS: [Provider; 5] = [
-    Provider::Claude,
-    Provider::Codex,
-    Provider::Antigravity,
-    Provider::Muse,
-    Provider::Omp,
-];
-
 fn provider(index: usize) -> Provider {
     AUTOMATION_PROVIDERS
         .get(index)
@@ -3940,6 +3765,7 @@ pub mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+    use crate::chat::Model;
 
     #[test]
     fn automation_draft_dirty_baseline_tracks_values_and_restored_edits() {
@@ -3947,7 +3773,7 @@ mod tests {
             let mut draft = Draft::new(&[], &[], existing.as_ref());
             assert!(!draft.dirty());
             draft.advanced = !draft.advanced;
-            draft.custom_model = !draft.custom_model;
+            draft.launch.custom = !draft.launch.custom;
             draft
                 .prompt
                 .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
@@ -6249,7 +6075,7 @@ mod tests {
         // Model IDs and efforts belong to the provider they were chosen for.
         state.update(Action::Provider(provider_index(Provider::Claude).unwrap()));
         let draft = state.draft.as_ref().unwrap();
-        assert!(draft.model.is_empty() && draft.effort.is_none());
+        assert!(draft.launch.model.is_empty() && draft.launch.effort.is_none());
     }
 
     #[test]
