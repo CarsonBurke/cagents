@@ -10,6 +10,23 @@ enum FileOpener {
     System,
 }
 
+/// A file an agent names in the home directory, as in `~/.config/app.toml`.
+fn home_file(relative: &str) -> Result<DocumentLink, String> {
+    // The conversation's home is on its device, which this one can't name.
+    if crate::device::is_remote() {
+        return Err(format!(
+            "Cannot open ~/{relative}: ~ is the home folder on another device. Ask for an absolute file link."
+        ));
+    }
+    let home = directories::UserDirs::new()
+        .map(|dirs| dirs.home_dir().to_owned())
+        .ok_or_else(|| format!("Cannot open ~/{relative}: no home folder is set."))?;
+    Ok(DocumentLink::Local {
+        path: home.join(relative),
+        fragment: None,
+    })
+}
+
 impl Cagents {
     /// All file links share the editor path, independently of web-link preferences.
     pub(super) fn open_document_link(
@@ -90,7 +107,9 @@ impl Cagents {
         // Chat paths use the conversation's working directory; document
         // paths use the open file's directory. Explicit file URLs work in both.
         let (target, position) = document_link::file_position(target);
-        let resolved = if document.is_none()
+        let resolved = if let Some(relative) = target.strip_prefix("~/") {
+            home_file(relative)
+        } else if document.is_none()
             && !Path::new(target).is_absolute()
             && !Url::parse(target)
                 .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
@@ -624,6 +643,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `~/` names the home folder, not a folder of that name in the
+    /// conversation's working directory.
+    #[tokio::test]
+    async fn a_home_relative_chat_file_opens_from_the_home_folder() {
+        use super::super::chat_ui::{Action, Target};
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = app();
+        let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+        app.system_url_opener =
+            cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+        drop(app.new_native_chat(
+            crate::agent::Provider::Codex,
+            Some(directory.path().to_path_buf()),
+        ));
+        let target: Target = match app.cards.get(&app.workspace.focused().unwrap()).unwrap() {
+            CardRuntime::Chat(runtime) => runtime.target,
+            _ => panic!("draft chat"),
+        };
+        app.keyboard_modifiers = cosmic::iced::keyboard::Modifiers::CTRL;
+        let click = Action::OpenDocumentFrom(
+            target,
+            Some(directory.path().join(".chat")),
+            "~/.config/app/settings.toml:3".into(),
+        );
+        let task = app.handle_chat_ui(click);
+        settle(&mut app, task).await;
+        let home = directories::UserDirs::new().unwrap().home_dir().to_owned();
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [Url::from_file_path(home.join(".config/app/settings.toml")).unwrap()]
+        );
     }
 
     #[tokio::test]
