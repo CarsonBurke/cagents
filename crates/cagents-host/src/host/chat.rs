@@ -8017,6 +8017,7 @@ pub(super) fn stop_failed_upgrade_restore(
         if !handle.is_completed() {
             return Err("The failed restart's provider teardown did not complete".into());
         }
+        super::agent_execution::flush_observations(host, id, target.instance)?;
         if handle.actor_identity().is_some() {
             // The previous agent binding still belongs to the checkpoint.
             retained_actor::finish_failed_upgrade_restart(host, handle, &session)?;
@@ -8057,9 +8058,6 @@ pub(super) fn stop_failed_upgrade_restore(
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         require_current(&state)?;
-    }
-    if let Some(target) = &target {
-        super::agent_execution::flush_observations(host, id, target.instance)?;
     }
     if let Some((_, terminal)) = &terminal {
         terminal.shutdown().map_err(|error| error.to_string())?;

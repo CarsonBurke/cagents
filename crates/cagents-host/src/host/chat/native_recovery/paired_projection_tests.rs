@@ -1367,6 +1367,51 @@ fn final_projected_field_change_refuses_without_releasing_original_provider() {
 }
 
 #[test]
+fn final_adoption_preserves_an_unflushed_inactive_attachment() {
+    if isolated("final_adoption_preserves_an_unflushed_inactive_attachment") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let source = fixture.source.clone();
+    let id = source.id;
+    let instance = uuid::Uuid::new_v4();
+    let _hook = before_publication_for_test(move |host| {
+        let handle = Handle::fixture_ended_remote();
+        assert!(!handle.owns_work());
+        let mut state = host.lock().unwrap();
+        assert!(
+            state
+                .chats
+                .insert(
+                    id,
+                    Record {
+                        execution_instance: instance,
+                        console_recipe: None,
+                        paired_terminal: None,
+                        session: source,
+                        handle,
+                        source_process: None,
+                        subscribers: BTreeMap::new(),
+                        observations: BTreeMap::new(),
+                        completion_observed: false,
+                        returning_terminal: false,
+                    }
+                )
+                .is_none()
+        );
+    });
+
+    let refusal = restore(&fixture.host, 0, &fixture.source).unwrap_err();
+    assert_eq!(
+        refusal,
+        "Native adoption changed before attachment publication"
+    );
+    let preserved = fixture.host.lock().unwrap().chats.remove(&id).unwrap();
+    assert_eq!(preserved.execution_instance, instance);
+    fixture.assert_unpublished_and_preserved();
+}
+
+#[test]
 fn final_equal_projection_worker_replacement_refuses_without_releasing_provider() {
     if isolated("final_equal_projection_worker_replacement_refuses_without_releasing_provider") {
         return;

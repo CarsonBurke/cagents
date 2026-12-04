@@ -517,11 +517,10 @@ fn close_retained_inner(
             return Err("The exact hosted attachment changed during native cleanup; replacement was preserved".into());
         }
         if let Some(actor) = actor {
-            if state
-                .chats
-                .get(&source.id)
-                .is_some_and(|record| !actor.matches(record))
-            {
+            if state.chats.get(&source.id).is_some_and(|record| {
+                record.execution_instance != actor.instance
+                    || !record.handle.same_actor(&actor.handle)
+            }) {
                 return Err(
                     "The native actor was replaced during cleanup; its replacement was retained"
                         .into(),

@@ -382,7 +382,7 @@ fn restore_with_policy_for_start(
         super::super::agent_execution::flush_observations(host, source.id, instance)
             .map_err(retryable_unavailable)?;
     }
-    let result = restore_reserved(host, client, source, &proof).map_err(setup_error);
+    let result = restore_reserved(host, client, source, &proof, predecessor).map_err(setup_error);
     drop(admission);
     result
 }
@@ -392,6 +392,7 @@ fn restore_reserved(
     client: ClientId,
     source: &Session,
     proof: &HostSessionProof,
+    predecessor: Option<uuid::Uuid>,
 ) -> Result<ServerResponse, SetupError> {
     let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
     let record = registry::recovery_candidate(
@@ -460,6 +461,7 @@ fn restore_reserved(
         &record,
         &recovery,
         execution_registry.as_ref(),
+        predecessor,
     );
     let failure_sources = result.as_ref().err().map(|_| {
         // A failure should remain visible to panes that hold any exact issued
@@ -549,6 +551,7 @@ fn restore_authenticated(
     record: &registry::Record,
     recovery: &chat::native_holder::Recovery,
     execution_registry: Option<&super::super::agent_execution::SharedRegistry>,
+    predecessor: Option<uuid::Uuid>,
 ) -> Result<ServerResponse, SetupError> {
     let mut retained: Vec<_> = recovery
         .previous_sources
@@ -763,13 +766,12 @@ fn restore_authenticated(
         record.session.terminal.as_deref(),
         record.paired_terminal.as_ref(),
     );
+    let current = state.chats.get(&id);
     if state.shutting_down
         || require_unreserved_terminals(&state, &record.session).is_err()
         || state.proof() != proof
-        || state
-            .chats
-            .get(&id)
-            .is_some_and(|current| current.handle.owns_work())
+        || current.map(|current| current.execution_instance) != predecessor
+        || current.is_some_and(|current| current.handle.owns_work())
         || !pair_current
     {
         drop(state);
