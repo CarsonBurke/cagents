@@ -890,6 +890,9 @@ thread_local! {
     /// Whether the last press a [`notes_input`] surface saw was the
     /// pointer's or a finger's rather than a key's.
     static POINTER_PRESSED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The control the next Tab or Shift+Tab continues from while nothing
+    /// holds keyboard focus: see [`continue_tab_from`].
+    static TAB_START: RefCell<Option<Id>> = const { RefCell::new(None) };
 }
 
 /// `content`, noting whether the reader's last press there was a key or the
@@ -897,6 +900,11 @@ thread_local! {
 /// The application notes every press in its window, and a popover's
 /// surface, which may be drawn apart from it, the press that closes it, so
 /// that only a reader on the keyboard is handed back to its opener.
+///
+/// While nothing in `content` holds keyboard focus, Tab and Shift+Tab also
+/// continue from the control [`continue_tab_from`] names, if it is here,
+/// and that key goes no further. Wrapping the window's whole view, it
+/// counts the stops the window's own traversal would.
 pub fn notes_input<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -913,6 +921,128 @@ pub fn notes_input<'a, Message: 'a>(
 /// or a finger's, rather than a key's.
 pub fn pointer_pressed_last() -> bool {
     POINTER_PRESSED_LAST.get()
+}
+
+/// Lets the next Tab or Shift+Tab that finds nothing focused move on from
+/// `control` as if it held focus, without focusing it: as a browser keeps
+/// the place a click left, so a control the pointer used draws no ring.
+/// A popover closed with the pointer leaves its opener here.
+///
+/// It serves only that next key. Any other key or press forgets it, as
+/// the window losing focus does; a modifier pressed alone, such as the
+/// Shift of Shift+Tab, does not.
+pub fn continue_tab_from(control: Id) {
+    TAB_START.set(Some(control));
+}
+
+/// Counts the stops Tab visits, as [`operation::focusable::focus_next`]
+/// does, and how many come before `start`.
+struct TabStart {
+    start: Id,
+    stops: usize,
+    focused: bool,
+    /// The stops before `start`, and whether it is one itself.
+    found: Option<(usize, bool)>,
+}
+
+impl Operation for TabStart {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        use cosmic::iced::core::id::IdEq;
+        let stop = state.is_focus_stop() || state.is_focused();
+        self.focused |= state.is_focused();
+        if self.found.is_none() && id.is_some_and(|id| IdEq::eq(&id.0, &self.start.0)) {
+            self.found = Some((self.stops, stop));
+        }
+        self.stops += usize::from(stop);
+    }
+}
+
+impl TabStart {
+    /// The stop Tab, or Shift+Tab when `backwards`, reaches from `start`,
+    /// wrapping at either end. None when `start` isn't here, there is no
+    /// stop, or a control already has focus, from which the window's own
+    /// traversal moves on.
+    fn target(&self, backwards: bool) -> Option<usize> {
+        let (before, is_stop) = self.found?;
+        if self.focused || self.stops == 0 {
+            return None;
+        }
+        Some(if backwards {
+            (before + self.stops - 1) % self.stops
+        } else {
+            (before + usize::from(is_stop)) % self.stops
+        })
+    }
+}
+
+/// Focuses the `target`th stop Tab visits.
+struct FocusStop {
+    target: usize,
+    index: usize,
+}
+
+impl Operation for FocusStop {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if !(state.is_focus_stop() || state.is_focused()) {
+            return;
+        }
+        if self.index == self.target {
+            state.focus();
+        }
+        self.index += 1;
+    }
+}
+
+/// Whether `event` presses Tab or Shift+Tab, and which.
+fn tab_step(event: &Event) -> Option<bool> {
+    use cosmic::iced::keyboard::{self, key::Named};
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Tab),
+            modifiers,
+            ..
+        }) if !(modifiers.control() || modifiers.alt() || modifiers.logo()) => {
+            Some(modifiers.shift())
+        }
+        _ => None,
+    }
+}
+
+/// A modifier pressed on its own, which [`continue_tab_from`]'s place
+/// outlasts.
+fn is_modifier_press(event: &Event) -> bool {
+    use cosmic::iced::keyboard::{self, key::Named};
+    matches!(
+        event,
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(
+                Named::Shift
+                    | Named::Control
+                    | Named::Alt
+                    | Named::AltGraph
+                    | Named::Super
+                    | Named::Meta
+                    | Named::Hyper
+            ),
+            ..
+        })
+    )
 }
 
 /// Keeps every key from the layers beneath a transient surface that the
@@ -3214,12 +3344,18 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 Event::Mouse(mouse::Event::ButtonPressed(_))
                 | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. }) => {
                     POINTER_PRESSED_LAST.set(true);
+                    TAB_START.set(None);
                 }
+                // A reader back from another window starts afresh.
+                Event::Window(window::Event::Unfocused) => TAB_START.set(None),
                 // An assistive technology's action is no pointer's either:
                 // its reader keeps their place as one on the keyboard does.
                 Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. })
                 | Event::A11y(..) => {
                     POINTER_PRESSED_LAST.set(false);
+                    if tab_step(event).is_none() && !is_modifier_press(event) {
+                        TAB_START.set(None);
+                    }
                 }
                 _ => {}
             }
@@ -3516,6 +3652,37 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         {
             shell.publish(message);
             shell.capture_event();
+            return;
+        }
+        // Only the next Tab uses the place, even one a focused control
+        // captures: that focus came after the place was left.
+        if matches!(self.kind, Kind::NotesInput)
+            && let Some(backwards) = tab_step(event)
+            && let Some(start) = TAB_START.take()
+            && !shell.is_event_captured()
+        {
+            let mut stops = TabStart {
+                start,
+                stops: 0,
+                focused: false,
+                found: None,
+            };
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut stops,
+            );
+            if let Some(target) = stops.target(backwards) {
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut FocusStop { target, index: 0 },
+                );
+                shell.request_redraw();
+                shell.capture_event();
+            }
             return;
         }
         if matches!(
@@ -4384,6 +4551,178 @@ mod tests {
                 outside
             ),
             "an assistive technology's click"
+        );
+    }
+
+    /// After a popover closed with the pointer, Tab moves on from its opener
+    /// as from focus there, without the opener being focused and ringed.
+    /// Shift+Tab goes back from it, either end wraps, and only the next
+    /// Tab uses the place: a press or any key but a modifier forgets it,
+    /// and a control already focused keeps the window's own traversal.
+    #[test]
+    fn tab_continues_from_a_pointer_closed_popovers_opener() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::advanced::widget::{Id, Operation, operation::focusable};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Length, Point, Rectangle, Size, keyboard, mouse};
+
+        /// The focused control.
+        #[derive(Default)]
+        struct Focused(Option<Id>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _: Rectangle,
+                state: &mut dyn focusable::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = id.cloned();
+                }
+            }
+        }
+
+        let ids = ["first", "opener", "last"].map(Id::new);
+        // A disabled opener is no stop of its own, yet still a place.
+        let view = |opener_enabled: bool| {
+            super::notes_input(cosmic::widget::row::with_children(
+                ids.iter()
+                    .enumerate()
+                    .map(|(index, id)| {
+                        cosmic::widget::button::custom(crate::design::caption("Control"))
+                            .id(id.clone())
+                            .width(Length::Fixed(80.0))
+                            .on_press_maybe((index != 1 || opener_enabled).then_some(()))
+                            .into()
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let press = |key: keyboard::Key, modifiers: keyboard::Modifiers| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        let tab = press(
+            keyboard::Key::Named(keyboard::key::Named::Tab),
+            keyboard::Modifiers::empty(),
+        );
+        let shift_tab = press(
+            keyboard::Key::Named(keyboard::key::Named::Tab),
+            keyboard::Modifiers::SHIFT,
+        );
+        // Each case starts from nothing focused, or from `focused`, sends
+        // `events` in order, and reports where focus is after the last.
+        let mut in_view = |opener_enabled: bool, focused: Option<&Id>, events: &[Event]| {
+            let mut ui = UserInterface::build(
+                view(opener_enabled),
+                Size::new(600.0, 100.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            if let Some(focused) = focused {
+                ui.operate(&renderer, &mut focusable::focus::<()>(focused.clone()));
+            }
+            for event in events {
+                let _ = ui.update(
+                    std::slice::from_ref(event),
+                    mouse::Cursor::Available(Point::new(590.0, 90.0)),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut Vec::new(),
+                );
+            }
+            let mut found = Focused::default();
+            ui.operate(&renderer, &mut found);
+            found.0
+        };
+        let mut after = |focused: Option<&Id>, events: &[Event]| in_view(true, focused, events);
+        let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let [first, opener, last] = &ids;
+
+        // As a popover's dismissal does after the click that closed it.
+        assert_eq!(after(None, &[click.clone()]), None);
+        let _ = crate::ui_controls::return_focus::<()>(opener.clone());
+        assert!(super::pointer_pressed_last());
+        assert_eq!(after(None, &[tab.clone()]), Some(last.clone()), "Tab");
+
+        super::continue_tab_from(opener.clone());
+        assert_eq!(
+            after(None, &[shift_tab.clone()]),
+            Some(first.clone()),
+            "Shift+Tab"
+        );
+        super::continue_tab_from(last.clone());
+        assert_eq!(after(None, &[tab.clone()]), Some(first.clone()), "wraps");
+        super::continue_tab_from(first.clone());
+        assert_eq!(
+            after(None, &[shift_tab.clone()]),
+            Some(last.clone()),
+            "wraps back"
+        );
+
+        super::continue_tab_from(opener.clone());
+        let shift = press(
+            keyboard::Key::Named(keyboard::key::Named::Shift),
+            keyboard::Modifiers::SHIFT,
+        );
+        assert_eq!(
+            after(None, &[shift, tab.clone()]),
+            Some(last.clone()),
+            "a modifier alone keeps the place"
+        );
+        assert_eq!(after(None, &[tab.clone()]), None, "the place served once");
+
+        super::continue_tab_from(opener.clone());
+        assert_eq!(
+            after(None, &[click, tab.clone()]),
+            None,
+            "a later click forgets it"
+        );
+        super::continue_tab_from(opener.clone());
+        let escape = press(
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::empty(),
+        );
+        assert_eq!(after(None, &[escape, tab.clone()]), None, "so does a key");
+
+        super::continue_tab_from(opener.clone());
+        assert_eq!(
+            after(Some(first), &[tab.clone()]),
+            Some(first.clone()),
+            "a focused control moves on by the window's own traversal"
+        );
+        assert_eq!(after(None, &[tab.clone()]), None, "which used up the place");
+
+        super::continue_tab_from(opener.clone());
+        let unfocused = Event::Window(cosmic::iced::window::Event::Unfocused);
+        assert_eq!(
+            after(None, &[unfocused, tab.clone()]),
+            None,
+            "leaving the window forgets it"
+        );
+        super::continue_tab_from(Id::new("closed with its pane"));
+        assert_eq!(after(None, &[tab.clone()]), None, "a place no longer here");
+
+        super::continue_tab_from(opener.clone());
+        assert_eq!(in_view(false, None, &[tab]), Some(last.clone()), "disabled");
+        super::continue_tab_from(opener.clone());
+        assert_eq!(
+            in_view(false, None, &[shift_tab]),
+            Some(first.clone()),
+            "disabled, backwards"
         );
     }
 
