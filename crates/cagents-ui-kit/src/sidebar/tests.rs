@@ -7867,6 +7867,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     mode,
                     data_state: data_state.clone(),
                     projects: projects.into(),
+                    unavailable_projects: Revisioned::default(),
                     source_control: None,
                     external_editors: Vec::new(),
                     file_management: false,
@@ -11718,6 +11719,33 @@ fn an_unreadable_project_keeps_its_row_and_offers_only_a_reload() {
                 == "Couldn’t read project Cagents: fatal: not a git repository. Try again"),
             "compact {compact}: no accessible name reports the failure: {names:?}"
         );
+    }
+}
+
+#[test]
+fn an_unavailable_shared_project_explains_the_failure_in_both_sidebar_modes() {
+    let renderer = headless_renderer();
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, Vec::new());
+    let state = SidebarState::default();
+    let cache = NavigationCache::default();
+    let empty = cache.generation(&model, &state);
+    model.unavailable_projects.push(UnavailableProject {
+        name: "Shared tools".into(),
+        repository: "/mnt/tools".into(),
+        reason: "Checkout not found at /mnt/tools".into(),
+    });
+    assert_ne!(cache.generation(&model, &state), empty);
+    for compact in [false, true] {
+        let names = accessible_names(&renderer, body(&model, &state, compact, false));
+        assert!(names.iter().any(|name| name == "Shared tools is unavailable. Checkout not found at /mnt/tools"));
+        assert!(frame_enter_presses(&renderer, body(&model, &state, compact, false)).is_empty());
+        let searching = SidebarState {
+            controls_expanded: true,
+            query: "unrelated".into(),
+            ..SidebarState::default()
+        };
+        let names = accessible_names(&renderer, body(&model, &searching, compact, false));
+        assert!(!names.iter().any(|name| name.contains("Shared tools")));
     }
 }
 
