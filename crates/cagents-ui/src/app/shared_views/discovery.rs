@@ -455,8 +455,10 @@ impl Cagents {
             None,
             ScopeDiscovery {
                 scopes,
-                worktree_cards,
-                channeled,
+                cards: ScopeCards {
+                    worktree_cards,
+                    channeled,
+                },
             },
             true,
             phase,
@@ -798,7 +800,7 @@ impl Cagents {
                 expected.entry(scope).or_default().1 = true;
             }
         }
-        for (_, path) in &rediscovered.worktree_cards {
+        for (_, path) in &rediscovered.cards.worktree_cards {
             if let Some(scope) = topology.worktree_scope(path) {
                 expected.entry(scope).or_default().2 = true;
             }
@@ -2089,7 +2091,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_admission_and_publication_share_worktree_discovery() {
+    fn startup_admission_compares_historical_views_without_discovery() {
         let (mut app, channels, _directory) = large_workspace(&SMALL);
         assert_eq!(app.durable.active_channel, Some(channels[0]));
         let active = Scope::Channel(channels[0]);
@@ -2115,11 +2117,11 @@ mod tests {
         app.admit_existing_views_with_topology(None, Some(&kept.scope_topology()));
         assert!(app.shared_views.initialized.contains(&historical));
         assert!(app.shared_views.initialized.len() > settlement::JOURNAL_LIMIT);
+        assert_eq!(app.shared_views.scope_discovery_count.get(), 0);
 
         let projected = app.kept_local_views();
         assert!(!projected.scopes.contains(&historical));
         assert_eq!(app.shared_views.scope_discovery_count.get(), 1);
-        assert_eq!(app.shared_views.discovery.reused, 1);
     }
 
     /// The save a channel click defers reuses what the last save discovered,
