@@ -9098,7 +9098,7 @@ fn a_draft_completes_a_skill_and_queues_it_without_starting_early() {
     )));
     write(&mut app, card, "/rev");
     let runtime = chat_runtime(&app, card);
-    let (_, rows) = runtime
+    let (token, rows) = runtime
         .completion()
         .expect("skills are offered before startup");
     assert_eq!(rows.len(), 1);
@@ -9106,11 +9106,14 @@ fn a_draft_completes_a_skill_and_queues_it_without_starting_early() {
     assert!(runtime.handle().is_none());
     assert!(!app.chat_start_pending(card));
     assert_eq!(rows[0].insertion, "$review");
-    assert!(
-        app.chat_runtime_mut(target)
-            .unwrap()
-            .complete("$review", false)
-    );
+    let choice = completion::Choice {
+        source: Arc::new(completion::Source {
+            revision: runtime.revision,
+            token,
+        }),
+        insertion: rows[0].insertion.to_string(),
+    };
+    drop(app.update(Message::ChatUi(Action::Complete(target, choice, None))));
     write(&mut app, card, "this change");
     assert_eq!(
         chat_runtime(&app, card).composer.text().trim(),

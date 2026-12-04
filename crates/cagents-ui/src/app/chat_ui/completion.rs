@@ -1,10 +1,13 @@
 //! Which commands the application offers alongside the provider's own.
 
-use crate::chat::Snapshot;
+use crate::{chat::Snapshot, editor_history::TextChange};
 use cagents_ui_composer::completion;
+use cosmic::widget::text_editor::Position;
+use std::sync::Arc;
 
 use super::{
-    COMPACT_COMMAND, PERMISSIONS_COMMAND, RESUME_COMMAND, permissions_available, side_question,
+    COMPACT_COMMAND, PERMISSIONS_COMMAND, RESUME_COMMAND, Runtime, permissions_available,
+    side_question,
 };
 
 #[cfg(test)]
@@ -13,6 +16,112 @@ pub(super) use cagents_ui_composer::completion::{
     COMMAND_SIGIL, Candidate, Kind, State, Token, apply, file_candidates, file_matches,
     from_leading_skill, invocations, unloaded,
 };
+
+/// The draft revision and replacement range that produced a list of rows.
+#[derive(Debug)]
+pub struct Source {
+    pub(super) revision: u64,
+    pub(super) token: Token,
+}
+
+#[derive(Clone, Debug)]
+pub struct Choice {
+    pub(super) source: Arc<Source>,
+    pub(super) insertion: String,
+}
+
+pub(super) enum ChoiceResult {
+    Applied,
+    AlreadySpelled,
+    Stale,
+}
+
+/// A run of consecutive, single-character insertions witnessed by the editor.
+/// This lets a pending Enter recognize its word being finished in place.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Typing {
+    since: u64,
+    revision: u64,
+    end: Position,
+}
+
+impl Typing {
+    pub(super) fn extend(
+        previous: Option<Self>,
+        before: u64,
+        revision: u64,
+        change: &TextChange,
+    ) -> Option<Self> {
+        if revision != before.wrapping_add(1)
+            || !change.removed.is_empty()
+            || !change.inserted_breaks.is_empty()
+            || change.inserted.chars().count() != 1
+        {
+            return None;
+        }
+        let since = previous
+            .filter(|run| run.revision == before && run.end == change.start)
+            .map_or(before, |run| run.since);
+        Some(Self {
+            since,
+            revision,
+            end: change.inserted_end(),
+        })
+    }
+
+    fn finishes(self, source: &Source, token: &Token, revision: u64) -> bool {
+        let typed = revision.wrapping_sub(source.revision);
+        self.revision == revision
+            && typed <= revision.wrapping_sub(self.since)
+            && source.token.tail.is_empty()
+            && self.end == (Position { line: token.line, column: token.end })
+            // Each intervening revision inserted exactly one character in
+            // the same run. All of them must be the suffix just spelled.
+            && token.query.strip_prefix(&source.token.query).is_some_and(|suffix| {
+                suffix.chars().count() as u64 == typed
+            })
+    }
+}
+
+impl Runtime {
+    pub(super) fn complete(&mut self, choice: &Choice, by_enter: bool) -> ChoiceResult {
+        let source = &choice.source;
+        let Some((token, rows)) = self.completion() else {
+            return ChoiceResult::Stale;
+        };
+        if (token.line, token.start, token.sigil)
+            != (source.token.line, source.token.start, source.token.sigil)
+        {
+            return ChoiceResult::Stale;
+        }
+        let Some(row) = rows.iter().find(|row| row.insertion == choice.insertion) else {
+            return ChoiceResult::Stale;
+        };
+        let same_revision = source.revision == self.revision;
+        if same_revision
+            && token == source.token
+            && (!by_enter
+                || self
+                    .completion
+                    .enter_chooses(&token, row, &self.snapshot.skills))
+        {
+            self.apply_completion(&token, &choice.insertion);
+            ChoiceResult::Applied
+        } else if by_enter
+            && (if same_revision {
+                token.end == source.token.end
+            } else {
+                self.completion_typing
+                    .is_some_and(|typing| typing.finishes(source, &token, self.revision))
+            })
+            && token.spells(row, &self.snapshot.skills)
+        {
+            ChoiceResult::AlreadySpelled
+        } else {
+            ChoiceResult::Stale
+        }
+    }
+}
 
 pub(super) fn sigils(snapshot: &Snapshot) -> Vec<char> {
     completion::sigils(&snapshot.skills)

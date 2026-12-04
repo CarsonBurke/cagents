@@ -1277,18 +1277,18 @@ fn unloaded_hint(unloaded: &[&str], reach: chat::SkillReach) -> Option<String> {
     ))
 }
 
-/// The completion list as the keyboard sees it: the highlighted row's text,
+/// The completion list as the keyboard sees it: the highlighted choice,
 /// and whether Enter chooses it.
 #[derive(Debug, Clone)]
 struct OpenList {
-    insertion: String,
+    choice: completion::Choice,
     enter_chooses: bool,
 }
 
 /// What `press` does while the completion list is open, or `None` when it
 /// goes on to sending, history and the editor. `send` is what the same press
 /// would send the message with; Enter does that, or breaks the line, if the
-/// row it chose is gone by the time it lands.
+/// original word is fully spelled by the time it lands.
 fn completion_action(
     target: Target,
     press: &text_editor::KeyPress,
@@ -1297,13 +1297,13 @@ fn completion_action(
 ) -> Option<Action> {
     Some(match completion_key(press)? {
         CompletionKey::Move(down) => Action::CompletionMove(target, down),
-        CompletionKey::Choose => Action::Complete(target, open.insertion.clone(), None),
+        CompletionKey::Choose => Action::Complete(target, open.choice.clone(), None),
         CompletionKey::Confirm if open.enter_chooses => {
             let otherwise = send.unwrap_or(Action::Composer(
                 target,
                 text_editor::Action::Edit(text_editor::Edit::Enter),
             ));
-            Action::Complete(target, open.insertion.clone(), Some(Box::new(otherwise)))
+            Action::Complete(target, open.choice.clone(), Some(Box::new(otherwise)))
         }
         CompletionKey::Confirm => return None,
         CompletionKey::Dismiss => Action::CompletionDismiss(target),
@@ -4886,21 +4886,36 @@ impl Runtime {
         // is changing hands, leaves the keys to the editor.
         let mut open = None;
         if let Some((token, rows)) = self.completion() {
+            let source = (!transitioning).then(|| {
+                Arc::new(completion::Source {
+                    revision: self.revision,
+                    token,
+                })
+            });
             let highlighted = self.completion.highlighted.min(rows.len() - 1);
             let row = &rows[highlighted];
-            open = (!transitioning).then(|| OpenList {
-                insertion: row.insertion.to_string(),
-                enter_chooses: self
-                    .completion
-                    .enter_chooses(&token, row, &self.snapshot.skills),
+            let choice = |source: &Arc<completion::Source>, row: &completion::Candidate<'_>| {
+                completion::Choice {
+                    source: Arc::clone(source),
+                    insertion: row.insertion.to_string(),
+                }
+            };
+            open = source.as_ref().map(|source| OpenList {
+                choice: choice(source, row),
+                enter_chooses: self.completion.enter_chooses(
+                    &source.token,
+                    row,
+                    &self.snapshot.skills,
+                ),
             });
             let (_, viewport, _) = completion_extent(rows.len());
             let rows = rows
                 .into_iter()
                 .enumerate()
                 .map(|(index, row)| {
-                    let message = (!transitioning)
-                        .then(|| action(Action::Complete(target, row.insertion.to_string(), None)));
+                    let message = source
+                        .as_ref()
+                        .map(|source| action(Action::Complete(target, choice(source, &row), None)));
                     completion_row(row, index == highlighted, message)
                 })
                 .collect::<Vec<_>>();
