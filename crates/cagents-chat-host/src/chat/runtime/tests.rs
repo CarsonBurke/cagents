@@ -6710,6 +6710,96 @@ fn json_line_batches_preserve_order_across_blank_lines_and_the_poll_budget() {
 }
 
 #[test]
+fn json_line_outcome_expires_only_after_buffered_frames_are_drained() {
+    use crate::notifications::Kind;
+
+    struct StopFixture(Option<Instant>);
+    impl StopFixture {
+        fn finish(&mut self, outcome: Kind) -> Option<Step> {
+            self.0.take()?;
+            Some(Step {
+                events: vec![Event::TurnFinished { key: None, outcome }],
+                ..Step::default()
+            })
+        }
+    }
+    impl Adapter for StopFixture {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true), Event::TurnStarted],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("fixture accepts only provider frames".into())
+        }
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            match frame.as_str() {
+                // The deadline is already due when the actor reaches the
+                // end of the first parse pass. No wall-clock wait is needed.
+                Some("settled") => self.0 = Some(Instant::now()),
+                Some("ack") => return Ok(self.finish(Kind::Cancelled).unwrap_or_default()),
+                _ => {}
+            }
+            Ok(Step::default())
+        }
+        fn outcome_deadline(&self) -> Option<Instant> {
+            self.0
+        }
+        fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
+            self.0.filter(|deadline| *deadline <= now)?;
+            self.finish(Kind::Failed)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    for (last_frame, expected) in [("\"ack\"", Kind::Cancelled), ("{}", Kind::Failed)] {
+        let output = format!(
+            "\"settled\"\n{}{last_frame}\n",
+            "{}\n".repeat(FRAMES_PER_POLL - 1)
+        );
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            // Put the entire batch in the pipe in a single small write.
+            program: "/usr/bin/python3".into(),
+            arguments: vec![
+                "-c".into(),
+                "import os, sys; os.write(1, sys.argv[1].encode())".into(),
+                output,
+            ],
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+        };
+        let mut adapter = StopFixture(None);
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let (send, receive) = crossbeam_channel::unbounded();
+        let handle = LocalHandle::start(
+            spec,
+            Box::new(adapter),
+            initial,
+            store,
+            None,
+            move |update| {
+                if let Update::AttentionContext { evidence, .. } = update {
+                    let _ = send.send(evidence.kind);
+                }
+            },
+        )
+        .unwrap();
+        let snapshot = until(&handle, |snapshot| snapshot.exited);
+        handle.close().unwrap();
+        assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+        assert_eq!(receive.try_iter().collect::<Vec<_>>(), vec![expected]);
+    }
+}
+
+#[test]
 fn json_line_noise_resets_its_failure_streak_after_each_valid_frame() {
     let mut output = String::new();
     for text in ["hello", " world"] {
