@@ -1436,7 +1436,7 @@ impl LocalHandle {
                     let _ = reply.send(outcome);
                 }
                 // A provider can exit before the normal retry deadline.
-                actor.retry_receipts_now();
+                actor.finish_receipt_retries();
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
                 });
@@ -3784,14 +3784,25 @@ fn recognize_event(messages: Option<&MailboxRecognizer>, event: &mut Event) -> V
     }
 }
 
-#[derive(Default)]
 struct ReceiptRetries {
     pending: HashSet<String>,
     at: Option<Instant>,
+    delay: Duration,
+}
+
+impl Default for ReceiptRetries {
+    fn default() -> Self {
+        Self {
+            pending: HashSet::new(),
+            at: None,
+            delay: Self::INTERVAL,
+        }
+    }
 }
 
 impl ReceiptRetries {
     const INTERVAL: Duration = Duration::from_secs(1);
+    const MAX_INTERVAL: Duration = Duration::from_secs(32);
 
     fn defer(&mut self, ids: impl IntoIterator<Item = String>) {
         self.pending.extend(ids);
@@ -3799,6 +3810,15 @@ impl ReceiptRetries {
             self.at
                 .get_or_insert_with(|| Instant::now() + Self::INTERVAL);
         }
+    }
+
+    fn reschedule(&mut self, now: Instant, stalled: bool) {
+        self.delay = if stalled && !self.pending.is_empty() {
+            (self.delay * 2).min(Self::MAX_INTERVAL)
+        } else {
+            Self::INTERVAL
+        };
+        self.at = (!self.pending.is_empty()).then(|| now + self.delay);
     }
 }
 
@@ -3821,24 +3841,36 @@ impl Actor {
             .at
             .is_some_and(|at| Instant::now() >= at)
         {
-            self.retry_receipts_now();
+            let stalled = !self.retry_receipt_batch();
+            self.receipt_retries.reschedule(Instant::now(), stalled);
         }
     }
 
-    fn retry_receipts_now(&mut self) {
-        if self.receipt_retries.pending.is_empty() {
-            return;
+    fn finish_receipt_retries(&mut self) {
+        // Try each pending batch while the cache and receipts are readable.
+        // A locked database must cost at most one wait during shutdown.
+        while !self.receipt_retries.pending.is_empty() {
+            if !self.retry_receipt_batch() {
+                break;
+            }
         }
-        self.receipt_retries.at = None;
-        if let Err(error) = self.retry_receipts_inner() {
-            tracing::debug!(%error, "could not update courier prompts in the transcript cache");
-        }
-        self.receipt_retries.defer(std::iter::empty());
     }
 
-    fn retry_receipts_inner(&mut self) -> Result<(), String> {
+    /// Whether the batch finished without a read or write failure.
+    fn retry_receipt_batch(&mut self) -> bool {
+        match self.retry_receipts_inner() {
+            Ok(complete) => complete,
+            Err(error) => {
+                tracing::debug!(%error, "could not update courier prompts in the transcript cache");
+                false
+            }
+        }
+    }
+
+    fn retry_receipts_inner(&mut self) -> Result<bool, String> {
         let Some(messages) = &self.messages else {
-            return Ok(());
+            self.receipt_retries.pending.clear();
+            return Ok(true);
         };
         let reader = self
             .store
@@ -3857,8 +3889,7 @@ impl Actor {
             .into_iter()
             .filter(|item| matches!(item.content, ItemContent::Delivery { .. }))
             .try_for_each(|item| {
-                store.replace_recognized_receipt(item)?;
-                changed = true;
+                changed |= store.replace_recognized_receipt(item)?;
                 Ok::<_, String>(())
             });
         if changed {
@@ -3873,8 +3904,9 @@ impl Actor {
         for id in checked {
             self.receipt_retries.pending.remove(&id);
         }
-        self.receipt_retries.defer(retry);
-        Ok(())
+        let complete = retry.is_empty();
+        self.receipt_retries.pending.extend(retry);
+        Ok(complete)
     }
 
     fn metadata_poll(&self, timeout: i32) -> ([libc::pollfd; 2], i32) {
@@ -5429,13 +5461,41 @@ impl Actor {
             self.settle_compaction(outcome);
         }
         let suppress_current_notification = step.suppress_current_notification;
-        if !suppress_current_notification && let Some(preview) = &step.notification_preview {
-            let mut preview = preview.clone();
+        if !suppress_current_notification && let Some(mut preview) = step.notification_preview {
             preview.open_frames(|item| {
-                if !crate::chat::recognize_internal_prompt(item)
-                    && let Some(messages) = &self.messages
-                {
-                    messages.recognize(item);
+                if crate::chat::recognize_internal_prompt(item) || self.messages.is_none() {
+                    return;
+                }
+                // Codex can transfer a preview from a frame already committed
+                // to the transcript. Use its classification, including a
+                // completed retry, without reading the receipt database again.
+                let live = step.events.iter().find_map(|event| match event {
+                    Event::Item(live) if live.id == item.id && live.role == item.role => Some(live),
+                    _ => None,
+                });
+                let delivery = match live.map(|live| &live.content) {
+                    Some(ItemContent::Delivery {
+                        kind,
+                        from,
+                        sender,
+                        summary,
+                        ..
+                    }) => Some(ItemContent::Delivery {
+                        kind: *kind,
+                        from: from.clone(),
+                        sender: sender.clone(),
+                        summary: summary.clone(),
+                        body: String::new(),
+                    }),
+                    Some(_) => None,
+                    None => self
+                        .store
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .recognized_receipt_content(&item.id),
+                };
+                if let Some(delivery) = delivery {
+                    item.content = delivery;
                 }
             });
             self.state

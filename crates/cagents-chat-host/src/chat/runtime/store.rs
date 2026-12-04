@@ -796,15 +796,16 @@ impl Store {
         } else {
             ItemOrigin::Live
         };
-        self.put_at(item, origin, None)
+        self.put_at(item, origin, None).map(|(warning, _)| warning)
     }
     fn put_at(
         &mut self,
         item: Item,
         origin: ItemOrigin,
         assigned: Option<i64>,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<(Option<String>, bool), StoreError> {
         let (warning, written) = self.write_item_at(item, origin, assigned)?;
+        let changed = written.is_some();
         if let Some(write) = written {
             self.account_item_write(&write);
             if let Some(error) = write.index_error {
@@ -819,7 +820,7 @@ impl Store {
                 observe();
             }
         }
-        Ok(warning)
+        Ok((warning, changed))
     }
 
     /// Writes the row, body and indexes. The caller publishes the resident
@@ -1321,7 +1322,7 @@ impl Store {
                         let ordinals =
                             self.history_ordinals(Some(&item.id), after.as_deref(), run.len())?;
                         for (item, ordinal) in run.drain(..).zip(ordinals) {
-                            if let Some(warning) = self.put_at(item, origin, Some(ordinal))? {
+                            if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
                                 warnings.push(warning);
                             }
                         }
@@ -1330,7 +1331,7 @@ impl Store {
                 }
                 // Keep the existing ordinal even when the recovered tail
                 // settles a tool or replay classifies a fallback row.
-                if let Some(warning) = self.put_at(item, origin, Some(ordinal))? {
+                if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
                     warnings.push(warning);
                 }
             } else {
@@ -1348,7 +1349,7 @@ impl Store {
                 self.history_ordinals(None, after.as_deref(), run.len())?
             };
             for (item, ordinal) in run.into_iter().zip(ordinals) {
-                if let Some(warning) = self.put_at(item, origin, Some(ordinal))? {
+                if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
                     warnings.push(warning);
                 }
             }
@@ -1500,10 +1501,26 @@ impl Store {
     /// Rewrite only rows still present after a receipt retry, preserving their
     /// position and timestamps. Publish the replacement through the normal
     /// transcript and copy-source invalidation paths.
-    pub(super) fn replace_recognized_receipt(&mut self, item: Item) -> Result<(), String> {
-        self.put_at(item, ItemOrigin::RecognizedReceipt, None)?;
-        self.trim_wal();
-        Ok(())
+    pub(super) fn replace_recognized_receipt(&mut self, item: Item) -> Result<bool, String> {
+        let (_, changed) = self.put_at(item, ItemOrigin::RecognizedReceipt, None)?;
+        if changed {
+            self.trim_wal();
+        }
+        Ok(changed)
+    }
+
+    /// Notification labels only need the sender and summary from the cached row.
+    pub(super) fn recognized_receipt_content(&self, id: &str) -> Option<ItemContent> {
+        let item = self
+            .db
+            .query_row("SELECT metadata FROM items WHERE id=?1", [id], |row| {
+                let bytes = row.get_ref(0)?.as_blob()?;
+                Ok(postcard::from_bytes::<Item>(bytes).ok())
+            })
+            .ok()
+            .flatten()?;
+        (item.role == Role::User && matches!(item.content, ItemContent::Delivery { .. }))
+            .then_some(item.content)
     }
 
     /// Returns the events the store does not own, plus any non-fatal warning raised
