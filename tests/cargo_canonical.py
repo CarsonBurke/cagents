@@ -85,7 +85,8 @@ class CanonicalPaths(unittest.TestCase):
         with patch.object(canonical.subprocess, "run", side_effect=AssertionError("unexpected clone")):
             self.assertIsNone(canonical.seed(receiver, added, "lane"))
         changed = canonical.manifest(receiver / "src", {b"Cargo.toml": "new", b"lib.rs": "old"})
-        self.assertFalse(canonical.restamp(receiver / "src", changed, old, preserve_equal=True))
+        with patch.object(canonical.subprocess, "run", side_effect=AssertionError("unexpected clone")):
+            self.assertIsNone(canonical.seed(receiver, changed, "lane"))
 
     def test_noncanonical_target_is_invisible_to_the_seed(self):
         slot = self.slot(0, "unchanged")

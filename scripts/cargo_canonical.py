@@ -196,8 +196,8 @@ def publish(slot, sources, lane, previous):
             Path(entry.name).unlink(missing_ok=True)
 
 
-def restamp(source, mine, original, *, preserve_equal):
-    """Match the donor's mtimes for equal bytes and invalidate changed sources."""
+def compatible(mine, original):
+    """A transplant can use Cargo's mtime checks only for the same input set."""
     if mine.keys() != original.keys():
         return False
     for name, (digest, _) in mine.items():
@@ -209,6 +209,13 @@ def restamp(source, mine, original, *, preserve_equal):
                 "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", "build.rs",
         } or ".cargo" in path.parts):
             return False
+    return True
+
+
+def restamp(source, mine, original, *, preserve_equal):
+    """Match the donor's mtimes for equal bytes and invalidate changed sources."""
+    if not compatible(mine, original):
+        return False
     for name, (digest, modified) in mine.items():
         previous, donor_time = original[name]
         path = source / name
@@ -235,9 +242,17 @@ def seed(slot, sources, lane, *, replace=False, copy=None):
         settings = configuration(slot)
     except OSError:
         return None
-    for donor in sorted(slot.parent.glob("slot-*")):
-        if donor == slot or donor.is_symlink() or not (donor / BASELINE).is_file():
+    donors = []
+    for donor in slot.parent.glob("slot-*"):
+        if donor == slot or donor.is_symlink():
             continue
+        try:
+            receipt = (donor / BASELINE).lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(receipt.st_mode):
+            donors.append((receipt.st_mtime_ns, donor))
+    for _, donor in sorted(donors, reverse=True):
         with idle_slot(donor) as acquired:
             if not acquired:
                 continue
@@ -247,7 +262,7 @@ def seed(slot, sources, lane, *, replace=False, copy=None):
                 # Never import a target without the complete source membership
                 # it compiled against. Cargo may miss a newly added module.
                 if (receipt.get("layout") != LAYOUT or receipt.get("settings") != settings
-                        or lane not in receipt.get("lanes", ()) or previous.keys() != sources.keys()
+                        or lane not in receipt.get("lanes", ()) or not compatible(sources, previous)
                         or not 0 < receipt.get("finished_ns", 0) < time.time_ns()
                         or not (donor / TARGET).is_dir() or (donor / TARGET).is_symlink()):
                     continue
