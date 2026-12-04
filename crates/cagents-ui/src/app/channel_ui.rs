@@ -4919,7 +4919,7 @@ pub(in crate::app) mod tests {
     fn channel_deletion_times_out_a_start_and_can_retry_after_it_settles() {
         let (mut app, doomed, card) = channel_with_starting_terminal();
         drop(app.delete_channel(doomed));
-        let deadline = app.channel_ui.deleting[&doomed];
+        let deadline = app.channel_ui.deleting[&doomed].deadline;
         drop(app.poll_channel_deletion(doomed, deadline, deadline - Duration::from_millis(1)));
         assert!(app.channel_ui.is_deleting(doomed));
         assert!(!app.channel_ui.closing_sessions(doomed));
@@ -4931,7 +4931,7 @@ pub(in crate::app) mod tests {
         assert!(app.card_state(card).unwrap().existence.is_open());
 
         drop(app.handle_channel_ui(Action::RetryFailed(doomed)));
-        let retry = app.channel_ui.deleting[&doomed];
+        let retry = app.channel_ui.deleting[&doomed].deadline;
         assert!(!app.channel_ui.failed.contains_key(&doomed));
         drop(app.poll_channel_deletion(doomed, deadline, retry));
         assert!(
@@ -4955,7 +4955,7 @@ pub(in crate::app) mod tests {
             .shared = true;
         app.workspace_model.identity = uuid::Uuid::new_v4();
         drop(app.close_shared_project(Path::new("/repo"), &[]));
-        let deadline = app.channel_ui.deleting[&doomed];
+        let deadline = app.channel_ui.deleting[&doomed].deadline;
         drop(app.poll_channel_deletion(doomed, deadline, deadline));
         drop(app.reconcile_workspace_model());
         assert!(channel_exists(&app, doomed));
