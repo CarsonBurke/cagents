@@ -25,6 +25,12 @@ that arrives after its detached worker has finished.
 `same-timestamp` delivers two queued user messages in the same millisecond.
 `fixture-omp-same-timestamp` in the fixture home config includes that turn in
 the saved history.
+`/wait-for-extension`, which the command catalog lists as an extension
+command, is acknowledged as legacy OMP does, without `agentInvoked`. An
+independent extension delivery and its reply, with token usage, then finish
+and the peer reports idle, while the command's own result stays pending until
+`.config/fixture-omp-release-extension` exists in the fixture home. The peer
+then sends the matching local-only `prompt_result`.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
 new one.
 
@@ -35,6 +41,7 @@ marked fixture home. It writes nothing.
 import json
 from base64 import b64encode
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -60,6 +67,8 @@ HISTORY_CHILD = "history-worker"
 HISTORY_TASK = "Read the offline records."
 ROSTER_CHILD = "roster-worker"
 ROSTER_TASK = "Check the saved records."
+EXTENSION_COMMAND = "wait-for-extension"
+EXTENSION_RELEASE = ".config/fixture-omp-release-extension"
 
 
 def diagnostic(size):
@@ -102,8 +111,11 @@ def same_timestamp_messages(timestamp):
 
 
 class Peer:
-    def __init__(self, session, large_history, stale_roster, saved_same_timestamp):
+    def __init__(self, session, large_history, stale_roster, saved_same_timestamp, home):
         self.session = session
+        self.home = home
+        self.output = threading.RLock()
+        self.extension_thread = None
         self.large_history = large_history
         self.stale_roster = stale_roster and not large_history
         self.roster_sent = False
@@ -131,24 +143,26 @@ class Peer:
             self.history.append(message("assistant", self.clock + 1, "The queued messages were delivered."))
 
     def send(self, frame):
-        encoded = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
-        if self.large_history and frame.get("command") == "get_messages_page":
-            body = encoded.encode()
-            if len(body) + 1 > RPC_FRAME_BYTES:
-                self.chunk_id += 1
-                count = (len(body) + RPC_CHUNK_BYTES - 1) // RPC_CHUNK_BYTES
-                for index, offset in enumerate(range(0, len(body), RPC_CHUNK_BYTES)):
-                    self.send({
-                        "type": "rpc_chunk",
-                        "chunkId": f"rpc-{self.chunk_id}",
-                        "index": index,
-                        "count": count,
-                        "byteLength": len(body),
-                        "data": b64encode(body[offset:offset + RPC_CHUNK_BYTES]).decode(),
-                    })
-                return
-        sys.stdout.write(encoded + "\n")
-        sys.stdout.flush()
+        with self.output:
+            # A late receipt must wait until an entire chunk sequence is sent.
+            encoded = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+            if self.large_history and frame.get("command") == "get_messages_page":
+                body = encoded.encode()
+                if len(body) + 1 > RPC_FRAME_BYTES:
+                    self.chunk_id += 1
+                    count = (len(body) + RPC_CHUNK_BYTES - 1) // RPC_CHUNK_BYTES
+                    for index, offset in enumerate(range(0, len(body), RPC_CHUNK_BYTES)):
+                        self.send({
+                            "type": "rpc_chunk",
+                            "chunkId": f"rpc-{self.chunk_id}",
+                            "index": index,
+                            "count": count,
+                            "byteLength": len(body),
+                            "data": b64encode(body[offset:offset + RPC_CHUNK_BYTES]).decode(),
+                        })
+                    return
+            sys.stdout.write(encoded + "\n")
+            sys.stdout.flush()
 
     def answer(self, request, data=None, error=None):
         frame = {"type": "response", "id": request.get("id"), "command": request.get("type")}
@@ -205,6 +219,9 @@ class Peer:
             self.answer(request, error="A fixture turn is already active.")
             return
         self.yielded_prompt = False
+        if str(request.get("message", "")).strip() == f"/{EXTENSION_COMMAND}":
+            self.extension_command(request)
+            return
         self.answer(request)
         self.clock += 2
         prompt = str(request.get("message", ""))
@@ -241,6 +258,38 @@ class Peer:
             self.delay_child_history = prompt == "full-child-history"
         reply = message("assistant", self.clock, "The offline fixture has nothing more to run.")
         self.finish(user, reply, announce_retry=announce_retry)
+
+    def extension_command(self, request):
+        """Hold an extension command's result past an independent turn."""
+        if self.extension_thread is not None and self.extension_thread.is_alive():
+            self.answer(request, error="A fixture extension command is already pending.")
+            return
+        # Legacy OMP acknowledges a prompt without saying whether it reached
+        # the agent, and an extension consumes its own slash command.
+        self.answer(request)
+        self.clock += 2
+        delivery = {"role": "custom", "customType": "extension-delivery", "display": True,
+                    "timestamp": self.clock - 1,
+                    "content": "The offline extension delivered a background check."}
+        reply = message("assistant", self.clock,
+                        "The background check passed; nothing needs changing.")
+        reply["usage"] = {"input": 31, "output": 17, "cost": {"total": 0.001}}
+        self.history += [delivery, reply]
+        self.send({"type": "agent_start"})
+        for item in (delivery, reply):
+            self.send({"type": "message_start", "message": item})
+            self.send({"type": "message_end", "message": item})
+        self.send({"type": "agent_end", "isTerminal": True, "messages": [delivery, reply]})
+        self.extension_thread = threading.Thread(
+            target=self.release_extension, args=(request.get("id"),), daemon=True,
+        )
+        self.extension_thread.start()
+
+    def release_extension(self, request):
+        release = self.home / EXTENSION_RELEASE
+        while not release.exists():
+            time.sleep(0.5)
+        self.send({"type": "prompt_result", "id": request, "agentInvoked": False})
 
     def emit_reply(self, reply):
         self.history.append(reply)
@@ -392,7 +441,10 @@ class Peer:
         elif kind == "get_available_models":
             self.answer(request, {"models": [self.state()["model"]]})
         elif kind == "get_available_commands":
-            self.answer(request, {"commands": []})
+            self.answer(request, {"commands": [{
+                "name": EXTENSION_COMMAND, "source": "extension",
+                "description": "Wait for the offline extension's result",
+            }]})
         elif kind == "get_session_stats":
             self.answer(request, {"tokens": {"input": 0, "output": 0}})
         elif kind == "get_messages_page":
@@ -461,7 +513,7 @@ def main(arguments):
     config = home / ".config"
     peer = Peer(session, (config / "fixture-omp-large-history").is_file(),
                 (config / "fixture-omp-stale-roster").is_file(),
-                (config / "fixture-omp-same-timestamp").is_file())
+                (config / "fixture-omp-same-timestamp").is_file(), home)
     peer.send({"type": "ready"})
     for line in sys.stdin:
         line = line.strip()

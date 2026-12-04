@@ -5321,6 +5321,7 @@ impl Actor {
             suppress_current_notification: false,
             detached_turn_content: None,
             execution_without_usage: None,
+            execution_capture: None,
         } = step
         else {
             return Err("Unexpected provider effects in an ACP queued turn".into());
@@ -5552,6 +5553,15 @@ impl Actor {
                 .notification_preview = Arc::new(preview);
         }
         self.stage_writes(step.writes)?;
+        use super::protocol::ExecutionCapture;
+        let provisional = matches!(step.execution_capture, Some(ExecutionCapture::Provisional));
+        match step.execution_capture {
+            Some(ExecutionCapture::Confirm(run)) => self.execution.set_provisional(run, false)?,
+            Some(ExecutionCapture::Discard { run, diagnostic }) => {
+                self.execution.discard_capture(run, diagnostic)?;
+            }
+            Some(ExecutionCapture::Provisional) | None => {}
+        }
         let execution_scope = step.events.iter().find_map(|event| match event {
             Event::Execution {
                 run,
@@ -5635,6 +5645,9 @@ impl Actor {
                 match event {
                     ProviderEvent::Started { key } => {
                         let update = self.execution.start(run, key)?;
+                        if provisional {
+                            self.execution.set_provisional(run, true)?;
+                        }
                         (self.notify)(Update::Execution { run, update });
                     }
                     ProviderEvent::Finished {

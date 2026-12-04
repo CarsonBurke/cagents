@@ -567,6 +567,8 @@ pub struct Step {
     pub detached_turn_content: Option<crate::notifications::Content>,
     /// An exact run is settling without an attributable stream or usage.
     pub execution_without_usage: Option<crate::model::RunId>,
+    /// Some provider turns remain provisional until the exact request resolves.
+    pub execution_capture: Option<ExecutionCapture>,
     /// Bounded pre-acknowledgement context selected by the exact accepted
     /// provider turn. Restores only notification metadata, never transcript
     /// deltas that would otherwise be appended a second time.
@@ -581,6 +583,16 @@ pub struct Step {
     pub history_append: Option<HistoryAppend>,
     /// Private settlement of the adapter's current tracked compaction.
     pub compaction: Option<crate::agent_execution::CompactionOutcome>,
+}
+
+#[derive(Debug)]
+pub enum ExecutionCapture {
+    Provisional,
+    Confirm(crate::model::RunId),
+    Discard {
+        run: crate::model::RunId,
+        diagnostic: Option<&'static str>,
+    },
 }
 
 #[derive(Debug)]

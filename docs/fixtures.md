@@ -802,6 +802,19 @@ Use `late-failed-result` to see a cost-cap notice after the background reply
 finishes. `late-failed-result-after-switch` delivers that failure while the new
 conversation's turn is still active.
 
+The peer's command catalog lists `wait-for-extension` as an extension
+command. Sending `/wait-for-extension` gets the acknowledgement legacy OMP
+gives, without `agentInvoked`, then an independent extension delivery and
+reply, with token usage, finish and the peer reports idle while the
+command's own result is still pending. Creating
+`home/.config/fixture-omp-release-extension` in the fixture sends that
+command's local-only `prompt_result`; remove the file before holding another.
+
+```sh
+evidence cli --json agent send AGENT /wait-for-extension
+evidence env touch '{fixture}/home/.config/fixture-omp-release-extension'
+```
+
 ```sh
 evidence cli --json agent spawn --provider omp --surface chat \
     --repository '{fixture}/project' --prompt 'Run the offline check.'
