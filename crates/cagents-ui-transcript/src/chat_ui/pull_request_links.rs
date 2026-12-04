@@ -61,7 +61,11 @@ use crate::work::ConversationPullRequests;
 #[cfg(any(test, feature = "test-support"))]
 use crate::work::PullRequestState;
 use cosmic::iced;
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    ops::Range,
+    sync::{Arc, Weak},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The most of a title a link shows, in characters. About a third of a
@@ -204,6 +208,10 @@ impl Numbered {
     }
 }
 
+/// Recent settled rows to remember across transcript publications. This
+/// covers several history pages and is shared by the chat and its agents.
+const TOOL_SCAN_CACHE_ROWS: usize = 1024;
+
 /// The pull requests a chat's own tool calls name by repository and number,
 /// as `gh pr view 339 -R owner/repo`, a pull request's address in a command,
 /// or a forge tool's arguments do: read with the daemon's own reading of a
@@ -211,10 +219,10 @@ impl Numbered {
 /// chat means what its tool calls meant before the inspector has listed the
 /// conversation. Its agents' calls count, as they do in the daemon's list.
 ///
-/// Each call is read once it has settled, as its output is then whole; one
-/// still running says nothing yet, and one that comes again with more of its
-/// output is read again. What a call named stays named for the conversation,
-/// as it does in the daemon's list, though the chat lets the call itself go.
+/// A call is read once it has settled, and again if its publication changes
+/// or it returns after leaving the scan cache. What a call named stays named
+/// for the conversation, as it does in the daemon's list, though the chat
+/// lets the call itself go.
 /// Only the calls the chat has held count: those of a long conversation's
 /// earlier turns the chat never loaded wait for the inspector's list. A call
 /// on a branch, as a bare `gh pr merge` is, names nothing here: which pull
@@ -223,60 +231,19 @@ impl Numbered {
 pub struct Tooled {
     /// The conversation the calls are of.
     conversation: Option<crate::model::TerminalId>,
-    /// How much of each settled call was read, by agent, the conversation's
-    /// own calls under `""`, and item.
-    read: HashMap<Box<str>, HashMap<Box<str>, Extent>>,
+    /// Addresses of the settled rows in `read_order`.
+    read: HashSet<usize>,
+    /// Keep scanned allocations weakly in insertion order so their addresses
+    /// cannot be reused while cached and their command and output can be freed.
+    read_order: VecDeque<Weak<crate::chat::Item>>,
     numbered: Arc<Numbered>,
     /// What of `numbered` the calls worked on rather than only mentioned.
     worked: Numbered,
     /// Numbers the calls worked on without naming a repository, as `gh pr
     /// merge 20` does, which the daemon takes for the chat's own.
-    worked_own: std::collections::HashSet<u64>,
+    worked_own: HashSet<u64>,
     /// Counts the changes to what the calls name.
     revision: u64,
-}
-
-/// How much of a settled call was read: how it ended and the length of
-/// what it ran and printed, which grows when a call comes again in full.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Extent {
-    status: crate::chat::ToolStatus,
-    exit_code: Option<i32>,
-    length: usize,
-}
-
-impl Extent {
-    fn of(content: &crate::chat::ItemContent) -> Option<Self> {
-        use crate::chat::ItemContent;
-        let (status, exit_code, length) = match content {
-            ItemContent::Command {
-                command,
-                output,
-                status,
-                exit_code,
-                ..
-            } => (*status, *exit_code, command.len() + output.len()),
-            ItemContent::Tool {
-                input,
-                output,
-                status,
-                ..
-            } => (*status, None, input.len() + output.len()),
-            _ => return None,
-        };
-        (!status.is_live()).then_some(Self {
-            status,
-            exit_code,
-            length,
-        })
-    }
-
-    /// Whether reading a call as far as `self` read all of it at `now`: it
-    /// ended the same way and has no more to read, as when the chat holds
-    /// its excerpt again.
-    fn covers(&self, now: &Self) -> bool {
-        self.status == now.status && self.exit_code == now.exit_code && self.length >= now.length
-    }
 }
 
 impl Tooled {
@@ -303,7 +270,6 @@ impl Tooled {
         }
         let mut numbered = None;
         changed |= self.read_items(
-            None,
             if fresh { &[] } else { &previous.items },
             &now.items,
             &mut numbered,
@@ -318,7 +284,7 @@ impl Tooled {
                 })
                 .flatten()
                 .map_or(&[][..], |earlier| &earlier.items);
-            changed |= self.read_items(Some(&agent.id), earlier, &agent.items, &mut numbered);
+            changed |= self.read_items(earlier, &agent.items, &mut numbered);
         }
         if let Some(numbered) = numbered {
             self.numbered = Arc::new(numbered);
@@ -330,12 +296,11 @@ impl Tooled {
         changed
     }
 
-    /// Reads one transcript's calls, those of `agent` or the conversation's
-    /// own, naming what is new in `numbered`, taken from `self.numbered`
-    /// once something is. Reports whether work was newly recorded.
+    /// Reads one transcript's calls, naming what is new in `numbered`, taken
+    /// from `self.numbered` once something is. Reports whether work was newly
+    /// recorded.
     fn read_items(
         &mut self,
-        agent: Option<&str>,
         previous: &[Arc<crate::chat::Item>],
         items: &[Arc<crate::chat::Item>],
         numbered: &mut Option<Numbered>,
@@ -348,21 +313,21 @@ impl Tooled {
             .count();
         let mut changed = false;
         for item in &items[unchanged..] {
-            let Some(extent) = Extent::of(&item.content) else {
-                continue;
-            };
-            let read = self.read.get(agent.unwrap_or_default());
-            if read
-                .and_then(|read| read.get(item.id.as_str()))
-                .is_some_and(|read| read.covers(&extent))
-            {
+            let address = Arc::as_ptr(item) as usize;
+            if self.read.contains(&address) {
                 continue;
             }
-            self.read
-                .entry(agent.unwrap_or_default().into())
-                .or_default()
-                .insert(item.id.as_str().into(), extent);
-            for signal in pull_request_signals::call(&item.content).unwrap_or_default() {
+            let Some(signals) = pull_request_signals::call(&item.content) else {
+                continue;
+            };
+            if self.read_order.len() == TOOL_SCAN_CACHE_ROWS
+                && let Some(old) = self.read_order.pop_front()
+            {
+                self.read.remove(&(old.as_ptr() as usize));
+            }
+            self.read.insert(address);
+            self.read_order.push_back(Arc::downgrade(item));
+            for signal in signals {
                 let worked = signal.relation.worked_on();
                 let (repository, number) = match signal.reference {
                     Reference::PullRequest(key) => (
@@ -2917,8 +2882,68 @@ mod tests {
         )]);
         assert!(tooled.observe(conversation(1), &excerpt, &whole));
         assert_eq!(shown_20(&tooled), THERE_20);
-        // Its excerpt again has nothing more to read.
+        // Returning to the excerpt adds no signals and keeps the discovered PR.
         assert!(!tooled.observe(conversation(1), &whole, &excerpt));
+        assert_eq!(shown_20(&tooled), THERE_20);
+    }
+
+    #[test]
+    fn a_replaced_tool_result_of_the_same_length_is_read_again() {
+        let result = |output: &str| {
+            snapshot(&[Arc::new(crate::chat::Item {
+                started_at: None,
+                id: "create".into(),
+                role: crate::chat::Role::Assistant,
+                content: crate::chat::ItemContent::Tool {
+                    name: "create_pull_request".into(),
+                    input: String::new(),
+                    output: output.into(),
+                    status: crate::chat::ToolStatus::Succeeded,
+                },
+                at: None,
+            })])
+        };
+        let first = "https://github.com/octo/stats/pull/20";
+        let second = "https://github.com/octo/stats/pull/21";
+        assert_eq!(first.len(), second.len());
+        let before = result(first);
+        let after = result(second);
+        let mut tooled = Tooled::default();
+        assert!(tooled.observe(conversation(1), &snapshot(&[]), &before));
+        assert!(tooled.observe(conversation(1), &before, &after));
+        let stats =
+            Repository::of(&GitHubRepoKey::new("github.com", None, "octo", "stats").unwrap());
+        assert_eq!(tooled.numbered.get(20), std::slice::from_ref(&stats));
+        assert_eq!(tooled.numbered.get(21), &[stats]);
+        assert_eq!(tooled.revision(), 2);
+    }
+
+    #[test]
+    fn paging_bounds_memoized_rows_and_keeps_the_pull_requests_they_named() {
+        let mut tooled = Tooled::default();
+        let named = succeeded("view", "gh pr view 20 -R octo/stats");
+        let first = Arc::downgrade(&named);
+        let mut previous = snapshot(&[named]);
+        assert!(tooled.observe(conversation(1), &snapshot(&[]), &previous));
+
+        const PAGE_ROWS: usize = 128;
+        for page in 0..(2 * TOOL_SCAN_CACHE_ROWS / PAGE_ROWS) {
+            let items = (0..PAGE_ROWS)
+                .map(|row| succeeded(&format!("{page}:{row}"), "ls"))
+                .collect::<Vec<_>>();
+            let next = snapshot(&items);
+            assert!(!tooled.observe(conversation(1), &previous, &next));
+            assert!(tooled.read.len() <= TOOL_SCAN_CACHE_ROWS);
+            assert_eq!(tooled.read.len(), tooled.read_order.len());
+            previous = next;
+            assert!(first.upgrade().is_none());
+        }
+
+        assert!(!tooled.read.contains(&(first.as_ptr() as usize)));
+        let revisited = snapshot(&[succeeded("view", "gh pr view 20 -R octo/stats")]);
+        assert!(!tooled.observe(conversation(1), &previous, &revisited));
+        assert_eq!(tooled.revision(), 1);
+        assert_eq!(shown_20(&tooled), THERE_20);
     }
 
     #[test]
