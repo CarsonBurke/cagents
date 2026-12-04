@@ -265,6 +265,7 @@ impl Cagents {
                         else {
                             return Task::none();
                         };
+                        self.report_status_notice();
                         self.update_device(if offer.replace {
                             device_ui::Action::Device(index)
                         } else {

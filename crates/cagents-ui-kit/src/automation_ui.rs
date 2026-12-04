@@ -847,11 +847,9 @@ impl State {
     }
     pub fn draft_close_blocker(&self) -> Option<&'static str> {
         if self.draft.is_some() && matches!(self.pending, Some((_, Pending::Save))) {
-            Some("Wait for the automation save to finish before closing the window.")
+            Some("Wait for the automation save to finish.")
         } else if self.draft_dirty() {
-            Some(
-                "The automation has unsaved changes. Keep editing or discard the draft before closing the window.",
-            )
+            Some("The automation has unsaved changes. Save your changes or discard the draft.")
         } else {
             None
         }

@@ -221,9 +221,9 @@ Choose a device from the bottom-right device menu to switch the current window.
 The replacement connects successfully before the current client closes; daemon
 jobs continue. Save or discard editor changes and automation drafts before
 switching. If you have unsaved work when the connection finishes, the device
-opens in a separate window. Save your work and choose the same device again to
-finish the switch. Each device row also has an open-in-a-new-window button, so
-a desktop window and a build-host window can stay open together.
+opens in a separate window. Save your work and select **Finish switching** in
+the original window, or choose **Keep both windows**. Each device row also has
+an open-in-a-new-window button for opening a device alongside your current window.
 
 A switched window stays on its device: `cagents ui`, the desktop icon and a
 reopen after a cagents update bring it back connected to that device, until you

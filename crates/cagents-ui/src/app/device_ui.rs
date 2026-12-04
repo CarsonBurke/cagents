@@ -281,9 +281,57 @@ pub enum Action {
     OpenDeviceWindow(usize),
     DeviceOpened {
         device: String,
-        result: Result<Option<SwitchPlacement>, OpenFailure>,
+        result: Result<Option<OpenedSwitch>, OpenFailure>,
         replace: bool,
+        source_token: Option<String>,
     },
+    FinishSwitch,
+    KeepBothWindows,
+    SwitchDestinationChecked {
+        slot: String,
+        result: Result<bool, String>,
+        source_token: Option<String>,
+    },
+}
+
+/// The exact window the opener found ready, including for a slotless source.
+#[derive(Debug, Clone)]
+pub struct OpenedSwitch {
+    device: String,
+    slot: String,
+    origin: Option<String>,
+}
+
+impl OpenedSwitch {
+    fn target(device: &str, origin: Option<String>) -> (String, Self) {
+        // A switch from an independently opened device window has no saved
+        // placement. Still give its destination a name so Finish can reach
+        // that exact window without running the launcher again.
+        let name = origin.clone().unwrap_or_else(|| {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            format!("switch-{}", &id[..20])
+        });
+        let slot = if device == "local" {
+            name.clone()
+        } else {
+            crate::device::scoped_window_slot(device, &name)
+        };
+        (
+            name,
+            Self {
+                device: device.to_owned(),
+                slot,
+                origin,
+            },
+        )
+    }
+
+    fn placement(self) -> Option<SwitchPlacement> {
+        self.origin.map(|origin| SwitchPlacement {
+            origin,
+            device: self.device,
+        })
+    }
 }
 
 /// The local slot whose saved device changes if the source commits to closing.
@@ -367,6 +415,7 @@ pub(super) struct State {
     busy: bool,
     /// The device this window is switching to, until the switch settles.
     switching: Option<String>,
+    ready_switch: Option<OpenedSwitch>,
     /// How loaded this window's device is, for the status bar.
     pub load: super::device_load_ui::DeviceLoad,
     generation: u64,
@@ -600,6 +649,7 @@ impl Default for State {
             commit_message: String::new(),
             busy: false,
             switching: None,
+            ready_switch: None,
             load: Default::default(),
             generation: 0,
             pending: None,
@@ -1262,6 +1312,84 @@ impl Cagents {
         })
     }
 
+    fn switch_activation_token(window: Option<window::Id>) -> iced::Task<Option<String>> {
+        #[cfg(target_os = "linux")]
+        if cosmic::app::cosmic::windowing_system()
+            == Some(cosmic::app::cosmic::WindowingSystem::Wayland)
+            && window.is_some()
+        {
+            use iced::runtime::{Action as RuntimeAction, platform_specific};
+            use platform_specific::wayland::{Action as WaylandAction, activation};
+
+            return iced::runtime::task::oneshot(move |channel| {
+                RuntimeAction::PlatformSpecific(platform_specific::Action::Wayland(
+                    WaylandAction::Activation(activation::Action::RequestToken {
+                        app_id: Some(crate::instance::APPLICATION_ID.to_owned()),
+                        window,
+                        channel,
+                    }),
+                ))
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = window;
+        iced::Task::done(None)
+    }
+
+    fn return_to_switch_source(&self, token: Option<String>) -> Task<Message> {
+        let Some(window) = self.core.main_window_id() else {
+            return Task::none();
+        };
+        Task::batch([
+            self.activate_main_window(token),
+            iced::window::request_user_attention(
+                window,
+                Some(window::UserAttention::Informational),
+            ),
+        ])
+    }
+
+    fn finish_device_switch(&mut self) -> Task<Message> {
+        let Some(opened) = &self.device_ui.ready_switch else {
+            return Task::none();
+        };
+        if let Some(reason) = self.device_switch_blocker() {
+            self.status = Some(
+                TransientNotice::warning("This window can't switch devices yet")
+                    .with_details(reason),
+            );
+            self.report_status_notice();
+            return self.open_chrome_popup(chrome_ui::Popup::Notices);
+        }
+        let slot = opened.slot.clone();
+        let window = self.core.main_window_id();
+        self.device_ui.busy = true;
+        Self::switch_activation_token(window).then(move |source_token| {
+            let slot = slot.clone();
+            // The destination consumes its own token. Keep the source token
+            // for a veto caused by work that changes during the local check.
+            Self::switch_activation_token(window).then(move |token| {
+                let slot = slot.clone();
+                let source_token = source_token.clone();
+                cosmic::task::future(async move {
+                    // This local acknowledgement comes from the existing window.
+                    let destination = slot.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        crate::instance::activate_window_with_token(&destination, token.as_deref())
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()));
+                    Message::Device(Action::SwitchDestinationChecked {
+                        slot,
+                        result,
+                        source_token,
+                    })
+                })
+            })
+        })
+    }
+
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
         if matches!(action, Action::OpenProject) && self.refuse_workspace_write() {
             return Task::none();
@@ -1282,12 +1410,26 @@ impl Cagents {
         }
         self.chrome_ui.close_popup(chrome_ui::Popup::Device);
         if self.device_ui.busy
+            && matches!(
+                action,
+                Action::Device(_) | Action::OpenDeviceWindow(_) | Action::FinishSwitch
+            )
+        {
+            let reason = "Wait for the current device operation to finish, then try again.";
+            if self.device_ui.open {
+                self.device_ui.notice = Some(reason.into());
+            }
+            self.status = Some(TransientNotice::warning(reason));
+            return Task::none();
+        }
+        if self.device_ui.busy
             && !matches!(
                 &action,
                 Action::Loaded { .. }
                     | Action::ImageLoaded { .. }
                     | Action::Diff(_)
                     | Action::DeviceOpened { .. }
+                    | Action::SwitchDestinationChecked { .. }
                     | Action::ConfigSaved(_)
             )
             && !(matches!(&action, Action::Close) && self.device_ui.can_close())
@@ -1329,6 +1471,53 @@ impl Cagents {
         }
         let operation = match action {
             Action::Menu(_) => unreachable!("device menu handled above"),
+            Action::FinishSwitch => return self.finish_device_switch(),
+            Action::KeepBothWindows => {
+                self.device_ui.ready_switch = None;
+                return Task::none();
+            }
+            Action::SwitchDestinationChecked {
+                slot,
+                result,
+                source_token,
+            } => {
+                let Some(opened) = self
+                    .device_ui
+                    .ready_switch
+                    .take_if(|opened| opened.slot == slot)
+                else {
+                    return Task::none();
+                };
+                self.device_ui.busy = false;
+                match result {
+                    Ok(true) => {
+                        if let Some(reason) = self.device_switch_blocker() {
+                            self.device_ui.ready_switch = Some(opened);
+                            self.status = Some(
+                                TransientNotice::warning("This window is still open")
+                                    .with_details(reason),
+                            );
+                            return self.return_to_switch_source(source_token);
+                        }
+                        return self.commit_application_exit(opened.placement());
+                    }
+                    Ok(false) => {
+                        self.status = Some(TransientNotice::warning(format!(
+                            "The window on {} closed. Choose the device to start a new switch.",
+                            device_label(&opened.device),
+                        )));
+                    }
+                    Err(error) => {
+                        self.device_ui.ready_switch = Some(opened);
+                        self.status = Some(
+                            TransientNotice::warning("Could not reach the open device window")
+                                .with_details(error),
+                        );
+                    }
+                }
+                self.report_status_notice();
+                return self.open_chrome_popup(chrome_ui::Popup::Notices);
+            }
             Action::Diff(action) => return self.update_device_diff(action),
             Action::Configure => {
                 self.device_ui.open = true;
@@ -1406,26 +1595,26 @@ impl Cagents {
                 device,
                 result,
                 replace,
+                source_token,
             } => {
                 self.device_ui.busy = false;
                 self.device_ui.switching = None;
                 match result {
-                    Ok(placement) if replace => {
+                    Ok(Some(opened)) => {
                         if let Some(reason) = self.device_switch_blocker() {
+                            self.device_ui.ready_switch = Some(opened);
                             self.status = Some(
                                 TransientNotice::warning(format!(
                                     "Opened {} in a separate window",
                                     device_label(&device)
                                 ))
-                                .with_details(format!(
-                                    "{reason} Then choose the device again to finish switching."
-                                )),
+                                .with_details(reason),
                             );
-                            return Task::none();
+                            return self.return_to_switch_source(source_token);
                         }
-                        return self.commit_application_exit(placement);
+                        return self.commit_application_exit(opened.placement());
                     }
-                    Ok(_) => {}
+                    Ok(None) => {}
                     Err(OpenFailure::Needs { need, blocked }) => {
                         return self.update_device_update(device_update_ui::Action::Offer {
                             device,
@@ -1453,6 +1642,15 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                if replace && let Some(opened) = &self.device_ui.ready_switch {
+                    if opened.device == name {
+                        return self.finish_device_switch();
+                    }
+                    self.status = Some(TransientNotice::warning(
+                        "Finish switching or keep both windows before choosing another device.",
+                    ));
+                    return Task::none();
+                }
                 if replace && let Some(reason) = self.device_switch_blocker() {
                     self.status = Some(
                         TransientNotice::warning("This window can't switch devices yet")
@@ -1470,10 +1668,17 @@ impl Cagents {
                 if replace {
                     self.device_ui.switching = Some(name.clone());
                 }
-                let device = name.clone();
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
+                let token = if replace {
+                    Self::switch_activation_token(self.core.main_window_id())
+                } else {
+                    iced::Task::done(None)
+                };
+                return token.then(move |source_token| {
+                    let device = name.clone();
+                    let name = name.clone();
+                    let source = source.clone();
+                    cosmic::task::future(async move {
+                        let result = tokio::task::spawn_blocking(move || {
                             let target = if replace {
                                 Target::Switch(window_origin())
                             } else {
@@ -1482,16 +1687,15 @@ impl Cagents {
                             open_device_window(&name, target)
                         })
                         .await
-                        .unwrap_or_else(|error| Err(OpenFailure::Other(error.to_string())))
-                    },
-                    move |result| {
-                        cosmic::Action::App(Message::Device(Action::DeviceOpened {
-                            device: device.clone(),
+                        .unwrap_or_else(|error| Err(OpenFailure::Other(error.to_string())));
+                        Message::Device(Action::DeviceOpened {
+                            device,
                             result,
                             replace,
-                        }))
-                    },
-                );
+                            source_token,
+                        })
+                    })
+                });
             }
             Action::OpenFile { path, fragment } => {
                 let Some((directory, file)) = path.parent().zip(path.file_name()) else {
@@ -2096,6 +2300,46 @@ impl Cagents {
         self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Device)
     }
 
+    pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
+        let Some(opened) = &self.device_ui.ready_switch else {
+            return iced::widget::Space::new().height(Length::Shrink).into();
+        };
+        let enabled = !self.device_ui.busy && !self.modal_is_open();
+        let description = widget::column::with_children(vec![
+            design::heading(format!(
+                "{} is open in another window",
+                device_label(&opened.device)
+            ))
+            .into(),
+            design::body(
+                "Save or resolve your work here, then finish switching to close this window.",
+            )
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
+        ])
+        .spacing(space::XXS)
+        .width(Length::Fill);
+        let controls = widget::row::with_children(vec![
+            crate::ui_controls::button::secondary("Keep both windows")
+                .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
+                .into(),
+            crate::ui_controls::button::primary("Finish switching")
+                .on_press_maybe(enabled.then_some(Message::Device(Action::FinishSwitch)))
+                .into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center);
+        widget::container(
+            widget::row::with_children(vec![description.into(), controls.into()])
+                .spacing(space::M)
+                .align_y(Alignment::Center),
+        )
+        .padding(space::M)
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::Dialog(false))
+        .into()
+    }
+
     /// The device chooser: every saved device as a row that switches this
     /// window to it, with the open one checked, and the device actions
     /// beneath the list.
@@ -2161,6 +2405,18 @@ impl Cagents {
             widget::container(design::heading("Devices"))
                 .padding(Padding::from([space::XXS, design::list::INSET]))
                 .into(),
+        ];
+        if !enabled {
+            rows.push(
+                widget::container(
+                    design::caption("Wait for the current device operation to finish.")
+                        .wrapping(iced::widget::text::Wrapping::Word),
+                )
+                .padding(Padding::from([0.0, design::list::INSET]))
+                .into(),
+            );
+        }
+        rows.extend([
             widget::container(crate::interaction::overflow_fade_y(
                 widget::scrollable(
                     widget::column::with_children(choices)
@@ -2181,7 +2437,7 @@ impl Cagents {
                 .dense()
                 .on_press_maybe(enabled.then_some(Message::Device(Action::Configure)))
                 .into(),
-        ];
+        ]);
         if crate::device::is_remote() {
             rows.push(
                 crate::ui_controls::list_row(Some(Icon::Folder), "Browse device files…")
@@ -2953,33 +3209,30 @@ fn window_origin() -> Option<String> {
 
 /// Opens the destination through the CLI. The source decides whether it can
 /// close and commit the replacement's placement once the destination is ready.
-fn open_device_window(name: &str, target: Target) -> Result<Option<SwitchPlacement>, OpenFailure> {
+fn open_device_window(name: &str, target: Target) -> Result<Option<OpenedSwitch>, OpenFailure> {
     let mut open = vec![
         "--device",
         name,
         "ui",
         crate::instance::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT,
     ];
-    match &target {
-        Target::Switch(Some(origin)) => open.extend(["--window", origin]),
-        Target::Switch(None) => open.push("--new-window"),
+    let (result, opened_switch) = match target {
+        Target::Switch(origin) => {
+            let (window, opened) = OpenedSwitch::target(name, origin);
+            open.extend(["--window", &window]);
+            (cli_json(&open), Some(opened))
+        }
         Target::NewWindow { source } => {
             open.push("--new-window");
-            if let Some(source) = source {
+            if let Some(source) = source.as_deref() {
                 open.extend(["--source", source]);
             }
+            (cli_json(&open), None)
         }
-    }
-    let (opened, output) =
-        cli_json(&open).map_err(|error| OpenFailure::Other(error.to_string()))?;
+    };
+    let (opened, output) = result.map_err(|error| OpenFailure::Other(error.to_string()))?;
     if opened {
-        return Ok(match target {
-            Target::Switch(Some(origin)) => Some(SwitchPlacement {
-                origin,
-                device: name.to_owned(),
-            }),
-            _ => None,
-        });
+        return Ok(opened_switch);
     }
     Err(diagnose(
         name,
@@ -3126,13 +3379,14 @@ mod tests {
             device: "fixture-device".into(),
             result: Ok(None),
             replace: false,
+            source_token: None,
         })));
         assert!(app.automation_ui.draft_dirty());
         assert!(app.exit.is_none());
     }
 
     #[test]
-    fn an_edit_during_switch_keeps_the_source_open_until_a_clean_retry() {
+    fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window() {
         use super::super::tests::{editing_repository_app, repository_runtime};
 
         let (mut app, card) = editing_repository_app();
@@ -3143,13 +3397,18 @@ mod tests {
         let window = window::Id::unique();
         app.core.set_main_window_id(Some(window));
         app.device_ui.devices = vec!["fixture-device".into()];
-        let ready = || Action::DeviceOpened {
+        let (window_name, opened) = OpenedSwitch::target("fixture-device", None);
+        let slot = opened.slot.clone();
+        assert_eq!(
+            slot,
+            crate::device::scoped_window_slot("fixture-device", &window_name)
+        );
+        assert!(opened.origin.is_none());
+        let ready = Action::DeviceOpened {
             device: "fixture-device".into(),
-            result: Ok(Some(SwitchPlacement {
-                origin: "primary".into(),
-                device: "fixture-device".into(),
-            })),
+            result: Ok(Some(opened)),
             replace: true,
+            source_token: None,
         };
 
         drop(app.update(Message::Device(Action::Device(0))));
@@ -3162,7 +3421,7 @@ mod tests {
             })),
         );
 
-        drop(app.update(Message::Device(ready())));
+        drop(app.update(Message::Device(ready)));
         assert!(app.exit.is_none());
         assert_eq!(app.core.main_window_id(), Some(window));
         assert_eq!(
@@ -3172,18 +3431,80 @@ mod tests {
         assert!(repository_runtime(&app, card).is_dirty());
         assert!(app.device_ui.switching.is_none());
         assert!(!app.device_ui.busy());
+        assert_eq!(app.device_ui.ready_switch.as_ref().unwrap().slot, slot);
         assert!(
             app.notices
                 .recent()
                 .any(|entry| entry.notice.message == "Opened fixture-device in a separate window")
         );
 
+        // Selecting the same device again consults the retained switch.
+        drop(app.update(Message::Device(Action::Device(0))));
+        assert!(!app.device_ui.busy());
+        assert!(app.exit.is_none());
+        app.chrome_ui.close_popup(chrome_ui::Popup::Notices);
+
         drop(app.update(Message::Repository(RepositoryAction::DiscardEdits { card })));
         drop(app.update(Message::Device(Action::Device(0))));
         assert!(app.device_ui.busy());
-        drop(app.update(Message::Device(ready())));
+        assert!(app.device_ui.switching.is_none(), "no second device launch");
+        assert_eq!(app.device_ui.ready_switch.as_ref().unwrap().slot, slot);
+        drop(
+            app.update(Message::Repository(RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Edit(text_editor::Edit::Insert('y')),
+            })),
+        );
+        drop(
+            app.update(Message::Device(Action::SwitchDestinationChecked {
+                slot: slot.clone(),
+                result: Ok(true),
+                source_token: None,
+            })),
+        );
+        assert!(app.exit.is_none());
+        assert!(repository_runtime(&app, card).is_dirty());
+
+        drop(app.update(Message::Repository(RepositoryAction::DiscardEdits { card })));
+        drop(app.update(Message::Device(Action::FinishSwitch)));
+        drop(
+            app.update(Message::Device(Action::SwitchDestinationChecked {
+                slot,
+                result: Ok(true),
+                source_token: None,
+            })),
+        );
         assert!(app.exit.is_some());
         assert!(app.core.main_window_id().is_none());
+    }
+
+    #[test]
+    fn finishing_with_a_closed_destination_preserves_the_source() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        let (_, opened) = OpenedSwitch::target("fixture-device", Some("primary".into()));
+        let slot = opened.slot.clone();
+        app.device_ui.ready_switch = Some(opened);
+
+        drop(app.update(Message::Device(Action::FinishSwitch)));
+        drop(
+            app.update(Message::Device(Action::SwitchDestinationChecked {
+                slot,
+                result: Ok(false),
+                source_token: None,
+            })),
+        );
+
+        assert_eq!(app.core.main_window_id(), Some(window));
+        assert!(app.device_ui.ready_switch.is_none());
+        assert!(!app.device_ui.busy());
+        assert!(app.notices.recent().any(|entry| {
+            entry
+                .notice
+                .message
+                .contains("window on fixture-device closed")
+        }));
     }
 
     #[test]

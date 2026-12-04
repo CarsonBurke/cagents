@@ -15108,7 +15108,7 @@ impl Cagents {
 
     fn window_close_transient_blocker(&self) -> Option<&'static str> {
         if self.operation_recovery_pending() {
-            return Some("Finish or resolve retained file operations before closing this window.");
+            return Some("Finish or resolve the retained file operations.");
         }
 
         if let Some(blocker) = self.automation_ui.draft_close_blocker() {
@@ -15120,12 +15120,10 @@ impl Cagents {
             );
         }
         if self.device_ui.busy() {
-            return Some("Wait for the device operation to finish before closing the window.");
+            return Some("Wait for the device operation to finish.");
         }
         if self.chat_ui.transition_pending() {
-            return Some(
-                "Wait for the chat to finish starting or changing views before closing the window.",
-            );
+            return Some("Wait for the chat to finish starting or changing views.");
         }
         self.cards
             .values()
@@ -17626,6 +17624,7 @@ impl Application for Cagents {
                 .view()
                 .map(Message::OperationRecovery),
             self.daemon_health_banner(),
+            self.device_switch_banner(),
             self.update_resume_banner(),
             self.pane_follow_banner(),
             self.automation_approval_banner(),

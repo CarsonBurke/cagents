@@ -251,6 +251,35 @@ fn a_finished_update_clears_its_offer_and_says_so() {
 }
 
 #[test]
+fn an_update_retry_explains_why_a_busy_device_operation_prevents_opening() {
+    let mut app = app();
+    app.device_ui.devices.push("fixture-device".into());
+    offer(&mut app, "fixture-device", Need::Install);
+    running(&mut app, "fixture-device", Need::Install);
+    drop(app.update_device(device_ui::Action::Browse));
+    assert!(app.device_ui.busy());
+
+    drop(app.update(Message::DeviceUpdate(Action::Finished(Ok(success())))));
+
+    assert!(app.device_ui.busy());
+    let messages = app
+        .notices
+        .recent()
+        .map(|entry| entry.notice.message.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("now has cagents"))
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("Wait for the current device operation"))
+    );
+}
+
+#[test]
 fn a_failed_commands_message_is_what_a_failed_open_reports() {
     assert_eq!(
         error_message(
