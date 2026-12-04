@@ -886,6 +886,35 @@ pub fn context_menu_lazy<'a, Message: Clone + 'static>(
     .into()
 }
 
+thread_local! {
+    /// Whether the last press a [`notes_input`] surface saw was the
+    /// pointer's or a finger's rather than a key's.
+    static POINTER_PRESSED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `content`, noting whether the reader's last press there was a key or the
+/// pointer, for [`pointer_pressed_last`], wherever in it the press lands.
+/// The application notes every press in its window, and a popover's
+/// surface, which may be drawn apart from it, the press that closes it, so
+/// that only a reader on the keyboard is handed back to its opener.
+pub fn notes_input<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::NotesInput,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Whether the last press a [`notes_input`] surface saw was the pointer's
+/// or a finger's, rather than a key's.
+pub fn pointer_pressed_last() -> bool {
+    POINTER_PRESSED_LAST.get()
+}
+
 /// Keeps every key from the layers beneath a transient surface that the
 /// application's keyboard subscription drives, so a key that steers or
 /// dismisses it is not also typed into the pane it covers.
@@ -2573,6 +2602,7 @@ enum Kind {
     KeyboardModal,
     UnclaimedKey,
     FocusScope,
+    NotesInput,
 }
 
 struct Effect<'a, Message> {
@@ -2693,6 +2723,7 @@ struct KeyboardModalTag;
 struct FocusScopeTag;
 struct ContextMenuTag;
 struct RevealWidthTag;
+struct NotesInputTag;
 
 fn effect_layout(kind: Kind, layout: Layout<'_>) -> Layout<'_> {
     if matches!(kind, Kind::RevealWidth { .. }) {
@@ -3067,6 +3098,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::FocusScope => tree::Tag::of::<FocusScopeTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
+            Kind::NotesInput => tree::Tag::of::<NotesInputTag>(),
         }
     }
     fn state(&self) -> tree::State {
@@ -3175,6 +3207,23 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if matches!(self.kind, Kind::NotesInput) {
+            // Wherever the press lands: one outside still means the reader
+            // has the pointer in hand.
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. }) => {
+                    POINTER_PRESSED_LAST.set(true);
+                }
+                // An assistive technology's action is no pointer's either:
+                // its reader keeps their place as one on the keyboard does.
+                Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. })
+                | Event::A11y(..) => {
+                    POINTER_PRESSED_LAST.set(false);
+                }
+                _ => {}
+            }
+        }
         if matches!(self.kind, Kind::A11yTarget)
             && let Event::A11y(id, request) = event
         {
@@ -3469,7 +3518,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.capture_event();
             return;
         }
-        if matches!(self.kind, Kind::TabHistory(_) | Kind::A11yTarget) {
+        if matches!(
+            self.kind,
+            Kind::TabHistory(_) | Kind::A11yTarget | Kind::NotesInput
+        ) {
             return;
         }
         if matches!(self.kind, Kind::ContextMenu) {
@@ -4227,6 +4279,114 @@ fn set_color(value: &mut serde_json::Value, source: Srgba, progress: f32) {
 
 #[cfg(test)]
 mod tests {
+    /// Whichever press came last, a key's or the pointer's or a finger's or
+    /// an assistive technology's action, and wherever it landed, is the one
+    /// noted; releases, motion and modifiers change nothing.
+    #[test]
+    fn notes_input_keeps_the_last_press_wherever_it_lands() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Point, Size, keyboard, mouse, touch};
+        use iced_accessibility::accesskit::{Action, ActionRequest, NodeId, TreeId};
+
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = UserInterface::build(
+            super::notes_input(cosmic::iced::widget::Space::new().width(40).height(40)),
+            Size::new(200.0, 200.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut send = |event: Event, at: Point| {
+            let _ = ui.update(
+                &[event],
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::<()>::new(),
+            );
+            super::pointer_pressed_last()
+        };
+        let key = |key: keyboard::Key| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let inside = Point::new(10.0, 10.0);
+        let outside = Point::new(150.0, 150.0);
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+
+        assert!(!super::pointer_pressed_last(), "nothing pressed yet");
+        assert!(send(press.clone(), outside), "a click beyond the content");
+        assert!(
+            !send(
+                key(keyboard::Key::Named(keyboard::key::Named::Tab)),
+                outside
+            ),
+            "a key"
+        );
+        assert!(
+            !send(
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                inside
+            ),
+            "a release is no press"
+        );
+        assert!(
+            !send(
+                Event::Mouse(mouse::Event::CursorMoved { position: inside }),
+                inside
+            ),
+            "nor is motion"
+        );
+        assert!(
+            send(
+                Event::Touch(touch::Event::FingerPressed {
+                    id: touch::Finger(0),
+                    position: inside,
+                }),
+                inside
+            ),
+            "a finger"
+        );
+        assert!(
+            send(
+                Event::Keyboard(keyboard::Event::ModifiersChanged(
+                    keyboard::Modifiers::SHIFT
+                )),
+                inside
+            ),
+            "a modifier alone changes nothing"
+        );
+        assert!(!send(
+            key(keyboard::Key::Named(keyboard::key::Named::Escape)),
+            inside
+        ));
+        assert!(send(press, inside), "a click inside");
+        assert!(
+            !send(
+                Event::A11y(
+                    cosmic::iced::advanced::widget::Id::from(7u64),
+                    ActionRequest {
+                        action: Action::Click,
+                        target_tree: TreeId::ROOT,
+                        target_node: NodeId(7),
+                        data: None,
+                    },
+                ),
+                outside
+            ),
+            "an assistive technology's click"
+        );
+    }
+
     #[test]
     fn latin_key_reads_latin_layouts_by_character_and_others_by_position() {
         use cosmic::iced::keyboard::{

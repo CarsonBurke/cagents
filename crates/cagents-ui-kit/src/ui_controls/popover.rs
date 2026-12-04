@@ -16,7 +16,9 @@ use crate::design::{self, space};
 /// Escape, or a Close control in the popover, *dismisses* it with the
 /// message built from its opener: wherever keyboard focus was when it
 /// opened, usually the control that opened it. Its handler hands focus back
-/// there with [`return_focus`], so a keyboard reader keeps their place.
+/// there with [`return_focus`], so a keyboard reader keeps their place. A
+/// Close clicked with the pointer leaves focus where the click put it, as a
+/// press outside does.
 ///
 /// A press outside *closes* it with `outside`, and focus stays wherever that
 /// press put it: moving it to the opener would take the keyboard from a
@@ -91,9 +93,13 @@ impl<Message> Close<Message> {
     }
 }
 
-/// Focus `opener` again, as a dismissed popover's handler does: see
-/// [`Close`].
+/// Focus `opener` again, as a dismissed popover's handler does, unless the
+/// reader closed it with the pointer: see [`Close`]. Focus returned after a
+/// click would ring the opener for a reader who isn't on the keyboard.
 pub fn return_focus<T>(opener: widget::Id) -> iced::Task<T> {
+    if crate::interaction::pointer_pressed_last() {
+        return iced::Task::none();
+    }
     iced::widget::operation::focus(opener)
 }
 
@@ -330,11 +336,11 @@ fn framed_surface<'a, Message: Clone + 'static>(
     let frame = widget::container(content)
         .padding(padding)
         .class(cosmic::theme::Container::custom(popover_surface_style));
-    let frame = if from_anywhere {
+    let frame = crate::interaction::notes_input(if from_anywhere {
         escape_dismisses(frame, dismiss)
     } else {
         crate::interaction::focused_escape(frame, move || dismiss.clone())
-    };
+    });
     cosmic::widget::autosize::autosize(
         Element::new(WholePixels {
             content: frame,
@@ -1654,11 +1660,11 @@ fn framed<'a, Message: Clone + 'static>(
         // content, which otherwise report None and expose controls beneath.
         let surface =
             crate::interaction::opaque(widget::container(content).padding(padding).class(class));
-        popup = popup.popup(if from_anywhere {
+        popup = popup.popup(crate::interaction::notes_input(if from_anywhere {
             escape_dismisses(surface, dismiss)
         } else {
             crate::interaction::focused_escape(surface, move || dismiss.clone())
-        });
+        }));
     }
     match outside {
         Some(outside) => Element::new(Dismissal {
@@ -2650,6 +2656,95 @@ mod tests {
         let opener = widget::Id::new("opener");
         assert!(focuses(return_focus::<()>(opener.clone()), &opener));
         assert!(!focuses(iced::Task::<()>::none(), &opener));
+    }
+
+    /// A Close control pressed from the keyboard hands focus back to the
+    /// opener, and so does Escape. Clicked with the pointer, it leaves focus
+    /// where the click put it, so the opener doesn't wear the focus ring for
+    /// a reader using the mouse.
+    #[test]
+    fn only_a_keyboard_dismissal_returns_focus_to_the_opener() {
+        use cosmic::iced::{Event, keyboard, mouse};
+
+        let opener = widget::Id::new("opener");
+        let dismissed = vec![Closed::Dismissed(opener.clone())];
+        let enter = {
+            let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let click = [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ];
+
+        assert_eq!(close_control(&click, false), dismissed, "clicked");
+        assert!(
+            !focuses(return_focus::<()>(opener.clone()), &opener),
+            "a click leaves focus where it put it"
+        );
+        assert_eq!(close_control(&[enter], true), dismissed, "Enter");
+        assert!(focuses(return_focus::<()>(opener.clone()), &opener));
+        assert_eq!(close_control(&click, false), dismissed, "clicked again");
+        assert_eq!(close_control(&[escape()], false), dismissed, "Escape");
+        assert!(focuses(return_focus::<()>(opener.clone()), &opener));
+    }
+
+    /// The messages `events` raise in an open popover holding a Close
+    /// control, focused when `focused`, under a pointer over that control.
+    fn close_control(events: &[cosmic::iced::Event], focused: bool) -> Vec<Closed> {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Point, Size, mouse};
+
+        let mut renderer = headless_renderer();
+        let control = widget::Id::new("popover.close");
+        let close = Close::new(
+            Closed::Outside,
+            widget::Id::new("opener"),
+            Closed::Dismissed,
+        );
+        let element = popover(
+            iced::widget::Space::new().width(20).height(20),
+            Some(
+                widget::button::text("Close")
+                    .id(control.clone())
+                    .on_press(close.dismiss())
+                    .width(120)
+                    .height(80)
+                    .into(),
+            ),
+            widget::popover::Position::Point(Point::new(40.0, 40.0)),
+            close,
+        );
+        let mut ui = UserInterface::build(
+            element,
+            Size::new(200.0, 200.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        if focused {
+            let mut focus = cosmic::iced::advanced::widget::operation::focusable::focus(control);
+            ui.operate(&renderer, &mut focus);
+        }
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            events,
+            mouse::Cursor::Available(Point::new(90.0, 80.0)),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        messages
     }
 
     /// A page beneath a menu drawn as its own surface: what reaches it.

@@ -139,8 +139,11 @@ impl Action {
 /// What only the application can do for this view.
 #[derive(Debug, Clone)]
 pub enum Effect {
-    /// Return the keyboard to this control.
+    /// Put the keyboard on this control.
     Focus(widget::Id),
+    /// Hand the keyboard back to this control, which opened a popover just
+    /// dismissed, as [`crate::ui_controls::return_focus`] does.
+    ReturnFocus(widget::Id),
     Layout(Layout),
     Sidebar(SidebarAction),
     FocusPane(CardId),
@@ -345,7 +348,7 @@ impl State {
                 None
             }
             // A dismissal queued behind another close moves nothing.
-            Action::Dismiss(opener) => self.menu.take().map(|_| Effect::Focus(opener)),
+            Action::Dismiss(opener) => self.menu.take().map(|_| Effect::ReturnFocus(opener)),
             // The application folds the filter as the board replaces it.
             Action::Layout(layout) => Some(Effect::Layout(layout)),
             Action::Sidebar(action) => {
@@ -2065,7 +2068,7 @@ mod tests {
             assert_eq!(opener, menu.control_id(role));
             assert!(matches!(
                 state.update(Action::Dismiss(opener.clone())),
-                Some(Effect::Focus(to)) if to == opener
+                Some(Effect::ReturnFocus(to)) if to == opener
             ));
             assert_eq!(state.menu, None);
             assert!(
