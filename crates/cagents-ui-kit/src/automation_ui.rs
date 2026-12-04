@@ -3605,13 +3605,11 @@ fn breadcrumb<'a>(
             Some(action) => {
                 let back = format!("Back to {text}");
                 crate::interaction::tooltip(
-                    crate::interaction::hover(
-                        widget::button::custom(label(text))
-                            .name(back.clone())
-                            .class(crumb_style())
-                            .padding([space::XXS, space::XS])
-                            .on_press_maybe((!busy).then_some(action)),
-                    ),
+                    widget::button::custom(label(text))
+                        .name(back.clone())
+                        .class(crumb_style())
+                        .padding([space::XXS, space::XS])
+                        .on_press_maybe((!busy).then_some(action)),
                     back,
                 )
             }

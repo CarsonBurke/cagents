@@ -2107,10 +2107,7 @@ impl Cagents {
         .height(20)
         .padding(Padding::from([0.0, design::GRID_UNIT * 1.5]))
         .on_press(Message::Device(Action::Menu(!open)));
-        let anchor = crate::interaction::tooltip(
-            crate::interaction::hover(control),
-            "Choose the device this window works on",
-        );
+        let anchor = crate::interaction::tooltip(control, "Choose the device this window works on");
         self.chrome_popover(chrome_ui::Popup::Device, anchor, open)
     }
 

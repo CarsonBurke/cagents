@@ -223,23 +223,22 @@ fn settings_choice<'a>(
             } else {
                 iced::widget::Space::new().width(16).height(16).into()
             };
-            interaction::hover(
-                widget::button::custom(
-                    widget::row::with_children(vec![marker, design::body(choice).into()])
-                        .spacing(space::S)
-                        .align_y(Alignment::Center),
-                )
-                .name(choice)
-                .class(sidebar::sidebar_button_style(selected))
-                .selected(selected)
-                .padding([space::XS, space::S])
-                .height(design::ROW_HEIGHT)
-                .width(Length::Fill)
-                .on_press(Action::SettingsChanged {
-                    field,
-                    value: value.to_owned(),
-                }),
+            widget::button::custom(
+                widget::row::with_children(vec![marker, design::body(choice).into()])
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
             )
+            .name(choice)
+            .class(sidebar::sidebar_button_style(selected))
+            .selected(selected)
+            .padding([space::XS, space::S])
+            .height(design::ROW_HEIGHT)
+            .width(Length::Fill)
+            .on_press(Action::SettingsChanged {
+                field,
+                value: value.to_owned(),
+            })
+            .into()
         })
         .collect();
     setting_field(
@@ -1644,31 +1643,29 @@ fn dictation_group<'a>(
             } else {
                 iced::widget::Space::new().width(16).height(16).into()
             };
-            let choice = interaction::hover(
-                widget::button::custom(
-                    widget::row::with_children(vec![
-                        marker,
-                        widget::column::with_children(vec![
-                            design::body(model.name).into(),
-                            design::caption(format!("{} · {status}", model.languages))
-                                .class(cosmic::theme::Text::Custom(design::secondary_text))
-                                .into(),
-                        ])
-                        .into(),
+            let choice = widget::button::custom(
+                widget::row::with_children(vec![
+                    marker,
+                    widget::column::with_children(vec![
+                        design::body(model.name).into(),
+                        design::caption(format!("{} · {status}", model.languages))
+                            .class(cosmic::theme::Text::Custom(design::secondary_text))
+                            .into(),
                     ])
-                    .spacing(space::S)
-                    .align_y(Alignment::Center),
-                )
-                .name(model.name)
-                .class(sidebar::sidebar_button_style(selected))
-                .selected(selected)
-                .padding([space::XS, space::S])
-                .width(Length::Fill)
-                .on_press(Action::SettingsChanged {
-                    field: SettingsField::DictationModel,
-                    value: model.id.to_owned(),
-                }),
-            );
+                    .into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+            )
+            .name(model.name)
+            .class(sidebar::sidebar_button_style(selected))
+            .selected(selected)
+            .padding([space::XS, space::S])
+            .width(Length::Fill)
+            .on_press(Action::SettingsChanged {
+                field: SettingsField::DictationModel,
+                value: model.id.to_owned(),
+            });
             let command: Element<'a, Action> = if downloading.is_some() {
                 ui_controls::button::quiet("Cancel")
                     .on_press(Action::CancelDictationDownload)
@@ -1687,7 +1684,7 @@ fn dictation_group<'a>(
                     )
                     .into()
             };
-            widget::row::with_children(vec![choice, command])
+            widget::row::with_children(vec![choice.into(), command])
                 .spacing(space::S)
                 .align_y(Alignment::Center)
                 .into()

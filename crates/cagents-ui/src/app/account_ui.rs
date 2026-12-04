@@ -6964,8 +6964,7 @@ impl Cagents {
         .on_press(Message::AccountUi(Action::Popover(Some(
             popover_account.map_or_else(|| lead.id.clone(), |account| account.id.clone()),
         ))));
-        let anchor =
-            crate::interaction::tooltip(crate::interaction::hover(button), summary.tooltip);
+        let anchor = crate::interaction::tooltip(button, summary.tooltip);
         Some(self.chrome_popover(chrome_ui::Popup::Account(provider), anchor, open))
     }
 

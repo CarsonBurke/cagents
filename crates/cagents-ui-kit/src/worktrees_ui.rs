@@ -1071,7 +1071,7 @@ impl<'a> View<'a> {
             .on_press_maybe(self.sidebar(SidebarAction::ActivateRow(Activation::open(
                 Current::Project(project),
             ))));
-        let row = widget::mouse_area(crate::interaction::hover(button));
+        let row = widget::mouse_area(button);
         if self.modal_open {
             row.into()
         } else {
@@ -1238,7 +1238,7 @@ impl<'a> View<'a> {
             .padding([space::XS + space::XXS, space::S])
             .width(Length::Fill)
             .on_press_maybe(open.and_then(|open| self.sidebar(open)));
-        let row = widget::mouse_area(crate::interaction::hover(button));
+        let row = widget::mouse_area(button);
         if self.modal_open || deleting {
             row.into()
         } else {

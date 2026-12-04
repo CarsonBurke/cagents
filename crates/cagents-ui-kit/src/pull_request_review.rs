@@ -2732,16 +2732,15 @@ impl State {
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .height(Length::Fill);
-        crate::interaction::hover(
-            button::custom(content)
-                .class(sidebar_button_style(selected))
-                .name(format!("Review {}", row.path.display()))
-                .selected(selected)
-                .padding([0.0, space::XS])
-                .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
-                .width(Length::Fill)
-                .on_press_maybe((!modal_open).then(|| Action::SelectFile(row.path.clone()))),
-        )
+        button::custom(content)
+            .class(sidebar_button_style(selected))
+            .name(format!("Review {}", row.path.display()))
+            .selected(selected)
+            .padding([0.0, space::XS])
+            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
+            .width(Length::Fill)
+            .on_press_maybe((!modal_open).then(|| Action::SelectFile(row.path.clone())))
+            .into()
     }
 
     fn directory_row<'a>(
@@ -3273,23 +3272,21 @@ pub fn browser_row<'a>(
     // above a held row must not move its press or focus to another number.
     crate::ui_controls::owned(
         pull_request.number,
-        crate::interaction::hover(
-            button::custom(content)
-                .class(sidebar_button_style(selected))
-                .name(format!(
-                    "Review {} pull request #{} {}",
-                    state
-                        .unwrap_or(WorktreePullRequestState::Open)
-                        .label()
-                        .to_lowercase(),
-                    pull_request.number,
-                    pull_request.title
-                ))
-                .selected(selected)
-                .padding([space::XS, space::S])
-                .width(Length::Fill)
-                .on_press_maybe((!modal_open).then_some(Action::Select(pull_request.number))),
-        ),
+        button::custom(content)
+            .class(sidebar_button_style(selected))
+            .name(format!(
+                "Review {} pull request #{} {}",
+                state
+                    .unwrap_or(WorktreePullRequestState::Open)
+                    .label()
+                    .to_lowercase(),
+                pull_request.number,
+                pull_request.title
+            ))
+            .selected(selected)
+            .padding([space::XS, space::S])
+            .width(Length::Fill)
+            .on_press_maybe((!modal_open).then_some(Action::Select(pull_request.number))),
     )
 }
 

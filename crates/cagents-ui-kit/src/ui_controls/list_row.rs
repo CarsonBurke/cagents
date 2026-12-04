@@ -243,7 +243,7 @@ impl<'a, Message: Clone + 'a> From<ListRow<'a, Message>> for Element<'a, Message
         if let Some(name) = name {
             button = button.name(name);
         }
-        crate::interaction::hover(button)
+        button.into()
     }
 }
 

@@ -1194,10 +1194,9 @@ fn tab_title_style() -> cosmic::theme::Button {
     cosmic::theme::Button::Custom {
         active: Box::new(appearance),
         disabled: Box::new(|_| widget::button::Style::new()),
-        hovered: Box::new(|focused, theme| widget::button::Style {
-            background: Some(iced::Background::Color(ui_controls::hover_fill(theme))),
-            ..appearance(focused, theme)
-        }),
+        // The tab's hover overlay answers the pointer across the title and
+        // its close control; a fill of the title's own would stack on it.
+        hovered: Box::new(appearance),
         pressed: Box::new(|focused, theme| widget::button::Style {
             background: Some(iced::Background::Color(ui_controls::pressed_fill(theme))),
             ..appearance(focused, theme)
@@ -5891,16 +5890,15 @@ impl Editor {
         }
         let navigation =
             widget::column::with_children(SettingsCategory::ALL.into_iter().map(|category| {
-                cagents_ui_kit::interaction::hover(
-                    widget::button::custom(design::body(category.label()))
+                widget::button::custom(design::body(category.label()))
                         .class(cagents_ui_kit::sidebar::sidebar_button_style(
                             category == self.settings_category,
                         ))
                         .selected(category == self.settings_category)
                         .on_press(Message::SelectSettingsCategory(category))
                         .height(design::ROW_HEIGHT)
-                        .width(Length::Fill),
-                )
+                        .width(Length::Fill)
+                        .into()
             }))
             .spacing(design::GRID_UNIT)
             .padding([2.0 * design::GRID_UNIT, design::GRID_UNIT])
