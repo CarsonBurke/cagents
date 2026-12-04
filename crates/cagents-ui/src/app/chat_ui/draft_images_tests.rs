@@ -1022,7 +1022,17 @@ fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once
             .collect();
         app.chat_runtime_mut(other).unwrap().attach(files);
         let ticket = app.chat_runtime_mut(other).unwrap().begin_text_paste();
-        drop(app.handle_chat_ui(Action::PastedText(ticket, Some(reference.clone()))));
+        let task = app.handle_chat_ui(Action::PastedText(ticket.clone(), Some(reference.clone())));
+        assert!(task.units() > 0);
+        drop(task);
+        let carried = attachment_inserts::CarriedImages::read(vec![image.clone()], false, |_| {
+            panic!("the local fixture must use its own receipts")
+        });
+        drop(app.handle_chat_ui(Action::CarriedPastePrepared(
+            ticket,
+            Arc::new(reference.clone()),
+            carried,
+        )));
         let runtime = app.chat_runtime_mut(other).unwrap();
         assert_eq!(runtime.composer.text(), reference);
         assert_eq!(runtime.attachments.len(), limit);

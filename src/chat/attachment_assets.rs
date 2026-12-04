@@ -654,6 +654,23 @@ pub fn resolve(attachment: &Attachment) -> Result<Attachment, String> {
 pub fn read(reference: &ImageReference, limit: usize) -> Result<Vec<u8>, String> {
     store(false)?.read(reference, limit)
 }
+
+/// Size metadata for immutable receipts, in request order. Missing and
+/// foreign receipts have no size on this backend.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn sizes(references: &[ImageReference]) -> Result<Vec<Option<u64>>, String> {
+    let store = store(false)?;
+    let registry = store.read_registry()?;
+    Ok(references
+        .iter()
+        .map(|reference| {
+            store
+                .receipt(&registry, reference)
+                .ok()
+                .map(|receipt| receipt.bytes)
+        })
+        .collect())
+}
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn restore_reference(reference: &ImageReference, source: &str) -> Option<ImageReference> {
     store(false).ok()?.restore(reference, source)

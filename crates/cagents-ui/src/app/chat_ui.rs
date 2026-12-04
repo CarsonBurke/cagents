@@ -553,6 +553,12 @@ pub enum Action {
         Option<clipboard_image::Image>,
     ),
     PastedText(attachment_inserts::Work<draft_input::Text>, Option<String>),
+    PastedPlainText(draft_input::Ticket<draft_input::Text>, Option<String>),
+    CarriedPastePrepared(
+        attachment_inserts::Work<draft_input::Text>,
+        Arc<String>,
+        attachment_inserts::CarriedImages,
+    ),
     /// A clipboard image the chat cannot take, offered without any text to
     /// paste in its place.
     PasteRefused(attachment_inserts::Work<draft_input::Text>, &'static str),
@@ -562,6 +568,12 @@ pub enum Action {
     ),
     AttachmentsPrepared(
         attachment_inserts::Work<draft_input::Files>,
+        Result<Vec<Attachment>, clipboard_image::StagingError>,
+    ),
+    DropPrepared(
+        attachment_inserts::Work<draft_input::Files>,
+        Provider,
+        Arc<file_drop::Insertion>,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
     /// How much of an attachment being sent to a device window's device has
@@ -1193,9 +1205,12 @@ impl Action {
             Self::Paste(..) => "Paste",
             Self::PastedImage(..) => "PastedImage",
             Self::PastedText(..) => "PastedText",
+            Self::PastedPlainText(..) => "PastedPlainText",
+            Self::CarriedPastePrepared(..) => "CarriedPastePrepared",
             Self::PasteRefused(..) => "PasteRefused",
             Self::ImageSaved(..) => "ImageSaved",
             Self::AttachmentsPrepared(..) => "AttachmentsPrepared",
+            Self::DropPrepared(..) => "DropPrepared",
             Self::AttachmentProgress(..) => "AttachmentProgress",
             Self::Submit(..) => "Submit",
             Self::SubmitControl(..) => "SubmitControl",
@@ -1407,12 +1422,15 @@ impl Action {
                 | Self::Attached(..)
                 | Self::PastedImage(..)
                 | Self::PastedText(..)
+                | Self::PastedPlainText(..)
+                | Self::CarriedPastePrepared(..)
                 | Self::PasteRefused(..)
                 | Self::DictationUpdate(..)
                 | Self::DictationIdle(..)
                 | Self::DictationOverdue(..)
                 | Self::ImageSaved(..)
                 | Self::AttachmentsPrepared(..)
+                | Self::DropPrepared(..)
                 | Self::AttachmentProgress(..)
                 | Self::ImageLoaded(..)
                 | Self::LoadFigure(..)
@@ -4786,28 +4804,19 @@ impl Runtime {
     /// Attaches the images a paste brought from another draft, whose
     /// references it put in this one; see [`draft_images::Copied`]. Those
     /// this chat can't take stay text, and the composer says why.
-    fn carry_images(&mut self, carried: &[Attachment]) {
+    fn carry_images(&mut self, carried: attachment_inserts::CarriedImages) {
         let holds = |attachments: &[Attachment], image: &Attachment| {
             attachments.iter().any(|held| {
                 held.reference.as_ref().map(|r| r.id) == image.reference.as_ref().map(|r| r.id)
             })
         };
-        let new: Vec<Attachment> = carried
-            .iter()
-            .filter(|image| !holds(&self.attachments, image))
-            .cloned()
-            .collect();
-        if new.is_empty() {
+        let rules = chat::AttachmentRules::for_provider(self.session.launch.provider);
+        let (fits, too_large) = carried.partition(rules.max_image_bytes, |image| {
+            !holds(&self.attachments, image)
+        });
+        if fits.is_empty() && too_large.is_empty() {
             return;
         }
-        let rules = chat::AttachmentRules::for_provider(self.session.launch.provider);
-        // A size this device can't read is left for the provider to check
-        // when the message is sent, as with any image of another device.
-        let (fits, too_large): (Vec<_>, Vec<_>) = new.into_iter().partition(|image| {
-            std::fs::metadata(&image.path)
-                .ok()
-                .is_none_or(|metadata| metadata.len() <= rules.max_image_bytes)
-        });
         let room = if self.accepts_draft_attachments() {
             rules.max_count.map_or(usize::MAX, |limit| {
                 limit.saturating_sub(self.attachments.len() + self.attachment_inserts.image_saves())
@@ -16739,9 +16748,14 @@ impl Cagents {
         };
         let insertion_before = match &action {
             Action::PastedImage(job, ..) => Some(job.target()),
-            Action::PastedText(job, ..) | Action::PasteRefused(job, ..) => Some(job.target()),
+            Action::PastedText(job, ..)
+            | Action::CarriedPastePrepared(job, ..)
+            | Action::PasteRefused(job, ..) => Some(job.target()),
+            Action::PastedPlainText(input, ..) => Some(input.id().target().into()),
             Action::ImageSaved(job, ..) => Some(job.target()),
-            Action::AttachmentsPrepared(job, ..) => Some(job.target()),
+            Action::AttachmentsPrepared(job, ..) | Action::DropPrepared(job, ..) => {
+                Some(job.target())
+            }
             Action::HistoryOlder(target) | Action::HistoryNewer(target) => Some(*target),
             _ => action.mutation_target(),
         }
@@ -16762,7 +16776,6 @@ impl Cagents {
             | Action::HistoryNewer(target)
             | Action::AppendProviderDraft(target)
             | Action::AcceptSuggestion(target, _) => Some(*target),
-            Action::PastedText(job, ..) => Some(job.target()),
             _ => None,
         };
         let failed_start_cleanup = match &action {
@@ -19159,12 +19172,18 @@ impl Cagents {
                 };
                 // The editor's own menu pastes here rather than through
                 // `Action::Paste`.
-                let carried = match (&action, &self.chat_ui.copied_images) {
-                    (text_editor::Action::Edit(text_editor::Edit::Paste(text)), Some(copied)) => {
-                        copied.carried(text).to_vec()
+                if let (text_editor::Action::Edit(text_editor::Edit::Paste(text)), Some(copied)) =
+                    (&action, &self.chat_ui.copied_images)
+                {
+                    let carried = copied.carried(text);
+                    if !carried.is_empty() {
+                        let carried = carried.to_vec();
+                        return Task::batch([
+                            stop,
+                            self.paste_editor_images(target, text.clone(), carried),
+                        ]);
                     }
-                    _ => Vec::new(),
-                };
+                }
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     if action.is_edit() {
                         runtime.dismiss_suggestion();
@@ -19174,7 +19193,6 @@ impl Cagents {
                     let rescroll = !matches!(action, text_editor::Action::Scroll { .. })
                         && runtime.completion.restart(action.is_edit());
                     runtime.composer_action(action);
-                    runtime.carry_images(&carried);
                     if rescroll {
                         return Task::batch([stop, view::completion_scroll(target, 0.0)]);
                     }
@@ -19184,10 +19202,13 @@ impl Cagents {
             action @ (Action::Paste(..)
             | Action::PastedImage(..)
             | Action::PastedText(..)
+            | Action::PastedPlainText(..)
+            | Action::CarriedPastePrepared(..)
             | Action::PasteRefused(..)
             | Action::ImageSaved(..)
             | Action::AttachmentProgress(..)
-            | Action::AttachmentsPrepared(..)) => return self.handle_attachment_action(action),
+            | Action::AttachmentsPrepared(..)
+            | Action::DropPrepared(..)) => return self.handle_attachment_action(action),
             Action::AppendProviderDraft(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(provided) = &runtime.snapshot.composer
