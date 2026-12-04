@@ -21,117 +21,7 @@ enum Line {
         opens: bool,
         info_done: bool,
     },
-    HtmlStart(HtmlStart),
     Text,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct HtmlStart {
-    prefix: [u8; 9],
-    len: u8,
-    block: Option<Html>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Html {
-    kind: HtmlKind,
-    matched: u8,
-    closed: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum HtmlKind {
-    Comment,
-    Pre,
-    Script,
-    Style,
-    Textarea,
-}
-
-impl HtmlKind {
-    const OPENERS: [(&'static [u8], Self); 5] = [
-        (b"<!--", Self::Comment),
-        (b"<pre", Self::Pre),
-        (b"<script", Self::Script),
-        (b"<style", Self::Style),
-        (b"<textarea", Self::Textarea),
-    ];
-
-    fn closing(self) -> &'static [u8] {
-        match self {
-            Self::Comment => b"-->",
-            Self::Pre => b"</pre>",
-            Self::Script => b"</script>",
-            Self::Style => b"</style>",
-            Self::Textarea => b"</textarea>",
-        }
-    }
-}
-
-impl HtmlStart {
-    fn push(&mut self, mut bytes: &[u8]) -> bool {
-        while self.block.is_none() {
-            let Some((&byte, rest)) = bytes.split_first() else {
-                return true;
-            };
-            let len = usize::from(self.len);
-            let prefix = &self.prefix[..len];
-            if let Some((_, kind)) = HtmlKind::OPENERS.iter().find(|(opener, kind)| {
-                *opener == prefix
-                    && (*kind == HtmlKind::Comment || matches!(byte, b' ' | b'\t' | b'\r' | b'>'))
-            }) {
-                self.block = Some(Html {
-                    kind: *kind,
-                    matched: 0,
-                    closed: false,
-                });
-                break;
-            }
-            let Some(slot) = self.prefix.get_mut(len) else {
-                return false;
-            };
-            *slot = byte.to_ascii_lowercase();
-            self.len += 1;
-            if !HtmlKind::OPENERS
-                .iter()
-                .any(|(opener, _)| opener.starts_with(&self.prefix[..=len]))
-            {
-                return false;
-            }
-            bytes = rest;
-        }
-        if let Some(block) = &mut self.block {
-            block.push(bytes);
-        }
-        true
-    }
-
-    fn finish(mut self) -> Option<Html> {
-        self.push(b" ");
-        self.block.filter(|block| !block.closed)
-    }
-}
-
-impl Html {
-    fn push(&mut self, bytes: &[u8]) {
-        if self.closed {
-            return;
-        }
-        let closing = self.kind.closing();
-        for &byte in bytes {
-            if byte == closing[usize::from(self.matched)] {
-                self.matched += 1;
-                if usize::from(self.matched) == closing.len() {
-                    self.closed = true;
-                    break;
-                }
-            } else if self.kind == HtmlKind::Comment && self.matched == 2 && byte == b'-' {
-                // The last two hyphens can still start a comment closer.
-            } else {
-                self.matched = u8::from(byte == closing[0]);
-            }
-        }
-    }
 }
 
 /// The synthetic opener for code whose real opener is outside the row.
@@ -257,11 +147,7 @@ impl Line {
         matches!(self, Self::Marker { fence, closes: true, .. }
             if fence.marker == open.marker && fence.length >= open.length)
     }
-    fn push(&mut self, bytes: &[u8]) {
-        self.push_with_html(bytes, false);
-    }
-
-    fn push_with_html(&mut self, mut bytes: &[u8], allow_html: bool) {
+    fn push(&mut self, mut bytes: &[u8]) {
         if let Self::Blank(indent) = self {
             let whitespace = bytes
                 .iter()
@@ -274,19 +160,6 @@ impl Line {
             };
             bytes = &bytes[whitespace..];
             let Some(&marker) = bytes.first() else { return };
-            if *indent <= 3 && allow_html && marker == b'<' {
-                let mut start = HtmlStart {
-                    prefix: [0; 9],
-                    len: 0,
-                    block: None,
-                };
-                *self = if start.push(bytes) {
-                    Self::HtmlStart(start)
-                } else {
-                    Self::Text
-                };
-                return;
-            }
             if *indent > 3 || !matches!(marker, b'`' | b'~') {
                 *self = Self::Text;
                 return;
@@ -304,12 +177,6 @@ impl Line {
                 opens: true,
                 info_done: false,
             };
-        }
-        if let Self::HtmlStart(start) = self {
-            if !start.push(bytes) {
-                *self = Self::Text;
-            }
-            return;
         }
         if let Self::Marker {
             fence,
@@ -361,7 +228,6 @@ impl Line {
 pub(super) struct Scan {
     block: Block,
     line: Line,
-    html: Option<Html>,
 }
 
 impl Default for Scan {
@@ -369,7 +235,6 @@ impl Default for Scan {
         Self {
             block: Block::Prose,
             line: Line::Blank(0),
-            html: None,
         }
     }
 }
@@ -385,39 +250,16 @@ impl Scan {
     pub(super) fn push(&mut self, body: &str) {
         for line in body.split_inclusive('\n') {
             if let Some(line) = line.strip_suffix('\n') {
-                self.push_line(line.as_bytes());
+                self.line.push(line.as_bytes());
                 self.finish_line();
             } else {
-                self.push_line(line.as_bytes());
+                self.line.push(line.as_bytes());
             }
         }
-    }
-
-    fn push_line(&mut self, bytes: &[u8]) {
-        if let Some(html) = &mut self.html {
-            html.push(bytes);
-        }
-        // The renderer escapes HTML. Its Markdown fences still count, even
-        // where we keep the surrounding HTML source together for paging.
-        self.line.push_with_html(
-            bytes,
-            self.html.is_none() && matches!(self.block, Block::Prose),
-        );
     }
 
     fn finish_line(&mut self) {
         let line = std::mem::replace(&mut self.line, Line::Blank(0));
-        if let Some(html) = &mut self.html {
-            if html.closed {
-                self.html = None;
-            } else {
-                html.matched = 0;
-            }
-        }
-        if let Line::HtmlStart(start) = line {
-            self.html = start.finish();
-            return;
-        }
         let Line::Marker { fence, opens, .. } = line else {
             return;
         };
@@ -429,10 +271,6 @@ impl Scan {
             Block::Prose if opens => self.block = Block::Code(fence),
             _ => {}
         }
-    }
-
-    fn protects_html(self) -> bool {
-        self.html.is_some() || matches!(self.line, Line::HtmlStart(_))
     }
 
     fn display_fence(self) -> Option<Fence> {
@@ -524,17 +362,7 @@ fn paragraph_boundary(line: &str) -> bool {
     if line.trim().is_empty() {
         return false;
     }
-    let Some(content) = indented(line) else {
-        return false;
-    };
-    if content.starts_with('<')
-        && matches!(
-            pulldown_cmark::Parser::new(content).next(),
-            Some(pulldown_cmark::Event::Start(pulldown_cmark::Tag::HtmlBlock))
-        )
-    {
-        return false;
-    }
+    // Treat tag-like text such as `<pre>` as prose, as markdown_source does.
     !line.starts_with([' ', '\t', '>', '-', '+', '*'])
         && !line
             .trim_start_matches(|ch: char| ch.is_ascii_digit())
@@ -553,7 +381,7 @@ impl Part {
         for at in memchr::memchr_iter(b'\n', body.as_bytes()) {
             let begins = matches!(end.line, Line::Blank(0));
             let line = &body[newline..at];
-            end.push_line(line.as_bytes());
+            end.line.push(line.as_bytes());
             if matches!(end.block, Block::Prose) {
                 references |= memchr::memmem::find(line.as_bytes(), b"]:").is_some();
                 if begins && reference_definition(line, &body[at + 1..]) {
@@ -561,7 +389,7 @@ impl Part {
                     blank = None;
                     pending_blank = None;
                 }
-                if !reference && !end.protects_html() {
+                if !reference {
                     if matches!(end.line, Line::Blank(_)) {
                         pending_blank = Some(at + 1);
                     } else if let Some(candidate) = pending_blank.take()
@@ -591,7 +419,7 @@ impl Part {
                 blank = Some(candidate);
             }
         }
-        end.push_line(remainder.as_bytes());
+        end.line.push(remainder.as_bytes());
         Self {
             input,
             end,
@@ -770,7 +598,7 @@ impl Page {
             let (stop, following_fence, next_seam) = if let Some(stop) = trailing.or(scanned.blank)
             {
                 (stop, None, Seam::Paragraph)
-            } else if bytes + next.len() > ROW_BYTES && !scan.protects_html() && !keep_trailing {
+            } else if bytes + next.len() > ROW_BYTES && !keep_trailing {
                 // A physical line boundary also keeps a split code line
                 // from being interpreted as a delimiter in the next row.
                 let stop = if scanned.newline > 0 {
@@ -960,26 +788,16 @@ mod tests {
     }
 
     #[test]
-    fn blank_lines_do_not_split_multiline_html() {
-        for (opener, rest, closer) in [
-            ("<!", "-- comment\n", "--->"),
-            ("<PRE", ">\n", "</pre>"),
-            ("<scr", "ipt type=\"text/javascript\">\n", "</script>"),
-        ] {
-            let body = format!(
-                "{rest}\n```\n\n{}```\n\n",
-                "content\n".repeat(ROW_BYTES / 8)
-            );
-            let following = format!("{closer}\n\nPlain prose.\n");
-            let rendered = rows(&[opener, &body, &following, "Last line.\n"]);
-            assert_eq!(
-                rendered,
-                [
-                    format!("{opener}{body}{closer}\n\n"),
-                    "Plain prose.\nLast line.\n".into(),
-                ]
-            );
-        }
+    fn a_line_starting_with_an_html_tag_allows_paragraph_cuts_on_both_sides() {
+        let intro = "Introduction.\n\n";
+        let tag = "<pre> blocks keep whitespace.\n\n";
+        let next = "The following paragraph is separate.\n";
+        assert_eq!(rows(&[intro, tag, next]), [intro, tag, next]);
+        let tag_line = tag.strip_suffix('\n').unwrap();
+        assert_eq!(
+            rows(&[&format!("{intro}{tag_line}"), next]),
+            [intro.to_owned(), format!("{tag_line}{next}")]
+        );
     }
 
     #[test]
@@ -1013,11 +831,6 @@ mod tests {
             Part::scan("Prefix\n\n<https://example.test>", Scan::default())
                 .blank
                 .is_some()
-        );
-        assert!(
-            Part::scan("Prefix\n\n<script>\n", Scan::default())
-                .blank
-                .is_none()
         );
         assert!(
             Part::scan("[label]: /test\n\nUse [label].", Scan::default())

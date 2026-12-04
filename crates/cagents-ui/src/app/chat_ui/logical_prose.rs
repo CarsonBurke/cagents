@@ -1421,6 +1421,37 @@ mod tests {
     }
 
     #[test]
+    fn an_unclosed_pre_tag_before_the_window_allows_forced_row_cuts() {
+        let opener = "<pre> blocks keep whitespace.\n";
+        let message = format!("{opener}{}", "x".repeat(READ_BYTES + PART - opener.len()));
+        let window = 1..5;
+        let raw = snapshot(
+            parts("answer", &message, window.clone()),
+            Some(source(message.len())),
+        );
+        let mut state = State::default();
+        state.project(raw.clone());
+        finish_test_prefix(&mut state, &message);
+        let projected = state.project(raw);
+
+        assert_eq!(projected.items.len(), 2);
+        assert!(
+            projected
+                .items
+                .iter()
+                .all(|item| body(item).len() <= page::ROW_BYTES)
+        );
+        assert_eq!(
+            projected
+                .items
+                .iter()
+                .map(|item| body(item))
+                .collect::<String>(),
+            message[window.start * PART..window.end * PART]
+        );
+    }
+
+    #[test]
     fn a_paged_answer_keeps_split_sentences_together_and_reuses_interior_rows() {
         let separator = "\r\n \t\r\n";
         let sentence = "Final report line 089224: every check passed 🦀.";
