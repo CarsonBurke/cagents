@@ -17,6 +17,8 @@ leaves out; a copy holding that line holds the whole original. The prompt
 `full-child-history` fills its live buffer before sending the saved transcript.
 `hold-for-update` keeps a turn active until the client aborts it.
 `yield-before-result` emits a background reply before the original prompt result.
+`fixture-omp-stale-roster` in the fixture's .config replays a roster reply
+that arrives after its detached worker has finished.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
 new one.
 
@@ -47,6 +49,8 @@ FIRST_LINE = "The fixture request failed."
 RETRY_CHILD = "retry-worker"
 RETRY_TASK = "Check the offline retry path."
 RETRY_ERROR = "The provider ran out of quota."
+ROSTER_CHILD = "roster-worker"
+ROSTER_TASK = "Check the saved records."
 
 
 def diagnostic(size):
@@ -82,9 +86,11 @@ def message(role, timestamp, text=None, error=None):
 
 
 class Peer:
-    def __init__(self, session, large_history):
+    def __init__(self, session, large_history, stale_roster):
         self.session = session
         self.large_history = large_history
+        self.stale_roster = stale_roster and not large_history
+        self.roster_sent = False
         self.chunk_id = 0
         self.clock = 100
         self.retry_status = None
@@ -95,6 +101,11 @@ class Peer:
             message("user", 1, "Start both offline workers."),
             message("assistant", 2, "Both workers failed. Their diagnostics are in their tabs."),
         ]
+        if self.stale_roster:
+            self.history = [
+                message("user", 1, "Check the saved records in the background."),
+                message("assistant", 2, "I delegated the check to a background worker."),
+            ]
 
     def send(self, frame):
         encoded = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
@@ -125,9 +136,14 @@ class Peer:
         self.send(frame)
 
     def state(self):
+        name = "OMP diagnostic fixture"
+        if self.large_history:
+            name = "Saved OMP output"
+        elif self.stale_roster:
+            name = "OMP roster fixture"
         state = {
             "sessionId": self.session,
-            "sessionName": "Saved OMP output" if self.large_history else "OMP diagnostic fixture",
+            "sessionName": name,
             "isStreaming": self.held_turn is not None,
             "isCompacting": False,
             "model": {"provider": "fixture", "id": "offline", "name": "Offline fixture"},
@@ -266,6 +282,22 @@ class Peer:
         self.retry_status = "failed"
         self.send({"type": "subagent_lifecycle", "payload": self.retry_worker()})
 
+    def roster_race(self, request):
+        if self.roster_sent:
+            self.answer(request, {"subagents": []})
+            return
+        self.roster_sent = True
+        worker = {"id": ROSTER_CHILD, "agent": "task", "description": "Records worker",
+                  "task": ROSTER_TASK}
+        self.send({"type": "subagent_lifecycle", "payload": {
+            **worker, "status": "started", "detached": True,
+        }})
+        snapshot = {**worker, "status": "running"}
+        self.send({"type": "subagent_lifecycle", "payload": {
+            **worker, "status": "completed", "detached": True,
+        }})
+        self.answer(request, {"subagents": [snapshot]})
+
     def handle(self, request):
         kind = request.get("type")
         if kind == "negotiate_protocol":
@@ -286,6 +318,9 @@ class Peer:
             if self.large_history:
                 self.answer(request, {"subagents": []})
                 return
+            if self.stale_roster:
+                self.roster_race(request)
+                return
             children = [
                 {"id": child, "agent": "task", "description": name,
                  "task": f"{name}: run the offline check", "status": "failed"}
@@ -295,6 +330,12 @@ class Peer:
                 children.append(self.retry_worker())
             self.answer(request, {"subagents": children})
         elif kind == "get_subagent_messages":
+            if self.stale_roster and request.get("subagentId") == ROSTER_CHILD:
+                self.answer(request, {"messages": [
+                    message("user", 10, ROSTER_TASK),
+                    message("assistant", 11, "The saved records match."),
+                ]})
+                return
             if request.get("subagentId") == RETRY_CHILD and self.retry_status is not None:
                 if self.delay_child_history:
                     self.delayed_retry_messages(request)
@@ -326,7 +367,9 @@ def main(arguments):
             session = arguments[index + 1]
         elif argument.startswith("--resume="):
             session = argument.split("=", 1)[1]
-    peer = Peer(session, (home / ".config/fixture-omp-large-history").is_file())
+    config = home / ".config"
+    peer = Peer(session, (config / "fixture-omp-large-history").is_file(),
+                (config / "fixture-omp-stale-roster").is_file())
     peer.send({"type": "ready"})
     for line in sys.stdin:
         line = line.strip()

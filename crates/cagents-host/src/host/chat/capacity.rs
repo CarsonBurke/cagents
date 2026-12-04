@@ -1141,6 +1141,13 @@ impl PendingRelease {
                 "History changed while its reader closed; resident data was preserved",
             ));
         }
+        self.require_current(host)?;
+        super::super::agent_execution::flush_observations(
+            host,
+            self.proof.session.id,
+            self.proof.execution_instance,
+        )
+        .map_err(super::retryable_unavailable)?;
         // Provider history proves the transcript, not the input it never saw.
         super::archive_completed_queue(
             host,

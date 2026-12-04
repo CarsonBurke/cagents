@@ -54,6 +54,7 @@ CASES = (
     Case("chat-composer-claude.sh", "CLAUDE_CONFIG_DIR", "version"),
     Case("console-transcript-claude.sh", "CLAUDE_CONFIG_DIR"),
     Case("execution-console-claude.sh", "CLAUDE_CONFIG_DIR"),
+    Case("exited-acp-queue.sh", "HOME"),
     Case("wait-outcomes-claude.sh", "CLAUDE_CONFIG_DIR"),
     Case("fixture-codex.sh", "CODEX_HOME", "login", "codex"),
     Case("rehearsal-codex.sh", "CODEX_HOME", "version", "codex"),
@@ -441,6 +442,14 @@ runpy.run_path(target,run_name='__main__')
 
 
 class FixtureEntryContracts(Home):
+    def test_exited_acp_queue_refuses_unmarked_working_directory(self):
+        self.marked()
+        command = self.prepare_case(Case("exited-acp-queue.sh", "HOME"))
+        before = snapshot(self.base)
+        result = self.run_command(command, cwd=self.account)
+        self.assert_refusal(result, "PWD", self.account)
+        self.assertEqual(snapshot(self.base), before)
+
     def test_claude_continuity_publishes_a_complete_completion_marker(self):
         provider = self.install_claude_continuity().resolve()
         root = provider.parent.parent

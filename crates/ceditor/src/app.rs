@@ -20,7 +20,7 @@ use cagents_ui_kit::{
     lsp::{LspDocumentId, LspEvent, LspManager, LspPosition, LspStatus},
     pull_request_review::{self, ReviewSource},
     repository_widget::{
-        self, ClipboardOp, CompletionTarget, EditorAction, EditorEdit, HunkStaging, LspIntent,
+        self, CompletionTarget, HunkStaging, LspIntent,
         OldPath, RepositoryAction, RepositoryFile, RepositoryRuntime,
     },
     sidebar::{
@@ -1831,44 +1831,6 @@ impl Editor {
             },
             true,
         )
-    }
-
-    fn editor_clipboard(&mut self, id: CardId, op: ClipboardOp) -> Task<Message> {
-        match op {
-            ClipboardOp::Copy => self
-                .tab(id)
-                .and_then(|tab| tab.runtime.selected_text())
-                .map_or_else(Task::none, |text| {
-                    iced::clipboard::write(text).map(cosmic::Action::App)
-                }),
-            ClipboardOp::Cut => {
-                let Some(text) = self.tab(id).and_then(|tab| tab.runtime.selected_text()) else {
-                    return Task::none();
-                };
-                Task::batch([
-                    iced::clipboard::write(text).map(cosmic::Action::App),
-                    self.update(Message::Repository(RepositoryAction::EditorAction {
-                        card: id,
-                        action: EditorAction::Edit(EditorEdit::Delete),
-                    })),
-                ])
-            }
-            ClipboardOp::Paste => iced::clipboard::read().map(move |text| {
-                cosmic::Action::App(match text {
-                    Some(text) => Message::Repository(RepositoryAction::EditorAction {
-                        card: id,
-                        action: EditorAction::Edit(EditorEdit::Paste(std::sync::Arc::new(text))),
-                    }),
-                    None => Message::RefreshVisible,
-                })
-            }),
-            ClipboardOp::SelectAll => {
-                self.update(Message::Repository(RepositoryAction::EditorAction {
-                    card: id,
-                    action: EditorAction::SelectAll,
-                }))
-            }
-        }
     }
 
     fn save_as(&mut self, id: CardId) -> Task<Message> {
@@ -3983,9 +3945,6 @@ impl Application for Editor {
                         }
                         return Task::none();
                     }
-                    if let RepositoryAction::Clipboard { card, op } = action {
-                        return self.editor_clipboard(card, op);
-                    }
                     if let RepositoryAction::OpenFile { path, .. } = action {
                         return self.request_file(id, path);
                     }
@@ -6023,7 +5982,7 @@ mod tests {
     use super::*;
     use cagents_ui_kit::{
         lsp::{LspDiagnostic, LspRequestId},
-        repository_widget::AsyncIdentity,
+        repository_widget::{AsyncIdentity, EditorAction},
     };
 
     // Kept byte-identical to the separately pinned native Find fixture by its

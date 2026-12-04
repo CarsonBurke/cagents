@@ -1014,6 +1014,167 @@ fn chat_delivery_survives_daemon_restart() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
+    use cagents::{
+        chat::{Command, PromptMode},
+        control::ControlClient,
+        terminal::ipc::ProtocolErrorCode,
+    };
+
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let mut fixture = Fixture::with_claude();
+    fixture.install_antigravity();
+    let project = fixture.root.path().join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    fixture.cli(&[
+        "agent",
+        "spawn",
+        "--provider",
+        "agy",
+        "--repository",
+        project,
+        "--surface",
+        "chat",
+        "--prompt",
+        "hold",
+    ]);
+    let socket = fixture.socket_path();
+    let mut wire = ChatWire::connect(&socket);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let session = loop {
+        let ServerResponse::ChatListed { mut sessions } = wire.request(ClientRequest::ChatList)
+        else {
+            panic!("expected the private daemon's chat inventory");
+        };
+        // The inventory can advertise a pending launch before it has an actor.
+        if let Some(session) = sessions
+            .pop()
+            .filter(|session| session.launch.session_id.is_some())
+        {
+            assert!(sessions.is_empty());
+            break session;
+        }
+        assert!(Instant::now() < deadline, "the offline agent did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let chat_id = session.id;
+    wire.attach_visible(session.clone());
+    let snapshot = |wire: &mut ChatWire| {
+        let ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } = wire.request(ClientRequest::ChatRead {
+            chat_id,
+            after_generation: None,
+        })
+        else {
+            panic!("missing direct fixture snapshot");
+        };
+        snapshot
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = snapshot(&mut wire);
+        assert!(!snapshot.exited, "offline chat ended: {:?}", snapshot.error);
+        if snapshot.busy && snapshot.ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the offline agent never began its held turn"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let text = "Unsent input held during the active turn. ".repeat(1024);
+    assert!(matches!(
+        wire.request(ClientRequest::ChatCommand {
+            chat_id,
+            command: Command::Prompt {
+                text: text.clone(),
+                attachments: Vec::new(),
+                mode: PromptMode::Queue,
+            },
+        }),
+        ServerResponse::Accepted
+    ));
+    let [queued] = &snapshot(&mut wire).queued_messages[..] else {
+        panic!("expected one held prompt");
+    };
+    let id = queued.id.clone();
+    let ServerResponse::ChatClosed {
+        chat_id: closed,
+        snapshot,
+    } = wire.request(ClientRequest::ChatClose { chat_id })
+    else {
+        panic!("direct fixture chat did not close");
+    };
+    assert_eq!(closed, chat_id);
+    assert!(
+        wire.try_request(ClientRequest::ChatRead {
+            chat_id,
+            after_generation: None
+        })
+        .is_err()
+    );
+    let mut current = session.clone();
+    current.launch.session_id = snapshot.session_id.clone();
+    current.native_continuity = snapshot.native_continuity.clone();
+
+    // The old record has been removed and the window has never read its queue.
+    drop(wire);
+    fixture.restart_daemon();
+    let mut reader = ControlClient::connect(&socket).unwrap();
+    let predecessor = session.proof.as_ref().unwrap();
+    assert_ne!(reader.proof(), predecessor);
+    assert_eq!(reader.proof().boot_id, predecessor.boot_id);
+    let mut different = current.clone();
+    different
+        .launch
+        .recipe
+        .arguments
+        .push("another launch".into());
+    assert!(matches!(
+        reader.read_exited_chat_queue(different.clone()),
+        Err(cagents::control::ControlError::Remote {
+            code: ProtocolErrorCode::ProofMismatch,
+            ..
+        })
+    ));
+    reader
+        .commit_exited_chat_queue(different, vec![id.clone()])
+        .unwrap();
+    reader
+        .commit_exited_chat_queue(current.clone(), vec!["another-input".into()])
+        .unwrap();
+    for source in [session, current.clone()] {
+        let receipt = reader.read_exited_chat_queue(source).unwrap().unwrap();
+        let [recovered] = &receipt.messages[..] else {
+            panic!("expected one recovered prompt");
+        };
+        assert_eq!(recovered.id, id);
+        assert_eq!(recovered.text, text);
+    }
+    reader
+        .commit_exited_chat_queue(current.clone(), vec![id.clone()])
+        .unwrap();
+    drop(reader);
+    fixture.restart_daemon();
+    let mut reader = ControlClient::connect(&socket).unwrap();
+    assert!(matches!(
+        reader.read_exited_chat_queue(current.clone()),
+        Err(cagents::control::ControlError::Remote {
+            code: ProtocolErrorCode::ProofMismatch,
+            ..
+        })
+    ));
+    reader.commit_exited_chat_queue(current, vec![id]).unwrap();
+}
+
 /// A confirmed update stops an agent's turn, and its daemon is killed
 /// before the provider says the turn stopped. The next daemon hears it from
 /// the retained provider and carries the turn on as the same run once the

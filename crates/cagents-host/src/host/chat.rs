@@ -106,6 +106,77 @@ pub(super) struct Record {
     pub(super) returning_terminal: bool,
 }
 
+/// Take a snapshot of provider identities before doing provider filesystem
+/// probes. Paging readers, reserved starts and closing actors still use facts.
+pub(super) fn hosted_transcript_launches(host: &SharedHost) -> Option<Vec<chat::Launch>> {
+    // Eviction rechecks under the session's storage lock. Defer if host work
+    // already owns the roster, since it could be waiting on that session.
+    let state = host.try_lock()?;
+    if state.shutting_down || state.startup_state() != crate::terminal_ipc::StartupState::Ready {
+        return None;
+    }
+    let supported =
+        |launch: &chat::Launch| matches!(launch.provider, Provider::Claude | Provider::Antigravity);
+    let mut hosted = Vec::new();
+    for record in state
+        .chats
+        .values()
+        .filter(|record| supported(&record.session.launch))
+    {
+        let launch = &record.session.launch;
+        let current = record.handle.session_id();
+        let home = (launch.provider == Provider::Antigravity)
+            .then(|| record.handle.recovery_environment().remove("HOME"));
+        for session in [
+            launch.session_id.as_ref(),
+            current
+                .as_ref()
+                .filter(|id| Some(*id) != launch.session_id.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let mut launch = launch.clone();
+            launch.session_id = Some(session.clone());
+            // Resolve Antigravity's hashed scope from the home the adapter
+            // actually started with, including a daemon-selected account.
+            if let Some(home) = &home {
+                launch.recipe.unset_environment.remove("HOME");
+                if let Some(home) = home {
+                    launch
+                        .recipe
+                        .environment
+                        .insert("HOME".into(), home.clone());
+                } else {
+                    launch.recipe.environment.remove("HOME");
+                }
+            }
+            hosted.push(launch);
+        }
+    }
+    hosted.extend(
+        state
+            .chat_spawning
+            .values()
+            .map(|session| &session.launch)
+            .chain(
+                state
+                    .native_actor_startups
+                    .values()
+                    .flat_map(|startup| [&startup.source.launch, &startup.requested.launch]),
+            )
+            .chain(
+                state
+                    .native_closing
+                    .values()
+                    .flat_map(|close| [&close.source().launch, &close.named().launch]),
+            )
+            .filter(|launch| launch.session_id.is_some() && supported(launch))
+            .cloned(),
+    );
+    Some(hosted)
+}
+
 impl Record {
     /// Whether this attachment still runs a provider. A history reader stays
     /// resident to page saved text without running one.
@@ -3436,6 +3507,8 @@ fn start_publishing(
         }
         if let Some((previous, current)) = &replacing {
             previous.require_current(host)?;
+            super::agent_execution::flush_observations(host, previous.source.id, previous.instance)
+                .map_err(retryable_unavailable)?;
             archive_completed_queue(
                 host,
                 &previous.source,
@@ -5577,6 +5650,26 @@ pub(super) fn process(
     client: ClientId,
     request: ClientRequest,
 ) -> Result<ServerResponse, ProtocolError> {
+    process_admitted(host, client, request, &mut None)
+}
+
+pub(super) fn process_admitted(
+    host: &SharedHost,
+    client: ClientId,
+    request: ClientRequest,
+    shared: &mut Option<Shared<'_>>,
+) -> Result<ServerResponse, ProtocolError> {
+    let request = match request {
+        ClientRequest::ChatCommand { chat_id, command }
+        | ClientRequest::ChatDeliver {
+            chat_id, command, ..
+        } if reads_chat_cache(&command) => {
+            // Cache reads leave agent ownership unchanged. They also must not
+            // hold an agent's dispatch lock while an exclusive request runs.
+            return chat_command(host, client, chat_id, command, None, shared.take());
+        }
+        request => request,
+    };
     #[cfg(target_os = "linux")]
     if let ClientRequest::ChatCommand { chat_id, command }
     | ClientRequest::ChatDeliver {
@@ -5684,16 +5777,35 @@ pub(super) fn read_presentation(
         .map_err(read_failure)?;
     // A close, detach, replacement actor, or visibility change during
     // hydration must not publish data under the old attachment.
+    require_current_read_attachment(
+        host,
+        client,
+        chat_id,
+        &handle,
+        "Chat attachment changed while preparing its transcript",
+    )?;
+    Ok(response)
+}
+
+fn require_current_read_attachment(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+    handle: &Handle,
+    changed: &str,
+) -> Result<(), ProtocolError> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let current = attached(&state, client, chat_id)?;
-    if !current.handle.same_attachment(&handle)
+    if !current.handle.same_attachment(handle)
         || !current.subscribers.get(&client).copied().unwrap_or(false)
     {
-        return Err(error(
-            "Chat attachment changed while preparing its transcript",
-        ));
+        return Err(error(changed));
     }
-    Ok(response)
+    Ok(())
+}
+
+fn reads_chat_cache(command: &chat::Command) -> bool {
+    command.queries_file_changes() || matches!(command, chat::Command::ReadTextCopy { .. })
 }
 
 /// Runs `command` in the chat `chat_id`, once under `delivery` where it has
@@ -5704,7 +5816,9 @@ fn chat_command(
     chat_id: crate::model::TerminalId,
     command: crate::chat::Command,
     delivery: Option<crate::chat::DeliveryKey>,
+    shared: Option<Shared<'_>>,
 ) -> Result<ServerResponse, ProtocolError> {
+    let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
     let delivery = delivery.filter(|_| gives_work);
     let (handle, deliveries, registry, reopening) = {
@@ -5712,7 +5826,13 @@ fn chat_command(
         if state.shutting_down {
             return Err(unavailable("Daemon is shutting down"));
         }
-        let handle = attached(&state, client, chat_id)?.handle.clone();
+        let record = attached(&state, client, chat_id)?;
+        if reads_cache && !record.subscribers.get(&client).copied().unwrap_or(false) {
+            return Err(error(
+                "Make the chat visible before reading its cached content",
+            ));
+        }
+        let handle = record.handle.clone();
         let deliveries = delivery.and_then(|_| state.chat_deliveries.clone());
         let reopening = input_has_deferred_authority(&state, client, chat_id);
         let registry = delivery.and_then(|_| state.execution_registry.clone());
@@ -5720,24 +5840,31 @@ fn chat_command(
     };
     #[cfg(not(target_os = "linux"))]
     let _ = reopening;
-    if let crate::chat::Command::ReadTextCopy { source, offset } = &command {
-        let page = handle.text_copy(source, *offset).map_err(unavailable)?;
-        return Ok(ServerResponse::ChatTextCopy { chat_id, page });
-    }
-    // Only the changed files panel's queries go to the cache: asking
-    // the helper about any other command would hold a message or a
-    // stop behind a round trip it could fail. The panel shows a query
-    // that fails; the transcript does not.
-    if command.queries_file_changes() {
-        let reply = handle.file_query(&command).map_err(read_failure)?;
-        return Ok(match reply {
-            crate::chat::FileChangeReply::Files(summary) => {
-                ServerResponse::ChatFileChanges { chat_id, summary }
+    if reads_cache {
+        // These reads leave daemon custody unchanged, like a transcript read.
+        drop(shared);
+        let response = match &command {
+            chat::Command::ReadTextCopy { source, offset } => {
+                let page = handle.text_copy(source, *offset).map_err(unavailable)?;
+                ServerResponse::ChatTextCopy { chat_id, page }
             }
-            crate::chat::FileChangeReply::Patches(page) => {
-                ServerResponse::ChatFileChangePatches { chat_id, page }
-            }
-        });
+            _ => match handle.file_query(&command).map_err(read_failure)? {
+                chat::FileChangeReply::Files(summary) => {
+                    ServerResponse::ChatFileChanges { chat_id, summary }
+                }
+                chat::FileChangeReply::Patches(page) => {
+                    ServerResponse::ChatFileChangePatches { chat_id, page }
+                }
+            },
+        };
+        require_current_read_attachment(
+            host,
+            client,
+            chat_id,
+            &handle,
+            "Chat attachment changed while reading its cached content",
+        )?;
+        return Ok(response);
     }
     let outcome = if let Some(key) = delivery {
         use chat::failure::delivery::DELIVERY_NOT_SENT;
@@ -6008,10 +6135,6 @@ fn archive_completed_queue(
     if handle.actor_identity().is_some() || handle.is_read_only_history() {
         return Ok(());
     }
-    // A completed local writer can still have a run outcome awaiting the
-    // registry. Keep the exact resident until its final evidence commits.
-    super::agent_execution::flush_observations(host, original.id, execution)
-        .map_err(retryable_unavailable)?;
     let archive = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         Arc::clone(&state.exited_queue_archive)
@@ -6038,6 +6161,25 @@ fn completed_queue_owner(record: &Record, source: &Session, execution: Option<uu
         && !record.handle.is_close_only()
 }
 
+fn completed_queue_source(
+    source: &Session,
+    current: &HostSessionProof,
+) -> Result<Option<ProtocolError>, ProtocolError> {
+    match validate_proof(source.proof.as_ref(), current) {
+        Ok(()) => Ok(None),
+        Err(mismatch)
+            if source
+                .proof
+                .as_ref()
+                .is_some_and(|proof| proof.is_complete() && proof.boot_id == current.boot_id) =>
+        {
+            // A predecessor can name only the exact descriptor in a receipt.
+            Ok(Some(mismatch))
+        }
+        Err(mismatch) => Err(mismatch),
+    }
+}
+
 fn commit_completed_queue(
     host: &SharedHost,
     source: &Session,
@@ -6049,10 +6191,10 @@ fn commit_completed_queue(
     let identity = chat::exited_queue_fingerprint(queue_ids.iter().map(String::as_str));
     let (verified, archive) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        validate_proof(source.proof.as_ref(), state.proof())?;
-        let verified = state
-            .chats
-            .get(&source.id)
+        let verified = completed_queue_source(source, state.proof())?
+            .is_none()
+            .then(|| state.chats.get(&source.id))
+            .flatten()
             .filter(|record| completed_queue_owner(record, source, None))
             .map(|record| (record.execution_instance, record.handle.clone()));
         (verified, Arc::clone(&state.exited_queue_archive))
@@ -6064,22 +6206,20 @@ fn commit_completed_queue(
                     == identity
             })
     });
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    validate_proof(source.proof.as_ref(), state.proof())?;
-    let execution = resident.and_then(|(instance, handle)| {
-        state
-            .chats
-            .get(&source.id)
-            .filter(|record| {
-                completed_queue_owner(record, source, Some(instance))
-                    && record.handle.same_attachment(&handle)
-            })
-            .map(|_| instance)
-    });
-    // Keep this exact active-owner mark ordered with remove_chat. Archive
-    // writes are off this lock and check the mark before publication.
-    archive.commit(source, identity, execution);
-    Ok(())
+    if let Some((instance, handle)) = resident {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.chats.get(&source.id).is_some_and(|record| {
+            completed_queue_owner(record, source, Some(instance))
+                && record.handle.same_attachment(&handle)
+        }) {
+            // Order the resident mark with removal. The durable receipt is
+            // unlinked outside HostState and serialized with publication.
+            archive.mark_returned(instance);
+        }
+    }
+    // A predecessor's acknowledgement is still idempotent after its exact
+    // receipt has already been unlinked. It can never mark a resident owner.
+    archive.commit(source, identity)
 }
 
 fn completed_queue_page(
@@ -6092,10 +6232,13 @@ fn completed_queue_page(
     // and descriptor. A helper receipt may require I/O, so read it outside
     // HostState, then require the same owner before binding its bytes to us.
     let current = |record: &&Record| completed_queue_owner(record, source, execution);
-    let (owner, archive) = {
+    let (owner, archive, mismatch) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        validate_proof(source.proof.as_ref(), state.proof())?;
-        let owner = state.chats.get(&source.id);
+        let mismatch = completed_queue_source(source, state.proof())?;
+        let owner = mismatch
+            .is_none()
+            .then(|| state.chats.get(&source.id))
+            .flatten();
         let resident = owner.filter(current);
         if resident.is_none()
             && execution.is_some_and(|execution| {
@@ -6107,13 +6250,33 @@ fn completed_queue_page(
         (
             resident.map(|record| (record.execution_instance, record.handle.clone())),
             Arc::clone(&state.exited_queue_archive),
+            mismatch,
         )
     };
     // History names an exact descriptor without an execution. A replacement
     // may already own the pane ID, but the prior archived receipt still needs
     // to be returned before that ID can archive another receipt.
     let archived = if execution.is_none() || owner.is_none() {
-        archive.read(source, execution)?
+        match archive.read(source, execution)? {
+            queue_transfer::ReceiptLookup::Found(bytes) => Some(bytes),
+            queue_transfer::ReceiptLookup::MissingExecution => None,
+            queue_transfer::ReceiptLookup::MissingSource => {
+                let stopped = if execution.is_none() && owner.is_none() {
+                    crate::upgrade::floor::exited_queue(source)
+                        .map_err(retryable_unavailable)?
+                        .map(|queue| queue_transfer::encode(&queue))
+                        .transpose()?
+                } else {
+                    None
+                };
+                if stopped.is_none()
+                    && let Some(mismatch) = &mismatch
+                {
+                    return Err(mismatch.clone());
+                }
+                stopped
+            }
+        }
     } else {
         None
     };
@@ -6135,7 +6298,6 @@ fn completed_queue_page(
         return Ok(None);
     };
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    validate_proof(source.proof.as_ref(), state.proof())?;
     let same_source = match used_resident {
         Some((instance, handle)) => {
             state
@@ -6148,12 +6310,15 @@ fn completed_queue_page(
                         && !archive.returned(*instance)
                 })
         }
-        None => execution.is_none_or(|execution| {
-            state
-                .chats
-                .get(&source.id)
-                .is_none_or(|record| record.execution_instance != execution)
-        }),
+        None => {
+            mismatch.is_some()
+                || execution.is_none_or(|execution| {
+                    state
+                        .chats
+                        .get(&source.id)
+                        .is_none_or(|record| record.execution_instance != execution)
+                })
+        }
     };
     if state.shutting_down || !same_source {
         return Err(retryable_unavailable(
@@ -6518,13 +6683,13 @@ fn process_inner(
             Ok(ServerResponse::Detached)
         }
         ClientRequest::ChatCommand { chat_id, command } => {
-            chat_command(host, client, chat_id, command, None)
+            chat_command(host, client, chat_id, command, None, None)
         }
         ClientRequest::ChatDeliver {
             chat_id,
             command,
             delivery,
-        } => chat_command(host, client, chat_id, command, Some(delivery)),
+        } => chat_command(host, client, chat_id, command, Some(delivery), None),
         ClientRequest::ChatAcknowledge { chat_id, epoch } => {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // An attached terminal can explicitly acknowledge its conversation.
@@ -7243,6 +7408,8 @@ fn close_captured_with_startup(
         unavailable("Exact native final snapshot is unavailable; retirement remains unconfirmed")
     })?;
     target.require_current(host)?;
+    super::agent_execution::flush_observations(host, chat_id, target.instance)
+        .map_err(retryable_unavailable)?;
     let (current, retained, pending_cleanup, registered_codex_pair) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state
@@ -7976,7 +8143,7 @@ pub(super) fn stop_failed_upgrade_restore(
     preserve_notices: bool,
 ) -> Result<(), String> {
     let id = saved.source.id;
-    let (handle, terminal, session) = {
+    let (target, terminal, session) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state.chats.get(&id);
         let session = record
@@ -8009,17 +8176,15 @@ pub(super) fn stop_failed_upgrade_restore(
             }
             (_, None) => None,
         };
-        (
-            record.map(|record| record.handle.clone()),
-            terminal,
-            session,
-        )
+        (record.map(CloseTarget::from_record), terminal, session)
     };
-    if let Some(handle) = &handle {
+    if let Some(target) = &target {
+        let handle = &target.handle;
         handle.close()?;
         if !handle.is_completed() {
             return Err("The failed restart's provider teardown did not complete".into());
         }
+        super::agent_execution::flush_observations(host, id, target.instance)?;
         if handle.actor_identity().is_some() {
             // The previous agent binding still belongs to the checkpoint.
             retained_actor::finish_failed_upgrade_restart(host, handle, &session)?;
@@ -8042,8 +8207,8 @@ pub(super) fn stop_failed_upgrade_restore(
         {
             return Err("The failed restart's startup has not settled".into());
         }
-        match (&handle, state.chats.get(&id)) {
-            (Some(handle), Some(record)) if record.handle.same_attachment(handle) => {}
+        match (&target, state.chats.get(&id)) {
+            (Some(target), Some(record)) if target.matches(record) => {}
             (None, None) => {}
             _ => return Err("The failed restart's actor changed while it was stopped".into()),
         }

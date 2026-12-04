@@ -433,6 +433,7 @@ impl Cagents {
                     )
                     | Message::Repository(
                         RepositoryAction::EditorAction { .. }
+                            | RepositoryAction::ClipboardPasteRead { .. }
                             | RepositoryAction::DiffViewport { .. }
                             | RepositoryAction::PreviewViewport { .. }
                             | RepositoryAction::Language {

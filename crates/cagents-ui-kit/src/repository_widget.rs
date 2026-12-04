@@ -702,6 +702,10 @@ pub enum RepositoryAction {
         card: CardId,
         op: ClipboardOp,
     },
+    ClipboardPasteRead {
+        identity: AsyncIdentity,
+        text: Arc<String>,
+    },
     Save {
         card: CardId,
         overwrite: bool,
@@ -1053,6 +1057,7 @@ impl RepositoryAction {
             | Self::DiskComparisonLoaded { identity, .. }
             | Self::DiffBasisResolved { identity, .. }
             | Self::DiffBasisRefreshed { identity, .. }
+            | Self::ClipboardPasteRead { identity, .. }
             | Self::AutoSaveDue { identity, .. }
             | Self::SaveFinished { identity, .. }
             | Self::RetainedSaveFinished { identity, .. } => identity.card,
@@ -3553,12 +3558,6 @@ impl RepositoryRuntime {
     }
 
     /// Performs the editor context menu's clipboard commands.
-    ///
-    /// Implemented here rather than deferred to the host because both shells
-    /// mount the same menu from [`editable_document_view`], and a host that
-    /// declines to act leaves four enabled-looking dead menu items. A host
-    /// that wants its own behaviour still has one: it can intercept
-    /// [`RepositoryAction::Clipboard`] before forwarding it here.
     fn clipboard(&mut self, card: CardId, op: ClipboardOp) -> Task<RepositoryAction> {
         match op {
             ClipboardOp::Copy => self
@@ -3576,14 +3575,21 @@ impl RepositoryRuntime {
                     }),
                 ])
             }
-            // `clipboard::read` yields nothing at all for an empty clipboard,
-            // so there is no empty paste to guard against here.
-            ClipboardOp::Paste => iced::clipboard::read().and_then(move |text: String| {
-                cosmic::task::message(RepositoryAction::EditorAction {
-                    card,
-                    action: text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))),
+            ClipboardOp::Paste => {
+                let Some(path) = self.selected_path() else {
+                    return Task::none();
+                };
+                if !self.editable_surface_visible() {
+                    return Task::none();
+                }
+                let identity = self.current_identity(card, path.to_path_buf());
+                iced::clipboard::read().and_then(move |text| {
+                    cosmic::task::message(RepositoryAction::ClipboardPasteRead {
+                        identity: identity.clone(),
+                        text: Arc::new(text),
+                    })
                 })
-            }),
+            }
             ClipboardOp::SelectAll => self.update(RepositoryAction::EditorAction {
                 card,
                 action: text_editor::Action::SelectAll,
@@ -7212,6 +7218,15 @@ impl RepositoryRuntime {
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => self.clipboard(card, op),
+            RepositoryAction::ClipboardPasteRead { identity, text } => {
+                if !self.accepts_selected(&identity) {
+                    return Task::none();
+                }
+                self.update_inner(RepositoryAction::EditorAction {
+                    card: identity.card,
+                    action: text_editor::Action::Edit(text_editor::Edit::Paste(text)),
+                })
+            }
             RepositoryAction::StageSelected { .. } | RepositoryAction::StageHunk { .. } => {
                 Task::none()
             }

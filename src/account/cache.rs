@@ -131,16 +131,7 @@ pub(super) struct CompleteAntigravityQuota {
 
 impl CompleteAntigravityQuota {
     pub(super) fn offers(&self, model: &str, effort: Option<&str>) -> bool {
-        // A literal model ID may end with the name of a reasoning level.
-        // The ACP adapter checks the literal ID before trying a combined one.
-        let levels = self.models.get(model).or_else(|| {
-            self.models.iter().find_map(|(base, levels)| {
-                crate::chat::acp_levels::split(model, levels, |name| name == base).map(|_| levels)
-            })
-        });
-        levels.is_some_and(|levels| {
-            effort.is_none_or(|effort| levels.iter().any(|level| level == effort))
-        })
+        super::routing::offers(&self.models, model, effort)
     }
 }
 

@@ -13,7 +13,7 @@ struct Blocked {
 }
 
 impl saved::Fact for Blocked {
-    const KIND: &'static str = "claude-blocked-calls";
+    const KIND: &'static str = saved::BLOCKED_CALLS;
     const LABEL: &'static str = "Claude blocked call";
     fn validate_scope(scope: &str) -> Result<(), String> {
         super::validate_id(scope)
@@ -23,7 +23,12 @@ impl saved::Fact for Blocked {
     }
 }
 
-pub(super) fn save(root: &Path, session: &str, call: &ScopedId) -> io::Result<()> {
+pub(super) fn save(
+    root: &Path,
+    session: &str,
+    call: &ScopedId,
+    source: Option<&saved::Source>,
+) -> io::Result<()> {
     saved::save(
         root,
         session,
@@ -31,6 +36,7 @@ pub(super) fn save(root: &Path, session: &str, call: &ScopedId) -> io::Result<()
             parent: call.parent.clone(),
             id: call.id.clone(),
         },
+        source,
     )
 }
 

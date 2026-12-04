@@ -536,8 +536,9 @@ repository, the forge copies every seed into the app's avatar cache,
 for the evidence task's named instance (`cagents-development` for an unnamed run)
 with the owner in lower case, and gives it a fresh modification time, so the
 app reads it instead of downloading. Write the seed first, as below. The app
-loads each owner's avatar once, as soon as an open project has both the remote
-and the switch, and remembers a missing one until it restarts.
+loads each owner's avatar once while any open project uses that owner, and
+retries a missing avatar when the owner is opened again after the last project
+using it closes.
 
 For a worktree's pull request, `home/.config/fixture-forge-prs.json` holds an
 array in the shape `gh pr list --json` prints; `PR_VIEW_FIELDS` in
@@ -789,6 +790,11 @@ evidence cli --json agent spawn --provider omp --surface chat \
     --repository '{fixture}/project' --prompt 'Run the offline check.'
 ```
 
+To replay a late roster reply, run `evidence env touch
+'{fixture}/home/.config/fixture-omp-stale-roster'` before opening a new OMP
+chat. Records worker should appear under **Finished** after the roster arrives.
+Open it there to read its saved reply.
+
 ## An offline Codex
 
 A session started with `--codex PEER`, or a `pair` given it, has a `codex` on
@@ -799,7 +805,7 @@ the separate option below.
 | PEER | Script | Each prompt |
 | --- | --- | --- |
 | `tool-rows` | `codex-tool-rows.py` | plays one turn of MCP, dynamic and function tools, collaboration calls, a hook prompt, image generation, a compaction, a renamed and edited file, and a diff, started then completed |
-| `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn; the prompts `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases |
+| `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `delete-with-pending-approval` deletes a child after it asks for command approval. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
 

@@ -3250,7 +3250,7 @@ fn a_stop_between_turns_does_not_stop_the_held_courier_turn() {
 #[test]
 fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
     let start = |id| stream(json!({"type":"message_start","message":{"id":id}}));
-    for stop_during_turn in [true, false] {
+    for (stop_during_turn, expire) in [(true, false), (false, false), (true, true)] {
         let mut adapter = Claude {
             ready: true,
             async_input: true,
@@ -3270,12 +3270,14 @@ fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
             .unwrap();
         let stop = if stop_during_turn {
             let stop = adapter.command(Command::Interrupt).unwrap();
-            adapter
-                .receive(stop_record_frame(
-                    "first-stop",
-                    "[Request interrupted by user]",
-                ))
-                .unwrap();
+            if !expire {
+                adapter
+                    .receive(stop_record_frame(
+                        "first-stop",
+                        "[Request interrupted by user]",
+                    ))
+                    .unwrap();
+            }
             Some(stop)
         } else {
             None
@@ -3292,13 +3294,31 @@ fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
             )
             .unwrap();
         let stop = stop.unwrap_or_else(|| adapter.command(Command::Interrupt).unwrap());
+        if expire {
+            let expired = adapter
+                .expire_outcome(adapter.outcome_deadline().unwrap())
+                .unwrap();
+            assert!(expired.events.iter().any(|event| matches!(
+                event,
+                Event::TurnFinished {
+                    outcome: crate::notifications::Kind::Failed,
+                    ..
+                }
+            )));
+        }
         adapter.receive(start("unrelated-next")).unwrap();
-        adapter
+        let late = adapter
             .receive(reply(
                 stop.writes[0]["request_id"].as_str().unwrap(),
                 json!({"still_queued":[]}),
             ))
             .unwrap();
+        assert!(
+            !late
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnFinished { .. }))
+        );
         assert!(!adapter.courier_steer_pending());
         assert!(matches!(
             adapter.take_courier_steer(),
@@ -3308,14 +3328,112 @@ fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
 }
 
 #[test]
+fn a_late_stop_reply_cannot_settle_the_next_turns_peer_message() {
+    use crate::chat::runtime::Rejection;
+
+    let start = |id| stream(json!({"type":"message_start","message":{"id":id}}));
+    let lifecycle =
+        |id: &Value, state| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let steer = |adapter: &mut Claude, text: &str| {
+        let peer = adapter
+            .courier_steer(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+            .writes[0]["uuid"]
+            .clone();
+        adapter.receive(lifecycle(&peer, "queued")).unwrap();
+        peer
+    };
+    for (first_peer, retired) in [(true, true), (true, false), (false, true)] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Claude::default()
+        };
+        adapter.receive(start("first")).unwrap();
+        let first = first_peer.then(|| steer(&mut adapter, "[Message from Release notes]"));
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        let request = stop.writes[0]["request_id"].as_str().unwrap();
+        if retired {
+            adapter
+                .receive(stop_record_frame(
+                    "first-stop",
+                    "[Request interrupted by user]",
+                ))
+                .unwrap();
+        }
+        adapter
+            .receive(
+                json!({"type":"result","uuid":"first-result","subtype":"success",
+                "terminal_reason":"aborted_streaming"}),
+            )
+            .unwrap();
+        assert_eq!(adapter.controls.contains_key(request), !retired);
+
+        let still_queued = if let Some(first) = first {
+            adapter.receive(lifecycle(&first, "started")).unwrap();
+            assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+            json!([first])
+        } else {
+            adapter.receive(start("second")).unwrap();
+            json!([])
+        };
+        let second = steer(&mut adapter, "[Message from Test results]");
+        let second_stop = adapter.command(Command::Interrupt).unwrap();
+        adapter
+            .receive(stop_record_frame(
+                "second-stop",
+                "[Request interrupted by user]",
+            ))
+            .unwrap();
+        adapter
+            .receive(
+                json!({"type":"result","uuid":"second-result","subtype":"success",
+                "terminal_reason":"aborted_streaming"}),
+            )
+            .unwrap();
+        assert!(adapter.busy_only_for_courier());
+        assert!(adapter.held_stop_notice.is_some());
+
+        adapter
+            .receive(reply(request, json!({"still_queued":still_queued})))
+            .unwrap();
+        assert!(adapter.courier_steer_pending(), "retired Stop: {retired}");
+        assert_eq!(adapter.take_courier_steer(), None);
+        assert!(adapter.busy_only_for_courier());
+        assert!(adapter.held_stop_notice.is_some());
+
+        adapter.receive(lifecycle(&second, "discarded")).unwrap();
+        assert!(!adapter.courier_steer_pending());
+        assert_eq!(
+            adapter.take_courier_steer(),
+            Some(Err(Rejection::Refused(
+                "Claude Code discarded the message".into()
+            )))
+        );
+        adapter
+            .receive(reply(
+                second_stop.writes[0]["request_id"].as_str().unwrap(),
+                json!({"still_queued":[]}),
+            ))
+            .unwrap();
+        assert!(adapter.held_stop_notice.is_none());
+        assert_eq!(adapter.take_courier_steer(), None);
+    }
+}
+
+#[test]
 fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
     use crate::chat::runtime::Rejection;
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     // Whichever of Claude Code's answer to the Stop, the turn's end and
     // Claude Code's own record of the stop comes first, whether more of the
-    // stopped turn streams or a first Stop is refused before the retry's
-    // answer, and whether it still holds the message.
-    let orders: [&[&str]; 7] = [
+    // stopped turn streams, whether the first answer is refused or lacks
+    // queue metadata, and whether Claude Code still holds the message.
+    let orders: [&[&str]; 8] = [
         &["answer", "result"],
         &["result", "answer"],
         &["record", "answer", "result"],
@@ -3323,6 +3441,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
         &["answer", "record", "result"],
         &["record", "start", "answer", "result"],
         &["record", "refused", "answer", "result"],
+        &["record", "result", "no metadata", "answer"],
     ];
     for (order, keeps) in orders
         .into_iter()
@@ -3349,7 +3468,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
         assert_eq!(adapter.take_courier_steer(), None);
         let stop = adapter.command(Command::Interrupt).unwrap();
         let first = stop.writes[0]["request_id"].clone();
-        let request = if order.contains(&"refused") {
+        let request = if order.contains(&"refused") || order.contains(&"no metadata") {
             adapter.command(Command::Interrupt).unwrap().writes[0]["request_id"].clone()
         } else {
             first.clone()
@@ -3359,6 +3478,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             "request_id":request,"response":{"still_queued":still_queued}}});
         let refused = json!({"type":"control_response","response":{"subtype":"error",
             "request_id":first,"error":"not yet"}});
+        let no_metadata = reply(first.as_str().unwrap(), json!({}));
         let result = json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"});
         let record = stop_record_frame("stop-record", "[Request interrupted by user]");
         let start = stream(json!({"type":"message_start","message":{"id":"stopped-text"}}));
@@ -3368,6 +3488,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
                 "answer" => answer.clone(),
                 "result" => result.clone(),
                 "refused" => refused.clone(),
+                "no metadata" => no_metadata.clone(),
                 "start" => start.clone(),
                 _ => record.clone(),
             };
@@ -11399,7 +11520,7 @@ fn an_expired_stop_reply_cannot_release_a_later_courier_message() {
     adapter
         .send_prompt("Next turn".into(), Vec::new(), PromptMode::Send)
         .unwrap();
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let courier = adapter
         .courier_steer(Command::Prompt {
             text: "A message for the next turn".into(),
@@ -17897,7 +18018,8 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
     std::fs::create_dir(&cwd).unwrap();
     let cwd = cwd.canonicalize().unwrap();
     let config = root.path().join("config");
-    let project = config.join("projects").join(
+    let actual_config = root.path().join("provider");
+    let project = actual_config.join("projects").join(
         cwd.to_str()
             .unwrap()
             .chars()
@@ -17905,6 +18027,7 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
             .collect::<String>(),
     );
     std::fs::create_dir_all(&project).unwrap();
+    std::os::unix::fs::symlink(&actual_config, &config).unwrap();
     let mut transcript = std::fs::File::create(project.join(format!("{SESSION}.jsonl"))).unwrap();
     for frame in [
         json!({"type":"assistant","uuid":"call","message":{"id":"m","role":"assistant","content":[
@@ -17920,9 +18043,9 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
         ScopedId::new(Some("agent-call"), "push"),
     ];
     for call in &calls {
-        blocked_calls::save(&saved, SESSION, call).unwrap();
+        blocked_calls::save(&saved, SESSION, call, None).unwrap();
         // Saving one already kept changes nothing.
-        blocked_calls::save(&saved, SESSION, call).unwrap();
+        blocked_calls::save(&saved, SESSION, call, None).unwrap();
     }
     // The same call made elsewhere is not one of them.
     assert!(
@@ -17932,8 +18055,28 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
             .all(|call| call.parent.as_deref() != Some("other"))
     );
 
+    saved::remember_claude(
+        &saved,
+        SESSION,
+        &saved::Source::claude(config.clone(), cwd.clone()),
+    );
+    let now = std::time::SystemTime::now();
+    let old = now - Duration::from_secs(100 * 24 * 60 * 60);
+    let blocked_directory = saved.join(saved::BLOCKED_CALLS).join(SESSION);
+    for entry in std::fs::read_dir(&blocked_directory).unwrap() {
+        std::fs::File::open(entry.unwrap().path())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    saved::retention::collect_fixture(&saved, now).unwrap();
     let history = History::open(&config, &cwd, SESSION, Some(&saved)).unwrap();
     assert_eq!(history.blocked_calls, calls.iter().cloned().collect());
+    let reopened = std::fs::metadata(blocked_directory.join(".accessed"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(reopened > old);
     let mut adapter = Claude {
         history: Some(history),
         history_only: true,

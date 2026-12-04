@@ -534,13 +534,27 @@ enum ChatRecoveryKind {
     AuthenticatedUpgrade(Box<crate::chat::client::UpgradeRecovery>),
 }
 
+/// The writer decides which failures can be retried against the same row.
+#[derive(Debug, Clone, Error)]
+pub enum ChatRebindError {
+    #[error("{0}")]
+    Busy(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+pub type ChatRebindReceipt = std::result::Result<
+    std::sync::mpsc::Receiver<std::result::Result<(), ChatRebindError>>,
+    ChatRebindError,
+>;
+
 #[derive(Debug)]
 struct ChatRecoveryWrite {
     kind: ChatRecoveryKind,
     card: CardId,
     source: crate::chat::Session,
     replacement: crate::chat::Session,
-    reply: std::sync::mpsc::SyncSender<std::result::Result<(), String>>,
+    reply: std::sync::mpsc::SyncSender<std::result::Result<(), ChatRebindError>>,
 }
 
 fn merge_identity_replacement(
@@ -1219,8 +1233,7 @@ impl SessionRuntime {
         card_id: CardId,
         source: crate::chat::Session,
         replacement: crate::chat::Session,
-    ) -> std::result::Result<std::sync::mpsc::Receiver<std::result::Result<(), String>>, String>
-    {
+    ) -> ChatRebindReceipt {
         self.rebind_chat(ChatRecoveryKind::Account, card_id, source, replacement)
     }
 
@@ -1230,8 +1243,7 @@ impl SessionRuntime {
         card_id: CardId,
         source: crate::chat::Session,
         replacement: crate::chat::Session,
-    ) -> std::result::Result<std::sync::mpsc::Receiver<std::result::Result<(), String>>, String>
-    {
+    ) -> ChatRebindReceipt {
         self.rebind_chat(ChatRecoveryKind::Resume, card_id, source, replacement)
     }
 
@@ -1241,8 +1253,7 @@ impl SessionRuntime {
         card_id: CardId,
         source: crate::chat::Session,
         replacement: crate::chat::Session,
-    ) -> std::result::Result<std::sync::mpsc::Receiver<std::result::Result<(), String>>, String>
-    {
+    ) -> ChatRebindReceipt {
         self.rebind_chat(ChatRecoveryKind::Upgrade, card_id, source, replacement)
     }
 
@@ -1278,8 +1289,7 @@ impl SessionRuntime {
         &self,
         card_id: CardId,
         recovery: crate::chat::client::UpgradeRecovery,
-    ) -> std::result::Result<std::sync::mpsc::Receiver<std::result::Result<(), String>>, String>
-    {
+    ) -> ChatRebindReceipt {
         let source = recovery.source().clone();
         let replacement = recovery.replacement().clone();
         self.rebind_chat(
@@ -1296,14 +1306,15 @@ impl SessionRuntime {
         card_id: CardId,
         source: crate::chat::Session,
         replacement: crate::chat::Session,
-    ) -> std::result::Result<std::sync::mpsc::Receiver<std::result::Result<(), String>>, String>
-    {
+    ) -> ChatRebindReceipt {
         let (reply, receiver) = std::sync::mpsc::sync_channel(1);
         let change_time = SnapshotChanges::at(Instant::now());
         let (lock, changed) = &*self.queue;
-        let mut queue = lock.lock().map_err(|_| WRITER_FAILED)?;
+        let mut queue = lock
+            .lock()
+            .map_err(|_| ChatRebindError::Failed(WRITER_FAILED.into()))?;
         if queue.shutdown {
-            return Err(WRITER_CLOSED.into());
+            return Err(ChatRebindError::Failed(WRITER_CLOSED.into()));
         }
         queue.keep_writes_in_order();
         queue
@@ -2841,7 +2852,11 @@ impl PendingWrites {
                             recovery.card.as_uuid(),
                             &error,
                         );
-                        error.to_string()
+                        if save_failure_category(&error) == SaveFailureCategory::Busy {
+                            ChatRebindError::Busy(error.to_string())
+                        } else {
+                            ChatRebindError::Failed(error.to_string())
+                        }
                     }));
                 }
                 ConversionCheckpoint::IdentityReplacement(mut replacement) => {

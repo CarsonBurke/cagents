@@ -3414,34 +3414,53 @@ fn close_with_target_inner(
             state.chat_spawning.insert(requested.id, requested.clone());
             state.inventory_changed();
         }
-        let passive_predecessor = if let CloseAuthority::Shutdown(startup, _) = authority {
-            state.chats.get(&requested.id).is_some_and(|record| {
-                !record.returning_terminal
-                    && !record.handle.owns_work()
-                    && record.handle.actor_identity().is_none()
-                    && (record.handle.is_completed() || record.handle.is_read_only_history())
-                    && record.session.proof.as_ref() == Some(state.proof())
-                    && record.session.terminal.is_none()
-                    && record.paired_terminal.is_none()
-                    && record.session.launch.provider == startup.requested.launch.provider
-                    && record.session.launch.recipe == startup.requested.launch.recipe
-                    && record.handle.session_id() == startup.requested.launch.session_id
-            })
-        } else {
-            false
-        };
-        let predecessor = if passive_predecessor {
-            state.remove_chat(requested.id)
+        let predecessor = if let CloseAuthority::Shutdown(startup, _) = authority {
+            state
+                .chats
+                .get(&requested.id)
+                .filter(|record| {
+                    !record.returning_terminal
+                        && !record.handle.owns_work()
+                        && record.handle.actor_identity().is_none()
+                        && (record.handle.is_completed() || record.handle.is_read_only_history())
+                        && record.session.proof.as_ref() == Some(state.proof())
+                        && record.session.terminal.is_none()
+                        && record.paired_terminal.is_none()
+                        && record.session.launch.provider == startup.requested.launch.provider
+                        && record.session.launch.recipe == startup.requested.launch.recipe
+                        && record.handle.session_id() == startup.requested.launch.session_id
+                })
+                .map(super::CloseTarget::from_record)
         } else {
             None
         };
         (state.proof().clone(), predecessor)
     };
-    drop(predecessor);
     let _reservation = closing.is_none().then(|| Reservation {
         host: host.clone(),
         source: requested.clone(),
     });
+    if let Some(predecessor) = predecessor {
+        authority.require_current(host, &predecessor)?;
+        super::super::agent_execution::flush_observations(
+            host,
+            requested.id,
+            predecessor.instance,
+        )?;
+        let retired = {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if !authority.permits(&state)
+                || !state
+                    .chats
+                    .get(&requested.id)
+                    .is_some_and(|record| predecessor.matches(record))
+            {
+                return Err("The exact predecessor changed during retained shutdown".into());
+            }
+            state.remove_chat(requested.id)
+        };
+        drop(retired);
+    }
     let present = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
