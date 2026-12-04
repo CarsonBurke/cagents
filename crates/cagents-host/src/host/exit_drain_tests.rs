@@ -34,6 +34,14 @@ static READY: OnceLock<mpsc::Sender<Result<SharedHost, String>>> = OnceLock::new
 static STARTUP: OnceLock<std::sync::Mutex<StartupObservation>> = OnceLock::new();
 static PENDING_CLIENTS: Mutex<BTreeSet<[u8; 16]>> = Mutex::new(BTreeSet::new());
 static RETAINED_CONFIRMATION: Mutex<Option<RetainedConfirmation>> = Mutex::new(None);
+static UNWIND_OWNER_CLEANUP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn unwind_owner_cleanup_once() {
+    if UNWIND_OWNER_CLEANUP.swap(false, Ordering::Relaxed) {
+        panic!("fixture owner cleanup unwound before sending a result");
+    }
+}
 
 struct RetainedConfirmation {
     session: TerminalId,
@@ -765,6 +773,49 @@ fn healthy_host_exit_joins_its_actual_terminal_without_reopening_reservations() 
         "sealed exit never reopens new admission"
     );
     drop(rpc);
+}
+
+#[test]
+fn owner_cleanup_unwind_retries_before_sealing_ordinary_exit() {
+    const NAME: &str =
+        "host::exit_drain_tests::owner_cleanup_unwind_retries_before_sealing_ordinary_exit";
+    let Some(root) = private_runtime(NAME) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completed, running) = run_host();
+    let mut rpc = Rpc::connect(&paths.socket);
+    let source = session(&root);
+    assert!(matches!(
+        rpc.request(ClientRequest::Spawn {
+            session: source.clone(),
+            options: TerminalSpawnOptions::default(),
+        })
+        .unwrap(),
+        ServerResponse::Spawned { terminal } if terminal.session.id == source.id
+    ));
+    let owner = host.lock().unwrap().terminals[&source.id]
+        .handle
+        .holder_identity()
+        .unwrap()
+        .clone();
+    let mut root_pin = OriginalPin::new(owner.root.pid as u32);
+    let mut holder_pin = OriginalPin::new(owner.holder.pid as u32);
+
+    UNWIND_OWNER_CLEANUP.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        rpc.request(ClientRequest::Shutdown).unwrap(),
+        ServerResponse::ShutdownAccepted
+    ));
+    // Keep the connection open and send no further request or test wake.
+    assert_eq!(
+        completed.recv_timeout(EVENTUALLY).unwrap().unwrap_err(),
+        "cagents daemon I/O failed: Ordinary owner cleanup stopped"
+    );
+    running.join().unwrap();
+    root_pin.prove_reaped();
+    holder_pin.prove_reaped();
+    assert!(!paths.socket.exists());
 }
 
 #[test]
