@@ -1,5 +1,6 @@
 //! Cached shared descriptors can present saved text, but cannot start providers.
 use super::*;
+use crate::workspace_model::views::{Pane, Scope, View};
 
 /// Whether `a` and `b` name one conversation: the same chat and provider
 /// conversation. The proof, continuity and listener are the daemon's record
@@ -250,16 +251,31 @@ pub(in crate::app) const RETAINED_COPY_TITLE: &str = "A copy of your unsent mess
 const RETAINED_COPY_EXPLANATION: &str =
     "Copy any text you still need, then close this copy. Closing it doesn't stop any agent.";
 
+pub(super) struct ReopeningAttachment {
+    scope: Scope,
+    source: chat::Session,
+    checkpoint_pending: bool,
+}
+
 impl Runtime {
     pub(super) fn awaiting_admission(&self) -> bool {
         matches!(self.connection, Connection::AwaitingAdmission)
     }
 
-    pub(super) fn end_reopening_attachment(&mut self) {
-        if let Some((_, source)) = self.reopening.take() {
-            self.connection = Connection::AwaitingAdmission;
-            self.session = source;
-        }
+    pub(super) fn reopening_save_source(&self) -> Option<&chat::Session> {
+        self.reopening.as_ref().map(|attachment| &attachment.source)
+    }
+
+    fn reopening_recovery(&self) -> Option<&chat::client::UpgradeRecovery> {
+        let attachment = self.reopening.as_ref()?;
+        let handle = self.handle()?;
+        handle.authenticated_upgrade_recovery().filter(|recovery| {
+            handle.is_connected()
+                && recovery.source() == &attachment.source
+                && recovery.replacement() == &self.session
+                && handle.session() == self.session
+                && handle.snapshot().session_id == self.session.launch.session_id
+        })
     }
 
     /// Whether the unsent draft holds anything worth keeping: text other
@@ -419,6 +435,7 @@ impl Cagents {
             return Task::none();
         }
         let target = self.chat_ui.next_target(card);
+        self.chat_ui.completed_queues.remove(&card);
         self.chat_ui.phases.insert(
             card,
             Phase::Starting(Box::new(Attempt {
@@ -536,7 +553,11 @@ impl Cagents {
         // shared admission owns the durable rebind after the writer returns.
         runtime.retarget(target);
         runtime.session = replacement;
-        runtime.reopening = Some((scope, source));
+        runtime.reopening = Some(ReopeningAttachment {
+            scope,
+            source,
+            checkpoint_pending: false,
+        });
         runtime.connection = Connection::Live(handle);
         runtime.disconnected = false;
         runtime.error = None;
@@ -555,9 +576,29 @@ impl Cagents {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.reopening.is_some())
     }
 
-    pub(in crate::app) fn return_to_shared_chat_admission(&mut self, card: CardId) {
-        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-            runtime.end_reopening_attachment();
+    fn return_to_shared_chat_admission(&mut self, card: CardId) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+            && let Some(attachment) = runtime.reopening.take()
+        {
+            runtime.connection = Connection::AwaitingAdmission;
+            self.chat_ui.completed_queues.remove(&card);
+            let successor = std::mem::replace(&mut runtime.session, attachment.source.clone());
+            if self
+                .card_state(card)
+                .is_some_and(|state| state.kind == CardKind::Chat(successor))
+                && let Some(state) = self.card_state_mut(card)
+            {
+                state.kind = CardKind::Chat(attachment.source);
+            }
+        }
+    }
+
+    pub(super) fn reopening_chat_disconnected(&mut self, card: CardId) -> Task<Message> {
+        self.return_to_shared_chat_admission(card);
+        if self.workspace_write_held() {
+            Task::none()
+        } else {
+            self.reconcile_shared_views()
         }
     }
 
@@ -567,43 +608,202 @@ impl Cagents {
         });
     }
 
-    pub(in crate::app) fn validate_reopening_chat_attachments(
+    pub(in crate::app) fn validate_reopening_chat_proof(
         &mut self,
-        model: &crate::workspace_model::WorkspaceModel,
-        closed: &[CardId],
         proof: Option<&HostSessionProof>,
     ) {
-        let read_only = self.shared_views.reopening.is_some();
-        for (&card, runtime) in &mut self.cards {
-            let CardRuntime::Chat(runtime) = runtime else {
-                continue;
-            };
-            let Some((scope, source)) = runtime.reopening.as_ref() else {
-                continue;
-            };
-            let expected = if read_only { source } else { &runtime.session };
-            let mut panes = model.views.iter().flat_map(|view| {
-                view.panes
-                    .iter()
-                    .filter(move |pane| pane.id == card)
-                    .map(move |pane| (view, pane))
-            });
-            if self.durable.workspace_model_identity == Some(model.identity)
-                && proof.is_some()
-                && runtime.session.proof.as_ref() == proof
-                && !closed.contains(&card)
-                && panes.next().is_some_and(|(view, pane)| {
-                    &view.scope == scope
-                        && !view.retired.contains(&card)
-                        && pane.scope.as_ref() == self.durable.card_scopes.get(&card)
-                        && matches!(&pane.kind, CardKind::Chat(session) if session == expected)
-                })
-                && panes.next().is_none()
-            {
-                continue;
-            }
-            runtime.end_reopening_attachment();
+        let invalid = self
+            .durable
+            .pending_chat_admissions
+            .keys()
+            .copied()
+            .filter(|card| {
+                matches!(self.cards.get(card), Some(CardRuntime::Chat(runtime))
+                if runtime.reopening.is_some()
+                    && (proof.is_none() || runtime.session.proof.as_ref() != proof))
+            })
+            .collect::<Vec<_>>();
+        for card in invalid {
+            self.return_to_shared_chat_admission(card);
         }
+    }
+
+    /// An authenticated attachment can outlast the writer hold. Check the
+    /// installed canonical rows, before a local overlay can hide a move,
+    /// duplicate or removal.
+    pub(in crate::app) fn validate_reopening_chat_panes(&mut self) {
+        let mut attachments = self
+            .durable
+            .pending_chat_admissions
+            .keys()
+            .copied()
+            .filter(|card| self.chat_has_reopening_attachment(*card))
+            .map(|card| (card, None))
+            .collect::<HashMap<_, _>>();
+        if attachments.is_empty() {
+            return;
+        }
+        if self.durable.workspace_model_identity == Some(self.workspace_model.identity) {
+            for view in &self.workspace_model.views {
+                for pane in &view.panes {
+                    if let Some(valid) = attachments.get_mut(&pane.id) {
+                        *valid = Some(valid.is_none() && self.reopening_chat_matches(view, pane));
+                    }
+                }
+            }
+        }
+        for (card, valid) in attachments {
+            if valid != Some(true) {
+                self.return_to_shared_chat_admission(card);
+            }
+        }
+    }
+
+    fn reopening_chat_matches(&self, view: &View, pane: &Pane) -> bool {
+        let card = pane.id;
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return false;
+        };
+        let Some(attachment) = &runtime.reopening else {
+            return false;
+        };
+        attachment.scope == view.scope
+            && !view.retired.contains(&card)
+            && !self.shared_views.closed.contains(&card)
+            && !self.shared_views.quarantined.contains(&card)
+            && !self.durable.local_only_cards.contains(&card)
+            && !self.pane_close_owned(card)
+            && !self.pane_transfer_pending(card)
+            && !self.holds_reopen(card)
+            && !self.durable.pending_chat_pane_removals.contains_key(&card)
+            && pane.scope.as_ref() == self.durable.card_scopes.get(&card)
+            && self.card_state(card).is_some_and(|state| {
+                state.existence.is_open()
+                    && matches!(&state.kind, CardKind::Chat(session)
+                            if session == &attachment.source || session == &runtime.session)
+            })
+            && matches!(&pane.kind, CardKind::Chat(session)
+                if (!attachment.checkpoint_pending && session == &attachment.source)
+                    || (self.shared_views.reopening.is_none() && session == &runtime.session))
+    }
+
+    /// Projects an already attached chat without restarting its runtime.
+    /// The saved descriptor advances only through the authenticated receipt.
+    pub(in crate::app) fn project_reopening_chat(
+        &mut self,
+        view: &View,
+        pane: &Pane,
+    ) -> Option<Task<Message>> {
+        if !self.chat_has_reopening_attachment(pane.id) {
+            return None;
+        }
+        if !self.reopening_chat_matches(view, pane) {
+            self.return_to_shared_chat_admission(pane.id);
+            return None;
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&pane.id) else {
+            return None;
+        };
+        let attachment = runtime.reopening.as_ref()?;
+        let Some(writer) = &self.session else {
+            return Some(Task::none());
+        };
+        if attachment.checkpoint_pending
+            || self.shared_views.reopening.is_some()
+            || !matches!(&pane.kind, CardKind::Chat(canonical) if canonical == &runtime.session)
+            || !self.workspace_model.views.iter().any(|raw| {
+                raw.scope == view.scope
+                    && raw
+                        .panes
+                        .iter()
+                        .any(|listed| listed.id == pane.id && listed.kind == pane.kind)
+            })
+        {
+            return Some(Task::none());
+        }
+        let Some(recovery) = runtime.reopening_recovery().cloned() else {
+            self.return_to_shared_chat_admission(pane.id);
+            return None;
+        };
+        let target = runtime.target;
+        runtime.reopening.as_mut().unwrap().checkpoint_pending = true;
+        let receipt = writer.rebind_authenticated_chat_upgrade(pane.id, recovery);
+        Some(cosmic::task::future(async move {
+            Message::ChatUi(Action::ReopeningCommitted(
+                target,
+                rebind_receipt(receipt).await,
+            ))
+        }))
+    }
+
+    pub(super) fn finish_reopening_chat_checkpoint(
+        &mut self,
+        target: Target,
+        result: Result<(), String>,
+    ) -> Task<Message> {
+        self.validate_reopening_chat_panes();
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if !runtime
+            .reopening
+            .as_ref()
+            .is_some_and(|attachment| attachment.checkpoint_pending)
+        {
+            return Task::none();
+        }
+        if runtime.reopening_recovery().is_none() {
+            return self.reopening_chat_disconnected(target.card);
+        }
+        if let Err(error) = result {
+            runtime.reopening.as_mut().unwrap().checkpoint_pending = false;
+            self.status = Some(TransientNotice::error(format!(
+                "The upgraded conversation could not be saved: {error}."
+            )));
+            return Task::none();
+        }
+        let source = runtime.reopening.take().unwrap().source;
+        let session = runtime.session.clone();
+        self.startup_gate
+            .initial_panes
+            .settled(target.card, session.id);
+        Arc::make_mut(&mut self.durable)
+            .pending_chat_admissions
+            .remove(&target.card);
+        let completed = self.take_completed_chat_queues(target, &session);
+        let mut saved = self
+            .chat_ui
+            .waiting
+            .remove(&target.card)
+            .unwrap_or_default();
+        if !completed.iter().any(|receipt| receipt.current)
+            && let Some(runtime) = self.chat_runtime_mut(target)
+        {
+            if saved.stopped || saved.host == source.proof {
+                // The live reader can already have taken a queued message
+                // back while the window still held the predecessor's save.
+                saved.messages.retain(|message| {
+                    !runtime.queue_taken_back(&message.id)
+                        && !completed.iter().any(|receipt| {
+                            receipt
+                                .messages
+                                .iter()
+                                .any(|returned| returned.id == message.id)
+                        })
+                });
+                let snapshot = runtime.latest_snapshot();
+                let waiting = unaccounted(&snapshot, saved.messages);
+                if saved.stopped {
+                    runtime.restore_confirmed_queue(&snapshot, &waiting);
+                } else {
+                    runtime.restore_waiting(waiting);
+                }
+            }
+            runtime.restore_exited_queue();
+        }
+        self.install_chat_session(target.card, session);
+        self.persist();
+        self.restore_completed_chat_queues(target.card, completed, true)
     }
 
     pub(in crate::app) fn chat_awaiting_admission(&self, card: CardId) -> bool {

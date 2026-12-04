@@ -4015,6 +4015,7 @@ impl Cagents {
         projection: ViewProjection<'_>,
         topology: Option<&ViewScopeTopology<'_>>,
     ) -> Task<Message> {
+        self.validate_reopening_chat_panes();
         // Capture before alias or canonical removal can detach a pane. All
         // views in this snapshot share one final camera/visibility projection.
         let viewport = self.workspace.capture_viewport_anchor();
@@ -5088,12 +5089,17 @@ impl Cagents {
                 tasks.push(pending);
                 current.extend(saved_copy);
             }
-            self.return_to_shared_chat_admission(pane.id);
-            self.prepare_shared_chat_upgrade(pane);
-            if self.chat_awaiting_admission(pane.id) {
-                let (task, saved_copy) = self.admit_shared_chat(pane);
-                tasks.push(task);
-                current.extend(saved_copy);
+            let reopening = self.project_reopening_chat(view, pane);
+            let keeps_attachment = reopening.is_some();
+            if let Some(checkpoint) = reopening {
+                tasks.push(checkpoint);
+            } else {
+                self.prepare_shared_chat_upgrade(pane);
+                if self.chat_awaiting_admission(pane.id) {
+                    let (task, saved_copy) = self.admit_shared_chat(pane);
+                    tasks.push(task);
+                    current.extend(saved_copy);
+                }
             }
             let keep_live = self.observe_terminal_save(pane);
             if !keep_live {
@@ -5204,8 +5210,9 @@ impl Cagents {
                             (CardKind::Chat(a), CardKind::Chat(b)) => a.id == b.id,
                             (a, b) => a == b,
                         };
-                        if let (CardKind::Chat(saved), CardKind::Chat(canonical)) =
-                            (&*saved, &pane.kind)
+                        if !keeps_attachment
+                            && let (CardKind::Chat(saved), CardKind::Chat(canonical)) =
+                                (&*saved, &pane.kind)
                         {
                             self.adopt_shared_chat_identity(pane.id, saved, canonical);
                         }

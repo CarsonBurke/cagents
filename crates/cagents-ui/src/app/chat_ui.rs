@@ -487,6 +487,7 @@ pub enum Action {
     ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
     AccountCommitted(Target, Ready, Result<(), String>),
     UpgradeCommitted(Target, Ready, Result<(), String>),
+    ReopeningCommitted(Target, Result<(), String>),
     ResumeCommitted(Target, Ready, Result<(), String>),
     RetainedCopyCommitted(CardId, Result<(), String>),
     /// The result of giving up a conversation's daemon actor after its card
@@ -1141,6 +1142,7 @@ impl Action {
             Self::ReadyAfterExitedQueue(..) => "ReadyAfterExitedQueue",
             Self::AccountCommitted(..) => "AccountCommitted",
             Self::UpgradeCommitted(..) => "UpgradeCommitted",
+            Self::ReopeningCommitted(..) => "ReopeningCommitted",
             Self::ResumeCommitted(..) => "ResumeCommitted",
             Self::RetainedCopyCommitted(..) => "RetainedCopyCommitted",
             Self::Retired(..) => "Retired",
@@ -1362,6 +1364,7 @@ impl Action {
                 | Self::FlowReady(..)
                 | Self::AccountCommitted(..)
                 | Self::UpgradeCommitted(..)
+                | Self::ReopeningCommitted(..)
                 | Self::ResumeCommitted(..)
                 | Self::RetainedCopyCommitted(..)
                 | Self::Wake(..)
@@ -4039,7 +4042,7 @@ pub(super) struct Runtime {
     pub(super) target: Target,
     pub(super) session: chat::Session,
     connection: Connection,
-    reopening: Option<(crate::workspace_model::views::Scope, chat::Session)>,
+    reopening: Option<pending_admission::ReopeningAttachment>,
     /// Set only by exact shared-view retirement, independently of transport failure.
     closed_elsewhere: bool,
     /// The usage limit stopping the conversation, as the daemon judges it.
@@ -11904,7 +11907,7 @@ impl Cagents {
         if agent_updates != self.durable.agent_updates {
             Arc::make_mut(&mut self.durable).agent_updates = agent_updates;
         }
-        let admission_sources = self
+        let mut admission_sources = self
             .chat_ui
             .phases
             .iter()
@@ -11915,6 +11918,16 @@ impl Cagents {
                 _ => None,
             })
             .collect::<HashMap<_, _>>();
+        for card in self.durable.pending_chat_admissions.keys() {
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get(card)
+                && let Some(source) = runtime.reopening_save_source()
+                && self.card_state(*card).is_some_and(
+                    |state| matches!(&state.kind, CardKind::Chat(projected) if projected != source),
+                )
+            {
+                admission_sources.insert(*card, source);
+            }
+        }
         let writer_identity = self
             .session
             .as_ref()
@@ -11977,7 +11990,7 @@ impl Cagents {
             }
             if let Some(source) = admission_sources.get(&card.id) {
                 // The canonical view permits an attachment, not a speculative
-                // snapshot rewrite of the saved conversation's ownership.
+                // snapshot rewrite of ownership before the writer's receipt.
                 card.kind = CardKind::Chat((**source).clone());
                 saved
                     .pending_chat_admissions
@@ -17290,6 +17303,9 @@ impl Cagents {
                 }
                 return self.dispatch(Message::ChatUi(Action::Ready(target, ready)));
             }
+            Action::ReopeningCommitted(target, result) => {
+                return self.finish_reopening_chat_checkpoint(target, result);
+            }
             Action::ResumeCommitted(target, ready, result) => {
                 match result {
                     Ok(()) => {
@@ -18522,6 +18538,9 @@ impl Cagents {
                         }
                         if matches!(self.chat_ui.phases.get(&target.card),
                             Some(Phase::Starting(attempt)) if attempt.target == target)
+                            || self.chat_runtime(target).is_some_and(|runtime| {
+                                runtime.reopening.is_some() && receipt.matches(&runtime.session)
+                            })
                         {
                             self.chat_ui
                                 .completed_queues
@@ -18621,8 +18640,7 @@ impl Cagents {
                         || handle.session() != runtime.session)
                 {
                     // Losing an attach-only reader cannot authorize a new actor.
-                    runtime.end_reopening_attachment();
-                    return Task::none();
+                    return self.reopening_chat_disconnected(target.card);
                 }
                 runtime.refresh_session();
                 let lost = matches!(wake, Wake::Disconnected(_));
