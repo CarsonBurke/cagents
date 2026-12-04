@@ -1473,7 +1473,18 @@ fn settings_layout<'a>(
         }));
     }
     if conflicts_only && results.len() == 1 {
-        results.push(design::body("No conflicts").into());
+        // With no layout to check, an empty list would read as "no conflicts".
+        let unchecked =
+            context.conflict_layout == ConflictLayout::Active && context.active_layout.is_none();
+        results.push(
+            design::body(if unchecked {
+                "Can’t read this keyboard’s layout. Choose a layout above, or use Filter by pressed key."
+            } else {
+                "No conflicts"
+            })
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
+        );
     } else if context.pressed_key.is_some() && results.len() == 1 {
         // The filter controls remain available even when no binding matches.
         results.push(design::body("No matching shortcuts").into());
@@ -1859,26 +1870,24 @@ fn keyboard_groups<'a>(
             .into(),
     ])
     .spacing(space::S);
-    let layouts = ConflictLayout::ALL;
-    let selection = layouts.iter().position(|layout| *layout == preview);
-    let layout_detail = if preview == ConflictLayout::Active && active_layout.is_none() {
-        "Active layout unavailable. Use the pressed-key filter to check this keyboard."
-    } else {
-        ""
-    };
-    let controls = vec![
-        setting_field("Filter shortcuts", "", filter_controls.into()).label_in_control(),
-        setting_field(
+    let mut controls =
+        vec![setting_field("Filter shortcuts", "", filter_controls.into()).label_in_control()];
+    // The main page and the pressed-key filter always check the active layout
+    // or the pressed key, so the picker belongs to the Conflicts view alone.
+    if conflicts_only && pressed_key.is_none() {
+        let layouts = ConflictLayout::ALL;
+        let selection = layouts.iter().position(|layout| *layout == preview);
+        controls.push(setting_field(
             "Conflict layout",
-            layout_detail,
+            "",
             ui_controls::field::select(
                 layouts.map(ConflictLayout::label).to_vec(),
                 selection,
                 move |index| Action::SelectConflictLayout(layouts[index]),
             )
             .into(),
-        ),
-    ];
+        ));
+    }
     let mut groups = vec![settings_group(
         "Keyboard shortcuts",
         "Leave blank to unbind optional actions. Required actions need at least one chord. Fixed chords belong to native surfaces.",
@@ -2140,7 +2149,7 @@ mod keyboard_table_tests {
         let warnings = shortcut_warning_text(&settings, None, ConflictLayout::Active, Some(&us));
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings.iter().all(|text| text ==
-            "Ctrl+Shift+1 runs Rename focused pane in chat. Ctrl+Shift+! can’t run Choose chat model in chat."
+            "In chat, Ctrl+Shift+1 runs Rename focused pane, so Ctrl+Shift+! can’t run Choose chat model. Change one of these shortcuts."
         ));
 
         let mut settings = settings;
@@ -2150,7 +2159,7 @@ mod keyboard_table_tests {
             shortcut_warning_text(&settings, None, ConflictLayout::Active, Some(&french));
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings.iter().all(|text| text ==
-            "Ctrl+Shift+& runs Choose chat model in chat. Ctrl+Shift+1 can’t run Rename focused pane in chat."
+            "In chat, Ctrl+Shift+& runs Choose chat model, so Ctrl+Shift+1 can’t run Rename focused pane. Change one of these shortcuts."
         ));
     }
 
@@ -2181,7 +2190,7 @@ mod keyboard_table_tests {
         assert!(
             warnings
                 .iter()
-                .all(|text| text.starts_with("Alt+- runs Rename focused pane."))
+                .all(|text| text.starts_with("Alt+- runs Rename focused pane, so Alt+6 can’t run "))
         );
     }
 
@@ -2256,18 +2265,38 @@ mod keyboard_table_tests {
     }
 
     #[test]
-    fn empty_conflicts_keep_the_layout_picker_and_say_no_conflicts() {
+    fn empty_conflicts_keep_the_layout_picker_and_say_whether_anything_was_checked() {
         for width in [400.0, 1000.0] {
-            let found = laid_out_with(SettingsCategory::Keyboard, width, None, "conflicts", None);
-            assert!(found.1.iter().any(|(text, _)| text == "No conflicts"));
-            assert!(found.1.iter().any(|(text, _)| text == "Conflict layout"));
-            assert!(
-                !found
-                    .1
-                    .iter()
-                    .any(|(text, _)| text == "No matching settings")
-            );
+            for (layout, active, expected) in [
+                (ConflictLayout::Us, None, "No conflicts"),
+                (ConflictLayout::Active, Some(&[][..]), "No conflicts"),
+                (
+                    ConflictLayout::Active,
+                    None,
+                    "Can’t read this keyboard’s layout. Choose a layout above, or use Filter by pressed key.",
+                ),
+            ] {
+                let found = laid_out_in(
+                    SettingsCategory::Keyboard,
+                    width,
+                    "conflicts",
+                    layout,
+                    active,
+                );
+                let texts: Vec<_> = found.1.iter().map(|(text, _)| text.as_str()).collect();
+                assert!(texts.contains(&expected), "{layout:?}: {texts:?}");
+                assert!(texts.contains(&"Conflict layout"), "{texts:?}");
+                assert!(!texts.contains(&"No matching settings"), "{texts:?}");
+            }
         }
+        let main_page = laid_out(SettingsCategory::Keyboard, 1000.0);
+        assert!(
+            !main_page
+                .1
+                .iter()
+                .any(|(text, _)| text == "Conflict layout"),
+            "the picker belongs to the Conflicts view"
+        );
     }
 
     fn shortcut_warning_text(
@@ -2530,6 +2559,44 @@ mod keyboard_table_tests {
         query: &str,
         device: Option<&str>,
     ) -> Focusables {
+        laid_out_full(
+            category,
+            width,
+            feedback,
+            query,
+            device,
+            ConflictLayout::Active,
+            None,
+        )
+    }
+
+    fn laid_out_in(
+        category: SettingsCategory,
+        width: f32,
+        query: &str,
+        conflict_layout: ConflictLayout,
+        active_layout: Option<&[LayoutKey]>,
+    ) -> Focusables {
+        laid_out_full(
+            category,
+            width,
+            None,
+            query,
+            None,
+            conflict_layout,
+            active_layout,
+        )
+    }
+
+    fn laid_out_full(
+        category: SettingsCategory,
+        width: f32,
+        feedback: Option<&SettingsFeedback>,
+        query: &str,
+        device: Option<&str>,
+        conflict_layout: ConflictLayout,
+        active_layout: Option<&[LayoutKey]>,
+    ) -> Focusables {
         use iced::advanced::{Layout, layout, widget::Tree};
         let renderer = ui_controls::accessibility_probe::headless_renderer();
         let draft = SettingsDraft::from_settings(&AppSettings::default());
@@ -2538,8 +2605,8 @@ mod keyboard_table_tests {
             feedback,
             invalid: &invalid,
             pressed_key: None,
-            active_layout: None,
-            conflict_layout: ConflictLayout::Active,
+            active_layout,
+            conflict_layout,
             device,
             accounts: Vec::new(),
             providers: account::Account::REPORTED

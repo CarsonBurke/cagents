@@ -203,21 +203,34 @@ fn collisions<'a>(
             continue;
         };
         let winning = workspace::shortcut_descriptor(winner.action);
+        // Where the winner takes the key from the loser: the panes both act in.
+        use workspace::ShortcutScope::{Chat, Inspector, OutsideTerminal, Review, Workspace};
         let scope = match (winning.scope, losing.scope) {
-            (workspace::ShortcutScope::Chat, _) | (_, workspace::ShortcutScope::Chat) => " in chat",
-            (workspace::ShortcutScope::Review, _) | (_, workspace::ShortcutScope::Review) => {
-                " in review"
+            (Chat, _) | (_, Chat) => Some("in chat"),
+            (Review, _) | (_, Review) => Some("in pull request reviews"),
+            (Inspector, OutsideTerminal) | (OutsideTerminal, Inspector) => {
+                Some("in panes with an inspector, except terminals")
             }
-            (workspace::ShortcutScope::Workspace, workspace::ShortcutScope::Workspace) => "",
-            _ => " where both apply",
+            (Inspector, _) | (_, Inspector) => Some("in panes with an inspector"),
+            (OutsideTerminal, _) | (_, OutsideTerminal) => Some("outside terminals"),
+            (Workspace, Workspace) => None,
         };
         let layout = match preview {
-            ConflictLayout::Active => "",
-            ConflictLayout::Us => "On US keyboards, ",
-            ConflictLayout::French => "On French AZERTY keyboards, ",
+            ConflictLayout::Active => None,
+            ConflictLayout::Us => Some("on US keyboards"),
+            ConflictLayout::French => Some("on French AZERTY keyboards"),
+        };
+        let context = [layout, scope]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let context = match context.chars().next() {
+            Some(first) => format!("{}{}, ", first.to_uppercase(), &context[first.len_utf8()..]),
+            None => String::new(),
         };
         let warning = format!(
-            "{layout}{} runs {}{scope}. {} can’t run {}{scope}.",
+            "{context}{} runs {}, so {} can’t run {}. Change one of these shortcuts.",
             KeyChord::from(winner.binding),
             winning.label,
             KeyChord::from(loser.binding),
