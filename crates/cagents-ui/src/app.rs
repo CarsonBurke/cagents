@@ -4255,7 +4255,7 @@ pub enum Message {
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
     SelectConflictLayout(cagents_ui_settings::ConflictLayout),
-    KeyboardLayoutChanged(window::Id, Option<keyboard::Layout>),
+    KeyboardLayoutChanged(window::Id, Option<iced::core::keyboard::Layout>),
     SettingsChanged {
         field: SettingsField,
         value: String,
@@ -5171,7 +5171,7 @@ pub struct Cagents {
     settings_category: SettingsCategory,
     settings_search: String,
     shortcut_conflict_layout: cagents_ui_settings::ConflictLayout,
-    keyboard_layout: Option<keyboard::Layout>,
+    keyboard_layout: Option<iced::core::keyboard::Layout>,
     tab_history: crate::tab_history::TabHistory<CardId>,
     workspace_history: crate::tab_history::TabHistory<WorkspaceDestination>,
     workspace_cycle_modifiers: keyboard::Modifiers,

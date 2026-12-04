@@ -19,7 +19,7 @@ use cagents_ui_kit::{
 };
 use cosmic::{
     Element,
-    iced::{self, Alignment, Length, keyboard},
+    iced::{self, Alignment, Length, core::keyboard::LayoutKey, keyboard},
     widget,
 };
 
@@ -309,7 +309,7 @@ pub struct SettingsContext<'a> {
     /// Refused values, by the field that refused them.
     pub invalid: &'a HashMap<SettingsField, String>,
     pub pressed_key: Option<&'a keyboard::Event>,
-    pub active_layout: Option<&'a [keyboard::LayoutKey]>,
+    pub active_layout: Option<&'a [LayoutKey]>,
     pub conflict_layout: ConflictLayout,
     pub device: Option<&'a str>,
     pub accounts: Vec<(agent::Provider, Vec<DefaultChoice>)>,
@@ -1812,7 +1812,7 @@ fn keyboard_groups<'a>(
     invalid: &'a HashMap<SettingsField, String>,
     pressed_key: Option<&keyboard::Event>,
     preview: ConflictLayout,
-    active_layout: Option<&[keyboard::LayoutKey]>,
+    active_layout: Option<&[LayoutKey]>,
     conflicts_only: bool,
 ) -> Vec<Group<'a, Action>> {
     let values = draft.shortcut_values();
@@ -2121,8 +2121,8 @@ mod keyboard_table_tests {
     use keyboard::key::{Code, Physical};
 
     #[cfg(target_os = "linux")]
-    fn active_key(code: Code, base: char, shifted: char) -> [keyboard::LayoutKey; 1] {
-        [keyboard::LayoutKey {
+    fn active_key(code: Code, base: char, shifted: char) -> [LayoutKey; 1] {
+        [LayoutKey {
             physical: Physical::Code(code),
             base: Some(base),
             shifted: Some(shifted),
@@ -2274,7 +2274,7 @@ mod keyboard_table_tests {
         settings: &AppSettings,
         event: Option<&keyboard::Event>,
         preview: ConflictLayout,
-        active: Option<&[keyboard::LayoutKey]>,
+        active: Option<&[LayoutKey]>,
     ) -> Vec<String> {
         use iced::{
             Size,

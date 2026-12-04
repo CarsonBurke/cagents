@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use cagents::settings::{ShortcutBinding, ShortcutKey};
 use cagents_ui_kit::{interaction::KeyChord, workspace_widget as workspace};
-use cosmic::iced::keyboard::{self, key::Code};
+use cosmic::iced::{
+    core::keyboard::LayoutKey,
+    keyboard::{self, key::Code},
+};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictLayout {
@@ -23,7 +26,7 @@ impl ConflictLayout {
         }
     }
 
-    fn preview(self) -> Vec<keyboard::LayoutKey> {
+    fn preview(self) -> Vec<LayoutKey> {
         let (digits, symbols) = match self {
             Self::Active => return Vec::new(),
             Self::Us => ("1234567890", "!@#$%^&*()"),
@@ -49,7 +52,7 @@ impl ConflictLayout {
         number_row
             .into_iter()
             .zip(digits.chars().zip(symbols.chars()))
-            .map(|(code, (base, shifted))| keyboard::LayoutKey {
+            .map(|(code, (base, shifted))| LayoutKey {
                 physical: keyboard::key::Physical::Code(code),
                 base: Some(base),
                 shifted: Some(shifted),
@@ -59,7 +62,7 @@ impl ConflictLayout {
                     .0
                     .chars()
                     .zip(punctuation.1.chars())
-                    .map(|(base, shifted)| keyboard::LayoutKey {
+                    .map(|(base, shifted)| LayoutKey {
                         physical: keyboard::key::Physical::Unidentified(
                             keyboard::key::NativeCode::Unidentified,
                         ),
@@ -81,7 +84,7 @@ pub(crate) fn warnings(
     shortcuts: &[DraftShortcut],
     pressed: Option<&keyboard::Event>,
     preview: ConflictLayout,
-    active: Option<&[keyboard::LayoutKey]>,
+    active: Option<&[LayoutKey]>,
 ) -> HashMap<workspace::GlobalShortcut, String> {
     let mut warnings = HashMap::new();
     if let Some(event) = pressed {
@@ -125,7 +128,7 @@ pub(crate) fn warnings(
         modifiers.set(keyboard::Modifiers::CTRL, binding.control);
         modifiers.set(keyboard::Modifiers::ALT, binding.alt);
         modifiers.set(keyboard::Modifiers::LOGO, binding.logo);
-        for &keyboard::LayoutKey {
+        for &LayoutKey {
             physical,
             base,
             shifted,

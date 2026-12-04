@@ -592,13 +592,14 @@ fn message(action: cagents_ui_settings::Action) -> Message {
 #[test]
 fn keyboard_conflict_preview_keeps_tracking_the_main_windows_layout() {
     use cagents_ui_settings::{Action, ConflictLayout};
+    use iced::core::keyboard::{Layout, LayoutKey};
     use keyboard::key::{Code, Physical};
 
     let mut app = super::tests::context_inspector_test_app(false);
     let main = window::Id::unique();
     app.core.set_main_window_id(Some(main));
-    let layout = |base, shifted| -> Option<keyboard::Layout> {
-        Some(Arc::from([keyboard::LayoutKey {
+    let layout = |base, shifted| -> Option<Layout> {
+        Some(Arc::from([LayoutKey {
             physical: Physical::Code(Code::Digit6),
             base: Some(base),
             shifted: Some(shifted),
