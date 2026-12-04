@@ -393,40 +393,16 @@ pub fn reserve_tab_history<'a, Message: 'a>(
     .into()
 }
 
-/// Soft full-bounds hover feedback, including when a child captures the event.
+/// Full-bounds hover feedback for a group whose parts take none of their own,
+/// such as an editor tab holding its title and its close control: the
+/// shell's hover tint over all of it, including while a child captures the
+/// event. Never wrap a control whose style already fills on hover; the two
+/// tints stack, and a hovered peer outweighs the selected one.
 /// The native animation clock requests frames only until its target is reached.
 pub fn hover<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    hover_with_radius(content, false, true)
-}
-
-/// [`hover`] for a control that comes and goes as enabled: without feedback
-/// while it isn't. Left unwrapped instead, its state, keyboard focus included,
-/// would be lost each time.
-pub fn hover_while<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message>>,
-    enabled: bool,
-) -> Element<'a, Message> {
-    hover_with_radius(content, false, enabled)
-}
-
-/// Hover feedback matching the theme radius used by sidebar row controls.
-pub fn hover_with_theme_radius<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    hover_with_radius(content, true, true)
-}
-
-fn hover_with_radius<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message>>,
-    themed_radius: bool,
-    enabled: bool,
-) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::Hover {
-            themed_radius,
-            enabled,
-        },
+        kind: Kind::Hover,
         tip: None,
         on_focused_key: None,
     }
@@ -2584,10 +2560,7 @@ enum Kind {
     ListRow,
     ListEntry,
     TabHistory(bool),
-    Hover {
-        themed_radius: bool,
-        enabled: bool,
-    },
+    Hover,
     ContextMenu,
     Fade(f32),
     Tooltip,
@@ -2708,6 +2681,13 @@ impl<Message: 'static> PartTip<Message> {
 // Distinct tags prevent a positional diff from reusing a tooltip's clock as a
 // hover/fade clock when a conditional wrapper changes kind.
 struct HoverTag;
+
+/// Whether `tree` is that of a [`hover`] overlay, for tests that a control
+/// answers the pointer with one tint rather than two.
+#[cfg(test)]
+pub(crate) fn has_hover_overlay(tree: &tree::Tree) -> bool {
+    tree.tag == tree::Tag::of::<HoverTag>() || tree.children.iter().any(has_hover_overlay)
+}
 struct A11yTargetTag;
 struct TabHistoryTag;
 struct KeyboardListTag;
@@ -3088,7 +3068,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::UnclaimedKey => tree::Tag::of::<UnclaimedKeyTag>(),
             Kind::ListRow | Kind::ListEntry => tree::Tag::of::<ListRowTag>(),
             Kind::TabHistory(_) => tree::Tag::of::<TabHistoryTag>(),
-            Kind::Hover { .. } => tree::Tag::of::<HoverTag>(),
+            Kind::Hover => tree::Tag::of::<HoverTag>(),
             Kind::Fade(_) => tree::Tag::of::<FadeTag>(),
             Kind::Tooltip => tree::Tag::of::<TooltipTag>(),
             Kind::DriveAnimation(_) => tree::Tag::of::<AnimationDriverTag>(),
@@ -3657,7 +3637,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.request_redraw();
         }
         match self.kind {
-            Kind::Hover { .. } if state.hover.is_animating(now) => shell.request_redraw(),
+            Kind::Hover if state.hover.is_animating(now) => shell.request_redraw(),
             Kind::Tooltip => {
                 // A tip that stepped aside for one focus opened comes back
                 // once the pointer moves on, as the pointer takes over. It
@@ -3842,14 +3822,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             cursor,
             viewport,
         );
-        if let Kind::Hover {
-            themed_radius,
-            enabled: true,
-        } = self.kind
-        {
-            // Keep low-emphasis rows legible against neutral surfaces without
-            // turning hover feedback into a selected-state fill.
-            let alpha = state.hover.interpolate(0.0, 0.10, state.now);
+        if let Kind::Hover = self.kind {
+            // The shell's hover step, so a hovered group never reads as a
+            // selected one.
+            let alpha = state
+                .hover
+                .interpolate(0.0, crate::design::HOVERED_TINT, state.now);
             if alpha > 0.0
                 && let Some(bounds) = layout.bounds().intersection(viewport)
             {
@@ -3862,11 +3840,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                         renderer::Quad {
                             bounds: layout.bounds(),
                             border: cosmic::iced::Border {
-                                radius: if themed_radius {
-                                    theme.cosmic().corner_radii.radius_s.into()
-                                } else {
-                                    crate::design::RADIUS_S.into()
-                                },
+                                radius: crate::design::RADIUS_S.into(),
                                 ..Default::default()
                             },
                             ..Default::default()

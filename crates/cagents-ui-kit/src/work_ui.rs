@@ -1357,8 +1357,7 @@ impl State {
             .on_press(Action::Open(card.clone(), destination.clone()));
         owned(
             (card.clone(), destination),
-            widget::mouse_area(crate::interaction::hover(button))
-                .on_right_press(Action::CardMenu(card)),
+            widget::mouse_area(button).on_right_press(Action::CardMenu(card)),
         )
     }
 
@@ -1427,8 +1426,7 @@ impl State {
                 .on_press(Action::Open(card.clone(), destination.clone()));
         owned(
             (card.clone(), destination),
-            widget::mouse_area(crate::interaction::hover(button))
-                .on_right_press(Action::CardMenu(card)),
+            widget::mouse_area(button).on_right_press(Action::CardMenu(card)),
         )
     }
 

@@ -10342,11 +10342,7 @@ fn worktree_view(
             row_open(navigation::Current::Worktree(project, worktree)),
             inert,
         ));
-    let action: Element<'static, SidebarAction> = if compact {
-        action.into()
-    } else {
-        crate::interaction::hover_with_theme_radius(action)
-    };
+    let action: Element<'static, SidebarAction> = action.into();
     let action =
         crate::interaction::tooltip(action, rail_tooltip(&chrome.tooltip, deletion, compact));
     let action = if quick_delete {
@@ -11878,10 +11874,7 @@ fn panel_section<'a>(
     .height(Length::Fixed(PANEL_ROW_HEIGHT))
     .width(Length::Fill)
     .on_press_maybe(parts.toggle);
-    let header = crate::interaction::tooltip(
-        crate::interaction::hover_with_theme_radius(row),
-        parts.action_name,
-    );
+    let header = crate::interaction::tooltip(row, parts.action_name);
     let header: Element<'a, SidebarAction> = if let Some(actions) = actions {
         RowInteraction::actions(header, actions, 0.0)
     } else {
@@ -13872,7 +13865,7 @@ fn panel_row<'a>(
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
     let indent = u16::try_from(depth).unwrap_or(u16::MAX).saturating_mul(12);
-    crate::interaction::keyboard_list_row(crate::interaction::hover_with_theme_radius(
+    crate::interaction::keyboard_list_row(
         button::custom(
             widget::row::with_children(vec![
                 cosmic::iced::widget::Space::new()
@@ -13890,7 +13883,7 @@ fn panel_row<'a>(
         .height(Length::Fixed(PANEL_ROW_HEIGHT))
         .width(Length::Fill)
         .on_press_maybe(action.and_then(|action| gated(action, modal_open))),
-    ))
+    )
 }
 
 /// The confirmation the application mounts before any discard runs.

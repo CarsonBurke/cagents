@@ -168,7 +168,10 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         if let Some(id) = id {
             button = button.id(id);
         }
-        tooltip(crate::interaction::hover_while(button, enabled), label)
+        // The style answers the pointer by itself. A hover overlay around it
+        // would lay a second tint on that one, and a hovered peer would read
+        // as more chosen than the selected control.
+        tooltip(button, label)
     }
 }
 
@@ -190,9 +193,7 @@ pub fn segmented_controls<'a, Message: 'a>(
         .padding(space::XXS)
         .class(cosmic::theme::Container::custom(|theme| {
             widget::container::Style {
-                background: Some(iced::Background::Color(
-                    theme.current_container().component.base.into(),
-                )),
+                background: Some(iced::Background::Color(segment_track_fill(theme))),
                 border: iced::Border {
                     // Concentric with the controls it wraps: their radius plus
                     // the inset between the two edges.
@@ -346,6 +347,15 @@ pub fn selected_fill(theme: &cosmic::Theme) -> iced::Color {
 /// fill, which still answers the pointer while a hovered peer never reads as
 /// a second selection.
 pub fn hover_fill(theme: &cosmic::Theme) -> iced::Color {
+    design::ink_tint(theme, design::HOVERED_TINT)
+}
+
+/// The track of a segmented control: recessed into the surface it sits on
+/// by a hover's step. The selected segment's tint lays over it, so the
+/// chosen one is the strongest of the group on a light pane as on a dark
+/// one. The component fill it used to be is lighter than a light pane, and a
+/// selected segment's ink tint brought it back to the pane's own shade.
+pub fn segment_track_fill(theme: &cosmic::Theme) -> iced::Color {
     design::ink_tint(theme, design::HOVERED_TINT)
 }
 
@@ -581,6 +591,60 @@ mod tests {
                 assert!(
                     selected > hovered * 1.08 && pressed > selected,
                     "{name} on {surface:?}: hovered {hovered}, selected {selected}, pressed {pressed}"
+                );
+            }
+        }
+    }
+
+    /// The style's hover fill is the only tint a hovered control takes: a
+    /// hover overlay around it would stack a second on it, and a hovered
+    /// peer would outweigh the selected control.
+    #[test]
+    fn an_icon_button_answers_the_pointer_with_one_tint() {
+        for enabled in [false, true] {
+            let element: Element<'static, ()> =
+                icon_button(crate::ui_controls::Icon::Refresh, "Check now")
+                    .on_press_maybe(enabled.then_some(()))
+                    .into();
+            let tree = cosmic::iced::advanced::widget::Tree::new(&element);
+            assert!(
+                !crate::interaction::has_hover_overlay(&tree),
+                "enabled: {enabled}"
+            );
+        }
+    }
+
+    /// On a segmented control's track, the selected segment is the darkest
+    /// of the group on a light surface and the lightest on a dark one: never
+    /// the shade of the surface around the track, which read as a gap.
+    #[test]
+    fn a_selected_segment_is_the_strongest_step_of_its_track() {
+        use crate::settings::AppTheme;
+        let over = |surface: iced::Color, fill: iced::Color| design::mix(surface, fill, fill.a);
+        let system = cosmic::Theme::dark();
+        for app_theme in AppTheme::ALL {
+            let theme = app_theme.resolve(&system);
+            let container = theme.current_container();
+            let name = app_theme.label();
+            for pane in [container.base.into(), container.component.base.into()] {
+                let track = over(pane, segment_track_fill(&theme));
+                let (hovered, selected) = (
+                    over(track, hover_fill(&theme)),
+                    over(track, selected_fill(&theme)),
+                );
+                let from_pane = |color| design::contrast(color, pane);
+                assert!(
+                    from_pane(track) > 1.0,
+                    "{name}: the track is set into {pane:?}"
+                );
+                assert!(
+                    from_pane(selected) > from_pane(hovered) * 1.05
+                        && from_pane(hovered) > from_pane(track),
+                    "{name} on {pane:?}: track {track:?}, hovered {hovered:?}, selected {selected:?}"
+                );
+                assert!(
+                    design::contrast(selected, track) >= 1.2,
+                    "{name}: selected stands off its track"
                 );
             }
         }

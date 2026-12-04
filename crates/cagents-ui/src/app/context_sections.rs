@@ -492,36 +492,34 @@ impl Cagents {
         } else {
             iced::widget::Space::new().into()
         };
-        let toggle = crate::interaction::hover(
-            widget::button::custom(
-                widget::row::with_children(vec![
-                    widget::container(disclosure)
-                        .center_x(Length::Fixed(design::list::ICON))
-                        .center_y(Length::Fill)
-                        .into(),
-                    widget::container(
-                        widget::row::with_children(label)
-                            .spacing(space::XS)
-                            .align_y(Alignment::Center)
-                            .width(Length::Fill),
-                    )
+        let toggle = widget::button::custom(
+            widget::row::with_children(vec![
+                widget::container(disclosure)
+                    .center_x(Length::Fixed(design::list::ICON))
                     .center_y(Length::Fill)
                     .into(),
-                ])
-                .spacing(design::list::GAP)
-                .height(Length::Fill),
-            )
-            .name(name)
-            .class(crate::ui_controls::control_style(false, None))
-            .padding([0.0, design::list::INSET])
-            .height(design::DENSE_ROW_HEIGHT)
-            .width(Length::Fill)
-            .on_press_maybe(
-                (collapsible && !self.modal_is_open())
-                    .then_some(Message::ContextSection(Action::Toggle(section))),
-            ),
+                widget::container(
+                    widget::row::with_children(label)
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .center_y(Length::Fill)
+                .into(),
+            ])
+            .spacing(design::list::GAP)
+            .height(Length::Fill),
+        )
+        .name(name)
+        .class(crate::ui_controls::control_style(false, None))
+        .padding([0.0, design::list::INSET])
+        .height(design::DENSE_ROW_HEIGHT)
+        .width(Length::Fill)
+        .on_press_maybe(
+            (collapsible && !self.modal_is_open())
+                .then_some(Message::ContextSection(Action::Toggle(section))),
         );
-        let mut row = vec![toggle];
+        let mut row = vec![toggle.into()];
         row.extend(controls);
         widget::container(
             widget::row::with_children(row)

@@ -98,3 +98,16 @@ compares each hint with the label of the chord it was built from.
 `SctkPopupSettings` has a `takes_keyboard` field in the vendored runtime (see
 `vendor/iced-runtime/README.cagents.md`). Every popup libcosmic creates sets
 it to false, so they behave as before: they grab, or they don't take keys.
+
+# Dropdown rows use the menu's own component states
+
+The dropdown menu paints its popup with the background container's component
+fill, but took its hovered and selected row fills from the primary container,
+whose states are made for a different fill: too strong on a light menu and
+barely visible on a dark one. Both now come from the background container, as
+the menu bar's and context menus' rows do, and the selected row uses that
+container's `selected` state rather than its `hover`, so the chosen item and
+the item under the pointer differ. cagents sets `selected` a step past
+`hover` in every theme (`component_states_toward_ink` in `src/settings.rs`),
+whose `a_selected_component_stands_further_off_its_fill_than_a_hovered_one`
+regression covers it.

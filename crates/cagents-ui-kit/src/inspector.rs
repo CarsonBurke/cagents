@@ -936,7 +936,7 @@ fn status_line_view(
         if line.reason != line.summary {
             button = button.description(line.reason.clone());
         }
-        crate::interaction::hover(button)
+        button.into()
     } else {
         widget::container(lead)
             .padding([0.0, space::XS])
