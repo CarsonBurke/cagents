@@ -411,6 +411,9 @@ struct LinkedAdministration {
     /// A directory may appear before Git writes enough to list its checkout.
     /// Its direct children include the completion files, but not its reflogs.
     pending: BTreeMap<PathBuf, (u64, u64)>,
+    /// A registration symlink can outlive access to its target. Watching the
+    /// link's parent cannot see the target return.
+    unresolved_links: bool,
 }
 
 impl LinkedAdministration {
@@ -429,18 +432,43 @@ impl LinkedAdministration {
             .map(|tree| tree.git_dir.as_path())
             .collect::<HashSet<_>>();
         let mut pending = BTreeMap::new();
+        let mut unresolved_links = false;
         for (index, entry) in entries.enumerate() {
             if index == MAX_DIRECTORIES {
                 return Err(io::Error::other(WATCH_LIMIT));
             }
             let entry = entry?.path();
-            if !known.contains(entry.as_path())
-                && let Some(identity) = directory_identity(&entry)?
-            {
-                pending.insert(entry, identity);
+            if known.contains(entry.as_path()) {
+                continue;
+            }
+            let metadata = match std::fs::symlink_metadata(&entry) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_dir() {
+                pending.insert(entry, (metadata.dev(), metadata.ino()));
+            } else if metadata.is_symlink() {
+                // Match the canonical paths used by existing worktree watches.
+                // An unlisted target that is readable can be watched directly.
+                let target = entry.canonicalize().ok();
+                if let Some(target) = target {
+                    if known.contains(target.as_path()) {
+                        continue;
+                    }
+                    if let Ok(Some(identity)) = directory_identity(&target) {
+                        pending.insert(target, identity);
+                        continue;
+                    }
+                }
+                unresolved_links = true;
             }
         }
-        Ok(Some(Self { root, pending }))
+        Ok(Some(Self {
+            root,
+            pending,
+            unresolved_links,
+        }))
     }
 }
 
@@ -667,6 +695,12 @@ impl Project {
         }
         let administration = LinkedAdministration::read(&common_dir, &worktrees)
             .map_err(|error| error.to_string())?;
+        let polling = polling.or_else(|| {
+            administration
+                .as_ref()
+                .filter(|admin| admin.unresolved_links)
+                .map(|_| "a Git worktree administrative link is unavailable".into())
+        });
         Ok(Self {
             id,
             common_dir,
@@ -736,13 +770,18 @@ impl Project {
 
     fn catch_up_administrative_watches(
         &self,
+        before: Option<&Self>,
         registered: &BTreeMap<PathBuf, RegisteredPath>,
         change: &mut Change,
     ) {
         let acquired = |path: &Path| registered.get(path).is_some_and(|watch| watch.acquired);
+        let previous = before.and_then(|project| project.administration.as_ref());
         let mut discovery = acquired(&self.common_dir.join("worktrees"))
             || self.administration.as_ref().is_some_and(|administration| {
-                administration.pending.keys().any(|path| acquired(path))
+                administration.pending.iter().any(|(path, identity)| {
+                    acquired(path)
+                        || previous.and_then(|admin| admin.pending.get(path)) != Some(identity)
+                })
             });
         for worktree in &self.worktrees {
             if worktree.git_dir != self.common_dir
@@ -806,6 +845,20 @@ impl Project {
                 change.membership = true;
             }
             if path == &self.common_dir {
+                change.topology = true;
+                change.membership = true;
+            }
+            if self.administration.as_ref().is_some_and(|admin| {
+                !admin.pending.is_empty()
+                    && (admin.pending.contains_key(path)
+                        || path
+                            .parent()
+                            .is_some_and(|parent| admin.pending.contains_key(parent))
+                            && matches!(
+                                path.file_name().and_then(OsStr::to_str),
+                                Some("gitdir" | "HEAD" | "commondir" | "locked")
+                            ))
+            }) {
                 change.topology = true;
                 change.membership = true;
             }
@@ -1126,6 +1179,15 @@ impl Pending {
                 .insert(id);
             for path in project.unavailable_checkouts.keys() {
                 roots.entry(path.clone()).or_default().insert(id);
+            }
+            if let Some(admin) = &project.administration {
+                for path in admin
+                    .pending
+                    .keys()
+                    .filter(|path| !path.starts_with(&project.common_dir))
+                {
+                    roots.entry(path.clone()).or_default().insert(id);
+                }
             }
             for worktree in &project.worktrees {
                 roots.entry(worktree.root.clone()).or_default().insert(id);
@@ -1839,7 +1901,11 @@ impl Monitor {
                             change = Change::recovering(change.worktrees);
                         }
                         if metadata_covered {
-                            project.catch_up_administrative_watches(&registered, &mut change);
+                            project.catch_up_administrative_watches(
+                                before,
+                                &registered,
+                                &mut change,
+                            );
                         }
                         // Acknowledge coverage even when the paths did not change:
                         // this settles fallback after a successful retry.
@@ -2231,6 +2297,7 @@ mod tests {
         // is otherwise current and the monitor has the same plan as before.
         let mut catch_up = Change::default();
         project.catch_up_administrative_watches(
+            None,
             &BTreeMap::from([(
                 known.clone(),
                 RegisteredPath {
@@ -2333,6 +2400,120 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn symlinked_administration_recovers_a_worktree_omitted_by_git() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let main = root.join("main");
+        fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-qm", "init", "--allow-empty"]);
+        git(&main, &["worktree", "add", "-q", "../linked"]);
+
+        let common = main.join(".git");
+        let link = common.join("worktrees/linked");
+        let admin = root.join("linked-admin");
+        let away = root.join("linked-admin-away");
+        fs::rename(&link, &admin).unwrap();
+        fs::write(admin.join("commondir"), format!("{}\n", common.display())).unwrap();
+        symlink(&admin, &link).unwrap();
+
+        let id = ProjectId::new();
+        let cancellation = CancellationToken::new();
+        let service = RepositoryService::system("git");
+        let scan = |previous: Option<&Project>| {
+            let records = service.list_worktrees(&common, &cancellation).unwrap();
+            Arc::new(
+                Project::read_changed_with_interest(
+                    id,
+                    common.clone(),
+                    &records,
+                    &cancellation,
+                    previous,
+                    &BTreeSet::new(),
+                    &|_| Interest::Metadata,
+                )
+                .unwrap(),
+            )
+        };
+        let registrations =
+            |plan| Registrations::within(&BTreeMap::from([(id, plan)]), MAX_DIRECTORIES);
+        let initial = scan(None);
+        assert_eq!(initial.worktrees.len(), 2);
+        assert!(registrations(initial.clone()).failures.is_empty());
+
+        fs::rename(&admin, &away).unwrap();
+        assert!(root.join("linked/.git").is_file());
+        let omitted = scan(Some(&initial));
+        assert_eq!(omitted.worktrees.len(), 1);
+        let blind = registrations(omitted.clone());
+        assert!(blind.failures.contains_key(&id));
+        assert!(blind.desired.contains_key(&common));
+        assert!(
+            registrations(scan(Some(&omitted)))
+                .failures
+                .contains_key(&id)
+        );
+
+        // A fallback scan can see the target directory before Git can list it.
+        // Its completion files arrive outside the repository's watched roots.
+        fs::create_dir(&admin).unwrap();
+        let partial = scan(Some(&omitted));
+        assert_eq!(partial.worktrees.len(), 1);
+        let watched = registrations(partial.clone());
+        assert!(watched.failures.is_empty());
+        assert_eq!(
+            watched.desired.get(&admin),
+            Some(&RecursiveMode::NonRecursive)
+        );
+        // The target may already have watch coverage from another claim.
+        // Catch up if Git completed the record before this plan took over.
+        let registered = BTreeMap::from([(
+            admin.clone(),
+            RegisteredPath {
+                mode: RecursiveMode::NonRecursive,
+                identity: directory_identity(&admin).unwrap().unwrap(),
+                acquired: false,
+            },
+        )]);
+        let mut catch_up = Change::default();
+        partial.catch_up_administrative_watches(Some(&omitted), &registered, &mut catch_up);
+        assert!(catch_up.topology && catch_up.membership);
+        let mut unchanged = Change::default();
+        partial.catch_up_administrative_watches(Some(&partial), &registered, &mut unchanged);
+        assert!(!unchanged.topology && !unchanged.membership);
+
+        let projects = BTreeMap::from([(id, partial.clone())]);
+        let roots = Pending::project_roots(&projects);
+        let mut pending = Pending::default();
+        pending.replace_projects(projects, roots);
+        for entry in fs::read_dir(&away).unwrap() {
+            let entry = entry.unwrap();
+            fs::rename(entry.path(), admin.join(entry.file_name())).unwrap();
+        }
+        assert!(!pending.event(Ok(modified(admin.join("index.lock")))));
+        assert!(pending.event(Ok(modified(admin.join("gitdir")))));
+        assert!(pending.changes[&id].topology && pending.changes[&id].membership);
+        let recovered = scan(Some(&partial));
+        assert_eq!(recovered.worktrees.len(), 2);
+        assert_eq!(recovered.worktrees[1].id, initial.worktrees[1].id);
+        assert_eq!(recovered.worktrees[1].git_dir, admin);
+        assert!(registrations(recovered.clone()).failures.is_empty());
+
+        // Removing the registration during another outage leaves no target to recover.
+        fs::rename(&admin, away.join("admin")).unwrap();
+        let omitted = scan(Some(&recovered));
+        assert!(registrations(omitted.clone()).failures.contains_key(&id));
+        fs::remove_file(link).unwrap();
+        let removed = scan(Some(&omitted));
+        let watched = registrations(removed.clone());
+        assert!(watched.failures.is_empty());
+        assert!(!watched.desired.contains_key(&admin));
+        assert_eq!(removed.worktrees.len(), 1);
     }
 
     #[test]
