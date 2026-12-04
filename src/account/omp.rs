@@ -283,6 +283,23 @@ fn scoped(row: &Row) -> bool {
     named || qualified
 }
 
+/// The qualifier attached to an Omp-recorded model or surface allowance.
+pub(super) fn window_scope(window: &UsageWindow) -> Option<&str> {
+    window
+        .label
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(scope, _)| scope.trim())
+        .filter(|scope| !scope.is_empty() && span_of_words(scope).is_none())
+        .or_else(|| {
+            window.key.rsplit(':').find(|segment| {
+                !segment.is_empty()
+                    && !ACCOUNT_WIDE.contains(segment)
+                    && span_of_token(segment).is_none()
+            })
+        })
+}
+
 /// A window's length written in words: `5 Hours`, `7 days`, `Weekly`.
 fn span_of_words(words: &str) -> Option<u64> {
     let words = words.trim().to_ascii_lowercase();

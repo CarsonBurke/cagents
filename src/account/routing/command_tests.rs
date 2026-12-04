@@ -56,15 +56,15 @@ fn reading(windows: impl Into<Vec<UsageWindow>>) -> UsageSnapshot {
     }
 }
 
-fn pace(decision: &RoutingDecision) -> &RoutingScore {
+fn pace(decision: &RoutingEvaluation) -> &RoutingScore {
     let Ok(RoutingBasis::Pace(score)) = &decision.chosen().unwrap().outcome else {
         panic!("Expected a measured choice: {decision:?}");
     };
     score
 }
 
-fn close(actual: f32, expected: f32) {
-    assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+fn basis_points(value: f64) -> u16 {
+    (value * f64::from(FULL_ALLOWANCE)).round() as u16
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn ranks_weekly_and_session_pace_across_providers() {
         (
             vec![window(WindowKind::Weekly, 0.38, Some(DAY))],
             &codex,
-            WindowKind::Weekly,
+            ScoredWindow::Weekly,
             0.62,
             1.0 / 7.0,
         ),
@@ -91,7 +91,7 @@ fn ranks_weekly_and_session_pace_across_providers() {
         (
             vec![window(WindowKind::Session, 0.50, Some(HOUR))],
             &codex,
-            WindowKind::Session,
+            ScoredWindow::Session,
             0.50,
             0.20,
         ),
@@ -99,7 +99,7 @@ fn ranks_weekly_and_session_pace_across_providers() {
         (
             vec![window(WindowKind::Weekly, 0.20, None)],
             &codex,
-            WindowKind::Weekly,
+            ScoredWindow::Weekly,
             0.80,
             1.0,
         ),
@@ -110,7 +110,7 @@ fn ranks_weekly_and_session_pace_across_providers() {
                 window(WindowKind::Weekly, 0.80, Some(6 * DAY)),
             ],
             &claude,
-            WindowKind::Weekly,
+            ScoredWindow::Weekly,
             0.85,
             5.0 / 7.0,
         ),
@@ -135,13 +135,19 @@ fn ranks_weekly_and_session_pace_across_providers() {
         assert_eq!(&selected.chosen().unwrap().account, chosen);
         let score = pace(&selected);
         assert_eq!(score.window, score_window);
-        close(score.remaining, remaining);
-        close(score.time_fraction, time_fraction);
-        close(score.surplus, remaining - time_fraction);
+        assert_eq!(score.remaining_basis_points, basis_points(remaining));
+        assert_eq!(
+            score.window_remaining_basis_points,
+            basis_points(time_fraction)
+        );
+        assert_eq!(
+            score.surplus_basis_points(),
+            i32::from(basis_points(remaining)) - i32::from(basis_points(time_fraction))
+        );
         if codex_usage.windows[0].resets_at.is_none() {
-            assert_eq!(score.time_left, None);
+            assert_eq!(score.reset_ms, None);
         }
-        if chosen == &codex && score.time_left == Some(Duration::from_secs(DAY)) {
+        if chosen == &codex && score.reset_ms == Some(NOW + DAY * 1_000) {
             assert_eq!(
                 selected.to_string(),
                 "Routed to Codex · work — 62% of the weekly allowance left, resets in 1d"
@@ -157,7 +163,276 @@ fn ranks_weekly_and_session_pace_across_providers() {
 }
 
 #[test]
-fn checks_each_applicable_window_and_deducts_only_session_use() {
+fn weekly_debit_flips_the_choice_and_preserves_the_reported_allowance() {
+    let work = Account::system(Provider::Codex).id();
+    let peer: AccountId = "codex/ffffffff-ffff-ffff-ffff-ffffffffffff"
+        .parse()
+        .unwrap();
+    let work_usage = reading([window(WindowKind::Weekly, 0.25, Some(DAY + 23 * HOUR))]);
+    let peer_usage = reading([window(WindowKind::Weekly, 0.28, Some(DAY + 23 * HOUR))]);
+    let variants = [variant(Provider::Codex)];
+    let mut accounts = [
+        account(&work, Provider::Codex, Some(&work_usage)),
+        account(&peer, Provider::Codex, Some(&peer_usage)),
+    ];
+    let decision = route_command(&variants, &accounts, None, NOW);
+    assert_eq!(decision.chosen().unwrap().account, work);
+    accounts[0].runs_since_reading = 1;
+    let decision = route_command(&variants, &accounts, None, NOW);
+    assert_eq!(decision.chosen().unwrap().account, peer);
+    let (candidate, reason) = decision.alternatives().next().unwrap();
+    assert_eq!(candidate.account, work);
+    assert_eq!(reason, RoutingAlternative::LessSurplus);
+    let Ok(RoutingBasis::Pace(score)) = &candidate.outcome else {
+        panic!("work should still be eligible");
+    };
+    assert_eq!(score.remaining_basis_points, 7_500);
+    assert_eq!(score.in_flight_debit_basis_points, 500);
+    assert_eq!(score.effective_remaining_basis_points(), 7_000);
+    let estimate = route_command(&variants, &accounts[..1], None, NOW).to_string();
+    assert!(estimate.contains("about 70%"));
+    assert!(estimate.contains("estimate includes runs in progress"));
+    assert!(estimate.ends_with("resets in 1d 23h"));
+}
+
+#[test]
+fn the_lowest_surplus_within_the_preferred_period_binds_in_either_order() {
+    let work = Account::system(Provider::Omp).id();
+    let peer = Account::system(Provider::Claude).id();
+    let variants = [variant(Provider::Omp), variant(Provider::Claude)];
+    for (kind, first_span, second_span) in [
+        (WindowKind::Weekly, WEEK, 30 * DAY),
+        (WindowKind::Session, 5 * HOUR, 5 * HOUR),
+    ] {
+        let first = UsageWindow {
+            span_secs: Some(first_span),
+            ..window(kind, 0.40, Some(first_span / 10))
+        };
+        let second = UsageWindow {
+            span_secs: Some(second_span),
+            ..window(kind, 0.20, Some(second_span * 9 / 10))
+        };
+        let peer_usage = reading([window(kind, 0.50, Some(first_span / 2))]);
+        for windows in [
+            [first.clone(), second.clone()],
+            [second.clone(), first.clone()],
+        ] {
+            let usage = reading(windows);
+            let accounts = [
+                account(&work, Provider::Omp, Some(&usage)),
+                account(&peer, Provider::Claude, Some(&peer_usage)),
+            ];
+            let decision = route_command(&variants, &accounts, None, NOW);
+            assert_eq!(decision.chosen().unwrap().account, peer);
+            let (candidate, reason) = decision.alternatives().next().unwrap();
+            assert_eq!(reason, RoutingAlternative::LessSurplus);
+            let Ok(RoutingBasis::Pace(score)) = &candidate.outcome else {
+                panic!("both windows have allowance");
+            };
+            assert_eq!(score.reset_ms, window_reset_ms(&second));
+            assert_eq!(score.surplus_basis_points(), -1_000);
+        }
+    }
+}
+
+#[test]
+fn uses_the_nominal_span_for_a_known_reset_with_no_reported_span() {
+    let unknown = Account::system(Provider::Codex).id();
+    let timed = Account::system(Provider::Claude).id();
+    let variants = [variant(Provider::Codex), variant(Provider::Claude)];
+    for (kind, nominal) in [(WindowKind::Session, 5 * HOUR), (WindowKind::Weekly, WEEK)] {
+        let timed_usage = reading([window(kind, 0.35, Some(nominal / 2))]);
+        for (reset, winner, expected_time) in [
+            (None, &timed, FULL_ALLOWANCE),
+            (Some(nominal / 5), &unknown, 2_000),
+        ] {
+            let unknown_window = UsageWindow {
+                span_secs: None,
+                ..window(kind, 0.05, reset)
+            };
+            let reset_ms = window_reset_ms(&unknown_window);
+            let unknown_usage = reading([unknown_window]);
+            let accounts = [
+                account(&unknown, Provider::Codex, Some(&unknown_usage)),
+                account(&timed, Provider::Claude, Some(&timed_usage)),
+            ];
+            let decision = route_command(&variants, &accounts, None, NOW);
+            assert_eq!(&decision.chosen().unwrap().account, winner);
+            let unknown_candidate = if winner == &unknown {
+                decision.chosen().unwrap()
+            } else {
+                decision.alternatives().next().unwrap().0
+            };
+            let Ok(RoutingBasis::Pace(score)) = &unknown_candidate.outcome else {
+                panic!("unknown timing does not erase reported allowance");
+            };
+            assert_eq!(score.window_remaining_basis_points, expected_time);
+            assert_eq!(score.reset_ms, reset_ms);
+        }
+    }
+}
+
+#[test]
+fn keeps_weekly_evidence_when_the_session_window_has_reset() {
+    let id = Account::system(Provider::Codex).id();
+    let mut usage = UsageSnapshot {
+        observed_at: NOW - 1,
+        status: UsageStatus::Limited,
+        ..reading([
+            window(WindowKind::Session, 1.0, Some(0)),
+            window(WindowKind::Weekly, 0.20, Some(DAY)),
+        ])
+    };
+    let variants = [variant(Provider::Codex)];
+    let accounts = [account(&id, Provider::Codex, Some(&usage))];
+    let decision = route_command(&variants, &accounts, None, NOW);
+    let score = pace(&decision);
+    assert_eq!(score.window, ScoredWindow::Weekly);
+    assert_eq!(score.remaining_basis_points, 8_000);
+    assert_eq!(score.reset_ms, Some(NOW + DAY * 1_000));
+
+    usage.windows[0].used = 0.20;
+    let accounts = [account(&id, Provider::Codex, Some(&usage))];
+    let decision = route_command(&variants, &accounts, None, NOW);
+    assert!(decision.chosen().is_none());
+    let (candidate, reset) = decision.quota_override().unwrap();
+    assert_eq!(reset, None);
+    assert_eq!(
+        candidate.outcome,
+        Err(RoutingRefusal::Limited { reset_ms: None })
+    );
+}
+
+#[test]
+fn a_model_is_bound_by_matching_windows_only() {
+    let claude = Account::system(Provider::Claude).id();
+    let codex = Account::system(Provider::Codex).id();
+    let omp = Account::system(Provider::Omp).id();
+    let claude_usage = claude::parse_usage(
+        &serde_json::json!({
+            "rate_limits": {"limits": [
+                {"kind": "weekly_all", "percent": 24},
+                {"kind": "weekly_scoped", "percent": 97, "scope": {"model": {"display_name": "Opus 4.6"}}},
+            {"kind": "weekly_scoped", "percent": 97, "scope": {"model": {"display_name": "Fable 5.1"}}},
+                {"kind": "weekly_scoped", "percent": 30, "scope": {"model": {"display_name": "Sonnet"}}},
+                {"kind": "weekly_surface", "group": "weekly", "percent": 100, "scope": {"surface": "Cowork"}}
+            ]}
+        }),
+        NOW,
+    );
+    let codex_usage = reading([
+        window(WindowKind::Weekly, 0.24, None),
+        UsageWindow {
+            key: "spark:secondary".into(),
+            label: "Weekly · Spark".into(),
+            ..window(WindowKind::Scoped, 0.97, None)
+        },
+    ]);
+    let omp_usage = reading([
+        window(WindowKind::Weekly, 0.24, None),
+        UsageWindow {
+            key: "sonnet:7d".into(),
+            span_secs: Some(WEEK),
+            ..window(WindowKind::Scoped, 0.30, None)
+        },
+    ]);
+    for (id, provider, usage, model, expected) in [
+        (
+            &claude,
+            Provider::Claude,
+            &claude_usage,
+            Some("claude-opus-4-6"),
+            None,
+        ),
+        (
+            &claude,
+            Provider::Claude,
+            &claude_usage,
+            Some("claude-opus-4-6-20260205"),
+            None,
+        ),
+        (
+            &claude,
+            Provider::Claude,
+            &claude_usage,
+            Some("claude-opus-4-7"),
+            Some(7_600),
+        ),
+        (
+            &claude,
+            Provider::Claude,
+            &claude_usage,
+            Some("claude-fable-5-1"),
+            None,
+        ),
+        (
+            &claude,
+            Provider::Claude,
+            &claude_usage,
+            Some("claude-fable-5-2"),
+            Some(7_600),
+        ),
+        (
+            &claude,
+            Provider::Claude,
+            &claude_usage,
+            Some("claude-sonnet-4-6"),
+            Some(7_000),
+        ),
+        (&claude, Provider::Claude, &claude_usage, None, Some(7_600)),
+        (
+            &codex,
+            Provider::Codex,
+            &codex_usage,
+            Some("gpt-5.3-codex-spark"),
+            None,
+        ),
+        (
+            &codex,
+            Provider::Codex,
+            &codex_usage,
+            Some("gpt-5.3-codex"),
+            Some(7_600),
+        ),
+        (
+            &omp,
+            Provider::Omp,
+            &omp_usage,
+            Some("anthropic/claude-sonnet-4-6"),
+            Some(7_000),
+        ),
+    ] {
+        let variants = [CommandVariant {
+            model,
+            ..variant(provider)
+        }];
+        let accounts = [account(id, provider, Some(usage))];
+        let decision = route_command(&variants, &accounts, None, NOW);
+        if let Some(remaining) = expected {
+            assert_eq!(
+                pace(&decision).remaining_basis_points,
+                remaining,
+                "{model:?}"
+            );
+        } else {
+            let (candidate, _) = decision.quota_override().unwrap();
+            assert!(
+                matches!(
+                    candidate.outcome,
+                    Err(RoutingRefusal::LowAllowance {
+                        remaining_basis_points: 300,
+                        ..
+                    })
+                ),
+                "{model:?}: {:?}",
+                candidate.outcome
+            );
+        }
+    }
+}
+
+#[test]
+fn checks_each_applicable_window_and_estimates_in_flight_use() {
     let id = Account::system(Provider::Claude).id();
     let variants = [variant(Provider::Claude)];
     for (kind, used, reset, runs, expected) in [
@@ -166,7 +441,8 @@ fn checks_each_applicable_window_and_deducts_only_session_use() {
         (WindowKind::Session, 1.10, Some(HOUR), 0, None),
         (WindowKind::Session, 0.95, None, 0, None),
         (WindowKind::Weekly, 0.90, None, 0, Some(0.10)),
-        (WindowKind::Weekly, 0.89, None, 3, Some(0.11)),
+        (WindowKind::Weekly, 0.89, None, 3, None),
+        (WindowKind::Weekly, 0.69, None, 3, Some(0.16)),
         (WindowKind::Other, 0.95, Some(DAY), 0, None),
         (WindowKind::Scoped, 1.05, Some(DAY), 0, Some(0.70)),
     ] {
@@ -182,7 +458,10 @@ fn checks_each_applicable_window_and_deducts_only_session_use() {
         let decision = route_command(&variants, &accounts, None, NOW);
         match expected {
             Some(remaining) => {
-                close(pace(&decision).remaining, remaining);
+                assert_eq!(
+                    pace(&decision).effective_remaining_basis_points(),
+                    basis_points(remaining)
+                );
                 assert!(decision.quota_override().is_none());
                 if remaining == 0.10 {
                     assert!(decision.to_string().contains("10%"));
@@ -210,7 +489,7 @@ fn orders_stale_and_missing_fallbacks_by_preference() {
         (None, UsageGap::Missing),
         (
             Some(UsageSnapshot {
-                observed_at: NOW - schedule::DISPLAY_STALE_AFTER,
+                observed_at: NOW - schedule::DISPLAY_STALE_AFTER - 1,
                 ..reading([window(WindowKind::Session, 1.0, Some(HOUR))])
             }),
             UsageGap::Stale,
@@ -242,7 +521,7 @@ fn orders_stale_and_missing_fallbacks_by_preference() {
     }
 
     let almost_stale = UsageSnapshot {
-        observed_at: NOW - schedule::DISPLAY_STALE_AFTER + 1,
+        observed_at: NOW - schedule::DISPLAY_STALE_AFTER,
         ..reading([window(WindowKind::Session, 0.15, Some(HOUR))])
     };
     let accounts = [
@@ -250,7 +529,7 @@ fn orders_stale_and_missing_fallbacks_by_preference() {
         account(&claude, Provider::Claude, Some(&almost_stale)),
     ];
     let decision = route_command(&variants, &accounts, None, NOW);
-    close(pace(&decision).remaining, 0.85);
+    assert_eq!(pace(&decision).remaining_basis_points, 8500);
 }
 
 #[test]
@@ -378,17 +657,20 @@ fn checks_antigravity_model_effort_and_only_its_pool() {
         }];
         let decision = route_command(&variants, &accounts, None, NOW);
         if expected.is_ok() {
-            close(pace(&decision).remaining, 0.62);
-            assert_eq!(pace(&decision).window, WindowKind::Weekly);
+            assert_eq!(pace(&decision).remaining_basis_points, 6200);
+            assert_eq!(pace(&decision).window, ScoredWindow::Weekly);
+            let choice = decision.chosen().unwrap();
+            assert_eq!(choice.model.as_deref(), Some(model));
+            assert_eq!(choice.effort.as_deref(), effort);
         } else {
             assert!(decision.chosen().is_none());
             let reason = decision.alternatives().next().unwrap().1;
             let refusal = match reason {
                 RoutingAlternative::Refused(RoutingRefusal::ModelNotOffered) => "model",
                 RoutingAlternative::Refused(RoutingRefusal::LowAllowance { .. }) => "quota",
-                RoutingAlternative::Refused(RoutingRefusal::PoolUnconfirmed(
-                    UsageGap::Incomplete,
-                )) => "evidence",
+                RoutingAlternative::Refused(RoutingRefusal::UsageUnconfirmed {
+                    gap: UsageGap::Incomplete,
+                }) => "evidence",
                 _ => panic!("Unexpected refusal for {model}: {reason:?}"),
             };
             assert_eq!(Err(refusal), expected);
@@ -400,7 +682,7 @@ fn checks_antigravity_model_effort_and_only_its_pool() {
         ..variant(Provider::Antigravity)
     }];
     let stale = UsageSnapshot {
-        observed_at: NOW - schedule::DISPLAY_STALE_AFTER,
+        observed_at: NOW - schedule::DISPLAY_STALE_AFTER - 1,
         ..base
     };
     for (usage, gap) in [(None, UsageGap::Missing), (Some(&stale), UsageGap::Stale)] {
@@ -412,7 +694,7 @@ fn checks_antigravity_model_effort_and_only_its_pool() {
         assert!(decision.chosen().is_none());
         assert_eq!(
             decision.alternatives().next().unwrap().1,
-            RoutingAlternative::Refused(&RoutingRefusal::PoolUnconfirmed(gap)),
+            RoutingAlternative::Refused(&RoutingRefusal::UsageUnconfirmed { gap }),
         );
     }
 }
@@ -451,7 +733,7 @@ fn honors_pins_and_breaks_ties_by_variant_then_registry_order() {
         let decision = route_command(&variants, &accounts, pinned.as_deref(), NOW);
         assert_eq!(decision.chosen().map(|choice| &choice.account), chosen);
         if chosen == Some(&later) {
-            assert_eq!(decision.chosen().unwrap().variant, 0);
+            assert_eq!(decision.chosen().unwrap().variant_index, 0);
             for (candidate, reason) in decision.alternatives() {
                 assert_eq!(
                     reason,
@@ -468,48 +750,92 @@ fn honors_pins_and_breaks_ties_by_variant_then_registry_order() {
 }
 
 #[test]
-fn suggests_the_earliest_quota_reset_even_when_another_window_is_stale() {
+fn suggests_the_earliest_reset_that_clears_every_low_window_on_one_account() {
     let claude = Account::system(Provider::Claude).id();
     let codex = Account::system(Provider::Codex).id();
     let muse = Account::system(Provider::Muse).id();
     let omp = Account::system(Provider::Omp).id();
-    let slow = reading([window(WindowKind::Weekly, 0.95, Some(DAY))]);
-    let fast = reading([
-        window(WindowKind::Other, 0.98, None),
-        window(WindowKind::Weekly, 0.91, Some(HOUR)),
-        window(WindowKind::Session, 0.99, Some(0)),
-    ]);
     let variants = [
         variant(Provider::Claude),
         variant(Provider::Codex),
         variant(Provider::Muse),
         variant(Provider::Omp),
     ];
+    for (other_reset, peer_reset, winner, override_reset) in [
+        (Some(2 * DAY), Some(DAY), &claude, Some(DAY)),
+        (Some(2 * HOUR), Some(DAY), &codex, Some(2 * HOUR)),
+        (
+            Some(HOUR / 2),
+            Some(3 * HOUR / 4),
+            &claude,
+            Some(3 * HOUR / 4),
+        ),
+        (None, Some(DAY), &claude, Some(DAY)),
+        (None, None, &claude, None),
+    ] {
+        let peer = reading([window(WindowKind::Weekly, 0.95, peer_reset)]);
+        let two_lows = reading([
+            window(WindowKind::Other, 0.98, other_reset),
+            window(WindowKind::Weekly, 0.91, Some(HOUR)),
+            window(WindowKind::Session, 0.99, Some(0)),
+        ]);
+        let accounts = [
+            account(&claude, Provider::Claude, Some(&peer)),
+            account(&codex, Provider::Codex, Some(&two_lows)),
+            CommandAccount {
+                enabled: false,
+                ..account(&muse, Provider::Muse, None)
+            },
+            CommandAccount {
+                signed_in: false,
+                ..account(&omp, Provider::Omp, None)
+            },
+        ];
+        let decision = route_command(&variants, &accounts, None, NOW);
+        assert!(decision.chosen().is_none());
+        let absolute = |seconds: u64| NOW + seconds * 1_000;
+        let (suggestion, reset) = decision.quota_override().unwrap();
+        assert_eq!(&suggestion.account, winner);
+        assert_eq!(reset, override_reset.map(absolute));
+        let mut alternatives = decision.alternatives().skip(1);
+        assert_eq!(
+            alternatives.next().unwrap().1,
+            RoutingAlternative::Refused(&RoutingRefusal::LowAllowance {
+                window: "Monthly".into(),
+                remaining_basis_points: 200,
+                reset_ms: other_reset.map(|reset| absolute(reset.max(HOUR))),
+            })
+        );
+        assert_eq!(
+            alternatives.next().unwrap().1,
+            RoutingAlternative::Refused(&RoutingRefusal::Disabled)
+        );
+        assert_eq!(
+            alternatives.next().unwrap().1,
+            RoutingAlternative::Refused(&RoutingRefusal::LoginNeeded)
+        );
+    }
+}
+
+#[test]
+fn an_unconfigured_system_login_is_never_a_fallback() {
+    let claude = Account::system(Provider::Claude).id();
+    let omp = Account::system(Provider::Omp).id();
+    let unavailable =
+        UsageSnapshot::state(UsageStatus::Unavailable, "Claude has not been set up", NOW);
+    let variants = [variant(Provider::Claude), variant(Provider::Omp)];
     let accounts = [
-        account(&claude, Provider::Claude, Some(&slow)),
-        account(&codex, Provider::Codex, Some(&fast)),
-        CommandAccount {
-            enabled: false,
-            ..account(&muse, Provider::Muse, None)
-        },
         CommandAccount {
             signed_in: false,
-            ..account(&omp, Provider::Omp, None)
+            ..account(&claude, Provider::Claude, Some(&unavailable))
         },
+        account(&omp, Provider::Omp, None),
     ];
     let decision = route_command(&variants, &accounts, None, NOW);
-    assert!(decision.chosen().is_none());
-    let (suggestion, reset) = decision.quota_override().unwrap();
-    assert_eq!(suggestion.account, codex);
-    assert_eq!(reset, Some(NOW + HOUR * 1_000));
-    let mut alternatives = decision.alternatives().skip(2);
+    assert_eq!(decision.chosen().unwrap().account, omp);
     assert_eq!(
-        alternatives.next().unwrap().1,
-        RoutingAlternative::Refused(&RoutingRefusal::Disabled)
-    );
-    assert_eq!(
-        alternatives.next().unwrap().1,
-        RoutingAlternative::Refused(&RoutingRefusal::NeedsLogin)
+        decision.alternatives().next().unwrap().1,
+        RoutingAlternative::Refused(&RoutingRefusal::LoginNeeded)
     );
 }
 
@@ -523,11 +849,21 @@ fn a_reset_does_not_clear_explicit_provider_denial() {
         ..reading([window(WindowKind::Session, 1.0, Some(0))])
     };
     snapshot.observed_at -= 1;
-    for (allowed, expected) in [
-        (Some(false), Err(RoutingRefusal::ProviderLimited)),
-        (None, Ok(RoutingBasis::Unmeasured(UsageGap::Stale))),
+    for (allowed, time_left, expected) in [
+        (
+            Some(false),
+            0,
+            Err(RoutingRefusal::Limited { reset_ms: None }),
+        ),
+        (
+            Some(false),
+            HOUR,
+            Err(RoutingRefusal::Limited { reset_ms: None }),
+        ),
+        (None, 0, Ok(RoutingBasis::Unmeasured(UsageGap::Stale))),
     ] {
         snapshot.ordinary_usage_allowed = allowed;
+        snapshot.windows[0] = window(WindowKind::Session, 1.0, Some(time_left));
         let accounts = [account(&id, Provider::Codex, Some(&snapshot))];
         let decision = route_command(&variants, &accounts, None, NOW);
         let (candidate, _) = decision
