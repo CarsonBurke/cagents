@@ -8,6 +8,7 @@ use super::{
 };
 use crate::account::LiveReport;
 use crate::agent::ActivityState;
+use crate::agent_execution::mailbox::{ReceiptLookup, Recognizer as MailboxRecognizer};
 use crate::daemon::owned_children::DetachedWork;
 #[cfg(any(test, feature = "test-support"))]
 pub use std::sync::atomic::AtomicUsize;
@@ -2822,8 +2823,8 @@ fn preflight_inner(
         {
             return Err(SetupError::Invalid(message.clone()));
         }
-        let retry = recognize_event(spec.messages.as_deref(), &mut event);
-        store.startup_receipt_retries.extend(retry);
+        let lookup = recognize_event(spec.messages.as_deref(), &mut event);
+        store.startup_receipt_retries.extend(lookup.pending);
         metadata.extend(store.apply_for_start(event)?);
     }
     let mut count = ByteCounter(0);
@@ -3760,32 +3761,31 @@ fn accepts_courier_steer(state: &Snapshot) -> bool {
         && state.capabilities.steer
 }
 
-type MailboxRecognizer = crate::agent_execution::mailbox::Recognizer;
-
 fn recognize_prompts<'a>(
     messages: Option<&MailboxRecognizer>,
     items: impl Iterator<Item = &'a mut super::Item>,
-) -> Vec<String> {
+) -> ReceiptLookup {
     let items =
         items.filter_map(|item| (!crate::chat::recognize_internal_prompt(item)).then_some(item));
     if let Some(messages) = messages {
         messages.recognize_history(items)
     } else {
         items.for_each(drop);
-        Vec::new()
+        ReceiptLookup::default()
     }
 }
 
-fn recognize_event(messages: Option<&MailboxRecognizer>, event: &mut Event) -> Vec<String> {
+fn recognize_event(messages: Option<&MailboxRecognizer>, event: &mut Event) -> ReceiptLookup {
     match event {
         Event::Item(item) => recognize_prompts(messages, std::iter::once(item)),
         Event::History { items, .. } | Event::LatestHistory { items, .. } => {
             recognize_prompts(messages, items.iter_mut())
         }
-        _ => Vec::new(),
+        _ => ReceiptLookup::default(),
     }
 }
 
+#[derive(Clone)]
 struct ReceiptRetries {
     pending: HashSet<String>,
     at: Option<Instant>,
@@ -3814,6 +3814,18 @@ impl ReceiptRetries {
         }
     }
 
+    fn observe_lookup(&mut self, lookup: ReceiptLookup, now: Instant) {
+        self.defer(lookup.pending);
+        if lookup.succeeded && !self.pending.is_empty() {
+            self.delay = Self::INTERVAL;
+            self.at = Some(now);
+        }
+    }
+
+    fn poll_timeout(&self, timeout: i32, now: Instant) -> i32 {
+        Actor::poll_timeout_at(timeout, self.at, now)
+    }
+
     fn reschedule(&mut self, now: Instant, stalled: bool) {
         self.delay = if stalled && !self.pending.is_empty() {
             (self.delay * 2).min(Self::MAX_INTERVAL)
@@ -3825,9 +3837,9 @@ impl ReceiptRetries {
 }
 
 impl Actor {
-    fn poll_timeout_at(timeout: i32, deadline: Option<Instant>) -> i32 {
+    fn poll_timeout_at(timeout: i32, deadline: Option<Instant>, now: Instant) -> i32 {
         let Some(at) = deadline else { return timeout };
-        let delay = at.saturating_duration_since(Instant::now());
+        let delay = at.saturating_duration_since(now);
         let millis = delay.as_nanos().div_ceil(1_000_000);
         let retry = i32::try_from(millis).unwrap_or(i32::MAX);
         if timeout < 0 {
@@ -3880,8 +3892,21 @@ impl Actor {
             .unwrap_or_else(|p| p.into_inner())
             .reader();
         let mut checked = Vec::new();
-        let mut items = reader.receipt_candidates(&self.receipt_retries.pending, &mut checked)?;
-        let retry = messages.recognize_history(&mut items);
+        let mut items = match reader.receipt_candidates(&self.receipt_retries.pending, &mut checked)
+        {
+            Ok(items) => items,
+            Err(error @ store::StoreError::Contended(_)) => return Err(error.into()),
+            Err(error) => {
+                tracing::warn!(%error, "cannot read courier prompts in transcript cache");
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.notification_preview.pending_receipt().is_some() {
+                    Arc::make_mut(&mut state.notification_preview).settle_receipt(None);
+                }
+                self.receipt_retries.pending.clear();
+                return Ok(true);
+            }
+        };
+        let lookup = messages.recognize_history(&mut items);
         // Only the actor commits provider items. The transcript may move
         // while receipts are checked, but the cached rows keep their IDs.
         let store = self.store.clone();
@@ -3894,6 +3919,17 @@ impl Actor {
                 changed |= store.replace_recognized_receipt(item)?;
                 Ok::<_, String>(())
             });
+        if result.is_ok() {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(id) = state.notification_preview.pending_receipt()
+                && checked.iter().any(|checked| checked == id)
+                && !lookup.pending.iter().any(|pending| pending == id)
+            {
+                let delivery = store.recognized_receipt_content(id);
+                Arc::make_mut(&mut state.notification_preview).settle_receipt(delivery.as_ref());
+                changed = true;
+            }
+        }
         if changed {
             // The replacement must enter the window at its new generation.
             self.touch();
@@ -3906,20 +3942,21 @@ impl Actor {
         for id in checked {
             self.receipt_retries.pending.remove(&id);
         }
-        let complete = retry.is_empty();
-        self.receipt_retries.pending.extend(retry);
+        let complete = lookup.pending.is_empty();
+        self.receipt_retries.pending.extend(lookup.pending);
         Ok(complete)
     }
 
     fn metadata_poll(&self, timeout: i32) -> ([libc::pollfd; 2], i32) {
+        let now = Instant::now();
         let wake = self.adapter.metadata_wake().unwrap_or_default();
         let watches = wake.watches.map(|watch| libc::pollfd {
             fd: watch.map_or(-1, |fd| fd.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
         });
-        let timeout = Self::poll_timeout_at(timeout, self.receipt_retries.at);
-        (watches, Self::poll_timeout_at(timeout, wake.retry_at))
+        let timeout = self.receipt_retries.poll_timeout(timeout, now);
+        (watches, Self::poll_timeout_at(timeout, wake.retry_at, now))
     }
 
     fn refresh_metadata(&mut self, changed: bool) -> Result<(), String> {
@@ -4331,7 +4368,11 @@ impl Actor {
                 -1
             };
             let ([first, second], poll_timeout) = self.metadata_poll(timeout);
-            let poll_timeout = Self::poll_timeout_at(poll_timeout, self.adapter.outcome_deadline());
+            let poll_timeout = Self::poll_timeout_at(
+                poll_timeout,
+                self.adapter.outcome_deadline(),
+                Instant::now(),
+            );
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
@@ -5375,8 +5416,9 @@ impl Actor {
             .clone();
         let (name_changed, error_changed, item_ids) = {
             let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
-            let (queue, events, item_ids) =
-                store.apply_queued_turn(events, |event| preview.observe(event))?;
+            let (queue, events, item_ids) = store.apply_queued_turn(events, |event| {
+                super::notification::observe(&mut preview, event, &self.receipt_retries.pending);
+            })?;
             // Readers acquire Store before state. Publish the queue and the
             // successor's turn boundary with the committed transcript.
             let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -5489,8 +5531,8 @@ impl Actor {
             Event::Item(item) if item.role == super::Role::User => Some(item),
             _ => None,
         });
-        self.receipt_retries
-            .defer(recognize_prompts(self.messages.as_deref(), items));
+        let lookup = recognize_prompts(self.messages.as_deref(), items);
+        self.receipt_retries.observe_lookup(lookup, Instant::now());
     }
 
     /// Applies one frame. `confirmed` is the conversation identity the
@@ -5510,6 +5552,7 @@ impl Actor {
         }
         let suppress_current_notification = step.suppress_current_notification;
         if !suppress_current_notification && let Some(mut preview) = step.notification_preview {
+            let mut pending = None;
             preview.open_frames(|item| {
                 if crate::chat::recognize_internal_prompt(item) || self.messages.is_none() {
                     return;
@@ -5544,8 +5587,15 @@ impl Actor {
                 };
                 if let Some(delivery) = delivery {
                     item.content = delivery;
+                } else if self.receipt_retries.pending.contains(&item.id)
+                    && crate::agent_execution::mailbox::may_need_receipt(item)
+                {
+                    pending = Some(item.id.clone());
                 }
             });
+            if let Some(id) = pending {
+                preview.defer_receipt(id);
+            }
             self.state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -5571,7 +5621,7 @@ impl Actor {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 super::notification::FrameContext::capture(&state)
             };
-            frame_context.project(&step.events)
+            frame_context.project(&step.events, &self.receipt_retries.pending)
         } else {
             Default::default()
         };
@@ -5580,10 +5630,8 @@ impl Actor {
         // this bounded frame's semantic proof has been published.
         let mut frame_error = None;
         if let Some(mut append) = step.history_append {
-            self.receipt_retries.defer(recognize_prompts(
-                self.messages.as_deref(),
-                append.items.iter_mut(),
-            ));
+            let lookup = recognize_prompts(self.messages.as_deref(), append.items.iter_mut());
+            self.receipt_retries.observe_lookup(lookup, Instant::now());
             let result = self
                 .store
                 .lock()
@@ -5722,7 +5770,11 @@ impl Actor {
                 )
             {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                Arc::make_mut(&mut state.notification_preview).observe(&event);
+                super::notification::observe(
+                    Arc::make_mut(&mut state.notification_preview),
+                    &event,
+                    &self.receipt_retries.pending,
+                );
             }
             // Only clone semantic metadata, never transcript/tool bodies.
             let authority = matches!(
@@ -5739,8 +5791,8 @@ impl Actor {
                 None
             } else {
                 if matches!(event, Event::History { .. } | Event::LatestHistory { .. }) {
-                    self.receipt_retries
-                        .defer(recognize_event(self.messages.as_deref(), &mut event));
+                    let lookup = recognize_event(self.messages.as_deref(), &mut event);
+                    self.receipt_retries.observe_lookup(lookup, Instant::now());
                 }
                 match self
                     .store

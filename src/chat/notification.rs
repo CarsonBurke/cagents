@@ -19,6 +19,8 @@ pub struct Preview {
     /// check would make it a message from another agent rather than the
     /// person's ([`Self::open_frames`]).
     unopened: Option<std::sync::Arc<super::Item>>,
+    #[cfg(feature = "host")]
+    pending_receipt: Option<String>,
 }
 
 #[cfg(feature = "host")]
@@ -40,16 +42,16 @@ impl Preview {
                 // response excerpt resets; the next live user item replaces it.
                 let topic = std::mem::take(&mut self.topic);
                 let unopened = self.unopened.take();
+                let pending_receipt = self.pending_receipt.take();
                 *self = Self {
                     topic,
                     unopened,
+                    pending_receipt,
                     ..Default::default()
                 };
             }
             Event::Reset { .. } => *self = Self::default(),
             Event::Item(item) if item.role == Role::User => {
-                self.unopened = crate::agent_execution::mailbox::may_be_frame(item)
-                    .then(|| std::sync::Arc::new(item.clone()));
                 // A provider may have no conversation title. Use only its
                 // current live message as a short opt-in label; this is
                 // turn context, not a persisted canonical channel name.
@@ -60,28 +62,31 @@ impl Preview {
                 // after an update, goes on with the task the person named
                 // when there is one.
                 let recognized = super::internal_prompt(item);
-                match recognized.as_ref().unwrap_or(&item.content) {
-                    ItemContent::Text {
-                        text,
-                        thinking: false,
-                        ..
-                    } => self.topic = presentation::title(&presentation::preview(text)),
-                    ItemContent::Delivery {
-                        kind: DeliveryKind::Notice,
-                        ..
-                    } if !self.topic.is_empty() => {}
-                    ItemContent::Delivery {
-                        kind,
-                        from,
-                        sender,
-                        summary,
-                        ..
-                    } => {
-                        self.topic = presentation::title(&presentation::preview(
-                            &super::delivery_heading(*kind, from, sender, summary),
-                        ))
+                let content = recognized.as_ref().unwrap_or(&item.content);
+                if let ItemContent::Text {
+                    text,
+                    thinking: false,
+                    ..
+                } = content
+                {
+                    self.pending_receipt = None;
+                    self.unopened = crate::agent_execution::mailbox::may_be_frame(item)
+                        .then(|| std::sync::Arc::new(item.clone()));
+                    self.topic = presentation::title(&presentation::preview(text));
+                } else if matches!(content, ItemContent::Delivery { .. }) {
+                    if matches!(
+                        content,
+                        ItemContent::Delivery {
+                            kind: DeliveryKind::Notice,
+                            ..
+                        }
+                    ) && self.pending_receipt.is_some()
+                    {
+                        return;
                     }
-                    _ => {}
+                    self.pending_receipt = None;
+                    self.unopened = None;
+                    self.observe_delivery(content);
                 }
             }
             Event::Item(item) if item.role == Role::Assistant => match &item.content {
@@ -138,6 +143,38 @@ impl Preview {
         }
     }
 
+    fn observe_delivery(&mut self, content: &ItemContent) {
+        if let ItemContent::Delivery {
+            kind,
+            from,
+            sender,
+            summary,
+            ..
+        } = content
+            && (*kind != DeliveryKind::Notice || self.topic.is_empty())
+        {
+            self.topic = presentation::title(&presentation::preview(&super::delivery_heading(
+                *kind, from, sender, summary,
+            )));
+        }
+    }
+
+    pub fn defer_receipt(&mut self, id: String) {
+        self.unopened = None;
+        self.pending_receipt = Some(id);
+    }
+
+    pub fn pending_receipt(&self) -> Option<&str> {
+        self.pending_receipt.as_deref()
+    }
+
+    pub fn settle_receipt(&mut self, content: Option<&ItemContent>) {
+        self.pending_receipt = None;
+        if let Some(content) = content {
+            self.observe_delivery(content);
+        }
+    }
+
     /// Names the turn by the message that began it, when `recognize` opens
     /// that prompt as a sealed message: a provider adapter observes its
     /// stream before the runtime that holds the seal does.
@@ -155,10 +192,12 @@ impl Preview {
     /// The provider's title or the latest live prompt's safe label.
     pub fn conversation(&self, provider_title: Option<&str>) -> String {
         let title = presentation::title(provider_title.unwrap_or_default());
-        if title.is_empty() {
-            self.topic.clone()
-        } else {
+        if !title.is_empty() {
             title
+        } else if self.pending_receipt.is_some() {
+            "Message awaiting verification".into()
+        } else {
+            self.topic.clone()
         }
     }
 

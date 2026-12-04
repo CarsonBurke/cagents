@@ -4,11 +4,23 @@ pub use cagents::chat::notification::Preview;
 
 use super::{Event, Request, RequestKind, Snapshot};
 use crate::notifications::{Content, Kind, RequestType, presentation};
+use std::collections::HashSet;
 
 const RETAINED_BYTES: usize = 8192;
 
 fn bounded(text: &str, bytes: usize) -> String {
     text[..text.floor_char_boundary(text.len().min(bytes))].to_owned()
+}
+
+pub(super) fn observe(preview: &mut Preview, event: &Event, pending: &HashSet<String>) {
+    if let Event::Item(item) = event
+        && pending.contains(&item.id)
+        && crate::agent_execution::mailbox::may_need_receipt(item)
+    {
+        preview.defer_receipt(item.id.clone());
+    } else {
+        preview.observe(event);
+    }
 }
 
 /// Bounded source metadata captured under the model lock; projection and
@@ -37,7 +49,11 @@ impl FrameContext {
     }
     /// Keep the authoritative event order; enrich only the first 64 outcomes of
     /// a pathological frame, with remaining evidence still metadata-only.
-    pub fn project(mut self, events: &[Event]) -> std::collections::VecDeque<Content> {
+    pub fn project(
+        mut self,
+        events: &[Event],
+        pending_receipts: &HashSet<String>,
+    ) -> std::collections::VecDeque<Content> {
         const CONTEXTS: usize = 64;
         fn flush(
             basis: &FrameContext,
@@ -59,7 +75,7 @@ impl FrameContext {
                     self.conversation.clear();
                 }
             } else {
-                self.preview.observe(event);
+                observe(&mut self.preview, event, pending_receipts);
             }
             match event {
                 Event::Session { id, title } => {
@@ -253,7 +269,8 @@ mod tests {
             vec![fatal.clone(), final_item.clone(), finished.clone()],
             vec![finished, fatal, final_item],
         ] {
-            let contexts = FrameContext::capture(&Snapshot::default()).project(&events);
+            let contexts =
+                FrameContext::capture(&Snapshot::default()).project(&events, &HashSet::new());
             assert_eq!(contexts.len(), 1);
             assert_eq!(contexts[0].preview, "Exact final response");
         }
@@ -288,7 +305,7 @@ mod tests {
                 outcome: Kind::Succeeded,
             },
         ];
-        let contexts = FrameContext::capture(&state).project(&events);
+        let contexts = FrameContext::capture(&state).project(&events, &HashSet::new());
         assert_eq!(contexts[0].preview, "Old notification_preview answer");
         assert_eq!(contexts[1].preview, "New answer");
         assert!(
@@ -300,7 +317,9 @@ mod tests {
             outcome: Kind::Succeeded,
         }));
         assert_eq!(
-            FrameContext::capture(&state).project(&events).len(),
+            FrameContext::capture(&state)
+                .project(&events, &HashSet::new())
+                .len(),
             64,
             "extra evidence remains metadata-only with bounded context storage"
         );
@@ -482,6 +501,11 @@ mod tests {
         preview.observe(&Event::TurnStarted);
         preview.observe(&carry_on);
         assert_eq!(topic(&preview), "Tidy the settings loader");
+
+        preview.defer_receipt("courier".into());
+        preview.observe(&carry_on);
+        assert_eq!(preview.pending_receipt(), Some("courier"));
+        assert_eq!(topic(&preview), "Message awaiting verification");
 
         preview.observe(&user(ItemContent::Delivery {
             kind: DeliveryKind::Message,

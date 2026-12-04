@@ -33,36 +33,35 @@ pub use unread::Unread;
 pub(super) enum StoreError {
     Invalid(String),
     Unavailable(String),
+    Contended(String),
 }
 impl std::fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(message) | Self::Unavailable(message) => message.fmt(formatter),
+            Self::Invalid(message) | Self::Unavailable(message) | Self::Contended(message) => {
+                message.fmt(formatter)
+            }
         }
     }
 }
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
         use rusqlite::ErrorCode;
-        let repairable = matches!(
-            error.sqlite_error_code(),
+        match error.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                Self::Contended(error.to_string())
+            }
             Some(
                 ErrorCode::PermissionDenied
-                    | ErrorCode::DatabaseBusy
-                    | ErrorCode::DatabaseLocked
-                    | ErrorCode::OutOfMemory
-                    | ErrorCode::ReadOnly
-                    | ErrorCode::OperationInterrupted
-                    | ErrorCode::SystemIoFailure
-                    | ErrorCode::DiskFull
-                    | ErrorCode::CannotOpen
-                    | ErrorCode::FileLockingProtocolFailed
-            )
-        );
-        if repairable {
-            Self::Unavailable(error.to_string())
-        } else {
-            Self::Invalid(error.to_string())
+                | ErrorCode::OutOfMemory
+                | ErrorCode::ReadOnly
+                | ErrorCode::OperationInterrupted
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DiskFull
+                | ErrorCode::CannotOpen
+                | ErrorCode::FileLockingProtocolFailed,
+            ) => Self::Unavailable(error.to_string()),
+            _ => Self::Invalid(error.to_string()),
         }
     }
 }
@@ -95,7 +94,9 @@ impl From<StoreError> for crate::chat::protocol::SetupError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Invalid(message) => Self::Invalid(message),
-            StoreError::Unavailable(message) => Self::Unavailable(message),
+            StoreError::Unavailable(message) | StoreError::Contended(message) => {
+                Self::Unavailable(message)
+            }
         }
     }
 }
@@ -341,6 +342,8 @@ pub struct Store {
 pub(super) struct CacheReader {
     path: PathBuf,
     epoch: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(super) receipt_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl CacheReader {
     pub(super) fn epoch(&self) -> u64 {
@@ -351,7 +354,12 @@ impl CacheReader {
         &self,
         command: &Command,
     ) -> Result<Option<crate::chat::FileChangeReply>, String> {
-        self.read(|db| file_changes::FileIndex(db).query(command))
+        self.read(|db| {
+            file_changes::FileIndex(db)
+                .query(command)
+                .map_err(StoreError::from)
+        })
+        .map_err(String::from)
     }
 
     pub(super) fn text_copy(
@@ -360,35 +368,35 @@ impl CacheReader {
         offset: u64,
     ) -> Result<crate::chat::TextCopyPage, String> {
         self.read(|db| {
-            let cache = db
-                .query_row("SELECT id FROM copy_cache", [], |row| {
-                    row.get::<_, Vec<u8>>(0)
-                })
-                .map_err(|error| error.to_string())?;
+            let cache = db.query_row("SELECT id FROM copy_cache", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?;
             let cache = uuid::Uuid::from_slice(&cache).map_err(|error| error.to_string())?;
-            text_copy::text_copy(db, cache, source, offset)
+            text_copy::text_copy(db, cache, source, offset).map_err(StoreError::from)
         })
+        .map_err(String::from)
     }
 
     pub(super) fn receipt_candidates(
         &self,
         pending: &HashSet<String>,
         checked: &mut Vec<String>,
-    ) -> Result<Vec<Item>, String> {
+    ) -> Result<Vec<Item>, StoreError> {
+        #[cfg(test)]
+        self.receipt_reads.fetch_add(1, Ordering::Relaxed);
         self.read(|db| {
-            let mut query = db
-                .prepare_cached("SELECT metadata,len0 FROM items WHERE id=?1")
-                .map_err(StoreError::from)?;
+            let mut query = db.prepare_cached("SELECT metadata,len0 FROM items WHERE id=?1")?;
             let mut items = Vec::new();
             let mut bytes = 0;
             for id in pending.iter().take(WINDOW_ITEMS) {
-                let row: Option<(Vec<u8>, usize)> = query
-                    .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .optional()
-                    .map_err(StoreError::from)?;
-                if let Some((metadata, length)) = row {
-                    let mut item: Item =
-                        postcard::from_bytes(&metadata).map_err(StoreError::from)?;
+                let mut read = || -> Result<_, StoreError> {
+                    let row: Option<(Vec<u8>, usize)> = query
+                        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()?;
+                    let Some((metadata, length)) = row else {
+                        return Ok(true);
+                    };
+                    let mut item: Item = postcard::from_bytes(&metadata)?;
                     if item.role == Role::User
                         && let ItemContent::Text {
                             text,
@@ -396,15 +404,30 @@ impl CacheReader {
                             ..
                         } = &mut item.content
                     {
+                        if length > super::FRAME_LIMIT {
+                            return Err("Courier prompt exceeds the provider frame limit".into());
+                        }
                         // A prompt can span multiple displayed rows. Read it
                         // whole, while bounding the size of a retry batch.
-                        if bytes != 0 && bytes + length > WINDOW_BYTES {
-                            break;
+                        if bytes != 0 && length > WINDOW_BYTES.saturating_sub(bytes) {
+                            return Ok(false);
                         }
-                        *text = String::from_utf8(read_field(db, id, 0, 0, length)?)
-                            .map_err(|error| error.to_string())?;
+                        let data = read_field(db, id, 0, 0, length)?;
+                        if data.len() != length {
+                            return Err("Courier prompt has incomplete cached text".into());
+                        }
+                        *text = String::from_utf8(data).map_err(|error| error.to_string())?;
                         bytes += length;
                         items.push(item);
+                    }
+                    Ok(true)
+                };
+                match read() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error @ StoreError::Contended(_)) => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(%error, item_id = %brief(id), "skipping unreadable courier prompt in transcript cache");
                     }
                 }
                 checked.push(id.clone());
@@ -413,15 +436,16 @@ impl CacheReader {
         })
     }
 
-    fn read<T>(&self, read: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+    fn read<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let mut db =
-            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|error| error.to_string())?;
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         // WAL readers normally proceed while persistence writes. Keep
         // SQLite's own wait bounded if it needs to recover the WAL.
-        db.busy_timeout(std::time::Duration::from_millis(100))
-            .map_err(|error| error.to_string())?;
-        let snapshot = db.transaction().map_err(|error| error.to_string())?;
+        db.busy_timeout(std::time::Duration::from_millis(100))?;
+        let snapshot = db.transaction()?;
         read(&snapshot)
     }
 }
@@ -715,6 +739,8 @@ impl Store {
                 reader: CacheReader {
                     path,
                     epoch: Arc::default(),
+                    #[cfg(test)]
+                    receipt_reads: Arc::default(),
                 },
                 directory: directory.clone(),
                 _lease: lease,
@@ -3240,6 +3266,58 @@ mod tests {
                 .apply(Event::Item(opening_item("next", "Commit the changes")))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_corrupt_courier_candidate_does_not_block_its_batch() {
+        let mut store = Store::new().unwrap();
+        for id in ["bad-metadata", "bad-length", "missing-text", "healthy"] {
+            store
+                .put(opening_item(id, "Release approved."), false)
+                .unwrap();
+        }
+        store
+            .db
+            .execute(
+                "UPDATE items SET metadata=x'FF' WHERE id='bad-metadata'",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE items SET len0=?1 WHERE id='bad-length'",
+                [super::super::FRAME_LIMIT + 1],
+            )
+            .unwrap();
+        store
+            .db
+            .execute("DELETE FROM chunks WHERE id='missing-text'", [])
+            .unwrap();
+        let pending = [
+            "bad-metadata",
+            "bad-length",
+            "missing-text",
+            "healthy",
+            "missing",
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect();
+        let mut checked = Vec::new();
+        let items = store
+            .reader()
+            .receipt_candidates(&pending, &mut checked)
+            .unwrap();
+        assert_eq!(checked.into_iter().collect::<HashSet<_>>(), pending);
+        let [healthy] = items.as_slice() else {
+            panic!("expected only the healthy candidate, got {items:?}");
+        };
+        assert_eq!(healthy.id, "healthy");
+        assert_eq!(
+            healthy.content,
+            opening_item("healthy", "Release approved.").content,
         );
     }
 

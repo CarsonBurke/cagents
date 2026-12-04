@@ -138,7 +138,9 @@ impl ReceiptReader {
     }
 
     fn read<T>(&self, query: impl Fn(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
-        let mut db = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        // Reuse an idle connection. A reader already waiting on SQLite
+        // must not add its busy timeout to another reader's request.
+        let mut db = self.db.lock().unwrap_or_else(|p| p.into_inner()).take();
         let result = (|| {
             if let Some(open) = db.as_ref()
                 && database_moved(open)?
@@ -146,7 +148,7 @@ impl ReceiptReader {
                 drop(db.take());
             }
             if db.is_none() {
-                *db = Some(self.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?);
+                db = Some(self.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?);
             }
             query(db.as_ref().expect("receipt reader is open"))
         })();
@@ -154,14 +156,20 @@ impl ReceiptReader {
         match result.as_ref().err().and_then(|error| error.sqlite_error()) {
             Some(error) if error.extended_code == ffi::SQLITE_READONLY_ROLLBACK => {
                 drop(db.take());
-                query(&self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?)
+                return query(&self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?);
             }
-            Some(error) if error.code == ffi::ErrorCode::CannotOpen => {
-                drop(db.take());
-                result
-            }
-            _ => result,
+            Some(error) if error.code == ffi::ErrorCode::CannotOpen => return result,
+            _ => {}
         }
+        if let Some(db) = db {
+            let previous = self
+                .db
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .replace(db);
+            drop(previous);
+        }
+        result
     }
 }
 
@@ -321,6 +329,35 @@ mod tests {
             recipients: vec![recipient],
         }
         .into_reader()
+    }
+
+    #[test]
+    fn readers_do_not_wait_for_another_readers_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("frames.sqlite");
+        let _writer = writer(&path);
+        let recipient = reader(&path, TerminalId::new());
+        let reader = &recipient.reader;
+        let (entered, first) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (finished, second) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                reader
+                    .read(|_| {
+                        entered.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            first.recv_timeout(Duration::from_secs(5)).unwrap();
+            scope.spawn(move || finished.send(reader.read(|_| Ok(()))).unwrap());
+            let result = second.recv_timeout(Duration::from_secs(5));
+            release.send(()).unwrap();
+            assert!(result.unwrap().is_ok());
+        });
     }
 
     #[test]

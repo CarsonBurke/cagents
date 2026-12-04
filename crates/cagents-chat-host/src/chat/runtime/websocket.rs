@@ -654,7 +654,7 @@ impl Actor {
             } else {
                 -1
             };
-            let timeout = Self::poll_timeout_at(timeout, self.receipt_retries.at);
+            let timeout = self.receipt_retries.poll_timeout(timeout, Instant::now());
             let command_stops = self
                 .native_holder
                 .as_ref()
