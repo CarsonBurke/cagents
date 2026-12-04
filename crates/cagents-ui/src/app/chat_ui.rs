@@ -9396,11 +9396,25 @@ impl Cagents {
     /// repositories or the worktree rows changed, it compares a revision per
     /// project and a stamp per chat and does nothing else.
     pub(super) fn sync_pull_request_labels(&mut self) {
+        self.sync_pull_request_labels_at(unix_ms());
+    }
+
+    fn sync_pull_request_labels_at(&mut self, now: u64) {
         use crate::performance::ui_trace::{Phase, part};
+        if self.refresh_ui.labels_lapse_at.is_some_and(|at| at <= now) {
+            self.show_pull_request_observations();
+        }
         let board_part = part(Phase::Projection, "labels board refresh");
-        let now = unix_ms();
         let github = &self.github_availability;
         let refresh = &self.refresh_ui;
+        let sidebar_lapses = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .filter_map(|project| {
+                project.refresh_pull_request_freshness(refresh.listed_at(project.id), now)
+            })
+            .min();
         self.pull_request_board.refresh(
             &self.sidebar_model.projects,
             |project| {
@@ -9458,6 +9472,12 @@ impl Cagents {
                 _ => None,
             })
             .chain(self.pull_request_board.lapses_at())
+            .chain(sidebar_lapses)
+            .chain(
+                self.pull_request_inspector
+                    .refresh_pull_request_freshness(now),
+            )
+            .chain(self.work_ui.refresh_pull_request_freshness(now))
             .min();
     }
 

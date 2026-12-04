@@ -47,6 +47,18 @@ impl WorktreePullRequestState {
         }
     }
 
+    /// How long a read confirms this state. An open pull request outlives
+    /// the slowest healthy per-branch poll (15 minutes); a closed one is
+    /// checked less often. A merge is permanent.
+    pub fn confirmed_until(self, read_at: Option<u64>) -> u64 {
+        let minutes = match self {
+            Self::Merged => return u64::MAX,
+            Self::Closed => 60,
+            Self::Open | Self::Draft => 20,
+        };
+        read_at.map_or(0, |at| at.saturating_add(minutes * 60 * 1000))
+    }
+
     pub const fn icon(self) -> Icon {
         match self {
             Self::Open => Icon::PullRequest,

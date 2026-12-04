@@ -346,11 +346,6 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(super) fn set_listed(&mut self, project: ProjectId, at: u64) {
-        self.schedule.listed.insert(project, at);
-    }
-
-    #[cfg(test)]
     pub(super) fn is_stale(&self, project: ProjectId) -> bool {
         self.schedule.stale.contains(&project)
     }

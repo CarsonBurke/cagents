@@ -31,6 +31,20 @@ use std::{collections::HashMap, sync::Arc};
 /// Pull requests kept; beyond these the longest unread go first.
 const KEPT: usize = 4096;
 
+/// The last known state and its confirmation deadline. Older daemons may
+/// supply the row's observation date without the credential-scoped read.
+pub fn conversation_state(
+    row: &ConversationPullRequest,
+) -> Option<(WorktreePullRequestState, u64)> {
+    let pull_request = row.pull_request.as_ref()?;
+    let state = WorktreePullRequestState::from_work(pull_request);
+    let at = pull_request
+        .read
+        .map(|read| read.at_unix_ms)
+        .max(row.observed_at_unix_ms);
+    Some((state, state.confirmed_until(at)))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Observations(HashMap<(u64, PullRequestKeyOrd), Arc<Seen>>);
 
@@ -70,6 +84,14 @@ impl Lifecycle {
             head_oid: found.head_ref_oid.clone(),
             updated_at: found.updated_at.clone(),
         }
+    }
+
+    fn matches(&self, row: &PullRequest) -> bool {
+        self.title == row.title
+            && self.state == row.state
+            && self.draft == row.draft
+            && self.head_oid == row.head_oid
+            && self.updated_at == row.updated_at
     }
 
     fn open(&self) -> bool {
@@ -130,7 +152,11 @@ impl Observations {
             return false;
         }
         let newest = newest();
-        let changed = before.is_none_or(|known| known.newest != newest);
+        let changed = before.is_none_or(|known| {
+            known.newest != newest
+                || lifecycle_state(&known.newest).confirmed_until(Some(known.read.at_unix_ms))
+                    <= read.at_unix_ms
+        });
         self.0.insert(
             key,
             Arc::new(Seen {
@@ -169,12 +195,14 @@ impl Observations {
     fn pull_request(&self, row: &PullRequest) -> Option<PullRequest> {
         let seen = self.seen(row.read?.reader, &row.url)?;
         let newest = &seen.newest;
-        let own = Lifecycle::of(row);
-        if own == *newest {
-            return None;
+        if newest.matches(row) {
+            return (row.read? != seen.read).then(|| PullRequest {
+                read: Some(seen.read),
+                ..row.clone()
+            });
         }
-        let same_head = own.head_oid == newest.head_oid;
-        let same_phase = own.open() == newest.open();
+        let same_head = row.head_oid == newest.head_oid;
+        let same_phase = (row.state == PullRequestState::Open) == newest.open();
         let newest = newest.clone();
         Some(PullRequest {
             title: newest.title,
@@ -208,12 +236,20 @@ impl Observations {
         let shown = Arc::make_mut(&mut board);
         for (index, pull_request) in newer {
             let item = &mut shown.items[index];
+            let lifecycle_changed = item.pull_request.as_ref().is_some_and(|own| {
+                own.state != pull_request.state
+                    || own.draft != pull_request.draft
+                    || own.head_oid != pull_request.head_oid
+            });
             item.pull_request = Some(PullRequest {
                 // With no branch here, a merge leaves nothing behind.
-                contains_local_head: pull_request.contains_local_head || item.head.is_none(),
+                contains_local_head: pull_request.contains_local_head
+                    || (lifecycle_changed && item.head.is_none()),
                 ..pull_request
             });
-            place(item, now_unix_ms, shown.stale_after_days);
+            if lifecycle_changed {
+                place(item, now_unix_ms, shown.stale_after_days);
+            }
         }
         board
     }
@@ -267,8 +303,8 @@ impl Observations {
     /// whether that changed it.
     pub(crate) fn show_sidebar(&self, row: &mut SidebarPullRequest) -> bool {
         let Some(seen) = row
-            .reader
-            .and_then(|reader| self.seen(reader, row.url.as_str()))
+            .read
+            .and_then(|read| self.seen(read.reader, row.url.as_str()))
         else {
             return false;
         };
@@ -283,22 +319,28 @@ impl Observations {
         } else {
             CheckStatus::Unknown
         };
-        let state = Some(match newest.state {
-            PullRequestState::Open if newest.draft => WorktreePullRequestState::Draft,
-            PullRequestState::Open => WorktreePullRequestState::Open,
-            PullRequestState::Closed => WorktreePullRequestState::Closed,
-            PullRequestState::Merged => WorktreePullRequestState::Merged,
-        });
+        let state = Some(lifecycle_state(newest));
         if same_head
             && (row.checks, row.state, row.draft) == (checks, state, newest.draft)
             && row.title == newest.title
+            && row.read == Some(seen.read)
         {
             return false;
         }
         (row.checks, row.state, row.draft) = (checks, state, newest.draft);
         row.title.clone_from(&newest.title);
         row.head_oid = Some(newest.head_oid.clone());
+        row.read = Some(seen.read);
         true
+    }
+}
+
+fn lifecycle_state(lifecycle: &Lifecycle) -> WorktreePullRequestState {
+    match lifecycle.state {
+        PullRequestState::Open if lifecycle.draft => WorktreePullRequestState::Draft,
+        PullRequestState::Open => WorktreePullRequestState::Open,
+        PullRequestState::Closed => WorktreePullRequestState::Closed,
+        PullRequestState::Merged => WorktreePullRequestState::Merged,
     }
 }
 
@@ -468,9 +510,19 @@ mod tests {
             ..own.clone()
         };
         assert!(!seen.take_row(&later));
-        assert!(seen.pull_request(&own).is_none());
-        assert!(seen.conversation_row(&listed).is_none());
-        assert!(!seen.show_sidebar(&mut sidebar()));
+        let board = seen.pull_request(&own).unwrap();
+        assert_eq!(board.read, later.read);
+        assert_eq!(board.checks, own.checks);
+        assert_eq!(board.review, own.review);
+        let inspector = seen.conversation_row(&listed).unwrap();
+        assert_eq!(inspector.observed_at_unix_ms, listed.observed_at_unix_ms);
+        assert_eq!(inspector.checks, listed.checks);
+        assert_eq!(inspector.pull_request.unwrap(), board);
+        let mut project = sidebar();
+        assert!(seen.show_sidebar(&mut project));
+        assert_eq!(project.read, later.read);
+        assert_eq!(project.checks, CheckStatus::Pending);
+        assert!(!seen.take_row(&later));
     }
 
     #[test]

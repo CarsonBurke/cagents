@@ -18,7 +18,7 @@
 //! A title rarely changes, but a state does, so a link shows one only while
 //! something keeps it current: a project's poll, or the inspector's list while
 //! it watches the conversation, that read it recently enough (see
-//! [`holds_until`]). A poll or a daemon that fails, pauses or goes away stops
+//! [`WorktreePullRequestState::confirmed_until`]). A poll or a daemon that fails, pauses or goes away stops
 //! confirming it, and the link then keeps its title without a glyph rather
 //! than show a state that may since have changed. Merged is final.
 //!
@@ -60,6 +60,7 @@ use crate::ui_controls::WorktreePullRequestState;
 use crate::work::ConversationPullRequests;
 #[cfg(any(test, feature = "test-support"))]
 use crate::work::PullRequestState;
+use cagents_ui_kit::pull_request_observations::conversation_state;
 use cosmic::iced;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -87,26 +88,6 @@ const NO_BREAK: char = '\u{a0}';
 /// Closes a break a label's own characters would allow, as after the slash in
 /// `acme/tools` or a hyphen in a title, without taking any room.
 pub(crate) const WORD_JOINER: char = '\u{2060}';
-
-/// How long after it was last read an open pull request's state still shows.
-/// Longer than the slowest healthy reader waits: fifteen minutes before the
-/// daemon looks again at another author's pull request on a checked-out branch,
-/// ten for an idle project or a pull request only mentioned.
-const OPEN_HOLDS_FOR_MS: u64 = 20 * 60 * 1000;
-/// As above for a closed one, which rarely reopens and which the daemon asks
-/// about every half hour.
-const CLOSED_HOLDS_FOR_MS: u64 = 60 * 60 * 1000;
-
-/// Until when `state`, last read at `read_at`, is shown as a pull request's.
-/// A read no one dated confirms nothing.
-fn holds_until(state: WorktreePullRequestState, read_at: Option<u64>) -> u64 {
-    let holds_for = match state {
-        WorktreePullRequestState::Merged => return u64::MAX,
-        WorktreePullRequestState::Closed => CLOSED_HOLDS_FOR_MS,
-        WorktreePullRequestState::Open | WorktreePullRequestState::Draft => OPEN_HOLDS_FOR_MS,
-    };
-    read_at.map_or(0, |at| at.saturating_add(holds_for))
-}
 
 /// What a link's leading glyph says about its pull request: its state, as
 /// every list shows one, or `None` while GitHub has not said or could not be
@@ -438,7 +419,7 @@ impl Facts {
                         },
                         Fact {
                             title: displayable(&pull_request.title),
-                            glyph: listed_state(row)
+                            glyph: conversation_state(row)
                                 .and_then(|(state, until)| (until > now).then_some(state)),
                             address: Arc::from(pull_request.url.as_str()),
                         },
@@ -450,7 +431,7 @@ impl Facts {
 
     /// What a project lists, each pull request by its address, with the
     /// states that still hold.
-    fn of_project(project: &SidebarProject, holds: Holds) -> Self {
+    fn of_project(project: &SidebarProject, polled_at: Option<u64>, now: u64) -> Self {
         Self(
             project
                 .display_pull_requests()
@@ -461,7 +442,10 @@ impl Facts {
                         Id::of(&key),
                         Fact {
                             title: displayable(&row.title),
-                            glyph: row.state.filter(|state| holds.shows(*state)),
+                            glyph: row.state.filter(|_| {
+                                row.state_confirmed_until(polled_at)
+                                    .is_some_and(|at| at > now)
+                            }),
                             address: Arc::from(row.url.as_str()),
                         },
                     ))
@@ -475,17 +459,6 @@ impl Facts {
     }
 }
 
-/// The state a conversation's list gives a pull request, and until when.
-fn listed_state(
-    row: &crate::work::ConversationPullRequest,
-) -> Option<(WorktreePullRequestState, u64)> {
-    let pull_request = row.pull_request.as_ref()?;
-    let state = WorktreePullRequestState::from_work(pull_request);
-    // A listing GitHub says is unchanged is confirmed later than it was read.
-    let read_at = (pull_request.read.map(|read| read.at_unix_ms)).max(row.observed_at_unix_ms);
-    Some((state, holds_until(state, read_at)))
-}
-
 /// Which of a project's states still hold, all read by one poll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Holds {
@@ -495,18 +468,10 @@ struct Holds {
 
 impl Holds {
     fn at(now: u64, polled_at: Option<u64>) -> Self {
-        let holds = |state| holds_until(state, polled_at) > now;
+        let holds = |state| state.confirmed_until(polled_at) > now;
         Self {
             open: holds(WorktreePullRequestState::Open),
             closed: holds(WorktreePullRequestState::Closed),
-        }
-    }
-
-    fn shows(self, state: WorktreePullRequestState) -> bool {
-        match state {
-            WorktreePullRequestState::Merged => true,
-            WorktreePullRequestState::Closed => self.closed,
-            WorktreePullRequestState::Open | WorktreePullRequestState::Draft => self.open,
         }
     }
 }
@@ -559,7 +524,7 @@ impl Board {
                     WorktreePullRequestState::Open,
                     WorktreePullRequestState::Closed,
                 ]
-                .map(|state| holds_until(state, Some(at)))
+                .map(|state| state.confirmed_until(Some(at)))
             })
             .filter(|&until| until > now)
             .min();
@@ -591,7 +556,7 @@ impl Board {
                 };
                 let key = repository(project.id).cloned();
                 let holds = holds(project.id);
-                let facts = Facts::of_project(project, holds);
+                let facts = Facts::of_project(project, polled_at(project.id), now);
                 Listed {
                     project: project.id,
                     revision: project.pull_requests_revision(),
@@ -755,7 +720,7 @@ impl Inspected {
 fn lapses_at(list: &ConversationPullRequests, now: u64) -> Option<u64> {
     list.pull_requests
         .iter()
-        .filter_map(listed_state)
+        .filter_map(conversation_state)
         .map(|(_, until)| until)
         .filter(|&until| until > now && until < u64::MAX)
         .min()

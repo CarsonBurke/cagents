@@ -2836,6 +2836,7 @@ fn apply_attached_worktree_prs(
     worktrees: &[(WorktreeRecord, Option<StatusSnapshot>)],
     archived: &[ArchivedWorktreePr],
 ) {
+    project.pull_request_associations_changed();
     let records = worktrees
         .iter()
         .map(|(record, _)| (record.id, record))
