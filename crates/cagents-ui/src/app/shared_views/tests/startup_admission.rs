@@ -1864,7 +1864,24 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         target,
         crate::chat::PromptMode::Send,
     ));
-    settle(&mut app, sent);
+    let mut acknowledged = false;
+    settle_observing(&mut app, sent, |app, message| {
+        if let Message::ChatUi(chat_ui::Action::CommandFinished(answered, _, result)) = &message {
+            assert_eq!(*answered, target);
+            assert!(
+                result.is_ok(),
+                "scripted prompt acknowledgement: {result:?}"
+            );
+            acknowledged = true;
+            // The daemon acknowledges the prompt without publishing a turn.
+            // Leave the turn-observation timer outside the admission drain.
+            drop(app.update(message));
+            None
+        } else {
+            Some(message)
+        }
+    });
+    assert!(acknowledged);
     assert!(daemon.commands.lock().unwrap().iter().any(|(id, command)| {
         *id == canonical.id
             && matches!(command, crate::chat::Command::Prompt { text: submitted, .. } if submitted == text)

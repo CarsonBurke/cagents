@@ -15207,6 +15207,7 @@ mod app_tests {
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
             return;
         };
+        probe::set_fixture_search_path(root.clone().into_os_string());
         let home = root.join("existing");
         std::fs::create_dir(&home).unwrap();
         let home = home.canonicalize().unwrap();
