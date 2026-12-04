@@ -623,6 +623,8 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     }
     let fixture =
         cfg!(feature = "latency-harness") && std::env::var_os("CAGENTS_LATENCY_OUTPUT").is_some();
+    #[cfg(target_os = "linux")]
+    let gpu_wake = std::cell::RefCell::new(None);
     let startup = (|| -> Result<_, Box<dyn std::error::Error>> {
         let mut notice_shown = false;
         let lease =
@@ -636,7 +638,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         // Only the process that owns the window should start renderer preparation.
         #[cfg(target_os = "linux")]
         if !first_frame_probe {
-            cagents_ui::gpu_wake::start();
+            *gpu_wake.borrow_mut() = cagents_ui::gpu_wake::start();
         }
         let device_source = if device_window_scoped && source.is_some() {
             source.map(str::to_owned)
@@ -739,8 +741,14 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
             let opened = if first_frame_probe {
                 open.discard()
             } else {
-                open.map(cagents_ui::app::Message::StartupWindowOpened)
-                    .map(cosmic::Action::App)
+                #[cfg(target_os = "linux")]
+                let mut pending_gpu_wake = gpu_wake.take();
+                open.map(move |window| {
+                    // Iced acknowledges the open after the compositor is ready.
+                    #[cfg(target_os = "linux")]
+                    drop(pending_gpu_wake.take());
+                    cosmic::Action::App(cagents_ui::app::Message::StartupWindowOpened(window))
+                })
             };
             (shell, iced::Task::batch([opened, initialize]))
         },

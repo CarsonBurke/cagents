@@ -317,8 +317,7 @@ impl WindowHandler for WinitState {
             self.window_compositor_updates[pos].xdg_window_state = Some(configure.state);
         }
 
-        self.window_compositor_updates[pos].resized |=
-            winit_window.configure(configure, &self.shm, &self.subcompositor_state);
+        self.window_compositor_updates[pos].resized |= winit_window.configure(configure);
 
         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
         // users, since it can break a lot of things, thus it'll ask users to redraw instead.
