@@ -11395,6 +11395,7 @@ fn a_paste_refusal_leaves_draft_and_ready_chat_states_unchanged() {
         drop(app.handle_chat_ui(Action::PasteRefused(
             ticket,
             "The current model cannot accept images.",
+            None,
         )));
         let runtime = chat_runtime(&app, card);
         assert_eq!(
@@ -12381,6 +12382,7 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
     let _ = app.update(Message::ChatUi(Action::PasteRefused(
         id,
         "The current model cannot accept images.",
+        None,
     )));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.attachment_inserts.count(), 0);
@@ -12494,6 +12496,7 @@ fn refuse_image_paste(app: &mut Cagents, target: Target) {
     drop(app.handle_chat_ui(Action::PasteRefused(
         ticket,
         "The current model cannot accept images.",
+        None,
     )));
     assert!(
         app.chat_runtime_mut(target)

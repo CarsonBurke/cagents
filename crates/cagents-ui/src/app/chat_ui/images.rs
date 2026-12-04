@@ -427,26 +427,9 @@ pub(super) async fn worker(load: impl FnOnce() -> Loaded + Send + 'static) -> Lo
 pub(super) async fn run_worker<T: Send + 'static>(
     load: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    static WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    run_admitted(&WORKERS, load).await
-}
-
-/// Attachment staging can wait on local files or a device transfer.
-/// It has separate worker admission and shares the decoding memory budget.
-pub(super) async fn run_staging<T: Send + 'static>(
-    load: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
-    static STAGING: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    run_admitted(&STAGING, load).await
-}
-
-async fn run_admitted<T: Send + 'static>(
-    workers: &std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
-    load: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
-    let workers = workers.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
-    let permit = workers
-        .clone()
+    static WORKERS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
+    let permit = Arc::clone(&WORKERS)
         .acquire_owned()
         .await
         .expect("image workers remain open");

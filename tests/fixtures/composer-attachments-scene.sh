@@ -49,7 +49,8 @@ open)
         --repository "$project" --prompt 'Fixture: review the new settings screens.' >/dev/null
     for attempt in 1 2 3 4 5 6 7 8; do
         sleep 3
-        row=$(locate 'New channel|review the new settings')
+        # The sidebar can clip the conversation title before "new settings".
+        row=$(locate '^[[:space:]]*\[t[0-9]+\] +[0-9]{1,2}, +[0-9]+ +[0-9]+x[0-9]+ +.*(New channel|Fixture: review the)')
         [ -n "$row" ] || continue
         "$ne" drive click "$row" >/dev/null
         if "$ne" drive wait Finished --timeout 15 >/dev/null 2>&1; then
