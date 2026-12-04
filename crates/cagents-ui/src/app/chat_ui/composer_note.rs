@@ -115,6 +115,7 @@ impl Runtime {
     /// is on its way, until that stop has gone.
     pub(super) fn note_still_stopping(&mut self, note: impl Into<String>) {
         self.composer_notes.attempt = Some((note.into(), Answers::Stopping));
+        self.composer_notes.insert = None;
     }
 
     /// [`Self::note_attempt`] for a try that also started attachment
@@ -132,8 +133,12 @@ impl Runtime {
     /// so what the update itself changed in the draft doesn't put it away.
     /// Runs before and after each chat update.
     pub(super) fn settle_composer_note(&mut self) {
-        if let Some((_, answers @ Answers::Settling)) = &mut self.composer_notes.attempt {
-            *answers = Answers::Revision(self.revision);
+        match &mut self.composer_notes.attempt {
+            Some((_, answers @ Answers::Settling)) => *answers = Answers::Revision(self.revision),
+            Some((_, Answers::Stopping)) if !self.commands.stopping() => {
+                self.composer_notes.attempt = None;
+            }
+            _ => {}
         }
     }
 

@@ -32910,3 +32910,84 @@ fn a_picker_shortcut_the_pane_cannot_answer_says_why() {
         assert!(runtime.model_picker.is_none() && !runtime.permission_picker);
     }
 }
+
+#[test]
+fn a_settings_choice_racing_first_start_explains_the_wait_for_the_current_pane() {
+    let (mut app, card, target) = reasoning_app(Provider::Claude);
+    app.chat_ui
+        .phases
+        .insert(card, Phase::SavingDraft { target });
+    let stale = Target {
+        generation: target.generation.wrapping_add(1),
+        ..target
+    };
+    drop(app.handle_chat_ui(Action::Model(stale, "other-model".into())));
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+
+    drop(app.handle_chat_ui(Action::Model(target, "other-model".into())));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        Some("This conversation's settings can change once it is ready. Try again then.")
+    );
+    assert_eq!(
+        runtime.snapshot.selected_model.as_deref(),
+        Some("fixture-model")
+    );
+    assert!(runtime.commands.is_idle());
+}
+
+#[test]
+fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
+    let (mut app, card, target) = live_app_for(Provider::Codex, Some("choices"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.busy = true;
+    snapshot.capabilities.permission_modes = vec!["workspaceWrite".into(), "readOnly".into()];
+    snapshot.permission_mode = Some("workspaceWrite".into());
+    runtime.permission_picker = true;
+
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into())));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        Some(runtime.permission_change_turn_refusal().as_str())
+    );
+    assert!(runtime.commands.is_idle());
+    assert!(!runtime.permission_picker);
+    assert_eq!(runtime.chosen_permission_mode(), Some("workspaceWrite"));
+}
+
+#[test]
+fn a_choice_from_an_old_model_catalog_explains_what_changed() {
+    let (mut app, card, target) = live_app(Some("choices"));
+    drop(app.handle_chat_ui(Action::Model(target, "removed-model".into())));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("That model is no longer available. Choose a model again.")
+    );
+    drop(app.handle_chat_ui(Action::Reasoning(
+        target,
+        "removed-model".into(),
+        Some("low".into()),
+    )));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("The selected model has changed. Choose its reasoning effort again.")
+    );
+    assert!(chat_runtime(&app, card).commands.is_idle());
+}
+
+#[test]
+fn a_delayed_draft_model_choice_cannot_replace_a_started_conversation() {
+    let (mut app, card, target) = live_app(Some("choices"));
+    let session = chat_runtime(&app, card).session.clone();
+    drop(app.handle_chat_ui(Action::DraftModel(target, Provider::Codex, None)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.session, session);
+    assert_eq!(
+        runtime.composer_note(),
+        Some("This conversation has started. Choose from the models it offers now.")
+    );
+}

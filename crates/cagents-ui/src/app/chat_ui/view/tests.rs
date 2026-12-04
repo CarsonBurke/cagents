@@ -14816,4 +14816,12 @@ fn a_stop_on_its_way_says_so_and_is_not_offered_again() {
     // Once that stop has gone, the note goes with it.
     drop(app.chat_runtime_mut(target).unwrap().commands.abandon());
     assert_eq!(chat_runtime(&app, target.card).composer_note(), None);
+    drop(app.handle_chat_ui(Action::Interrupt(target)));
+    let runtime = chat_runtime(&app, target.card);
+    assert!(runtime.commands.stopping());
+    assert_eq!(
+        runtime.composer_note(),
+        None,
+        "a later stop has not been repeated"
+    );
 }

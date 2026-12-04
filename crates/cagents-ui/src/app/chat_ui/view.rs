@@ -3422,6 +3422,10 @@ impl Runtime {
         };
         let provider = self.session.launch.provider.label();
         let tooltip: Cow<'_, str> = match self.snapshot.send_now {
+            _ if transitioning => {
+                "Wait for the conversation to finish changing before sending queued messages."
+                    .into()
+            }
             _ if self.snapshot.stopping() => {
                 format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
             }
@@ -6418,7 +6422,7 @@ impl Runtime {
             let modes = &snapshot.capabilities.permission_modes;
             let chosen = self.chosen_permission_mode();
             let selected = modes.iter().position(|mode| Some(mode.as_str()) == chosen);
-            if transitioning || (self.session.launch.provider == Provider::Codex && snapshot.busy) {
+            if transitioning || self.permission_change_waits_for_turn() {
                 controls.push(footer_cell(design::caption(
                     selected.map_or("Permissions", |index| {
                         permission_mode_label(self.session.launch.provider, &modes[index])
