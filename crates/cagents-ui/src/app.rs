@@ -10464,11 +10464,14 @@ impl Cagents {
                 Projection::Full,
             );
         }
-        if let keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::F3),
-            modifiers,
-            ..
-        } = &event
+        // The workspace captures configured chords, including repeats of
+        // one-shot commands. Only uncaptured F3 presses navigate Find.
+        if !captured
+            && let keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::F3),
+                modifiers,
+                ..
+            } = &event
             && !modifiers.control()
             && !modifiers.alt()
             && !modifiers.logo()
