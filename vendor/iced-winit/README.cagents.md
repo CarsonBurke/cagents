@@ -29,11 +29,19 @@ selection reads on actual Xlib/Xcb windows. It negotiates TARGETS in requested
 MIME order and supports direct/ICCCM INCR transfers, with a fresh requestor per
 read, a 16 KiB TARGETS cap, 32 MiB payload cap, and one three-second selection
 owner deadline. Property lengths are checked before fetching bytes; malformed,
-changed-owner and stalled transfers are refused. Existing text and Wayland raw
-reads keep their original paths. Raw-transfer errors remain logs/None under the
-generic clipboard API. Remove this fallback when the pinned backend provides
-equivalently bounded raw X11 reads. The ignored raw_selection_fixture test pairs
-with a real private X11 owner for direct, INCR and malformed-transfer coverage.
+changed-owner and stalled transfers are refused. Remove this fallback when the
+pinned backend provides equivalently bounded raw X11 reads. The ignored
+raw_selection_fixture test pairs with a real private X11 owner for direct, INCR
+and malformed-transfer coverage.
+
+Clipboard actions and widget paste requests both complete asynchronously.
+Wayland uses the patched Smithay worker directly so reads, ownership changes and
+drag-and-drop share a connection without holding window_clipboard's synchronous
+read lock. X11 selection reads own short-lived off-thread requestors. A completed
+widget read wakes its originating window, including when the renderer would
+otherwise retain its last frame. Missing representations remain empty results.
+A failed transfer also emits a clipboard failure event for the application's
+notice surface.
 
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw

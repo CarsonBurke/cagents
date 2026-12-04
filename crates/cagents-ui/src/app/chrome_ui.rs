@@ -1758,8 +1758,8 @@ mod tests {
         struct Clipboard(Vec<String>);
 
         impl iced::advanced::Clipboard for Clipboard {
-            fn read(&self, _: clipboard::Kind) -> Option<String> {
-                None
+            fn read_text(&self, _: clipboard::Kind, reply: Box<dyn FnOnce(Option<String>) + Send>) {
+                reply(None);
             }
 
             fn write(&mut self, kind: clipboard::Kind, contents: String) {

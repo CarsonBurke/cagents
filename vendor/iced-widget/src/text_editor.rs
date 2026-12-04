@@ -58,6 +58,7 @@ use std::fmt;
 use std::ops;
 use std::ops::DerefMut;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use text::editor::{
     Action, Cursor, Edit, EditChange, Line, LineEnding, Motion, Position, Selection,
@@ -454,7 +455,7 @@ where
         };
 
         let bounds = layout.bounds();
-        let internal = self.content.0.borrow_mut();
+        let internal = self.content.inner.borrow_mut();
 
         let text_bounds = bounds.shrink(self.padding);
         let translation = text_bounds.position() - Point::ORIGIN;
@@ -484,9 +485,13 @@ where
 }
 
 /// The content of a [`TextEditor`].
-pub struct Content<R = crate::Renderer>(RefCell<Internal<R>>)
+pub struct Content<R = crate::Renderer>
 where
-    R: text::Renderer;
+    R: text::Renderer,
+{
+    inner: RefCell<Internal<R>>,
+    id: usize,
+}
 
 struct Internal<R>
 where
@@ -506,44 +511,48 @@ where
 
     /// Creates a [`Content`] with the given text.
     pub fn with_text(text: &str) -> Self {
-        Self(RefCell::new(Internal {
-            editor: R::Editor::with_text(text),
-        }))
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        Self {
+            inner: RefCell::new(Internal {
+                editor: R::Editor::with_text(text),
+            }),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        }
     }
 
     /// Performs an [`Action`] on the [`Content`].
     pub fn perform(&mut self, action: Action) {
-        let internal = self.0.get_mut();
+        let internal = self.inner.get_mut();
 
         internal.editor.perform(action);
     }
 
     /// Performs an edit and returns the native text operations, if supported.
     pub fn perform_edit(&mut self, edit: Edit) -> Option<Vec<EditChange>> {
-        self.0.get_mut().editor.perform_edit(edit)
+        self.inner.get_mut().editor.perform_edit(edit)
     }
 
     /// Moves the current cursor to reflect the given one.
     pub fn move_to(&mut self, cursor: Cursor) {
-        let internal = self.0.get_mut();
+        let internal = self.inner.get_mut();
 
         internal.editor.move_to(cursor);
     }
 
     /// Returns the current cursor position of the [`Content`].
     pub fn cursor(&self) -> Cursor {
-        self.0.borrow().editor.cursor()
+        self.inner.borrow().editor.cursor()
     }
 
     /// Returns the span the current selection of the [`Content`] covers;
     /// see [`text::Editor::selection_span`].
     pub fn selection_span(&self) -> Cursor {
-        self.0.borrow().editor.selection_span()
+        self.inner.borrow().editor.selection_span()
     }
 
     /// Returns the amount of lines of the [`Content`].
     pub fn line_count(&self) -> usize {
-        self.0.borrow().editor.line_count()
+        self.inner.borrow().editor.line_count()
     }
 
     /// Returns the text of the line at the given index, if it exists.
@@ -556,7 +565,7 @@ where
 
     /// Inspects one line without allocating a copy of its text.
     pub fn with_line<T>(&self, index: usize, read: impl FnOnce(Line<'_>) -> T) -> Option<T> {
-        self.0.borrow().editor.line(index).map(read)
+        self.inner.borrow().editor.line(index).map(read)
     }
 
     /// Returns an iterator of the text of the lines in the [`Content`].
@@ -569,7 +578,7 @@ where
 
     /// Returns the text of the [`Content`].
     pub fn text(&self) -> String {
-        let internal = self.0.borrow();
+        let internal = self.inner.borrow();
         let editor = &internal.editor;
         let mut lines = (0..).map_while(|index| editor.line(index)).peekable();
         let mut contents = String::new();
@@ -591,7 +600,7 @@ where
 
     /// Returns the selected text of the [`Content`].
     pub fn selection(&self) -> Option<String> {
-        self.0.borrow().editor.copy()
+        self.inner.borrow().editor.copy()
     }
 
     /// Returns the kind of [`LineEnding`] used for separating lines in the [`Content`].
@@ -601,21 +610,21 @@ where
 
     /// Returns whether or not the the [`Content`] is empty.
     pub fn is_empty(&self) -> bool {
-        self.0.borrow().editor.is_empty()
+        self.inner.borrow().editor.is_empty()
     }
 
     /// cagents: how far the text continues past the top and the bottom of
     /// the text area of the [`TextEditor`] that last laid it out, up to one
     /// line height at each end, whether or not its overscan draws any of it.
     pub fn overflow(&self) -> (f32, f32) {
-        self.0.borrow().editor.overflow()
+        self.inner.borrow().editor.overflow()
     }
 
     /// cagents: the line the caret is on, relative to the text area of the
     /// [`TextEditor`] that last laid it out, while nothing is selected and
     /// that line is drawn.
     pub fn caret(&self) -> Option<Rectangle> {
-        self.0.borrow().editor.caret()
+        self.inner.borrow().editor.caret()
     }
 }
 
@@ -643,7 +652,7 @@ where
     Renderer::Editor: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let internal = self.0.borrow();
+        let internal = self.inner.borrow();
 
         f.debug_struct("Content")
             .field("editor", &internal.editor)
@@ -665,6 +674,8 @@ pub struct State<Highlighter: text::Highlighter> {
     highlighter_format_address: usize,
     context_menu_position: Option<Point>,
     pending_edit: Option<Action>,
+    pending_paste: clipboard::PendingText,
+    content_id: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -703,6 +714,7 @@ impl<Highlighter: text::Highlighter> State<Highlighter> {
         self.drag_click = None;
         self.context_menu_position = None;
         self.pending_edit = Some(Action::ClearSelection);
+        self.pending_paste.clear();
     }
 }
 
@@ -748,7 +760,17 @@ where
             highlighter_format_address: self.highlighter_format as usize,
             context_menu_position: None,
             pending_edit: None,
+            pending_paste: clipboard::PendingText::default(),
+            content_id: self.content.id,
         })
+    }
+
+    fn diff(&mut self, tree: &mut widget::Tree) {
+        let state = tree.state.downcast_mut::<State<Highlighter>>();
+        if self.on_edit.is_none() || state.content_id != self.content.id {
+            state.pending_paste.clear();
+            state.content_id = self.content.id;
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -764,7 +786,7 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> iced_renderer::core::layout::Node {
-        let mut internal = self.content.0.borrow_mut();
+        let mut internal = self.content.inner.borrow_mut();
         let state = tree.state.downcast_mut::<State<Highlighter>>();
 
         if state.highlighter_format_address != self.highlighter_format as usize
@@ -896,6 +918,7 @@ where
                 if let Some(focus) = &mut state.focus {
                     focus.is_window_focused = false;
                 }
+                state.pending_paste.clear();
             }
             Event::Window(window::Event::Focused) => {
                 if let Some(focus) = &mut state.focus {
@@ -906,6 +929,13 @@ where
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
+                if state.focus.is_some() {
+                    for text in state.pending_paste.drain_ready() {
+                        shell.publish(on_edit(Action::Edit(Edit::Paste(
+                            Arc::new(text),
+                        ))));
+                    }
+                }
                 if let Some(focus) = &mut state.focus
                     && focus.is_window_focused
                 {
@@ -953,7 +983,7 @@ where
                     state.drag_click = None;
                 }
                 Update::Scroll(lines) => {
-                    let bounds = self.content.0.borrow().editor.bounds();
+                    let bounds = self.content.inner.borrow().editor.bounds();
 
                     if bounds.height >= i32::MAX as f32 {
                         return;
@@ -1013,6 +1043,7 @@ where
                             Binding::Unfocus => {
                                 state.focus = None;
                                 state.drag_click = None;
+                                state.pending_paste.clear();
                             }
                             Binding::Copy => {
                                 if let Some(selection) = content.selection() {
@@ -1033,13 +1064,10 @@ where
                                 }
                             }
                             Binding::Paste => {
-                                if let Some(contents) =
-                                    clipboard.read(clipboard::Kind::Standard)
-                                {
-                                    publish(Action::Edit(Edit::Paste(
-                                        Arc::new(contents),
-                                    )));
-                                }
+                                state.pending_paste.request(
+                                    clipboard,
+                                    clipboard::Kind::Standard,
+                                );
                             }
                             Binding::Move(motion) => {
                                 publish(Action::Move(motion));
@@ -1143,7 +1171,7 @@ where
     ) {
         let bounds = layout.bounds();
 
-        let mut internal = self.content.0.borrow_mut();
+        let mut internal = self.content.inner.borrow_mut();
         let state = tree.state.downcast_ref::<State<Highlighter>>();
 
         let font = self.font.unwrap_or_else(|| renderer.default_font());
@@ -1797,14 +1825,16 @@ where
         Some(String::new())
     }
 
-    fn paste_text(
+    fn request_paste(
         &self,
         tree: &mut widget::Tree,
-        text: &str,
-    ) -> Option<String> {
-        let state = tree.state.downcast_mut::<State<Highlighter>>();
-        state.pending_edit =
-            Some(Action::Edit(Edit::Paste(Arc::new(text.to_owned()))));
-        Some(String::new())
+        clipboard: &dyn Clipboard,
+    ) {
+        if self.on_edit.is_some() {
+            tree.state
+                .downcast_mut::<State<Highlighter>>()
+                .pending_paste
+                .request(clipboard, clipboard::Kind::Standard);
+        }
     }
 }

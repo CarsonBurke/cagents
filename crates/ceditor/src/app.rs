@@ -325,6 +325,8 @@ pub enum Message {
     Completion(CardId, usize, CompletionTarget),
     Jump(CardId, LspPosition),
     Key(keyboard::Event, bool),
+    ClipboardReadFailed,
+    DismissClipboardRead,
     Notices,
     /// A press outside closed the notices, leaving the keyboard where it is.
     CloseNotices,
@@ -655,6 +657,7 @@ pub struct Editor {
     quick_open_index: usize,
     quick_open_cancel: CancellationToken,
     notice: Option<String>,
+    clipboard_read_failed: bool,
     notices_open: bool,
     file_dialog: Option<FileOperationDialog>,
     checkout_dialog: Option<checkout::Dialog>,
@@ -3384,6 +3387,7 @@ impl Application for Editor {
             quick_open_index: 0,
             quick_open_cancel: CancellationToken::default(),
             notice,
+            clipboard_read_failed: false,
             notices_open: false,
             file_dialog: None,
             checkout_dialog: None,
@@ -4932,6 +4936,14 @@ impl Application for Editor {
                     }
                     Task::none()
                 }
+                Message::ClipboardReadFailed => {
+                    self.clipboard_read_failed = true;
+                    Task::none()
+                }
+                Message::DismissClipboardRead => {
+                    self.clipboard_read_failed = false;
+                    Task::none()
+                }
                 Message::Notices => {
                     if self.notices_open {
                         return self.dismiss_notices(widget::Id::new(NOTICES_CONTROL_ID));
@@ -5130,6 +5142,7 @@ impl Application for Editor {
 
     fn subscription(&self) -> Subscription<Message> {
         let events = iced::event::listen_with(|event, status, window| match event {
+            iced::Event::ClipboardReadFailed => Some(Message::ClipboardReadFailed),
             iced::Event::Keyboard(event) => Some(Message::Key(
                 event,
                 matches!(status, iced::event::Status::Captured),
@@ -5444,6 +5457,24 @@ impl Application for Editor {
                     self.settings_footer(),
                 ])
                 .height(Length::Fill)
+                .into(),
+            );
+        }
+        if self.clipboard_read_failed {
+            body.push(
+                widget::container(
+                    widget::row::with_children(vec![
+                        design::body(iced::runtime::clipboard::ReadError::MESSAGE)
+                            .width(Length::Fill)
+                            .into(),
+                        icon_button(Icon::Close, "Dismiss clipboard error")
+                            .on_press_maybe((!self.modal_open()).then_some(Message::DismissClipboardRead))
+                            .into(),
+                    ])
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding(design::space::S)
+                .class(cosmic::theme::Container::Dialog(false))
                 .into(),
             );
         }
@@ -7174,6 +7205,7 @@ mod tests {
             quick_open_files: None,
             quick_open_generation: 0,
             notice: None,
+            clipboard_read_failed: false,
             notices_open: false,
             file_dialog: None,
             checkout_dialog: None,

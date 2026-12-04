@@ -1174,21 +1174,33 @@ impl Cagents {
                 };
                 let Some(job) = runtime.begin_clipboard_input() else {
                     let input = runtime.begin_plain_paste();
-                    return iced::clipboard::read().map(move |text| {
+                    return iced::runtime::clipboard::read_result().map(move |text| {
                         cosmic::Action::App(Message::ChatUi(Action::PastedPlainText(
                             input.clone(),
                             text,
                         )))
                     });
                 };
-                return iced::clipboard::read_data::<clipboard_image::Image>().map(move |image| {
-                    cosmic::Action::App(Message::ChatUi(Action::PastedImage(job.clone(), image)))
-                });
+                return iced::runtime::clipboard::read_data_result::<clipboard_image::Image>().map(
+                    move |image| {
+                        cosmic::Action::App(Message::ChatUi(Action::PastedImage(
+                            job.clone(),
+                            image,
+                        )))
+                    },
+                );
             }
             Action::PastedImage(job, image) => {
                 let target = job.target();
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
+                };
+                let image = match image {
+                    Ok(image) => image,
+                    Err(_) => {
+                        runtime.cancel_attachment_insert(job.input.id(), None);
+                        return Task::none();
+                    }
                 };
                 let provider = runtime.session.launch.provider;
                 let rules = chat::AttachmentRules::for_provider(provider);
@@ -1216,9 +1228,11 @@ impl Cagents {
                     draft_input::ClipboardReply::Stale => {}
                     draft_input::ClipboardReply::ReadText(input) => {
                         let job = job.next(input);
-                        return iced::clipboard::read().map(move |text| {
+                        return iced::runtime::clipboard::read_result().map(move |text| {
                             cosmic::Action::App(Message::ChatUi(match (text, refusal) {
-                                (None, Some(refusal)) => Action::PasteRefused(job.clone(), refusal),
+                                (Ok(None), Some(refusal)) => {
+                                    Action::PasteRefused(job.clone(), refusal)
+                                }
                                 (text, _) => Action::PastedText(job.clone(), text),
                             }))
                         });
@@ -1250,7 +1264,15 @@ impl Cagents {
                 }
             }
             Action::PastedText(job, text) => {
-                let text = text.unwrap_or_default();
+                let text = match text {
+                    Ok(text) => text.unwrap_or_default(),
+                    Err(_) => {
+                        if let Some(runtime) = self.chat_runtime_mut(job.target()) {
+                            runtime.cancel_attachment_insert(job.input.id(), None);
+                        }
+                        return Task::none();
+                    }
+                };
                 let carried = self
                     .chat_ui
                     .copied_images
@@ -1262,9 +1284,15 @@ impl Cagents {
             Action::CarriedPastePrepared(job, text, carried) => {
                 return self.finish_text_paste(job.input, &text, carried, &[]);
             }
-            Action::PastedPlainText(input, text) => {
-                return self.finish_plain_paste(input, text.as_deref());
-            }
+            Action::PastedPlainText(input, text) => match text {
+                Ok(text) => return self.finish_plain_paste(input, text.as_deref()),
+                Err(_) => {
+                    let id = input.id();
+                    if let Some(runtime) = self.chat_runtime_mut(id.target().into()) {
+                        runtime.cancel_attachment_insert(id, None);
+                    }
+                }
+            },
             Action::PasteRefused(job, refusal) => {
                 let target = job.target();
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -1541,7 +1569,7 @@ mod tests {
                     else {
                         panic!("keyboard paste must read text when the workers are occupied");
                     };
-                    channel.send(Some(text.to_owned())).unwrap();
+                    channel.send(Ok(Some(text.to_owned()))).unwrap();
                     let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
                         output.next().await
                     else {
@@ -1574,7 +1602,10 @@ mod tests {
             assert!(runtime.attachment_inserts.admission.has_pending_send());
             let paste = runtime.begin_plain_paste();
             assert_eq!(runtime.composer_note(), Some(SEND_AGAIN));
-            drop(app.update(Message::ChatUi(Action::PastedPlainText(paste, Some(token)))));
+            drop(app.update(Message::ChatUi(Action::PastedPlainText(
+                paste,
+                Ok(Some(token)),
+            ))));
             let runtime = app.chat_runtime_mut(target).unwrap();
             assert_eq!(
                 runtime.composer_note(),
@@ -1583,6 +1614,35 @@ mod tests {
             assert!(!runtime.attachment_inserts.admission.has_pending_send());
             runtime.cancel_attachment_insert(waiting.id(), None);
         });
+    }
+
+    #[test]
+    fn failed_plain_clipboard_read_keeps_the_draft_and_releases_send() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("plain-paste-failed"));
+        let target = chat_runtime(&app, card).target;
+        write(&mut app, card, "Keep this draft");
+        let input = app.chat_runtime_mut(target).unwrap().begin_plain_paste();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(
+            chat_runtime(&app, card)
+                .attachment_inserts
+                .admission
+                .has_pending_send()
+        );
+
+        drop(app.update(Message::ChatUi(Action::PastedPlainText(
+            input,
+            Err(iced::runtime::clipboard::ReadError),
+        ))));
+
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), "Keep this draft");
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle());
+        assert_ne!(runtime.composer_note(), Some(ATTACHMENT_WORKERS_BUSY));
     }
 
     async fn drop_answer(task: Task<Message>) -> Message {
@@ -1893,7 +1953,7 @@ mod tests {
                 let later = " following text";
                 drop(app.update(Message::ChatUi(Action::PastedText(
                     next,
-                    Some(later.into()),
+                    Ok(Some(later.into())),
                 ))));
                 let token = reference.token();
                 drop(app.update(Message::ChatUi(Action::CarriedPastePrepared(

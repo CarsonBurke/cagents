@@ -1,7 +1,6 @@
 use std::borrow::Cow;
-use std::io::{Error, ErrorKind, Result};
 use std::marker::PhantomData;
-use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use sctk::reexports::calloop::channel::Channel;
 use sctk::reexports::calloop::{channel, EventLoop};
@@ -11,6 +10,7 @@ use sctk::reexports::client::Connection;
 
 use crate::dnd::DndRequest;
 use crate::mime::{AsMimeTypes, MimeType};
+use crate::read::ReadReply;
 use crate::state::{State, Target};
 
 /// Spawn a clipboard worker, which dispatches its own `EventQueue` and handles
@@ -19,20 +19,14 @@ pub fn spawn<T: 'static + Send + Clone>(
     name: String,
     display: Connection,
     rx_chan: Channel<Command<T>>,
-    worker_replier: Sender<Result<(Vec<u8>, MimeType)>>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name(name)
-        .spawn(move || {
-            worker_impl(display, rx_chan, worker_replier);
-        })
-        .ok()
+    std::thread::Builder::new().name(name).spawn(move || worker_impl(display, rx_chan)).ok()
 }
 
 /// Clipboard worker thread command.
 pub enum Command<T> {
     /// Loads data for the first available mime type in the provided list.
-    Load(Cow<'static, [MimeType]>, Target),
+    Load { allowed: Cow<'static, [MimeType]>, target: Target, deadline: Instant, reply: ReadReply },
     /// Store Data with the given mime types.
     Store(Box<dyn AsMimeTypes + Send>, Target),
     #[cfg(feature = "dnd")]
@@ -45,11 +39,7 @@ pub enum Command<T> {
 }
 
 /// Handle clipboard requests.
-fn worker_impl<T: 'static + Clone>(
-    connection: Connection,
-    rx_chan: Channel<Command<T>>,
-    reply_tx: Sender<Result<(Vec<u8>, MimeType)>>,
-) {
+fn worker_impl<T: 'static + Clone>(connection: Connection, rx_chan: Channel<Command<T>>) {
     let (globals, event_queue) = match registry_queue_init(&connection) {
         Ok(data) => data,
         Err(_) => return,
@@ -58,8 +48,7 @@ fn worker_impl<T: 'static + Clone>(
     let mut event_loop = EventLoop::<State<T>>::try_new().unwrap();
     let loop_handle = event_loop.handle();
 
-    let mut state = match State::new(&globals, &event_queue.handle(), loop_handle.clone(), reply_tx)
-    {
+    let mut state = match State::new(&globals, &event_queue.handle(), loop_handle.clone()) {
         Some(state) => state,
         None => return,
     };
@@ -72,25 +61,8 @@ fn worker_impl<T: 'static + Clone>(
                     Command::Store(data, target) => {
                         state.store_selection(target, data);
                     },
-                    Command::Load(mime_types, Target::Clipboard)
-                        if state.data_device_manager_state.is_some() =>
-                    {
-                        if let Err(err) = state.load(Target::Clipboard, &mime_types) {
-                            let _ = state.reply_tx.send(Err(err));
-                        }
-                    },
-                    Command::Load(mime_types, Target::Primary)
-                        if state.primary_selection_manager_state.is_some() =>
-                    {
-                        if let Err(err) = state.load(Target::Primary, &mime_types) {
-                            let _ = state.reply_tx.send(Err(err));
-                        }
-                    },
-                    Command::Load(..) => {
-                        let _ = state.reply_tx.send(Err(Error::new(
-                            ErrorKind::Other,
-                            "requested selection is not supported",
-                        )));
+                    Command::Load { allowed, target, deadline, reply } => {
+                        state.load(target, &allowed, deadline, reply);
                     },
                     #[cfg(feature = "dnd")]
                     Command::DndRequest(r) => {

@@ -52,7 +52,10 @@ use std::{
     cell::RefCell,
     fmt,
     ops::{self, DerefMut},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -1131,6 +1134,7 @@ struct Internal<R>
 where
     R: text::Renderer<Font = cosmic::iced::Font, Editor = NativeEditor>,
 {
+    identity: u64,
     editor: R::Editor,
     snapshot: TextSnapshot,
     snapshot_edit_depth: usize,
@@ -1216,6 +1220,8 @@ where
 
     /// Creates a [`Content`] with the given text.
     pub fn with_text(text: &str) -> Self {
+        static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(0);
+
         // The vendored native constructor leaves every line unshaped until the
         // first viewport is laid out (vendor/iced-graphics/README.cagents.md).
         let mut editor = R::Editor::with_text(text);
@@ -1233,6 +1239,7 @@ where
             )
         }));
         Self(RefCell::new(Internal {
+            identity: NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed),
             editor,
             snapshot,
             snapshot_edit_depth: 0,
@@ -1903,6 +1910,8 @@ where
 #[derive(Debug)]
 pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     focus: Option<Focus>,
+    content_identity: u64,
+    pending_paste: clipboard::PendingText,
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
@@ -1954,6 +1963,7 @@ impl<Highlighter: text::Highlighter, Theme> State<Highlighter, Theme> {
     /// editor action. External result controls still own the selected buffer.
     fn blur(&mut self) {
         self.focus = None;
+        self.pending_paste.clear();
         self.drag_click = None;
         self.context_menu_position = None;
     }
@@ -1993,6 +2003,8 @@ where
     fn state(&self) -> widget::tree::State {
         widget::tree::State::new(State::<Highlighter, Theme> {
             focus: None,
+            content_identity: self.content.0.borrow().identity,
+            pending_paste: clipboard::PendingText::default(),
             preedit: None,
             last_click: None,
             drag_click: None,
@@ -2024,6 +2036,13 @@ where
     }
 
     fn diff(&mut self, tree: &mut widget::Tree) {
+        let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
+        let identity = self.content.0.borrow().identity;
+        // The named editor keeps its widget tree when a different file loads.
+        if state.content_identity != identity || self.on_edit.is_none() {
+            state.content_identity = identity;
+            state.pending_paste.clear();
+        }
         if let Some(popup) = &mut self.popup {
             if tree.children.is_empty() {
                 tree.children.push(widget::Tree::new(&*popup));
@@ -2200,6 +2219,7 @@ where
             }
             Event::Window(window::Event::Unfocused) => {
                 state.modifiers = keyboard::Modifiers::default();
+                state.pending_paste.clear();
             }
             _ => {}
         }
@@ -2443,6 +2463,15 @@ where
         let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
         let is_redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_now)),);
 
+        if is_redraw {
+            for text in state.pending_paste.drain_ready() {
+                shell.publish(on_edit(Action::Edit(Edit::Paste(Arc::new(text)))));
+                if let Some(focus) = &mut state.focus {
+                    focus.updated_at = Instant::now();
+                }
+            }
+        }
+
         match event {
             Event::Window(window::Event::Unfocused) => {
                 if let Some(focus) = &mut state.focus {
@@ -2521,9 +2550,9 @@ where
                     // Middle click moves the caret first, exactly as it does
                     // everywhere else on this platform, and then inserts.
                     shell.publish(on_edit(Action::Click(position)));
-                    if let Some(contents) = clipboard.read(clipboard::Kind::Primary) {
-                        shell.publish(on_edit(Action::Edit(Edit::Paste(Arc::new(contents)))));
-                    }
+                    state
+                        .pending_paste
+                        .request(clipboard, clipboard::Kind::Primary);
                     state.focus = Some(Focus::now());
                     shell.capture_event();
                 }
@@ -2601,6 +2630,7 @@ where
                             Binding::Unfocus => {
                                 state.focus = None;
                                 state.drag_click = None;
+                                state.pending_paste.clear();
                             }
                             Binding::Copy => {
                                 if let Some(selection) = content.selection() {
@@ -2615,9 +2645,9 @@ where
                                 }
                             }
                             Binding::Paste => {
-                                if let Some(contents) = clipboard.read(clipboard::Kind::Standard) {
-                                    publish(Action::Edit(Edit::Paste(Arc::new(contents))));
-                                }
+                                state
+                                    .pending_paste
+                                    .request(clipboard, clipboard::Kind::Standard);
                             }
                             Binding::Move(motion) => {
                                 publish(Action::Move(motion));
@@ -5579,6 +5609,72 @@ mod tests {
                 assert!(state.context_menu_position.is_none());
             }
         }
+    }
+
+    #[test]
+    fn primary_paste_resolves_once_and_cannot_follow_a_replaced_buffer() {
+        type Reply = Box<dyn FnOnce(Option<String>) + Send>;
+
+        #[derive(Default)]
+        struct DelayedClipboard(RefCell<Option<Reply>>);
+
+        impl Clipboard for DelayedClipboard {
+            fn read_text(&self, kind: clipboard::Kind, reply: Reply) {
+                assert_eq!(kind, clipboard::Kind::Primary);
+                assert!(self.0.replace(Some(reply)).is_none());
+            }
+
+            fn write(&mut self, _: clipboard::Kind, _: String) {}
+        }
+
+        let renderer = headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(600.0, 200.0));
+        let limits = layout::Limits::new(Size::ZERO, viewport.size());
+        let content = Content::with_text("first buffer\n");
+        let mut editor = wheel_editor(&content, Wrapping::None);
+        let mut tree =
+            widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
+        let node = editor.layout(&mut tree, &renderer, &limits);
+        let mut clipboard = DelayedClipboard::default();
+        let middle = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle));
+        let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+        let update = |editor: &mut TextEditor<'_, highlighter::PlainText, Action>,
+                      tree: &mut widget::Tree,
+                      node: &layout::Node,
+                      clipboard: &mut DelayedClipboard,
+                      event: &Event| {
+            let mut actions = Vec::new();
+            editor.update(
+                tree,
+                event,
+                Layout::new(node),
+                mouse::Cursor::Available(Point::new(60.0, 30.0)),
+                &renderer,
+                clipboard,
+                &mut Shell::new(&mut actions),
+                &viewport,
+            );
+            actions
+        };
+
+        let pressed = update(&mut editor, &mut tree, &node, &mut clipboard, &middle);
+        assert!(matches!(pressed.as_slice(), [Action::Click(_)]));
+        assert!(update(&mut editor, &mut tree, &node, &mut clipboard, &redraw()).is_empty());
+        clipboard.0.take().unwrap()(Some("primary selection".into()));
+        let pasted = update(&mut editor, &mut tree, &node, &mut clipboard, &redraw());
+        assert!(matches!(
+            pasted.as_slice(),
+            [Action::Edit(Edit::Paste(text))] if text.as_str() == "primary selection"
+        ));
+        assert!(update(&mut editor, &mut tree, &node, &mut clipboard, &redraw()).is_empty());
+
+        update(&mut editor, &mut tree, &node, &mut clipboard, &middle);
+        let replacement = Content::with_text("second buffer\n");
+        let mut editor = wheel_editor(&replacement, Wrapping::None);
+        editor.diff(&mut tree);
+        let node = editor.layout(&mut tree, &renderer, &limits);
+        clipboard.0.take().unwrap()(Some("late selection".into()));
+        assert!(update(&mut editor, &mut tree, &node, &mut clipboard, &redraw()).is_empty());
     }
 
     #[test]

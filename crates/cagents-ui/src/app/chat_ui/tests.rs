@@ -10564,7 +10564,7 @@ fn retargeted_runtime_retires_old_insert_leases_before_ignoring_old_callbacks() 
         .unwrap()
         .begin_clipboard_input()
         .unwrap();
-    drop(app.handle_chat_ui(Action::PastedImage(second, None)));
+    drop(app.handle_chat_ui(Action::PastedImage(second, Ok(None))));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let another = runtime.begin_clipboard_input().unwrap();
     assert!(next.active());
@@ -10607,7 +10607,7 @@ fn cancelled_empty_image_callback_does_not_read_a_later_clipboard() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     let ticket = runtime.begin_clipboard_input().unwrap();
     runtime.replace_draft(text_editor::Content::with_text("replacement draft"));
-    let task = app.handle_chat_ui(Action::PastedImage(ticket, None));
+    let task = app.handle_chat_ui(Action::PastedImage(ticket, Ok(None)));
     assert_eq!(
         task.units(),
         0,
@@ -10616,6 +10616,42 @@ fn cancelled_empty_image_callback_does_not_read_a_later_clipboard() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.composer.text(), "replacement draft");
     assert_eq!(runtime.attachment_inserts.count(), 0);
+}
+
+#[test]
+fn failed_clipboard_transfer_releases_the_paste_and_keeps_the_draft() {
+    use iced::runtime::clipboard::ReadError;
+
+    let _admission = attachment_draft::test_admission();
+    for image_phase in [true, false] {
+        let (mut app, card, target) = live_app(Some("failed-clipboard-transfer"));
+        write(&mut app, card, "Keep this draft");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let reply = if image_phase {
+            Action::PastedImage(runtime.begin_clipboard_input().unwrap(), Err(ReadError))
+        } else {
+            Action::PastedText(runtime.begin_text_paste(), Err(ReadError))
+        };
+        submit(&mut app, card);
+        assert!(
+            chat_runtime(&app, card)
+                .attachment_inserts
+                .admission
+                .has_pending_send()
+        );
+
+        let task = app.handle_chat_ui(reply);
+        assert_eq!(
+            task.units(),
+            0,
+            "failure must not start another clipboard read"
+        );
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), "Keep this draft");
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle());
+    }
 }
 
 #[test]
@@ -10680,7 +10716,7 @@ fn valid_empty_paste_preserves_later_native_selection_and_caret() {
                     .staging_contains(ticket.id())
             );
 
-            drop(app.handle_chat_ui(Action::PastedText(ticket, empty.clone())));
+            drop(app.handle_chat_ui(Action::PastedText(ticket, Ok(empty.clone()))));
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.composer.text(), before_text);
             assert_eq!(runtime.composer.cursor(), before_cursor);
@@ -10734,7 +10770,7 @@ fn valid_empty_paste_keeps_recalled_history_and_down_restores_the_image_draft() 
             let ticket = runtime.begin_text_paste();
             let before_revision = runtime.revision;
 
-            drop(app.handle_chat_ui(Action::PastedText(ticket, empty)));
+            drop(app.handle_chat_ui(Action::PastedText(ticket, Ok(empty))));
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.history.index(), Some(0));
             assert_eq!(runtime.history.texts(), [sent_text.as_str()]);
@@ -10779,14 +10815,14 @@ fn empty_paste_callbacks_resume_explicit_submit_once_after_the_last_job() {
         assert!(runtime.commands.is_idle());
         assert!(runtime.attachment_inserts.admission.has_pending_send());
 
-        drop(app.handle_chat_ui(Action::PastedText(first, None)));
+        drop(app.handle_chat_ui(Action::PastedText(first, Ok(None))));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachment_inserts.count(), 1);
         assert!(runtime.attachment_inserts.admission.has_pending_send());
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.composer.text(), text);
 
-        drop(app.handle_chat_ui(Action::PastedText(second, Some(String::new()))));
+        drop(app.handle_chat_ui(Action::PastedText(second, Ok(Some(String::new())))));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachment_inserts.count(), 0);
         assert!(!runtime.attachment_inserts.has_jobs());
@@ -10810,7 +10846,7 @@ fn empty_paste_callbacks_resume_explicit_submit_once_after_the_last_job() {
             );
         }
         let pending_id = runtime.commands.in_flight().map(|pending| pending.id);
-        drop(app.handle_chat_ui(Action::PastedText(replay, None)));
+        drop(app.handle_chat_ui(Action::PastedText(replay, Ok(None))));
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.commands.in_flight().map(|pending| pending.id),
@@ -11512,7 +11548,7 @@ fn a_cancelled_clipboard_selection_cannot_block_a_new_send() {
         Some("alpha be!ta gamma")
     );
     let sent_id = pending.id;
-    drop(app.update(Message::ChatUi(Action::PastedImage(stale, None))));
+    drop(app.update(Message::ChatUi(Action::PastedImage(stale, Ok(None)))));
     assert_eq!(
         chat_runtime(&app, card).commands.in_flight().unwrap().id,
         sent_id
@@ -11567,7 +11603,7 @@ fn a_send_given_up_again_says_so_again_after_the_last_was_put_away() {
         assert!(chat_runtime(&app, card).composer_note().is_some());
         drop(app.update(Message::ChatUi(Action::DismissComposerNote(target))));
         assert_eq!(chat_runtime(&app, card).composer_note(), None);
-        drop(app.update(Message::ChatUi(Action::PastedText(paste, None))));
+        drop(app.update(Message::ChatUi(Action::PastedText(paste, Ok(None)))));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.composer_note(), None, "round {round}");
@@ -11684,12 +11720,12 @@ fn queue_replaces_steer_during_the_same_pending_paste() {
     for mode in [PromptMode::Steer, PromptMode::Queue] {
         drop(app.update(Message::ChatUi(Action::Submit(target, mode))));
     }
-    drop(app.update(Message::ChatUi(Action::PastedText(text.clone(), None))));
+    drop(app.update(Message::ChatUi(Action::PastedText(text.clone(), Ok(None)))));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.commands.is_idle());
     assert_eq!(runtime.followups.len(), 1);
     assert_eq!(runtime.combined_followups().0, "queued message");
-    drop(app.update(Message::ChatUi(Action::PastedText(text, None))));
+    drop(app.update(Message::ChatUi(Action::PastedText(text, Ok(None)))));
     assert_eq!(chat_runtime(&app, card).followups.len(), 1);
 }
 
@@ -11715,7 +11751,7 @@ fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     drop(app.update(Message::ChatUi(Action::PastedText(
         paste,
-        Some(" until it does".into()),
+        Ok(Some(" until it does".into())),
     ))));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.turn_under_way());
@@ -11761,7 +11797,7 @@ fn deferred_send_keeps_the_draft_when_the_source_stops_or_becomes_read_only() {
 
         drop(app.update(Message::ChatUi(Action::PastedText(
             paste.clone(),
-            Some(" draft".into()),
+            Ok(Some(" draft".into())),
         ))));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.composer.text(), "Keep this draft");
@@ -11771,7 +11807,7 @@ fn deferred_send_keeps_the_draft_when_the_source_stops_or_becomes_read_only() {
         assert!(runtime.followups.is_empty());
         assert!(runtime.composer_note().unwrap().contains("Send it again"));
 
-        drop(app.update(Message::ChatUi(Action::PastedText(paste, None))));
+        drop(app.update(Message::ChatUi(Action::PastedText(paste, Ok(None)))));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.composer.text(), "Keep this draft");
         assert!(runtime.commands.is_idle());
@@ -11790,7 +11826,7 @@ fn deferred_steer_cannot_enter_a_new_turn() {
     let text = runtime.begin_text_paste();
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Steer))));
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).turn_generation += 1;
-    drop(app.update(Message::ChatUi(Action::PastedText(text, None))));
+    drop(app.update(Message::ChatUi(Action::PastedText(text, Ok(None)))));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.commands.is_idle());
     assert_eq!(runtime.composer.text(), "intended for the previous turn");
@@ -11942,7 +11978,7 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
             .unwrap();
     let _ = app.update(Message::ChatUi(Action::PastedImage(
         id.clone(),
-        Some(image),
+        Ok(Some(image)),
     )));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
@@ -11959,7 +11995,7 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
     );
     let _ = app.update(Message::ChatUi(Action::PastedText(
         text_job,
-        Some("pasted cell".into()),
+        Ok(Some("pasted cell".into())),
     )));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.composer_note(), None);

@@ -378,6 +378,7 @@ enum NoticeKey {
     ChatReattach,
     /// A window whose first startup could not verify its recovered workspace.
     StartupRecovery,
+    ClipboardRead,
     /// A job whose update could not be verified.
     UpdateVerification(String),
 }
@@ -414,8 +415,8 @@ struct LoggedNotice {
     /// Repeats of an identical message collapse onto one entry rather than
     /// flooding the log; a failing poll would otherwise evict everything else.
     repeats: u32,
-    /// When a confirmation retires. Warnings and errors have none: they wait
-    /// for their key to resolve or for the reader to dismiss them.
+    /// When a short-lived notice retires. Other notices stay until they
+    /// resolve or the reader dismisses them.
     expires_at: Option<Instant>,
 }
 
@@ -441,8 +442,9 @@ impl NoticeLog {
         // Recorded while paused, a confirmation's countdown starts with the
         // resume: `resume` moves every deadline on by the pause's length.
         let counted_from = self.paused_at.unwrap_or(now);
-        let expires_at = (notice.severity == NoticeSeverity::Success)
-            .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
+        let expires_at = (notice.severity == NoticeSeverity::Success
+            || notice.key == Some(NoticeKey::ClipboardRead))
+        .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
         // A keyed notice takes over its key's entry, whatever either says, so
         // a key never holds more than one. An unkeyed one only collapses onto
         // an identical message. Scanning the whole log rather than only its
@@ -559,9 +561,8 @@ impl NoticeLog {
 
     /// Newest first: the log reads downward from the most recent event.
     ///
-    /// Only confirmations retire on a timer. A failure the user never saw is
-    /// worse than one that waits: the header carries its severity until the
-    /// operation that raised it resolves it or the reader dismisses it.
+    /// Confirmations and the inline clipboard error expire once shown. Other
+    /// errors stay until the operation resolves them or the reader dismisses them.
     fn recent(&self) -> impl Iterator<Item = &LoggedNotice> {
         self.entries.iter().rev()
     }
@@ -4162,11 +4163,13 @@ pub enum Message {
         card: CardId,
         message: String,
     },
+    ClipboardReadFailed,
     #[cfg(feature = "integrated-browser")]
     ClipboardRead {
         card: CardId,
+        source: u64,
         request: DelegateRequestId,
-        value: Option<String>,
+        value: iced::runtime::clipboard::ReadResult<String>,
     },
     #[cfg(feature = "integrated-browser")]
     FilePickerResult {
@@ -11672,10 +11675,15 @@ impl Cagents {
             }
             BrowserEvent::Delegate(delegate) => match delegate {
                 DelegateRequest::ClipboardRead { id: request } => {
+                    let Some(CardRuntime::Browser(browser)) = self.cards.get(&id) else {
+                        return Task::none();
+                    };
+                    let source = browser.handle.event_source_id();
                     tasks.push(
-                        iced::clipboard::read()
+                        iced::runtime::clipboard::read_result()
                             .map(move |value| Message::ClipboardRead {
                                 card: id,
+                                source,
                                 request,
                                 value,
                             })
@@ -15238,6 +15246,25 @@ impl Cagents {
         }
     }
 
+    fn clipboard_read_banner(&self) -> Element<'_, Message> {
+        let Some(entry) = self
+            .notices
+            .entries
+            .iter()
+            .find(|entry| entry.notice.key == Some(NoticeKey::ClipboardRead))
+        else {
+            return iced::widget::Space::new().into();
+        };
+        notice_surface(
+            entry.notice.severity,
+            design::body(entry.notice.message.as_str())
+                .width(Length::Fill)
+                .into(),
+            None,
+            true,
+        )
+    }
+
     fn report_status_notice(&mut self) {
         if let Some(notice) = self.status.take() {
             self.report_notice(notice);
@@ -17251,6 +17278,7 @@ impl Application for Cagents {
                 },
             }),
             event::listen_with(|event, status, event_window| match event {
+                iced::Event::ClipboardReadFailed => Some(Message::ClipboardReadFailed),
                 iced::Event::Keyboard(event) => Some(Message::KeyEvent {
                     event,
                     captured: matches!(status, event::Status::Captured),
@@ -17625,6 +17653,7 @@ impl Application for Cagents {
             self.pane_follow_banner(),
             self.automation_approval_banner(),
             self.dictation_banner(),
+            self.clipboard_read_banner(),
             bar,
         ])
         .width(Length::Fill)
@@ -19775,16 +19804,28 @@ impl Cagents {
                 self.update_chrome_tip(action)
             }
             Message::BrowserAgent(action) => self.update_browser_agent(action),
+            Message::ClipboardReadFailed => {
+                self.status = Some(
+                    TransientNotice::error(iced::runtime::clipboard::ReadError.to_string())
+                        .with_key(NoticeKey::ClipboardRead),
+                );
+                Task::none()
+            }
             #[cfg(feature = "integrated-browser")]
             Message::ClipboardRead {
                 card,
+                source,
                 request,
                 value,
             } => {
-                if let Some(CardRuntime::Browser(browser)) = self.cards.get(&card) {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get(&card)
+                    && browser.handle.event_source_id() == source
+                {
                     let _ = browser.handle.respond_clipboard(
                         request,
-                        value.ok_or_else(|| "clipboard has no text".into()),
+                        value
+                            .map_err(|error| error.to_string())
+                            .and_then(|text| text.ok_or_else(|| "clipboard has no text".into())),
                     );
                 }
                 Task::none()

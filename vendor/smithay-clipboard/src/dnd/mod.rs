@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::fmt::Debug;
-use std::sync::mpsc::SendError;
+use std::sync::mpsc::{self, SendError};
 
 use sctk::reexports::calloop;
 use sctk::reexports::client::protocol::wl_data_device_manager::DndAction;
@@ -136,6 +136,8 @@ pub struct DndDestinationRectangle {
     pub preferred: DndAction,
 }
 
+type PeekReply = mpsc::Sender<std::io::Result<(Vec<u8>, MimeType)>>;
+
 pub enum DndRequest<T> {
     /// Init DnD
     InitDnd(Box<dyn crate::dnd::Sender<T> + Send>),
@@ -150,7 +152,7 @@ pub enum DndRequest<T> {
         actions: DndAction,
     },
     /// Peek the data of an active DnD offer
-    Peek(MimeType),
+    Peek(MimeType, PeekReply),
     /// Set the DnD action chosen by the user.
     SetAction(DndAction),
     /// End an active DnD Source
@@ -255,13 +257,14 @@ impl<T: RawSurface> Clipboard<T> {
             return Err(std::io::Error::new(std::io::ErrorKind::Other, "No mime type provided."));
         };
 
+        let (reply, receiver) = mpsc::channel();
         self.request_sender
-            .send(crate::worker::Command::DndRequest(DndRequest::Peek(mime_type)))
+            .send(crate::worker::Command::DndRequest(DndRequest::Peek(mime_type, reply)))
             .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::Other, "Failed to send Peek request.")
-        })?;
+                std::io::Error::new(std::io::ErrorKind::Other, "Failed to send Peek request.")
+            })?;
 
-        self.request_receiver
+        receiver
             .recv()
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::Other, "Failed to receive data request.")

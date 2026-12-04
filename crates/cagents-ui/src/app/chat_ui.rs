@@ -550,10 +550,16 @@ pub enum Action {
     Paste(Target),
     PastedImage(
         attachment_inserts::Work<draft_input::Clipboard>,
-        Option<clipboard_image::Image>,
+        iced::runtime::clipboard::ReadResult<clipboard_image::Image>,
     ),
-    PastedText(attachment_inserts::Work<draft_input::Text>, Option<String>),
-    PastedPlainText(draft_input::Ticket<draft_input::Text>, Option<String>),
+    PastedText(
+        attachment_inserts::Work<draft_input::Text>,
+        iced::runtime::clipboard::ReadResult<String>,
+    ),
+    PastedPlainText(
+        draft_input::Ticket<draft_input::Text>,
+        iced::runtime::clipboard::ReadResult<String>,
+    ),
     CarriedPastePrepared(
         attachment_inserts::Work<draft_input::Text>,
         Arc<String>,

@@ -232,12 +232,16 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
         vec![child]
     }
     fn diff(&mut self, tree: &mut Tree) {
-        tree.state
-            .downcast_mut::<State>()
-            .bind(self.id.clone(), &self.name);
-        let id = tree.state.downcast_ref::<State>().id.clone();
-        self.inner.set_id(id);
-        tree.children[0].diff(&mut self.inner as &mut dyn Widget<Message, Theme, Renderer>);
+        let state = tree.state.downcast_mut::<State>();
+        let previous_id = state.id.clone();
+        state.bind(self.id.clone(), &self.name);
+        self.inner.set_id(state.id.clone());
+        if IdEq::eq(&previous_id, &state.id) {
+            tree.children[0].diff(&mut self.inner as &mut dyn Widget<Message, Theme, Renderer>);
+        } else {
+            // The old input may still be waiting for a clipboard reply.
+            tree.children = self.children();
+        }
         if !tree.children[0]
             .state
             .downcast_ref::<widget::text_input::State>()
@@ -521,6 +525,26 @@ mod tests {
     use cosmic::iced::advanced::clipboard;
     use iced_accessibility::accesskit::{ActionRequest, TreeId};
 
+    type PasteReply = Box<dyn FnOnce(Option<String>) + Send>;
+
+    #[derive(Default)]
+    struct DeferredClipboard(std::cell::RefCell<Option<PasteReply>>);
+
+    impl DeferredClipboard {
+        fn reply(&mut self, text: &str) {
+            self.0.get_mut().take().unwrap()(Some(text.to_owned()));
+        }
+    }
+
+    impl Clipboard for DeferredClipboard {
+        fn read_text(&self, kind: clipboard::Kind, reply: PasteReply) {
+            assert_eq!(kind, clipboard::Kind::Standard);
+            assert!(self.0.replace(Some(reply)).is_none());
+        }
+
+        fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
+    }
+
     fn dispatch(
         input: &mut TextInput<'_, String>,
         tree: &mut Tree,
@@ -551,6 +575,132 @@ mod tests {
         );
         messages
     }
+
+    #[test]
+    fn paste_waits_for_the_clipboard_and_discards_reads_after_blur() {
+        use cosmic::iced::{keyboard, window};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut field = TextInput::new("Search settings", "find ").on_input(|value| value);
+        let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+        let node = field.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 60.0)),
+        );
+        let layout = Layout::new(&node);
+        let mut clipboard = DeferredClipboard::default();
+        let send = |field: &mut TextInput<'_, String>,
+                    tree: &mut Tree,
+                    clipboard: &mut DeferredClipboard,
+                    event: Event| {
+            let mut messages = Vec::new();
+            field.update(
+                tree,
+                &event,
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                clipboard,
+                &mut Shell::new(&mut messages),
+                &layout.bounds(),
+            );
+            messages
+        };
+        let paste = || {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character("v".into()),
+                modified_key: keyboard::Key::Character("v".into()),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyV),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::COMMAND,
+                text: None,
+                repeat: false,
+            })
+        };
+        let redraw = || Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+
+        dispatch(
+            &mut field,
+            &mut tree,
+            &renderer,
+            layout,
+            Action::Focus,
+            None,
+        );
+        assert!(send(&mut field, &mut tree, &mut clipboard, paste()).is_empty());
+        assert!(send(&mut field, &mut tree, &mut clipboard, redraw()).is_empty());
+        clipboard.reply("résumé\n⚙");
+        assert_eq!(
+            send(&mut field, &mut tree, &mut clipboard, redraw()),
+            ["find résumé⚙"]
+        );
+
+        assert!(send(&mut field, &mut tree, &mut clipboard, paste()).is_empty());
+        send(
+            &mut field,
+            &mut tree,
+            &mut clipboard,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        );
+        dispatch(
+            &mut field,
+            &mut tree,
+            &renderer,
+            layout,
+            Action::Focus,
+            None,
+        );
+        clipboard.reply("stale");
+        assert!(send(&mut field, &mut tree, &mut clipboard, redraw()).is_empty());
+    }
+
+    #[test]
+    fn text_editor_drops_a_pending_paste_when_content_is_replaced() {
+        use cosmic::iced::{
+            advanced::{text::highlighter::PlainText, widget::operation::Focusable},
+            widget::text_editor,
+            window,
+        };
+        use cosmic::widget::HasSelectableText;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut clipboard = DeferredClipboard::default();
+        let mut content = text_editor::Content::with_text("old file");
+        let mut tree = {
+            let editor = cosmic::iced::widget::text_editor(&content).on_action(|action| action);
+            let mut tree = Tree::new(&editor as &dyn Widget<text_editor::Action, Theme, Renderer>);
+            tree.state
+                .downcast_mut::<text_editor::State<PlainText>>()
+                .focus();
+            editor.request_paste(&mut tree, &clipboard);
+            tree
+        };
+
+        content = text_editor::Content::with_text("new file");
+        let mut editor = cosmic::iced::widget::text_editor(&content).on_action(|action| action);
+        tree.diff(&mut editor as &mut dyn Widget<text_editor::Action, Theme, Renderer>);
+        clipboard.reply("old clipboard contents");
+        let node = editor.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 180.0)),
+        );
+        let layout = Layout::new(&node);
+        let mut messages = Vec::new();
+        editor.update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+            layout,
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut Shell::new(&mut messages),
+            &layout.bounds(),
+        );
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
     #[test]
     fn mounted_field_exposes_unicode_value_and_routes_selection_and_edit_to_callback() {
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();

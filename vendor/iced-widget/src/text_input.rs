@@ -673,6 +673,8 @@ where
         // Stop pasting if input becomes disabled
         if self.on_input.is_none() {
             state.is_pasting = None;
+            state.paste_held = false;
+            state.pending_paste.clear();
         }
     }
 
@@ -727,6 +729,18 @@ where
                 self.line_height,
             );
         };
+        let on_paste = self.on_paste.as_deref().or(self.on_input.as_deref());
+        let apply_paste =
+            |value: &mut Value,
+             cursor: &mut Cursor,
+             paste: Value,
+             shell: &mut Shell<'_, Message>| {
+                if let Some(on_paste) = on_paste {
+                    let mut editor = Editor::new(value, cursor);
+                    editor.paste(paste);
+                    shell.publish(on_paste(editor.contents()));
+                }
+            };
 
         match &event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
@@ -747,6 +761,9 @@ where
                 } else {
                     None
                 };
+                if click_position.is_none() {
+                    state.unfocus();
+                }
 
                 if let Some(cursor_position) = click_position {
                     let text_layout = layout.children().next().unwrap();
@@ -926,6 +943,7 @@ where
                 text,
                 modified_key,
                 physical_key,
+                repeat,
                 ..
             }) => {
                 let state = state::<Renderer>(tree);
@@ -983,39 +1001,31 @@ where
                             if state.keyboard_modifiers.command()
                                 && !state.keyboard_modifiers.alt() =>
                         {
-                            let Some(on_input) = &self.on_input else {
+                            if self.on_input.is_none() {
                                 return;
-                            };
-
-                            let content = match state.is_pasting.take() {
-                                Some(content) => content,
-                                None => {
-                                    let content: String = clipboard
-                                        .read(clipboard::Kind::Standard)
-                                        .unwrap_or_default()
-                                        .chars()
-                                        .filter(|c| !c.is_control())
-                                        .collect();
-
-                                    Value::new(&content)
-                                }
-                            };
-
-                            let mut editor =
-                                Editor::new(&mut self.value, &mut state.cursor);
-                            editor.paste(content.clone());
-
-                            let message = if let Some(paste) = &self.on_paste {
-                                (paste)(editor.contents())
-                            } else {
-                                (on_input)(editor.contents())
-                            };
-                            shell.publish(message);
+                            }
+                            if !repeat {
+                                state.is_pasting = None;
+                                // Cache only when this key press is the sole reader.
+                                state.paste_held =
+                                    state.pending_paste.is_empty();
+                                state.pending_paste.request(
+                                    clipboard,
+                                    clipboard::Kind::Standard,
+                                );
+                            } else if let Some(content) =
+                                state.is_pasting.clone()
+                            {
+                                apply_paste(
+                                    &mut self.value,
+                                    &mut state.cursor,
+                                    content,
+                                    shell,
+                                );
+                                focus.updated_at = Instant::now();
+                                update_cache(state, &self.value);
+                            }
                             shell.capture_event();
-
-                            state.is_pasting = Some(content);
-                            focus.updated_at = Instant::now();
-                            update_cache(state, &self.value);
                             return;
                         }
                         Some('a') if state.keyboard_modifiers.command() => {
@@ -1041,6 +1051,7 @@ where
                         };
 
                         state.is_pasting = None;
+                        state.paste_held = false;
 
                         if let Some(c) =
                             text.chars().next().filter(|c| !c.is_control())
@@ -1266,9 +1277,8 @@ where
                             shell.capture_event();
                         }
                         keyboard::Key::Named(key::Named::Escape) => {
-                            state.is_focused = None;
+                            state.unfocus();
                             state.is_dragging = None;
-                            state.is_pasting = None;
 
                             state.keyboard_modifiers =
                                 keyboard::Modifiers::default();
@@ -1285,12 +1295,11 @@ where
                 if state.is_focused.is_some()
                     && let keyboard::Key::Character("v") = key.as_ref()
                 {
-                    state.is_pasting = None;
-
                     shell.capture_event();
                 }
 
                 state.is_pasting = None;
+                state.paste_held = false;
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 let state = state::<Renderer>(tree);
@@ -1334,6 +1343,7 @@ where
 
                         focus.updated_at = Instant::now();
                         state.is_pasting = None;
+                        state.paste_held = false;
 
                         let message = (on_input)(editor.contents());
                         shell.publish(message);
@@ -1349,6 +1359,9 @@ where
                 if let Some(focus) = &mut state.is_focused {
                     focus.is_window_focused = false;
                 }
+                state.is_pasting = None;
+                state.paste_held = false;
+                state.pending_paste.clear();
             }
             Event::Window(window::Event::Focused) => {
                 let state = state::<Renderer>(tree);
@@ -1363,6 +1376,30 @@ where
             Event::Window(window::Event::RedrawRequested(now)) => {
                 let state = state::<Renderer>(tree);
 
+                if self.on_input.is_some() && state.is_focused.is_some() {
+                    let mut pasted = false;
+                    for text in state.pending_paste.drain_ready() {
+                        let filtered: String =
+                            text.chars().filter(|c| !c.is_control()).collect();
+                        let content = Value::new(&filtered);
+                        if state.paste_held {
+                            state.is_pasting = Some(content.clone());
+                        }
+                        apply_paste(
+                            &mut self.value,
+                            &mut state.cursor,
+                            content,
+                            shell,
+                        );
+                        pasted = true;
+                    }
+                    if pasted {
+                        if let Some(focus) = &mut state.is_focused {
+                            focus.updated_at = *now;
+                        }
+                        update_cache(state, &self.value);
+                    }
+                }
                 if let Some(focus) = &mut state.is_focused
                     && focus.is_window_focused
                 {
@@ -1508,6 +1545,8 @@ pub struct State<P: text::Paragraph> {
     is_focused: Option<Focus>,
     is_dragging: Option<Drag>,
     is_pasting: Option<Value>,
+    paste_held: bool,
+    pending_paste: clipboard::PendingText,
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     cursor: Cursor,
@@ -1566,6 +1605,9 @@ impl<P: text::Paragraph> State<P> {
     /// Unfocuses the [`TextInput`].
     pub fn unfocus(&mut self) {
         self.is_focused = None;
+        self.is_pasting = None;
+        self.paste_held = false;
+        self.pending_paste.clear();
     }
 
     /// Moves the [`Cursor`] of the [`TextInput`] to the front of the input text.

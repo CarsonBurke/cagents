@@ -1067,15 +1067,13 @@ pub trait HasSelectableText {
         None
     }
 
-    /// Inserts `text` at the cursor (replacing any selection) and returns
-    /// the new full content.
+    /// Requests a paste into this widget once the clipboard read finishes.
     /// Only called when [`is_editable`](Self::is_editable) is `true`.
-    fn paste_text(
+    fn request_paste(
         &self,
         _tree: &mut WidgetTree,
-        _text: &str,
-    ) -> Option<String> {
-        None
+        _clipboard: &dyn Clipboard,
+    ) {
     }
 }
 
