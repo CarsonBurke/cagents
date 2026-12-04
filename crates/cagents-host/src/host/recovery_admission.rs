@@ -193,6 +193,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         R::ReleaseCompletedTerminal { session, .. } => Access::Target(session.id),
         R::Agent { operation, .. } => agent_access(operation),
         R::Automation { operation, .. } => automation_access(operation),
+        R::Command { .. } => Access::Held,
         R::DeviceOperation { operation } => device_access(operation),
         // A start from a terminal names that source, and the rest carry the
         // update's or a pending start's own authority.

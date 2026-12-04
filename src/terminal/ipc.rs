@@ -465,7 +465,10 @@ use crate::{
 /// can be checked for restoration. An older client receives AccountRemoved.
 /// Version 267 appends device requests and replies for image receipt sizes.
 /// Version 270 adds a read-only daemon shutdown state, including failed cleanup.
-pub const PROTOCOL_VERSION: u16 = 270;
+/// Version 271 appends the correlated saved command request and response.
+/// Command runs have their own provenance receipt; agent run frames are unchanged.
+/// Command invalidations and approval requests go to notification subscribers.
+pub const PROTOCOL_VERSION: u16 = 271;
 pub const DAEMON_STATUS_PROTOCOL: u16 = 270;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
@@ -1137,6 +1140,10 @@ pub enum ClientRequest {
         options: TerminalSpawnOptions,
     },
     DaemonStatus,
+    Command {
+        authority: crate::agent_execution::Authority,
+        operation: crate::commands::Request,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1511,6 +1518,14 @@ pub enum ServerMessage {
         chat_id: TerminalId,
         answer: crate::chat::SideAnswer,
     },
+    /// Notification subscribers invalidate their saved command list.
+    CommandsChanged,
+    /// Notification subscribers invalidate their pending command proposals.
+    CommandProposalsChanged,
+    /// A browser command needs a person's decision before it can run.
+    CommandRunConfirmation {
+        run: Box<crate::commands::RunSummary>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1720,6 +1735,7 @@ pub enum ServerResponse {
     TerminalIdsReserved(Vec<TerminalId>),
     Browser(crate::browser_agent::Reply),
     DaemonStatus(DaemonStatus),
+    Command(crate::commands::Response),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.

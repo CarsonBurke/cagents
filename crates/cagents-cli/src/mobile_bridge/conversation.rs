@@ -696,6 +696,8 @@ impl Connection {
                     self.outbox.send(api::ServerLine::Ok {
                         id,
                         page: Some(page),
+                        commands: None,
+                        session: None,
                     })
                 }) {
                     self.outbox.error(
@@ -1160,6 +1162,7 @@ fn internal(message: &str) -> api::Error {
 
 fn api_error(code: api::ErrorCode, message: &str) -> api::Error {
     api::Error {
+        open_url: None,
         code,
         message: message.into(),
     }

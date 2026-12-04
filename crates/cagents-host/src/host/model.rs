@@ -41,6 +41,7 @@ pub(super) mod browser_owners;
 #[cfg(test)]
 mod channel_replay_tests;
 mod channel_retirement;
+mod command_schema;
 pub(super) use automations::{Claimed, SlotRetry};
 pub(super) mod console_relaunch;
 mod execution;
@@ -79,7 +80,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 43;
+const SCHEMA_VERSION: u32 = 44;
 const BROWSER_OWNERS_SCHEMA: u32 = 39;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -1600,6 +1601,10 @@ fn migrate_through(
         tx.execute_batch("ALTER TABLE messages ADD COLUMN delivery_claim BLOB;")
             .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(43)?;
+    }
+    if version < 44 && target >= 44 {
+        command_schema::migrate(tx)?;
+        schema::migration_checkpoint(44)?;
     }
     Ok(())
 }

@@ -35,6 +35,7 @@ use crate::{
 
 mod agent_client;
 mod automation_client;
+mod command_client;
 #[cfg(test)]
 mod device_peer_tests;
 pub mod grammar;
@@ -1311,6 +1312,15 @@ impl ControlClient {
                     return Ok(crate::notifications::Update::AutomationProposalsChanged(
                         repository,
                     ));
+                }
+                ServerMessage::CommandsChanged => {
+                    return Ok(crate::notifications::Update::CommandsChanged);
+                }
+                ServerMessage::CommandProposalsChanged => {
+                    return Ok(crate::notifications::Update::CommandProposalsChanged);
+                }
+                ServerMessage::CommandRunConfirmation { run } => {
+                    return Ok(crate::notifications::Update::CommandRunConfirmation(run));
                 }
                 ServerMessage::HostShuttingDown => return Err(ControlError::ConnectionClosed),
                 ServerMessage::Error(error) => {
@@ -2947,6 +2957,7 @@ impl ControlClient {
         let session = match &request {
             ClientRequest::Agent { authority, .. }
             | ClientRequest::Automation { authority, .. }
+            | ClientRequest::Command { authority, .. }
             | ClientRequest::Authenticate { authority } => authority,
             _ => return Ok(request),
         };
@@ -2976,6 +2987,10 @@ impl ControlClient {
                 operation,
             },
             ClientRequest::Automation { operation, .. } => ClientRequest::Automation {
+                authority: peer,
+                operation,
+            },
+            ClientRequest::Command { operation, .. } => ClientRequest::Command {
                 authority: peer,
                 operation,
             },
@@ -3403,6 +3418,24 @@ impl ControlClient {
                     self.observed_notifications.push_back(update);
                 }
             }
+            ServerMessage::CommandsChanged => {
+                let update = crate::notifications::Update::CommandsChanged;
+                if !self.observed_notifications.contains(&update) {
+                    self.observed_notifications.push_back(update);
+                }
+            }
+            ServerMessage::CommandProposalsChanged => {
+                let update = crate::notifications::Update::CommandProposalsChanged;
+                if !self.observed_notifications.contains(&update) {
+                    self.observed_notifications.push_back(update);
+                }
+            }
+            ServerMessage::CommandRunConfirmation { run } => {
+                if self.observed_notifications.len() < 32 {
+                    self.observed_notifications
+                        .push_back(crate::notifications::Update::CommandRunConfirmation(run));
+                }
+            }
             ServerMessage::WorkBoard { revision, board } => {
                 if self
                     .observed_work
@@ -3664,6 +3697,9 @@ fn message_targets(message: &ServerMessage, expected: TerminalId) -> bool {
         | ServerMessage::ChatLimit { .. }
         | ServerMessage::ChatAgentAddresses { .. }
         | ServerMessage::AutomationProposalsChanged { .. }
+        | ServerMessage::CommandsChanged
+        | ServerMessage::CommandProposalsChanged
+        | ServerMessage::CommandRunConfirmation { .. }
         | ServerMessage::ChatActiveModel { .. }
         | ServerMessage::ChatSideAnswer { .. }
         | ServerMessage::Error(_) => false,
@@ -3699,6 +3735,9 @@ fn message_name(message: &ServerMessage) -> &'static str {
         ServerMessage::DeviceStats { .. } => "device_stats",
         ServerMessage::ConversationPullRequests { .. } => "conversation_pull_requests",
         ServerMessage::AutomationProposalsChanged { .. } => "automation_proposals_changed",
+        ServerMessage::CommandsChanged => "commands_changed",
+        ServerMessage::CommandProposalsChanged => "command_proposals_changed",
+        ServerMessage::CommandRunConfirmation { .. } => "command_run_confirmation",
     }
 }
 
@@ -3706,6 +3745,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
     match response {
         ServerResponse::TerminalRemovalBasis(_) => "terminal_removal_basis",
         ServerResponse::Automation(_) => "automation",
+        ServerResponse::Command(_) => "command",
         ServerResponse::Agent(_) => "agent",
         ServerResponse::Notifications { .. } => "notifications",
         ServerResponse::NotificationTest { .. } => "notification_test",

@@ -1,6 +1,8 @@
 //! Automatic subscription routing uses provider-reported quota, never credentials.
 use std::{collections::BTreeMap, fmt};
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     AccountId, UsageSnapshot, UsageStatus, UsageWindow, WindowKind, claude, codex, omp, schedule,
 };
@@ -83,31 +85,34 @@ impl RoutingScore {
     }
 }
 
-/// Ranked periods, in ascending precedence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Weekly and session periods can be scored. A nonstandard allowance can
+/// refuse a run but does not contribute a pace score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ScoredWindow {
+    Other,
     Session,
     Weekly,
 }
 
 impl ScoredWindow {
-    fn from_kind(kind: WindowKind) -> Option<Self> {
+    fn from_kind(kind: WindowKind) -> Self {
         match kind {
-            WindowKind::Session => Some(Self::Session),
-            WindowKind::Weekly => Some(Self::Weekly),
-            WindowKind::Scoped | WindowKind::Other => None,
+            WindowKind::Session => Self::Session,
+            WindowKind::Weekly => Self::Weekly,
+            WindowKind::Scoped | WindowKind::Other => Self::Other,
         }
     }
 
-    fn nominal_span_secs(self) -> u64 {
+    fn nominal_span_secs(self) -> Option<u64> {
         match self {
-            Self::Session => FIVE_HOURS,
-            Self::Weekly => SEVEN_DAYS,
+            Self::Session => Some(FIVE_HOURS),
+            Self::Weekly => Some(SEVEN_DAYS),
+            Self::Other => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UsageGap {
     Missing,
     Stale,
@@ -124,7 +129,9 @@ pub enum RoutingRefusal {
     PermissionDenied,
     AccountUnavailable,
     LowAllowance {
-        window: String,
+        window: ScoredWindow,
+        label: String,
+        /// Allowance left after subtracting the in-flight debit.
         remaining_basis_points: u16,
         /// Unix milliseconds when all known low allowances have reset.
         reset_ms: Option<u64>,
@@ -307,7 +314,7 @@ fn command_basis(
     let mut stale = false;
     let mut expired_limit = false;
     let mut incomplete = false;
-    let mut low: Option<(&str, u16, Option<u64>)> = None;
+    let mut low: Option<(ScoredWindow, &str, u16, Option<u64>)> = None;
     for window in &snapshot.windows {
         let Some(kind) = command_window_kind(variant, pool_group, window) else {
             continue;
@@ -324,32 +331,33 @@ fn command_basis(
             continue;
         }
         let scored_window = ScoredWindow::from_kind(kind);
+        let nominal_span = scored_window.nominal_span_secs();
         let reported = (window.left() * f32::from(FULL_ALLOWANCE)).round() as u16;
-        let debit = if scored_window.is_some() { debit } else { 0 };
+        let debit = if nominal_span.is_some() { debit } else { 0 };
         let remaining = reported.saturating_sub(debit);
         if remaining < MIN_REMAINING {
             low = Some(match low {
-                None => (&window.label, remaining, reset_ms),
-                Some((label, left, prior_reset)) => {
+                None => (scored_window, &window.label, remaining, reset_ms),
+                Some((kind, label, left, prior_reset)) => {
                     let latest_reset = prior_reset.zip(reset_ms).map(|(a, b)| a.max(b));
                     if remaining < left {
-                        (&window.label, remaining, latest_reset)
+                        (scored_window, &window.label, remaining, latest_reset)
                     } else {
-                        (label, left, latest_reset)
+                        (kind, label, left, latest_reset)
                     }
                 }
             });
-        } else if let Some(kind) = scored_window {
+        } else if let Some(nominal_span) = nominal_span {
             let span = window
                 .span_secs
                 .filter(|span| *span > 0)
-                .unwrap_or(kind.nominal_span_secs());
+                .unwrap_or(nominal_span);
             let window_remaining_basis_points = reset_ms.map_or(FULL_ALLOWANCE, |at| {
                 let fraction = ((at - now) as f64 / (span as f64 * 1_000.0)).min(1.0);
                 (fraction * f64::from(FULL_ALLOWANCE)).round() as u16
             });
             let candidate = RoutingScore {
-                window: kind,
+                window: scored_window,
                 remaining_basis_points: reported,
                 window_remaining_basis_points,
                 in_flight_debit_basis_points: debit,
@@ -365,9 +373,10 @@ fn command_basis(
         }
     }
 
-    if let Some((window, remaining_basis_points, reset_ms)) = low {
+    if let Some((window, label, remaining_basis_points, reset_ms)) = low {
         return Err(RoutingRefusal::LowAllowance {
-            window: window.to_owned(),
+            window,
+            label: label.to_owned(),
             remaining_basis_points,
             reset_ms,
         });
@@ -533,11 +542,11 @@ impl fmt::Display for RoutingRefusal {
             Self::PermissionDenied => f.write_str("Permission denied"),
             Self::AccountUnavailable => f.write_str("Account unavailable"),
             Self::LowAllowance {
-                window,
+                label,
                 remaining_basis_points,
                 ..
             } => {
-                write!(f, "{}% left in {window}", remaining_basis_points / 100)
+                write!(f, "{}% left in {label}", remaining_basis_points / 100)
             }
         }
     }
@@ -570,6 +579,7 @@ impl fmt::Display for RoutingEvaluation {
                 let period = match score.window {
                     ScoredWindow::Weekly => "weekly",
                     ScoredWindow::Session => "session",
+                    ScoredWindow::Other => "provider",
                 };
                 let estimate = if score.in_flight_debit_basis_points > 0 {
                     "about "

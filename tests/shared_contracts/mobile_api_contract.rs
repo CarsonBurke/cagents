@@ -135,6 +135,14 @@ fn item(id: &str, role: Role, body: ItemBody) -> Item {
 /// One message of every shape, named.
 fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
     let session = || "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10".to_owned();
+    let command = || "57a1eeb8-7745-47d6-ab1a-9adc040f10bb".to_owned();
+    let subject = || CommandSubject {
+        host: "github.com".into(),
+        owner: "example".into(),
+        repo: "project".into(),
+        kind: CommandSubjectKind::PullRequest,
+        number: 42,
+    };
     BTreeMap::from([
         (
             "hello",
@@ -272,6 +280,8 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     },
                     next: Some("next".into()),
                 }),
+                commands: None,
+                session: None,
             }),
         ),
         (
@@ -288,6 +298,8 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     },
                     next: None,
                 }),
+                commands: None,
+                session: None,
             }),
         ),
         (
@@ -300,6 +312,8 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     },
                     next: None,
                 }),
+                commands: None,
+                session: None,
             }),
         ),
         (
@@ -321,6 +335,89 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 },
             ),
         ),
+        ("list_commands", request(28, Call::ListCommands {})),
+        (
+            "run_command",
+            request(
+                29,
+                Call::RunCommand {
+                    command_id: command(),
+                    revision: 2,
+                    subject: subject(),
+                    input: Some("Check the migration".into()),
+                    idempotency_key: "1f649977-05c0-4dc7-95be-e20a21620dcb".into(),
+                },
+            ),
+        ),
+        (
+            "ok command list",
+            server(ServerLine::Ok {
+                id: 28,
+                page: None,
+                commands: Some(vec![CommandSummary {
+                    id: command(),
+                    revision: 2,
+                    name: "Review changes".into(),
+                    description: Some("Review a pull request".into()),
+                    accepts: CommandAccepts::PullRequest,
+                    input: Some("What to focus on".into()),
+                }]),
+                session: None,
+            }),
+        ),
+        (
+            "ok command run started",
+            server(ServerLine::Ok {
+                id: 29,
+                page: None,
+                commands: None,
+                session: Some(session()),
+            }),
+        ),
+        (
+            "error command already running",
+            server(ServerLine::Error {
+                id: Some(30),
+                error: Error {
+                    code: ErrorCode::AlreadyRunning,
+                    message: "The command is already running.".into(),
+                    open_url: Some(format!("cagents://conversation/{}", session())),
+                },
+            }),
+        ),
+        (
+            "error command confirmation required",
+            server(ServerLine::Error {
+                id: Some(31),
+                error: Error {
+                    code: ErrorCode::ConfirmationRequired,
+                    message: "This command needs your approval in cagents.".into(),
+                    open_url: None,
+                },
+            }),
+        ),
+        (
+            "error command changed",
+            server(ServerLine::Error {
+                id: Some(32),
+                error: Error {
+                    code: ErrorCode::CommandChanged,
+                    message: "This command changed. Open the menu again to reload it.".into(),
+                    open_url: None,
+                },
+            }),
+        ),
+        (
+            "error browser peer scope refused",
+            server(ServerLine::Error {
+                id: Some(33),
+                error: Error {
+                    code: ErrorCode::PeerScopeRefused,
+                    message: "Start your browser from the desktop to use cagents commands.".into(),
+                    open_url: None,
+                },
+            }),
+        ),
         (
             "welcome",
             server(ServerLine::Welcome(Welcome {
@@ -339,7 +436,15 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 conversation_details: true,
             })),
         ),
-        ("ok", server(ServerLine::Ok { id: 7, page: None })),
+        (
+            "ok",
+            server(ServerLine::Ok {
+                id: 7,
+                page: None,
+                commands: None,
+                session: None,
+            }),
+        ),
         (
             "error",
             server(ServerLine::Error {
@@ -347,6 +452,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 error: Error {
                     code: ErrorCode::NotWatching,
                     message: "Open the conversation before acting on it.".into(),
+                    open_url: None,
                 },
             }),
         ),
@@ -357,6 +463,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 error: Error {
                     code: ErrorCode::UnsupportedApi,
                     message: "Update the app.".into(),
+                    open_url: None,
                 },
             }),
         ),
@@ -695,6 +802,31 @@ fn every_recorded_message_still_decodes_and_says_the_same() {
         if let Err(difference) = says_at_least(&recording.message, &current, "") {
             panic!("{}: {difference}", recording.name);
         }
+    }
+}
+
+#[test]
+fn browser_native_messaging_uses_the_mobile_contract() {
+    let native: Value = serde_json::from_str(include_str!(
+        "../../extensions/browser/test/fixtures/native.json"
+    ))
+    .unwrap();
+    for name in ["hello", "list_commands", "run_command"] {
+        for (direction, key) in [(Direction::Client, "request"), (Direction::Server, "reply")] {
+            let message = &native[name][key];
+            assert_eq!(
+                direction.round_trip(message).unwrap(),
+                *message,
+                "{name} {key}"
+            );
+        }
+    }
+    for (name, message) in native["errors"].as_object().unwrap() {
+        assert_eq!(
+            Direction::Server.round_trip(message).unwrap(),
+            *message,
+            "{name}"
+        );
     }
 }
 

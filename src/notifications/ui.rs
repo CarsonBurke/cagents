@@ -191,7 +191,10 @@ impl Observer {
                                 ),
                                 Update::Activated(target) => Action::Activated(target),
                                 // Automation requests are offered by the windows.
-                                Update::AutomationProposalsChanged(_) => continue,
+                                Update::AutomationProposalsChanged(_)
+                                | Update::CommandsChanged
+                                | Update::CommandProposalsChanged
+                                | Update::CommandRunConfirmation(_) => continue,
                             };
                             sender
                                 .send_blocking(action)

@@ -3,6 +3,33 @@ use std::path::PathBuf;
 use super::*;
 use crate::model::TerminalId;
 
+#[test]
+fn command_contract_refuses_an_unimplemented_run_without_launching() {
+    let (_directory, host) = panic_test_host("command-contract");
+    let request = ClientRequest::Command {
+        authority: crate::agent_execution::Authority::default(),
+        operation: crate::commands::Request::Run(crate::commands::RunRequest {
+            command: uuid::Uuid::new_v4(),
+            revision: 1,
+            subject: None,
+            input: None,
+            project: None,
+            agent: None,
+            idempotency_key: uuid::Uuid::new_v4(),
+            account: None,
+        }),
+    };
+    let (response, events, shutdown) = process_request(&host, 1, request).unwrap();
+    assert_eq!(
+        response,
+        ServerResponse::Command(crate::commands::Response::Refused(
+            crate::commands::RunError::Unsupported,
+        )),
+    );
+    assert!(events.is_empty());
+    assert!(!shutdown);
+}
+
 mod reconnect_output {
     use super::*;
     use crate::{

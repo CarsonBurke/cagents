@@ -450,6 +450,9 @@ fn observe(
             Update::AutomationProposalsChanged(repository) => {
                 Action::AutomationRequestsChanged(Some(repository))
             }
+            Update::CommandsChanged
+            | Update::CommandProposalsChanged
+            | Update::CommandRunConfirmation(_) => continue,
         };
         sender
             .send_blocking(action)

@@ -513,6 +513,7 @@ fn bad_cursor() -> api::Error {
 
 fn error(code: api::ErrorCode, message: &str) -> api::Error {
     api::Error {
+        open_url: None,
         code,
         message: message.into(),
     }
