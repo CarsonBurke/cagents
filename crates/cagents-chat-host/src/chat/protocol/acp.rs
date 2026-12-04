@@ -2744,7 +2744,7 @@ impl Adapter for Acp {
         Ok(step)
     }
 
-    fn queued_turn_staged(&mut self) {
+    fn queued_turn_written(&mut self) {
         debug_assert!(matches!(self.queued_turn, Some(QueuedTurn::Staging(_))));
         self.queued_turn = None;
     }

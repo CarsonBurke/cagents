@@ -1596,7 +1596,7 @@ fn a_message_queued_during_a_turn_waits_in_the_adapter() {
 fn stage_queued_turn(acp: &mut Acp) -> Step {
     assert!(acp.queued_turn_pending());
     let step = acp.prepare_queued_turn().unwrap();
-    acp.queued_turn_staged();
+    acp.queued_turn_written();
     step
 }
 
@@ -1664,7 +1664,7 @@ fn recovery_keeps_full_held_input_until_the_adapter_delivers_it() {
             .find(|frame| frame["method"] == "session/prompt")
             .unwrap();
         assert_eq!(prompt_texts(next), [text.as_str()]);
-        acp.queued_turn_staged();
+        acp.queued_turn_written();
         // A removal racing behind staging cannot make the same input
         // recoverable again.
         let removal = acp

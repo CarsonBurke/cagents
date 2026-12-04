@@ -446,6 +446,10 @@ impl Store {
             .pragma_update(None, "query_only", true)
             .map_err(|error| error.to_string())
     }
+    #[cfg(test)]
+    pub(super) fn defer_text_warning_for_test(&mut self, warning: &str) {
+        self.pending_text_warning = Some(warning.into());
+    }
     /// Decode once at ingestion. Snapshots carry a small path, never megabytes
     /// of base64, and identical payloads share the same private file.
     fn image_file(&self, url: &str) -> Result<String, String> {
