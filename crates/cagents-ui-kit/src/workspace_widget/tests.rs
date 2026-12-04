@@ -3976,6 +3976,9 @@ fn a_panes_editor_takes_undo_and_redo_before_the_workspace_reopens_a_pane() {
 /// focused terminal without typing into it: each Tab, its repeats and its
 /// release stay with the workspace, so the terminal sees only Alt and Shift
 /// going down and up, which type nothing.
+///
+/// The keys arrive here already read. A Tab read with the wrong keymap, as
+/// Escape, is no chord, and would reach the terminal as any other key does.
 #[test]
 fn the_workspace_switcher_chord_never_reaches_a_focused_terminal() {
     use cosmic::iced::advanced::{clipboard, renderer::Headless};
