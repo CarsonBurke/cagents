@@ -50,10 +50,9 @@ fn valid_owner(owner: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
-/// Called once per owner by a blocking worker; handles retain decoded 64px RGBA.
-pub fn load(key: &OwnerKey) -> Option<Handle> {
-    let cancellation = CancellationToken::new();
-    let _permit = PERMITS.acquire(&cancellation)?;
+/// Called by a blocking worker; handles retain decoded 64px RGBA.
+pub fn load(key: &OwnerKey, cancellation: &CancellationToken) -> Option<Handle> {
+    let _permit = PERMITS.acquire(cancellation)?;
     let cache = crate::instance::project_dirs()?
         .cache_dir()
         .join("github-avatars");
@@ -65,6 +64,9 @@ pub fn load(key: &OwnerKey) -> Option<Handle> {
     });
     let path = cache.join(format!("{}-{}.image", key.host, key.owner));
     let cached = read(&path);
+    if cancellation.is_cancelled() {
+        return None;
+    }
     if let Some((handle, true)) = &cached {
         return Some(handle.clone());
     }
@@ -93,7 +95,7 @@ pub fn load(key: &OwnerKey) -> Option<Handle> {
         .timeout(Duration::from_secs(15))
         .output_limits(MAX_BYTES, 4096);
     let downloaded = SystemProcessExecutor
-        .execute(&command, &cancellation)
+        .execute(&command, cancellation)
         .and_then(|output| output.require_success(&command.program))
         .ok()
         .and_then(|output| {
@@ -101,6 +103,9 @@ pub fn load(key: &OwnerKey) -> Option<Handle> {
             let _ = publish(&cache, &path, &output.stdout);
             Some(handle)
         });
+    if cancellation.is_cancelled() {
+        return None;
+    }
     downloaded.or_else(|| cached.map(|(handle, _)| handle))
 }
 

@@ -442,8 +442,8 @@ reaps its daemon with the session's.
 
 ## An offline GitHub
 
-The app shows GitHub state, including a project's owner avatar in the sidebar,
-only once `gh` reports the project's repository as signed in and readable.
+The app can show a project's owner avatar as soon as `gh` resolves the
+repository and confirms sign-in, even if the pull request listing fails.
 The fixture's `gh` is [`tests/fixtures/fixture-gh.sh`](../tests/fixtures/fixture-gh.sh),
 the same file on both sides. It refuses every command until
 `$CAGENTS_EVIDENCE_FIXTURE/home/.config/fixture-forge` exists. That is the
@@ -535,10 +535,9 @@ repository, the forge copies every seed into the app's avatar cache,
 `$XDG_CACHE_HOME/cagents-development-NAME/github-avatars/github.com-OWNER.image`
 for the evidence task's named instance (`cagents-development` for an unnamed run)
 with the owner in lower case, and gives it a fresh modification time, so the
-app reads it instead of downloading. Write the seed first, as below. The app
-loads each owner's avatar once while any open project uses that owner, and
-retries a missing avatar when the owner is opened again after the last project
-using it closes.
+app reads it instead of downloading. Write the seed first, as below. Open
+projects with the same owner share the avatar. After a failed avatar lookup,
+the next successful GitHub refresh at least 30 seconds later retries it.
 
 For a worktree's pull request, `home/.config/fixture-forge-prs.json` holds an
 array in the shape `gh pr list --json` prints; `PR_VIEW_FIELDS` in
