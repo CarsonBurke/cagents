@@ -1543,6 +1543,23 @@ for name in BINS:
                              for entry in (self.state / "builds").iterdir()))
         self.assertTrue((self.state / "builds" / good).is_dir())
 
+    def test_transient_evidence_failures_exhaust_only_that_revisions_attempts(self):
+        self.with_evidence_tool()
+        (self.origin / "busy-evidence").touch()
+        busy = self.commit("temporary admission failure lasting more than one tick")
+        for _ in range(sentinel.EVIDENCE_BUILD_ATTEMPTS + 1):
+            self.tick()
+            self.now += 120
+        self.assertEqual(self.evidence_builds(), [busy] * sentinel.EVIDENCE_BUILD_ATTEMPTS)
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["evidence_attempts"][busy], sentinel.EVIDENCE_BUILD_ATTEMPTS)
+        self.assertFalse((self.state / "builds" / busy).exists())
+        (self.origin / "busy-evidence").unlink()
+        current = self.commit("next revision can still publish native evidence")
+        self.tick()
+        self.assertEqual(self.evidence_builds()[-1], current)
+        self.assertTrue((self.state / "builds" / current).is_dir())
+
     def test_a_commit_that_compiles_with_warnings_is_still_built(self):
         self.with_evidence_tool()
         self.tick()
