@@ -1363,10 +1363,10 @@ impl State {
     }
 
     /// A list row: its pull request's title, or its branch when it has
-    /// none, with marks for what may need the user, then the number, branch
-    /// and project that name it. Its folder and how far it has gone from
-    /// its base are on hover; its column is said only where its glyph and
-    /// age leave it unsaid.
+    /// none, with marks for what may need the user and its agents, then the
+    /// number, branch and project that name it. Its folder and how far it
+    /// has gone from its base are on hover; its column is said only where
+    /// its glyph and age leave it unsaid.
     fn row<'a>(&'a self, item: &'a Item) -> Element<'a, Action> {
         let card = CardRef::of(item);
         let destination = primary_destination(item);
@@ -1377,6 +1377,9 @@ impl State {
                 .into(),
         ];
         title.extend(self.marks(item));
+        // Its agents, as on a card: pressing the mark focuses the one most
+        // in need of the user.
+        title.extend(self.agents(item));
         if item.pinned {
             title.push(pinned_mark(item));
         } else if let Some(column) = quiet_column(item.column) {
@@ -1627,6 +1630,7 @@ impl State {
                     .name(format!("{label}, {state}")),
                 ));
             }
+            let agents = items.len();
             // The rest are in the worktree, the least urgent of them.
             let more = urgent.len().saturating_sub(MENU_AGENTS);
             if let Some(worktree) = &item.worktree {
@@ -1695,7 +1699,14 @@ impl State {
                     },
                 ));
             }
-            items.push(design::horizontal_rule());
+            // The agents are set apart from what opens or copies the card's
+            // work, when it has any; the columns from everything above them.
+            if agents > 0 && items.len() > agents {
+                items.insert(agents, design::horizontal_rule());
+            }
+            if !items.is_empty() {
+                items.push(design::horizontal_rule());
+            }
             for column in Column::ALL {
                 let current = item.pinned && item.column == column;
                 let description = if current {
@@ -3881,6 +3892,22 @@ mod tests {
             focus[0].starts_with("Focus Run the tests, Waiting for your permission; Claude"),
             "{focus:?}"
         );
+        // A list row carries the same mark.
+        let (texts, names) = row_words(&state, &card);
+        assert_eq!(
+            texts.iter().filter(|text| *text == "4").count(),
+            1,
+            "{texts:?}"
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name
+                    .starts_with("Focus Run the tests, Waiting for your permission; Claude"))
+                .count(),
+            1,
+            "{names:?}"
+        );
         // A second provider working does not take the mark from the agent
         // pressing it focuses.
         card.sessions[0].provider = Some(Provider::Codex);
@@ -3896,7 +3923,8 @@ mod tests {
 
     /// Frames of a Work board at a long-lived installation's scale, 600 cards
     /// and, for headroom, 3,000, every one with an open pull request whose
-    /// checks and review are known, in the board and list layouts. A rebuilt
+    /// checks and review are known, and most with one to five agents and
+    /// terminals in every state, in the board and list layouts. A rebuilt
     /// frame makes the view again, as every message does; a scrolled frame
     /// delivers a wheel step and the redraw that follows it, as scrolling
     /// does. Run it optimized:
@@ -3942,6 +3970,13 @@ mod tests {
             Some(crate::work::Review::Required),
             None,
         ];
+        let activity = [
+            ActivityState::Working,
+            ActivityState::Approval,
+            ActivityState::Question,
+            ActivityState::Idle,
+            ActivityState::Plan,
+        ];
         let millis = |took: Duration| took.as_secs_f64() * 1e3;
         let shortcuts = crate::settings::KeyboardShortcuts::default();
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -3970,6 +4005,24 @@ mod tests {
                         updated_at: String::new(),
                         read: None,
                     });
+                    // Sorted, labelled and laid out as one layered mark
+                    // per card or row.
+                    item.sessions = (0..index % 6)
+                        .map(|n| {
+                            let mut session = session(
+                                (index * 8 + n) as u128,
+                                [
+                                    Some(crate::agent::Provider::Claude),
+                                    Some(crate::agent::Provider::Codex),
+                                    None,
+                                ][n % 3],
+                                activity[(index + n) % activity.len()],
+                            );
+                            session.title =
+                                (n % 2 == 0).then(|| format!("Review change {index}.{n}"));
+                            session
+                        })
+                        .collect();
                     item
                 })
                 .collect();

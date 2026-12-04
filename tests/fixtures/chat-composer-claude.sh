@@ -492,7 +492,11 @@ plan_answered() {
 # "later" input waits for the turn's end.
 frames_file=$config/fixture-frames.jsonl
 frames_ended=0
+# The turn reads the frames it opened as it began, which the turn log's
+# "frames" line marks, so a scene may then replace the file for the next
+# conversation without this one reading those.
 frames_turn() {
+    log_turn frames
     open_tools=
     frames_ended=0
     frame_line=0
@@ -587,9 +591,9 @@ frames_turn() {
                 ;;
             *) printf '%s\n' "$frame" ;;
         esac
-    done < "$frames_file"
+    done
     open_tools=
-}
+} < "$frames_file"
 
 # Optional real command: every turn runs the first line of
 # fixture-run-command as a Bash call, in a child of this provider process as

@@ -129,7 +129,7 @@ def checkout(project, branch, at, detached=False, slug=None, message=None):
 def make_project(projects, name):
     project = projects / name
     if (project / ".git").exists():
-        return project, None
+        return project
     project.mkdir(parents=True)
     base_at = NOW - 120 * DAY
     git(project, "init", "--quiet", "--initial-branch=main")
@@ -140,12 +140,11 @@ def make_project(projects, name):
     if name in REMOTES:
         git(project, "remote", "add", "origin", f"https://github.com/{OWNER}/{name}")
         git(project, "update-ref", "refs/remotes/origin/main", git(project, "rev-parse", "HEAD"))
-    heads = {}
     for branch, age in RECENT[name]:
-        heads[branch] = checkout(project, branch, NOW - age)
+        checkout(project, branch, NOW - age)
     for index, branch in enumerate(STALE[name]):
-        heads[branch] = checkout(project, branch, NOW - (12 + 9 * index) * DAY)
-    return project, heads
+        checkout(project, branch, NOW - (12 + 9 * index) * DAY)
+    return project
 
 
 def pull(name, number, title, branch, head, updated, state="OPEN", draft=False, **extra):

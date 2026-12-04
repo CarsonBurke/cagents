@@ -457,7 +457,9 @@ the full time. Anything else makes the provider exit with
 status 2 and say so.
 
 While `home/.claude/fixture-turns.jsonl` exists, each turn appends a line when
-it starts and one when it ends (`started`, `succeeded` or `interrupted`). Each
+it starts and one when it ends (`started`, `succeeded` or `interrupted`), and a
+`frames` line once it has opened `fixture-frames.jsonl`, after which replacing
+that file no longer changes what the turn plays. Each
 line holds the time, the provider's process ID, the executables of the
 processes above it, the conversation, the turn number and the prompts it took.
 A check can tell from them which daemon ran a prompt, and when. The file must
