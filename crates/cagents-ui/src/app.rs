@@ -11326,7 +11326,7 @@ impl Cagents {
             self.terminal_scrollback_clear_accepted(card);
         }
         if let Some(reason) = clear.refusal {
-            self.report_scrollback_clear_refusal(&reason);
+            self.report_scrollback_clear_refusal(reason);
         }
         if let Some((instance, owner)) = worker.zip(proof.clone())
             && let Some(CardKind::Terminal(source)) = self.card_state(card).map(|s| &s.kind)

@@ -12,7 +12,7 @@ use cagents::terminal::{
     TerminalSize,
 };
 
-use super::{HostedTerminalHandle, ScrollbackClearUpdates};
+use super::{HostedTerminalHandle, ScrollbackClearUpdates, TerminalCommandRefusal};
 
 /// UI-side rendering and input surface backed by the daemon protocol.
 ///
@@ -171,7 +171,7 @@ impl TerminalSurface {
     pub fn scroll_to_row(&self, row: u64) -> Result<(), TerminalSendError> {
         self.handle.scroll_to_row(row)
     }
-    pub fn clear_scrollback(&self) -> Result<(), TerminalSendError> {
+    pub fn clear_scrollback(&self) -> Result<(), TerminalCommandRefusal> {
         self.handle.clear_scrollback()
     }
 

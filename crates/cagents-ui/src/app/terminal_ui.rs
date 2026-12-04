@@ -1,3 +1,5 @@
+use cagents_terminal_client::TerminalCommandRefusal;
+
 use super::*;
 
 /// The multiline paste question's answers.
@@ -578,16 +580,23 @@ mod tests {
 
     #[test]
     fn clear_scrollback_local_refusal_preserves_selection_and_find() {
-        use crate::terminal::TerminalSendError;
-
-        for error in [TerminalSendError::Full, TerminalSendError::Closed] {
+        for (refusal, notice) in [
+            (
+                TerminalCommandRefusal::Busy,
+                "Couldn't clear scrollback because the terminal is busy. Try again.",
+            ),
+            (
+                TerminalCommandRefusal::Stopped,
+                "Couldn't clear scrollback because the terminal has stopped.",
+            ),
+        ] {
             let mut app = super::super::tests::context_inspector_test_app(true);
             let card = app.workspace.focused().unwrap();
             let terminal = TerminalId::new();
             let (handle, keep_receiver) =
                 cagents_terminal_client::HostedTerminalHandle::blocked_commands_for_test(terminal);
             let mut keep_receiver = Some(keep_receiver);
-            if error == TerminalSendError::Closed {
+            if refusal == TerminalCommandRefusal::Stopped {
                 drop(keep_receiver.take());
             }
             app.cards.insert(card, CardRuntime::Terminal(handle.into()));
@@ -628,7 +637,6 @@ mod tests {
             assert_eq!(find.request, 7);
             assert_eq!(find.refresh_pending, Some(4));
             assert_eq!(find.matches, matches);
-            let notice = format!("Could not clear scrollback ({error}).");
             assert!(
                 app.notices
                     .entries
@@ -1017,7 +1025,7 @@ impl Cagents {
             Action::Clear(_) => {
                 self.terminal_context = None;
                 if let Err(error) = handle.clear_scrollback() {
-                    self.report_scrollback_clear_refusal(&error.to_string());
+                    self.report_scrollback_clear_refusal(error);
                 }
                 return Task::none();
             }
@@ -1083,18 +1091,26 @@ impl Cagents {
         focus
     }
 
-    pub(super) fn report_scrollback_clear_refusal(&mut self, reason: &str) {
-        self.report_notice(TransientNotice::error(format!(
-            "Could not clear scrollback ({reason})."
-        )));
+    pub(super) fn report_scrollback_clear_refusal(&mut self, refusal: TerminalCommandRefusal) {
+        let message = match refusal {
+            TerminalCommandRefusal::Busy => {
+                "Couldn't clear scrollback because the terminal is busy. Try again."
+            }
+            TerminalCommandRefusal::Stopped => {
+                "Couldn't clear scrollback because the terminal has stopped."
+            }
+        };
+        self.report_notice(TransientNotice::error(message));
     }
 
     pub(super) fn terminal_scrollback_clear_accepted(&mut self, card: CardId) {
         let Some(find) = self.terminal_find.get_mut(&card) else {
             return;
         };
-        // The admitted clear rebases history rows. Search behind it on the
-        // worker and let the regular refresh cover its new snapshot.
+        // The cleared snapshot can arrive before or after this admission reply.
+        // Snapshots carry no clear identity, so Find and the explicit selection
+        // reset can land on a different frame. Search behind the admitted clear
+        // and let the regular refresh cover its new snapshot.
         find.selection_reset = find.selection_reset.wrapping_add(1);
         find.invalidate_refresh();
         find.searched_content = None;

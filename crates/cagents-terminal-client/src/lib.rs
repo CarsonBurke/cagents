@@ -10,7 +10,7 @@ mod surface;
 #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
 #[doc(hidden)]
 pub use hosted::RetainedPresentationFixture;
-pub use hosted::{HostedTerminalHandle, ScrollbackClearUpdates};
+pub use hosted::{HostedTerminalHandle, ScrollbackClearUpdates, TerminalCommandRefusal};
 pub use projection::{SnapshotApplyError, apply_snapshot};
 #[cfg(feature = "ui")]
 pub use surface::TerminalSurface;

@@ -26,9 +26,9 @@ use cagents::terminal::{
     },
     ipc::{
         ClientEnvelope, ClientRequest, FrameCodec, FrameError, MAX_FRAME_BYTES, MAX_INPUT_BYTES,
-        PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, SUPPRESS_GRID_REPLAY,
-        ServerEnvelope, ServerMessage, ServerResponse, TerminalScroll, TerminalSnapshot,
-        TerminalSpawnOptions, TerminalVisibility, WireTerminalSize, write_frame,
+        PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, RetryAdvice,
+        SUPPRESS_GRID_REPLAY, ServerEnvelope, ServerMessage, ServerResponse, TerminalScroll,
+        TerminalSnapshot, TerminalSpawnOptions, TerminalVisibility, WireTerminalSize, write_frame,
     },
 };
 
@@ -156,20 +156,61 @@ struct RetainedFrame {
     expires: Instant,
 }
 
+/// A terminal command refused before it could take effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalCommandRefusal {
+    Busy,
+    Stopped,
+}
+
+impl TerminalCommandRefusal {
+    fn from_protocol_error(error: &ProtocolError) -> Option<Self> {
+        let class = error.failure_class();
+        match (class.reason, class.retry_advice()) {
+            (ProtocolErrorCode::QueueFull, RetryAdvice::Retry) => Some(Self::Busy),
+            // Completion can race admission. Keep the attachment to receive
+            // the actual Completed event and retained history.
+            (ProtocolErrorCode::TerminalInputWorkerClosed, RetryAdvice::Retry)
+            | (ProtocolErrorCode::TerminalOutputCompleted, RetryAdvice::None) => {
+                Some(Self::Stopped)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl From<TerminalCommandRefusal> for TerminalSendError {
+    fn from(refusal: TerminalCommandRefusal) -> Self {
+        match refusal {
+            TerminalCommandRefusal::Busy => Self::Full,
+            TerminalCommandRefusal::Stopped => Self::Closed,
+        }
+    }
+}
+
+impl std::fmt::Display for TerminalCommandRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        TerminalSendError::from(*self).fmt(f)
+    }
+}
+
+impl std::error::Error for TerminalCommandRefusal {}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputRejectionReason {
-    QueueFull,
-    WorkerClosed,
+    Refused(TerminalCommandRefusal),
     Coalesced,
 }
 
 impl InputRejectionReason {
     fn message(self) -> &'static str {
         match self {
-            Self::QueueFull => {
+            Self::Refused(TerminalCommandRefusal::Busy) => {
                 "The terminal input queue is full; input was not accepted. Retry when output drains."
             }
-            Self::WorkerClosed => "The terminal is not accepting input; this input was not sent.",
+            Self::Refused(TerminalCommandRefusal::Stopped) => {
+                "The terminal is not accepting input; this input was not sent."
+            }
             Self::Coalesced => "Terminal input was refused before it was sent.",
         }
     }
@@ -181,7 +222,7 @@ impl InputRejectionReason {
 #[derive(Default)]
 pub struct ScrollbackClearUpdates {
     pub accepted: bool,
-    pub refusal: Option<String>,
+    pub refusal: Option<TerminalCommandRefusal>,
 }
 
 struct HostedPublishedState {
@@ -465,7 +506,7 @@ impl HostedPublishedState {
         }
     }
 
-    fn publish_scrollback_clear(&self, result: Result<(), String>) {
+    fn publish_scrollback_clear(&self, result: Result<(), TerminalCommandRefusal>) {
         {
             let mut updates = self
                 .scrollback_clear
@@ -473,7 +514,7 @@ impl HostedPublishedState {
                 .unwrap_or_else(|p| p.into_inner());
             match result {
                 Ok(()) => updates.accepted = true,
-                Err(message) => updates.refusal = Some(message),
+                Err(refusal) => updates.refusal = Some(refusal),
             }
         }
         self.request_semantic_wake();
@@ -1355,8 +1396,8 @@ impl HostedTerminalHandle {
             case_sensitive,
         })
     }
-    pub fn clear_scrollback(&self) -> Result<(), TerminalSendError> {
-        self.try_command(ClientCommand::ClearScrollback)
+    pub fn clear_scrollback(&self) -> Result<(), TerminalCommandRefusal> {
+        self.admit_command(ClientCommand::ClearScrollback)
     }
     pub fn copy_selection(
         &self,
@@ -1458,15 +1499,19 @@ impl HostedTerminalHandle {
     }
 
     fn try_command(&self, command: ClientCommand) -> Result<(), TerminalSendError> {
+        self.admit_command(command).map_err(Into::into)
+    }
+
+    fn admit_command(&self, command: ClientCommand) -> Result<(), TerminalCommandRefusal> {
         if self.inner.stop.is_requested() {
-            return Err(TerminalSendError::Closed);
+            return Err(TerminalCommandRefusal::Stopped);
         }
         self.inner
             .commands
             .try_send(command)
             .map_err(|error| match error {
-                TrySendError::Full(_) => TerminalSendError::Full,
-                TrySendError::Disconnected(_) => TerminalSendError::Closed,
+                TrySendError::Full(_) => TerminalCommandRefusal::Busy,
+                TrySendError::Disconnected(_) => TerminalCommandRefusal::Stopped,
             })
     }
 }
@@ -2674,48 +2719,25 @@ fn serve_connection(
                     tracing::debug!(target: "cagents::terminal::hosted",%terminal_id, message = %error.message, "terminal conversation read was refused");
                     continue;
                 }
-                if let Some(PendingRequest::Input(operation)) = &request {
-                    let class = error.failure_class();
-                    let refusal = match class.reason {
-                        ProtocolErrorCode::QueueFull
-                            if class.retry_advice()
-                                == cagents::terminal_ipc::RetryAdvice::Retry =>
-                        {
-                            Some(InputRejectionReason::QueueFull)
-                        }
-                        // Completion can race its response; keep the
-                        // attachment to receive the actual Completed event.
-                        ProtocolErrorCode::TerminalInputWorkerClosed
-                            if class.retry_advice()
-                                == cagents::terminal_ipc::RetryAdvice::Retry =>
-                        {
-                            Some(InputRejectionReason::WorkerClosed)
-                        }
-                        ProtocolErrorCode::TerminalOutputCompleted
-                            if class.retry_advice() == cagents::terminal_ipc::RetryAdvice::None =>
-                        {
-                            Some(InputRejectionReason::WorkerClosed)
-                        }
-                        _ => None,
-                    };
-                    if let Some(reason) = refusal {
-                        // Version, proof and exact request correlation have
-                        // passed. Never replay this refused command.
-                        published.reject_input(events, operation, reason);
+                // Version, proof and request correlation establish that
+                // these individual refusals leave the attachment intact.
+                match (
+                    &request,
+                    TerminalCommandRefusal::from_protocol_error(&error),
+                ) {
+                    (Some(PendingRequest::Input(operation)), Some(refusal)) => {
+                        published.reject_input(
+                            events,
+                            operation,
+                            InputRejectionReason::Refused(refusal),
+                        );
                         continue;
                     }
-                }
-                if matches!(request, Some(PendingRequest::ClearScrollback(_)))
-                    && error.retryable
-                    && matches!(
-                        error.code,
-                        ProtocolErrorCode::QueueFull | ProtocolErrorCode::TerminalInputWorkerClosed
-                    )
-                {
-                    // The attached history handle refused this command before
-                    // applying it. Leave this connection and its history live.
-                    published.publish_scrollback_clear(Err(error.message));
-                    continue;
+                    (Some(PendingRequest::ClearScrollback(_)), Some(refusal)) => {
+                        published.publish_scrollback_clear(Err(refusal));
+                        continue;
+                    }
+                    _ => {}
                 }
                 let mut attachment_failed = false;
                 let operation = match request {
