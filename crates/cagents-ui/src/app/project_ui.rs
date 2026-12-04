@@ -16,6 +16,8 @@ use std::{
     collections::{BTreeSet, hash_map::Entry},
 };
 
+const AVATAR_RETRY_DELAY: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone)]
 struct AutomaticAttempt {
     project: ProjectId,
@@ -131,8 +133,21 @@ struct OwnerAvatar {
 
 #[derive(Debug)]
 enum AvatarLoad {
-    Loading(uuid::Uuid),
-    Loaded(Option<iced::advanced::image::Handle>),
+    Loading(AvatarRequest),
+    Loaded(iced::advanced::image::Handle),
+    Failed { retry_at: Instant },
+}
+
+#[derive(Debug)]
+struct AvatarRequest {
+    id: uuid::Uuid,
+    cancellation: CancellationToken,
+}
+
+impl Drop for AvatarRequest {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
 }
 
 /// A confirmed deletion. It runs behind the worktree's row, not a dialog.
@@ -178,9 +193,15 @@ impl State {
         let owner = match (availability, availability.repository_key(), resolved) {
             (GitHubAvailability::NotAssociated, _, _) => None,
             (_, Some(key), _) => OwnerKey::from_repository(key),
-            // A failed refresh can still confirm that the old owner's avatar is stale.
+            // An authenticated resolution can succeed even when listing fails.
             (_, None, Some(resolved)) => {
-                OwnerKey::from_repository(&resolved.key).filter(|owner| previous == Some(owner))
+                let can_load = resolved.authenticated
+                    && matches!(
+                        availability,
+                        GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }
+                    );
+                OwnerKey::from_repository(&resolved.key)
+                    .filter(|owner| can_load || previous == Some(owner))
             }
             (_, None, None) => previous.cloned(),
         };
@@ -195,29 +216,38 @@ impl State {
         if changed {
             self.avatar_projects.insert(project, owner.clone());
         }
-        let request = match self.avatar_owners.entry(owner.clone()) {
-            Entry::Occupied(mut entry) => {
-                let avatar = entry.get_mut();
-                avatar.projects += usize::from(changed);
-                row.avatar = match &avatar.load {
-                    AvatarLoad::Loading(_) => None,
-                    AvatarLoad::Loaded(image) => image.clone(),
-                };
-                return Task::none();
-            }
-            Entry::Vacant(entry) => {
-                let request = uuid::Uuid::new_v4();
-                entry.insert(OwnerAvatar {
-                    projects: 1,
-                    load: AvatarLoad::Loading(request),
-                });
-                request
-            }
-        };
         row.avatar = None;
+        let projects = if let Some(avatar) = self.avatar_owners.get_mut(&owner) {
+            avatar.projects += usize::from(changed);
+            match &avatar.load {
+                AvatarLoad::Loaded(image) => {
+                    row.avatar = Some(image.clone());
+                    return Task::none();
+                }
+                AvatarLoad::Failed { retry_at }
+                    if matches!(availability, GitHubAvailability::Ready { .. })
+                        && *retry_at <= Instant::now() => {}
+                _ => return Task::none(),
+            }
+            avatar.projects
+        } else {
+            1
+        };
+        let request = uuid::Uuid::new_v4();
+        let cancellation = CancellationToken::new();
+        self.avatar_owners.insert(
+            owner.clone(),
+            OwnerAvatar {
+                projects,
+                load: AvatarLoad::Loading(AvatarRequest {
+                    id: request,
+                    cancellation: cancellation.clone(),
+                }),
+            },
+        );
         cosmic::task::future(async move {
             let key = owner.clone();
-            let image = tokio::task::spawn_blocking(move || avatar::load(&key))
+            let image = tokio::task::spawn_blocking(move || avatar::load(&key, &cancellation))
                 .await
                 .ok()
                 .flatten();
@@ -1515,15 +1545,21 @@ impl Cagents {
                     return Task::none();
                 };
                 // The same owner may have been reopened while this load ran.
-                if !matches!(avatar.load, AvatarLoad::Loading(active) if active == request) {
+                if !matches!(&avatar.load, AvatarLoad::Loading(active) if active.id == request) {
                     return Task::none();
                 }
-                for project in &mut self.sidebar_model.projects {
-                    if self.project_ui.avatar_projects.get(&project.id) == Some(&owner) {
-                        project.avatar.clone_from(&image);
+                avatar.load = if let Some(image) = image {
+                    for project in &mut self.sidebar_model.projects {
+                        if self.project_ui.avatar_projects.get(&project.id) == Some(&owner) {
+                            project.avatar = Some(image.clone());
+                        }
                     }
-                }
-                avatar.load = AvatarLoad::Loaded(image);
+                    AvatarLoad::Loaded(image)
+                } else {
+                    AvatarLoad::Failed {
+                        retry_at: Instant::now() + AVATAR_RETRY_DELAY,
+                    }
+                };
             }
             Action::Command {
                 project_id,
@@ -3676,11 +3712,29 @@ pub(in crate::app) mod tests {
         assert!(app.sidebar_model.project(project).is_none());
     }
 
-    fn avatar_request(app: &Cagents, owner: &OwnerKey) -> uuid::Uuid {
-        let AvatarLoad::Loading(request) = app.project_ui.avatar_owners[owner].load else {
+    fn avatar_request<'a>(app: &'a Cagents, owner: &OwnerKey) -> &'a AvatarRequest {
+        let AvatarLoad::Loading(request) = &app.project_ui.avatar_owners[owner].load else {
             panic!("expected an in-flight avatar request");
         };
         request
+    }
+
+    fn refresh_avatar_project(
+        app: &mut Cagents,
+        project: ProjectId,
+        availability: GitHubAvailability,
+        binding: Option<review_request_ui::RepositoryBinding>,
+    ) {
+        app.repository_generations.insert(project, 1);
+        drop(app.update_git(git_ui::Action::Remote {
+            project,
+            generation: 1,
+            result: Ok(git_ui::RemoteRead {
+                availability,
+                archived: Default::default(),
+                binding: binding.map(Box::new),
+            }),
+        }));
     }
 
     #[test]
@@ -3691,11 +3745,14 @@ pub(in crate::app) mod tests {
             let second = add_avatar_project(&mut app, "second");
             assert_eq!(load_avatar(&mut app, first), 1);
             let owner = app.project_ui.avatar_projects[&first].clone();
-            let request = avatar_request(&app, &owner);
+            let pending = avatar_request(&app, &owner);
+            let request = pending.id;
+            let cancellation = pending.cancellation.clone();
             assert_eq!(load_avatar(&mut app, second), 0);
             assert_eq!(load_avatar(&mut app, second), 0);
 
             close_avatar_project(&mut app, first);
+            assert!(!cancellation.is_cancelled());
             let image = iced::advanced::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
             drop(app.handle_project_action(Action::AvatarLoaded {
                 owner: owner.clone(),
@@ -3712,8 +3769,11 @@ pub(in crate::app) mod tests {
 
             let pending = add_avatar_project(&mut app, "pending");
             assert_eq!(load_avatar(&mut app, pending), 1);
-            let abandoned = avatar_request(&app, &owner);
+            let request = avatar_request(&app, &owner);
+            let abandoned = request.id;
+            let cancellation = request.cancellation.clone();
             close_avatar_project(&mut app, pending);
+            assert!(cancellation.is_cancelled());
             drop(app.handle_project_action(Action::AvatarLoaded {
                 owner: owner.clone(),
                 request: abandoned,
@@ -3723,17 +3783,17 @@ pub(in crate::app) mod tests {
 
             let closing = add_avatar_project(&mut app, "pending");
             assert_eq!(load_avatar(&mut app, closing), 1);
-            let abandoned = avatar_request(&app, &owner);
+            let abandoned = avatar_request(&app, &owner).id;
             close_avatar_project(&mut app, closing);
             let reopened = add_avatar_project(&mut app, "pending");
             assert_eq!(load_avatar(&mut app, reopened), 1);
-            let active = avatar_request(&app, &owner);
+            let active = avatar_request(&app, &owner).id;
             drop(app.handle_project_action(Action::AvatarLoaded {
                 owner: owner.clone(),
                 request: abandoned,
                 image: Some(image),
             }));
-            assert_eq!(avatar_request(&app, &owner), active);
+            assert_eq!(avatar_request(&app, &owner).id, active);
             assert!(
                 app.sidebar_model
                     .project(reopened)
@@ -3755,33 +3815,86 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
+    fn avatar_failure_retries_once_per_owner_after_backoff_on_ready_refresh() {
+        removal_callback_test(|| {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let first = add_avatar_project(&mut app, "first");
+            let second = add_avatar_project(&mut app, "second");
+            assert_eq!(load_avatar(&mut app, first), 1);
+            assert_eq!(load_avatar(&mut app, second), 0);
+            let owner = app.project_ui.avatar_projects[&first].clone();
+            let failed = avatar_request(&app, &owner).id;
+            let before_failure = Instant::now();
+            drop(app.handle_project_action(Action::AvatarLoaded {
+                owner: owner.clone(),
+                request: failed,
+                image: None,
+            }));
+            let ready = avatar_availability("octocat", "first");
+            refresh_avatar_project(&mut app, first, ready.clone(), None);
+            let AvatarLoad::Failed { retry_at } =
+                &mut app.project_ui.avatar_owners.get_mut(&owner).unwrap().load
+            else {
+                panic!("refresh retried during backoff");
+            };
+            assert!(*retry_at >= before_failure + AVATAR_RETRY_DELAY);
+            *retry_at = before_failure;
+            refresh_avatar_project(
+                &mut app,
+                first,
+                GitHubAvailability::Failed {
+                    detail: "offline".into(),
+                },
+                None,
+            );
+            assert!(matches!(
+                app.project_ui.avatar_owners[&owner].load,
+                AvatarLoad::Failed { .. }
+            ));
+            refresh_avatar_project(&mut app, first, ready, None);
+            let retry = avatar_request(&app, &owner).id;
+            assert_ne!(retry, failed);
+            refresh_avatar_project(
+                &mut app,
+                second,
+                avatar_availability("octocat", "second"),
+                None,
+            );
+            assert_eq!(avatar_request(&app, &owner).id, retry);
+            assert_eq!(app.project_ui.avatar_owners[&owner].projects, 2);
+
+            let image = iced::advanced::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+            drop(app.handle_project_action(Action::AvatarLoaded {
+                owner,
+                request: retry,
+                image: Some(image.clone()),
+            }));
+            for project in [first, second] {
+                assert_eq!(
+                    app.sidebar_model.project(project).unwrap().avatar,
+                    Some(image.clone())
+                );
+            }
+        });
+    }
+
+    #[test]
     fn avatar_binding_follows_confirmed_owner_changes_on_github_refresh() {
         removal_callback_test(|| {
             let mut app = super::super::tests::context_inspector_test_app(false);
             let project = add_avatar_project(&mut app, "repo");
             assert_eq!(load_avatar(&mut app, project), 1);
             let old_owner = app.project_ui.avatar_projects[&project].clone();
-            let request = avatar_request(&app, &old_owner);
+            let request = avatar_request(&app, &old_owner).id;
             let image = iced::advanced::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
             drop(app.handle_project_action(Action::AvatarLoaded {
                 owner: old_owner.clone(),
                 request,
                 image: Some(image.clone()),
             }));
-            app.repository_generations.insert(project, 1);
-            let refresh = |app: &mut Cagents, availability, binding| {
-                drop(app.update_git(git_ui::Action::Remote {
-                    project,
-                    generation: 1,
-                    result: Ok(git_ui::RemoteRead {
-                        availability,
-                        archived: Default::default(),
-                        binding,
-                    }),
-                }));
-            };
-            refresh(
+            refresh_avatar_project(
                 &mut app,
+                project,
                 GitHubAvailability::Failed {
                     detail: "offline".into(),
                 },
@@ -3798,29 +3911,91 @@ pub(in crate::app) mod tests {
                 key: ready.repository_key().unwrap().clone(),
                 authenticated: true,
             });
-            refresh(
+            refresh_avatar_project(
                 &mut app,
+                project,
                 GitHubAvailability::Failed {
                     detail: "listing failed".into(),
                 },
-                Some(Box::new(binding)),
+                Some(binding.clone()),
             );
-            assert!(app.project_ui.avatar_owners.is_empty());
+            assert!(!app.project_ui.avatar_owners.contains_key(&old_owner));
             assert!(app.sidebar_model.project(project).unwrap().avatar.is_none());
 
-            refresh(&mut app, ready, None);
             let new_owner = app.project_ui.avatar_projects[&project].clone();
             assert_ne!(old_owner, new_owner);
             let request = avatar_request(&app, &new_owner);
+            let (id, cancellation) = (request.id, request.cancellation.clone());
 
-            refresh(&mut app, GitHubAvailability::NotAssociated, None);
+            refresh_avatar_project(&mut app, project, GitHubAvailability::NotAssociated, None);
+            assert!(cancellation.is_cancelled());
             drop(app.handle_project_action(Action::AvatarLoaded {
                 owner: new_owner,
-                request,
+                request: id,
                 image: None,
             }));
             assert!(app.project_ui.avatar_projects.is_empty());
             assert!(app.project_ui.avatar_owners.is_empty());
+
+            for (authenticated, availability) in [
+                (true, GitHubAvailability::Unauthenticated),
+                (
+                    false,
+                    GitHubAvailability::Failed {
+                        detail: "auth check failed".into(),
+                    },
+                ),
+            ] {
+                let mut binding = binding.clone();
+                binding.resolved.as_mut().unwrap().authenticated = authenticated;
+                refresh_avatar_project(&mut app, project, availability, Some(binding));
+                assert!(app.project_ui.avatar_projects.is_empty());
+                assert!(app.project_ui.avatar_owners.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn repository_loaded_preserves_the_owner_avatar_and_project_count_on_reload() {
+        removal_callback_test(|| {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let directory = tempfile::tempdir().unwrap();
+            let project = ProjectId::new();
+            let mut loaded = load_project(
+                directory.path(),
+                Some(project),
+                CancellationToken::new(),
+                |_| Some(ProjectKind::Folder),
+            )
+            .unwrap();
+            loaded.github = avatar_availability("octocat", "repo");
+            let load = |app: &mut Cagents, generation| {
+                app.repository_generations.insert(project, generation);
+                drop(app.update(Message::RepositoryLoaded {
+                    open_cards: false,
+                    project_id: project,
+                    generation,
+                    result: Ok(Box::new(loaded.clone())),
+                }));
+            };
+            load(&mut app, 1);
+            let owner = app.project_ui.avatar_projects[&project].clone();
+            let request = avatar_request(&app, &owner).id;
+            let image = iced::advanced::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+            drop(app.handle_project_action(Action::AvatarLoaded {
+                owner: owner.clone(),
+                request,
+                image: Some(image.clone()),
+            }));
+
+            load(&mut app, 2);
+            assert_eq!(
+                app.sidebar_model.project(project).unwrap().avatar,
+                Some(image)
+            );
+            assert_eq!(app.project_ui.avatar_owners[&owner].projects, 1);
+            close_avatar_project(&mut app, project);
+            assert!(!app.project_ui.avatar_owners.contains_key(&owner));
         });
     }
 
