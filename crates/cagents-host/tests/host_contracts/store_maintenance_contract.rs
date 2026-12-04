@@ -329,7 +329,7 @@ fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
 }
 
 #[test]
-fn delivery_ledger_fallback_does_not_block_managed_workspace_readiness() {
+fn delivery_ledger_unavailability_does_not_block_managed_workspace_readiness() {
     if !user_fixture::enter() {
         return;
     }
@@ -345,8 +345,8 @@ fn delivery_ledger_fallback_does_not_block_managed_workspace_readiness() {
         .unwrap()
         .data_dir()
         .join("chat-deliveries.sqlite3");
-    // Force the delivery ledger to use its independent in-memory fallback.
-    // The workspace registry and its writers can still open normally.
+    // Stop the delivery ledger from opening. The workspace registry and
+    // its writers can still open normally.
     fs::rename(&ledger, ledger.with_extension("original")).unwrap();
     fs::create_dir(&ledger).unwrap();
     let guard = UiUpdateGuard::acquire().unwrap();

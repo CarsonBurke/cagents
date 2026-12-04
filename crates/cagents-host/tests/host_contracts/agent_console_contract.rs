@@ -898,11 +898,14 @@ fn antigravity_reopens_after_crash(linked: bool) {
     target_os = "macos",
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
-fn chat_delivery_survives_daemon_restart() {
+fn chat_delivery_waits_for_its_ledger_after_daemon_restart() {
     if retained_fixture::run_isolated() {
         return;
     }
-    use cagents::chat::{Command, ItemContent, NativeContinuity, PromptMode};
+    use cagents::chat::{
+        Command, ItemContent, NativeContinuity, PromptMode,
+        failure::delivery::DELIVERY_HISTORY_UNAVAILABLE,
+    };
 
     let mut fixture = Fixture::with_claude();
     let project = fixture.root.path().join("project");
@@ -948,18 +951,15 @@ fn chat_delivery_survives_daemon_restart() {
     let (mut wire, original) = attach();
     let chat_id = original.id;
     let deliver = |wire: &mut ChatWire, delivery, text: &str| {
-        assert!(matches!(
-            wire.request(ClientRequest::ChatDeliver {
-                chat_id,
-                command: Command::Prompt {
-                    text: text.into(),
-                    attachments: Vec::new(),
-                    mode: PromptMode::Send,
-                },
-                delivery,
-            }),
-            ServerResponse::Accepted
-        ));
+        wire.try_request(ClientRequest::ChatDeliver {
+            chat_id,
+            command: Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+            delivery,
+        })
     };
     let wait_for_answer = |wire: &mut ChatWire, marker: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -989,9 +989,20 @@ fn chat_delivery_survives_daemon_restart() {
         }
     };
 
-    let key = uuid::Uuid::new_v4();
-    deliver(&mut wire, key, "Send this once");
-    fixture.restart_daemon();
+    let first = uuid::Uuid::new_v4();
+    let next = uuid::Uuid::new_v4();
+    let first_text = "Send this once QUEUE_ORDER_1";
+    let next_text = "Send the next message QUEUE_ORDER_2";
+    assert!(matches!(
+        deliver(&mut wire, first, first_text).unwrap(),
+        ServerResponse::Accepted
+    ));
+    fixture.kill_daemon();
+    let lock_path = fixture.data_directory().join("chat-deliveries.lock");
+    assert!(lock_path.is_file(), "the first daemon opened the ledger");
+    let ledger_lock =
+        cagents::instance::owned_lock(&lock_path, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+    fixture.start_daemon();
     drop(wire);
     let (mut wire, restored) = attach();
     assert_ne!(original.proof, restored.proof);
@@ -999,15 +1010,34 @@ fn chat_delivery_survives_daemon_restart() {
     assert!(original.launch.session_id.is_some());
     assert_eq!(original.launch.session_id, restored.launch.session_id);
     wait_for_answer(&mut wire, "CONSOLE_RESULT_2");
-    deliver(&mut wire, key, "Send this once");
+    for (key, text) in [(first, first_text), (next, next_text)] {
+        let error = deliver(&mut wire, key, text).unwrap_err();
+        assert_eq!(error.message, DELIVERY_HISTORY_UNAVAILABLE);
+        assert!(error.retryable);
+    }
+    let order = fixture.root.path().join("order");
+    assert_eq!(fs::read_to_string(&order).unwrap(), "1\n");
+    drop(ledger_lock);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match deliver(&mut wire, first, first_text) {
+            Ok(ServerResponse::Accepted) => break,
+            Err(error) if error.message == DELIVERY_HISTORY_UNAVAILABLE && error.retryable => {
+                assert!(Instant::now() < deadline, "the ledger never reopened");
+                thread::sleep(Duration::from_millis(50));
+            }
+            outcome => panic!("unexpected delivery outcome: {outcome:?}"),
+        }
+    }
     // The next prompt and result establish that the retained provider is
     // responsive and has already had a chance to consume any duplicate.
-    deliver(&mut wire, uuid::Uuid::new_v4(), "Send the next message");
+    assert!(matches!(
+        deliver(&mut wire, next, next_text).unwrap(),
+        ServerResponse::Accepted
+    ));
     wait_for_answer(&mut wire, "CONSOLE_RESULT_3");
-    assert_eq!(
-        fs::read_to_string(fixture.root.path().join("prompts")).unwrap(),
-        "prompt\nprompt\nprompt\n"
-    );
+    assert_eq!(fs::read_to_string(&order).unwrap(), "1\n2\n");
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("spawns")).unwrap(),
         "spawn\n"

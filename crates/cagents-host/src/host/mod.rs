@@ -977,39 +977,39 @@ fn save_agent_pane_identities(host: &SharedHost) {
     }
 }
 
-fn open_chat_deliveries(
-    require_durable_workspace: bool,
-) -> io::Result<(Option<Arc<crate::chat::runtime::Deliveries>>, bool)> {
+fn open_chat_deliveries(host: &SharedHost, require_durable_workspace: bool) -> io::Result<bool> {
     use crate::chat::runtime::Deliveries;
 
-    match Deliveries::open() {
-        Ok(deliveries) => return Ok((Some(Arc::new(deliveries)), true)),
+    // Publish the ledger only after it has opened and recovered old reservations.
+    fn open_and_install(host: &SharedHost) -> Result<(), String> {
+        let deliveries = Deliveries::open()?;
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chat_deliveries = Some(Arc::new(deliveries));
+        Ok(())
+    }
+
+    match open_and_install(host) {
+        Ok(()) => return Ok(true),
         Err(error) if require_durable_workspace => {
             return Err(io::Error::other(format!(
                 "Cannot reopen the message delivery ledger: {error}"
             )));
         }
         Err(error) => {
-            tracing::warn!(%error, "cannot open the message delivery ledger; using memory")
+            tracing::warn!(%error, "cannot open the message delivery ledger; keyed sends are paused")
         }
     }
-    let deliveries = match Deliveries::in_memory() {
-        Ok(deliveries) => Arc::new(deliveries),
-        Err(error) => {
-            tracing::error!(%error, "cannot open an in-memory message delivery ledger");
-            return Ok((None, false));
-        }
-    };
-    let fallback = Arc::downgrade(&deliveries);
+    let host = Arc::downgrade(host);
     let interval = std::time::Duration::from_secs(1);
     let mut backoff = service::Backoff::new(interval);
     let mut wait = backoff.fail();
     if let Err(error) = service::spawn("cagents-chat-deliveries", interval, move || {
         thread::sleep(wait);
-        let Some(deliveries) = fallback.upgrade() else {
+        let Some(host) = host.upgrade() else {
             return service::Next::Stop;
         };
-        match deliveries.restore_persistence() {
+        match open_and_install(&host) {
             Ok(()) => {
                 tracing::info!("the persistent message delivery ledger is available again");
                 service::Next::Stop
@@ -1017,14 +1017,14 @@ fn open_chat_deliveries(
             Err(error) => {
                 wait = backoff.fail();
                 tracing::warn!(%error, retry_seconds = wait.as_secs(),
-                               "the message delivery ledger is still unavailable; using memory");
+                               "the message delivery ledger is still unavailable; keyed sends are paused");
                 service::Next::Continue
             }
         }
     }) {
         tracing::error!(%error, "cannot schedule reopening the message delivery ledger");
     }
-    Ok((Some(deliveries), false))
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -1193,13 +1193,12 @@ fn initialize_serving_host(
     }
     let codex_listeners = chat::CodexListenerRoots::in_runtime_directory(&paths.directory);
     let native_chat_capacity = crate::native_chat_capacity::load()? as usize;
-    let (chat_deliveries, durable_deliveries) = open_chat_deliveries(require_durable_workspace)?;
+    let durable_deliveries = open_chat_deliveries(host, require_durable_workspace)?;
     let prompt_cache = Arc::new(agent_execution::prompt_cache::Calibration::installation());
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         state.codex_listeners = codex_listeners;
         state.native_chat_capacity = native_chat_capacity;
-        state.chat_deliveries = chat_deliveries;
         state.prompt_cache = prompt_cache;
         state.enable_holder_recovery();
         state.recovery_socket = Some(paths.socket.clone());

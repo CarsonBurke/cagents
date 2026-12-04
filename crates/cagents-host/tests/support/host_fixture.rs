@@ -163,6 +163,23 @@ impl PrivateHostFixture {
                 .is_some_and(|version| !version.is_empty())
     }
 
+    pub(super) fn data_directory(&self) -> std::path::PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            self.root
+                .path()
+                .join("data")
+                .join(cagents::instance::STORAGE_NAME)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.root
+                .path()
+                .join("home/Library/Application Support")
+                .join(format!("dev.cagents.{}", cagents::instance::STORAGE_NAME))
+        }
+    }
+
     pub(super) fn socket_path(&self) -> std::path::PathBuf {
         self.root
             .path()
