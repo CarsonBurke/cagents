@@ -902,6 +902,9 @@ impl Seal {
     }
 }
 
+#[cfg(feature = "host")]
+type OpenedItems = Vec<(usize, crate::chat::ItemContent)>;
+
 /// Classifies provider text by legacy MAC or evidence in the current scope.
 #[cfg(feature = "host")]
 pub struct Recognizer {
@@ -1018,52 +1021,72 @@ impl Recognizer {
     /// A recognized delivery from a borrowed transcript item.
     pub fn recognized(&self, item: &crate::chat::Item) -> Option<crate::chat::Item> {
         let content = self.recognized_content(item)?;
-        Some(crate::chat::Item {
-            id: item.id.clone(),
-            role: item.role,
-            content,
-            started_at: item.started_at,
-            at: item.at,
-        })
+        Some(with_content(item, content))
     }
 
     fn recognized_content(&self, item: &crate::chat::Item) -> Option<crate::chat::ItemContent> {
         self.open_all(frame_text(item)?).map(delivery)
     }
 
-    /// Verify the recorded prompts on a history page against one receipt
-    /// snapshot. Hash and open the text outside the read transaction.
-    pub fn recognize_history(&self, items: &mut [crate::chat::Item]) {
+    /// Verify a batch of prompts against one receipt snapshot. Return the
+    /// IDs to revisit if the database was too busy to verify their receipts.
+    pub fn recognize_history<'a>(
+        &self,
+        items: impl IntoIterator<Item = &'a mut crate::chat::Item>,
+    ) -> Vec<String> {
+        let mut candidates: Vec<_> = items
+            .into_iter()
+            .filter(|item| frame_text(item).is_some())
+            .collect();
+        let (opened, retry) = self.classify(candidates.iter().map(|item| &**item).enumerate());
+        let retry = retry.into_iter().map(|item| item.id.clone()).collect();
+        for (index, content) in opened {
+            candidates[index].content = content;
+        }
+        retry
+    }
+
+    fn classify<'a>(
+        &self,
+        items: impl Iterator<Item = (usize, &'a crate::chat::Item)>,
+    ) -> (
+        Vec<(usize, crate::chat::ItemContent)>,
+        Vec<&'a crate::chat::Item>,
+    ) {
+        let mut opened = Vec::new();
         let mut recorded = Vec::new();
-        for item in items {
+        for (index, item) in items {
             let Some(text) = frame_text(item) else {
                 continue;
             };
             if looks_like_recorded(text) {
                 if self.deliveries.is_some() {
-                    recorded.push((digest(text.strip_suffix('\n').unwrap_or(text)), item));
+                    let text = text.strip_suffix('\n').unwrap_or(text);
+                    recorded.push((index, item, text, digest(text)));
                 }
-            } else if let Some(opened) = open_all(text, self) {
-                item.content = delivery(opened);
+            } else if let Some(frames) = open_all(text, self) {
+                opened.push((index, delivery(frames)));
             }
         }
         let Some(receipts) = self.deliveries.as_ref().filter(|_| !recorded.is_empty()) else {
-            return;
+            return (opened, Vec::new());
         };
-        let Some(lengths) = receipts.batch_lengths(
-            &Seal::new(self.key),
-            recorded.iter().map(|(digest, _)| digest),
-        ) else {
-            return;
-        };
-        for ((_, item), lengths) in recorded.into_iter().zip(lengths) {
-            if let Some(lengths) = lengths
-                && let Some(text) = frame_text(item)
-                && let Some(opened) =
-                    open_recorded(text.strip_suffix('\n').unwrap_or(text), &lengths)
-            {
-                item.content = delivery(opened);
+        match receipts.batch_lengths(&Seal::new(self.key), recorded.iter().map(|entry| &entry.3)) {
+            Ok(lengths) => {
+                for ((index, _, text, _), lengths) in recorded.into_iter().zip(lengths) {
+                    if let Some(lengths) = lengths
+                        && let Some(frames) = open_recorded(text, &lengths)
+                    {
+                        opened.push((index, delivery(frames)));
+                    }
+                }
+                (opened, Vec::new())
             }
+            Err(error) if delivered_frames::is_contention(&error) => (
+                opened,
+                recorded.into_iter().map(|(_, item, _, _)| item).collect(),
+            ),
+            Err(_) => (opened, Vec::new()),
         }
     }
 
@@ -1071,14 +1094,14 @@ impl Recognizer {
     /// opens. An opened message keeps no copy source, as one a current
     /// helper opens has none: its source would copy the frame back.
     pub fn recognize_snapshot(&self, snapshot: &mut crate::chat::Snapshot) {
-        for (index, item) in snapshot.items.iter_mut().enumerate() {
-            if let Some(opened) = self.recognized(item) {
-                *item = std::sync::Arc::new(opened);
-                if let Some(source) = snapshot.text_copy_sources.conversation.get_mut(index) {
-                    *source = None;
-                }
-            }
-        }
+        let (opened, _) = self.classify(
+            snapshot
+                .items
+                .iter()
+                .map(std::sync::Arc::as_ref)
+                .enumerate(),
+        );
+        replace_snapshot_items(snapshot, opened);
     }
 
     /// As [`Self::recognize_snapshot`], for a transcript read or its update
@@ -1088,7 +1111,32 @@ impl Recognizer {
         &self,
         response: crate::terminal_ipc::PreparedResponse,
     ) -> crate::terminal_ipc::PreparedResponse {
-        recognize_presented(response, OPENING.as_bytes(), |item| self.recognized(item))
+        recognize_presented(response, OPENING.as_bytes(), |items| self.classify(items).0)
+    }
+}
+
+#[cfg(feature = "host")]
+fn with_content(item: &crate::chat::Item, content: crate::chat::ItemContent) -> crate::chat::Item {
+    crate::chat::Item {
+        id: item.id.clone(),
+        role: item.role,
+        content,
+        started_at: item.started_at,
+        at: item.at,
+    }
+}
+
+#[cfg(feature = "host")]
+fn replace_snapshot_items(
+    snapshot: &mut crate::chat::Snapshot,
+    opened: impl IntoIterator<Item = (usize, crate::chat::ItemContent)>,
+) {
+    for (index, content) in opened {
+        let item = &mut snapshot.items[index];
+        *item = std::sync::Arc::new(with_content(item, content));
+        if let Some(source) = snapshot.text_copy_sources.conversation.get_mut(index) {
+            *source = None;
+        }
     }
 }
 
@@ -1101,7 +1149,7 @@ impl Recognizer {
 fn recognize_presented(
     response: crate::terminal_ipc::PreparedResponse,
     needle: &[u8],
-    recognized: impl Fn(&crate::chat::Item) -> Option<crate::chat::Item>,
+    recognized: impl Fn(&mut dyn Iterator<Item = (usize, &crate::chat::Item)>) -> OpenedItems,
 ) -> crate::terminal_ipc::PreparedResponse {
     use crate::terminal_ipc::{PreparedResponse, ServerResponse};
     let mut response = match response {
@@ -1119,30 +1167,34 @@ fn recognize_presented(
         }
         PreparedResponse::Decoded(response) => response,
     };
+    use crate::chat::presentation::ItemChange;
     match &mut response {
         ServerResponse::ChatSnapshot {
             snapshot: Some(snapshot),
             ..
         } => {
-            for (index, item) in snapshot.items.iter_mut().enumerate() {
-                if let Some(opened) = recognized(item) {
-                    *item = std::sync::Arc::new(opened);
-                    if let Some(source) = snapshot.text_copy_sources.conversation.get_mut(index) {
-                        *source = None;
-                    }
-                }
-            }
+            let opened = recognized(
+                &mut snapshot
+                    .items
+                    .iter()
+                    .map(std::sync::Arc::as_ref)
+                    .enumerate(),
+            );
+            replace_snapshot_items(snapshot, opened);
         }
         ServerResponse::ChatUpdate { update, .. } => {
-            for change in &mut update.changes {
-                // A prompt arrives whole; only a reply streams.
-                let crate::chat::presentation::ItemChange::Replace(item) = change else {
-                    continue;
+            let opened = recognized(&mut update.changes.iter().enumerate().filter_map(
+                |(index, change)| match change {
+                    // A prompt arrives whole; only a reply streams.
+                    ItemChange::Replace(item) => Some((index, item)),
+                    _ => None,
+                },
+            ));
+            for (index, content) in opened {
+                let ItemChange::Replace(item) = &mut update.changes[index] else {
+                    unreachable!("only replacement items were classified");
                 };
-                let Some(opened) = recognized(item) else {
-                    continue;
-                };
-                *item = opened;
+                item.content = content;
                 if let Some(index) = update.order.iter().position(|id| id == &item.id)
                     && let Some(source) = update
                         .metadata
@@ -1164,22 +1216,15 @@ fn recognize_presented(
 /// retained actor that may predate that recognition.
 #[cfg(feature = "host")]
 pub fn recognize_internal_prompts(snapshot: &mut crate::chat::Snapshot) {
-    for (index, item) in snapshot.items.iter_mut().enumerate() {
-        if let Some(opened) = internal_prompt_item(item) {
-            *item = std::sync::Arc::new(opened);
-            if let Some(source) = snapshot.text_copy_sources.conversation.get_mut(index) {
-                *source = None;
-            }
-        }
-    }
-}
-
-#[cfg(feature = "host")]
-fn internal_prompt_item(item: &crate::chat::Item) -> Option<crate::chat::Item> {
-    crate::chat::internal_prompt(item).map(|content| crate::chat::Item {
-        content,
-        ..item.clone()
-    })
+    let opened: Vec<_> = snapshot
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            crate::chat::internal_prompt(item).map(|content| (index, content))
+        })
+        .collect();
+    replace_snapshot_items(snapshot, opened);
 }
 
 /// As [`recognize_internal_prompts`], for a transcript read or its update.
@@ -1190,7 +1235,13 @@ pub fn present_internal_prompts(
     recognize_presented(
         response,
         crate::chat::CONTINUE_AFTER_UPDATE.as_bytes(),
-        internal_prompt_item,
+        |items| {
+            items
+                .filter_map(|(index, item)| {
+                    crate::chat::internal_prompt(item).map(|content| (index, content))
+                })
+                .collect()
+        },
     )
 }
 
@@ -1866,8 +1917,25 @@ mod tests {
         use crate::chat::presentation::{ItemChange, Presentation};
         use crate::terminal_ipc::{PreparedResponse, ServerResponse};
         let seal = Seal::new([4; 32]);
-        let recognizer = seal.recognizer();
         let chat_id = TerminalId::new();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("frames.sqlite3");
+        std::fs::File::create(&path).unwrap();
+        let frames = DeliveredFrames::open(&path, std::time::Duration::from_secs(1)).unwrap();
+        let recognizer = frames.recognizer(&seal, vec![chat_id]);
+        let receipts: Vec<_> = (0..2)
+            .map(|i| {
+                let framed = FramedPrompt::batch([&message()], 0);
+                frames
+                    .record(chat_id, &framed.evidence(&seal, chat_id))
+                    .unwrap();
+                prompt(
+                    &format!("recorded-{i}"),
+                    crate::chat::Role::User,
+                    &framed.text,
+                )
+            })
+            .collect();
         let read = |snapshot: crate::chat::Snapshot| ServerResponse::ChatSnapshot {
             chat_id,
             snapshot: Some(snapshot),
@@ -1881,7 +1949,8 @@ mod tests {
         };
         // Every frame names its message by a fresh ID, so all three reads
         // carry this one window.
-        let window = older_helper_window(&seal, &message());
+        let mut window = older_helper_window(&seal, &message());
+        window.items.extend(receipts.iter().cloned());
         let expected = {
             let mut window = window.clone();
             recognizer.recognize_snapshot(&mut window);
@@ -1890,7 +1959,13 @@ mod tests {
         // A helper speaking an older wire answers decoded.
         let decoded =
             recognizer.recognize_presentation(PreparedResponse::Decoded(read(window.clone())));
-        assert_eq!(opened(decoded), expected);
+        let shown = opened(decoded);
+        assert_eq!(shown, expected);
+        assert!(
+            shown[7..]
+                .iter()
+                .all(|(_, kind)| kind.starts_with("message from Fix login bug"))
+        );
         // One speaking this wire answers in bytes.
         let bytes = postcard::to_allocvec(&read(window)).unwrap();
         let encoded =
@@ -1925,12 +2000,11 @@ mod tests {
                 base_generation: 1,
                 file_changes_unchanged: true,
                 metadata: Default::default(),
-                order: vec!["message".into()],
-                changes: vec![ItemChange::Replace(crate::chat::Item::clone(&prompt(
-                    "message",
-                    crate::chat::Role::User,
-                    &seal.seal(&message(), 0),
-                )))],
+                order: receipts.iter().map(|item| item.id.clone()).collect(),
+                changes: receipts
+                    .iter()
+                    .map(|item| ItemChange::Replace(item.as_ref().clone()))
+                    .collect(),
                 children: Vec::new(),
             },
         };
@@ -1939,13 +2013,15 @@ mod tests {
             .decode()
             .unwrap()
         {
-            ServerResponse::ChatUpdate { update, .. } => assert!(matches!(
-                &update.changes[0],
-                ItemChange::Replace(crate::chat::Item {
-                    content: crate::chat::ItemContent::Delivery { from, .. },
-                    ..
-                }) if from == "Fix login bug"
-            )),
+            ServerResponse::ChatUpdate { update, .. } => {
+                assert!(update.changes.iter().all(|change| matches!(
+                    change,
+                    ItemChange::Replace(crate::chat::Item {
+                        content: crate::chat::ItemContent::Delivery { from, .. },
+                        ..
+                    }) if from == "Fix login bug"
+                )))
+            }
             other => panic!("{other:?}"),
         }
     }

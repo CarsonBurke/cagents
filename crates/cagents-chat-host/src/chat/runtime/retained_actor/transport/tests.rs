@@ -188,7 +188,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
             working_directory: cwd.clone(),
             directory_fd: None,
             directory_identity: None,
-            mailbox_recognition: None,
+            mailbox_recognition: Some(StartupRecognition::Legacy([17; 32])),
             mailbox_batches: 0,
             provider_directory_observed: false,
             recovery_environment: BTreeMap::new(),
@@ -221,7 +221,8 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
     let server = Server::start(startup(PROTOCOL), &control, || Ok(()), || {}).unwrap();
     let socket = server.socket.clone();
     let record = server.identity.record.clone();
-    // A helper without a mailbox key leaves inline recognition to its daemon.
+    // A key-only helper can verify legacy seals, but its daemon still needs
+    // to handle receipt-backed prompts.
     use crate::agent_execution::mailbox::{EVIDENCE_CAPABILITY, FRAMES_CAPABILITY};
     assert!(!has_frame_capability(&record, FRAMES_CAPABILITY));
     assert!(!has_frame_capability(&record, EVIDENCE_CAPABILITY));
