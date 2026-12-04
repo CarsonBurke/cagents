@@ -67,7 +67,7 @@ fn the_cli_btw_command_is_not_offered_as_a_prompt() {
 #[test]
 fn a_side_question_is_a_control_request_beside_a_running_turn() {
     let mut adapter = connected("2.1.332");
-    adapter.busy = true;
+    adapter.activity.set_reserved(true);
     let mut asked = question("q1", "which file was that?");
     asked.history.push(chat::SideExchange {
         question: "earlier".into(),
@@ -84,7 +84,7 @@ fn a_side_question_is_a_control_request_beside_a_running_turn() {
     );
     // Asking changes nothing the conversation shows.
     assert!(step.events.is_empty());
-    assert!(adapter.busy);
+    assert!(adapter.activity.is_busy());
     assert!(adapter.queued.is_empty());
 
     let step = respond(

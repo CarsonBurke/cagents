@@ -1,7 +1,7 @@
 //! Send now: handing what is queued to a running Claude turn without stopping
 //! its subagents, as `interrupt_send_now_v1` offers.
 
-use super::tests::confirm_courier_turn;
+use super::tests::{busy_activity, confirm_courier_turn};
 use super::*;
 
 /// A ready adapter for a CLI that advertises Send now, with a turn running.
@@ -16,7 +16,7 @@ fn working() -> Claude {
             "capabilities":["interrupt_send_now_v1"]}),
         )
         .unwrap();
-    adapter.busy = true;
+    adapter.activity.set_reserved(true);
     adapter
 }
 
@@ -110,7 +110,7 @@ fn only_a_cli_whose_init_advertises_it_offers_send_now() {
 
     let mut adapter = Claude {
         ready: true,
-        busy: true,
+        activity: busy_activity(),
         async_input: true,
         ..Default::default()
     };
@@ -294,7 +294,7 @@ fn the_conversation_stays_at_work_until_what_it_made_way_for_starts() {
         .receive(json!({"type":"result","subtype":"success","is_error":false,
             "terminal_reason":"aborted_streaming","stop_reason":"tool_use"}))
         .unwrap();
-    assert!(adapter.busy);
+    assert!(adapter.activity.is_busy());
     assert!(
         !ended
             .events
@@ -344,7 +344,7 @@ fn a_turn_whose_queue_is_taken_back_before_it_starts_settles_then() {
             ..
         }
     )));
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
     assert!(adapter.execution.is_none());
 }
 
@@ -381,7 +381,7 @@ fn a_held_courier_message_keeps_a_turn_that_made_way_at_work() {
         .receive(json!({"type":"command_lifecycle","command_uuid":first,"state":"cancelled"}))
         .unwrap();
     assert!(finished(&gone));
-    assert!(adapter.busy);
+    assert!(adapter.activity.is_busy());
     let started = adapter
         .receive(json!({"type":"command_lifecycle","command_uuid":courier,"state":"started"}))
         .unwrap();
@@ -393,11 +393,11 @@ fn a_held_courier_message_keeps_a_turn_that_made_way_at_work() {
             .iter()
             .any(|event| matches!(event, Event::Item(_)))
     );
-    assert!(adapter.busy);
+    assert!(adapter.activity.is_busy());
     adapter
         .receive(json!({"type":"result","subtype":"success","is_error":false}))
         .unwrap();
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
 }
 
 /// A message on its way back to the composer is neither named nor waited
@@ -913,7 +913,7 @@ fn a_compaction_that_fails_or_is_stopped_ends_its_status() {
     assert_eq!(shown(&request), Some((true, WORKING)));
 
     let mut adapter = working();
-    adapter.start_turn(&mut Step::default());
+    adapter.turn_start.begin();
     adapter.receive(compacting(0)).unwrap();
     let stopping = adapter.command(Command::Interrupt).unwrap();
     assert_eq!(shown(&stopping), Some((true, chat::TURN_STOPPING)));
@@ -930,7 +930,7 @@ fn a_compaction_that_fails_or_is_stopped_ends_its_status() {
         event,
         Event::Status { detail, .. } if detail == COMPACTING
     )));
-    assert!(!adapter.compacting);
+    assert!(!adapter.activity.is_compacting());
     // A status cleared after the turn has ended changes nothing.
     assert!(
         adapter
@@ -966,7 +966,7 @@ fn a_stop_during_the_compaction_a_send_now_waits_on_reads_as_stopping() {
             "terminal_reason":"aborted_streaming"}),
         )
         .unwrap();
-    assert!(adapter.busy && adapter.hand_over.is_some());
+    assert!(adapter.activity.is_busy() && adapter.hand_over.is_some());
 
     let started = adapter.receive(compacting(0)).unwrap();
     assert!(started.events.contains(&Event::TurnStartConfirmed));
