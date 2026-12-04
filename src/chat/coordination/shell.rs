@@ -387,9 +387,13 @@ impl Lexer {
     fn heredoc(&mut self, strip_tabs: bool) -> Option<Heredoc> {
         let start = self.at;
         let delimiter = self.read_word()?;
-        let quoted = self.chars[start..self.at]
+        let spelling = &self.chars[start..self.at];
+        let quoted = spelling
             .iter()
-            .any(|&character| matches!(character, '\\' | '\'' | '"'));
+            .any(|&character| matches!(character, '\'' | '"'))
+            || spelling
+                .windows(2)
+                .any(|pair| pair[0] == '\\' && pair[1] != '\n');
         Some(Heredoc {
             delimiter,
             strip_tabs,
@@ -426,7 +430,7 @@ impl Lexer {
                     .map_or(self.chars.len(), |offset| self.at + offset);
                 let line = &self.chars[self.at..end];
                 self.at = (end + 1).min(self.chars.len());
-                let line = if strip_tabs {
+                let line = if strip_tabs && continued.is_empty() {
                     &line[line
                         .iter()
                         .take_while(|&&character| character == '\t')
@@ -503,7 +507,11 @@ impl Lexer {
                     match self.peek(1) {
                         Some('\n') => {}
                         Some(escaped) => word.push(escaped),
-                        None => word.push('\\'),
+                        None => {
+                            word.push('\\');
+                            self.at += 1;
+                            break;
+                        }
                     }
                     self.at += 2;
                 }

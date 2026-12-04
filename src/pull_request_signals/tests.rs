@@ -176,6 +176,12 @@ fn escaped_newlines_in_unquoted_heredocs_join_before_delimiter_matching() {
         of(&command(script, "", Some(true))),
         vec![(Reference::Number(8), Relation::Mentioned)]
     );
+    let tabs = "cat <<-EOF\nE\\\n\tOF\ngh pr merge 7\n\tEOF\ngh pr view 8";
+    assert_eq!(
+        of(&command(tabs, "", Some(true))),
+        vec![(Reference::Number(8), Relation::Mentioned)]
+    );
+    assert!(command("cat <<EOF\\", "", Some(false)).is_empty());
 }
 
 #[test]
