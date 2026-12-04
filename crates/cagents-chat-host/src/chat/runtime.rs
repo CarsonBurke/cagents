@@ -4020,10 +4020,13 @@ impl Actor {
             if self.output.len() > FRAME_LIMIT {
                 return Err("Provider stdout frame exceeds 32 MiB".into());
             }
-            // Check every bounded parse pass, even with more frames ready.
-            let now = Instant::now();
-            while let Some(step) = self.adapter.expire_outcome(now) {
-                self.provider_step(step)?;
+            // A complete reply already in the buffer can still settle its
+            // outcome, even if it takes another pass to reach it.
+            if !frames_ready {
+                let now = Instant::now();
+                while let Some(step) = self.adapter.expire_outcome(now) {
+                    self.provider_step(step)?;
+                }
             }
             if !frames_ready
                 && !provider_exited
@@ -4184,7 +4187,7 @@ impl Actor {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: if provider_exited || stdout.limit() == 0 {
+                    fd: if frames_ready || provider_exited || stdout.limit() == 0 {
                         -1
                     } else {
                         stdout.get_ref().as_raw_fd()
@@ -4305,7 +4308,10 @@ impl Actor {
                     Err(e) => return Err(format!("Provider stdin: {e}")),
                 }
             }
-            if fds[1].revents != 0 || (provider_exited && stdout.limit() != 0) {
+            // Drain the current batch before appending more stdout. A
+            // continuous stream of short frames could otherwise keep an
+            // outcome waiting indefinitely.
+            if !frames_ready && (fds[1].revents != 0 || (provider_exited && stdout.limit() != 0)) {
                 let available = buffer.len().min(FRAME_LIMIT + 1 - self.output.len());
                 match stdout.read(&mut buffer[..available]) {
                     Ok(0) => stdout.set_limit(0),
