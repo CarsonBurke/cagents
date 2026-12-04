@@ -2600,6 +2600,7 @@ impl Cagents {
                     self.sweep_empty_channels();
                     return reconciled;
                 }
+                self.arm_reopening_chat_deadline();
                 let channels = self.resume_workspace_channel_writes();
                 let projects = self.resume_workspace_project_writes();
                 let chats = self.resume_workspace_chat_transitions();
@@ -2626,7 +2627,7 @@ impl Cagents {
                     self.set_workspace_reopening(Some(
                         super::shared_views::WorkspaceReopening::Unverified,
                     ));
-                    self.validate_reopening_chat_attachments(&model, &closed, None);
+                    self.validate_reopening_chat_proof(None);
                     return Task::none();
                 }
                 self.set_workspace_reopening(Some(
@@ -2837,12 +2838,11 @@ impl Cagents {
                 Task::none()
             }
             ModelUpdate::Unavailable(error) => {
+                self.validate_reopening_chat_proof(None);
                 if self.shared_views.reopening.is_some() {
                     self.set_workspace_reopening(Some(
                         super::shared_views::WorkspaceReopening::Unverified,
                     ));
-                    let model = self.workspace_model.clone();
-                    self.validate_reopening_chat_attachments(&model, &[], None);
                     return Task::none();
                 }
                 tracing::debug!(%error, "this daemon has no shared workspace model");
@@ -2890,7 +2890,9 @@ impl Cagents {
         closed: Vec<CardId>,
         proof: Option<&crate::model::HostSessionProof>,
     ) -> Task<Message> {
-        self.validate_reopening_chat_attachments(&model, &closed, proof);
+        self.validate_reopening_chat_proof(
+            proof.filter(|_| self.durable.workspace_model_identity == Some(model.identity)),
+        );
         self.shared_views.registry_unavailable = false;
         self.browser_agents.reconnected();
         let old_seed_refusals = self.join_workspace_model(model.identity);
@@ -3068,6 +3070,11 @@ impl Cagents {
             sequence > self.shared_views.snapshot_sequence,
         ) | (self.shared_views.closed.len() != closed)
             | settles_lifecycle;
+        if changed && self.observed_run.is_some() {
+            // A later edge in this run may restore the same descriptor after
+            // a transfer or replacement that revoked the original attachment.
+            self.validate_reopening_chat_panes();
+        }
         if sequence < self.shared_views.snapshot_sequence {
             // A later snapshot can show the absence without telling us that
             // another window explicitly deleted this channel. That proof

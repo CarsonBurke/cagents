@@ -35,10 +35,11 @@ struct LocalViews {
 /// card and what is layered over it, so a pane that matches its baseline is
 /// never copied.
 enum LocalPane<'a> {
-    /// A terminal whose start has not saved, held as its view lists it.
+    /// A pane held as its view lists it while its saved descriptor settles.
     Held(&'a Pane),
     Card {
         card: &'a CardState,
+        kind: &'a CardKind,
         title: &'a str,
         user_title: Option<&'a String>,
         pending_terminal_start: bool,
@@ -52,6 +53,7 @@ impl<'p> LocalPane<'p> {
             Self::Held(pane) => pane.clone(),
             Self::Card {
                 card,
+                kind,
                 title,
                 user_title,
                 pending_terminal_start,
@@ -62,7 +64,7 @@ impl<'p> LocalPane<'p> {
                 user_title: user_title.cloned(),
                 pending_terminal_start,
                 width_fraction: card.width_fraction,
-                kind: views::shared_kind(&card.kind),
+                kind: views::shared_kind(kind),
                 scope: scope.map(Path::to_owned),
             },
         }
@@ -86,6 +88,7 @@ impl<'p> LocalPane<'p> {
             Self::Held(held) => held == pane,
             Self::Card {
                 card,
+                kind,
                 title,
                 user_title,
                 pending_terminal_start,
@@ -106,7 +109,7 @@ impl<'p> LocalPane<'p> {
                     && *shared_pending == pending_terminal_start
                     && *shared_width == card.width_fraction
                     && shared_scope.as_deref() == scope
-                    && views::is_shared_kind(&card.kind, shared_kind)
+                    && views::is_shared_kind(kind, shared_kind)
             }
         }
     }
@@ -1911,6 +1914,7 @@ impl Cagents {
         }
         Some(LocalPane::Card {
             card,
+            kind: self.held_reopening_kind(scope, id).unwrap_or(&card.kind),
             title: self
                 .held_reported_title(scope, id)
                 .unwrap_or(card.title.as_str()),
@@ -4031,6 +4035,7 @@ impl Cagents {
         projection: ViewProjection<'_>,
         topology: Option<&ViewScopeTopology<'_>>,
     ) -> Task<Message> {
+        self.validate_reopening_chat_panes();
         // Capture before alias or canonical removal can detach a pane. All
         // views in this snapshot share one final camera/visibility projection.
         let viewport = self.workspace.capture_viewport_anchor();
@@ -5111,12 +5116,22 @@ impl Cagents {
                 tasks.push(pending);
                 current.extend(saved_copy);
             }
-            self.return_to_shared_chat_admission(pane.id);
-            self.prepare_shared_chat_upgrade(pane);
-            if self.chat_awaiting_admission(pane.id) {
-                let (task, saved_copy) = self.admit_shared_chat(pane);
-                tasks.push(task);
-                current.extend(saved_copy);
+            let reopening = self.project_reopening_chat(view, pane);
+            let deferred = if reopening.is_none() {
+                self.defer_reopening_admission(pane)
+            } else {
+                None
+            };
+            let keeps_reopening = reopening.is_some() || deferred.is_some();
+            if let Some(checkpoint) = reopening {
+                tasks.push(checkpoint);
+            } else if deferred.is_none() {
+                self.prepare_shared_chat_upgrade(pane);
+                if self.chat_awaiting_admission(pane.id) {
+                    let (task, saved_copy) = self.admit_shared_chat(pane);
+                    tasks.push(task);
+                    current.extend(saved_copy);
+                }
             }
             let keep_live = self.observe_terminal_save(pane);
             if !keep_live {
@@ -5227,8 +5242,9 @@ impl Cagents {
                             (CardKind::Chat(a), CardKind::Chat(b)) => a.id == b.id,
                             (a, b) => a == b,
                         };
-                        if let (CardKind::Chat(saved), CardKind::Chat(canonical)) =
-                            (&*saved, &pane.kind)
+                        if !keeps_reopening
+                            && let (CardKind::Chat(saved), CardKind::Chat(canonical)) =
+                                (&*saved, &pane.kind)
                         {
                             self.adopt_shared_chat_identity(pane.id, saved, canonical);
                         }
@@ -5271,7 +5287,7 @@ impl Cagents {
                             self.sidebar_state.forget_card_attention(pane.id);
                         }
                     }
-                    let mut kind = if keep_live {
+                    let mut kind = if keep_live || deferred == Some(true) {
                         saved
                     } else {
                         Cow::Borrowed(&pane.kind)

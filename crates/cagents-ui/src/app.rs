@@ -9548,6 +9548,11 @@ impl Cagents {
         {
             return self.attach_reopening_chat(card, source.clone(), scope.clone(), proof.clone());
         }
+        if chat_intent.is_none()
+            && let Some(task) = self.retry_failed_reopening_chat(card)
+        {
+            return task;
+        }
         if self.failed_card_retry_waits_for_workspace(card)
             || (self.workspace_write_held()
                 && self
