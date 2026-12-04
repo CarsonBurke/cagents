@@ -7549,6 +7549,7 @@ impl Runtime {
             self.agent_work.observe(&snapshot.subagents);
             self.snapshot = snapshot;
             self.source_clock = source_clock;
+            self.follow_child_strip();
             return;
         }
         let snapshot = self.logical_prose.project(snapshot);
@@ -7560,6 +7561,9 @@ impl Runtime {
                 .observe(self.session.id, &self.snapshot, &snapshot);
         }
         self.install_presented_snapshot(snapshot, source_clock);
+        // A subagent tab that appeared under a resting pointer keeps the slot
+        // it appeared in until the pointer leaves.
+        self.follow_child_strip();
     }
 
     /// Rebuild disposable presentation from a publication that is already
