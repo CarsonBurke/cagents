@@ -2188,11 +2188,11 @@ fn sending_a_draft_whose_pane_moves_says_so() {
     let mut peer = peer();
     write(&mut peer.app, peer.card, "first prompt");
     let target = draft_runtime(&peer.app, peer.card).target;
-    let paste = peer
-        .app
-        .chat_runtime_mut(target)
-        .unwrap()
-        .begin_text_paste();
+    let runtime = peer.app.chat_runtime_mut(target).unwrap();
+    runtime
+        .composer
+        .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+    let paste = runtime.begin_text_paste();
     peer.app.mark_pane_moving(peer.card);
 
     assert_send_refusal(target, SendRefusal::PaneMoving, "first prompt", || {
