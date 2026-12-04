@@ -200,7 +200,9 @@ fn registration_catches_edits_since_the_initial_scan_in_metadata_only_worktrees(
     let linked = linked.canonicalize().unwrap();
     let repository = root.canonicalize().unwrap().join(".git");
     let handle = fixture_handle();
-    let project = handle.shared().track(&repository, "fixture").id;
+    let project = handle
+        .track(&mut handle.shared(), &repository, "fixture")
+        .id;
     let mut scanner = Scanner {
         monitor: Some(WatchFixture::default().start(|| {})),
         ..Scanner::default()
@@ -268,7 +270,9 @@ fn uncovered_periodic_scans_retry_native_watches_without_a_topology_event() {
     let root = root.canonicalize().unwrap();
     let repository = root.join(".git");
     let handle = fixture_handle();
-    let id = handle.shared().track(&repository, "fixture").id;
+    let id = handle
+        .track(&mut handle.shared(), &repository, "fixture")
+        .id;
     let watcher = WatchFixture::with_quota_refusal(repository.join("refs"));
     let signal = Arc::downgrade(&handle.0);
     let monitor = watcher.start(move || {
@@ -428,7 +432,7 @@ fn an_unwatched_change_is_read_while_a_watched_worktree_keeps_changing() {
     );
     let repository = root.canonicalize().unwrap().join(".git");
     let handle = fixture_handle();
-    handle.shared().track(&repository, "fixture");
+    handle.track(&mut handle.shared(), &repository, "fixture");
     let mut scanner = Scanner {
         monitor: None,
         ..Scanner::default()
@@ -544,7 +548,9 @@ fn an_idle_board_runs_no_git_and_an_event_reads_only_its_worktree() {
         .collect::<Vec<_>>();
     let repository = root.canonicalize().unwrap().join(".git");
     let handle = fixture_handle();
-    let id = handle.shared().track(&repository, "fixture").id;
+    let id = handle
+        .track(&mut handle.shared(), &repository, "fixture")
+        .id;
     let monitor = {
         let signal = Arc::downgrade(&handle.0);
         git_watch::Monitor::start(move || {

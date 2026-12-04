@@ -14,6 +14,8 @@ use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection}
 use crate::work::Column;
 
 const SCHEMA_VERSION: i32 = 1;
+/// Keep a warm snapshot for recently synced checkouts that might reopen.
+pub(super) const INACTIVE_FORGE_SNAPSHOTS: i64 = 64;
 
 mod schema {
     diesel::table! {
@@ -227,16 +229,39 @@ impl Store {
         Ok(gone)
     }
 
-    /// The last forge listing of each repository: when it was taken and its
-    /// serialized form, which the forge poller owns.
-    pub(super) fn forge_snapshots(&mut self) -> Result<BTreeMap<PathBuf, (u64, String)>, String> {
-        Ok(forge::table
-            .select((forge::repository, forge::synced_at_unix_ms, forge::snapshot))
-            .load::<(Vec<u8>, i64, String)>(&mut self.0)
-            .map_err(failed)?
-            .into_iter()
-            .map(|(repository, at, snapshot)| (path(repository), (millis(at), snapshot)))
-            .collect())
+    /// Reads just the checkout being tracked, without loading inactive payloads.
+    pub(super) fn forge_snapshot(
+        &mut self,
+        repository: &Path,
+    ) -> Result<Option<(u64, String)>, String> {
+        forge::table
+            .find(bytes(repository))
+            .select((forge::synced_at_unix_ms, forge::snapshot))
+            .first::<(i64, String)>(&mut self.0)
+            .optional()
+            .map(|row| row.map(|(at, snapshot)| (millis(at), snapshot)))
+            .map_err(failed)
+    }
+
+    pub(super) fn prune_forge_snapshots<'a>(
+        &mut self,
+        active: impl Iterator<Item = &'a Path>,
+    ) -> Result<(), String> {
+        let inactive = diesel::alias!(forge as inactive_forge);
+        let repository = inactive.field(forge::repository);
+        let overflow = inactive
+            .filter(repository.ne_all(active.map(bytes)))
+            .select(repository)
+            .order((
+                inactive.field(forge::synced_at_unix_ms).desc(),
+                repository.asc(),
+            ))
+            .limit(i64::MAX)
+            .offset(INACTIVE_FORGE_SNAPSHOTS);
+        diesel::delete(forge::table.filter(forge::repository.eq_any(overflow)))
+            .execute(&mut self.0)
+            .map(drop)
+            .map_err(failed)
     }
 
     pub(super) fn save_forge_snapshot(
@@ -360,8 +385,8 @@ mod tests {
             ])
         );
         assert_eq!(
-            store.forge_snapshots().unwrap()[&repository],
-            (6, "{\"second\":2}".to_owned())
+            store.forge_snapshot(&repository).unwrap(),
+            Some((6, "{\"second\":2}".to_owned()))
         );
 
         store.set_pin(&repository, "branch:other", None).unwrap();

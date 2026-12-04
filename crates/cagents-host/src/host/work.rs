@@ -517,8 +517,6 @@ struct Shared {
     board_read_at: Option<Instant>,
     /// Whether a window watches the whole board.
     watching: bool,
-    /// Forge listings read from the store for projects not yet tracked.
-    restored: BTreeMap<PathBuf, (u64, forge::Snapshot)>,
 }
 
 impl Shared {
@@ -561,16 +559,6 @@ impl Shared {
             || self
                 .board_read_at
                 .is_some_and(|read_at| read_at.elapsed() < READ_WINDOW)
-    }
-
-    /// A board request reads the projects in its scope, and the board's
-    /// tickets. Only those projects poll faster.
-    fn read_board(&mut self, selected: &[(PathBuf, String)]) {
-        self.board_read_at = Some(Instant::now());
-        let watching = self.watching;
-        for (repository, name) in selected {
-            self.track(repository, name).read(watching);
-        }
     }
 
     /// A departing window stops the fast cadence immediately. Keep explicit
@@ -771,22 +759,6 @@ impl Shared {
                 .and_then(|dirty| dirty.newest_modified_at_unix_ms)
                 .is_some_and(|at| within(at, LIVE_EDIT))
     }
-
-    fn track(&mut self, repository: &Path, name: &str) -> &mut Tracked {
-        let restored = &mut self.restored;
-        let tracked = self
-            .projects
-            .entry(repository.to_owned())
-            .or_insert_with(|| {
-                let mut tracked = Tracked::new(name.to_owned(), self.listings.clone());
-                if let Some((at, snapshot)) = restored.remove(repository) {
-                    tracked.restore_snapshot(at, snapshot);
-                }
-                tracked
-            });
-        tracked.name = name.to_owned();
-        tracked
-    }
 }
 
 /// The connections watching the board and what they were last sent.
@@ -877,56 +849,14 @@ impl Service {
     }
 
     fn start_with(host: &SharedHost, store: Result<store::Store, String>) -> Result<Self, String> {
-        let mut store = store
+        let store = store
             .inspect_err(|error| {
                 tracing::warn!(%error, "Work board pins and session history will not persist");
             })
             .ok();
         let mut preference = StalePreference::default();
-        let mut shared = Shared {
-            projects: BTreeMap::new(),
-            listings: forge::Listings::default(),
-            pins: BTreeMap::new(),
-            session_activity: HashMap::new(),
-            in_use: Arc::default(),
-            tickets: BTreeMap::new(),
-            linear_unavailable: None,
-            stale_after_days: preference.read(crate::instance::settings_path().as_deref()),
-            board_read_at: None,
-            watching: false,
-            restored: BTreeMap::new(),
-        };
-        if let Some(store) = &mut store {
-            let restored = (|| -> Result<(), String> {
-                shared.pins = store.pins()?;
-                shared.session_activity = store.session_activity()?;
-                shared.tickets = store.tickets()?;
-                for (repository, (at, snapshot)) in store.forge_snapshots()? {
-                    // A listing an older layout wrote is simply polled again.
-                    if let Ok(snapshot) = serde_json::from_str(&snapshot) {
-                        shared.restored.insert(repository, (at, snapshot));
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = restored {
-                tracing::warn!(%error, "the Work board store could not be read");
-            }
-        }
-        let handle = Handle(Arc::new(Inner {
-            host: Arc::downgrade(host),
-            shared: Mutex::new(shared),
-            updated: Condvar::new(),
-            scanner: Signal::default(),
-            project_generation: AtomicU64::new(1),
-            forge: Signal::default(),
-            publisher: Signal::default(),
-            publication: Mutex::new(Publication::default()),
-            jobs: Jobs::default(),
-            store: Mutex::new(store),
-            conversations: conversations::Conversations::default(),
-            cancellation: CancellationToken::new(),
-        }));
+        let stale_after_days = preference.read(crate::instance::settings_path().as_deref());
+        let handle = Handle::load(Arc::downgrade(host), store, stale_after_days);
         let mut service = Self {
             handle: handle.clone(),
             threads: Vec::new(),
@@ -981,32 +911,7 @@ impl Handle {
     /// A service on `host` whose threads are not running, so a test
     /// drives each pass itself.
     pub(super) fn idle(host: Weak<crate::host::state::HostLock>) -> Self {
-        Handle(Arc::new(Inner {
-            host,
-            shared: Mutex::new(Shared {
-                projects: BTreeMap::new(),
-                listings: forge::Listings::default(),
-                pins: BTreeMap::new(),
-                session_activity: HashMap::new(),
-                in_use: Arc::default(),
-                tickets: BTreeMap::new(),
-                linear_unavailable: None,
-                stale_after_days: 7,
-                board_read_at: None,
-                watching: false,
-                restored: BTreeMap::new(),
-            }),
-            updated: Condvar::new(),
-            scanner: Signal::default(),
-            project_generation: AtomicU64::new(1),
-            forge: Signal::default(),
-            publisher: Signal::default(),
-            publication: Mutex::new(Publication::default()),
-            jobs: Jobs::default(),
-            store: Mutex::new(None),
-            conversations: conversations::Conversations::default(),
-            cancellation: CancellationToken::new(),
-        }))
+        Self::load(host, None, 7)
     }
 }
 
@@ -1150,16 +1055,90 @@ impl Handle {
         self.0.project_generation.load(Ordering::Acquire)
     }
 
+    fn load(host: Weak<HostLock>, mut store: Option<store::Store>, stale_after_days: u16) -> Self {
+        let mut shared = Shared {
+            projects: BTreeMap::new(),
+            listings: forge::Listings::default(),
+            pins: BTreeMap::new(),
+            session_activity: HashMap::new(),
+            in_use: Arc::default(),
+            tickets: BTreeMap::new(),
+            linear_unavailable: None,
+            stale_after_days,
+            board_read_at: None,
+            watching: false,
+        };
+        if let Some(store) = &mut store {
+            let restored = (|| -> Result<(), String> {
+                shared.pins = store.pins()?;
+                shared.session_activity = store.session_activity()?;
+                shared.tickets = store.tickets()?;
+                Ok(())
+            })();
+            if let Err(error) = restored {
+                tracing::warn!(%error, "the Work board store could not be read");
+            }
+        }
+        Self(Arc::new(Inner {
+            host,
+            shared: Mutex::new(shared),
+            updated: Condvar::new(),
+            scanner: Signal::default(),
+            project_generation: AtomicU64::new(1),
+            forge: Signal::default(),
+            publisher: Signal::default(),
+            publication: Mutex::new(Publication::default()),
+            jobs: Jobs::default(),
+            store: Mutex::new(store),
+            conversations: conversations::Conversations::default(),
+            cancellation: CancellationToken::new(),
+        }))
+    }
+
     fn shared(&self) -> MutexGuard<'_, Shared> {
         self.0.shared.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn store<T>(&self, write: impl FnOnce(&mut store::Store) -> Result<T, String>) -> Option<T> {
+    fn store<T>(
+        &self,
+        operation: impl FnOnce(&mut store::Store) -> Result<T, String>,
+    ) -> Option<T> {
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
-        let result = write(store.as_mut()?);
+        let result = operation(store.as_mut()?);
         result
-            .inspect_err(|error| tracing::warn!(%error, "the Work board store refused a write"))
+            .inspect_err(|error| tracing::warn!(%error, "the Work board store operation failed"))
             .ok()
+    }
+
+    fn track<'a>(&self, shared: &'a mut Shared, repository: &Path, name: &str) -> &'a mut Tracked {
+        let tracked = shared
+            .projects
+            .entry(repository.to_owned())
+            .or_insert_with(|| {
+                let mut tracked = Tracked::new(name.to_owned(), shared.listings.clone());
+                if let Some((at, snapshot)) = self
+                    .store(|store| store.forge_snapshot(repository))
+                    .flatten()
+                    && let Ok(snapshot) = serde_json::from_str(&snapshot)
+                {
+                    tracked.restore_snapshot(at, snapshot);
+                }
+                tracked
+            });
+        if tracked.name != name {
+            tracked.name = name.to_owned();
+        }
+        tracked
+    }
+
+    /// A board request reads the projects in its scope, and the board's
+    /// tickets. Only those projects poll faster.
+    fn read_board(&self, shared: &mut Shared, selected: &[(PathBuf, String)]) {
+        shared.board_read_at = Some(Instant::now());
+        let watching = shared.watching;
+        for (repository, name) in selected {
+            self.track(shared, repository, name).read(watching);
+        }
     }
 
     pub(super) fn process(&self, host: &SharedHost, request: Request) -> Result<Response, String> {
@@ -1251,7 +1230,7 @@ impl Handle {
     fn board(&self, host: &SharedHost, scope: &Scope, fresh: bool) -> Result<Board, String> {
         let (selected, mut shared) = self.trackable_projects(|| self.resolve(host, scope))?;
         // Settling wakes the poller to reconsider the projects read.
-        shared.read_board(&selected);
+        self.read_board(&mut shared, &selected);
         self.settle(&selected, fresh, shared);
         Ok(self.assemble(host, &selected))
     }
@@ -1269,7 +1248,7 @@ impl Handle {
         let targets = {
             let mut targets = Vec::new();
             for (repository, name) in selected {
-                let tracked = shared.track(repository, name);
+                let tracked = self.track(&mut shared, repository, name);
                 let recent = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < FRESH_ENOUGH);
                 // Waits for a scan that starts after this request: one already
                 // running may have read the worktrees before the change the
@@ -1502,7 +1481,7 @@ impl Handle {
             .iter()
             .any(|(repository, _)| !shared.projects.contains_key(repository));
         for (repository, name) in &selected {
-            shared.track(repository, name);
+            self.track(&mut shared, repository, name);
         }
         drop(shared);
         if untracked {
@@ -1781,7 +1760,7 @@ impl Handle {
         let mut tickets = tickets::Memory::default();
         while let Some(observed) = self.0.forge.observe() {
             let delay = super::service::attempt("Work board forge polling", || {
-                Ok(self.forge_tick(&mut tickets))
+                Ok(self.forge_tick(&mut tickets, forge::poll))
             })
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "Work board forge polling is temporarily unavailable");
@@ -1791,7 +1770,16 @@ impl Handle {
         }
     }
 
-    fn forge_tick(&self, tickets: &mut tickets::Memory) -> Duration {
+    fn forge_tick(
+        &self,
+        tickets: &mut tickets::Memory,
+        mut poll: impl FnMut(
+            &forge::Target,
+            &mut forge::Memory,
+            forge::Freshness,
+            &CancellationToken,
+        ) -> forge::Outcome,
+    ) -> Duration {
         let now = Instant::now();
         let due = {
             let mut shared = self.shared();
@@ -1839,7 +1827,6 @@ impl Handle {
                     Some((
                         tracked.id,
                         target,
-                        std::mem::take(&mut tracked.memory),
                         tracked.polls_started,
                         requested,
                         freshness,
@@ -1847,12 +1834,13 @@ impl Handle {
                 })
                 .collect::<Vec<_>>()
         };
-        for (id, target, mut memory, sequence, requested, freshness) in due {
+        for (id, target, sequence, requested, freshness) in due {
             if self.0.cancellation.is_cancelled() {
                 break;
             }
-            {
+            let (mut memory, previous_snapshot) = {
                 let mut shared = self.shared();
+                let listings = shared.listings.clone();
                 let Some(tracked) = shared
                     .projects
                     .get_mut(&target.repository)
@@ -1864,32 +1852,27 @@ impl Handle {
                 // this wave is being read. Its new idle deadline applies to
                 // queued polls too; explicit freshness requests still run.
                 if !requested && !tracked.forge_due(Instant::now()) {
-                    tracked.memory = memory;
                     continue;
                 }
-            }
-            let outcome = forge::poll(&target, &mut memory, freshness, &self.0.cancellation);
+                (
+                    std::mem::replace(&mut tracked.memory, forge::Memory::with_listings(listings)),
+                    tracked.snapshot.clone(),
+                )
+            };
+            let outcome = poll(&target, &mut memory, freshness, &self.0.cancellation);
             let synced_at = now_unix_ms();
             // A listing is written when it changes, not every poll; until the
             // first poll after a restart its age reads as when it last did.
-            let listing_changed = match &outcome {
-                forge::Outcome::Synced(snapshot) => {
-                    self.shared()
-                        .projects
-                        .get(&target.repository)
-                        .and_then(|tracked| tracked.snapshot.as_deref())
-                        != Some(snapshot)
+            let listing_changed = matches!(
+                &outcome,
+                forge::Outcome::Synced(snapshot) if previous_snapshot.as_deref() != Some(snapshot)
+            );
+            let serialized = match &outcome {
+                forge::Outcome::Synced(snapshot) if listing_changed => {
+                    serde_json::to_string(snapshot).ok()
                 }
-                _ => false,
+                _ => None,
             };
-            if let forge::Outcome::Synced(snapshot) = &outcome
-                && listing_changed
-                && let Ok(serialized) = serde_json::to_string(snapshot)
-            {
-                self.store(|store| {
-                    store.save_forge_snapshot(&target.repository, synced_at, &serialized)
-                });
-            }
             let mut shared = self.shared();
             let watching = shared.watching;
             // A project closed, or closed and reopened, while it was polled.
@@ -1932,7 +1915,16 @@ impl Handle {
                     _ => previous_forge != tracked.forge,
                 };
             let recovered = listing_recovered(&previous_forge, &tracked.forge);
-            drop(shared);
+            if let Some(serialized) = serialized {
+                // Lock the store before releasing the checked project ID.
+                // The scanner's pruning takes the locks in the same order.
+                self.store(|store| {
+                    drop(shared);
+                    store.save_forge_snapshot(&target.repository, synced_at, &serialized)
+                });
+            } else {
+                drop(shared);
+            }
             self.changed();
             if recovered {
                 self.listing_recovered();
@@ -2095,14 +2087,20 @@ impl Scanner {
                 .projects
                 .retain(|repository, _| projects.iter().any(|(open, _)| open == repository));
             for (repository, name) in &projects {
-                shared.track(repository, name);
+                handle.track(&mut shared, repository, name);
             }
         }
-        drop(shared);
         // A request may already have adopted a new name or project. The
         // committed change still needs to reach the board and conversations.
         handle.changed();
         handle.projection_changed();
+        handle.store(|store| {
+            let active = shared.projects.keys().cloned().collect::<Vec<_>>();
+            // Keep the active set ordered with forge writes while allowing
+            // readers through during the SQLite cleanup.
+            drop(shared);
+            store.prune_forge_snapshots(active.iter().map(PathBuf::as_path))
+        });
         true
     }
 
@@ -2653,7 +2651,9 @@ mod tests {
         );
         let repository = root.join(".git");
         let handle = polling_handle();
-        handle.shared().track(&repository, "repo").forge = Forge::NotGitHub;
+        handle
+            .track(&mut handle.shared(), &repository, "repo")
+            .forge = Forge::NotGitHub;
         let refresh = || {
             let job = {
                 let mut shared = handle.shared();
@@ -2884,7 +2884,7 @@ mod tests {
         let last = Instant::now();
         {
             let mut shared = handle.shared();
-            let tracked = shared.track(Path::new("/fixture/repo"), "repo");
+            let tracked = handle.track(&mut shared, Path::new("/fixture/repo"), "repo");
             tracked.last_poll = Some(last);
             tracked.next_poll = last + forge::interval(false, 0);
             shared.set_watching(true);
@@ -2915,7 +2915,7 @@ mod tests {
         let handle = polling_handle();
         let mut shared = handle.shared();
         let last = Instant::now();
-        let tracked = shared.track(Path::new("/fixture/repo"), "repo");
+        let tracked = handle.track(&mut shared, Path::new("/fixture/repo"), "repo");
         tracked.last_poll = Some(last);
         tracked.failures = 2;
         tracked.poll_requested = true;
@@ -2954,12 +2954,12 @@ mod tests {
         let mut shared = handle.shared();
         let last = Instant::now() - forge::WATCHED_INTERVAL;
         for name in ["read", "other"] {
-            let tracked = shared.track(&Path::new("/fixture").join(name), name);
+            let tracked = handle.track(&mut shared, &Path::new("/fixture").join(name), name);
             tracked.last_poll = Some(last);
             tracked.next_poll = last + forge::interval(false, 0);
         }
         let watching = shared.watching;
-        let read = shared.track(Path::new("/fixture/read"), "read");
+        let read = handle.track(&mut shared, Path::new("/fixture/read"), "read");
         assert!(read.read(watching), "the first read reschedules the poller");
         assert_eq!(read.next_poll, last + forge::WATCHED_INTERVAL);
         assert!(
@@ -2994,7 +2994,7 @@ mod tests {
         let handle = polling_handle();
         let mut shared = handle.shared();
         for name in ["read", "other", "local"] {
-            let tracked = shared.track(&Path::new("/fixture").join(name), name);
+            let tracked = handle.track(&mut shared, &Path::new("/fixture").join(name), name);
             tracked.forge = Forge::Pending;
         }
         shared
@@ -3002,10 +3002,13 @@ mod tests {
             .get_mut(Path::new("/fixture/local"))
             .unwrap()
             .forge = Forge::NotGitHub;
-        shared.read_board(&[
-            (PathBuf::from("/fixture/read"), "read".into()),
-            (PathBuf::from("/fixture/local"), "local".into()),
-        ]);
+        handle.read_board(
+            &mut shared,
+            &[
+                (PathBuf::from("/fixture/read"), "read".into()),
+                (PathBuf::from("/fixture/local"), "local".into()),
+            ],
+        );
         assert!(shared.board_being_read());
         let watching = shared.watching;
         let interval = |name: &str| {
@@ -3028,7 +3031,7 @@ mod tests {
         let handle = polling_handle();
         let mut shared = handle.shared();
         let last = Instant::now() - forge::WATCHED_INTERVAL;
-        let tracked = shared.track(Path::new("/fixture/repo"), "repo");
+        let tracked = handle.track(&mut shared, Path::new("/fixture/repo"), "repo");
         tracked.last_poll = Some(last);
         tracked.failures = 2;
         tracked.next_poll = last + forge::interval(false, 2);
@@ -3073,7 +3076,7 @@ mod tests {
     fn a_rate_limited_project_polls_again_when_the_limit_resets() {
         let handle = polling_handle();
         let mut shared = handle.shared();
-        let tracked = shared.track(Path::new("/fixture/repo"), "repo");
+        let tracked = handle.track(&mut shared, Path::new("/fixture/repo"), "repo");
         tracked.failures = 3;
         let polled = Instant::now();
         tracked.last_poll = Some(polled);
@@ -3135,7 +3138,7 @@ mod tests {
             vec![(PathBuf::from("/fixture/repo"), "repo".into())];
         {
             let mut shared = handle.shared();
-            let tracked = shared.track(&selected[0].0, &selected[0].1);
+            let tracked = handle.track(&mut shared, &selected[0].0, &selected[0].1);
             tracked.local = Some(Arc::new(scan::Local::default()));
             tracked.pending = None;
             tracked.polled(rate_limited(Duration::from_secs(600)), 1_000, false);
@@ -3161,7 +3164,7 @@ mod tests {
             vec![(PathBuf::from("/fixture/repo"), "repo".into())];
         let deadline = {
             let mut shared = handle.shared();
-            let tracked = shared.track(&selected[0].0, &selected[0].1);
+            let tracked = handle.track(&mut shared, &selected[0].0, &selected[0].1);
             tracked.local = Some(Arc::new(scan::Local::default()));
             tracked.pending = None;
             tracked.last_poll = Some(Instant::now() - forge::WATCHED_INTERVAL);
@@ -3256,6 +3259,7 @@ mod tests {
         let selected = vec![(PathBuf::from("/repo"), "repo".into())];
         let now = Instant::now();
         track_polled(
+            &handle,
             &mut handle.shared(),
             vec![polled_worktree("/repo/feature", now, None)],
             now,
@@ -3388,14 +3392,15 @@ mod tests {
         }
     }
 
-    fn track_polled(
-        shared: &mut Shared,
+    fn track_polled<'a>(
+        handle: &Handle,
+        shared: &'a mut Shared,
         worktrees: Vec<scan::Worktree>,
         last_scan: Instant,
-    ) -> &mut Tracked {
+    ) -> &'a mut Tracked {
         let mut local = scan::Local::default();
         local.worktrees = worktrees;
-        let tracked = shared.track(Path::new("/repo"), "repo");
+        let tracked = handle.track(shared, Path::new("/repo"), "repo");
         tracked.local = Some(Arc::new(local));
         tracked.last_scan = Some(last_scan);
         tracked.pending = None;
@@ -3436,7 +3441,7 @@ mod tests {
         .into_iter()
         .chain(quiet)
         .collect();
-        track_polled(&mut shared, worktrees, at(94));
+        track_polled(&handle, &mut shared, worktrees, at(94));
         let tracked = &shared.projects[Path::new("/repo")];
 
         assert_eq!(
@@ -3487,7 +3492,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let unwatched = worktrees.iter().map(|worktree| worktree.id).collect();
-        track_polled(&mut shared, worktrees, start).unwatched = Some(unwatched);
+        track_polled(&handle, &mut shared, worktrees, start).unwatched = Some(unwatched);
         let tracked = &shared.projects[Path::new("/repo")];
         assert_eq!(shared.next_poll(tracked), None, "no Git on a timer");
         assert_eq!(shared.until_scan(start), None);
@@ -3510,6 +3515,7 @@ mod tests {
             .insert(session.path.clone(), now_unix_ms());
         let unwatched = BTreeSet::from([session.id, editing.id, quiet.id]);
         track_polled(
+            &handle,
             &mut shared,
             vec![session.clone(), editing.clone(), watched, quiet],
             start,
@@ -3532,6 +3538,7 @@ mod tests {
         let watched = polled_worktree("/repo/watched", start, None);
         let unwatched = BTreeSet::from([long_unread.id, recent.id]);
         track_polled(
+            &handle,
             &mut shared,
             vec![long_unread.clone(), recent, watched],
             start + SHOWN_STALE,
@@ -3554,7 +3561,13 @@ mod tests {
         let start = Instant::now();
         let watched = polled_worktree("/repo/watched", start, Some(now_unix_ms()));
         let unwatched = polled_worktree("/repo/unwatched", start, None);
-        track_polled(&mut shared, vec![watched.clone(), unwatched.clone()], start).covered = false;
+        track_polled(
+            &handle,
+            &mut shared,
+            vec![watched.clone(), unwatched.clone()],
+            start,
+        )
+        .covered = false;
 
         for k in 1..=(IDLE_POLL.as_secs() / SCAN_SPACING.as_secs()) {
             let published = start + SCAN_SPACING * u32::try_from(k).unwrap();
@@ -3592,7 +3605,7 @@ mod tests {
         shared
             .session_activity
             .insert(edited.path.clone(), now_unix_ms());
-        track_polled(&mut shared, vec![edited.clone(), quiet], start).scanning = true;
+        track_polled(&handle, &mut shared, vec![edited.clone(), quiet], start).scanning = true;
         let due = start + ACTIVE_POLL;
 
         // The facts predate the running scan, which may be reading the same
@@ -3626,7 +3639,7 @@ mod tests {
         shared
             .session_activity
             .insert(edited.path.clone(), now_unix_ms());
-        track_polled(&mut shared, vec![edited], start);
+        track_polled(&handle, &mut shared, vec![edited], start);
         assert_eq!(shared.until_scan(start), Some(ACTIVE_POLL));
 
         // A poll already queued but held by the spacing must not keep the
@@ -3644,7 +3657,7 @@ mod tests {
     fn duplicate_invalid_branch_pins_follow_the_exact_checkout() {
         let handle = polling_handle();
         let mut shared = handle.shared();
-        let tracked = shared.track(Path::new("/repo/.git"), "repo");
+        let tracked = handle.track(&mut shared, Path::new("/repo/.git"), "repo");
         let identity = ":6c65676163792dff";
         let worktree = polled_worktree("/repo/legacy", Instant::now(), None);
         let key = format!("branch:{identity}:{}", worktree.id);
