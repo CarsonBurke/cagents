@@ -98,8 +98,15 @@ impl Runtime {
             return ChoiceResult::Stale;
         };
         let same_revision = source.revision == self.revision;
-        if same_revision
-            && token == source.token
+        // Characters typed onto the end of the same word since the row was
+        // drawn, as when a key lands in the frame after a keystroke. The row
+        // is still offered for the longer word, so it is the word the person
+        // is completing, not another one the caret has moved to.
+        let extended = !same_revision
+            && self
+                .completion_typing
+                .is_some_and(|typing| typing.finishes(source, &token, self.revision));
+        if ((same_revision && token == source.token) || extended)
             && (!by_enter
                 || self
                     .completion
@@ -111,8 +118,7 @@ impl Runtime {
             && (if same_revision {
                 token.end == source.token.end
             } else {
-                self.completion_typing
-                    .is_some_and(|typing| typing.finishes(source, &token, self.revision))
+                extended
             })
             && token.spells(row, &self.snapshot.skills)
         {

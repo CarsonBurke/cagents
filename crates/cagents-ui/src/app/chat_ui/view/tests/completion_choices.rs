@@ -185,3 +185,32 @@ fn enter_sends_normally_when_the_drawn_word_is_already_complete() {
         Action::Submit(found, _) if found == target
     ));
 }
+
+#[test]
+fn a_choice_still_applies_after_more_of_its_word_is_typed() {
+    for input in [
+        None,
+        Some((Named::Tab, Code::Tab)),
+        Some((Named::Enter, Code::Enter)),
+    ] {
+        let (mut app, target) = fixture("@re", 3, false);
+        let choice = drawn_action(&app, target, input);
+        assert!(matches!(choice, Action::Complete(..)), "{input:?}");
+        type_text(&mut app, target, "a");
+        drop(app.handle_chat_ui(choice));
+        assert_eq!(
+            chat_runtime(&app, target.card).composer.text(),
+            "readme ",
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn a_choice_does_not_apply_once_its_word_has_ended() {
+    let (mut app, target) = fixture("@re", 3, false);
+    let tab = drawn_action(&app, target, Some((Named::Tab, Code::Tab)));
+    type_text(&mut app, target, " a");
+    drop(app.handle_chat_ui(tab));
+    assert_eq!(chat_runtime(&app, target.card).composer.text(), "@re a");
+}
