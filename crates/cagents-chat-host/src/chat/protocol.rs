@@ -562,6 +562,11 @@ pub struct Step {
     /// cannot replace the current conversation's notification context/error.
     /// This transport-local flag never enters the shared wire codec.
     pub suppress_current_notification: bool,
+    /// Context for the keyed outcome in a suppressed step. It supplies the
+    /// prior turn's notice without changing the live conversation's state.
+    pub detached_turn_content: Option<crate::notifications::Content>,
+    /// An exact run is settling without an attributable stream or usage.
+    pub execution_without_usage: Option<crate::model::RunId>,
     /// Bounded pre-acknowledgement context selected by the exact accepted
     /// provider turn. Restores only notification metadata, never transcript
     /// deltas that would otherwise be appended a second time.

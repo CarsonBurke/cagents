@@ -784,6 +784,10 @@ Use the prompt `yield-before-result` in a managed run to replay a prompt that
 yields while background work keeps the chat active. The chat shows both
 replies, and the run result contains the requested review alone.
 
+Use `late-failed-result` to see a cost-cap notice after the background reply
+finishes. `late-failed-result-after-switch` delivers that failure while the new
+conversation's turn is still active.
+
 ```sh
 evidence cli --json agent spawn --provider omp --surface chat \
     --repository '{fixture}/project' --prompt 'Run the offline check.'

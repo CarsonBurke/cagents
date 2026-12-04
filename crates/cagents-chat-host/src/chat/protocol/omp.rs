@@ -149,7 +149,7 @@ struct Omp {
     turn_outcome: Option<crate::notifications::Kind>,
     turn_error: TurnError,
     // An exact prompt failure survives later model loops in this parent turn.
-    failed_prompt: bool,
+    failed_prompt: Option<String>,
     confirm_session_settled: bool,
     expected_session: Option<String>,
     session_id: Option<String>,
@@ -247,8 +247,7 @@ struct Execution {
     run: crate::model::RunId,
     request: String,
     accepted: bool,
-    acknowledged_start: bool,
-    settled: bool,
+    capture: PromptCapture,
     yielded: Option<PromptYield>,
     usage_before: chat::Usage,
     session: Option<String>,
@@ -259,6 +258,15 @@ struct Execution {
     /// Keep the settled turn's report record until its correlated result, even
     /// if a newer autonomous turn starts before that result arrives.
     turn_error: Option<TurnError>,
+}
+
+#[derive(PartialEq, Eq)]
+enum PromptCapture {
+    AwaitingStart,
+    UnacknowledgedStart,
+    Capturing,
+    Settled,
+    Unavailable,
 }
 
 enum PromptYield {
@@ -353,7 +361,7 @@ impl Omp {
         let execution = self
             .execution
             .as_mut()
-            .filter(|execution| execution.acknowledged_start && !execution.settled)?;
+            .filter(|execution| execution.capture == PromptCapture::Capturing)?;
         if let Some(usage) = run_boundary_usage(&execution.usage_before, messages) {
             self.usage.input_tokens = usage.input_tokens;
             self.usage.output_tokens = usage.output_tokens;
@@ -361,7 +369,7 @@ impl Omp {
             step.events.push(Event::Usage(self.usage.clone()));
         }
         execution.turn_error = Some(std::mem::take(&mut self.turn_error));
-        execution.settled = true;
+        execution.capture = PromptCapture::Settled;
         step.events.push(Event::Execution {
             run: execution.run,
             event: crate::agent_execution::ProviderEvent::Settled,
@@ -371,23 +379,36 @@ impl Omp {
 
     fn end_parent_turn(&mut self, step: &mut Step) -> Option<Option<crate::notifications::Kind>> {
         use crate::notifications::Kind;
+        self.legacy_continuation = None;
+        self.confirm_session_settled = false;
         if !self.activity.end_turn() {
             return None;
         }
-        self.legacy_continuation = None;
-        self.confirm_session_settled = false;
-        let failed_prompt = std::mem::take(&mut self.failed_prompt);
-        let loop_outcome = self.turn_outcome.take();
-        // A failed assistant reply may be retried within a loop. Show the
-        // current loop's reason only once its final outcome is known.
-        if loop_outcome == Some(Kind::Failed) {
-            self.turn_error.report(Kind::Failed, None, step);
+        if let Some(execution) = &mut self.execution
+            && execution.capture == PromptCapture::UnacknowledgedStart
+        {
+            // A late ACK can still complete the request, but a future start
+            // can no longer establish ownership of this turn's output.
+            execution.capture = PromptCapture::Unavailable;
         }
-        let outcome = if failed_prompt {
+        let failed_prompt = self.failed_prompt.take();
+        let loop_outcome = self.turn_outcome.take();
+        let outcome = if failed_prompt.is_some() {
             Some(Kind::Failed)
         } else {
             loop_outcome
         };
+        // A failed assistant reply may be retried within a loop. Show the
+        // current loop's reason only once its final outcome is known.
+        if loop_outcome == Some(Kind::Failed) {
+            self.turn_error
+                .report(Kind::Failed, failed_prompt.as_deref(), step);
+        } else if let Some(message) = failed_prompt {
+            step.events.push(Event::Error {
+                message,
+                fatal: false,
+            });
+        }
         let report_background_failure = if let Some(execution) = &mut self.execution
             && matches!(execution.yielded, Some(PromptYield::ActiveParent))
         {
@@ -406,7 +427,11 @@ impl Omp {
             false
         };
         step.events.push(Event::TurnSettled);
-        if (self.execution.is_none() || report_background_failure)
+        let awaiting_outcome = self
+            .execution
+            .as_ref()
+            .is_some_and(|execution| execution.session == self.session_id);
+        if (!awaiting_outcome || report_background_failure)
             && let Some(outcome) = outcome
         {
             step.events.push(Event::TurnFinished { key: None, outcome });
@@ -418,6 +443,7 @@ impl Omp {
         &mut self,
         request: &str,
         outcome: crate::notifications::Kind,
+        receipt_reason: Option<&str>,
         step: &mut Step,
     ) {
         if self
@@ -429,7 +455,10 @@ impl Omp {
         }
         let execution = self.execution.take().unwrap();
         use crate::{agent_execution::ProviderEvent, notifications::Kind};
-        if !execution.settled {
+        if execution.capture != PromptCapture::Settled {
+            if execution.capture == PromptCapture::Unavailable {
+                step.execution_without_usage = Some(execution.run);
+            }
             step.events.push(Event::Execution {
                 run: execution.run,
                 event: ProviderEvent::Settled,
@@ -439,27 +468,67 @@ impl Omp {
             run: execution.run,
             event: ProviderEvent::Finished { outcome },
         });
+        let failure_reason = || {
+            receipt_reason
+                .filter(|reason| has_diagnostic(reason))
+                .or_else(|| {
+                    execution
+                        .turn_error
+                        .as_ref()?
+                        .reply
+                        .as_ref()
+                        .map(|reply| reply.reason.as_str())
+                })
+                .unwrap_or("Oh My Pi did not report why the prompt failed.")
+        };
+        let same_session = execution.session == self.session_id;
+        if !same_session {
+            step.suppress_current_notification = true;
+            if outcome != Kind::Failed {
+                return;
+            }
+        }
         match execution.yielded {
-            Some(PromptYield::ActiveParent) => {
-                self.failed_prompt |= outcome == Kind::Failed;
-                if execution.turn_error.is_some_and(|error| !error.stale) {
+            Some(PromptYield::ActiveParent) if same_session => {
+                if execution
+                    .turn_error
+                    .as_ref()
+                    .is_some_and(|error| !error.stale)
+                {
                     self.turn_outcome = Some(outcome);
                 }
             }
             // The parent already announced a failure.
             Some(PromptYield::EndedParent {
                 failure_reported: true,
-            }) => {}
-            _ if execution.settled && self.activity.has_started_turn() => {
-                // Carry a late failure to the newer parent's terminal boundary
-                // only if both turns belong to the same conversation.
-                self.failed_prompt |=
-                    outcome == Kind::Failed && execution.session == self.session_id;
+            }) => return,
+            _ if same_session
+                && matches!(
+                    execution.capture,
+                    PromptCapture::Settled | PromptCapture::Unavailable
+                )
+                && self.activity.has_started_turn() =>
+            {
+                step.suppress_current_notification = true;
             }
-            _ => step.events.push(Event::TurnFinished {
-                key: Some(format!("omp-request:{request}")),
-                outcome,
-            }),
+            _ => {
+                if step.suppress_current_notification && outcome == Kind::Failed {
+                    step.detached_turn_content = Some(crate::notifications::Content {
+                        preview: crate::notifications::presentation::preview(failure_reason()),
+                        ..Default::default()
+                    });
+                }
+                step.events.push(Event::TurnFinished {
+                    key: Some(format!("omp-request:{request}")),
+                    outcome,
+                });
+                return;
+            }
+        }
+        if outcome == Kind::Failed {
+            let reason = failure_reason();
+            self.failed_prompt =
+                Some(reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].into());
         }
     }
 
@@ -1118,8 +1187,7 @@ impl Adapter for Omp {
             run,
             request: request.clone(),
             accepted: false,
-            acknowledged_start: false,
-            settled: false,
+            capture: PromptCapture::AwaitingStart,
             yielded: None,
             usage_before: self.usage.clone(),
             session: self.session_id.clone(),
@@ -1288,7 +1356,7 @@ impl Adapter for Omp {
         let mut execution_scope = self
             .execution
             .as_ref()
-            .filter(|execution| execution.acknowledged_start && !execution.settled)
+            .filter(|execution| execution.capture == PromptCapture::Capturing)
             .map(|execution| execution.run);
         match text(&frame, "type") {
             "ready" => {
@@ -1408,6 +1476,7 @@ impl Adapter for Omp {
                         self.finish_execution(
                             request,
                             crate::notifications::Kind::Failed,
+                            Some(error),
                             &mut step,
                         );
                     }
@@ -1467,10 +1536,13 @@ impl Adapter for Omp {
                             self.history_messages = MessageOccurrences::default();
                             self.messages = MessageKeys::default();
                             self.turn_outcome = None;
-                            self.failed_prompt = false;
+                            self.failed_prompt = None;
                             self.confirm_session_settled = false;
                             if let Some(execution) = &mut self.execution {
                                 execution.yielded = None;
+                                if execution.capture != PromptCapture::Settled {
+                                    execution.capture = PromptCapture::Unavailable;
+                                }
                             }
                             self.reset_current_turn_error();
                             self.requests.clear();
@@ -1533,7 +1605,7 @@ impl Adapter for Omp {
                                 self.end_parent_turn(&mut step);
                             } else if stopped {
                                 self.legacy_continuation = None;
-                                self.failed_prompt = false;
+                                self.failed_prompt = None;
                                 self.confirm_session_settled = false;
                                 if let Some(execution) = &mut self.execution {
                                     execution.yielded = None;
@@ -1613,7 +1685,7 @@ impl Adapter for Omp {
                                     .then(|| (execution.request.clone(), *outcome))
                                 })
                         {
-                            self.finish_execution(&request, outcome, &mut step);
+                            self.finish_execution(&request, outcome, None, &mut step);
                         }
                     }
                     "get_available_models" => {
@@ -1778,6 +1850,7 @@ impl Adapter for Omp {
                         self.finish_execution(
                             text(&frame, "id"),
                             crate::notifications::Kind::Succeeded,
+                            None,
                             &mut step,
                         );
                     }
@@ -1936,8 +2009,15 @@ impl Adapter for Omp {
                     {
                         execution.yielded = None;
                     }
-                    if !execution.settled {
-                        execution.acknowledged_start = execution.accepted;
+                    if matches!(
+                        execution.capture,
+                        PromptCapture::AwaitingStart | PromptCapture::UnacknowledgedStart
+                    ) {
+                        execution.capture = if execution.accepted {
+                            PromptCapture::Capturing
+                        } else {
+                            PromptCapture::UnacknowledgedStart
+                        };
                     }
                 }
                 step.events.push(self.activity_status());
@@ -1992,7 +2072,7 @@ impl Adapter for Omp {
                     && self
                         .execution
                         .as_ref()
-                        .is_none_or(|execution| execution.settled) =>
+                        .is_none_or(|execution| execution.capture == PromptCapture::Settled) =>
             {
                 self.confirm_session_settled = true;
                 step.writes.push(self.request("get_state"));
@@ -2032,7 +2112,9 @@ impl Adapter for Omp {
                                 event: ProviderEvent::Scope,
                             });
                         }
-                    } else if outcome == Kind::Failed && !execution.acknowledged_start {
+                    } else if outcome == Kind::Failed
+                        && execution.capture != PromptCapture::Capturing
+                    {
                         // Before an acknowledged start, the exact receipt supplies
                         // the reason for this run rather than the live turn error.
                         if let Some(message) = reason {
@@ -2048,7 +2130,7 @@ impl Adapter for Omp {
                     let confirm_settled =
                         matches!(execution.yielded, Some(PromptYield::ActiveParent))
                             && frame["sessionSettled"] == true;
-                    self.finish_execution(text(&frame, "id"), outcome, &mut step);
+                    self.finish_execution(text(&frame, "id"), outcome, reason, &mut step);
                     if confirm_settled {
                         // A transition can close a paused run without another
                         // agent_end. Confirm in the current conversation and
@@ -4445,7 +4527,7 @@ mod tests {
                     ..
                 }
             )));
-            assert!(adapter.execution.as_ref().unwrap().acknowledged_start);
+            assert!(adapter.execution.as_ref().unwrap().capture == PromptCapture::Capturing);
             assert!(
                 adapter
                     .execution
@@ -4679,7 +4761,7 @@ mod tests {
                 .any(|event| matches!(event, Event::Execution { .. } | Event::TurnFinished { .. }))
         );
         assert_eq!(adapter.execution.as_ref().unwrap().run, next);
-        assert!(!adapter.execution.as_ref().unwrap().settled);
+        assert!(adapter.execution.as_ref().unwrap().capture != PromptCapture::Settled);
     }
 
     #[test]
@@ -4961,11 +5043,34 @@ mod tests {
         }
     }
 
+    type Notice = (
+        crate::notifications::Evidence,
+        crate::notifications::Content,
+    );
+
+    struct ManagedReplay {
+        snapshot: chat::Snapshot,
+        runs: Vec<(RunId, State, ResultSummary)>,
+        notices: Vec<Notice>,
+    }
+
     fn replay_managed_frames(
         adapter: &mut Omp,
         prompt: Step,
         frames: impl IntoIterator<Item = Value>,
-    ) -> (chat::Snapshot, Vec<(RunId, State, ResultSummary)>) {
+    ) -> ManagedReplay {
+        replay_managed_steps(
+            prompt,
+            frames
+                .into_iter()
+                .map(|frame| adapter.receive(frame).unwrap()),
+        )
+    }
+
+    fn replay_managed_steps(
+        prompt: Step,
+        decoded: impl IntoIterator<Item = Step>,
+    ) -> ManagedReplay {
         use crate::{
             agent_execution::Update as RunUpdate,
             chat::runtime::{Handle, Update, preflight},
@@ -5001,11 +5106,7 @@ mod tests {
         }
 
         let mut steps = VecDeque::from([prompt]);
-        steps.extend(
-            frames
-                .into_iter()
-                .map(|frame| adapter.receive(frame).unwrap()),
-        );
+        steps.extend(decoded);
         steps.iter_mut().for_each(|step| step.writes.clear());
         let count = steps.len();
 
@@ -5021,20 +5122,27 @@ mod tests {
         let mut initial = replay.initialize().unwrap();
         let store = preflight(&spec, &mut initial).unwrap();
         let (send, receive) = crossbeam_channel::unbounded();
+        let (send_notice, receive_notices) = crossbeam_channel::unbounded();
         let handle = Handle::start(
             spec,
             Box::new(replay),
             initial,
             store,
             None,
-            move |update| {
-                if let Update::Execution {
+            move |update| match update {
+                Update::Execution {
                     run,
                     update: RunUpdate::Finished { state, result },
-                } = update
-                {
+                } => {
                     let _ = send.send((run, state, result));
                 }
+                Update::AttentionContext {
+                    evidence,
+                    content: Some(content),
+                } => {
+                    let _ = send_notice.send((evidence, content));
+                }
+                _ => {}
             },
         )
         .unwrap();
@@ -5045,7 +5153,11 @@ mod tests {
         let snapshot = handle.snapshot(None).unwrap();
         handle.close().unwrap();
 
-        (snapshot, receive.try_iter().collect())
+        ManagedReplay {
+            snapshot,
+            runs: receive.try_iter().collect(),
+            notices: receive_notices.try_iter().collect(),
+        }
     }
 
     #[test]
@@ -5089,7 +5201,11 @@ mod tests {
             }
             frames.push(receipt);
 
-            let (snapshot, updates) = replay_managed_frames(&mut adapter, prompt, frames);
+            let ManagedReplay {
+                snapshot,
+                runs: updates,
+                ..
+            } = replay_managed_frames(&mut adapter, prompt, frames);
             let [(finished_run, state, result)] = updates.as_slice() else {
                 panic!("expected one finished run, got {updates:?}");
             };
@@ -5283,71 +5399,228 @@ mod tests {
         }
     }
 
-    #[test]
-    fn late_failed_receipt_keeps_the_new_conversation_successful() {
-        use crate::{agent_execution::ProviderEvent, notifications::Kind};
-        let (mut adapter, run, message) = captured_legacy_run(true, "stop");
-        let request = adapter.execution.as_ref().unwrap().request.clone();
-        adapter
-            .receive(
-                json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}),
+    fn managed_test_prompt() -> (Omp, RunId, Step) {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            session_id: Some("original".into()),
+            ..Omp::default()
+        };
+        let run = RunId::new();
+        let prompt = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Review the original work".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
             )
             .unwrap();
-        let state = adapter.request("get_state");
-        adapter.receive(state_reply(&state, "new")).unwrap();
-        adapter.receive(json!({"type":"agent_start"})).unwrap();
-
-        let exact = adapter
-            .receive(json!({"type":"prompt_result","id":request,"status":"error",
-                "error":{"message":"Cost cap reached."}}))
-            .unwrap();
-        assert!(exact.events.contains(&Event::Execution {
-            run,
-            event: ProviderEvent::Finished {
-                outcome: Kind::Failed,
-            },
-        }));
-        assert!(
-            !exact
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
-        );
-
-        adapter
-            .receive(
-                json!({"type":"message_end","message":{"role":"assistant","timestamp":2,
-                "stopReason":"stop","content":[]}}),
-            )
-            .unwrap();
-        let terminal = adapter
-            .receive(json!({"type":"agent_end","isTerminal":true}))
-            .unwrap();
-        assert!(terminal.events.contains(&Event::TurnFinished {
-            key: None,
-            outcome: Kind::Succeeded,
-        }));
+        (adapter, run, prompt)
     }
 
     #[test]
-    fn duplicate_terminal_frame_preserves_unconsumed_turn_outcomes() {
+    fn late_failed_receipt_notifies_without_finishing_the_new_conversation() {
         use crate::notifications::Kind;
-        let mut adapter = Omp {
-            failed_prompt: true,
-            turn_outcome: Some(Kind::Succeeded),
-            ..Omp::default()
+        for (start_before_receipt, finish_before_receipt, finish_after_receipt) in [
+            (false, false, true),
+            (true, false, true),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let (mut adapter, run, prompt) = managed_test_prompt();
+            let request = prompt.writes[0]["id"].as_str().unwrap();
+            let terminal = json!({"type":"agent_end","isTerminal":true});
+            let mut steps: Vec<_> = [
+                json!({"type":"response","id":request,"command":"prompt","success":true}),
+                json!({"type":"agent_start"}),
+                json!({"type":"agent_end","isTerminal":false,"yielded":true}),
+                terminal.clone(),
+            ]
+            .into_iter()
+            .map(|frame| adapter.receive(frame).unwrap())
+            .collect();
+            let state = steps
+                .last()
+                .unwrap()
+                .writes
+                .iter()
+                .find(|frame| frame["type"] == "get_state")
+                .unwrap();
+            let mut switched = state_reply(state, "new");
+            switched["data"]["sessionName"] = "New conversation".into();
+            steps.push(adapter.receive(switched).unwrap());
+            if start_before_receipt {
+                steps.push(adapter.receive(json!({"type":"agent_start"})).unwrap());
+            }
+            let new_answer = json!({"type":"message_end","message":{"role":"assistant",
+                "timestamp":2,"stopReason":"stop","content":[{"type":"text","text":"New answer."}]}});
+            if finish_before_receipt {
+                steps.push(adapter.receive(new_answer.clone()).unwrap());
+                steps.push(adapter.receive(terminal.clone()).unwrap());
+            }
+
+            let failed = json!({"type":"prompt_result","id":request,"status":"error",
+                "error":{"message":"Cost cap reached."}});
+            let exact = adapter.receive(failed.clone()).unwrap();
+            let key = format!("omp-request:{request}");
+            assert!(exact.events.contains(&Event::TurnFinished {
+                key: Some(key.clone()),
+                outcome: Kind::Failed,
+            }));
+            assert!(!exact.events.contains(&Event::TurnSettled));
+            steps.push(exact);
+            steps.push(adapter.receive(failed).unwrap());
+
+            if !start_before_receipt {
+                steps.push(adapter.receive(json!({"type":"agent_start"})).unwrap());
+            }
+            if finish_after_receipt {
+                steps.push(adapter.receive(new_answer).unwrap());
+                steps.push(adapter.receive(terminal).unwrap());
+            }
+            let replay = replay_managed_steps(prompt, steps);
+            let finish_new_turn = finish_before_receipt || finish_after_receipt;
+            assert_eq!(replay.runs.len(), 1);
+            assert_eq!((replay.runs[0].0, replay.runs[0].1), (run, State::Failed));
+            assert_eq!(replay.notices.len(), 1 + usize::from(finish_new_turn));
+            let (evidence, content) = &replay.notices[usize::from(finish_before_receipt)];
+            assert_eq!((&evidence.key, evidence.kind), (&key, Kind::Failed));
+            assert_eq!(content.preview, "Cost cap reached.");
+            assert!(content.conversation.is_empty());
+            assert_eq!(replay.snapshot.session_id.as_deref(), Some("new"));
+            assert_eq!(replay.snapshot.error, None);
+            assert_eq!(replay.snapshot.parent_turn_active, !finish_new_turn);
+            if finish_new_turn {
+                let (evidence, content) = &replay.notices[usize::from(finish_after_receipt)];
+                assert_eq!(evidence.kind, Kind::Succeeded);
+                assert_eq!(content.preview, "New answer.");
+            }
+        }
+    }
+
+    #[test]
+    fn carried_prompt_failure_notifies_with_its_reason_after_a_successful_loop() {
+        use crate::notifications::Kind;
+        let (mut adapter, _, prompt) = managed_test_prompt();
+        let request = &prompt.writes[0]["id"];
+        let terminal = json!({"type":"agent_end","isTerminal":true});
+        let frames = [
+            json!({"type":"response","id":request,"command":"prompt","success":true}),
+            json!({"type":"agent_start"}),
+            terminal.clone(),
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":{"role":"assistant","timestamp":2,
+                "stopReason":"stop","content":[{"type":"text","text":"New answer."}]}}),
+            json!({"type":"prompt_result","id":request,"status":"error",
+                "error":{"message":"Cost cap reached."}}),
+            terminal.clone(),
+            terminal,
+        ];
+        let replay = replay_managed_frames(&mut adapter, prompt, frames);
+        let [(evidence, content)] = replay.notices.as_slice() else {
+            panic!("expected one failure notice, got {:?}", replay.notices);
         };
-        let duplicate = adapter
+        assert_eq!(evidence.kind, Kind::Failed);
+        assert_eq!(content.preview, "Cost cap reached.");
+        assert!(adapter.failed_prompt.is_none());
+        assert!(adapter.turn_outcome.is_none());
+    }
+
+    #[test]
+    fn terminal_without_an_observed_start_retires_legacy_continuation() {
+        use crate::notifications::Kind;
+        let mut adapter = Omp::default();
+        adapter
+            .receive(json!({"type":"message_end","message":{"role":"assistant",
+            "timestamp":1,"stopReason":"stop","content":[]}}))
+            .unwrap();
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":false}))
+            .unwrap();
+        assert!(matches!(
+            adapter.legacy_continuation,
+            Some(LegacyContinuation::Paused)
+        ));
+        let end = adapter
             .receive(json!({"type":"agent_end","isTerminal":true}))
             .unwrap();
+        assert!(adapter.legacy_continuation.is_none());
+        assert_eq!(adapter.turn_outcome, Some(Kind::Succeeded));
+        assert!(!adapter.activity.is_busy());
         assert!(
-            !duplicate
-                .events
+            !end.events
                 .iter()
                 .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
         );
-        assert!(adapter.failed_prompt);
-        assert_eq!(adapter.turn_outcome, Some(Kind::Succeeded));
+    }
+
+    #[test]
+    fn a_late_prompt_refusal_leaves_the_newer_turns_error_unchanged_until_it_ends() {
+        let (mut adapter, run, prompt) = managed_test_prompt();
+        let request = &prompt.writes[0]["id"];
+        let frames = [
+            json!({"type":"agent_start"}),
+            json!({"type":"agent_end","isTerminal":true}),
+            json!({"type":"agent_start"}),
+            json!({"type":"response","command":"prompt","id":request,"success":false,
+                "error":"The request was refused."}),
+        ];
+        let replay = replay_managed_frames(&mut adapter, prompt, frames);
+        let [(finished, State::Failed, result)] = replay.runs.as_slice() else {
+            panic!("expected one failed run, got {:?}", replay.runs);
+        };
+        assert_eq!(*finished, run);
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some("The request was refused.")
+        );
+        assert!(replay.snapshot.busy && replay.snapshot.parent_turn_active);
+        assert_eq!(replay.snapshot.error, None);
+        assert!(replay.notices.is_empty());
+    }
+
+    #[test]
+    fn terminal_before_capture_prevents_a_late_ack_from_claiming_background_output() {
+        for ack_before_terminal in [false, true] {
+            let (mut adapter, run, prompt) = managed_test_prompt();
+            let request = &prompt.writes[0]["id"];
+            let mut frames = vec![json!({"type":"agent_start"})];
+            let ack = json!({"type":"response","id":request,"command":"prompt","success":true});
+            let terminal = json!({"type":"agent_end","isTerminal":true});
+            if ack_before_terminal {
+                frames.extend([ack, terminal]);
+            } else {
+                frames.extend([terminal, ack]);
+            }
+            frames.extend([
+                json!({"type":"agent_start"}),
+                json!({"type":"message_end","message":{"role":"assistant","timestamp":2,
+                    "stopReason":"stop","content":[{"type":"text","text":"Background reply."}]}}),
+                json!({"type":"response","command":"get_session_stats","success":true,
+                    "data":{"tokens":{"input":97,"output":61}}}),
+                json!({"type":"prompt_result","id":request,"status":"completed"}),
+            ]);
+            let replay = replay_managed_frames(&mut adapter, prompt, frames);
+            let [(finished, state, result)] = replay.runs.as_slice() else {
+                panic!("expected one run, got {:?}", replay.runs);
+            };
+            assert_eq!((*finished, *state), (run, State::Succeeded));
+            assert!(result.text.is_empty());
+            assert_eq!(result.usage, chat::Usage::default());
+            assert_eq!(replay.snapshot.usage.output_tokens, 61);
+            assert!(replay.snapshot.busy && replay.snapshot.parent_turn_active);
+            assert!(
+                replay
+                    .snapshot
+                    .items
+                    .iter()
+                    .any(|item| matches!(&item.content,
+                ItemContent::Text { text, .. } if text == "Background reply."))
+            );
+            assert!(replay.notices.is_empty());
+        }
     }
 
     #[test]
@@ -5456,7 +5729,11 @@ mod tests {
             json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[answer]}),
             json!({"type":"prompt_result","id":request,"status":"completed","agentInvoked":true,"sessionSettled":false}),
         ];
-        let (snapshot, updates) = replay_managed_frames(&mut adapter, prompt, frames);
+        let ManagedReplay {
+            snapshot,
+            runs: updates,
+            ..
+        } = replay_managed_frames(&mut adapter, prompt, frames);
         let [(finished_run, state, result)] = updates.as_slice() else {
             panic!("expected one finished run, got {updates:?}");
         };
@@ -5523,7 +5800,11 @@ mod tests {
             receipt.clone(),
             receipt,
         ];
-        let (snapshot, updates) = replay_managed_frames(&mut adapter, prompt, frames);
+        let ManagedReplay {
+            snapshot,
+            runs: updates,
+            ..
+        } = replay_managed_frames(&mut adapter, prompt, frames);
         let [(finished_run, state, result)] = updates.as_slice() else {
             panic!("expected one finished run, got {updates:?}");
         };
@@ -5583,7 +5864,11 @@ mod tests {
                 json!({"type":"response","id":request,"command":"prompt","success":false,"error":reason})
             };
             frames.extend([failure.clone(), failure]);
-            let (snapshot, updates) = replay_managed_frames(&mut adapter, prompt, frames);
+            let ManagedReplay {
+                snapshot,
+                runs: updates,
+                ..
+            } = replay_managed_frames(&mut adapter, prompt, frames);
             let [(finished_run, state, result)] = updates.as_slice() else {
                 panic!("expected one finished run, got {updates:?}");
             };
@@ -6053,14 +6338,9 @@ mod tests {
             event,
             Event::Execution { .. } | Event::TurnSettled | Event::TurnFinished { .. }
         )));
-        assert!(
-            adapter
-                .execution
-                .as_ref()
-                .is_some_and(|execution| execution.run == run
-                    && execution.acknowledged_start
-                    && !execution.settled)
-        );
+        assert!(adapter.execution.as_ref().is_some_and(
+            |execution| execution.run == run && execution.capture == PromptCapture::Capturing
+        ));
     }
 
     #[test]

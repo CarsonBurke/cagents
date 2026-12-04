@@ -5313,6 +5313,22 @@ impl Actor {
             }
         }
         for event in step.events {
+            if suppress_current_notification
+                && let Event::TurnFinished {
+                    key: Some(key),
+                    outcome,
+                } = &event
+                && let Some(content) = step.detached_turn_content.take()
+            {
+                (self.notify)(Update::AttentionContext {
+                    evidence: crate::notifications::Evidence {
+                        key: key.clone(),
+                        kind: *outcome,
+                    },
+                    content: Some(content),
+                });
+                continue;
+            }
             if matches!(event, Event::TurnStartConfirmed) {
                 if !suppress_current_notification {
                     self.resident_dirty = true;
@@ -5494,12 +5510,15 @@ impl Actor {
         for (run, event) in execution_events {
             match event {
                 crate::agent_execution::ProviderEvent::Settled => {
-                    let usage = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .usage
-                        .clone();
+                    let usage = if step.execution_without_usage == Some(run) {
+                        Default::default()
+                    } else {
+                        self.state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .usage
+                            .clone()
+                    };
                     self.execution.settle(run, usage)?;
                 }
                 crate::agent_execution::ProviderEvent::Finished { outcome } => {

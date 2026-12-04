@@ -3599,11 +3599,6 @@ fn automatic_handoff(fail_publication: bool) {
         }
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
-                writes: Vec::new(),
                 events: vec![
                     Event::Ready(true),
                     Event::Session {
@@ -3611,6 +3606,7 @@ fn automatic_handoff(fail_publication: bool) {
                         title: None,
                     },
                 ],
+                ..Step::default()
             })
         }
     }
@@ -3691,10 +3687,6 @@ done
     process_recipe.program = "/bin/cat".into();
     let spec = ProcessSpec::from(&process_recipe);
     let mut initial = Step {
-        suppress_current_notification: false,
-        notification_preview: None,
-        compaction: None,
-        history_append: None,
         writes: vec![json!({"ready": true})],
         events: vec![
             Event::Ready(true),
@@ -3703,6 +3695,7 @@ done
                 title: None,
             },
         ],
+        ..Step::default()
     };
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
     let handle = Handle::start_owned(
@@ -4035,25 +4028,17 @@ fn account_recovery_requires_provider_confirmation_not_the_resume_hint() {
         }
         fn command(&mut self, _: Command) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
                 writes: vec![json!({"id":"saved-conversation"})],
-                events: Vec::new(),
+                ..Step::default()
             })
         }
         fn receive(&mut self, value: Value) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
-                writes: Vec::new(),
                 events: vec![Event::Session {
                     id: value["id"].as_str().unwrap().to_owned(),
                     title: None,
                 }],
+                ..Step::default()
             })
         }
     }
@@ -4129,11 +4114,6 @@ impl Adapter for ActiveFixture {
     }
     fn command(&mut self, command: Command) -> Result<Step, String> {
         Ok(Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
-            history_append: None,
-            writes: Vec::new(),
             events: if matches!(command, Command::Interrupt) {
                 vec![Event::Status {
                     busy: false,
@@ -4142,6 +4122,7 @@ impl Adapter for ActiveFixture {
             } else {
                 Vec::new()
             },
+            ..Step::default()
         })
     }
     fn receive(&mut self, _: Value) -> Result<Step, String> {
@@ -4237,15 +4218,11 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
     };
     let spec = ProcessSpec::from(&recipe);
     let mut initial = Step {
-        suppress_current_notification: false,
-        notification_preview: None,
-        compaction: None,
-        history_append: None,
-        writes: Vec::new(),
         events: vec![Event::Status {
             busy: true,
             detail: "working".into(),
         }],
+        ..Step::default()
     };
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
     let identity = "12345678-1234-4234-8234-123456789abc";
@@ -4433,23 +4410,15 @@ impl Adapter for Echo {
     }
     fn command(&mut self, _: Command) -> Result<Step, String> {
         Ok(Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
-            history_append: None,
             writes: vec![json!({"tick": true})],
-            events: Vec::new(),
+            ..Step::default()
         })
     }
     fn receive(&mut self, _: Value) -> Result<Step, String> {
         self.0 = !self.0;
         Ok(Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
-            history_append: None,
-            writes: Vec::new(),
             events: vec![Event::Waiting(self.0)],
+            ..Step::default()
         })
     }
 }
@@ -4521,21 +4490,12 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
         fn command(&mut self, command: Command) -> Result<Step, String> {
             assert_eq!(command, Command::Interrupt);
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
                 writes: vec![json!({"interrupt": true})],
-                events: Vec::new(),
+                ..Step::default()
             })
         }
         fn receive(&mut self, value: Value) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
-                writes: Vec::new(),
                 events: vec![if value.get("ready").is_some() {
                     Event::Session {
                         id: "12345678-1234-4234-8234-123456789abc".into(),
@@ -4547,6 +4507,7 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
                         detail: "Interrupted".into(),
                     }
                 }],
+                ..Step::default()
             })
         }
     }
@@ -4743,25 +4704,17 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
         }
         fn command(&mut self, _: Command) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
                 writes: vec![json!({"tick": true})],
-                events: Vec::new(),
+                ..Step::default()
             })
         }
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
-                writes: Vec::new(),
                 events: vec![Event::AgentAddress(chat::AgentAddress {
                     address: "a1892b93e88999a7d".into(),
                     subagent: "toolu_relocate".into(),
                 })],
+                ..Step::default()
             })
         }
     }
