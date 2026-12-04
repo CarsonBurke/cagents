@@ -53,14 +53,15 @@ const fn const_str_eq(a: &str, b: &str) -> bool {
 /// Returns the message `run` was made of to its recipient's queue, in the
 /// transaction that ends the run unsent: its prompt never reached the
 /// provider, so the message has not been received. The courier then gives it
-/// to the conversation as a message, as it would to a person's.
+/// to the conversation as a message, as it would to a person's. A message
+/// claimed by a conversation already belongs to a separate hand-over.
 pub(super) fn return_run_message_in(
     db: &Connection,
     run: crate::model::RunId,
 ) -> Result<bool, super::ExecutionError> {
     db.execute(
         "UPDATE messages SET state = 'pending', delivered_session = NULL, settled_ms = NULL
-         WHERE state = 'delivered' AND id = (
+         WHERE state = 'delivered' AND delivery_claim IS NULL AND id = (
              SELECT substr(idempotency_key, length(?2) + 1) FROM agent_runs
              WHERE id = ?1 AND substr(idempotency_key, 1, length(?2)) = ?2)",
         params![run.to_string(), MESSAGE_RUN_KEY],
@@ -74,12 +75,12 @@ pub(super) fn return_run_message_in(
 /// when it was given, and is read there: should that hand-over be refused
 /// afterwards, the courier must not give it again. Read before it arrived, a
 /// message a run was made of is returned to no queue either.
-const READ_UPDATE: &str = "UPDATE messages SET state = 'read',
+const READ_UPDATE: &str = "UPDATE messages SET state = 'read', delivery_claim = NULL,
          delivered_session = CASE state WHEN 'pending' THEN ?2 ELSE delivered_session END,
          settled_ms = CASE state WHEN 'pending' THEN ?3 ELSE settled_ms END
      WHERE id = ?1 AND state IN ('pending', 'delivered')";
 /// [`READ_UPDATE`] for a message of recipient `?4` only.
-const READ_UPDATE_IN_LINEAGE: &str = "UPDATE messages SET state = 'read',
+const READ_UPDATE_IN_LINEAGE: &str = "UPDATE messages SET state = 'read', delivery_claim = NULL,
          delivered_session = CASE state WHEN 'pending' THEN ?2 ELSE delivered_session END,
          settled_ms = CASE state WHEN 'pending' THEN ?3 ELSE settled_ms END
      WHERE id = ?1 AND state IN ('pending', 'delivered') AND recipient_lineage IS ?4";
@@ -101,8 +102,15 @@ const ELIGIBLE_PENDING: &str = "m.state = 'pending'
 fn prepare_delivery_claim(db: &Connection) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
     db.prepare_cached(&format!(
         "UPDATE messages AS m SET state = 'delivered', delivered_session = :session,
-             settled_ms = :now WHERE m.id = :id AND {ELIGIBLE_PENDING}"
+             settled_ms = :now, delivery_claim = :claim WHERE m.id = :id AND {ELIGIBLE_PENDING}"
     ))
+}
+
+/// The messages actually claimed by one conversation hand-over.
+pub(crate) struct ConversationClaim {
+    pub(crate) ids: Vec<MessageId>,
+    pub(crate) session: TerminalId,
+    token: uuid::Uuid,
 }
 
 /// Whether a message to `agent`'s conversation waits to be delivered. A
@@ -646,7 +654,7 @@ impl Registry {
         session: TerminalId,
         now: u64,
     ) -> Result<bool, String> {
-        Ok(!self.deliver_messages(&[id], session, now)?.is_empty())
+        Ok(!self.deliver_messages(&[id], session, now)?.ids.is_empty())
     }
 
     /// Every pending message `lineage` may now receive, oldest first: what
@@ -686,7 +694,8 @@ impl Registry {
         ids: &[MessageId],
         session: TerminalId,
         now: u64,
-    ) -> Result<Vec<MessageId>, String> {
+    ) -> Result<ConversationClaim, String> {
+        let token = uuid::Uuid::new_v4();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -699,6 +708,7 @@ impl Registry {
                 if update
                     .execute(rusqlite::named_params! {
                         ":id": id.to_string(), ":session": session, ":now": now as i64,
+                        ":claim": token.as_bytes().as_slice(),
                     })
                     .map_err(|error| error.to_string())?
                     == 1
@@ -708,34 +718,38 @@ impl Registry {
             }
         }
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(settled)
+        Ok(ConversationClaim {
+            ids: settled,
+            session,
+            token,
+        })
     }
 
-    /// Returns messages `session` refused to the queue they were claimed
-    /// from, together.
-    pub(crate) fn undeliver_messages(
+    /// Returns a refused claim to its queue. An inbox receipt or a newer
+    /// hand-over has already superseded the claim and takes precedence.
+    pub(crate) fn release_conversation_claim(
         &mut self,
-        ids: &[MessageId],
-        session: TerminalId,
-    ) -> Result<(), String> {
+        claim: &ConversationClaim,
+    ) -> Result<(), AcceptanceError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
+            .map_err(store_error)?;
         {
             let mut update = tx
                 .prepare_cached(
-                    "UPDATE messages SET state = 'pending', delivered_session = NULL, settled_ms = NULL
-                     WHERE id = ?1 AND state = 'delivered' AND delivered_session = ?2",
+                    "UPDATE messages SET state = 'pending', delivered_session = NULL,
+                         settled_ms = NULL, delivery_claim = NULL
+                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2",
                 )
-                .map_err(|error| error.to_string())?;
-            for id in ids {
+                .map_err(store_error)?;
+            for id in &claim.ids {
                 update
-                    .execute(params![id.to_string(), session.to_string()])
-                    .map_err(|error| error.to_string())?;
+                    .execute(params![id.to_string(), claim.token.as_bytes().as_slice()])
+                    .map_err(store_error)?;
             }
         }
-        tx.commit().map_err(|error| error.to_string())
+        tx.commit().map_err(store_error)
     }
 
     /// Settles a pending message as given to its recipient agent and accepts
@@ -765,6 +779,7 @@ impl Registry {
             .and_then(|mut update| {
                 update.execute(rusqlite::named_params! {
                     ":id": id.to_string(), ":session": session.to_string(), ":now": now as i64,
+                    ":claim": rusqlite::types::Null,
                 })
             })
             .map_err(|error| error.to_string())?
@@ -1865,32 +1880,33 @@ mod tests {
         let session = TerminalId::new();
         assert!(registry.deliver_message(second.id, session, 11).unwrap());
         let ids = [first.id, second.id, third.id];
-        assert_eq!(
-            registry.deliver_messages(&ids, session, 12).unwrap(),
-            [first.id, third.id]
-        );
+        let claim = registry.deliver_messages(&ids, session, 12).unwrap();
+        assert_eq!(claim.ids, [first.id, third.id]);
         assert!(waiting(&registry, 13).is_empty());
         assert!(
             registry
                 .deliver_messages(&ids, session, 14)
                 .unwrap()
+                .ids
                 .is_empty()
         );
 
-        // Refused, they wait again, all but the one settled before; another
-        // session's refusal returns none of them.
-        registry
-            .undeliver_messages(&ids, TerminalId::new())
-            .unwrap();
-        assert!(waiting(&registry, 15).is_empty());
-        registry
-            .undeliver_messages(&[first.id, third.id], session)
-            .unwrap();
+        // Refused, only the messages this hand-over claimed wait again.
+        registry.release_conversation_claim(&claim).unwrap();
         assert_eq!(waiting(&registry, 16), [first.id, third.id]);
         assert_eq!(
             registry.message(first.id).unwrap().unwrap().to.session,
             None
         );
+
+        // A retried release may arrive after a newer hand-over to the same
+        // session, even one with the same timestamp.
+        let newer = registry.deliver_messages(&ids, session, 12).unwrap();
+        assert_eq!(newer.ids, claim.ids);
+        registry.release_conversation_claim(&claim).unwrap();
+        assert!(waiting(&registry, 17).is_empty());
+        registry.release_conversation_claim(&newer).unwrap();
+        assert_eq!(waiting(&registry, 18), [first.id, third.id]);
     }
 
     #[test]

@@ -238,6 +238,9 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            43 => tx
+                .execute_batch("ALTER TABLE messages DROP COLUMN delivery_claim;")
+                .map_err(|error| error.to_string())?,
             42 => tx
                 .execute_batch("DROP TABLE local_pane_chat_drafts;")
                 .map_err(|error| error.to_string())?,
@@ -460,6 +463,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -492,6 +496,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         40 => &FORTY,
         41 => &FORTY_ONE,
         42 => &FORTY_TWO,
+        43 => &FORTY_THREE,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1521,32 +1526,25 @@ mod tests {
                     0
                 );
             }
-            // History22 adds only this column to an existing table. SQLite writes
-            // it after the last column, ahead of the table constraints. Compare
-            // the exact original published DDL after removing those tokens.
-            let firing = inventory
-                .iter_mut()
-                .find(|object| object.1 == "automation_firings")
-                .unwrap();
-            let column = tokens(", previous_firing TEXT").unwrap();
-            let start = firing
-                .3
-                .windows(column.len())
-                .position(|tokens| tokens == column)
-                .unwrap();
-            firing.3.drain(start..start + column.len());
-            // Schema 30 likewise adds only the channel's checkout column.
-            let channels = inventory
-                .iter_mut()
-                .find(|object| object.1 == "channels")
-                .unwrap();
-            let column = tokens(", checkout TEXT").unwrap();
-            let start = channels
-                .3
-                .windows(column.len())
-                .position(|tokens| tokens == column)
-                .unwrap();
-            channels.3.drain(start..start + column.len());
+            // Schemas 22, 30 and 43 extend existing tables. Strip the exact
+            // added columns and compare the remaining published DDL.
+            for (table, added) in [
+                ("automation_firings", ", previous_firing TEXT"),
+                ("channels", ", checkout TEXT"),
+                ("messages", ", delivery_claim BLOB"),
+            ] {
+                let ddl = &mut inventory
+                    .iter_mut()
+                    .find(|object| object.1 == table)
+                    .unwrap()
+                    .3;
+                let column = tokens(added).unwrap();
+                let start = ddl
+                    .windows(column.len())
+                    .position(|tokens| tokens == column)
+                    .unwrap();
+                ddl.drain(start..start + column.len());
+            }
             assert_eq!(
                 inventory, old_layout,
                 "other schema objects must match the published predecessor exactly"
@@ -1881,7 +1879,7 @@ mod tests {
         let _clear = Clear;
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");
