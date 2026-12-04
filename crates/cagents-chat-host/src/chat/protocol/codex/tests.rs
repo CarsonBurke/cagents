@@ -2631,6 +2631,8 @@ fn adapter() -> Codex {
         execution: None,
         children: BTreeMap::new(),
         deleted_children: VecDeque::new(),
+        unconfirmed_child_deletions: VecDeque::new(),
+        child_lineage: BTreeMap::new(),
         child_names: BTreeMap::new(),
         branch_points: Vec::new(),
         is_child: false,
@@ -5220,6 +5222,17 @@ fn a_nested_child_never_evicts_its_ancestors_to_make_room() {
     assert!(parent.children.contains_key("child-000"));
     assert!(parent.children.contains_key("child-001"));
     assert_eq!(resumes(&spawned).len(), 1);
+    let evicted = evicted[0];
+    assert!(!parent.children.contains_key(evicted));
+    assert!(!parent.listed_unloaded.contains_key(evicted));
+    assert!(!parent.child_names.contains_key(evicted));
+    parent
+        .receive(json!({"method":"thread/deleted","params":{"threadId":evicted}}))
+        .unwrap();
+    assert_deleted_child_refusal(
+        &parent.receive(command_approval(1, evicted)).unwrap(),
+        json!(1),
+    );
 }
 
 #[test]
@@ -6124,7 +6137,111 @@ fn foreign_deletion_does_not_authorize_a_reply() {
     assert!(deletion.events.is_empty() && deletion.writes.is_empty());
     assert!(parent.deleted_children.is_empty());
     let request = parent.receive(command_approval(1, "foreign")).unwrap();
-    assert!(request.writes.is_empty() && parent.requests.is_empty());
+    assert!(request.writes.is_empty() && request.events.is_empty() && parent.requests.is_empty());
+}
+
+#[test]
+fn deleting_a_child_stops_its_unloaded_descendants() {
+    let mut parent = adapter();
+    for index in 0..MAX_LIVE_CHILDREN {
+        parent
+            .receive(json!({"method":"thread/started","params":{"thread":{
+                "id":format!("child-{index}"),"parentThreadId":"thread-exact"
+            }}}))
+            .unwrap();
+    }
+    let mut listing = Step::default();
+    parent.list_children(&mut listing, None, 0, vec![]).unwrap();
+    let catalog = parent
+        .receive(json!({"id":listing.writes[0]["id"],"result":{"data":[
+            {"id":"leaf","parentThreadId":"middle","status":{"type":"active"}},
+            {"id":"middle","parentThreadId":"child-0","status":{"type":"active"}},
+            {"id":"unrelated","parentThreadId":"child-1","status":{"type":"active"}}
+        ]}}))
+        .unwrap();
+    assert!(catalog.writes.is_empty());
+    let mut snapshot = chat::Snapshot::default();
+    crate::chat::runtime::project_events_for_test(&mut snapshot, catalog.events);
+    assert_eq!(snapshot.subagents.len(), 3);
+    assert!(
+        snapshot
+            .subagents
+            .iter()
+            .all(|agent| agent.last_seen_running())
+    );
+
+    let retired = parent
+        .receive(json!({"method":"thread/deleted","params":{"threadId":"child-0"}}))
+        .unwrap();
+    crate::chat::runtime::project_events_for_test(&mut snapshot, retired.events);
+    for agent in &snapshot.subagents {
+        if agent.id == "unrelated" {
+            assert!(agent.last_seen_running());
+        } else {
+            assert_eq!(agent.status, ToolStatus::Stopped, "{}", agent.id);
+            assert!(!agent.last_seen_running());
+        }
+    }
+    for (id, thread) in [(1, "middle"), (2, "leaf")] {
+        assert_deleted_child_refusal(
+            &parent.receive(command_approval(id, thread)).unwrap(),
+            json!(id),
+        );
+    }
+}
+
+#[test]
+fn a_deletion_before_discovery_only_authorizes_refusal_after_lineage_is_known() {
+    let mut parent = adapter();
+    let mut listing = Step::default();
+    parent.list_children(&mut listing, None, 0, vec![]).unwrap();
+    parent
+        .receive(json!({"method":"thread/deleted","params":{"threadId":"child"}}))
+        .unwrap();
+    let unowned = parent.receive(command_approval(1, "child")).unwrap();
+    assert!(unowned.writes.is_empty() && unowned.events.is_empty());
+
+    let stale = parent
+        .receive(json!({"id":listing.writes[0]["id"],"result":{"data":[
+            {"id":"grandchild","parentThreadId":"child","status":{"type":"active"}},
+            {"id":"child","parentThreadId":"thread-exact","status":{"type":"active"}}
+        ]}}))
+        .unwrap();
+    assert!(stale.events.is_empty() && stale.writes.is_empty());
+    for (id, thread) in [(2, "child"), (3, "grandchild")] {
+        assert_deleted_child_refusal(
+            &parent.receive(command_approval(id, thread)).unwrap(),
+            json!(id),
+        );
+    }
+    assert!(parent.children.is_empty() && parent.requests.is_empty());
+}
+
+#[test]
+fn a_known_deleted_child_stays_retired_after_a_long_conversation() {
+    let mut parent = adapter();
+    let started = |id: &str| {
+        json!({"method":"thread/started","params":{"thread":{
+            "id":id,"parentThreadId":"thread-exact"
+        }}})
+    };
+    for index in 0..=MAX_DELETED_CHILDREN {
+        let id = format!("child-{index}");
+        let discovery = parent.receive(started(&id)).unwrap();
+        parent
+            .receive(json!({"method":"thread/deleted","params":{"threadId":id}}))
+            .unwrap();
+        parent
+            .receive(json!({"id":discovery.writes[0]["id"],"result":{}}))
+            .unwrap();
+    }
+    assert!(!parent.deleted_children.iter().any(|id| id == "child-0"));
+    let stale = parent.receive(started("child-0")).unwrap();
+    assert!(stale.writes.is_empty() && stale.events.is_empty());
+    assert_deleted_child_refusal(
+        &parent.receive(command_approval(1, "child-0")).unwrap(),
+        json!(1),
+    );
 }
 
 #[test]

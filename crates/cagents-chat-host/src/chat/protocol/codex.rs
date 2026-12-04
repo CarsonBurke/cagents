@@ -575,6 +575,8 @@ fn create_inner(
             execution: None,
             children: BTreeMap::new(),
             deleted_children: VecDeque::new(),
+            unconfirmed_child_deletions: VecDeque::new(),
+            child_lineage: BTreeMap::new(),
             child_names: BTreeMap::new(),
             branch_points: Vec::new(),
             is_child: false,
@@ -999,6 +1001,12 @@ struct Codex {
     /// Recently deleted child IDs, oldest first. Their transcripts remain
     /// in the roster, while this connection refuses late requests by ID.
     deleted_children: VecDeque<String>,
+    /// A deletion can precede the listing that establishes ownership. Keep
+    /// these IDs separately so foreign deletions cannot displace known ones.
+    unconfirmed_child_deletions: VecDeque<String>,
+    /// Owned child IDs and their first known parent, including children
+    /// without a live parser or a nickname.
+    child_lineage: BTreeMap<String, ChildLineage>,
     /// Where the nickname shown for each child was learned, by child ID. It
     /// outlives a child's parser, which a crowded conversation can evict and
     /// readmit.
@@ -1040,6 +1048,12 @@ struct ChildFrameBuffer {
     encoded_bytes: usize,
 }
 
+#[derive(Default)]
+struct ChildLineage {
+    parent: Option<String>,
+    deleted: bool,
+}
+
 impl ChildFrameBuffer {
     fn encoded_bytes_after(&self, frame: &Value) -> Option<usize> {
         if self.frames.len() >= MAX_CHILD_HYDRATION_FRAMES {
@@ -1071,6 +1085,7 @@ const MAX_LIVE_CHILDREN: usize = 32;
 
 const MAX_CHILD_ID_BYTES: usize = 256;
 const MAX_DELETED_CHILDREN: usize = 256;
+const MAX_CHILD_LINEAGE: usize = 1024;
 
 /// How many subagent threads one listing publishes, across its pages. The
 /// listing is newest first, so the newest children are the ones read and
@@ -1408,14 +1423,21 @@ impl Codex {
         step: &mut Step,
     ) -> Result<bool, String> {
         if self.is_child
-            || id.is_empty()
-            || id.len() > MAX_CHILD_ID_BYTES
+            || !valid_child_id(id)
             || self.thread.as_deref() == Some(id)
             || self.is_deleted_child(id)
             || !self.remember_child_parent(id, parent_thread(metadata), step)
         {
             return Ok(false);
         }
+        let parent = self
+            .child_lineage
+            .get(id)
+            .and_then(|known| known.parent.as_deref())
+            .or_else(|| {
+                parent_thread(metadata).filter(|parent| *parent != id && valid_child_id(parent))
+            })
+            .map(str::to_owned);
         let discovered = !self.children.contains_key(id);
         let status = agent_status(&metadata["status"]);
         let only_listed_running =
@@ -1431,7 +1453,7 @@ impl Codex {
                 // Codex reads a nested child only through its loaded parent,
                 // so the child's ancestors never make room for it.
                 let mut ancestors = std::collections::BTreeSet::new();
-                let mut ancestor = parent_thread(metadata);
+                let mut ancestor = parent.as_deref();
                 while let Some(parent) = ancestor
                     && ancestors.len() < MAX_LIVE_CHILDREN
                     && ancestors.insert(parent)
@@ -1490,9 +1512,7 @@ impl Codex {
             child.cwd = self.cwd.clone();
             child.expected_home = self.expected_home.clone();
             child.is_child = true;
-            child.parent_child = parent_thread(metadata)
-                .filter(|parent| *parent != id)
-                .map(str::to_owned);
+            child.parent_child = parent;
             let previous = self.listed_unloaded.remove(id);
             let awaiting_observation =
                 only_listed_running || (previous == Some(true) && status.is_none());
@@ -1508,7 +1528,11 @@ impl Codex {
             // Codex resumes a nested child only through its loaded parent and
             // refuses it while that parent's own read is still outstanding,
             // as it is when one listing discovers both.
-            match parent_thread(metadata).filter(|parent| self.child_resume_pending(parent)) {
+            match self.children[id]
+                .parent_child
+                .as_deref()
+                .filter(|parent| self.child_resume_pending(parent))
+            {
                 Some(parent) => self
                     .waiting_child_resumes
                     .entry(parent.into())
@@ -1608,12 +1632,35 @@ impl Codex {
         )
     }
     fn is_deleted_child(&self, id: &str) -> bool {
-        self.deleted_children.iter().any(|deleted| deleted == id)
+        self.child_lineage
+            .get(id)
+            .is_some_and(|known| known.deleted)
+            || self.deleted_children.iter().any(|deleted| deleted == id)
+    }
+
+    fn remember_deletion(ids: &mut VecDeque<String>, id: &str) {
+        if let Some(index) = ids.iter().position(|previous| previous == id) {
+            ids.remove(index);
+        } else if ids.len() == MAX_DELETED_CHILDREN {
+            ids.pop_front();
+        }
+        ids.push_back(id.into());
     }
 
     /// Metadata can establish a child's lineage after an ancestor is gone.
     fn remember_child_parent(&mut self, id: &str, parent: Option<&str>, step: &mut Step) -> bool {
-        let parent = parent.filter(|parent| *parent != id);
+        let parent = parent.filter(|parent| *parent != id && valid_child_id(parent));
+        if self.child_lineage.len() < MAX_CHILD_LINEAGE || self.child_lineage.contains_key(id) {
+            let known = self.child_lineage.entry(id.into()).or_default();
+            if known.parent.is_none() {
+                known.parent = parent.map(str::to_owned);
+            }
+        }
+        let parent = self
+            .child_lineage
+            .get(id)
+            .and_then(|known| known.parent.as_deref())
+            .or(parent);
         if let Some(parent) = parent
             && let Some(child) = self.children.get_mut(id)
         {
@@ -1624,6 +1671,15 @@ impl Codex {
             .get(id)
             .and_then(|child| child.parent_child.as_deref())
             .or(parent);
+        let observed_deletion = self
+            .unconfirmed_child_deletions
+            .iter()
+            .position(|deleted| deleted == id);
+        if let Some(index) = observed_deletion {
+            self.unconfirmed_child_deletions.remove(index);
+            self.retire_child_tree(id, "thread/deleted", step);
+            return false;
+        }
         if parent.is_some_and(|parent| self.is_deleted_child(parent)) {
             self.retire_child_tree(id, "thread/closed", step);
             return false;
@@ -2724,26 +2780,33 @@ impl Codex {
         }
     }
     fn retire_child_tree(&mut self, root: &str, method: &str, step: &mut Step) {
-        let mut threads = BTreeSet::from([root.to_owned()]);
-        // Nested children depend on the deleted thread for their connection.
-        loop {
-            let descendants: Vec<_> = self
-                .children
-                .iter()
-                .filter(|(id, child)| {
-                    !threads.contains(id.as_str())
-                        && child
-                            .parent_child
-                            .as_deref()
-                            .is_some_and(|id| threads.contains(id))
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            if descendants.is_empty() {
-                break;
+        let threads = {
+            // Include catalog-only descendants and live children beyond the
+            // lineage cache. A visited set also handles cyclic metadata.
+            let mut descendants = BTreeMap::<&str, Vec<&str>>::new();
+            for (id, known) in &self.child_lineage {
+                if let Some(parent) = known.parent.as_deref() {
+                    descendants.entry(parent).or_default().push(id);
+                }
             }
-            threads.extend(descendants);
-        }
+            for (id, child) in &self.children {
+                if let Some(parent) = child.parent_child.as_deref()
+                    && !self.child_lineage.contains_key(id)
+                {
+                    descendants.entry(parent).or_default().push(id);
+                }
+            }
+            let mut threads = BTreeSet::new();
+            let mut visit = vec![root];
+            while let Some(id) = visit.pop() {
+                if threads.insert(id.to_owned())
+                    && let Some(children) = descendants.get(id)
+                {
+                    visit.extend(children);
+                }
+            }
+            threads
+        };
         self.clear_child_requests(|thread| threads.contains(thread), step);
         self.waiting_child_resumes.retain(|parent, waiting| {
             waiting.retain(|id| !threads.contains(id));
@@ -2793,13 +2856,14 @@ impl Codex {
                     model: None,
                 });
             }
-            if !self.is_deleted_child(&id) {
-                if self.deleted_children.len() == MAX_DELETED_CHILDREN {
-                    self.deleted_children.pop_front();
-                }
-                self.deleted_children.push_back(id);
+            if id != root && !self.is_deleted_child(&id) {
+                Self::remember_deletion(&mut self.deleted_children, &id);
+            }
+            if let Some(known) = self.child_lineage.get_mut(&id) {
+                known.deleted = true;
             }
         }
+        Self::remember_deletion(&mut self.deleted_children, root);
     }
 
     fn clear_child_requests(&mut self, matches_thread: impl Fn(&str) -> bool, step: &mut Step) {
@@ -2829,9 +2893,14 @@ impl Codex {
         }
         let child = thread.is_some_and(|id| self.children.contains_key(id));
         if !child && (thread.is_none() || thread != self.thread.as_deref()) {
-            // A shared connection may see non-thread-scoped auth requests. Never
-            // answer another thread's approval or manufacture authentication.
-            step.events.push(Event::Error { message: format!("Codex request {method} is not scoped to this thread and cannot be answered here"), fatal: false });
+            // A scoped request can belong to another conversation or a
+            // retired child whose ID aged out. Neither is this turn's error.
+            if thread.is_some() {
+                tracing::debug!(method, "Ignoring a request for an unowned Codex thread");
+            } else {
+                // Non-thread-scoped auth requests still need a diagnostic.
+                step.events.push(Event::Error { message: format!("Codex request {method} is not scoped to this thread and cannot be answered here"), fatal: false });
+            }
             return Ok(());
         }
         if self.requests.len() < MAX_PENDING {
@@ -4438,9 +4507,16 @@ impl Codex {
                                 continue;
                             }
                             if let Some(id) = thread["id"].as_str()
+                                && valid_child_id(id)
+                                && self.thread.as_deref() != Some(id)
                                 && !self.is_deleted_child(id)
                             {
-                                if parent_deleted {
+                                if parent_deleted
+                                    || self
+                                        .unconfirmed_child_deletions
+                                        .iter()
+                                        .any(|deleted| deleted == id)
+                                {
                                     self.discover_child_as(
                                         id,
                                         thread,
@@ -4689,18 +4765,24 @@ impl Codex {
             if method == "thread/deleted" {
                 // The app-server is shared. A deletion alone does not
                 // establish that a thread belongs to this conversation.
-                if !id.is_empty()
-                    && id.len() <= MAX_CHILD_ID_BYTES
-                    && !self.is_deleted_child(id)
-                    && (self.children.contains_key(id)
+                if valid_child_id(id) && !self.is_deleted_child(id) {
+                    if self.children.contains_key(id)
                         || self.listed_unloaded.contains_key(id)
                         || self.child_names.contains_key(id)
+                        || self.child_lineage.contains_key(id)
                         || self
                             .children
                             .values()
-                            .any(|child| child.parent_child.as_deref() == Some(id)))
-                {
-                    self.retire_child_tree(id, method, &mut step);
+                            .any(|child| child.parent_child.as_deref() == Some(id))
+                        || self
+                            .child_lineage
+                            .values()
+                            .any(|known| known.parent.as_deref() == Some(id))
+                    {
+                        self.retire_child_tree(id, method, &mut step);
+                    } else {
+                        Self::remember_deletion(&mut self.unconfirmed_child_deletions, id);
+                    }
                 }
                 return Ok(step);
             }
@@ -5645,6 +5727,10 @@ fn parent_thread(metadata: &Value) -> Option<&str> {
     metadata["parentThreadId"]
         .as_str()
         .or_else(|| metadata["source"]["subAgent"]["thread_spawn"]["parent_thread_id"].as_str())
+}
+
+fn valid_child_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_CHILD_ID_BYTES
 }
 
 /// The task a child was given, as its agent path names it.
