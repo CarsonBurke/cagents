@@ -144,6 +144,89 @@ class Scenario:
         return [{"id": identifier, "result": result}, *after]
 
 
+class SaturatedChildren(Scenario):
+    """Two settled children in the opposite order to their thread IDs."""
+
+    def __init__(self):
+        super().__init__()
+        self.kept, self.evicted, self.extra, self.new = (
+            str(uuid.UUID(int=value)) for value in (255, 1, 128, 129)
+        )
+        self.names = {self.kept: "Atlas", self.evicted: "Briar"}
+        self.names.update((str(uuid.UUID(int=index)), f"Worker {index - 1:02}")
+                          for index in range(2, 32))
+        self.names.update({self.extra: "Cedar", self.new: "Dune"})
+        self.active = set(self.names) - {self.kept, self.evicted, self.extra}
+
+    def metadata(self, thread):
+        if thread == self.parent:
+            return {**super().metadata(thread), "name": "Capacity review"}
+        return {"id": thread, "parentThreadId": self.parent,
+                "agentNickname": self.names[thread],
+                "status": {"type": "active" if thread in self.active else "idle"}}
+
+    def request(self, frame, codex_home):
+        identifier, method = frame.get("id"), frame.get("method")
+        params = frame.get("params", {})
+        thread = params.get("threadId")
+        if identifier is not None and method == "thread/list":
+            names = list(self.names)
+            ids = [self.extra] if params.get("cursor") else names[:32]
+            return [{"id": identifier, "result": {"data": [self.metadata(key) for key in ids],
+                    "nextCursor": None if params.get("cursor") else "overflow"}}]
+        if identifier is not None and method == "thread/resume" and thread in self.names:
+            status = "inProgress" if thread in self.active else "completed"
+            text = f"{self.names[thread]} reviewed the dependency list."
+            if thread == self.kept and thread not in self.active:
+                status = "failed"
+            turn = {"id": f"turn-{thread}", "status": status, "itemsView": "full",
+                    "items": [{"id": "report", "type": "agentMessage", "text": text}]}
+            return [{"id": identifier, "result": {"thread": self.metadata(thread),
+                    "model": "fixture-mini", "initialTurnsPage": {"data": [turn], "nextCursor": None}}}]
+        if identifier is not None and method == "turn/interrupt" and thread == self.extra:
+            if params.get("turnId") != "cedar-restart" or self.extra not in self.active:
+                return [{"id": identifier, "error": {"code": -32602, "message": "No such active turn"}}]
+            self.active.remove(self.extra)
+            return [{"id": identifier, "result": {}},
+                    {"method": "turn/completed", "params": {"threadId": self.extra,
+                        "turn": {"id": "cedar-restart", "status": "interrupted", "items": []}}}]
+        return super().request(frame, codex_home)
+
+    def notifications(self, text, parent_turn):
+        def notify(method, thread, **params):
+            return {"method": method, "params": {"threadId": thread, **params}}
+
+        def turn(thread, status):
+            return {"id": thread, "status": status, "items": []}
+
+        def item(thread, turn_id, **fields):
+            return notify("item/completed", thread, turnId=turn_id, item=fields)
+
+        frames = [notify("turn/started", self.parent, turn=turn(parent_turn, "inProgress"))]
+        if "Add a subagent" in text:
+            frames.append(item(self.parent, parent_turn, type="subAgentActivity", id="spawn",
+                               kind="started", agentThreadId=self.new, agentNickname="Dune"))
+            frames.append(item(self.kept, f"turn-{self.kept}", type="agentMessage", id="late",
+                               text="Atlas identified the dependency mismatch."))
+            answer = "Dune joined the review."
+        elif "Restart Cedar" in text:
+            # The remaining settled subscription is busy again, leaving no
+            # capacity for Cedar when its activity reaches the parent.
+            self.active.add(self.kept)
+            frames.append(notify("turn/started", self.kept, turn=turn("atlas-restart", "inProgress")))
+            frames.append(item(self.parent, parent_turn, type="subAgentActivity", id="restart",
+                               kind="interacted", agentThreadId=self.extra, agentNickname="Cedar"))
+            self.active.add(self.extra)
+            frames.append(notify("turn/started", self.extra,
+                                 turn=turn("cedar-restart", "inProgress")))
+            answer = "Cedar resumed the review."
+        else:
+            answer = "The review is ready."
+        frames.append(item(self.parent, parent_turn, type="agentMessage", id="answer", text=answer))
+        frames.append(notify("turn/completed", self.parent, turn=turn(parent_turn, "completed")))
+        return frames
+
+
 def serve(connection, codex_home, scenario, request_lock):
     header = bytearray()
     while b"\r\n\r\n" not in header:
@@ -188,7 +271,8 @@ def main():
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
     listener.listen()
-    scenario, request_lock = Scenario(), threading.Lock()
+    scenario = SaturatedChildren() if (home / "fixture-saturated-children").is_file() else Scenario()
+    request_lock = threading.Lock()
     while True:
         connection, _ = listener.accept()
         def worker(connection=connection):
