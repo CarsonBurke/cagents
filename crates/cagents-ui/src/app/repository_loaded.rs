@@ -97,6 +97,27 @@ impl Cagents {
             result => result,
         };
         self.refresh_ui.projects.remove(&project_id);
+        if let Some(repository) = self.shared_repository_loads.remove(&project_id) {
+            self.shared_repositories_in_flight.remove(&repository);
+            let closed = self.project_ui.closed.contains(&repository)
+                || result.as_ref().is_ok_and(|loaded| {
+                    self.project_ui.closed.contains(&loaded.project.repository)
+                });
+            if closed || result.is_err() {
+                if !closed {
+                    self.shared_repository_retries.insert(repository);
+                }
+                self.repository_generations.remove(&project_id);
+                if let Some(cancel) = self.repository_pr_cancellations.remove(&project_id) {
+                    cancel.cancel();
+                }
+                self.github_availability.remove(&project_id);
+                self.refresh_ui.forget_project(project_id);
+                // A background adoption has no sidebar row or user intent
+                // to report a failure against. The shared entry can be retried.
+                return ControlFlow::Break(Task::none());
+            }
+        }
         self.refresh_ui.finished(
             project_id,
             result

@@ -4939,9 +4939,13 @@ pub struct Cagents {
     workspace_model: workspace_model_sync::WindowModel,
     /// The browser panes agent sessions opened, as this window knows them.
     browser_agents: browser_agents::State,
-    /// Repositories this window has already been asked to open on the shared
-    /// model's behalf. Asking twice would mint a second project on one checkout.
-    workspace_model_opens: HashSet<PathBuf>,
+    /// Shared local checkouts with an adoption load in flight.
+    shared_repositories_in_flight: HashSet<PathBuf>,
+    /// The original model key for each provisional local project ID.
+    shared_repository_loads: HashMap<ProjectId, PathBuf>,
+    /// Unavailable checkouts wait for a full workspace refresh, so settling
+    /// another repository's load does not immediately retry them.
+    shared_repository_retries: HashSet<PathBuf>,
     workspace_model_rx: async_channel::Receiver<workspace_model_sync::ModelUpdate>,
     workspace_model_tx: workspace_model_sync::ModelPublisher,
     activation_rx: async_channel::Receiver<instance::UiActivation>,
@@ -16829,7 +16833,9 @@ impl Application for Cagents {
             shared_views,
             workspace_model: Default::default(),
             browser_agents,
-            workspace_model_opens: HashSet::new(),
+            shared_repositories_in_flight: HashSet::new(),
+            shared_repository_loads: HashMap::new(),
+            shared_repository_retries: HashSet::new(),
             workspace_model_rx,
             workspace_model_tx,
             activation_rx,
