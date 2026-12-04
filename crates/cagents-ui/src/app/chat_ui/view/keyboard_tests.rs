@@ -21,7 +21,8 @@ fn shift_tab_from_the_composer_reaches_a_notice_dismiss() {
     // can't take, which #3444 found unreachable.
     shift_tab_reaches_dismiss(
         |runtime| {
-            runtime.composer_note = Some("This provider can't take attachments.".into());
+            runtime.note_attempt("This provider can't take attachments.");
+            runtime.settle_composer_note();
         },
         |message, target| matches!(message, Message::ChatUi(Action::DismissComposerNote(found)) if *found == target),
     );
