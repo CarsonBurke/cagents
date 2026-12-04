@@ -591,7 +591,8 @@ def test_command(lane, packages=None, checkout=None):
 
 
 def background_environment(*, yielding):
-    environment = dict(os.environ, CAGENTS_BUILD_REMOTE="fw16", CAGENTS_BUILD_IDLE="1")
+    environment = dict(os.environ, CAGENTS_BUILD_REMOTE="fw16",
+                       CAGENTS_BUILD_IDLE="1" if yielding else "queued")
     if yielding:
         # Limit the slot wait too if this gate offloads.
         environment["CAGENTS_BUILD_YIELD"] = "1"

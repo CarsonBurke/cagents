@@ -183,6 +183,9 @@ Environment:
   CAGENTS_BUILD_IDLE=1   Build in the background of every other build and
                          test: only on CPU time nothing else wants, with
                          Cargo jobs of its own
+  CAGENTS_BUILD_IDLE=queued
+                         Give queued background work a low CPU weight and
+                         its own Cargo jobs
   CAGENTS_BUILD_YIELD=1  Build at idle priority and exit 124 if shares
                          are busy or another build starts waiting
 

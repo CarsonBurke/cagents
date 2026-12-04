@@ -1229,6 +1229,12 @@ class IdleBuilds(unittest.TestCase):
         # Idle only among its siblings, which must be app.slice and background.slice.
         self.assertNotIn("-", build_host.IDLE_SLICE)
 
+    def test_a_queued_background_scope_gets_a_positive_cpu_weight(self):
+        with unittest.mock.patch.dict(os.environ, {build_host.IDLE_SETTING: "queued"}):
+            self.assertTrue(build_host.idle())
+            self.assertEqual(self.scope_slice(True), f"--slice={build_host.QUEUED_SLICE}")
+        self.assertIn("CPUWeight=5", build_host.BACKGROUND_SLICE_SETTINGS[build_host.QUEUED_SLICE])
+
     def test_the_idle_slice_is_made_idle_and_capped_where_it_differs(self):
         calls = []
 

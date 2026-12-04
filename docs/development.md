@@ -873,7 +873,8 @@ it throttles builds whose peaks coincide after all.
 The main sentinel tries background checks, bisection and tests at idle CPU
 priority with private Cargo jobs and opportunistic memory admission. On a
 busy host, these attempts can exit 124 and resume later. After two deferrals
-the pass joins the ordinary queue and completes at idle CPU priority.
+the pass joins the ordinary queue and uses a low positive CPU weight, so
+it can finish even when the host has no idle CPU time.
 Checks resume the same revision. Tests reuse completed lanes only for the
 newest checked revision, including lanes that reported a code failure.
 I/O priority hints apply only on schedulers that honor them. Tests that
@@ -1095,7 +1096,7 @@ After the test lanes finish, the sentinel bisects any check failures and
 reports the test verdict. It then builds the three executables
 [native evidence](#native-evidence) uses and keeps them under `builds/` for the
 six newest built commits, about 0.6 GiB each. This build joins the ordinary
-queue at idle CPU priority and keeps its shares until compilation finishes.
+queue at low CPU priority and keeps its shares until compilation finishes.
 An interrupted admission or publication is retried. Native evidence copies a cached build when
 available and builds the requested commit when needed.
 

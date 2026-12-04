@@ -964,7 +964,7 @@ if Path('warning-' + lane).exists():
         self.assertLess(report, evidence)
         self.assertIsNone(calls[evidence][2]["admission_timeout"])
         self.assertIsNone(calls[evidence][2]["yield"])
-        self.assertEqual(calls[evidence][2]["idle"], "1")
+        self.assertEqual(calls[evidence][2]["idle"], "queued")
         self.assertFalse((self.state / "builds" / tip).exists())
         state = json.loads((self.state / "state.json").read_text())
         self.assertEqual(state["tested"], tip)

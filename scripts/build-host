@@ -541,8 +541,8 @@ def prepare_slice(name=BUILD_SLICE):
         return False
     # The idle slice throttles itself at half the builds' memory, before it
     # could squeeze the build slice beside it.
-    cap = budget() // (2 if name == IDLE_SLICE else 1) // 4096 * 4096
-    wanted = [f"MemoryHigh={cap}", *(IDLE_SLICE_SETTINGS if name == IDLE_SLICE else ())]
+    cap = budget() // (2 if name != BUILD_SLICE else 1) // 4096 * 4096
+    wanted = [f"MemoryHigh={cap}", *BACKGROUND_SLICE_SETTINGS.get(name, ())]
     try:
         shown = systemctl("show", name, *(f"--property={setting.split('=')[0]}" for setting in wanted))
         if shown.returncode != 0:
@@ -909,13 +909,23 @@ MANAGER_VARIABLES = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 IDLE_SETTING = "CAGENTS_BUILD_IDLE"
 # A dash would nest it in another slice.
 IDLE_SLICE = "cagentsidle.slice"
-IDLE_SLICE_SETTINGS = ("CPUWeight=idle", "IOWeight=1")
+QUEUED_SLICE = "cagentslow.slice"
+BACKGROUND_SLICE_SETTINGS = {
+    IDLE_SLICE: ("CPUWeight=idle", "IOWeight=1"),
+    # A queued sentinel holds real memory shares. It needs a small CPU
+    # entitlement even when the host has no idle CPU to give it.
+    QUEUED_SLICE: ("CPUWeight=5", "IOWeight=1"),
+}
 YIELD_SETTING = "CAGENTS_BUILD_YIELD"
 YIELD_AFTER = 1.0
 
 
 def idle():
-    return os.environ.get(IDLE_SETTING) == "1" or yielding()
+    return os.environ.get(IDLE_SETTING) in ("1", "queued") or yielding()
+
+
+def idle_slice():
+    return QUEUED_SLICE if os.environ.get(IDLE_SETTING) == "queued" else IDLE_SLICE
 
 
 def yielding():
@@ -968,7 +978,7 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
         settings = [f"{name}={environment[name]}" if name in environment else f"--unset={name}"
                     for name in MANAGER_VARIABLES]
         command = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-                   f"--slice={IDLE_SLICE if idle else BUILD_SLICE}", f"--unit={unit}",
+                   f"--slice={idle_slice() if idle else BUILD_SLICE}", f"--unit={unit}",
                    "--property=TimeoutStopSec=5", "--",
                    "env", *sorted(settings, key=lambda setting: not setting.startswith("--")),
                    *command]
@@ -1328,7 +1338,7 @@ class Build:
                 # under `cargo-gate exec`, runs in its scope, with its
                 # jobserver, which its environment names.
                 self.nested = within_build()
-                self.scoped = not self.nested and (prepare_slice(IDLE_SLICE) if idle() else prepare_slice())
+                self.scoped = not self.nested and (prepare_slice(idle_slice()) if idle() else prepare_slice())
                 self.jobserver = None
                 if (self.scoped or self.nested and lost_jobserver()) and not idle():
                     try:
