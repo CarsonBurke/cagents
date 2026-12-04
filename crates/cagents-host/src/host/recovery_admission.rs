@@ -63,6 +63,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::Authenticate { .. }
         | R::BuildInfo
         | R::StartupState
+        | R::DaemonStatus
         | R::ProviderStatus
         | R::List
         | R::ListPage { .. }
@@ -383,6 +384,7 @@ pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), Pr
                 | ClientRequest::Authenticate { .. }
                 | ClientRequest::BuildInfo
                 | ClientRequest::StartupState
+                | ClientRequest::DaemonStatus
                 | ClientRequest::List
                 | ClientRequest::ListPage { .. }
                 | ClientRequest::ReadTerminalLineage { .. }

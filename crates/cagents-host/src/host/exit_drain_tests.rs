@@ -34,14 +34,6 @@ static READY: OnceLock<mpsc::Sender<Result<SharedHost, String>>> = OnceLock::new
 static STARTUP: OnceLock<std::sync::Mutex<StartupObservation>> = OnceLock::new();
 static PENDING_CLIENTS: Mutex<BTreeSet<[u8; 16]>> = Mutex::new(BTreeSet::new());
 static RETAINED_CONFIRMATION: Mutex<Option<RetainedConfirmation>> = Mutex::new(None);
-static UNWIND_OWNER_CLEANUP: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub(super) fn unwind_owner_cleanup_once() {
-    if UNWIND_OWNER_CLEANUP.swap(false, Ordering::Relaxed) {
-        panic!("fixture owner cleanup unwound before sending a result");
-    }
-}
 
 struct RetainedConfirmation {
     session: TerminalId,
@@ -782,40 +774,8 @@ fn owner_cleanup_unwind_retries_before_sealing_ordinary_exit() {
     let Some(root) = private_runtime(NAME) else {
         return;
     };
-    let paths = RuntimePaths::discover().unwrap();
-    let (host, completed, running) = run_host();
-    let mut rpc = Rpc::connect(&paths.socket);
-    let source = session(&root);
-    assert!(matches!(
-        rpc.request(ClientRequest::Spawn {
-            session: source.clone(),
-            options: TerminalSpawnOptions::default(),
-        })
-        .unwrap(),
-        ServerResponse::Spawned { terminal } if terminal.session.id == source.id
-    ));
-    let owner = host.lock().unwrap().terminals[&source.id]
-        .handle
-        .holder_identity()
-        .unwrap()
-        .clone();
-    let mut root_pin = OriginalPin::new(owner.root.pid as u32);
-    let mut holder_pin = OriginalPin::new(owner.holder.pid as u32);
-
-    UNWIND_OWNER_CLEANUP.store(true, Ordering::Relaxed);
-    assert!(matches!(
-        rpc.request(ClientRequest::Shutdown).unwrap(),
-        ServerResponse::ShutdownAccepted
-    ));
-    // Keep the connection open and send no further request or test wake.
-    assert_eq!(
-        completed.recv_timeout(EVENTUALLY).unwrap().unwrap_err(),
-        "cagents daemon I/O failed: Ordinary owner cleanup stopped"
-    );
-    running.join().unwrap();
-    root_pin.prove_reaped();
-    holder_pin.prove_reaped();
-    assert!(!paths.socket.exists());
+    owner_cleanup_tests::EARLY_UNWINDS.store(1, Ordering::Relaxed);
+    owner_cleanup_tests::assert_exit_after_retry(&root);
 }
 
 #[test]
@@ -958,4 +918,5 @@ fn pending_exit_keeps_actual_checked_close_and_fences_late_registration() {
 
 pub(super) mod lifecycle_retention_tests;
 mod native_startup_shutdown_tests;
+pub(super) mod owner_cleanup_tests;
 mod startup_recovery_tests;

@@ -145,6 +145,7 @@ impl HostState {
             } else {
                 None
             };
+            self.retry_failed_ordinary_exit_cleanup();
             Some((record, reservation))
         } else {
             None

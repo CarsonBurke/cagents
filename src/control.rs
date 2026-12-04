@@ -2540,6 +2540,21 @@ impl ControlClient {
         }
     }
 
+    /// Read the serving daemon's version and lifecycle state without starting it.
+    pub fn daemon_status(&mut self) -> Result<terminal::ipc::DaemonStatus, ControlError> {
+        if self.protocol() < terminal::ipc::DAEMON_STATUS_PROTOCOL {
+            return Ok(terminal::ipc::DaemonStatus {
+                version: self.daemon_version()?,
+                startup: self.startup_state()?,
+                shutdown: None,
+            });
+        }
+        match self.request_strict(ClientRequest::DaemonStatus)? {
+            ServerResponse::DaemonStatus(status) => Ok(status),
+            response => Err(unexpected_response("daemon status", &response)),
+        }
+    }
+
     pub fn shutdown_with_policy(
         &mut self,
         require_empty: bool,
@@ -3748,6 +3763,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::Work(_) => "work",
         ServerResponse::RetiredChannelWork => "channel_work",
         ServerResponse::StartupState(_) => "startup_state",
+        ServerResponse::DaemonStatus(_) => "daemon_status",
         ServerResponse::DeviceOperation { .. } => "device_operation",
         ServerResponse::DeviceTrust(_) => "device_trust",
         ServerResponse::PeerChallenge { .. } => "peer_challenge",

@@ -223,6 +223,7 @@ fn may_release_retention(request: &ClientRequest) -> bool {
             | ClientRequest::ReadMobileBridges { .. }
             | ClientRequest::WatchDeviceStats
             | ClientRequest::ProviderStatus
+            | ClientRequest::DaemonStatus
     )
 }
 
@@ -504,37 +505,40 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
         let hold = matches!(request, ClientRequest::Attach { .. }).then(|| delivery.replay_hold());
         // Register even before ordinary exit starts: its writer can enter
         // after process_request releases control, before this reply is queued.
+        // Retrying shutdown can also let the worker finish before the stop reply.
         // The final HostMutex seal closes acquisition before any handler effect.
-        let _custody_reply = if matches!(
-            &request,
-            ClientRequest::ChatStart { .. }
-                | ClientRequest::ChatStartInPane { .. }
-                | ClientRequest::ChatStartSelected { .. }
-                | ClientRequest::ChatResumeDirect { .. }
-                | ClientRequest::CloseTerminalChecked { .. }
-                | ClientRequest::CloseTerminalSource { .. }
-                | ClientRequest::ReleaseCompletedTerminal { .. }
-                | ClientRequest::ShutdownTerminal { .. }
-                | ClientRequest::ChatClose { .. }
-                | ClientRequest::ChatCloseRetained { .. }
-                | ClientRequest::DeviceOperation {
-                    operation: crate::device_service::Operation::CloseSessions(_)
-                        | crate::device_service::Operation::CloseTerminalRetained(_)
-                        | crate::device_service::Operation::Git {
-                            operation:
-                                crate::device_service::GitOperation::CloseAndRemoveWorktree { .. },
-                            ..
-                        },
-                }
-                | ClientRequest::Agent {
-                    operation: crate::agent_execution::Operation::Close(_)
-                        | crate::agent_execution::Operation::CloseInterrupted { .. },
-                    ..
-                }
-        ) || matches!(
-            &request,
-            ClientRequest::ChatLostProcesses { end, .. } if !end.is_empty()
-        ) {
+        let _custody_reply = if exit_retry_request(&request)
+            || matches!(
+                &request,
+                ClientRequest::ChatStart { .. }
+                    | ClientRequest::ChatStartInPane { .. }
+                    | ClientRequest::ChatStartSelected { .. }
+                    | ClientRequest::ChatResumeDirect { .. }
+                    | ClientRequest::CloseTerminalChecked { .. }
+                    | ClientRequest::CloseTerminalSource { .. }
+                    | ClientRequest::ReleaseCompletedTerminal { .. }
+                    | ClientRequest::ShutdownTerminal { .. }
+                    | ClientRequest::ChatClose { .. }
+                    | ClientRequest::ChatCloseRetained { .. }
+                    | ClientRequest::DeviceOperation {
+                        operation: crate::device_service::Operation::CloseSessions(_)
+                            | crate::device_service::Operation::CloseTerminalRetained(_)
+                            | crate::device_service::Operation::Git {
+                                operation:
+                                    crate::device_service::GitOperation::CloseAndRemoveWorktree { .. },
+                                ..
+                            },
+                    }
+                    | ClientRequest::Agent {
+                        operation: crate::agent_execution::Operation::Close(_)
+                            | crate::agent_execution::Operation::CloseInterrupted { .. },
+                        ..
+                    }
+            )
+            || matches!(
+                &request,
+                ClientRequest::ChatLostProcesses { end, .. } if !end.is_empty()
+            ) {
             match CustodyReply::new(&host, client_id) {
                 Ok(reply) => Some(reply),
                 Err(error) => {
@@ -652,11 +656,23 @@ fn exit_inspection_request(request: &ClientRequest) -> bool {
         request,
         ClientRequest::BuildInfo
             | ClientRequest::StartupState
+            | ClientRequest::DaemonStatus
             | ClientRequest::List
             | ClientRequest::ListPage { .. }
             | ClientRequest::ReadTerminalLineage { .. }
             | ClientRequest::ListResidentTerminals
             | ClientRequest::Authenticate { .. }
+    )
+}
+
+fn exit_retry_request(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::Shutdown
+            | ClientRequest::ShutdownV1 {
+                version: SHUTDOWN_VERSION,
+                operation: ShutdownOperation::Stop { .. },
+            }
     )
 }
 
@@ -699,9 +715,11 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
             | ClientRequest::TerminalAcknowledge { .. }
             | ClientRequest::AcknowledgeRedraw { .. }
             | ClientRequest::WatchTerminals
+            | ClientRequest::ShutdownTerminal { .. }
             | ClientRequest::CloseTerminalChecked { .. }
             | ClientRequest::CloseTerminalSource { .. }
-    ) {
+    ) || (state.ordinary_exit_cleanup_failed() && exit_retry_request(request))
+    {
         return Ok(());
     }
     if let ClientRequest::ShutdownV1 { version, .. } = request
@@ -1690,9 +1708,16 @@ fn process_wire_request(
     // publishing a preflight capability or requesting termination. This only
     // observes custody already published now; quarantine can publish later.
     // A malformed wire revision keeps its existing UnsupportedVersion result.
-    let shutdown_admission = matches!(&request, ClientRequest::Shutdown)
+    let shutdown_request = matches!(&request, ClientRequest::Shutdown)
         || matches!(&request, ClientRequest::ShutdownV1 { version, .. }
             if *version == SHUTDOWN_VERSION);
+    // Retrying an already committed stop only schedules another custody check.
+    let shutdown_admission = shutdown_request
+        && !(exit_retry_request(&request)
+            && host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ordinary_exit_cleanup_failed());
     // An update's review refuses too: preparing the update it confirms
     // would, after the update interrupted every running turn.
     if (shutdown_admission || matches!(&request, ClientRequest::UpgradeImpact { .. }))
@@ -2469,6 +2494,15 @@ fn process_admitted_request(
             Vec::new(),
             false,
         )),
+        ClientRequest::DaemonStatus => {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let status = crate::terminal_ipc::DaemonStatus {
+                version: crate::version().into(),
+                startup: state.startup_state(),
+                shutdown: Some(state.shutdown_state()),
+            };
+            Ok((ServerResponse::DaemonStatus(status), Vec::new(), false))
+        }
         ClientRequest::PrepareUpgrade {
             capability,
             relaunch_agents,
