@@ -4350,9 +4350,8 @@ pub(super) struct Runtime {
     /// rather than follow its newest items: by a seek, which holds it, and
     /// until a refresh, which follows them again.
     window_held: bool,
-    /// Last item in the live window when a scroll moved the reader off its end
-    /// while the command lane was busy.
-    deferred_hold: Option<u64>,
+    /// Whether the reader left the live end while the command lane was busy.
+    deferred_hold: bool,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,
@@ -5771,7 +5770,7 @@ impl Runtime {
     fn retarget(&mut self, target: Target) {
         if self.target != target {
             self.reopening_queue_source = None;
-            self.deferred_hold = None;
+            self.deferred_hold = false;
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -5963,7 +5962,7 @@ impl Runtime {
             history_estimate: Default::default(),
             sought: None,
             window_held: false,
-            deferred_hold: None,
+            deferred_hold: false,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
@@ -6000,7 +5999,7 @@ impl Runtime {
         self.history_estimate.take();
         self.sought = None;
         self.window_held = false;
-        self.deferred_hold = None;
+        self.deferred_hold = false;
         self.observed_scroll.borrow_mut().clear();
         self.scroll_memory.clear();
         self.selection_document.get_mut().clear();
@@ -6745,6 +6744,12 @@ impl Runtime {
             .get(&None)
             .copied()
             .unwrap_or(self.scroll)
+    }
+
+    fn live_window_end(&self) -> Option<u64> {
+        (self.window_items().count() as u64)
+            .checked_sub(1)
+            .map(|offset| self.snapshot.history.before + offset)
     }
 
     fn needs_latest_history(&self) -> bool {
@@ -8232,10 +8237,16 @@ impl Runtime {
         self.visible.load(Ordering::Relaxed)
     }
 
+    fn set_disconnected(&mut self, disconnected: bool) {
+        self.disconnected = disconnected;
+        if disconnected {
+            self.deferred_hold = false;
+        }
+    }
+
     pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
         if !visible {
             self.file_suggestions.clear();
-            self.deferred_hold = None;
             // A strip that is no longer drawn hears no pointer leave it, so
             // the hold the pointer took on it ends here instead.
             self.child_strip_hold = None;
@@ -10651,7 +10662,7 @@ impl Cagents {
         if let Some(handle) = runtime.handle().cloned() {
             runtime.refresh();
             if !handle.is_connected() {
-                runtime.disconnected = true;
+                runtime.set_disconnected(true);
             }
         }
         if let Some(failure) = refused
@@ -11401,7 +11412,7 @@ impl Cagents {
             }
             Named::Home | Named::End => {
                 if *key == Named::End && runtime.selected_subagent.is_none() {
-                    runtime.deferred_hold = None;
+                    runtime.deferred_hold = false;
                 }
                 let edge = if *key == Named::Home {
                     scroll::Edge::Start
@@ -16040,7 +16051,7 @@ impl Cagents {
         let unsent = runtime.commands.abandon();
         runtime.commands.forget_unconfirmed();
         runtime.restore_outgoing(unsent);
-        runtime.disconnected = false;
+        runtime.set_disconnected(false);
         runtime.error = error;
         runtime.refresh();
         self.replace_chat_conversation(target.card, draft.clone());
@@ -16106,16 +16117,25 @@ impl Cagents {
         {
             return Task::none();
         }
-        if let Some(index) = runtime.deferred_hold.take()
-            && matches!(
+        if runtime.deferred_hold {
+            // A hidden pane with follow-ups still receives updates. Otherwise
+            // wait for the visibility wake and, if needed, a fresh body.
+            if (!runtime.is_visible() && runtime.followups.is_empty())
+                || runtime.presentation_evicted
+            {
+                return Task::none();
+            }
+            runtime.deferred_hold = false;
+            if matches!(
                 runtime.deferred_page,
                 None | Some(HistoryNavigation::EarlierEdge)
-            )
-            && !runtime.window_held
-            && !runtime.snapshot.has_later
-            && !runtime.parent_scroll().at_bottom()
-        {
-            return self.chat_send(target, Command::Seek { index }, false);
+            ) && !runtime.window_held
+                && !runtime.snapshot.has_later
+                && !runtime.parent_scroll().at_bottom()
+                && let Some(index) = runtime.live_window_end()
+            {
+                return self.chat_send(target, Command::Seek { index }, false);
+            }
         }
         let page = match runtime.deferred_page.take() {
             Some(page) => page,
@@ -16209,7 +16229,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        runtime.deferred_hold = None;
+        runtime.deferred_hold = false;
         match sought {
             view::Sought::Cached { index, at } => self.seek_history(target, index, Some(at)),
             // The provider hands history over a page at a time, back from
@@ -16397,7 +16417,7 @@ impl Cagents {
             _ => {}
         }
         if pending.page.is_some() || pending.seeks() {
-            runtime.deferred_hold = None;
+            runtime.deferred_hold = false;
         }
         if let Some(page) = pending.page {
             if page == view::Page::Latest {
@@ -17942,7 +17962,7 @@ impl Cagents {
                             runtime.complete_exit_queue = false;
                             let previous_session =
                                 std::mem::replace(&mut runtime.session, session.clone());
-                            runtime.disconnected = false;
+                            runtime.set_disconnected(false);
                             // Whatever the old handle was still sending may
                             // or may not have arrived. It comes back to the
                             // composer, which lets go of it if the
@@ -18455,7 +18475,7 @@ impl Cagents {
                             // the actor the resume may already have ended.
                             runtime.resume_failed = attempt.intent == chat::Intent::Resume
                                 && runtime.resumes_in_place();
-                            runtime.disconnected = !runtime.resume_failed;
+                            runtime.set_disconnected(!runtime.resume_failed);
                             self.observe_agent_activity_for_card(target.card, None);
                             Task::none()
                         } else if matches!(
@@ -18768,7 +18788,7 @@ impl Cagents {
                         }
                     }
                     if let Wake::Disconnected(error) = wake {
-                        runtime.disconnected = true;
+                        runtime.set_disconnected(true);
                         runtime.error = Some(error);
                         runtime.side_question_lost();
                     }
@@ -18961,7 +18981,7 @@ impl Cagents {
                         if runtime.queued.is_some() && !handle.has_accepted_user_input() {
                             return self.revert_chat_draft(target, Some(error));
                         }
-                        runtime.disconnected = true;
+                        runtime.set_disconnected(true);
                         runtime.error = Some(error);
                         runtime.side_question_lost();
                     }
@@ -19874,7 +19894,7 @@ impl Cagents {
                     if runtime.selected_subagent.is_some() {
                         return Task::none();
                     }
-                    runtime.deferred_hold = None;
+                    runtime.deferred_hold = false;
                     if runtime
                         .commands
                         .iter()
@@ -20814,7 +20834,7 @@ impl Cagents {
                     runtime.find_navigation.cancel_all();
                     runtime.child_picker = None;
                     if selected != runtime.selected_subagent {
-                        runtime.deferred_hold = None;
+                        runtime.deferred_hold = false;
                         runtime.restore_find_disclosures();
                         runtime.find_matches.clear();
                         runtime.find_index = 0;
@@ -21163,7 +21183,7 @@ impl Cagents {
                 };
                 runtime.find_navigation.cancel();
                 if runtime.selected_subagent.is_none() {
-                    runtime.deferred_hold = None;
+                    runtime.deferred_hold = false;
                     runtime.scroll_memory.cancel_landing();
                     runtime.sought = None;
                     runtime.deferred_page = None;
@@ -21685,6 +21705,7 @@ impl Cagents {
                 if preserve
                     && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card)
                 {
+                    runtime.deferred_hold = false;
                     runtime.show(false);
                     runtime.parked_queue = snapshot
                         .queued_messages
@@ -21816,7 +21837,7 @@ impl Cagents {
                 }
                 runtime.scroll = scroll;
                 if scroll.at_bottom() {
-                    runtime.deferred_hold = None;
+                    runtime.deferred_hold = false;
                     if !runtime.snapshot.has_later {
                         runtime.unseen_activity = false;
                     }
@@ -21870,14 +21891,9 @@ impl Cagents {
                     {
                         runtime.deferred_page = None;
                     }
-                    if runtime.deferred_hold.is_none() {
-                        runtime.deferred_hold = (runtime.window_items().count() as u64)
-                            .checked_sub(1)
-                            .map(|offset| runtime.snapshot.history.before + offset);
-                    }
-                    if runtime.commands.is_idle()
-                        && runtime.queued.is_none()
-                        && let Some(index) = runtime.deferred_hold.take()
+                    runtime.deferred_hold = !runtime.commands.is_idle() || runtime.queued.is_some();
+                    if !runtime.deferred_hold
+                        && let Some(index) = runtime.live_window_end()
                     {
                         hold = self.chat_send(target, Command::Seek { index }, false);
                     }
