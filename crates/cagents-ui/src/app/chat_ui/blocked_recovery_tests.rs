@@ -378,13 +378,8 @@ fn blocked_fresh_keeps_source_and_draft_until_checked_close_and_rejects_stale_me
     }
 }
 
-fn shared_fresh_app(
-    connected: bool,
-) -> (
-    Cagents,
-    CardId,
-    Option<crate::app::workspace_model_sync::TestModelRequests>,
-) {
+/// A stopped conversation in a shared channel pane, as every window shows it.
+fn shared_blocked_app() -> (Cagents, CardId) {
     use crate::model::{ChannelId, ProjectChannel, ProjectId};
     use crate::workspace_model::views::{Pane, Scope, View};
 
@@ -413,6 +408,17 @@ fn shared_fresh_app(
         panes: vec![pane.clone()],
     }];
     app.shared_views.initialize(scope, vec![pane]);
+    (app, card)
+}
+
+fn shared_fresh_app(
+    connected: bool,
+) -> (
+    Cagents,
+    CardId,
+    Option<crate::app::workspace_model_sync::TestModelRequests>,
+) {
+    let (mut app, card) = shared_blocked_app();
     let (publisher, requests) = crate::app::workspace_model_sync::test_model_channel();
     app.workspace_model_tx = publisher;
     let requests = connected.then_some(requests);
@@ -421,6 +427,107 @@ fn shared_fresh_app(
     let closing = fresh_close_request(&app, card);
     drop(app.handle_chat_ui(fresh_close_answer(closing, Ok(()))));
     (app, card, requests)
+}
+
+/// Another window's Start a new conversation publishes a draft under the
+/// pane's allocation. Returns the draft after this window projects it.
+fn publish_peer_fresh(app: &mut Cagents, card: CardId) -> chat::Session {
+    let CardKind::Chat(source) = app.workspace_model.views[0].panes[0].kind.clone() else {
+        panic!("the shared pane holds a chat");
+    };
+    let fresh = source.fresh_start().expect("a named conversation can start fresh");
+    assert_eq!(fresh.id, source.id);
+    let mut view = app.workspace_model.views[0].clone();
+    view.revision += 1;
+    view.panes[0].kind = CardKind::Chat(fresh.clone());
+    app.workspace_model.views = vec![view];
+    assert_eq!(app.workspace_model.views[0].panes[0].id, card);
+    drop(app.reconcile_shared_views());
+    fresh
+}
+
+#[test]
+fn a_stopped_pane_follows_a_new_conversation_another_window_started() {
+    let (mut app, card) = shared_blocked_app();
+    assert!(app.chat_offers_fresh_conversation(card));
+    let fresh = publish_peer_fresh(&mut app, card);
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(fresh.clone())
+    );
+    assert!(
+        !matches!(app.cards.get(&card), Some(CardRuntime::Chat(runtime))
+            if runtime.session.launch.session_id.is_some()),
+        "the refused conversation no longer stands in for the pane"
+    );
+    assert!(!app.chat_ui.blocked_starts.contains_key(&card));
+    assert!(!app.chat_offers_fresh_conversation(card));
+    // What the reader was composing opens in the new conversation.
+    let kept = match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime.composer.text(),
+        _ => app.chat_ui.drafts[&card].clone(),
+    };
+    assert_eq!(kept, "Keep this unsent note.");
+    assert!(!app.chat_ui.started_elsewhere.contains(&card));
+    let notice = app.status.as_ref().unwrap();
+    assert_eq!(
+        notice.message,
+        format!(
+            "{} {}",
+            blocked_recovery::REPLACED_ELSEWHERE,
+            blocked_recovery::REPLACED_KEEPS_MESSAGE
+        )
+    );
+    // Attaching the new conversation settles attach notices, not this one.
+    assert!(notice.key.is_none());
+}
+
+#[test]
+fn a_stopped_pane_with_nothing_unsent_only_explains_the_new_conversation() {
+    let (mut app, card) = shared_blocked_app();
+    let target = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::new());
+    publish_peer_fresh(&mut app, card);
+    assert!(!app.chat_ui.drafts.contains_key(&card));
+    assert_eq!(
+        app.status.as_ref().unwrap().message,
+        blocked_recovery::REPLACED_ELSEWHERE
+    );
+}
+
+#[test]
+fn a_live_or_starting_pane_is_not_taken_down_for_a_peer_fresh() {
+    // A conversation still running here is not a stopped one to let go of.
+    let (mut app, card) = shared_blocked_app();
+    let target = chat_runtime(&app, card).target;
+    let view = app.chat_runtime_mut(target).unwrap();
+    view.start_blocked = None;
+    view.error = None;
+    view.set_disconnected(false);
+    Arc::make_mut(&mut view.snapshot).exited = false;
+    publish_peer_fresh(&mut app, card);
+    assert_eq!(chat_runtime(&app, card).target, target);
+
+    // A start of this window's own settles before the pane follows.
+    let (mut app, card) = shared_blocked_app();
+    let target = chat_runtime(&app, card).target;
+    let draft = match &app.card_state(card).unwrap().kind {
+        CardKind::Chat(session) => session.clone(),
+        _ => unreachable!(),
+    };
+    app.chat_ui.fresh_starts.insert(
+        card,
+        blocked_recovery::PendingFreshStart::for_test(app.workspace_model.identity, draft),
+    );
+    let CardKind::Chat(source) = app.workspace_model.views[0].panes[0].kind.clone() else {
+        unreachable!()
+    };
+    assert!(!app.chat_shows_replaced_conversation(card, &source.fresh_start().unwrap()));
+    app.chat_ui.fresh_starts.remove(&card);
+    assert!(app.chat_shows_replaced_conversation(card, &source.fresh_start().unwrap()));
+    assert_eq!(chat_runtime(&app, card).target, target);
 }
 
 #[test]

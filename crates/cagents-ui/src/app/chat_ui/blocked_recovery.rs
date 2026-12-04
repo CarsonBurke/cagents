@@ -5,6 +5,8 @@ pub(in crate::app) const HEADLINE: &str = "This conversation didn’t open.";
 pub(in crate::app) const RESTART_HEADLINE: &str =
     "This conversation can't be reopened until you restart this computer.";
 pub(super) const DRAFT_HEADLINE: &str = "This conversation couldn't start.";
+pub(in crate::app) const REPLACED_ELSEWHERE: &str = "Another window started a new conversation in this tab. The earlier conversation is still in History.";
+pub(in crate::app) const REPLACED_KEEPS_MESSAGE: &str = "Your unsent message is kept.";
 pub(super) const DRAFT_GUIDANCE: &str = "Your message is kept. Copy it into a new conversation, or see Details for why this one couldn't start.";
 pub(super) const FRESH_EXPLANATION: &str = "Starts a new conversation in this tab, keeping any unsent message; closing the tab discards it. The old conversation isn't deleted, but this tab stops pointing at it.";
 pub(super) const RESTART_GUIDANCE: &str = "Leave this tab open and restart this computer when convenient. The next time cagents starts, it reopens the conversation here, with any unsent message.";
@@ -41,6 +43,17 @@ pub(super) struct PendingFreshStart {
     pub(super) registry: uuid::Uuid,
     operation: uuid::Uuid,
     pub(super) draft: chat::Session,
+}
+
+#[cfg(test)]
+impl PendingFreshStart {
+    pub(super) fn for_test(registry: uuid::Uuid, draft: chat::Session) -> Self {
+        Self {
+            registry,
+            operation: uuid::Uuid::new_v4(),
+            draft,
+        }
+    }
 }
 
 /// Why a refused conversation's composer sends nothing, in its empty field;
@@ -830,6 +843,58 @@ impl Cagents {
             ));
         }
         Task::none()
+    }
+
+    /// Whether `card` still shows a stopped conversation that its shared pane
+    /// has since replaced, as Start a new conversation in another window
+    /// does. The pane keeps its allocation, so only the conversation its
+    /// provider named tells the two apart. A start or close under way here
+    /// settles first; a live conversation is never taken down this way.
+    pub(in crate::app) fn chat_shows_replaced_conversation(
+        &self,
+        card: CardId,
+        canonical: &chat::Session,
+    ) -> bool {
+        if self.chat_start_pending(card)
+            || self.chat_ui.phases.contains_key(&card)
+            || self.holds_reopen(card)
+        {
+            return false;
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return false;
+        };
+        let shown = &runtime.session;
+        let stopped =
+            runtime.start_blocked.is_some() || runtime.disconnected || runtime.provider_stopped();
+        stopped
+            && shown.id == canonical.id
+            && shown.launch.session_id.is_some()
+            && shown.launch.session_id != canonical.launch.session_id
+            && !chat::is_confirmed_identity_update(shown, canonical)
+            && !chat::is_retained_resume_successor(shown, canonical)
+    }
+
+    /// Lets go of the stopped conversation `card` showed before another
+    /// window replaced it, so the pane attaches to what it holds now. What
+    /// the reader was composing opens in the new conversation's composer, as
+    /// Start a new conversation in this window would keep it. The notice
+    /// carries no key: attaching the new conversation settles the card's
+    /// attach notices, and this one explains that attachment.
+    pub(in crate::app) fn release_replaced_conversation(&mut self, card: CardId) {
+        self.chat_ui.blocked_starts.remove(&card);
+        self.chat_ui.fresh_offers.remove(&card);
+        self.chat_ui.capacity_offers.remove(&card);
+        // The text was written to a different conversation, so it is never
+        // mistaken for a repeat of the new conversation's first message.
+        self.carry_unsent_chat(card, false);
+        let kept = self.chat_ui.drafts.contains_key(&card)
+            || self.chat_ui.draft_attachments.contains_key(&card);
+        self.status = Some(TransientNotice::warning(if kept {
+            format!("{REPLACED_ELSEWHERE} {REPLACED_KEEPS_MESSAGE}")
+        } else {
+            REPLACED_ELSEWHERE.to_owned()
+        }));
     }
 
     pub(in crate::app) fn is_pending_fresh_chat_edit(

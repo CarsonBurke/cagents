@@ -5288,10 +5288,19 @@ impl Cagents {
                         ));
                         continue;
                     }
-                    if *saved != pane.kind && !resuming {
+                    // Start a new conversation keeps the pane's allocation, so
+                    // a window still showing the stopped conversation it
+                    // replaced would otherwise keep showing it, with actions
+                    // that no longer apply to what the pane holds.
+                    let replaced = matches!(&pane.kind, CardKind::Chat(canonical)
+                        if self.chat_shows_replaced_conversation(pane.id, canonical));
+                    if replaced {
+                        self.release_replaced_conversation(pane.id);
+                    }
+                    if (*saved != pane.kind || replaced) && !resuming {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
-                        let same_session = match (&*saved, &pane.kind) {
+                        let same_session = !replaced && match (&*saved, &pane.kind) {
                             (CardKind::Terminal(a), CardKind::Terminal(b)) => a.id == b.id,
                             (CardKind::Chat(a), CardKind::Chat(b)) => a.id == b.id,
                             (a, b) => a == b,

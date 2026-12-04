@@ -18601,8 +18601,26 @@ impl Cagents {
                         } else {
                             Task::none()
                         };
+                        // A start that lost the shared pane to a conversation
+                        // another window began shows that conversation, not
+                        // the refused one, whose only action would close it.
+                        let moved_on = self
+                            .workspace_model
+                            .views
+                            .iter()
+                            .flat_map(|view| &view.panes)
+                            .any(|pane| {
+                                pane.id == target.card
+                                    && matches!(&pane.kind, CardKind::Chat(canonical)
+                                        if self.chat_shows_replaced_conversation(target.card, canonical))
+                            });
                         return Task::batch([
                             self.drain_terminal(target.card, 0),
+                            if moved_on {
+                                self.reconcile_shared_views()
+                            } else {
+                                Task::none()
+                            },
                             cleanup,
                             running,
                             if update_refused {
