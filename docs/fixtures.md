@@ -536,8 +536,9 @@ repository, the forge copies every seed into the app's avatar cache,
 for the evidence task's named instance (`cagents-development` for an unnamed run)
 with the owner in lower case, and gives it a fresh modification time, so the
 app reads it instead of downloading. Write the seed first, as below. The app
-loads each owner's avatar once, as soon as an open project has both the remote
-and the switch, and remembers a missing one until it restarts.
+loads each owner's avatar once while any open project uses that owner, and
+retries a missing avatar when the owner is opened again after the last project
+using it closes.
 
 For a worktree's pull request, `home/.config/fixture-forge-prs.json` holds an
 array in the shape `gh pr list --json` prints; `PR_VIEW_FIELDS` in

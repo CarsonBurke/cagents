@@ -308,6 +308,11 @@ impl Cagents {
                 );
                 self.github_availability
                     .insert(project_id, loaded.github.clone());
+                let avatar = self.project_ui.project_avatar_task(
+                    &mut sidebar_project,
+                    &loaded.github,
+                    loaded.review_binding.as_ref(),
+                );
                 if let Some(existing) = self
                     .sidebar_model
                     .projects
@@ -403,7 +408,7 @@ impl Cagents {
                     task,
                     pending,
                     pr_enrichment,
-                    self.project_avatar_task(project_id),
+                    avatar,
                     if open_cards {
                         self.reconcile_workspace_model_for_repository(&loaded.project.repository)
                     } else {

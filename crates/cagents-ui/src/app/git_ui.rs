@@ -1140,6 +1140,9 @@ impl Cagents {
                     row.revoke_github();
                 }
                 row.github_status = availability.label().into();
+                let avatar =
+                    self.project_ui
+                        .project_avatar_task(row, &availability, binding.as_deref());
                 self.observe_pull_requests(|seen| seen.take_listed(archived.seen()));
                 self.show_listed_pull_requests(project, &availability);
                 self.update_review_binding(project, &availability, binding.map(|binding| *binding));
@@ -1156,6 +1159,7 @@ impl Cagents {
                 self.github_availability.insert(project, availability);
                 return Task::batch([
                     cleanup,
+                    avatar,
                     self.open_pending_pull_requests(project),
                     self.update_review_requests(review_request_ui::Action::Tick),
                     self.start_git_reads(),
