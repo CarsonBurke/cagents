@@ -3069,12 +3069,7 @@ impl RemoteActor {
     ) {
         // Some already-running helpers advertised seal recognition after
         // receiving a legacy startup without access to recorded receipts.
-        if !self.accepts_mailbox_evidence()
-            || !has_frame_capability(
-                &self.0.identity.record,
-                crate::agent_execution::mailbox::FRAMES_CAPABILITY,
-            )
-        {
+        if !self.accepts_mailbox_evidence() {
             let _ = self.0.frames.set(recognizer);
         }
     }
@@ -5845,12 +5840,9 @@ mod frame_capability_tests {
         ));
 
         let mut current = RemoteActor::completed_failure_fixture();
-        record
-            .build
-            .as_mut()
-            .unwrap()
-            .capabilities
-            .push(EVIDENCE_CAPABILITY.into());
+        let capabilities = &mut record.build.as_mut().unwrap().capabilities;
+        capabilities.retain(|capability| capability != FRAMES_CAPABILITY);
+        capabilities.push(EVIDENCE_CAPABILITY.into());
         Arc::get_mut(&mut current.0).unwrap().identity.record = record;
         current.open_mailbox_frames(recognize);
         assert!(!current.opens_frames_for_helper());

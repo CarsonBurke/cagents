@@ -51,6 +51,11 @@
 # steered message only that many seconds after it arrives, as a provider slow
 # to acknowledge it does: past the sender's short wait, its row says the
 # message was handed over and arrives at the turn's next step.
+# To replay the receipt-write overlap, use a fresh native-evidence session
+# with COURIER_SCENE_LEAD=claude COURIER_SCENE_CASES=steered and
+# COURIER_SCENE_RECEIPT_LOCK_MS=90. Use 450 to exercise retry after the
+# helper's initial receipt lookup times out. The lock timing is recorded in
+# logs/receipt-lock-SIDE.txt.
 set -euo pipefail
 
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
@@ -78,6 +83,11 @@ case $lead in
     *) printf '%s\n' "courier-steer-scene: no lead agent $lead" >&2; exit 2 ;;
 esac
 cases=" ${COURIER_SCENE_CASES:-steered prompted} "
+receipt_lock_ms=${COURIER_SCENE_RECEIPT_LOCK_MS:-}
+if [ -n "$receipt_lock_ms" ] && { [ "$lead" != claude ] || [ "$cases" != ' steered ' ]; }; then
+    printf '%s\n' 'courier-steer-scene: the receipt replay needs a Claude lead and only the steered case' >&2
+    exit 2
+fi
 case $cases in
     *' stopped '*)
         [ "$lead" = claude ] || {
@@ -400,6 +410,21 @@ printf '%q send release-lead %q\n' "$cli" 'The checks passed on main; tag the re
 spawn release-notes claude 'Release notes' 'Tell the release lead the checks passed.'
 show 'Release notes'
 await 'checks passed\.$|Told the release' 90
+if [ -n "$receipt_lock_ms" ]; then
+    show 'Release lead'
+    /usr/bin/python3 "$here/courier-receipt-lock.py" \
+        "$fixture/data/cagents-development/workspace-model.mailbox-frames.sqlite3" \
+        "$config/fixture-release.steered" --hold-ms "$receipt_lock_ms" |
+        tee "$CAGENTS_EVIDENCE_TASK/logs/receipt-lock-$SIDE.txt"
+    await 'Thanks, that changes|what I do next' 30
+    if [ "$SIDE" = after ] || [ "$receipt_lock_ms" -lt 250 ]; then
+        await 'Message from' 15
+    elif [ "$receipt_lock_ms" -ge 350 ]; then
+        await 'cagents message|cagents reply' 15
+    fi
+    shot courier-receipt
+    exit 0
+fi
 row_shot steered-sender "$steered"
 rm -f "$config/fixture-queue-seconds"
 case $cases in

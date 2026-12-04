@@ -1,4 +1,6 @@
 mod acp_queue_custody;
+#[cfg(target_os = "linux")]
+mod courier_receipts;
 mod login_recovery;
 
 #[test]
