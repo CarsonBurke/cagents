@@ -6707,6 +6707,67 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
     }
 }
 
+/// The account's usage ring stands where its avatar would, inside the
+/// footer at every width, and says its window and figure to a screen
+/// reader. A sole account shows the ring alone: there is no picker to open,
+/// so no control to focus.
+#[test]
+fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
+    let gauge = crate::app::account_ui::AccountGauge {
+        fraction: 0.05,
+        tone: crate::app::account_ui::ChipTone::Exhausted,
+        label: "Session usage: 5% left".into(),
+        rows: Vec::new(),
+        notes: Vec::new(),
+    };
+    let name = "Synthetic account with a long name";
+    for width in [280.0_f32, 440.0, 600.0, 900.0] {
+        let fit = FooterFit::for_width(width);
+        for choosable in [true, false] {
+            // A draft, whose account can still be chosen.
+            let (mut runtime, _handle) = furnished_runtime();
+            runtime.connection = Connection::Draft;
+            let accounts = ChatAccounts {
+                current: name,
+                gauge: Some(&gauge),
+                choosable,
+                choices: Default::default(),
+            };
+            let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
+            let names = laid.footer_names.join(" | ");
+            let expected = match (fit == FooterFit::Wide, choosable) {
+                (true, true) => format!("Choose an account, {}", gauge.label),
+                (true, false) => gauge.label.clone(),
+                (false, true) => format!("Choose an account, now {name}, {}", gauge.label),
+                (false, false) => format!("Account: {name}, {}", gauge.label),
+            };
+            let (bounds, _) = laid
+                .footer_name_bounds
+                .iter()
+                .zip(&laid.footer_names)
+                .find(|(_, said)| **said == expected)
+                .unwrap_or_else(|| {
+                    panic!("{expected:?} is said at {width}, choosable {choosable}: {names}")
+                });
+            let footer = laid.footer;
+            assert!(
+                bounds.x >= footer.x && bounds.x + bounds.width <= footer.x + footer.width,
+                "the ring stays in the footer at {width}: {bounds:?} in {footer:?}"
+            );
+            assert_eq!(
+                laid.controls.contains_key("chat-account-picker"),
+                choosable,
+                "a picker only where there is a choice, at {width}"
+            );
+            assert_eq!(
+                laid.footer_text.join(" | ").contains(name),
+                fit == FooterFit::Wide,
+                "the name is drawn only where the footer is wide, at {width}"
+            );
+        }
+    }
+}
+
 #[test]
 fn footer_starts_and_ends_beneath_the_composer_glyphs() {
     let roles = [

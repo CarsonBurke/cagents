@@ -8030,6 +8030,64 @@ fn chat_selection_commands_open_exclusive_pickers_without_changing_the_draft() {
     assert!(!chat_runtime(&app, card).account_picker);
 }
 
+/// A sole signed-in account has nothing to choose: its conversation shows
+/// its usage where the account would, but neither the account shortcut nor
+/// its command opens a picker.
+#[test]
+fn a_sole_account_shows_its_usage_and_its_shortcut_opens_nothing() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let system = crate::account::Account::system(Provider::Codex).id();
+    app.account_ui.set_session_usage_fixture(&system, Some(0.4));
+    let card = draft_chat(&mut app);
+    let launch = chat_runtime(&app, card).session.launch.clone();
+    let accounts = app
+        .chat_accounts(launch.provider, &launch.recipe)
+        .expect("a sole account's usage still shows");
+    assert!(!accounts.choosable);
+    assert_eq!(
+        accounts.gauge.map(|gauge| gauge.label.as_str()),
+        Some("Session usage: 60% left")
+    );
+    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
+    assert!(!chat_runtime(&app, card).account_picker);
+    drop(app.update(Message::RunCommand(GlobalShortcut::ChatAccount)));
+    assert!(!chat_runtime(&app, card).account_picker);
+    assert!(!app.chat_picker_owns_keyboard());
+}
+
+/// The account clock ticks for a footer's ring only while a conversation
+/// on screen shows one: not for an account's gauge that no visible chat
+/// draws.
+#[test]
+fn the_account_clock_ticks_only_for_a_ring_on_screen() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let system = crate::account::Account::system(Provider::Codex).id();
+    app.account_ui.set_session_usage_fixture(&system, Some(0.4));
+    assert!(
+        !app.footer_shows_account_usage(),
+        "no conversation draws the gauge"
+    );
+    let card = draft_chat(&mut app);
+    drop(app.workspace.resize_viewport(1_200.0));
+    assert_eq!(
+        app.workspace.visibility(card),
+        Some(VisibilityClass::Visible)
+    );
+    assert!(app.footer_shows_account_usage());
+    chat_runtime_mut(&mut app, card).connection = Connection::AwaitingAdmission;
+    assert!(
+        !app.footer_shows_account_usage(),
+        "the admission view has no composer"
+    );
+    chat_runtime_mut(&mut app, card).connection = Connection::Draft;
+    app.account_ui.set_session_usage_fixture(&system, None);
+    assert!(
+        !app.footer_shows_account_usage(),
+        "the conversation's account has no figure to draw"
+    );
+}
+
 #[test]
 fn chat_keyboard_pickers_own_tab_and_restore_the_shell_preference_on_close() {
     use crate::workspace_widget::GlobalShortcut;
