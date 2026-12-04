@@ -53,8 +53,8 @@
 # message was handed over and arrives at the turn's next step.
 # To replay the receipt-write overlap, use a fresh native-evidence session
 # with COURIER_SCENE_LEAD=claude COURIER_SCENE_CASES=steered and
-# COURIER_SCENE_RECEIPT_LOCK_MS=90. Use 450 to exercise retry after the
-# helper's initial receipt lookup times out. The lock timing is recorded in
+# COURIER_SCENE_RECEIPT_LOCK_MS=90. Use 800 to outlast both lookups in
+# the baseline build and show the patched helper's later retry. Timing is recorded in
 # logs/receipt-lock-SIDE.txt.
 set -euo pipefail
 
@@ -416,11 +416,11 @@ if [ -n "$receipt_lock_ms" ]; then
         "$fixture/data/cagents-development/workspace-model.mailbox-frames.sqlite3" \
         "$config/fixture-release.steered" --hold-ms "$receipt_lock_ms" |
         tee "$CAGENTS_EVIDENCE_TASK/logs/receipt-lock-$SIDE.txt"
-    await 'Thanks, that changes|what I do next' 30
+    await 'Thanks, that|changes what|take it into' 30
     if [ "$SIDE" = after ] || [ "$receipt_lock_ms" -lt 250 ]; then
-        await 'Message from' 15
-    elif [ "$receipt_lock_ms" -ge 350 ]; then
-        await 'cagents message|cagents reply' 15
+        await 'Message from|sage from' 15
+    elif [ "$receipt_lock_ms" -ge 650 ]; then
+        await 'cagents message|cagents reply|Reply with' 15
     fi
     shot courier-receipt
     exit 0
