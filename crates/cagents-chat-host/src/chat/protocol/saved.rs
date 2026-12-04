@@ -206,12 +206,21 @@ pub(super) fn save<T: Fact>(
     fact: &T,
     source: Option<&Source>,
 ) -> io::Result<()> {
-    write(root, session, fact, source, false)
+    save_with_sync(root, session, fact, source, fs_safety::sync_directory)
 }
 
 /// Replace a mutable fact atomically. Permission modes are outside transcript retention.
 pub(super) fn replace<T: Fact>(root: &Path, session: &str, fact: &T) -> io::Result<()> {
-    write(root, session, fact, None, true)
+    T::validate_scope(session).map_err(io::Error::other)?;
+    let bytes = fact_bytes(fact)?;
+    let scope = Scope::open(root, T::KIND, session, true, libc::LOCK_EX)?;
+    publish(
+        &scope.directory,
+        OsStr::new(&file_name(&fact.identity())),
+        &bytes,
+        true,
+    )
+    .map(drop)
 }
 
 pub(super) fn remove<T: Fact>(root: &Path, session: &str, identity: &str) -> io::Result<()> {
@@ -227,28 +236,102 @@ pub(super) fn remove<T: Fact>(root: &Path, session: &str, identity: &str) -> io:
     }
 }
 
-fn write<T: Fact>(
-    root: &Path,
-    session: &str,
-    fact: &T,
-    source: Option<&Source>,
-    replace: bool,
-) -> io::Result<()> {
-    T::validate_scope(session).map_err(io::Error::other)?;
+fn fact_bytes<T: Fact>(fact: &T) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec(fact)?;
     if bytes.len() as u64 > T::MAX_BYTES {
         return Err(oversized::<T>());
     }
+    Ok(bytes)
+}
+
+fn save_with_sync<T: Fact>(
+    root: &Path,
+    session: &str,
+    fact: &T,
+    source: Option<&Source>,
+    mut sync: impl FnMut(&Root) -> io::Result<()>,
+) -> io::Result<()> {
+    T::validate_scope(session).map_err(io::Error::other)?;
+    let bytes = fact_bytes(fact)?;
     let scope = Scope::open(root, T::KIND, session, true, libc::LOCK_EX)?;
     let directory = &scope.directory;
     if let Some(source) = source {
         remember(directory, source);
     }
     let name = file_name(&fact.identity());
-    if !replace && fs_safety::metadata_beneath(directory, Path::new(&name)).is_ok() {
-        return Ok(());
+    let name = OsStr::new(&name);
+    let existing = match fs_safety::metadata_beneath(directory, Path::new(name)) {
+        Ok(_) => true,
+        Err(error) if error.is_not_found() => false,
+        Err(error) => return Err(io_error(error)),
+    };
+    let mut sync_publication = |directory: &Root| {
+        // Reject anything that replay could not open, including the two-link
+        // state an older writer can leave during publication.
+        open_private_record(directory, name)?;
+        sync(directory)
+    };
+    if existing || !publish_with_time(directory, name, &bytes, false, None, &mut sync_publication)?
+    {
+        // A prior attempt may have made the name visible before its sync.
+        sync_publication(directory)?;
     }
-    publish(directory, OsStr::new(&name), &bytes, replace).map(drop)
+    sync_fact_parents(directory, sync)
+}
+
+fn sync_fact_parents(
+    directory: &Root,
+    mut sync: impl FnMut(&Root) -> io::Result<()>,
+) -> io::Result<()> {
+    let system = Root::open(Path::new("/"))?;
+    let relative = system_relative(directory.path())?;
+    let device = directory.metadata()?.dev();
+    let mount = directory_mount(directory)?;
+
+    // Existing names may come from an interrupted save or another session
+    // creating shared parents. Sync each name in its parent on every retry.
+    let mut child = directory.try_clone()?;
+    for path in relative.ancestors().skip(1) {
+        let parent = if path.as_os_str().is_empty() {
+            system.try_clone()?
+        } else {
+            fs_safety::open_directory_beneath(&system, path).map_err(io_error)?
+        };
+        let name = child.path().file_name().expect("child is below /");
+        let named = fs_safety::metadata_beneath(&parent, Path::new(name)).map_err(io_error)?;
+        if !same_inode(&child.metadata()?, &named) {
+            return Err(io::Error::other("Saved transcript directory moved"));
+        }
+        if parent.metadata()?.dev() != device
+            || mount
+                .zip(directory_mount(&parent)?)
+                .is_some_and(|(child, parent)| child != parent)
+        {
+            break;
+        }
+        sync(&parent)?;
+        child = parent;
+    }
+    Ok(())
+}
+
+fn directory_mount(directory: &Root) -> io::Result<Option<u64>> {
+    match fs_safety::recovery_directory_stamp(directory) {
+        Ok(stamp) => Ok(Some(stamp.mount_id)),
+        // Linux kernels and sandboxes without statx mount IDs still expose
+        // filesystem device numbers through fstat.
+        #[cfg(target_os = "linux")]
+        Err(error)
+            if error.kind() == io::ErrorKind::Unsupported
+                || matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::EPERM)
+                ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Refresh the source after successful Claude history loading, including when
@@ -303,11 +386,26 @@ fn renew_loaded<T: Fact>(scope: &Scope) {
 }
 
 fn publish_accessed(directory: &Root, time: SystemTime) -> io::Result<()> {
-    publish_with_time(directory, OsStr::new(ACCESSED), b"", true, Some(time)).map(drop)
+    publish_with_time(
+        directory,
+        OsStr::new(ACCESSED),
+        b"",
+        true,
+        Some(time),
+        fs_safety::sync_directory,
+    )
+    .map(drop)
 }
 
 fn publish(directory: &Root, name: &OsStr, bytes: &[u8], replace: bool) -> io::Result<bool> {
-    publish_with_time(directory, name, bytes, replace, None)
+    publish_with_time(
+        directory,
+        name,
+        bytes,
+        replace,
+        None,
+        fs_safety::sync_directory,
+    )
 }
 
 fn publish_with_time(
@@ -316,6 +414,7 @@ fn publish_with_time(
     bytes: &[u8],
     replace: bool,
     modified: Option<SystemTime>,
+    sync: impl FnOnce(&Root) -> io::Result<()>,
 ) -> io::Result<bool> {
     let (mut file, temporary) =
         fs_safety::create_temporary_in(directory, 0o600).map_err(io_error)?;
@@ -340,7 +439,7 @@ fn publish_with_time(
                 },
             }
         }
-        fs_safety::sync_directory(directory)?;
+        sync(directory)?;
         Ok(true)
     })();
     if !matches!(result, Ok(true)) {
@@ -424,7 +523,7 @@ fn read<T: Fact>(directory: &Root, name: &OsStr) -> io::Result<T> {
     Ok(fact)
 }
 
-fn read_bytes(directory: &Root, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+fn open_private_record(directory: &Root, name: &OsStr) -> io::Result<std::fs::File> {
     let file = fs_safety::open_beneath(directory, Path::new(name)).map_err(io_error)?;
     if !private_file(&file.metadata()?) {
         return Err(io::Error::new(
@@ -432,7 +531,133 @@ fn read_bytes(directory: &Root, name: &OsStr, limit: u64) -> io::Result<Vec<u8>>
             "Expected a singly linked private file",
         ));
     }
+    Ok(file)
+}
+
+fn read_bytes(directory: &Root, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
+    open_private_record(directory, name)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Record(u32);
+
+    impl Fact for Record {
+        const KIND: &'static str = "records";
+        const LABEL: &'static str = "test record";
+
+        fn validate_scope(scope: &str) -> Result<(), String> {
+            if scope == "session" {
+                Ok(())
+            } else {
+                Err("invalid session".into())
+            }
+        }
+
+        fn identity(&self) -> String {
+            "record".into()
+        }
+    }
+
+    #[test]
+    fn retry_syncs_the_directory_chain_left_by_a_failed_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let anchor = temp.path().canonicalize().unwrap();
+        let data = anchor.join("data");
+        let root = data.join("instance");
+        let kind = root.join(Record::KIND);
+        let session = kind.join("session");
+        let expected = [session, kind, root.clone(), data, anchor];
+
+        let error = save_with_sync(&root, "session", &Record(1), None, |directory| {
+            if directory.path() == expected.last().unwrap() {
+                return Err(io::Error::other("parent sync failed"));
+            }
+            fs_safety::sync_directory(directory)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "parent sync failed");
+        assert_eq!(load::<Record>(&root, "session").unwrap(), [Record(1)]);
+
+        let mut synced = Vec::new();
+        save_with_sync(&root, "session", &Record(2), None, |directory| {
+            fs_safety::sync_directory(directory)?;
+            synced.push(directory.path().to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert!(synced.starts_with(&expected), "synced {synced:?}");
+        let system = Root::open(Path::new("/")).unwrap();
+        let anchor = Root::open(expected.last().unwrap()).unwrap();
+        if system.metadata().unwrap().dev() == anchor.metadata().unwrap().dev()
+            && directory_mount(&system).unwrap() == directory_mount(&anchor).unwrap()
+        {
+            assert_eq!(synced.last().unwrap(), system.path());
+        }
+        assert_eq!(load::<Record>(&root, "session").unwrap(), [Record(1)]);
+    }
+
+    #[test]
+    fn duplicate_must_sync_the_existing_publication_and_keep_its_value() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let leaf = root.join(Record::KIND).join("session");
+        let name = file_name("record");
+        for value in [1, 2] {
+            let error = save_with_sync(&root, "session", &Record(value), None, |directory| {
+                assert_eq!(directory.path(), leaf);
+                assert_eq!(read::<Record>(directory, OsStr::new(&name))?, Record(1));
+                Err(io::Error::other("publication sync failed"))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "publication sync failed");
+        }
+
+        save(&root, "session", &Record(3), None).unwrap();
+        assert_eq!(load::<Record>(&root, "session").unwrap(), [Record(1)]);
+    }
+
+    #[test]
+    fn duplicate_cannot_acknowledge_a_publication_with_two_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        save(root, "session", &Record(1), None).unwrap();
+        let directory = root.join(Record::KIND).join("session");
+        let temporary = directory.join(".temporary");
+        fs::hard_link(directory.join(file_name("record")), &temporary).unwrap();
+
+        let error = save_with_sync(root, "session", &Record(2), None, |_| {
+            panic!("synced a fact that replay cannot read")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        fs::remove_file(temporary).unwrap();
+        save(root, "session", &Record(2), None).unwrap();
+        assert_eq!(load::<Record>(root, "session").unwrap(), [Record(1)]);
+    }
+
+    #[test]
+    fn a_replaced_scope_cannot_be_acknowledged() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let scope = root.join(Record::KIND).join("session");
+        let error = save_with_sync(&root, "session", &Record(1), None, |directory| {
+            assert_eq!(directory.path(), scope);
+            fs::rename(&scope, scope.with_file_name("detached"))?;
+            fs::create_dir(&scope)?;
+            fs_safety::sync_directory(directory)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Saved transcript directory moved");
+        assert!(load::<Record>(&root, "session").unwrap().is_empty());
+    }
 }
