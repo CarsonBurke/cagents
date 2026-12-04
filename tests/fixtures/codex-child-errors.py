@@ -7,7 +7,8 @@ runner with this script as the isolated Codex executable. Default prompts emit
 false/null/missing-retry child diagnostics before an authentic failed turn;
 `failed-turn`, `retry`, `retry-failed`, `disconnect` and `closed-after-finish`
 select the neighboring cases. `delete-with-pending-approval` removes a child
-while its approval is pending. `large` adds a multi-page UTF-8 original; `unavailable`
+while its approval is pending. `delete-with-late-approval` also delivers an
+approval for that child after deletion. `large` adds a multi-page UTF-8 original; `unavailable`
 exceeds the per-original quota. This models protocol/UI behavior only, not
 provider execution or account recovery.
 One fixture process owns one synthetic parent conversation.
@@ -74,11 +75,14 @@ class Scenario:
             raw += "\n" + "猫 original λ\n" * 100_000
         elif "large" in text:
             raw += "\n" + "猫 original λ\n" * 20_000 + "TAIL original λ"
-        if "delete-with-pending-approval" in text:
+        if "delete-with-pending-approval" in text or "delete-with-late-approval" in text:
             approval = notify("item/commandExecution/requestApproval", self.child,
                               turnId=self.turns[self.child], itemId="child-approval",
                               command="echo child work", availableDecisions=["accept", "decline"])
             frames.extend([{**approval, "id": 71}, notify("thread/deleted", self.child)])
+            if "delete-with-late-approval" in text:
+                frames.append({**approval, "id": 72, "params": {
+                    **approval["params"], "itemId": "late-approval", "command": "echo late child work"}})
         elif "closed-after-finish" in text:
             # Codex also closes a child thread once it has finished.
             frames.append(notify("turn/completed", self.child,

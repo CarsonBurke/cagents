@@ -573,6 +573,7 @@ fn create_inner(
             child_names: BTreeMap::new(),
             branch_points: Vec::new(),
             is_child: false,
+            child_deleted: false,
             child_failure: None,
             child_buffer: BTreeMap::new(),
             waiting_child_resumes: BTreeMap::new(),
@@ -991,6 +992,8 @@ struct Codex {
     child_names: BTreeMap<String, ChildName>,
     branch_points: Vec<chat::BranchPoint>,
     is_child: bool,
+    /// A deleted child stays in the roster, but can no longer ask for input.
+    child_deleted: bool,
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,
@@ -1353,6 +1356,10 @@ impl Codex {
                             && child.ready
                             && !child.busy
                             && !self.child_buffer.contains_key(*child_id)
+                            // Keep the lineage of the children still loaded.
+                            && !self.children.values().any(|nested| {
+                                nested.parent_child.as_deref() == Some(child_id.as_str())
+                            })
                             && !self.requests.values().any(|request| {
                                 request.frame["params"]["threadId"].as_str()
                                     == Some(child_id.as_str())
@@ -1415,6 +1422,7 @@ impl Codex {
                 None => self.resume_child(id, step)?,
             }
         }
+        self.remember_child_parent(id, parent_thread(metadata), step);
         let model = metadata["model"]
             .as_str()
             .filter(|model| !model.is_empty())
@@ -1504,6 +1512,24 @@ impl Codex {
             json!({"threadId":id,"excludeTurns":true,"initialTurnsPage":{"limit":4,"sortDirection":"desc","itemsView":"full"}}),
             Pending::ChildResume(id.into()),
         )
+    }
+    fn remember_child_parent(&mut self, id: &str, parent: Option<&str>, step: &mut Step) {
+        let Some(child) = self.children.get_mut(id) else {
+            return;
+        };
+        if let Some(parent) = parent.filter(|parent| *parent != id) {
+            child.parent_child.get_or_insert_with(|| parent.into());
+        }
+        if self
+            .children
+            .get(id)
+            .filter(|child| !child.child_deleted)
+            .and_then(|child| child.parent_child.as_deref())
+            .and_then(|parent| self.children.get(parent))
+            .is_some_and(|parent| parent.child_deleted)
+        {
+            self.clear_child_requests(id, true, step);
+        }
     }
     /// Request a page of the conversation's subagent threads.
     fn list_children(
@@ -2527,30 +2553,68 @@ impl Codex {
             step.events.push(Event::RequestResolved { id });
         }
     }
+    fn clear_child_requests(&mut self, id: &str, deleted: bool, step: &mut Step) {
+        let mut threads = std::collections::BTreeSet::from([id.to_owned()]);
+        if deleted {
+            // All live children share this map, including nested ones.
+            loop {
+                let descendants: Vec<_> = self
+                    .children
+                    .iter()
+                    .filter(|(id, child)| {
+                        !threads.contains(id.as_str())
+                            && child
+                                .parent_child
+                                .as_deref()
+                                .is_some_and(|id| threads.contains(id))
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if descendants.is_empty() {
+                    break;
+                }
+                threads.extend(descendants);
+            }
+        }
+        // The parent owns all routed requests, even during child hydration.
+        self.requests.retain(|id, request| {
+            if request.frame["params"]["threadId"]
+                .as_str()
+                .is_some_and(|thread| threads.contains(thread))
+            {
+                step.events.push(Event::RequestResolved { id: id.clone() });
+                false
+            } else {
+                true
+            }
+        });
+        if deleted {
+            for id in threads {
+                if let Some(child) = self.children.get_mut(&id) {
+                    child.child_deleted = true;
+                }
+            }
+        }
+    }
     fn request(&mut self, frame: Value, step: &mut Step) -> Result<(), String> {
         let id = rpc_id(&frame["id"])?;
         let method = string(&frame, "method")?;
         let params = &frame["params"];
-        if let Some(child_id) = params["threadId"].as_str()
-            && let Some(child) = self.children.get_mut(child_id)
-        {
-            child.request(frame.clone(), step)?;
-            self.requests.append(&mut child.requests);
-            for event in &mut step.events {
-                if let Event::Request(request) = event {
-                    request.title = format!("Child agent · {}", request.title);
-                }
-            }
-            return Ok(());
-        }
-        if params["threadId"].as_str() != self.thread.as_deref() {
+        let thread = params["threadId"].as_str();
+        let child = thread
+            .and_then(|id| self.children.get(id))
+            .is_some_and(|child| !child.child_deleted);
+        if !child && (thread.is_none() || thread != self.thread.as_deref()) {
             // A shared connection may see non-thread-scoped auth requests. Never
             // answer another thread's approval or manufacture authentication.
             step.events.push(Event::Error { message: format!("Codex request {method} is not scoped to this thread and cannot be answered here"), fatal: false });
             return Ok(());
         }
         if self.requests.len() >= MAX_PENDING && !self.requests.contains_key(&id) {
-            return Err("Too many pending Codex approval requests".into());
+            step.writes.push(json!({"id":frame["id"],"error":{
+                "code":SERVER_OVERLOADED,"message":"Too many pending Codex requests"
+            }}));
+            return Ok(());
         }
         let mut actions = BTreeMap::new();
         let mut fields = Vec::new();
@@ -2709,7 +2773,11 @@ impl Codex {
                 RequestKind::Elicitation => chat::RequestKind::Consent,
             },
             id: id.clone(),
-            title: title.into(),
+            title: if child {
+                format!("Child agent · {title}")
+            } else {
+                title.into()
+            },
             description,
             fields,
             actions: choices,
@@ -2731,10 +2799,10 @@ impl Codex {
         answers: Vec<Answer>,
         step: &mut Step,
     ) -> Result<(), String> {
-        let request = self
-            .requests
-            .get(&id)
-            .ok_or("This Codex request was already resolved or is no longer available")?;
+        // The UI can submit an answer while a resolution is on its way.
+        let Some(request) = self.requests.get(&id) else {
+            return Ok(());
+        };
         let choice = request
             .actions
             .get(&action)
@@ -2959,7 +3027,9 @@ impl Adapter for Codex {
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
         let mut step = Step::default();
-        if !self.ready {
+        if !self.ready
+            && !matches!(&command, Command::Answer { request_id, .. } if !self.requests.contains_key(request_id))
+        {
             return Err("Codex native connection is not ready".into());
         }
         // Other submitted input can start or change work before Codex names
@@ -4190,6 +4260,11 @@ impl Codex {
                     self.resume_waiting_children(&id, &mut step)?;
                     let exact = result["thread"]["id"].as_str() == Some(id.as_str());
                     if exact {
+                        self.remember_child_parent(
+                            &id,
+                            parent_thread(&result["thread"]),
+                            &mut step,
+                        );
                         self.read_child_name(&id, &result["thread"], &mut step);
                     }
                     // Overflow abandons only hydration, retaining live content.
@@ -4334,10 +4409,11 @@ impl Codex {
                 return Ok(step);
             }
         }
-        if thread.is_some() && thread != self.thread.as_deref() {
-            if let Some(id) = thread
-                && self.children.contains_key(id)
-            {
+        if let Some(id) = thread.filter(|id| Some(*id) != self.thread.as_deref()) {
+            if matches!(method, "thread/closed" | "thread/deleted") {
+                self.clear_child_requests(id, method == "thread/deleted", &mut step);
+            }
+            if self.children.contains_key(id) {
                 if method == "serverRequest/resolved" {
                     let request_id = rpc_id(&params["requestId"])?;
                     if self.requests.get(&request_id).is_some_and(|request| {
@@ -4348,32 +4424,25 @@ impl Codex {
                     }
                     return Ok(step);
                 }
-                if matches!(method, "thread/closed" | "thread/deleted") {
-                    // The parent owns routed requests for its children.
-                    self.requests.retain(|request_id, request| {
-                        if request.frame["params"]["threadId"].as_str() == Some(id) {
-                            step.events.push(Event::RequestResolved {
-                                id: request_id.clone(),
-                            });
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
                 if params["item"]["type"] == "collabAgentToolCall" {
-                    for receiver in params["item"]["receiverThreadIds"]
+                    let item = &params["item"];
+                    for receiver in item["receiverThreadIds"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
                         .take(32)
                     {
-                        self.discover_child(
-                            receiver,
-                            &params["item"]["agentsStates"][receiver],
-                            &mut step,
-                        )?;
+                        let metadata = &item["agentsStates"][receiver];
+                        if matches!(item["tool"].as_str(), Some("spawnAgent" | "spawn_agent"))
+                            && parent_thread(metadata).is_none()
+                        {
+                            let mut metadata = metadata.as_object().cloned().unwrap_or_default();
+                            metadata.insert("parentThreadId".into(), json!(id));
+                            self.discover_child(receiver, &Value::Object(metadata), &mut step)?;
+                        } else {
+                            self.discover_child(receiver, metadata, &mut step)?;
+                        }
                     }
                 }
                 if params["item"]["type"] == "subAgentActivity"

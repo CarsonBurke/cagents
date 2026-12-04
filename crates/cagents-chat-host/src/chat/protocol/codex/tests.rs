@@ -2501,6 +2501,7 @@ fn adapter() -> Codex {
         child_names: BTreeMap::new(),
         branch_points: Vec::new(),
         is_child: false,
+        child_deleted: false,
         child_failure: None,
         child_buffer: BTreeMap::new(),
         waiting_child_resumes: BTreeMap::new(),
@@ -5430,28 +5431,28 @@ fn child_approvals_resolve_in_parent_and_failed_turns_keep_their_outcome() {
 }
 
 #[test]
-fn child_disconnect_resolves_only_its_pending_requests() {
+fn child_disconnect_resolves_its_pending_requests_and_deletion_also_resolves_descendants() {
     for method in ["thread/closed", "thread/deleted"] {
         let mut parent = adapter();
-        for thread_id in ["child", "sibling"] {
+        for (thread_id, owner) in [
+            ("child", "thread-exact"),
+            ("sibling", "thread-exact"),
+            ("grandchild", "child"),
+            ("great-grandchild", "grandchild"),
+        ] {
             let mut child = adapter();
             child.thread = Some(thread_id.into());
             child.is_child = true;
+            child.parent_child = Some(owner.into());
             parent.children.insert(thread_id.into(), Box::new(child));
         }
 
-        let approval = |id, thread_id| {
-            json!({
-                "id": id, "method": "item/commandExecution/requestApproval",
-                "params": {"threadId": thread_id, "turnId": "turn", "itemId": "approval",
-                    "command": "echo requested",
-                    "availableDecisions": ["accept", "decline"]}
-            })
-        };
         for request in [
-            approval(1, "thread-exact"),
-            approval(2, "sibling"),
-            approval(3, "child"),
+            command_approval(1, "thread-exact"),
+            command_approval(2, "sibling"),
+            command_approval(3, "child"),
+            command_approval(5, "grandchild"),
+            command_approval(6, "great-grandchild"),
             json!({
                 "id": 4, "method": "item/tool/requestUserInput",
                 "params": {"threadId": "child", "turnId": "turn", "itemId": "question",
@@ -5468,7 +5469,7 @@ fn child_disconnect_resolves_only_its_pending_requests() {
                     .any(|event| matches!(event, Event::Request(request) if request.id == id))
             );
         }
-        assert_eq!(parent.requests.len(), 4);
+        assert_eq!(parent.requests.len(), 6);
 
         let step = parent
             .receive(json!({"method": method, "params": {"threadId": "child"}}))
@@ -5481,18 +5482,171 @@ fn child_disconnect_resolves_only_its_pending_requests() {
                 _ => None,
             })
             .collect();
-        assert_eq!(resolved, ["3", "4"], "{method}");
+        let deleted = method == "thread/deleted";
+        let (cleared, remaining): (&[_], &[_]) = if deleted {
+            (&["3", "4", "5", "6"], &["1", "2"])
+        } else {
+            (&["3", "4"], &["1", "2", "5", "6"])
+        };
+        assert_eq!(resolved, cleared, "{method}");
         assert_eq!(
             parent
                 .requests
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["1", "2"],
+            remaining,
             "{method}"
         );
         assert!(step.writes.is_empty(), "{method}");
+        for id in cleared {
+            let stale = parent.command(approve(id)).unwrap();
+            assert!(
+                stale.writes.is_empty() && stale.events.is_empty(),
+                "{method}"
+            );
+        }
+        let sibling = parent.command(approve("2")).unwrap();
+        assert_eq!(
+            sibling.writes,
+            [json!({"id":2,"result":{"decision":"accept"}})]
+        );
+
+        if deleted {
+            let late = parent
+                .receive(command_approval(7, "great-grandchild"))
+                .unwrap();
+            assert!(late.writes.is_empty());
+            assert!(matches!(
+                late.events.as_slice(),
+                [Event::Error { fatal: false, .. }]
+            ));
+            assert!(!parent.requests.contains_key("7"));
+        }
     }
+}
+
+fn command_approval(id: usize, thread: &str) -> Value {
+    json!({
+        "id": id, "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": thread, "turnId": "turn", "itemId": "approval",
+            "command": "echo requested", "availableDecisions": ["accept", "decline"]}
+    })
+}
+
+fn approve(id: &str) -> Command {
+    Command::Answer {
+        request_id: id.into(),
+        action: "decision-0".into(),
+        answers: vec![],
+    }
+}
+
+#[test]
+fn child_deletion_refuses_late_requests_before_and_after_its_resume_ack() {
+    let mut parent = adapter();
+    let discovery = parent
+        .receive(json!({"method":"thread/started","params":{"thread":{
+            "id":"child","parentThreadId":"thread-exact"
+        }}}))
+        .unwrap();
+    let early = parent.receive(command_approval(1, "child")).unwrap();
+    assert!(
+        matches!(early.events.as_slice(), [Event::Request(request)] if request.id == "1" && request.title.starts_with("Child agent"))
+    );
+    let deletion = parent
+        .receive(json!({"method":"thread/deleted","params":{"threadId":"child"}}))
+        .unwrap();
+    assert!(matches!(deletion.events.as_slice(), [Event::RequestResolved { id }] if id == "1"));
+
+    for frame in [
+        None,
+        Some(json!({"id":discovery.writes[0]["id"],"result":{
+            "thread":{"id":"child","status":{"type":"idle"}},
+            "initialTurnsPage":{"data":[],"nextCursor":null}
+        }})),
+    ] {
+        if let Some(ack) = frame {
+            parent.receive(ack).unwrap();
+        }
+        let late = parent.receive(command_approval(2, "child")).unwrap();
+        assert!(late.writes.is_empty());
+        assert!(
+            matches!(late.events.as_slice(), [Event::Error { fatal: false, message }] if message.contains("cannot be answered here"))
+        );
+        assert!(parent.requests.is_empty());
+    }
+}
+
+#[test]
+fn nested_request_cleanup_uses_spawn_or_resume_metadata() {
+    for tool in ["spawnAgent", "sendInput"] {
+        let mut parent = adapter();
+        let mut child = adapter();
+        child.thread = Some("child".into());
+        child.is_child = true;
+        parent.children.insert("child".into(), Box::new(child));
+        let nested = parent
+            .receive(json!({"method":"item/started","params":{
+                "threadId":"child","turnId":"turn","item":{
+                    "type":"collabAgentToolCall","id":"nested","tool":tool,
+                    "receiverThreadIds":["grandchild"],"agentsStates":{}
+                }
+            }}))
+            .unwrap();
+        parent.receive(command_approval(1, "grandchild")).unwrap();
+        let deleted = parent
+            .receive(json!({"method":"thread/deleted","params":{"threadId":"child"}}))
+            .unwrap();
+        let hydrated = parent
+            .receive(json!({"id":nested.writes[0]["id"],"result":{
+                "thread":{"id":"grandchild","parentThreadId":"child","status":{"type":"idle"}},
+                "initialTurnsPage":{"data":[],"nextCursor":null}
+            }}))
+            .unwrap();
+        let resolved = |step: &Step| {
+            step.events
+                .iter()
+                .any(|event| matches!(event, Event::RequestResolved { id } if id == "1"))
+        };
+        assert_eq!(resolved(&deleted), tool == "spawnAgent");
+        assert_eq!(resolved(&hydrated), tool == "sendInput");
+        assert!(parent.requests.is_empty());
+    }
+}
+
+#[test]
+fn codex_caps_pending_requests_across_the_parent_and_its_children() {
+    let mut parent = adapter();
+    let mut child = adapter();
+    child.thread = Some("child".into());
+    child.is_child = true;
+    parent.children.insert("child".into(), Box::new(child));
+    let threads = ["thread-exact", "child"];
+    for id in 0..MAX_PENDING {
+        let step = parent
+            .receive(command_approval(id, threads[id % 2]))
+            .unwrap();
+        assert!(matches!(step.events.as_slice(), [Event::Request(_)]));
+    }
+    for thread in threads {
+        let refused = parent
+            .receive(command_approval(MAX_PENDING, thread))
+            .unwrap();
+        assert!(refused.events.is_empty());
+        assert_eq!(refused.writes.len(), 1);
+        assert_eq!(refused.writes[0]["id"], MAX_PENDING);
+        assert_eq!(refused.writes[0]["error"]["code"], SERVER_OVERLOADED);
+    }
+    let repeated = parent.receive(command_approval(1, "child")).unwrap();
+    assert!(matches!(repeated.events.as_slice(), [Event::Request(request)] if request.id == "1"));
+    assert_eq!(parent.requests.len(), MAX_PENDING);
+    assert_eq!(parent.command(approve("1")).unwrap().writes.len(), 1);
+    let next = parent
+        .receive(command_approval(MAX_PENDING, "child"))
+        .unwrap();
+    assert!(matches!(next.events.as_slice(), [Event::Request(_)]));
+    assert_eq!(parent.requests.len(), MAX_PENDING);
 }
 
 #[test]
@@ -6509,15 +6663,10 @@ fn request_ids_and_resolution_prevent_wrong_or_stale_approval() {
     }
     assert_ne!(rpc_id(&json!(7)).unwrap(), rpc_id(&json!("7")).unwrap());
     adapter.receive(json!({"method":"serverRequest/resolved","params":{"threadId":"thread-exact","requestId":7}})).unwrap();
-    assert!(
-        adapter
-            .command(Command::Answer {
-                request_id: rpc_id(&json!(7)).unwrap(),
-                action: "decision-0".into(),
-                answers: vec![]
-            })
-            .is_err()
-    );
+    let stale = adapter
+        .command(approve(&rpc_id(&json!(7)).unwrap()))
+        .unwrap();
+    assert!(stale.events.is_empty() && stale.writes.is_empty());
     let answered = adapter
         .command(Command::Answer {
             request_id: rpc_id(&json!("7")).unwrap(),
@@ -6532,6 +6681,25 @@ fn request_ids_and_resolution_prevent_wrong_or_stale_approval() {
             .unwrap()
             .clone()
     );
+}
+
+#[test]
+fn an_answer_after_the_parent_thread_closes_is_a_no_op() {
+    let mut parent = adapter();
+    parent.receive(command_approval(1, "thread-exact")).unwrap();
+    let closed = parent
+        .receive(json!({"method":"thread/closed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(
+        closed
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::RequestResolved { id } if id == "1"))
+    );
+    assert!(!parent.ready);
+    let stale = parent.command(approve("1")).unwrap();
+    assert!(stale.events.is_empty() && stale.writes.is_empty());
+    assert!(parent.command(Command::Interrupt).is_err());
 }
 
 /// A command writes for a terminal, and Codex forwards what it wrote: a
