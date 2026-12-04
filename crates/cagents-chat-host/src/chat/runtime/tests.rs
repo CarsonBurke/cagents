@@ -1509,6 +1509,22 @@ use super::super::Role;
 use super::*;
 
 #[test]
+fn a_child_output_delta_without_an_item_does_not_create_work() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![Event::SubagentOutputDelta {
+            id: "missing-child".into(),
+            item_id: "command".into(),
+            offset: 0,
+            delta: "late output".into(),
+        }],
+    );
+    assert!(state.subagents.is_empty());
+    assert!(!state.holds_work());
+}
+
+#[test]
 fn unloaded_catalog_rows_do_not_take_followed_history_slots() {
     let mut state = Snapshot::default();
     let mut indices = Default::default();
