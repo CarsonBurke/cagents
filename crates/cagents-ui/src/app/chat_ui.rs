@@ -9238,31 +9238,7 @@ fn draft_snapshot(
             attachments: true,
             model_selection: true,
             reasoning_selection: true,
-            permission_modes: match provider {
-                Provider::Claude => vec![
-                    "manual".into(),
-                    "acceptEdits".into(),
-                    "auto".into(),
-                    "plan".into(),
-                    "dontAsk".into(),
-                    "bypassPermissions".into(),
-                ],
-                Provider::Codex => vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()],
-                // An ACP agent's own modes, by what they mean, until its
-                // session lists the ones it offers.
-                Provider::Antigravity | Provider::Muse => provider
-                    .acp()
-                    .into_iter()
-                    .flat_map(|acp| acp.mode_meanings())
-                    .map(str::to_owned)
-                    // Antigravity takes bypass as a switch of its launch.
-                    .chain(
-                        (provider == Provider::Antigravity)
-                            .then(|| chat::ANTIGRAVITY_BYPASS.to_owned()),
-                    )
-                    .collect(),
-                Provider::Omp => Vec::new(),
-            },
+            permission_modes: draft_permission_modes(provider),
             skill_reach: match provider {
                 Provider::Codex => chat::SkillReach::Anywhere,
                 // ACP agents expand a command the prompt opens with.
@@ -9277,6 +9253,55 @@ fn draft_snapshot(
         selected_model,
         reasoning,
         ..Snapshot::default()
+    }
+}
+
+/// The permission modes a draft for `provider` offers before its
+/// conversation lists its own.
+fn draft_permission_modes(provider: Provider) -> Vec<String> {
+    match provider {
+        Provider::Claude => vec![
+            "manual".into(),
+            "acceptEdits".into(),
+            "auto".into(),
+            PLAN_MODE.into(),
+            "dontAsk".into(),
+            "bypassPermissions".into(),
+        ],
+        Provider::Codex => vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()],
+        // An ACP agent's own modes, by what they mean, until its
+        // session lists the ones it offers.
+        Provider::Antigravity | Provider::Muse => provider
+            .acp()
+            .into_iter()
+            .flat_map(|acp| acp.mode_meanings())
+            .map(str::to_owned)
+            // Antigravity takes bypass as a switch of its launch.
+            .chain((provider == Provider::Antigravity).then(|| chat::ANTIGRAVITY_BYPASS.to_owned()))
+            .collect(),
+        Provider::Omp => Vec::new(),
+    }
+}
+
+/// Sets the new draft `session` to start in `mode`, if a draft of its
+/// provider offers it and the launch then reads as that mode, so the composer
+/// shows what will run. Otherwise the provider's own default stays.
+fn start_in_permission_mode(session: &mut chat::Session, mode: Option<&str>) {
+    let provider = session.launch.provider;
+    let Some(mode) = mode.filter(|mode| {
+        draft_permission_modes(provider)
+            .iter()
+            .any(|offered| offered == mode)
+    }) else {
+        return;
+    };
+    let mut recipe = session.launch.recipe.clone();
+    set_draft_permission_mode(&mut recipe, provider, mode);
+    if matches!(
+        recipe_permission_mode(&recipe, provider),
+        PermissionPreview::Known(Some(read)) if read == mode
+    ) {
+        session.launch.recipe = recipe;
     }
 }
 
@@ -10210,6 +10235,10 @@ impl Cagents {
             .unwrap_or_default();
         let account = self.default_account_for_directory(provider, &directory);
         let automatic = self.automatic_accounts_for_directory(provider, &directory);
+        let remembered_mode = self
+            .settings
+            .chat_permission_mode(provider)
+            .map(str::to_owned);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -10226,7 +10255,12 @@ impl Cagents {
                 &account,
                 automatic,
             ) {
-                Ok(session) => Some(session),
+                // A draft moved to another provider starts as a new one of
+                // that provider would.
+                Ok(mut session) => {
+                    start_in_permission_mode(&mut session, remembered_mode.as_deref());
+                    Some(session)
+                }
                 Err(error) => {
                     runtime.error = Some(error);
                     return Task::none();
@@ -10300,6 +10334,30 @@ impl Cagents {
                 self.chat_ui.last_models.remove(&provider);
             }
         }
+    }
+
+    /// Starts new conversations of `provider` in `mode`, which the reader
+    /// chose for one of its conversations. Plan mode is a stance taken for
+    /// one task, and leaving it returns to the mode it replaced, so a new
+    /// conversation never starts in it.
+    fn remember_chat_permission_mode(&mut self, provider: Provider, mode: &str) -> Task<Message> {
+        if mode == PLAN_MODE || !self.settings.set_chat_permission_mode(provider, mode) {
+            return Task::none();
+        }
+        // Settings this window could not read keep the choice for its own
+        // session, without warning about a save on every choice.
+        if self.settings_path.is_none() || self.settings_write_blocked {
+            return Task::none();
+        }
+        self.save_settings_task(false)
+    }
+
+    /// Puts the new, unconfigured draft `session` in the permission mode last
+    /// chosen for its provider. A mode its provider no longer offers, or its
+    /// launch cannot take, leaves the provider's own default.
+    fn start_in_remembered_permission_mode(&self, session: &mut chat::Session) {
+        let mode = self.settings.chat_permission_mode(session.launch.provider);
+        start_in_permission_mode(session, mode);
     }
 
     /// What a new draft of `provider` shows: the models it listed last, and
@@ -11855,13 +11913,14 @@ impl Cagents {
         let directory = runtime.session.launch.recipe.working_directory.clone();
         let account = self.default_account_for_directory(provider, &directory);
         let automatic = self.automatic_accounts_for_directory(provider, &directory);
-        let session = match fresh_chat_session(provider, id, directory, &account, automatic) {
+        let mut session = match fresh_chat_session(provider, id, directory, &account, automatic) {
             Ok(session) => session,
             Err(error) => {
                 tracing::debug!(%card, %error, "kept a draft on a missing provider");
                 return Task::none();
             }
         };
+        self.start_in_remembered_permission_mode(&mut session);
         let snapshot = self.chat_draft_snapshot(provider);
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
@@ -12532,13 +12591,15 @@ impl Cagents {
     ) -> Result<chat::Session, String> {
         let account = self.default_account_for_directory(provider, &working_directory);
         let automatic = self.automatic_accounts_for_directory(provider, &working_directory);
-        fresh_chat_session(
+        let mut session = fresh_chat_session(
             provider,
             TerminalId::new(),
             working_directory,
             &account,
             automatic,
-        )
+        )?;
+        self.start_in_remembered_permission_mode(&mut session);
+        Ok(session)
     }
 
     /// Opens a card for the new conversation `session`, as a draft whose first
@@ -21930,14 +21991,20 @@ impl Cagents {
                         &runtime.session.launch.recipe,
                         Some(mode.clone()),
                     );
-                    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode);
+                    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.clone());
                     let session = runtime.session.clone();
                     self.replace_chat_conversation(target.card, session);
+                    let remember = self.remember_chat_permission_mode(provider, &mode);
                     // Skills found for the earlier launch are not accepted for
                     // this one, so a discovery under way would be dropped.
-                    return self.load_draft_details(target);
+                    return Task::batch([self.load_draft_details(target), remember]);
                 }
-                return self.chat_send(target, Command::SetPermissionMode { mode }, false);
+                let provider = runtime.session.launch.provider;
+                let remember = self.remember_chat_permission_mode(provider, &mode);
+                return Task::batch([
+                    self.chat_send(target, Command::SetPermissionMode { mode }, false),
+                    remember,
+                ]);
             }
             Action::Field(target, request, field, value) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
@@ -22718,6 +22785,10 @@ mod absence_tests;
 #[cfg(test)]
 #[path = "chat_ui/peer_draft_tests.rs"]
 mod peer_draft_tests;
+
+#[cfg(test)]
+#[path = "chat_ui/remembered_mode_tests.rs"]
+mod remembered_mode_tests;
 
 #[cfg(test)]
 #[path = "chat_ui/draft_images_tests.rs"]
