@@ -18,6 +18,7 @@ use crate::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     collections::{HashMap, hash_map::Entry},
+    fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -279,6 +280,85 @@ enum Reservation {
     Full,
 }
 
+const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    sidecar.into()
+}
+
+fn open_database(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
+        crate::secure_file::sqlite_path(path),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(Duration::ZERO)?;
+    Ok(db)
+}
+
+/// Carry forward keys without interpreting newer outcomes. The newer
+/// schema must still expose chat lineage, delivery key, and insertion order
+/// as `chat`, `key`, and `ordinal`. An incompatible projection stays paused.
+fn archive_newer_ledger(
+    path: &Path,
+    db: Connection,
+    version: u32,
+) -> Result<Connection, Box<dyn std::error::Error>> {
+    let directory = path.parent().expect("ledger directory");
+    let replacement = tempfile::NamedTempFile::new_in(directory)?;
+    {
+        let mut read = db.prepare("SELECT chat, key FROM chat_deliveries ORDER BY ordinal")?;
+        let mut rows = read.query([])?;
+        let mut compatible = open_database(replacement.path())?;
+        initialize(&compatible)?;
+        let tx = compatible.transaction()?;
+        {
+            let mut write = tx.prepare(
+                "INSERT INTO chat_deliveries(chat, key, settled, error) VALUES (?1, ?2, 1, ?3)",
+            )?;
+            while let Some(row) = rows.next()? {
+                let key = Key(
+                    row.get_ref(0)?.as_str()?.parse()?,
+                    row.get_ref(1)?.as_str()?.parse()?,
+                );
+                let (chat, delivery) = key.sql();
+                write.execute(params![chat, delivery, LOST_DELIVERY_OUTCOME])?;
+            }
+        }
+        tx.commit()?;
+        compatible.close().map_err(|(_, error)| error)?;
+    }
+    replacement.as_file().sync_all()?;
+
+    let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    db.close().map_err(|(_, error)| error)?;
+    if busy != 0 {
+        return Err(io::Error::other("the newer delivery ledger is still in use").into());
+    }
+    for suffix in SIDECAR_SUFFIXES {
+        if sidecar_path(path, suffix).try_exists()? {
+            return Err(io::Error::other("the newer delivery ledger still has a journal").into());
+        }
+    }
+
+    // Preserve the archive before replacing the live file. A crash can
+    // leave an extra archive, but cannot leave a missing live history.
+    let archive = directory.join(format!(
+        "chat-deliveries.unsupported-v{version}-{}.sqlite3",
+        uuid::Uuid::new_v4(),
+    ));
+    fs::hard_link(path, &archive)?;
+    let parent = fs::File::open(directory)?;
+    parent.sync_all()?;
+    replacement.persist(path)?;
+    parent.sync_all()?;
+    tracing::warn!(version, archive = %archive.display(), "archived newer message delivery history");
+    Ok(open_database(path)?)
+}
+
 impl Ledger {
     fn at(path: &Path) -> Result<Self, String> {
         crate::secure_file::prepare_private_directory(path.parent().expect("ledger directory"))
@@ -290,33 +370,27 @@ impl Ledger {
             libc::LOCK_EX | libc::LOCK_NB,
         )
         .map_err(|error| error.to_string())?;
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut sidecar = path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            crate::secure_file::migrate_existing_private_file(Path::new(&sidecar))
+        for suffix in SIDECAR_SUFFIXES {
+            crate::secure_file::migrate_existing_private_file(&sidecar_path(path, suffix))
                 .map_err(|error| error.to_string())?;
         }
         drop(
             crate::secure_file::open_private_append_file(path)
                 .map_err(|error| error.to_string())?,
         );
-        let db = Connection::open_with_flags(
-            crate::secure_file::sqlite_path(path),
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|error| error.to_string())?;
-        db.busy_timeout(Duration::ZERO)
-            .map_err(|error| error.to_string())?;
+        let db = open_database(path).map_err(|error| error.to_string())?;
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| error.to_string())?;
-        if version > SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported message delivery ledger schema {version}"
-            ));
-        }
+        let db = if version > SCHEMA_VERSION {
+            archive_newer_ledger(path, db, version).map_err(|error| {
+                format!(
+                    "cannot archive unsupported message delivery ledger schema {version}: {error}"
+                )
+            })?
+        } else {
+            db
+        };
         let mode: String = db
             .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
             .map_err(|error| error.to_string())?;
@@ -680,26 +754,98 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("deliveries.sqlite3");
         let deliveries = Deliveries::at(&path).unwrap();
-        {
-            let ledger = deliveries.ledger.lock().unwrap();
-            let db = &ledger.db;
-            let mode: String = db
-                .pragma_query_value(None, "journal_mode", |row| row.get(0))
-                .unwrap();
-            let sync: i64 = db
-                .pragma_query_value(None, "synchronous", |row| row.get(0))
-                .unwrap();
-            let version: u32 = db
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .unwrap();
-            assert_eq!((mode.as_str(), sync, version), ("wal", 1, SCHEMA_VERSION));
-            db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
-                .unwrap();
-        }
-        drop(deliveries);
-        assert!(Deliveries::at(&path).is_err());
-        let db = Connection::open(&path).unwrap();
+        let ledger = deliveries.ledger.lock().unwrap();
+        let db = &ledger.db;
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let sync: i64 = db
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
         let version: u32 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!((mode.as_str(), sync, version), ("wal", 1, SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn downgrade_archives_the_newer_ledger_and_keeps_keys_from_its_wal() {
+        use rusqlite::config::DbConfig;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("chat-deliveries.sqlite3");
+        let chat = TerminalId::new();
+        let key = DeliveryKey::new_v4();
+        {
+            let deliveries = Deliveries::at(&path).unwrap();
+            {
+                let ledger = deliveries.ledger.lock().unwrap();
+                let db = &ledger.db;
+                db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                    .unwrap();
+                db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+                db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                    .unwrap();
+            }
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(deliveries.deliver(chat, key, WAIT, unknown, admit), Ok(()));
+        }
+        assert!(sidecar_path(&path, "-wal").metadata().unwrap().len() > 0);
+
+        let compatible = Deliveries::at(&path).unwrap();
+        let archive = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("chat-deliveries.unsupported-v")
+            })
+            .unwrap();
+        let archived = open_database(&archive).unwrap();
+        let version: u32 = archived
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION + 1);
+        let archived_key: String = archived
+            .query_row("SELECT key FROM chat_deliveries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(archived_key, key.to_string());
+
+        let (acknowledge, admit) = admitted();
+        acknowledge.send(Ok(())).unwrap();
+        assert_eq!(
+            compatible.deliver(chat, DeliveryKey::new_v4(), WAIT, unknown, admit),
+            Ok(())
+        );
+        drop(compatible);
+        let reopened = Deliveries::at(&path).unwrap();
+        assert_eq!(
+            reopened.deliver(chat, key, WAIT, unknown, || panic!("archived key replayed")),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
+        );
+    }
+
+    #[test]
+    fn a_newer_ledger_that_cannot_supply_keys_stays_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("chat-deliveries.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE new_delivery_history (id TEXT)")
+            .unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(db);
+
+        assert!(matches!(
+            Deliveries::at(&path),
+            Err(error) if error.contains("cannot archive unsupported message delivery ledger")
+        ));
+        let version: u32 = open_database(&path)
+            .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION + 1);
