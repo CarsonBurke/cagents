@@ -11399,7 +11399,7 @@ fn an_expired_stop_reply_cannot_release_a_later_courier_message() {
     adapter
         .send_prompt("Next turn".into(), Vec::new(), PromptMode::Send)
         .unwrap();
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let courier = adapter
         .courier_steer(Command::Prompt {
             text: "A message for the next turn".into(),
