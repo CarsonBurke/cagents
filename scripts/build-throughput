@@ -1,0 +1,136 @@
+#!/usr/bin/python3
+"""Summarize an offload host's build traffic over a fixed time window."""
+
+import argparse
+from collections import defaultdict
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+from statistics import median
+
+
+def records(path):
+    try:
+        with path.open("rb") as log:
+            for line in log:
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(row, dict):
+                    yield row
+    except FileNotFoundError:
+        return
+
+
+def number(value):
+    return type(value) in (int, float) and 0 <= value < 2**63
+
+
+def durations(rows, value, scale=1):
+    samples = sorted(item / scale for row in rows if number(item := value(row)) and item >= 0)
+    result = {"count": len(samples)}
+    if samples:
+        result.update(median_s=round(median(samples), 2),
+                      p90_s=round(samples[math.ceil(len(samples) * 0.9) - 1], 2))
+    return result
+
+
+def completed_cohort(rows):
+    phases = [row["phases"] for row in rows if isinstance(row.get("phases"), dict)]
+    return {
+        "completed": len(rows),
+        "held": durations(rows, lambda row: row.get("held")),
+        "share_wait": durations(phases, lambda row: row.get("share_wait_ms"), 1000),
+        "build": durations(phases, lambda row: row.get("build_ms"), 1000),
+        "preferred_routes": sum(row.get("preferred_route") is True for row in rows),
+        "exact_foreign_routes": sum(row.get("warm_route") is True for row in rows),
+        "confirmed_fresh_by_probe": sum(row.get("probe_fresh") is True for row in phases),
+        "exact_foreign_routes_confirmed_fresh_by_probe": sum(
+            row.get("warm_route") is True and isinstance(row.get("phases"), dict)
+            and row["phases"].get("probe_fresh") is True for row in rows),
+    }
+
+
+def shadow(slots, start, end):
+    """Compare a sample with earlier completed samples in other slots."""
+    samples = []
+    for slot in slots.glob("slot-*"):
+        for row in records(slot / "metadata-shadow.jsonl"):
+            started, elapsed = row.get("started_ns"), row.get("elapsed_ms")
+            identity = row.get("unproven_candidate")
+            output = row.get("rmeta"), row.get("diagnostics")
+            if (row.get("version") == 1 and type(started) is int and type(elapsed) is int
+                    and 0 <= elapsed and isinstance(identity, str)
+                    and all(isinstance(digest, str) for digest in output)):
+                samples.append((started, started + elapsed * 1_000_000, slot.name, identity, output))
+    finished = iter(sorted(samples, key=lambda sample: sample[1]))
+    previous = next(finished, None)
+    observed = defaultdict(lambda: defaultdict(set))
+    eligible = comparable = matched = 0
+    for started, _, slot, identity, output in sorted(samples):
+        if not start * 1_000_000_000 <= started < end * 1_000_000_000:
+            continue
+        while previous is not None and previous[1] < started:
+            _, _, other, key, products = previous
+            observed[key][other].add(products)
+            previous = next(finished, None)
+        eligible += 1
+        alternatives = observed[identity]
+        cross_slot = set().union(*(products for other, products in alternatives.items() if other != slot))
+        if cross_slot:
+            comparable += 1
+            matched += cross_slot == {output}
+    return {"eligible": eligible, "cross_slot_candidates": comparable,
+            "matching_outputs": matched, "divergent_outputs": comparable - matched}
+
+
+def summarize(slots, start, end):
+    def window(path):
+        for row in records(path):
+            if number(time := row.get("time")) and start <= time < end:
+                yield row
+
+    granted = list(window(slots / "leases.log"))
+    groups = defaultdict(lambda: {"own": [], "moved": []})
+    for row in window(slots / "holds.log"):
+        kind = row.get("kind")
+        if isinstance(kind, str) and type(row.get("own")) is bool:
+            groups[kind]["own" if row["own"] else "moved"].append(row)
+    return {
+        "leases": len(granted),
+        "leases_per_hour": round(len(granted) * 3600 / (end - start), 2),
+        "slot_wait": {
+            label: durations([row for row in granted if row.get("own") is own],
+                             lambda row: row.get("queue_ms"), 1000)
+            for label, own in (("own", True), ("moved", False))
+        },
+        "completed_by_kind": {kind: {name: completed_cohort(rows) for name, rows in group.items()}
+                              for kind, group in sorted(groups.items())},
+        "metadata_shadow": shadow(slots, start, end),
+    }
+
+
+def timestamp(text):
+    time = datetime.fromisoformat(text)
+    if time.utcoffset() is None:
+        raise argparse.ArgumentTypeError("include a timezone in the timestamp")
+    return time.timestamp()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("slots", type=Path, help="offload directory containing leases.log and holds.log")
+    parser.add_argument("--since", required=True, type=timestamp, help="inclusive ISO 8601 timestamp")
+    parser.add_argument("--until", required=True, type=timestamp, help="exclusive ISO 8601 timestamp")
+    args = parser.parse_args()
+    if args.until <= args.since:
+        parser.error("--until must be after --since")
+    if not (args.slots / "leases.log").is_file():
+        parser.error(f"{args.slots} has no leases.log")
+    print(json.dumps(summarize(args.slots, args.since, args.until), indent=2))
+
+
+if __name__ == "__main__":
+    main()

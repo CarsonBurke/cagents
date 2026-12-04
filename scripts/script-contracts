@@ -104,7 +104,8 @@ JOBS = (
                        "scripts/offload_client.py", "scripts/cargo-gate-command.py",
                        "scripts/native_slots.py", "scripts/git_ancestry.py", "scripts/cargo_artifacts.py", "scripts/build-host",
                        "scripts/cargo-gate-rustc-guard", "scripts/cargo-incremental-retry.py")),
-        Suite("build lease timing", "tests/cargo_lease_timing.py", sources=("scripts/cargo_lease_timing.py",)),
+        Suite("build lease timing", "tests/cargo_lease_timing.py",
+              sources=("scripts/cargo_lease_timing.py", "scripts/build-throughput")),
     )),
     Job("cargo gate", suites=(
         Suite("held-command cancellation", "tests/cargo_gate.py",
