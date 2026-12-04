@@ -22,6 +22,7 @@ use std::{
 };
 
 pub(super) mod account_info;
+pub(super) mod candidates;
 mod directory;
 pub(super) use directory::{live_sessions, named};
 pub(super) mod mailbox;

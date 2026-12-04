@@ -80,7 +80,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 44;
+const SCHEMA_VERSION: u32 = 45;
 const BROWSER_OWNERS_SCHEMA: u32 = 39;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -1605,6 +1605,11 @@ fn migrate_through(
     if version < 44 && target >= 44 {
         command_schema::migrate(tx)?;
         schema::migration_checkpoint(44)?;
+    }
+    if version < 45 && target >= 45 {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN exact_recipient TEXT;")
+            .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(45)?;
     }
     Ok(())
 }

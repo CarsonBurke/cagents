@@ -1,0 +1,895 @@
+//! Explicit candidate requests. Git discovery runs on the connection's
+//! thread without holding host state, the candidate store or admission.
+
+mod git;
+mod store;
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::{
+    agent_execution::{Authority, Lineage, Origin},
+    candidates::{
+        Candidate, CandidateId, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
+        FeedbackReceipt, MAX_LIMIT, MAX_TEXT_BYTES, Request, Response, SessionStatus, State,
+    },
+    model::{ChannelId, ChannelTitleSource, ProjectKind, TerminalId},
+    terminal_ipc::{ProtocolError, ProtocolErrorCode},
+    workspace_model::ModelEdit,
+};
+
+use super::{agent_execution, client, state::SharedHost, workspace};
+
+#[derive(Clone)]
+pub(super) struct Handle(Arc<Inner>);
+
+struct Inner {
+    store: Mutex<store::Store>,
+    /// Each candidate can have one feedback handoff underway. A concurrent
+    /// caller can retry without blocking reads or another candidate.
+    handing_off: Mutex<HashSet<CandidateId>>,
+}
+
+pub(super) fn invalid(error: impl Into<String>) -> ProtocolError {
+    ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
+}
+
+impl Handle {
+    pub(super) fn open() -> Result<Self, String> {
+        let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
+        Self::at(&dirs.data_dir().join("candidates.sqlite3"))
+    }
+
+    fn at(path: &Path) -> Result<Self, String> {
+        Ok(Self(Arc::new(Inner {
+            store: Mutex::new(store::Store::open(path)?),
+            handing_off: Mutex::new(HashSet::new()),
+        })))
+    }
+
+    fn store(&self) -> MutexGuard<'_, store::Store> {
+        self.0
+            .store
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn process(
+        &self,
+        host: &SharedHost,
+        authority: Authority,
+        request: Request,
+    ) -> Result<Response, ProtocolError> {
+        match request {
+            Request::List {
+                project,
+                before,
+                limit,
+            } => {
+                check_page(before, limit).map_err(invalid)?;
+                let project = project.map(project_key).transpose().map_err(invalid)?;
+                let mut page = self
+                    .store()
+                    .list(project.as_deref(), before, limit.into())
+                    .map_err(invalid)?;
+                project_status(host, &mut page.candidates);
+                return Ok(Response::List(page));
+            }
+            Request::Show { id } => {
+                let candidate = self.store().candidate(id).map_err(invalid)?;
+                return Ok(read_candidate(host, candidate));
+            }
+            Request::Timeline { id, before, limit } => {
+                check_page(before, limit).map_err(invalid)?;
+                let candidate = self.store().candidate(id).map_err(invalid)?;
+                if before.is_none() {
+                    self.observe(host, &candidate);
+                }
+                let mut page = self
+                    .store()
+                    .timeline(id, before, limit.into())
+                    .map_err(invalid)?;
+                // Show the authoring agent's link on its live session, which
+                // differs from the original after its conversation resumed.
+                let author = candidate.author.as_ref().and_then(|author| {
+                    Some((
+                        author.session,
+                        agent_execution::candidates::live_author(host, author)?,
+                    ))
+                });
+                if let Some((original, live)) = author {
+                    for event in &mut page.events {
+                        if let EventKind::SessionLinked {
+                            agent: None,
+                            session: session @ Some(_),
+                            ..
+                        } = &mut event.kind
+                            && *session == Some(original)
+                        {
+                            *session = Some(live);
+                        }
+                    }
+                }
+                // A launch can be accepted while it still has no provider
+                // session. Resolve the managed agent on read to follow it.
+                let registry = agent_execution::registry(host).ok();
+                let registry = registry
+                    .as_ref()
+                    .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
+                for event in &mut page.events {
+                    if let EventKind::SessionLinked {
+                        agent: Some(agent),
+                        session,
+                        status,
+                    } = &mut event.kind
+                        && let Some(registry) = &registry
+                        && let Ok(agent) = registry.agent(*agent)
+                    {
+                        *session = agent.session.map(|session| session.id()).or(*session);
+                        if session.is_none()
+                            && (agent.closed
+                                || registry
+                                    .latest_agent_run(agent.id)
+                                    .is_ok_and(|run| run.state.is_terminal()))
+                        {
+                            *status = SessionStatus::Ended;
+                        }
+                    }
+                }
+                drop(registry);
+                let statuses = agent_execution::candidates::statuses(
+                    host,
+                    page.events.iter().filter_map(|event| match event.kind {
+                        EventKind::SessionLinked { session, .. } => session,
+                        _ => None,
+                    }),
+                );
+                for event in &mut page.events {
+                    if let EventKind::SessionLinked {
+                        session: Some(session),
+                        status,
+                        ..
+                    } = &mut event.kind
+                    {
+                        *status = statuses
+                            .get(session)
+                            .copied()
+                            .unwrap_or(SessionStatus::Ended);
+                    }
+                }
+                return Ok(Response::Timeline(page));
+            }
+            Request::ByChannel { channel } => {
+                let mut candidate = self.store().by_channel(channel).map_err(invalid)?;
+                if let Some(candidate) = &mut candidate {
+                    project_status(host, std::slice::from_mut(candidate));
+                }
+                return Ok(Response::ByChannel(
+                    candidate
+                        .filter(|candidate| candidate.channel.is_some())
+                        .map(Box::new),
+                ));
+            }
+            Request::Create {
+                id,
+                title,
+                description,
+                directory,
+                base_branch,
+            } => {
+                let candidate = self.create(
+                    host,
+                    &authority,
+                    Creation {
+                        id,
+                        title,
+                        description,
+                        directory,
+                        base_branch,
+                    },
+                )?;
+                return Ok(read_candidate(host, candidate));
+            }
+            _ => {}
+        }
+
+        let gate = client::control_gate(host);
+        let _admitted = gate
+            .shared_or_exit()
+            .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
+        client::ensure_control_open(host)?;
+        let actor = actor(host, &authority)?;
+        let candidate = match request {
+            Request::Update {
+                id,
+                title,
+                description,
+            } => {
+                if let Some(title) = &title {
+                    validate_title(title).map_err(invalid)?;
+                }
+                if let Some(description) = &description {
+                    validate_text(description, false).map_err(invalid)?;
+                }
+                self.store().edit(id, |candidate| {
+                    actor.require_author(candidate)?;
+                    let mut changed = false;
+                    if let Some(title) = title.filter(|title| *title != candidate.title) {
+                        candidate.title = title;
+                        changed = true;
+                    }
+                    if let Some(description) =
+                        description.filter(|description| *description != candidate.description)
+                    {
+                        candidate.description = description;
+                        changed = true;
+                    }
+                    Ok(if changed {
+                        vec![EventKind::Edited]
+                    } else {
+                        vec![]
+                    })
+                })
+            }
+            Request::Comment { id, text } => {
+                validate_text(&text, true).map_err(invalid)?;
+                let candidate = self.store().candidate(id).map_err(invalid)?;
+                actor.require_commenter(host, &candidate).map_err(invalid)?;
+                self.store().edit(id, |_| {
+                    Ok(vec![EventKind::Comment {
+                        session: actor.session(),
+                        text,
+                    }])
+                })
+            }
+            Request::Discard { id } => self.store().edit(id, |candidate| {
+                actor.require_author(candidate)?;
+                transition(candidate, State::Discarded, vec![])
+            }),
+            Request::Promote { id, pull_request } => {
+                validate_pr(&pull_request).map_err(invalid)?;
+                self.store().edit(id, |candidate| {
+                    actor.require_author(candidate)?;
+                    promote(candidate, pull_request, vec![])
+                })
+            }
+            Request::MarkViewed { id, through_ms } => {
+                actor.require_user().map_err(permission_denied)?;
+                self.store().edit(id, |candidate| {
+                    let viewed = through_ms.min(candidate.updated_ms);
+                    candidate.last_viewed_ms =
+                        Some(candidate.last_viewed_ms.unwrap_or(0).max(viewed));
+                    Ok(vec![])
+                })
+            }
+            Request::Queue { id, mode, attempt } => {
+                actor.require_user().map_err(permission_denied)?;
+                if attempt.is_nil() {
+                    return Err(invalid("Use a nonempty stewarding attempt ID"));
+                }
+                self.store().edit(id, |candidate| {
+                    if matches!(candidate.state, State::Queued { attempt: active, mode: status } if active != attempt || status != mode) {
+                        return Err("The candidate already has a stewarding attempt".into());
+                    }
+                    transition(
+                        candidate,
+                        State::Queued { mode, attempt },
+                        vec![EventKind::StewardingQueued { mode, attempt }],
+                    )
+                })
+            }
+            Request::FinishStewarding {
+                id,
+                attempt,
+                detail,
+                pull_request,
+            } => {
+                actor.require_user().map_err(permission_denied)?;
+                if let Some(detail) = &detail {
+                    validate_text(detail, true).map_err(invalid)?;
+                }
+                if let Some(url) = &pull_request {
+                    validate_pr(url).map_err(invalid)?;
+                }
+                self.store().edit(id, |candidate| {
+                    if !matches!(candidate.state, State::Queued { attempt: active, .. } if active == attempt) {
+                        return Err("The candidate is no longer queued for that stewarding attempt".into());
+                    }
+                    let events = vec![EventKind::StewardingFinished { attempt, detail }];
+                    match pull_request {
+                        Some(url) => promote(candidate, url, events),
+                        None => transition(candidate, State::Open, events),
+                    }
+                })
+            }
+            Request::EnsureChannel { id } => {
+                actor.require_user().map_err(permission_denied)?;
+                let _pending = self.reserve_handoff(id)?;
+                let candidate = self.store().candidate(id).map_err(invalid)?;
+                self.channel(host, &candidate).map_err(invalid)?;
+                self.store().candidate(id)
+            }
+            Request::Feedback {
+                id,
+                feedback_id,
+                feedback,
+                destination,
+            } => {
+                actor.require_user().map_err(permission_denied)?;
+                let _pending = self.reserve_handoff(id)?;
+                return self
+                    .feedback(host, id, feedback_id, feedback, destination)
+                    .map(Response::Feedback)
+                    .map_err(invalid);
+            }
+            Request::List { .. }
+            | Request::Show { .. }
+            | Request::Timeline { .. }
+            | Request::ByChannel { .. }
+            | Request::Create { .. } => unreachable!("handled above"),
+        }
+        .map_err(invalid)?;
+        Ok(read_candidate(host, candidate))
+    }
+
+    fn create(
+        &self,
+        host: &SharedHost,
+        authority: &Authority,
+        creation: Creation,
+    ) -> Result<Candidate, ProtocolError> {
+        let Creation {
+            id,
+            title,
+            description,
+            directory,
+            base_branch,
+        } = creation;
+        if id.is_nil() {
+            return Err(invalid("Use a nonempty candidate ID"));
+        }
+        validate_title(&title)
+            .and_then(|()| validate_text(&description, false))
+            .map_err(invalid)?;
+        let actor = actor(host, authority)?;
+        let encoded = serde_json::to_vec(&(
+            &title,
+            &description,
+            &directory,
+            &base_branch,
+            actor.session(),
+        ))
+        .map_err(|error| invalid(error.to_string()))?;
+        let key = format!("{:x}", Sha256::digest(encoded));
+        if let Some(existing) = self.store().created(id, &key).map_err(invalid)? {
+            return Ok(existing);
+        }
+        let author = agent_execution::candidates::author(host, authority).map_err(invalid)?;
+        let directory = match directory {
+            Some(directory) => directory,
+            None => agent_execution::candidates::author_directory(
+                host,
+                actor
+                    .session()
+                    .ok_or_else(|| invalid("Supply the candidate's working directory"))?,
+            )
+            .map_err(invalid)?,
+        };
+        let checkout = git::checkout(&directory, base_branch.as_deref()).map_err(invalid)?;
+        if checkout.worktree.to_str().is_none() {
+            return Err(invalid("The worktree path must be UTF-8"));
+        }
+        let gate = client::control_gate(host);
+        let now = crate::chat::now_ms()
+            .ok_or_else(|| invalid("The system clock is before the Unix epoch"))?;
+        let candidate = {
+            let _admitted = gate
+                .shared_or_exit()
+                .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
+            client::ensure_control_open(host)?;
+            if !matches!(actor, Actor::User) {
+                self::actor(host, authority)?;
+            }
+            self.store()
+                .create(
+                    Candidate {
+                        id,
+                        title,
+                        description,
+                        project: checkout.project,
+                        worktree: checkout.worktree,
+                        branch: checkout.branch,
+                        base_branch: checkout.base_branch,
+                        author,
+                        created_ms: now,
+                        updated_ms: now,
+                        state: State::Open,
+                        channel: None,
+                        last_viewed_ms: None,
+                        worktree_gone: false,
+                        session_ended: false,
+                    },
+                    &key,
+                )
+                .map_err(invalid)?
+        };
+        self.observe(host, &candidate);
+        self.store().candidate(id).map_err(invalid)
+    }
+
+    fn observe(&self, host: &SharedHost, candidate: &Candidate) {
+        let result = (|| {
+            let prior = self.store().branch_tips(candidate.id)?;
+            let tips = prior
+                .as_ref()
+                .map(|(head, base)| (head.as_str(), base.as_str()));
+            if let Some(observed) = git::observe(
+                &candidate.project,
+                &candidate.branch,
+                &candidate.base_branch,
+                tips,
+            )? {
+                let gate = client::control_gate(host);
+                let Some(_admitted) = gate.try_shared() else {
+                    return Ok(());
+                };
+                client::ensure_control_open(host).map_err(|error| error.message)?;
+                self.store()
+                    .observe(candidate.id, prior.as_ref(), observed)?;
+            }
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = result {
+            // A deleted branch or a failed Git read must not hide local history.
+            tracing::debug!(candidate = %candidate.id, %error, "could not refresh candidate commits");
+        }
+    }
+
+    fn feedback(
+        &self,
+        host: &SharedHost,
+        id: CandidateId,
+        feedback_id: Uuid,
+        feedback: Feedback,
+        destination: FeedbackDestination,
+    ) -> Result<FeedbackReceipt, String> {
+        if feedback_id.is_nil() {
+            return Err("Use a nonempty feedback ID".into());
+        }
+        let text = feedback_text(id, &feedback)?;
+        let candidate = self.store().candidate(id)?;
+        let event = self.store().begin_feedback(
+            id,
+            feedback_id,
+            EventKind::Feedback {
+                id: feedback_id,
+                feedback,
+                destination: destination.clone(),
+                delivery: FeedbackDelivery::Pending,
+            },
+        )?;
+        if let EventKind::Feedback {
+            delivery:
+                delivery @ (FeedbackDelivery::Sent { .. }
+                | FeedbackDelivery::Started { .. }
+                | FeedbackDelivery::FailedToStart { .. }),
+            ..
+        } = &event.kind
+        {
+            return Ok(FeedbackReceipt {
+                delivery: delivery.clone(),
+                event,
+            });
+        }
+        let result = match destination {
+            FeedbackDestination::Author => candidate
+                .author
+                .as_ref()
+                .ok_or_else(|| "The candidate has no authoring session".to_owned())
+                .and_then(|author| {
+                    agent_execution::candidates::deliver_author(host, author, feedback_id, text)
+                }),
+            FeedbackDestination::NewSession { provider, account } => {
+                self.deliver_new(host, &candidate, feedback_id, text, provider, account)
+            }
+        };
+        let delivery = result.unwrap_or_else(FeedbackDelivery::Failed);
+        self.store().finish_feedback(id, event, delivery)
+    }
+
+    fn deliver_new(
+        &self,
+        host: &SharedHost,
+        candidate: &Candidate,
+        feedback_id: Uuid,
+        text: String,
+        provider: Option<crate::agent::Provider>,
+        account: Option<crate::account::AccountId>,
+    ) -> Result<FeedbackDelivery, String> {
+        if let Some(delivery) = agent_execution::candidates::previous_new_feedback(
+            host,
+            candidate,
+            feedback_id,
+            &text,
+            provider,
+            account.as_ref(),
+        )? {
+            return Ok(delivery);
+        }
+        git::check_worktree_branch(&candidate.project, &candidate.worktree, &candidate.branch)?;
+        let channel = self.channel(host, candidate)?;
+        let candidate = self.store().candidate(candidate.id)?;
+        agent_execution::candidates::deliver_new(
+            host,
+            &candidate,
+            channel,
+            feedback_id,
+            text,
+            provider,
+            account,
+        )
+    }
+
+    fn reserve_handoff(&self, id: CandidateId) -> Result<Handoff<'_>, ProtocolError> {
+        let mut running = self.0.handing_off.lock().unwrap_or_else(|p| p.into_inner());
+        if !running.insert(id) {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::StoreBusy,
+                "This candidate is opening a channel or delivering feedback. Try again.",
+                true,
+            ));
+        }
+        Ok(Handoff { handle: self, id })
+    }
+
+    fn channel(&self, host: &SharedHost, candidate: &Candidate) -> Result<ChannelId, String> {
+        let registry = agent_execution::registry(host)?;
+        let reservation = self.store().candidate(candidate.id)?.channel;
+        let (project_open, usable) = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let usable = match reservation {
+                Some(id) => !registry.channel_was_deleted(id)?,
+                None => false,
+            };
+            (registry.project_is_open(&candidate.project)?, usable)
+        };
+        if !project_open && !candidate.project.is_dir() {
+            return Err("The candidate's Git project is gone".into());
+        }
+        let channel = reservation
+            .filter(|_| usable)
+            .unwrap_or_else(ChannelId::new);
+        if reservation != Some(channel) {
+            // A crash after workspace creation can finish linking the same
+            // channel. No transcript or channel needs to be copied.
+            self.store().reserve_channel(candidate.id, channel)?;
+        }
+        // This RPC returns candidate metadata, so every workspace watcher,
+        // including the caller, needs the corresponding model edges.
+        let edit = |edit| workspace::edit_delta(host, 0, edit).map_err(|error| error.message);
+        if !project_open {
+            let name = candidate
+                .project
+                .parent()
+                .and_then(Path::file_name)
+                .unwrap_or_else(|| candidate.project.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            edit(ModelEdit::ReopenProject {
+                repository: candidate.project.clone(),
+                name,
+                kind: ProjectKind::Git,
+            })?;
+        }
+        let existing = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .channel(channel)?;
+        if existing.is_none() {
+            edit(ModelEdit::CreateChannel {
+                id: channel,
+                repository: candidate.project.clone(),
+                title: candidate.title.clone(),
+                title_source: ChannelTitleSource::Manual,
+                checkout: Some(candidate.worktree.clone()),
+            })?;
+        }
+        if registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .channel(channel)?
+            .is_none()
+        {
+            return Err(
+                "The candidate channel was closed while it was being created. Retry the feedback."
+                    .into(),
+            );
+        }
+        Ok(channel)
+    }
+}
+
+struct Handoff<'a> {
+    handle: &'a Handle,
+    id: CandidateId,
+}
+
+impl Drop for Handoff<'_> {
+    fn drop(&mut self) {
+        self.handle
+            .0
+            .handing_off
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
+    }
+}
+
+struct Creation {
+    id: CandidateId,
+    title: String,
+    description: String,
+    directory: Option<PathBuf>,
+    base_branch: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Actor {
+    User,
+    Session {
+        lineage: Lineage,
+        session: TerminalId,
+    },
+}
+
+fn actor(host: &SharedHost, authority: &Authority) -> Result<Actor, ProtocolError> {
+    use super::model::AuthorityError;
+
+    if authority.token().is_none() {
+        return Ok(Actor::User);
+    }
+    let identity =
+        agent_execution::checked_caller(host, authority).map_err(|error| match error {
+            AuthorityError::Denied(message) => permission_denied(message),
+            AuthorityError::Failed(message) => {
+                ProtocolError::new(ProtocolErrorCode::Internal, message, false)
+            }
+        })?;
+    match identity {
+        (Origin::Child { parent }, Some(session)) => Ok(Actor::Session {
+            lineage: parent,
+            session,
+        }),
+        _ => Err(permission_denied(
+            "A candidate write requires a person or a session on this daemon",
+        )),
+    }
+}
+
+fn permission_denied(message: impl Into<String>) -> ProtocolError {
+    ProtocolError::new(ProtocolErrorCode::PermissionDenied, message, false)
+}
+
+impl Actor {
+    fn session(self) -> Option<TerminalId> {
+        match self {
+            Self::User => None,
+            Self::Session { session, .. } => Some(session),
+        }
+    }
+
+    fn require_user(self) -> Result<(), String> {
+        match self {
+            Self::User => Ok(()),
+            Self::Session { .. } => Err("Only the person can make this candidate change".into()),
+        }
+    }
+
+    fn require_author(self, candidate: &Candidate) -> Result<(), String> {
+        match self {
+            Self::User => Ok(()),
+            Self::Session { lineage, .. }
+                if candidate
+                    .author
+                    .as_ref()
+                    .is_some_and(|author| author.lineage == lineage) =>
+            {
+                Ok(())
+            }
+            Self::Session { .. } => {
+                Err("Only the candidate author or the person can make this change".into())
+            }
+        }
+    }
+
+    fn require_commenter(self, host: &SharedHost, candidate: &Candidate) -> Result<(), String> {
+        if self.require_author(candidate).is_ok() {
+            return Ok(());
+        }
+        if let Self::Session { lineage, .. } = self
+            && let Some(channel) = candidate.channel
+        {
+            let registry = agent_execution::registry(host)?;
+            if registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .lineage_agent(lineage)?
+                .is_some_and(|agent| agent.channel() == Some(channel))
+            {
+                return Ok(());
+            }
+        }
+        Err("Only the candidate author, a session in its candidate channel, or the person can comment".into())
+    }
+}
+
+fn read_candidate(host: &SharedHost, mut candidate: Candidate) -> Response {
+    project_status(host, std::slice::from_mut(&mut candidate));
+    Response::Candidate(Box::new(candidate))
+}
+
+fn project_status(host: &SharedHost, candidates: &mut [Candidate]) {
+    // The durable mapping doubles as the reservation. Expose it once
+    // workspace creation commits, even after a crash during handoff.
+    if candidates
+        .iter()
+        .any(|candidate| candidate.channel.is_some())
+        && let Ok(registry) = agent_execution::registry(host)
+    {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        for candidate in candidates.iter_mut() {
+            if let Some(id) = candidate.channel
+                && matches!(registry.channel(id), Ok(None))
+            {
+                candidate.channel = None;
+            }
+        }
+    }
+    let mut worktrees = HashMap::new();
+    for candidate in candidates {
+        candidate.worktree_gone = *worktrees
+            .entry((candidate.project.clone(), candidate.worktree.clone()))
+            .or_insert_with(|| !git::worktree_exists(&candidate.project, &candidate.worktree));
+        // The author's conversation can continue in a resumed session.
+        candidate.session_ended = candidate
+            .author
+            .as_ref()
+            .is_some_and(|author| agent_execution::candidates::live_author(host, author).is_none());
+    }
+}
+
+fn project_key(project: PathBuf) -> Result<PathBuf, String> {
+    let key = crate::workspace_model::canonical_repository(&project)?;
+    Ok(crate::project_location::git_directories(&key).map_or(key, |git| git.common))
+}
+
+fn check_page(before: Option<i64>, limit: u16) -> Result<(), String> {
+    if !(1..=MAX_LIMIT).contains(&limit) || before.is_some_and(|cursor| cursor <= 0) {
+        return Err(format!(
+            "Use a page size from 1 to {MAX_LIMIT} and a positive cursor"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_title(title: &str) -> Result<(), String> {
+    if title.len() > 256 || title.trim().is_empty() || title.chars().any(char::is_control) {
+        return Err("Use a single-line candidate title of at most 256 bytes".into());
+    }
+    Ok(())
+}
+
+fn validate_text(text: &str, required: bool) -> Result<(), String> {
+    if text.len() > MAX_TEXT_BYTES || text.contains('\0') || (required && text.trim().is_empty()) {
+        return Err(format!(
+            "Use text of at most {MAX_TEXT_BYTES} bytes without NUL characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pr(pr: &str) -> Result<(), String> {
+    if pr.len() > 2048 || pr.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("Use the HTTPS URL of the opened pull request".into());
+    }
+    let url = url::Url::parse(pr).map_err(|_| "Use the HTTPS URL of the opened pull request")?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("Use the HTTPS URL of the opened pull request".into());
+    }
+    Ok(())
+}
+
+fn feedback_text(id: CandidateId, feedback: &Feedback) -> Result<String, String> {
+    let mut text = format!("Candidate {id}\n\n");
+    match feedback {
+        Feedback::Comment(comment) => {
+            validate_text(comment, true)?;
+            text.push_str(comment);
+        }
+        Feedback::Review(comments) => {
+            if comments.is_empty() || comments.len() > 100 {
+                return Err("A review must contain 1–100 inline comments".into());
+            }
+            for (index, comment) in comments.iter().enumerate() {
+                let file = comment
+                    .file
+                    .to_str()
+                    .ok_or("The anchor path must be UTF-8")?;
+                if file.is_empty()
+                    || file.len() > 4096
+                    || file.chars().any(char::is_control)
+                    || !comment
+                        .file
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+                    || comment.line == 0
+                    || crate::repository::Oid::parse_object(&comment.commit).is_err()
+                {
+                    return Err("Use a repository-relative file, positive line and full Git commit ID for each anchor".into());
+                }
+                validate_text(&comment.text, true)?;
+                if index > 0 {
+                    text.push_str("\n\n");
+                }
+                write!(
+                    text,
+                    "{}:{} ({})\n{}",
+                    file, comment.line, comment.commit, comment.text
+                )
+                .expect("writing to a string cannot fail");
+                if text.len() > MAX_TEXT_BYTES {
+                    return Err(format!(
+                        "Feedback and its references must fit in {MAX_TEXT_BYTES} bytes"
+                    ));
+                }
+            }
+        }
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(format!(
+            "Feedback and its references must fit in {MAX_TEXT_BYTES} bytes"
+        ));
+    }
+    Ok(text)
+}
+
+fn transition(
+    candidate: &mut Candidate,
+    next: State,
+    mut events: Vec<EventKind>,
+) -> Result<Vec<EventKind>, String> {
+    if candidate.state == next {
+        return Ok(Vec::new());
+    }
+    if matches!(candidate.state, State::Promoted { .. } | State::Discarded) {
+        return Err("The candidate is already closed".into());
+    }
+    candidate.state = next.clone();
+    events.push(EventKind::StateChanged(next));
+    Ok(events)
+}
+
+fn promote(
+    candidate: &mut Candidate,
+    pull_request: String,
+    mut events: Vec<EventKind>,
+) -> Result<Vec<EventKind>, String> {
+    events.push(EventKind::PullRequestOpened {
+        url: pull_request.clone(),
+    });
+    transition(candidate, State::Promoted { pull_request }, events)
+}
+
+#[cfg(test)]
+mod tests;

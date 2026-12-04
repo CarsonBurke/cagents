@@ -4847,6 +4847,835 @@
         ]
       ]
     },
+    "cagents::candidates::Author": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "lineage",
+          "Bytes"
+        ],
+        [
+          "channel",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "transcript_item",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::Candidate": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "project",
+          "Str"
+        ],
+        [
+          "worktree",
+          "Str"
+        ],
+        [
+          "branch",
+          "Str"
+        ],
+        [
+          "base_branch",
+          "Str"
+        ],
+        [
+          "author",
+          {
+            "Option": {
+              "Container": "cagents::candidates::Author"
+            }
+          }
+        ],
+        [
+          "created_ms",
+          "U64"
+        ],
+        [
+          "updated_ms",
+          "U64"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::candidates::State"
+          }
+        ],
+        [
+          "channel",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "last_viewed_ms",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "worktree_gone",
+          "Bool"
+        ],
+        [
+          "session_ended",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::candidates::Event": {
+      "Struct": [
+        [
+          "sequence",
+          "I64"
+        ],
+        [
+          "at_ms",
+          "U64"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::candidates::EventKind"
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::EventKind": {
+      "Enum": [
+        [
+          "Created",
+          "Unit"
+        ],
+        [
+          "Edited",
+          "Unit"
+        ],
+        [
+          "StateChanged",
+          {
+            "Newtype": {
+              "Container": "cagents::candidates::State"
+            }
+          }
+        ],
+        [
+          "Commit",
+          {
+            "Struct": [
+              [
+                "oid",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Comment",
+          {
+            "Struct": [
+              [
+                "session",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "text",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Feedback",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "feedback",
+                {
+                  "Container": "cagents::candidates::Feedback"
+                }
+              ],
+              [
+                "destination",
+                {
+                  "Container": "cagents::candidates::FeedbackDestination"
+                }
+              ],
+              [
+                "delivery",
+                {
+                  "Container": "cagents::candidates::FeedbackDelivery"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "SessionLinked",
+          {
+            "Struct": [
+              [
+                "agent",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "session",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "status",
+                {
+                  "Container": "cagents::candidates::SessionStatus"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "StewardingQueued",
+          {
+            "Struct": [
+              [
+                "mode",
+                {
+                  "Container": "cagents::candidates::StewardMode"
+                }
+              ],
+              [
+                "attempt",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "StewardingFinished",
+          {
+            "Struct": [
+              [
+                "attempt",
+                "Bytes"
+              ],
+              [
+                "detail",
+                {
+                  "Option": "Str"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "PullRequestOpened",
+          {
+            "Struct": [
+              [
+                "url",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::Feedback": {
+      "Enum": [
+        [
+          "Comment",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "Review",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::candidates::InlineComment"
+              }
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::FeedbackDelivery": {
+      "Enum": [
+        [
+          "Pending",
+          "Unit"
+        ],
+        [
+          "Sent",
+          {
+            "Struct": [
+              [
+                "message",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "Started",
+          {
+            "Struct": [
+              [
+                "agent",
+                "Bytes"
+              ],
+              [
+                "session",
+                {
+                  "Option": "Bytes"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Failed",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "FailedToStart",
+          {
+            "Struct": [
+              [
+                "agent",
+                "Bytes"
+              ],
+              [
+                "reason",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::FeedbackDestination": {
+      "Enum": [
+        [
+          "Author",
+          "Unit"
+        ],
+        [
+          "NewSession",
+          {
+            "Struct": [
+              [
+                "provider",
+                {
+                  "Option": {
+                    "Container": "cagents::agent::Provider"
+                  }
+                }
+              ],
+              [
+                "account",
+                {
+                  "Option": {
+                    "Container": "cagents::account::AccountId"
+                  }
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::FeedbackReceipt": {
+      "Struct": [
+        [
+          "event",
+          {
+            "Container": "cagents::candidates::Event"
+          }
+        ],
+        [
+          "delivery",
+          {
+            "Container": "cagents::candidates::FeedbackDelivery"
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::InlineComment": {
+      "Struct": [
+        [
+          "file",
+          "Str"
+        ],
+        [
+          "line",
+          "U32"
+        ],
+        [
+          "commit",
+          "Str"
+        ],
+        [
+          "text",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::candidates::ListPage": {
+      "Struct": [
+        [
+          "candidates",
+          {
+            "Seq": {
+              "Container": "cagents::candidates::Candidate"
+            }
+          }
+        ],
+        [
+          "earlier",
+          {
+            "Option": "I64"
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::Request": {
+      "Enum": [
+        [
+          "Create",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "title",
+                "Str"
+              ],
+              [
+                "description",
+                "Str"
+              ],
+              [
+                "directory",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "base_branch",
+                {
+                  "Option": "Str"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Update",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "title",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "description",
+                {
+                  "Option": "Str"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "List",
+          {
+            "Struct": [
+              [
+                "project",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "before",
+                {
+                  "Option": "I64"
+                }
+              ],
+              [
+                "limit",
+                "U16"
+              ]
+            ]
+          }
+        ],
+        [
+          "Show",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "Timeline",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "before",
+                {
+                  "Option": "I64"
+                }
+              ],
+              [
+                "limit",
+                "U16"
+              ]
+            ]
+          }
+        ],
+        [
+          "Comment",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "text",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Discard",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "Promote",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "pull_request",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Feedback",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "feedback_id",
+                "Bytes"
+              ],
+              [
+                "feedback",
+                {
+                  "Container": "cagents::candidates::Feedback"
+                }
+              ],
+              [
+                "destination",
+                {
+                  "Container": "cagents::candidates::FeedbackDestination"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "ByChannel",
+          {
+            "Struct": [
+              [
+                "channel",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "MarkViewed",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "through_ms",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "Queue",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "mode",
+                {
+                  "Container": "cagents::candidates::StewardMode"
+                }
+              ],
+              [
+                "attempt",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "FinishStewarding",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "attempt",
+                "Bytes"
+              ],
+              [
+                "detail",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "pull_request",
+                {
+                  "Option": "Str"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "EnsureChannel",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::Response": {
+      "Enum": [
+        [
+          "Candidate",
+          {
+            "Newtype": {
+              "Container": "cagents::candidates::Candidate"
+            }
+          }
+        ],
+        [
+          "List",
+          {
+            "Newtype": {
+              "Container": "cagents::candidates::ListPage"
+            }
+          }
+        ],
+        [
+          "Timeline",
+          {
+            "Newtype": {
+              "Container": "cagents::candidates::TimelinePage"
+            }
+          }
+        ],
+        [
+          "Feedback",
+          {
+            "Newtype": {
+              "Container": "cagents::candidates::FeedbackReceipt"
+            }
+          }
+        ],
+        [
+          "ByChannel",
+          {
+            "Newtype": {
+              "Option": {
+                "Container": "cagents::candidates::Candidate"
+              }
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::SessionStatus": {
+      "Enum": [
+        [
+          "Pending",
+          "Unit"
+        ],
+        [
+          "Running",
+          "Unit"
+        ],
+        [
+          "Ended",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::candidates::State": {
+      "Enum": [
+        [
+          "Open",
+          "Unit"
+        ],
+        [
+          "Queued",
+          {
+            "Struct": [
+              [
+                "mode",
+                {
+                  "Container": "cagents::candidates::StewardMode"
+                }
+              ],
+              [
+                "attempt",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "Promoted",
+          {
+            "Struct": [
+              [
+                "pull_request",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Discarded",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::candidates::StewardMode": {
+      "Enum": [
+        [
+          "Soft",
+          "Unit"
+        ],
+        [
+          "Merge",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::candidates::TimelinePage": {
+      "Struct": [
+        [
+          "events",
+          {
+            "Seq": {
+              "Container": "cagents::candidates::Event"
+            }
+          }
+        ],
+        [
+          "earlier",
+          {
+            "Option": "I64"
+          }
+        ],
+        [
+          "through_ms",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
     "cagents::chat::ActiveModel": {
       "Struct": [
         [
@@ -12902,6 +13731,25 @@
               ]
             ]
           }
+        ],
+        [
+          "Candidates",
+          {
+            "Struct": [
+              [
+                "authority",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "request",
+                {
+                  "Container": "cagents::candidates::Request"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -14693,6 +15541,14 @@
           {
             "Newtype": {
               "Container": "cagents::commands::Response"
+            }
+          }
+        ],
+        [
+          "candidates",
+          {
+            "Newtype": {
+              "Container": "cagents::candidates::Response"
             }
           }
         ]

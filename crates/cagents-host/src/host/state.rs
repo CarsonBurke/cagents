@@ -335,6 +335,7 @@ pub(crate) struct HostState {
     pub(super) automations: Option<super::automations::Handle>,
     /// Answers Work board reads; absent before startup and after shutdown.
     pub(super) work: Option<super::work::Handle>,
+    pub(super) candidates: Option<super::candidates::Handle>,
     /// Recent parsed Codex transcripts shared by the daemon's request workers.
     pub(super) rollouts: Arc<super::agent_execution::Rollouts>,
     /// The connections watching the device's load, and its sampler.
@@ -616,6 +617,7 @@ impl HostState {
             peers: Default::default(),
             automations: None,
             work: None,
+            candidates: None,
             rollouts: Arc::default(),
             device_stats: Default::default(),
             mailbox: None,
