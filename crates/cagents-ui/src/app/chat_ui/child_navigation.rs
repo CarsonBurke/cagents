@@ -643,7 +643,8 @@ impl Runtime {
 
     /// What the conversation itself is doing, in the glyph and words its
     /// status line uses, for the pane's inspector. Its subagents are left to
-    /// the strip of agent tabs above the composer.
+    /// the strip of agent tabs above the composer, though while they alone
+    /// are at work it says so rather than Ready.
     pub(in crate::app) fn inspector_status(&self) -> (Option<Icon>, String) {
         self.own_conversation_status()
     }

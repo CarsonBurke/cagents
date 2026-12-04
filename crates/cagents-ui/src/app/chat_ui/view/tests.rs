@@ -2753,6 +2753,77 @@ fn an_agent_on_its_background_work_is_reported_without_asking_for_the_user() {
 }
 
 #[test]
+fn the_inspector_reads_ready_only_once_no_subagent_is_at_work() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.finished_at = Some(42);
+    snapshot.subagents.push(native_child_fixture());
+    assert_eq!(
+        runtime.inspector_status(),
+        (Some(Icon::AgentWorking), "Subagent working".to_owned())
+    );
+    Arc::make_mut(&mut runtime.snapshot)
+        .subagents
+        .push(native_child_fixture());
+    assert_eq!(runtime.inspector_status().1, "Subagents working");
+    // Waiting on its own background work: the chat still spins on its tab,
+    // so the inspector says what it waits on, with the same quiet glyph.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.subagents.truncate(1);
+    snapshot.subagents[0].status = chat::ToolStatus::Waiting;
+    assert_eq!(
+        runtime.inspector_status(),
+        (
+            Some(Icon::AgentBackground),
+            "Subagent waiting on background work".to_owned()
+        )
+    );
+    // The main conversation's own tab still marks only its own state.
+    assert_eq!(runtime.parent_tab_state(), None);
+    let mut second = native_child_fixture();
+    second.status = chat::ToolStatus::Waiting;
+    Arc::make_mut(&mut runtime.snapshot).subagents.push(second);
+    assert_eq!(
+        runtime.inspector_status().1,
+        "Subagents waiting on background work"
+    );
+    // The conversation's own turn outranks its subagents.
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    assert_eq!(runtime.inspector_status().0, Some(Icon::AgentWorking));
+    // So does its own failure, which its tab still marks while a subagent's
+    // transcript is open, whether the subagents wait or work.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = false;
+    snapshot.detail = "Turn failed".into();
+    assert_eq!(
+        runtime.inspector_status(),
+        (Some(Icon::Error), "Failed".to_owned())
+    );
+    assert_eq!(
+        runtime.parent_tab_state(),
+        Some((Icon::Error, "Failed".to_owned()))
+    );
+    Arc::make_mut(&mut runtime.snapshot).subagents[0].status = chat::ToolStatus::Running;
+    assert_eq!(
+        runtime.inspector_status(),
+        (Some(Icon::Error), "Failed".to_owned())
+    );
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.detail.clear();
+    for child in &mut snapshot.subagents {
+        child.status = chat::ToolStatus::Succeeded;
+    }
+    assert_eq!(
+        runtime.inspector_status(),
+        (Some(Icon::Check), "Finished".to_owned())
+    );
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.finished_at = None;
+    assert_eq!(runtime.inspector_status(), (None, "Ready".to_owned()));
+}
+
+#[test]
 fn a_child_tab_describes_its_reported_model_and_waiting_state() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     Arc::make_mut(&mut runtime.snapshot).selected_model = Some("parent-model".into());

@@ -264,6 +264,11 @@ impl Runtime {
     }
 }
 
+/// `one` for a single subagent, `many` otherwise.
+fn one_or_many(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 { one } else { many }
+}
+
 /// Status only reads the kind from Failure::parse, which classifies the first
 /// 8,192 characters. Keep enough bytes for those characters even in UTF-8, and
 /// check notice framing on the entire message before bounding the key.
@@ -303,6 +308,26 @@ impl State {
         transitioning: bool,
         errs: bool,
     ) -> (Option<Icon>, &'a str) {
+        // How the conversation's own last turn ended, once it is at rest.
+        let settled = match self.finished {
+            Some(outcome) => {
+                let label = if outcome == "Finished" && errs {
+                    "Finished with error"
+                } else {
+                    outcome
+                };
+                Some((
+                    Some(match label {
+                        view::TURN_STOPPED => Icon::Ended,
+                        "Finished" => Icon::Check,
+                        _ => Icon::Error,
+                    }),
+                    label,
+                ))
+            }
+            None if errs => Some((Some(Icon::Error), "Error")),
+            None => None,
+        };
         if let Some(retained) = self.closed {
             (
                 Some(Icon::Close),
@@ -340,8 +365,6 @@ impl State {
                 .filter(|state| state.waits_on_user())
                 .unwrap_or(crate::sidebar::AttentionState::Waiting);
             (state.glyph(), state.look().label)
-        } else if !self.busy && self.children.waiting > 0 && self.children.working == 0 {
-            (Some(Icon::AgentWaiting), "Subagents waiting")
         } else if self.busy && text.detail == chat::TURN_STOPPING {
             (Some(Icon::AgentWorking), chat::TURN_STOPPING)
         } else if self.busy && text.detail == chat::WAITING_ON_BACKGROUND_WORK {
@@ -349,33 +372,50 @@ impl State {
                 Some(Icon::AgentBackground),
                 chat::WAITING_ON_BACKGROUND_WORK,
             )
-        } else if self.busy || self.children.working > 0 {
+        } else if self.busy {
             (
                 Some(Icon::AgentWorking),
-                if !self.busy {
-                    "Subagents working"
-                } else if self.activity != "Working" || text.detail.is_empty() {
+                if self.activity != "Working" || text.detail.is_empty() {
                     self.activity
                 } else {
                     text.detail
                 },
             )
-        } else if let Some(outcome) = self.finished {
-            let label = if outcome == "Finished" && errs {
-                "Finished with error"
-            } else {
-                outcome
-            };
+        } else if let Some(failed) = settled.filter(|(glyph, _)| *glyph == Some(Icon::Error)) {
+            // The conversation's own failure outranks what its subagents are
+            // still doing: their tabs say that.
+            failed
+        } else if self.children.waiting > 0 && self.children.working == 0 {
             (
-                Some(match label {
-                    view::TURN_STOPPED => Icon::Ended,
-                    "Finished" => Icon::Check,
-                    _ => Icon::Error,
-                }),
-                label,
+                Some(Icon::AgentWaiting),
+                one_or_many(
+                    self.children.waiting,
+                    "Subagent waiting",
+                    "Subagents waiting",
+                ),
             )
-        } else if errs {
-            (Some(Icon::Error), "Error")
+        } else if self.children.working > 0 {
+            (
+                Some(Icon::AgentWorking),
+                one_or_many(
+                    self.children.working,
+                    "Subagent working",
+                    "Subagents working",
+                ),
+            )
+        } else if self.children.on_background_work > 0 {
+            // The conversation is at rest, but its chat still spins on its
+            // tab, sidebar row and Work card: neither ready nor finished.
+            (
+                Some(Icon::AgentBackground),
+                one_or_many(
+                    self.children.on_background_work,
+                    "Subagent waiting on background work",
+                    "Subagents waiting on background work",
+                ),
+            )
+        } else if let Some(settled) = settled {
+            settled
         } else if self.draft {
             (None, "Draft")
         } else if self.ready {
