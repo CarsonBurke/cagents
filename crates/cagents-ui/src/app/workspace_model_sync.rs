@@ -2801,7 +2801,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.shared_views.awaiting_saved_checkouts.remove(&scope);
-                self.shared_views.refuse_saved_checkout(scope, retry);
+                self.shared_views.refuse_saved_checkout(scope, retry, false);
                 tracing::debug!(%channel, %error, "Deferred publication of a saved channel");
                 self.reconcile_shared_views()
             }
@@ -3780,6 +3780,9 @@ impl Cagents {
                 .retain(still_unshared);
             self.shared_views
                 .saved_checkout_retry_failures
+                .retain(still_unshared);
+            self.shared_views
+                .occupied_saved_checkouts
                 .retain(still_unshared);
         }
         if !self.workspace_write_held() {
@@ -4868,7 +4871,9 @@ impl Cagents {
                 Ok(checkout) => checkout,
                 Err(error) => {
                     // Keep the saved path so a later reconciliation can retry.
-                    self.shared_views.refuse_saved_checkout(scope, retry);
+                    // A missing worktree validates, so what refuses here is a
+                    // folder at its path that is not one of the project's.
+                    self.shared_views.refuse_saved_checkout(scope, retry, true);
                     tracing::debug!(channel = %id, %error, "Deferred publication of a saved channel");
                     return;
                 }
@@ -4906,7 +4911,7 @@ impl Cagents {
                         .awaiting_saved_checkouts
                         .insert(scope, SavedCheckoutWait::Publication { attempt, retry });
                 } else {
-                    self.shared_views.refuse_saved_checkout(scope, retry);
+                    self.shared_views.refuse_saved_checkout(scope, retry, false);
                 }
             }
         }

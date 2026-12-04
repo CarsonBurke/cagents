@@ -7031,6 +7031,19 @@ fn a_saved_channel_waits_for_its_checkout_and_then_shares_its_panes() {
     assert_eq!(kept.checkout.as_ref(), Some(&checkout));
     assert_eq!(kept.cards, [pane]);
     assert_eq!(app.durable.active_channel, Some(id));
+    // It says another folder holds the place, and offers no Recreate there.
+    let held = app
+        .missing_checkout(id)
+        .expect("a held channel explains itself");
+    assert_eq!(
+        held.absence,
+        super::super::channel_ui::missing_checkout::Absence::Occupied
+    );
+    assert!(!held.recreatable());
+    assert!(
+        held.notice()
+            .starts_with("Another folder is where the worktree")
+    );
 
     assert!(
         !app.shared_views
@@ -7048,6 +7061,13 @@ fn a_saved_channel_waits_for_its_checkout_and_then_shares_its_panes() {
         app.shared_views
             .saved_checkout_retry_failures
             .contains(&scope)
+    );
+    // A retry that fails again says so, rather than leaving the banner as it was.
+    assert!(
+        app.missing_checkout(id)
+            .expect("still held")
+            .notice()
+            .starts_with("Sharing failed again. Another folder")
     );
     assert!(
         !drain(&published)
@@ -7135,6 +7155,11 @@ fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
 
     assert!(app.shared_views_ready_for_startup());
     assert!(app.checkout_sharing_refused(id));
+    // The daemon's refusal is not taken for another folder in the way.
+    assert_ne!(
+        app.missing_checkout(id).map(|held| held.absence),
+        Some(super::super::channel_ui::missing_checkout::Absence::Occupied)
+    );
     assert_eq!(app.durable.channels[0].checkout.as_ref(), Some(&checkout));
     drop(app.reconcile_workspace_model());
     assert!(!drain(&published).iter().any(|edit| matches!(edit,

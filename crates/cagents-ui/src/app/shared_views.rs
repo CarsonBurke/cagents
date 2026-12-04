@@ -536,6 +536,10 @@ pub(super) struct State {
     pub(super) refused_saved_checkouts: HashSet<Scope>,
     /// Saved channels whose explicit Retry sharing attempt failed.
     pub(super) saved_checkout_retry_failures: HashSet<Scope>,
+    /// Refused saved channels whose saved path holds a folder that is not
+    /// one of the project's worktrees, as this window found it. The rest of
+    /// [`Self::refused_saved_checkouts`] were refused by the daemon.
+    pub(super) occupied_saved_checkouts: HashSet<Scope>,
     /// Scopes waiting for channel publication or canonical pane adoption.
     pub blocked: HashSet<Scope>,
     /// Cards fenced from shared projection and publication, keeping their
@@ -568,9 +572,17 @@ struct DeferredViewConflict {
 }
 
 impl State {
-    pub(super) fn refuse_saved_checkout(&mut self, scope: Scope, retry: bool) {
+    /// Holds saved channel `scope` in this window. `occupied` when this
+    /// window found another folder at its saved path, rather than the daemon
+    /// refusing it, which decides how the channel explains itself.
+    pub(super) fn refuse_saved_checkout(&mut self, scope: Scope, retry: bool, occupied: bool) {
         if retry {
             self.saved_checkout_retry_failures.insert(scope.clone());
+        }
+        if occupied {
+            self.occupied_saved_checkouts.insert(scope.clone());
+        } else {
+            self.occupied_saved_checkouts.remove(&scope);
         }
         self.refused_saved_checkouts.insert(scope);
     }
@@ -791,6 +803,7 @@ impl State {
             awaiting_saved_checkouts,
             refused_saved_checkouts,
             saved_checkout_retry_failures,
+            occupied_saved_checkouts,
             blocked,
             quarantined,
             detached_closes,
@@ -847,6 +860,7 @@ impl State {
             awaiting_saved_checkouts: awaiting_saved_checkouts.clone(),
             refused_saved_checkouts: refused_saved_checkouts.clone(),
             saved_checkout_retry_failures: saved_checkout_retry_failures.clone(),
+            occupied_saved_checkouts: occupied_saved_checkouts.clone(),
             blocked: blocked.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),

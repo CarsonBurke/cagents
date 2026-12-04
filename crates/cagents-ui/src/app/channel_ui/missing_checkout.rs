@@ -20,6 +20,20 @@ pub enum Action {
     Close(ChannelId),
 }
 
+/// Why a channel's saved worktree is out of reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum Absence {
+    /// The worktree is no longer listed: it was removed, and can be made
+    /// again where it was.
+    Removed,
+    /// Another folder is at its saved path, so it cannot be made there and
+    /// the channel is held in this window until that folder moves.
+    Occupied,
+    /// The worktree is listed, but the daemon would not confirm it, so the
+    /// channel is held in this window until a retry succeeds.
+    Unverified,
+}
+
 /// What the notice needs about the missing worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) struct Missing {
@@ -31,6 +45,11 @@ pub(in crate::app) struct Missing {
     /// The branch the worktree was last seen on, when this window listed it.
     /// A channel's name is no guide: it may be the folder's, or the user's.
     pub(in crate::app) branch: Option<String>,
+    pub(in crate::app) absence: Absence,
+    /// Whether the channel is held in this window, refused by the registry.
+    pub(in crate::app) refused: bool,
+    /// Whether the person's last Retry sharing failed too.
+    pub(in crate::app) retry_failed: bool,
     label: String,
 }
 
@@ -38,6 +57,44 @@ impl Missing {
     /// What the worktree is called: its branch, else its folder's name.
     pub(in crate::app) fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Whether the worktree can be made again where it was: not while
+    /// another folder holds that place, nor while it is still listed.
+    pub(in crate::app) fn recreatable(&self) -> bool {
+        self.absence == Absence::Removed
+    }
+
+    /// What the window says about it, in the banner over the panes.
+    pub(in crate::app) fn notice(&self) -> String {
+        let label = self.label();
+        let project = &self.project;
+        let explained = match self.absence {
+            Absence::Removed if !self.held() => {
+                return format!(
+                    "The worktree {label} was removed. New terminals open in {project}'s main checkout."
+                );
+            }
+            Absence::Removed => format!(
+                "The worktree {label} was removed, so this channel is only in this window. New terminals open in {project}'s main checkout. Recreate the worktree, then choose Retry sharing."
+            ),
+            Absence::Occupied => format!(
+                "Another folder is where the worktree {label} was, so this channel is only in this window. New terminals open in {project}'s main checkout. Move that folder or put the worktree back there, then choose Retry sharing."
+            ),
+            Absence::Unverified => format!(
+                "The worktree {label} couldn't be confirmed, so this channel is only in this window. New terminals open in {project}'s main checkout. Choose Retry sharing to try again."
+            ),
+        };
+        if self.retry_failed {
+            format!("Sharing failed again. {explained}")
+        } else {
+            explained
+        }
+    }
+
+    /// Whether the channel is held in this window rather than shared.
+    fn held(&self) -> bool {
+        self.refused
     }
 }
 
@@ -87,16 +144,28 @@ impl Cagents {
             .find(|channel| channel.id == id)?;
         let path = channel.checkout.as_deref()?;
         let project = self.sidebar_model.project(channel.project_id)?;
+        let scope = crate::workspace_model::views::Scope::Channel(id);
+        // A held channel says so whatever its project's listing shows.
+        let refused = self.shared_views.refused_saved_checkouts.contains(&scope);
         // A reload keeps the last listing until the new one lands, and that
         // listing still answers: the notice must not lapse for a refresh.
-        if project.kind != ProjectKind::Git
-            || project.worktrees.is_empty()
-            || project.unreachable.is_some()
-            || (!self.checkout_sharing_refused(id)
-                && listed_worktree(project, &self.known_worktree_roots, path).is_some())
+        if !refused
+            && (project.kind != ProjectKind::Git
+                || project.worktrees.is_empty()
+                || project.unreachable.is_some())
         {
             return None;
         }
+        let listed = listed_worktree(project, &self.known_worktree_roots, path).is_some();
+        let absence = if refused && self.shared_views.occupied_saved_checkouts.contains(&scope) {
+            Absence::Occupied
+        } else if listed && refused {
+            Absence::Unverified
+        } else if listed {
+            return None;
+        } else {
+            Absence::Removed
+        };
         let branch = self.channel_ui.known_branches.get(path).cloned();
         Some(Missing {
             channel: id,
@@ -106,6 +175,12 @@ impl Cagents {
             path: path.to_path_buf(),
             label: label(branch.as_deref(), path),
             branch,
+            absence,
+            refused,
+            retry_failed: self
+                .shared_views
+                .saved_checkout_retry_failures
+                .contains(&scope),
         })
     }
 
@@ -146,7 +221,7 @@ impl Cagents {
     pub(in crate::app) fn update_missing_checkout(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Recreate(id) => {
-                let Some(missing) = self.missing_checkout(id) else {
+                let Some(missing) = self.missing_checkout(id).filter(Missing::recreatable) else {
                     return Task::none();
                 };
                 // A folder deleted without Git still names its branch in
@@ -179,23 +254,15 @@ impl Cagents {
         let Some(id) = self.durable.active_channel else {
             return iced::widget::Space::new().height(Length::Shrink).into();
         };
-        let missing = self.missing_checkout(id);
-        let refused = self.checkout_sharing_refused(id);
-        let severity = NoticeSeverity::Warning;
-        let enabled = !self.modal_is_open();
-        let text = if refused {
-            "This channel is only in this window because its saved checkout could not be verified. Move any folder occupying the saved path or restore the worktree, then retry sharing.".to_owned()
-        } else if let Some(missing) = &missing {
-            format!(
-                "The worktree {} was removed. New terminals open in {}'s main checkout.",
-                missing.label(),
-                missing.project
-            )
-        } else {
+        let Some(missing) = self.missing_checkout(id) else {
             return iced::widget::Space::new().height(Length::Shrink).into();
         };
+        let refused = missing.refused;
+        let severity = NoticeSeverity::Warning;
+        let enabled = !self.modal_is_open();
+        let text = missing.notice();
         let mut actions = Vec::new();
-        if let Some(missing) = missing {
+        if missing.recreatable() {
             actions.push(crate::interaction::tooltip(
                 widget::button::text("Recreate worktree")
                     .id(widget::Id::new("missing-checkout.recreate"))
