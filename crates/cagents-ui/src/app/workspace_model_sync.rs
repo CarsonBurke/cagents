@@ -5,8 +5,8 @@
 //! and hosted terminal inventory, and another publishes this window's mutations. Neither runs on the UI
 //! thread, because a redraw must not wait on a daemon that may not be running.
 
-use super::terminal_adoption::InventoryObservation;
 use super::*;
+use super::{shared_views::SavedCheckoutWait, terminal_adoption::InventoryObservation};
 use crate::control::{ControlClient, ControlError, ModelEdge, WindowObservation, WindowWatch};
 use crate::model::{ChannelId, ProjectChannel};
 use crate::workspace_model::{
@@ -2786,11 +2786,22 @@ impl Cagents {
                 error,
             } => {
                 let scope = crate::workspace_model::views::Scope::Channel(channel);
-                if self.shared_views.awaiting_saved_checkouts.get(&scope) != Some(&attempt) {
+                let Some(SavedCheckoutWait::Publication {
+                    attempt: pending,
+                    retry,
+                }) = self
+                    .shared_views
+                    .awaiting_saved_checkouts
+                    .get(&scope)
+                    .copied()
+                else {
+                    return Task::none();
+                };
+                if attempt != pending {
                     return Task::none();
                 }
                 self.shared_views.awaiting_saved_checkouts.remove(&scope);
-                self.shared_views.refused_saved_checkouts.insert(scope);
+                self.shared_views.refuse_saved_checkout(scope, retry);
                 tracing::debug!(%channel, %error, "Deferred publication of a saved channel");
                 self.reconcile_shared_views()
             }
@@ -3568,14 +3579,31 @@ impl Cagents {
     /// emptiness is not a registry's emptiness. Publishing against it would be
     /// premature and retiring against it would be destruction.
     pub(super) fn reconcile_workspace_model(&mut self) -> Task<Message> {
-        self.reconcile_workspace_model_in(None)
+        self.reconcile_workspace_model_in(None, None)
     }
 
     pub(super) fn reconcile_workspace_model_for_repository(
         &mut self,
         repository: &Path,
     ) -> Task<Message> {
-        self.reconcile_workspace_model_in(Some(&[repository]))
+        self.reconcile_workspace_model_in(Some(&[repository]), None)
+    }
+
+    pub(super) fn retry_saved_checkout_sharing(&mut self, id: ChannelId) -> Task<Message> {
+        if !self.checkout_sharing_refused(id) {
+            return Task::none();
+        }
+        let Some(project) = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .and_then(|channel| self.sidebar_model.project(channel.project_id))
+        else {
+            return Task::none();
+        };
+        let repository = project.repository.clone();
+        self.reconcile_workspace_model_in(Some(&[&repository]), Some(id))
     }
 
     /// Defers a background repository load's reconciliation, so a run of
@@ -3615,10 +3643,14 @@ impl Cagents {
         tracing::debug!(target: "cagents::workspace_pipeline", stage = "repository_reconciliation",
             repositories = pending.len(), "Reconciled repository loads together");
         let repositories = pending.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-        self.reconcile_workspace_model_in(Some(&repositories))
+        self.reconcile_workspace_model_in(Some(&repositories), None)
     }
 
-    fn reconcile_workspace_model_in(&mut self, repositories: Option<&[&Path]>) -> Task<Message> {
+    fn reconcile_workspace_model_in(
+        &mut self,
+        repositories: Option<&[&Path]>,
+        checkout_retry: Option<ChannelId>,
+    ) -> Task<Message> {
         if repositories.is_none() {
             // A complete pass covers every scope a deferred one would select,
             // and everything a run of model updates has owed so far.
@@ -3746,6 +3778,9 @@ impl Cagents {
             self.shared_views
                 .refused_saved_checkouts
                 .retain(still_unshared);
+            self.shared_views
+                .saved_checkout_retry_failures
+                .retain(still_unshared);
         }
         if !self.workspace_write_held() {
             let mut opened = HashSet::new();
@@ -3755,7 +3790,13 @@ impl Cagents {
                 self.introduce_open_projects(&model, &mut opened);
             }
             for id in republished {
-                self.publish_shared_channel(id, &model, &mut opened, repositories);
+                self.publish_shared_channel(
+                    id,
+                    &model,
+                    &mut opened,
+                    repositories,
+                    checkout_retry == Some(id),
+                );
             }
         }
         phase.mark("reconcile_publish");
@@ -4784,6 +4825,7 @@ impl Cagents {
         model: &WorkspaceModel,
         opened: &mut HashSet<PathBuf>,
         repositories: Option<&[&Path]>,
+        retry: bool,
     ) {
         let Some(channel) = self.durable.channels.iter().find(|local| local.id == id) else {
             return;
@@ -4792,20 +4834,22 @@ impl Cagents {
         let title_source = channel.title_source;
         let checkout = channel.checkout.clone();
         let scope = crate::workspace_model::views::Scope::Channel(id);
-        if self
-            .shared_views
-            .awaiting_saved_checkouts
-            .contains_key(&scope)
-        {
+        if matches!(
+            self.shared_views.awaiting_saved_checkouts.get(&scope),
+            Some(SavedCheckoutWait::Publication { .. })
+        ) {
             return;
         }
         let project_id = channel.project_id;
         let Some(project) = self.sidebar_model.project(project_id) else {
-            if checkout.is_some() {
-                self.shared_views.refused_saved_checkouts.insert(scope);
+            if checkout.is_some() && !self.shared_views.refused_saved_checkouts.contains(&scope) {
+                self.shared_views
+                    .awaiting_saved_checkouts
+                    .insert(scope, SavedCheckoutWait::Project);
             }
             return;
         };
+        self.shared_views.awaiting_saved_checkouts.remove(&scope);
         let repository = project.repository.clone();
         if self.project_ui.closed.contains(&repository) {
             return;
@@ -4824,7 +4868,7 @@ impl Cagents {
                 Ok(checkout) => checkout,
                 Err(error) => {
                     // Keep the saved path so a later reconciliation can retry.
-                    self.shared_views.refused_saved_checkouts.insert(scope);
+                    self.shared_views.refuse_saved_checkout(scope, retry);
                     tracing::debug!(channel = %id, %error, "Deferred publication of a saved channel");
                     return;
                 }
@@ -4860,9 +4904,9 @@ impl Cagents {
                     // the daemon to publish the channel row before seeding.
                     self.shared_views
                         .awaiting_saved_checkouts
-                        .insert(scope, attempt);
+                        .insert(scope, SavedCheckoutWait::Publication { attempt, retry });
                 } else {
-                    self.shared_views.refused_saved_checkouts.insert(scope);
+                    self.shared_views.refuse_saved_checkout(scope, retry);
                 }
             }
         }

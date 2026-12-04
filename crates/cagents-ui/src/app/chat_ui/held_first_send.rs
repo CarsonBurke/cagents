@@ -70,6 +70,12 @@ impl Cagents {
     /// Returns a first message to its composer because the registry refused
     /// its scope. Nothing was started for it.
     pub(super) fn refuse_first_send(&mut self, target: Target, scope: &Scope) -> Task<Message> {
+        if self.shared_views.refused_saved_checkouts.contains(scope) {
+            return self.unhold_first_send(
+                target,
+                "This channel's saved checkout couldn't be verified, so it isn't shared yet. Fix the folder and choose Retry sharing.",
+            );
+        }
         self.chat_ui.admission_holds.remove(&target.card);
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();

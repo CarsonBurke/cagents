@@ -170,19 +170,7 @@ impl Cagents {
             Action::Close(id) => self.update(Message::Sidebar(SidebarAction::DeleteChannel {
                 channel_id: id,
             })),
-            Action::RetrySharing(id) => {
-                let Some(project) = self
-                    .durable
-                    .channels
-                    .iter()
-                    .find(|channel| channel.id == id)
-                    .and_then(|channel| self.sidebar_model.project(channel.project_id))
-                else {
-                    return Task::none();
-                };
-                let repository = project.repository.clone();
-                self.reconcile_workspace_model_for_repository(&repository)
-            }
+            Action::RetrySharing(id) => self.retry_saved_checkout_sharing(id),
         }
     }
 

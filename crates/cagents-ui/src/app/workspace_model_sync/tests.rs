@@ -6935,6 +6935,59 @@ fn saved_checkouts_publish_absent_worktrees_and_confirmed_main_checkouts() {
 }
 
 #[test]
+fn a_saved_checkout_awaits_its_project_before_publication() {
+    use crate::workspace_model::views::Scope;
+
+    let main = git_checkout().expect("git initializes the project's repository");
+    let root = main.path().canonicalize().unwrap();
+    let repository = root.join(".git");
+    let checkout = root.join("saved-worktree");
+    let (mut app, project, _) = app_with_project();
+    app.sidebar_model.projects.clear();
+    let id = ChannelId::new();
+    let scope = Scope::Channel(id);
+    let mut channel = local(id, project, "saved", 1);
+    channel.checkout = Some(checkout.clone());
+    channel.cards = vec![app.durable.cards[0].id];
+    Arc::make_mut(&mut app.durable).channels.push(channel);
+    let published = intercept_publishes(&mut app);
+
+    drop(app.apply_workspace_model_update(connected(registry(Vec::new()))));
+
+    assert_eq!(
+        app.shared_views.awaiting_saved_checkouts.get(&scope),
+        Some(&SavedCheckoutWait::Project)
+    );
+    assert!(!app.checkout_sharing_refused(id));
+    assert!(!app.shared_views.scope_settled(&scope));
+    assert!(app.shared_views_ready_for_startup());
+    assert!(drain(&published).iter().all(|edit| !matches!(
+        edit,
+        ModelEdit::CreateChannel { .. }
+            | ModelEdit::SeedView {
+                scope: Scope::Channel(_),
+                ..
+            }
+    )));
+
+    let load = app.repository_load_task(root, Some(project), false);
+    let loaded = first_message(load).expect("the project loads into the sidebar");
+    drop(app.update(loaded));
+    drop(app.reconcile_pending_repositories());
+    let edits = drain(&published);
+    assert!(edits.iter().any(|edit| matches!(edit,
+        ModelEdit::CreateChannel { id: sent, repository: owner, checkout: Some(path), .. }
+            if *sent == id && owner == &repository && path == &checkout)));
+    assert!(!edits.iter().any(|edit| matches!(edit,
+        ModelEdit::SeedView { scope: seeded, .. } if seeded == &scope)));
+    assert!(!app.checkout_sharing_refused(id));
+    assert!(matches!(
+        app.shared_views.awaiting_saved_checkouts.get(&scope),
+        Some(SavedCheckoutWait::Publication { retry: false, .. })
+    ));
+}
+
+#[test]
 fn a_saved_channel_waits_for_its_checkout_and_then_shares_its_panes() {
     use crate::workspace_model::views::Scope;
 
@@ -6979,12 +7032,33 @@ fn a_saved_channel_waits_for_its_checkout_and_then_shares_its_panes() {
     assert_eq!(kept.cards, [pane]);
     assert_eq!(app.durable.active_channel, Some(id));
 
+    assert!(
+        !app.shared_views
+            .saved_checkout_retry_failures
+            .contains(&scope)
+    );
+    let retry = || {
+        Message::MissingCheckout(
+            super::super::channel_ui::missing_checkout::Action::RetrySharing(id),
+        )
+    };
+    drop(app.update(retry()));
+    assert!(app.checkout_sharing_refused(id));
+    assert!(
+        app.shared_views
+            .saved_checkout_retry_failures
+            .contains(&scope)
+    );
+    assert!(
+        !drain(&published)
+            .iter()
+            .any(|edit| matches!(edit, ModelEdit::CreateChannel { .. }) || seeds_channel(edit))
+    );
+
     // Freeing the path makes it a valid absent checkout. The next repository
     // reconciliation can publish it without requiring a registry restart.
     foreign.close().unwrap();
-    drop(app.update(Message::MissingCheckout(
-        super::super::channel_ui::missing_checkout::Action::RetrySharing(id),
-    )));
+    drop(app.update(retry()));
     let mut row = shared(id, &repository, "feature", 1);
     row.checkout = Some(checkout);
     let edits = drain(&published);
@@ -6999,6 +7073,11 @@ fn a_saved_channel_waits_for_its_checkout_and_then_shares_its_panes() {
     let shared = &app.durable.channels[0];
     assert!(shared.shared);
     assert!(!app.checkout_sharing_refused(id));
+    assert!(
+        !app.shared_views
+            .saved_checkout_retry_failures
+            .contains(&scope)
+    );
     assert_eq!(shared.checkout, row.checkout);
     assert_eq!(shared.cards, [pane]);
 }
@@ -7061,13 +7140,38 @@ fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
     assert!(!drain(&published).iter().any(|edit| matches!(edit,
         ModelEdit::CreateChannel { id: sent, .. } if *sent == id)));
 
-    drop(app.reconcile_workspace_model_for_repository(&repository));
-    let attempt = app.shared_views.awaiting_saved_checkouts[&scope];
+    drop(app.retry_saved_checkout_sharing(id));
+    let pending = app.shared_views.awaiting_saved_checkouts[&scope];
     drop(app.apply_workspace_model_update(refusal));
-    assert_eq!(app.shared_views.awaiting_saved_checkouts[&scope], attempt);
+    assert_eq!(app.shared_views.awaiting_saved_checkouts[&scope], pending);
+    assert!(
+        !app.shared_views
+            .saved_checkout_retry_failures
+            .contains(&scope)
+    );
     assert!(app.shared_views_ready_for_startup());
     assert!(!drain(&published).iter().any(|edit| matches!(edit,
         ModelEdit::SeedView { scope: seeded, .. } if seeded == &scope)));
+    let SavedCheckoutWait::Publication {
+        attempt,
+        retry: true,
+    } = pending
+    else {
+        panic!("the explicit retry waits for publication");
+    };
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::SavedCheckoutRefused {
+            channel: id,
+            attempt,
+            error: "The saved checkout is still unavailable".into(),
+        }),
+    );
+    assert!(app.checkout_sharing_refused(id));
+    assert!(
+        app.shared_views
+            .saved_checkout_retry_failures
+            .contains(&scope)
+    );
 }
 
 fn published_channel(app: &Cagents, row: &ModelChannel) -> ModelUpdate {

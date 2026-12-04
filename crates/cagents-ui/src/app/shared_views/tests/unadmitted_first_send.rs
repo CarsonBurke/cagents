@@ -243,6 +243,60 @@ fn a_refused_channel_returns_the_message_and_retry_sends_it_once_admitted() {
 }
 
 #[test]
+fn a_refused_saved_checkout_returns_the_first_message_to_the_composer() {
+    let mut window = window();
+    let scope = window.scope.clone();
+    let Scope::Channel(channel) = scope else {
+        unreachable!("the window's scope is its channel");
+    };
+    let attempt = uuid::Uuid::new_v4();
+    window.app.workspace_model.views.clear();
+    window.app.shared_views.initialized.remove(&scope);
+    window.app.shared_views.baseline.remove(&scope);
+    window.app.shared_views.awaiting_saved_checkouts.insert(
+        scope,
+        SavedCheckoutWait::Publication {
+            attempt,
+            retry: false,
+        },
+    );
+    compose_default_chat(&mut window.app, window.target);
+    drop(window.app.reconcile_shared_views());
+    let start = send(&mut window);
+    assert_held(&window, start);
+
+    drop(
+        window
+            .app
+            .apply_workspace_model_update(ModelUpdate::SavedCheckoutRefused {
+                channel,
+                attempt,
+                error: "The saved checkout belongs to another repository".into(),
+            }),
+    );
+
+    let assert_returned_to_composer = |window: &Window| {
+        assert!(!window.app.first_send_held(window.card));
+        assert!(!window.app.chat_start_pending(window.card));
+        assert!(window.app.chat_start_attempt(window.card).is_none());
+        assert_eq!(
+            window.app.chat_composer_text(window.card).as_deref(),
+            Some("first message")
+        );
+        assert_eq!(
+            window.app.chat_error(window.card),
+            Some(
+                "This channel's saved checkout couldn't be verified, so it isn't shared yet. Fix the folder and choose Retry sharing."
+            )
+        );
+    };
+    assert_returned_to_composer(&window);
+    // Send while the refusal is already known follows the same path.
+    assert_eq!(send(&mut window).units(), 0);
+    assert_returned_to_composer(&window);
+}
+
+#[test]
 fn a_pane_retired_elsewhere_while_it_waits_starts_nothing_and_keeps_the_message() {
     let mut window = seeding_channel();
     let start = send(&mut window);

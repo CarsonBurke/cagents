@@ -118,8 +118,14 @@ pub(super) enum FirstSendAdmission {
     Admitted,
     /// The pane's scope is still loading or held back; the message waits.
     Waiting,
-    /// The registry refused the scope's view, so its panes are not shared.
+    /// The scope's saved checkout or view was refused.
     Refused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SavedCheckoutWait {
+    Project,
+    Publication { attempt: uuid::Uuid, retry: bool },
 }
 
 /// Which scopes need local presentation projected. A selected pass still
@@ -524,10 +530,12 @@ pub(super) struct State {
     pub deferred_default: Option<(Scope, PathBuf)>,
     pub defaults: Revisioned<HashMap<CardId, TerminalSession>>,
     default_requests: HashSet<CardId>,
-    /// Submitted saved channels waiting for a row, keyed by publication attempt.
-    pub(super) awaiting_saved_checkouts: HashMap<Scope, uuid::Uuid>,
+    /// Saved channels waiting for their project or their registry row.
+    pub(super) awaiting_saved_checkouts: HashMap<Scope, SavedCheckoutWait>,
     /// Saved channels held locally until checkout publication can be retried.
     pub(super) refused_saved_checkouts: HashSet<Scope>,
+    /// Saved channels whose explicit Retry sharing attempt failed.
+    pub(super) saved_checkout_retry_failures: HashSet<Scope>,
     /// Scopes waiting for channel publication or canonical pane adoption.
     pub blocked: HashSet<Scope>,
     /// Cards fenced from shared projection and publication, keeping their
@@ -560,6 +568,13 @@ struct DeferredViewConflict {
 }
 
 impl State {
+    pub(super) fn refuse_saved_checkout(&mut self, scope: Scope, retry: bool) {
+        if retry {
+            self.saved_checkout_retry_failures.insert(scope.clone());
+        }
+        self.refused_saved_checkouts.insert(scope);
+    }
+
     pub(super) fn reset_blocked_scopes(&mut self) {
         self.blocked.clone_from(&self.refused_saved_checkouts);
         self.blocked
@@ -775,6 +790,7 @@ impl State {
             default_requests,
             awaiting_saved_checkouts,
             refused_saved_checkouts,
+            saved_checkout_retry_failures,
             blocked,
             quarantined,
             detached_closes,
@@ -830,6 +846,7 @@ impl State {
             default_requests: default_requests.clone(),
             awaiting_saved_checkouts: awaiting_saved_checkouts.clone(),
             refused_saved_checkouts: refused_saved_checkouts.clone(),
+            saved_checkout_retry_failures: saved_checkout_retry_failures.clone(),
             blocked: blocked.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
@@ -1552,7 +1569,13 @@ impl Cagents {
                 .scopes
                 .iter()
                 .map(|scope| &**scope)
-                .filter(|scope| !self.shared_views.refused_saved_checkouts.contains(*scope)),
+                .filter(|scope| {
+                    // A missing project may never load. Its saved channel's
+                    // own view waits without holding unrelated startup work.
+                    !self.shared_views.refused_saved_checkouts.contains(*scope)
+                        && self.shared_views.awaiting_saved_checkouts.get(*scope)
+                            != Some(&SavedCheckoutWait::Project)
+                }),
         )
     }
 
@@ -2655,6 +2678,9 @@ impl Cagents {
     /// held back or refused has not published it. Its start waits for the
     /// reconcile that admits the scope (see `release_admitted_first_sends`).
     pub(super) fn first_send_admission(&self, card: CardId, scope: &Scope) -> FirstSendAdmission {
+        if self.shared_views.refused_saved_checkouts.contains(scope) {
+            return FirstSendAdmission::Refused;
+        }
         // Without a registry there is no shared view to wait for.
         if self.shared_views.registry_unavailable {
             return FirstSendAdmission::Admitted;
