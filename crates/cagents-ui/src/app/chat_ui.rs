@@ -550,9 +550,21 @@ pub enum Action {
     Paste(Target),
     PastedImage(
         attachment_inserts::Work<draft_input::Clipboard>,
-        Option<clipboard_image::Image>,
+        iced::runtime::clipboard::ReadResult<clipboard_image::Image>,
     ),
-    PastedText(attachment_inserts::Work<draft_input::Text>, Option<String>),
+    PastedText(
+        attachment_inserts::Work<draft_input::Text>,
+        iced::runtime::clipboard::ReadResult<String>,
+    ),
+    PastedPlainText(
+        draft_input::Ticket<draft_input::Text>,
+        iced::runtime::clipboard::ReadResult<String>,
+    ),
+    CarriedPastePrepared(
+        attachment_inserts::Work<draft_input::Text>,
+        Arc<String>,
+        attachment_inserts::CarriedImages,
+    ),
     /// A clipboard image the chat cannot take, offered without any text to
     /// paste in its place.
     PasteRefused(attachment_inserts::Work<draft_input::Text>, &'static str),
@@ -562,6 +574,12 @@ pub enum Action {
     ),
     AttachmentsPrepared(
         attachment_inserts::Work<draft_input::Files>,
+        Result<Vec<Attachment>, clipboard_image::StagingError>,
+    ),
+    DropPrepared(
+        attachment_inserts::Work<draft_input::Files>,
+        Provider,
+        Arc<file_drop::Insertion>,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
     /// How much of an attachment being sent to a device window's device has
@@ -656,7 +674,7 @@ pub enum Action {
     LogicalProsePrefix(
         Target,
         chat::TextCopySource,
-        Option<logical_prose::FenceCheckpoint>,
+        Option<logical_prose::PrefixScan>,
     ),
     MarkdownPrepared(Target, String, u64, preparation::Ready),
     LocalPromptPrepared(Target, u64, preparation::Ready),
@@ -1193,9 +1211,12 @@ impl Action {
             Self::Paste(..) => "Paste",
             Self::PastedImage(..) => "PastedImage",
             Self::PastedText(..) => "PastedText",
+            Self::PastedPlainText(..) => "PastedPlainText",
+            Self::CarriedPastePrepared(..) => "CarriedPastePrepared",
             Self::PasteRefused(..) => "PasteRefused",
             Self::ImageSaved(..) => "ImageSaved",
             Self::AttachmentsPrepared(..) => "AttachmentsPrepared",
+            Self::DropPrepared(..) => "DropPrepared",
             Self::AttachmentProgress(..) => "AttachmentProgress",
             Self::Submit(..) => "Submit",
             Self::SubmitControl(..) => "SubmitControl",
@@ -1407,12 +1428,15 @@ impl Action {
                 | Self::Attached(..)
                 | Self::PastedImage(..)
                 | Self::PastedText(..)
+                | Self::PastedPlainText(..)
+                | Self::CarriedPastePrepared(..)
                 | Self::PasteRefused(..)
                 | Self::DictationUpdate(..)
                 | Self::DictationIdle(..)
                 | Self::DictationOverdue(..)
                 | Self::ImageSaved(..)
                 | Self::AttachmentsPrepared(..)
+                | Self::DropPrepared(..)
                 | Self::AttachmentProgress(..)
                 | Self::ImageLoaded(..)
                 | Self::LoadFigure(..)
@@ -2663,6 +2687,8 @@ struct CachedItem {
     report_expanded: Option<bool>,
     /// The body as the Markdown parser is given it, resumed on each append.
     source: markdown_source::Source,
+    prose_start: logical_prose::ProseStart,
+    reference_rows: Option<std::sync::Weak<logical_prose::ReferenceRows>>,
     markdown: markdown::Content,
     reasoning: Option<reasoning::Preview>,
     document: Option<prose_document::Document>,
@@ -3157,6 +3183,8 @@ impl CachedItem {
             item,
             revision: Self::next_revision(),
             source: markdown_source::Source::default(),
+            prose_start: logical_prose::ProseStart::Markdown,
+            reference_rows: None,
             markdown: markdown::Content::new(),
             reasoning: reasoning::Preview::of(content),
             document: None,
@@ -4332,6 +4360,8 @@ pub(super) struct Runtime {
     /// rather than follow its newest items: by a seek, which holds it, and
     /// until a refresh, which follows them again.
     window_held: bool,
+    /// Whether the reader left the live end while the command lane was busy.
+    deferred_hold: bool,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,
@@ -4786,28 +4816,19 @@ impl Runtime {
     /// Attaches the images a paste brought from another draft, whose
     /// references it put in this one; see [`draft_images::Copied`]. Those
     /// this chat can't take stay text, and the composer says why.
-    fn carry_images(&mut self, carried: &[Attachment]) {
+    fn carry_images(&mut self, carried: attachment_inserts::CarriedImages) {
         let holds = |attachments: &[Attachment], image: &Attachment| {
             attachments.iter().any(|held| {
                 held.reference.as_ref().map(|r| r.id) == image.reference.as_ref().map(|r| r.id)
             })
         };
-        let new: Vec<Attachment> = carried
-            .iter()
-            .filter(|image| !holds(&self.attachments, image))
-            .cloned()
-            .collect();
-        if new.is_empty() {
+        let rules = chat::AttachmentRules::for_provider(self.session.launch.provider);
+        let (fits, too_large) = carried.partition(rules.max_image_bytes, |image| {
+            !holds(&self.attachments, image)
+        });
+        if fits.is_empty() && too_large.is_empty() {
             return;
         }
-        let rules = chat::AttachmentRules::for_provider(self.session.launch.provider);
-        // A size this device can't read is left for the provider to check
-        // when the message is sent, as with any image of another device.
-        let (fits, too_large): (Vec<_>, Vec<_>) = new.into_iter().partition(|image| {
-            std::fs::metadata(&image.path)
-                .ok()
-                .is_none_or(|metadata| metadata.len() <= rules.max_image_bytes)
-        });
         let room = if self.accepts_draft_attachments() {
             rules.max_count.map_or(usize::MAX, |limit| {
                 limit.saturating_sub(self.attachments.len() + self.attachment_inserts.image_saves())
@@ -5759,6 +5780,7 @@ impl Runtime {
     fn retarget(&mut self, target: Target) {
         if self.target != target {
             self.reopening_queue_source = None;
+            self.deferred_hold = false;
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -5950,6 +5972,7 @@ impl Runtime {
             history_estimate: Default::default(),
             sought: None,
             window_held: false,
+            deferred_hold: false,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
@@ -5986,6 +6009,7 @@ impl Runtime {
         self.history_estimate.take();
         self.sought = None;
         self.window_held = false;
+        self.deferred_hold = false;
         self.observed_scroll.borrow_mut().clear();
         self.scroll_memory.clear();
         self.selection_document.get_mut().clear();
@@ -6731,6 +6755,22 @@ impl Runtime {
             .copied()
             .unwrap_or(self.scroll)
     }
+
+    fn live_window_end(&self) -> Option<u64> {
+        (self.window_items().count() as u64)
+            .checked_sub(1)
+            .map(|offset| self.snapshot.history.before + offset)
+    }
+
+    fn needs_latest_history(&self) -> bool {
+        self.snapshot.has_later
+            || self.window_held
+            || self.snapshot.history_loading
+            || self
+                .page_request
+                .is_some_and(|(page, _)| page == view::Page::Earlier)
+    }
+
     fn item_expanded(&self, id: &str) -> bool {
         match &self.selected_subagent {
             Some(child) => self
@@ -7093,6 +7133,27 @@ impl Runtime {
             let index = newest - position;
             let item = &items[index];
             let key = row_cache_key(aliases, item);
+            let prefix = context
+                .is_none()
+                .then(|| self.prose_layout.missing_prefix.get(&index).copied())
+                .flatten();
+            if prefix == Some(logical_prose::MissingPrefix::Reading) && handle.is_some() {
+                if !cache.get(key).is_some_and(|cached| {
+                    cached.placeholder
+                        && cached
+                            .item
+                            .as_ref()
+                            .is_some_and(|old| Arc::ptr_eq(old, item))
+                }) {
+                    self.preparation.forget(key);
+                    let mut cached = CachedItem::preparing(item, theme);
+                    cached.reader_memory = self.scroll_memory.clone();
+                    cached.figures = self.figures.shared(false);
+                    cache.insert(key.to_owned(), cached);
+                    presentation_changed = true;
+                }
+                continue;
+            }
             let report = matches!(
                 &item.content,
                 ItemContent::Delivery {
@@ -7170,6 +7231,27 @@ impl Runtime {
                 || reader_only
                 || coordinated
             {
+                use logical_prose::ProseStart;
+                let prose_start = if prefix.is_some() {
+                    ProseStart::Literal
+                } else if context.is_none()
+                    && let Some(&fence) = self.prose_layout.fences.get(&index)
+                {
+                    ProseStart::Fence(fence)
+                } else {
+                    ProseStart::Markdown
+                };
+                let references = context
+                    .is_none()
+                    .then(|| self.prose_layout.references.get(&index))
+                    .flatten();
+                let matching_context = |cached: &CachedItem| {
+                    cached.prose_start == prose_start
+                        && logical_prose::ReferenceRows::matches(
+                            cached.reference_rows.as_ref(),
+                            references,
+                        )
+                };
                 // Only validated append lineage with equal endpoint lengths
                 // proves unchanged text without scanning a large body on UI.
                 // Shape/role/context changes and unknown full replacements
@@ -7180,6 +7262,7 @@ impl Runtime {
                         !cached.placeholder
                             && cached.coordination.is_none()
                             && cached.reader_context == context
+                            && matching_context(cached)
                     })
                     .and_then(|cached| cached.item.as_ref())
                     .cloned();
@@ -7213,6 +7296,7 @@ impl Runtime {
                 }
                 let current = cache.get(key);
                 let exact = current
+                    .filter(|cached| !cached.placeholder && matching_context(cached))
                     .and_then(|cached| cached.item.as_ref())
                     .is_some_and(|previous| Arc::ptr_eq(previous, item));
                 let pending = current.is_some_and(|cached| cached.preparing)
@@ -7230,14 +7314,7 @@ impl Runtime {
                 // worker; the last proven prefix remains visible meanwhile.
                 if !metadata_reused && (pending || !exact || report_reveal) {
                     let replaced = self.preparation.stage_reusing(
-                        (
-                            key,
-                            item,
-                            context
-                                .is_none()
-                                .then(|| self.prose_layout.fences.get(&index).copied())
-                                .flatten(),
-                        ),
+                        (key, item, prose_start, references.cloned()),
                         growing && (!reader_only || coordinated),
                         theme,
                         |old, new| known_append(handle.as_ref(), &self.logical_prose, old, new),
@@ -8207,6 +8284,13 @@ impl Runtime {
         self.visible.load(Ordering::Relaxed)
     }
 
+    fn set_disconnected(&mut self, disconnected: bool) {
+        self.disconnected = disconnected;
+        if disconnected {
+            self.deferred_hold = false;
+        }
+    }
+
     pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
         if !visible {
             self.file_suggestions.clear();
@@ -8410,6 +8494,23 @@ impl Runtime {
         // Dropping the old client's interest also drops its resident body
         // synchronously. A concurrent disconnect is handled by Resume itself.
         let _ = self.present();
+        if self
+            .prose_layout
+            .missing_prefix
+            .values()
+            .any(|status| *status == logical_prose::MissingPrefix::Reading)
+        {
+            for status in Arc::make_mut(&mut self.prose_layout)
+                .missing_prefix
+                .values_mut()
+            {
+                *status = logical_prose::MissingPrefix::Unavailable;
+            }
+            if self.visible.load(Ordering::Relaxed) {
+                let snapshot = self.snapshot.clone();
+                self.prepare_transcript_cache(&snapshot);
+            }
+        }
     }
 
     /// Tells the connection whether to keep the card's snapshot current.
@@ -10625,7 +10726,7 @@ impl Cagents {
         if let Some(handle) = runtime.handle().cloned() {
             runtime.refresh();
             if !handle.is_connected() {
-                runtime.disconnected = true;
+                runtime.set_disconnected(true);
             }
         }
         if let Some(failure) = refused
@@ -11374,6 +11475,9 @@ impl Cagents {
                 return Some(self.handle_chat_action(Action::Latest(target)));
             }
             Named::Home | Named::End => {
+                if *key == Named::End && runtime.selected_subagent.is_none() {
+                    runtime.deferred_hold = false;
+                }
                 let edge = if *key == Named::Home {
                     scroll::Edge::Start
                 } else {
@@ -12971,22 +13075,6 @@ impl Cagents {
         self.release_draft_start_capture(card);
         self.chat_ui.parked.remove(&card);
         self.observe_agent_activity_for_card(card, None);
-    }
-
-    pub(super) fn device_switch_chat_blocker(&self) -> Option<&'static str> {
-        self.cards
-            .values()
-            .filter_map(|card| match card {
-                CardRuntime::Chat(runtime) => runtime.transition_blocker(),
-                _ => None,
-            })
-            .chain(
-                self.chat_ui
-                    .parked
-                    .values()
-                    .filter_map(|runtime| runtime.transition_blocker()),
-            )
-            .next()
     }
 
     pub(super) fn chat_forget(&mut self, card: CardId) {
@@ -16027,7 +16115,7 @@ impl Cagents {
         let unsent = runtime.commands.abandon();
         runtime.commands.forget_unconfirmed();
         runtime.restore_outgoing(unsent);
-        runtime.disconnected = false;
+        runtime.set_disconnected(false);
         runtime.error = error;
         runtime.refresh();
         self.replace_chat_conversation(target.card, draft.clone());
@@ -16093,6 +16181,26 @@ impl Cagents {
         {
             return Task::none();
         }
+        if runtime.deferred_hold {
+            // A hidden pane with follow-ups still receives updates. Otherwise
+            // wait for the visibility wake and, if needed, a fresh body.
+            if (!runtime.is_visible() && runtime.followups.is_empty())
+                || runtime.presentation_evicted
+            {
+                return Task::none();
+            }
+            runtime.deferred_hold = false;
+            if matches!(
+                runtime.deferred_page,
+                None | Some(HistoryNavigation::EarlierEdge)
+            ) && !runtime.window_held
+                && !runtime.snapshot.has_later
+                && !runtime.parent_scroll().at_bottom()
+                && let Some(index) = runtime.live_window_end()
+            {
+                return self.chat_send(target, Command::Seek { index }, false);
+            }
+        }
         let page = match runtime.deferred_page.take() {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
@@ -16130,22 +16238,13 @@ impl Cagents {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
-            HistoryNavigation::Latest
-                if runtime.snapshot.has_later
-                    || runtime.window_held
-                    || runtime.snapshot.history_loading
-                    || runtime
-                        .page_request
-                        .is_some_and(|(page, _)| page == view::Page::Earlier) =>
-            {
-                self.chat_send_step(
-                    target,
-                    Command::Refresh,
-                    Carrying::Nothing,
-                    None,
-                    LatestReader::Preserve,
-                )
-            }
+            HistoryNavigation::Latest if runtime.needs_latest_history() => self.chat_send_step(
+                target,
+                Command::Refresh,
+                Carrying::Nothing,
+                None,
+                LatestReader::Preserve,
+            ),
             // Home since: the reader waits at the start instead.
             HistoryNavigation::Latest
                 if runtime.scroll_memory.edge(None) != Some(scroll::Edge::Start) =>
@@ -16194,6 +16293,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.deferred_hold = false;
         match sought {
             view::Sought::Cached { index, at } => self.seek_history(target, index, Some(at)),
             // The provider hands history over a page at a time, back from
@@ -16379,6 +16479,9 @@ impl Cagents {
             Command::Seek { .. } => runtime.window_held = true,
             Command::Refresh => runtime.window_held = false,
             _ => {}
+        }
+        if pending.page.is_some() || pending.seeks() {
+            runtime.deferred_hold = false;
         }
         if let Some(page) = pending.page {
             if page == view::Page::Latest {
@@ -16739,9 +16842,14 @@ impl Cagents {
         };
         let insertion_before = match &action {
             Action::PastedImage(job, ..) => Some(job.target()),
-            Action::PastedText(job, ..) | Action::PasteRefused(job, ..) => Some(job.target()),
+            Action::PastedText(job, ..)
+            | Action::CarriedPastePrepared(job, ..)
+            | Action::PasteRefused(job, ..) => Some(job.target()),
+            Action::PastedPlainText(input, ..) => Some(input.id().target().into()),
             Action::ImageSaved(job, ..) => Some(job.target()),
-            Action::AttachmentsPrepared(job, ..) => Some(job.target()),
+            Action::AttachmentsPrepared(job, ..) | Action::DropPrepared(job, ..) => {
+                Some(job.target())
+            }
             Action::HistoryOlder(target) | Action::HistoryNewer(target) => Some(*target),
             _ => action.mutation_target(),
         }
@@ -16762,7 +16870,6 @@ impl Cagents {
             | Action::HistoryNewer(target)
             | Action::AppendProviderDraft(target)
             | Action::AcceptSuggestion(target, _) => Some(*target),
-            Action::PastedText(job, ..) => Some(job.target()),
             _ => None,
         };
         let failed_start_cleanup = match &action {
@@ -17919,7 +18026,7 @@ impl Cagents {
                             runtime.complete_exit_queue = false;
                             let previous_session =
                                 std::mem::replace(&mut runtime.session, session.clone());
-                            runtime.disconnected = false;
+                            runtime.set_disconnected(false);
                             // Whatever the old handle was still sending may
                             // or may not have arrived. It comes back to the
                             // composer, which lets go of it if the
@@ -18432,7 +18539,7 @@ impl Cagents {
                             // the actor the resume may already have ended.
                             runtime.resume_failed = attempt.intent == chat::Intent::Resume
                                 && runtime.resumes_in_place();
-                            runtime.disconnected = !runtime.resume_failed;
+                            runtime.set_disconnected(!runtime.resume_failed);
                             self.observe_agent_activity_for_card(target.card, None);
                             Task::none()
                         } else if matches!(
@@ -18745,7 +18852,7 @@ impl Cagents {
                         }
                     }
                     if let Wake::Disconnected(error) = wake {
-                        runtime.disconnected = true;
+                        runtime.set_disconnected(true);
                         runtime.error = Some(error);
                         runtime.side_question_lost();
                     }
@@ -18938,7 +19045,7 @@ impl Cagents {
                         if runtime.queued.is_some() && !handle.has_accepted_user_input() {
                             return self.revert_chat_draft(target, Some(error));
                         }
-                        runtime.disconnected = true;
+                        runtime.set_disconnected(true);
                         runtime.error = Some(error);
                         runtime.side_question_lost();
                     }
@@ -19159,12 +19266,18 @@ impl Cagents {
                 };
                 // The editor's own menu pastes here rather than through
                 // `Action::Paste`.
-                let carried = match (&action, &self.chat_ui.copied_images) {
-                    (text_editor::Action::Edit(text_editor::Edit::Paste(text)), Some(copied)) => {
-                        copied.carried(text).to_vec()
+                if let (text_editor::Action::Edit(text_editor::Edit::Paste(text)), Some(copied)) =
+                    (&action, &self.chat_ui.copied_images)
+                {
+                    let carried = copied.carried(text);
+                    if !carried.is_empty() {
+                        let carried = carried.to_vec();
+                        return Task::batch([
+                            stop,
+                            self.paste_editor_images(target, text.clone(), carried),
+                        ]);
                     }
-                    _ => Vec::new(),
-                };
+                }
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     if action.is_edit() {
                         runtime.dismiss_suggestion();
@@ -19174,7 +19287,6 @@ impl Cagents {
                     let rescroll = !matches!(action, text_editor::Action::Scroll { .. })
                         && runtime.completion.restart(action.is_edit());
                     runtime.composer_action(action);
-                    runtime.carry_images(&carried);
                     if rescroll {
                         return Task::batch([stop, view::completion_scroll(target, 0.0)]);
                     }
@@ -19184,10 +19296,13 @@ impl Cagents {
             action @ (Action::Paste(..)
             | Action::PastedImage(..)
             | Action::PastedText(..)
+            | Action::PastedPlainText(..)
+            | Action::CarriedPastePrepared(..)
             | Action::PasteRefused(..)
             | Action::ImageSaved(..)
             | Action::AttachmentProgress(..)
-            | Action::AttachmentsPrepared(..)) => return self.handle_attachment_action(action),
+            | Action::AttachmentsPrepared(..)
+            | Action::DropPrepared(..)) => return self.handle_attachment_action(action),
             Action::AppendProviderDraft(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(provided) = &runtime.snapshot.composer
@@ -19843,6 +19958,7 @@ impl Cagents {
                     if runtime.selected_subagent.is_some() {
                         return Task::none();
                     }
+                    runtime.deferred_hold = false;
                     if runtime
                         .commands
                         .iter()
@@ -20232,6 +20348,7 @@ impl Cagents {
                     return Task::batch([
                         self.queued_step_finished(target, step, pending.first_prompt, result),
                         self.next_chat_command(target),
+                        self.resume_history_navigation(target),
                     ]);
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -20491,7 +20608,11 @@ impl Cagents {
                 }
                 // A conversation still working reports again when it stops,
                 // and its report settles the message then.
-                return Task::batch([self.next_chat_command(target), self.dispatch_queued(target)]);
+                return Task::batch([
+                    self.next_chat_command(target),
+                    self.dispatch_queued(target),
+                    self.resume_history_navigation(target),
+                ]);
             }
             Action::Toggle(target, row) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -20777,6 +20898,7 @@ impl Cagents {
                     runtime.find_navigation.cancel_all();
                     runtime.child_picker = None;
                     if selected != runtime.selected_subagent {
+                        runtime.deferred_hold = false;
                         runtime.restore_find_disclosures();
                         runtime.find_matches.clear();
                         runtime.find_index = 0;
@@ -21125,6 +21247,7 @@ impl Cagents {
                 };
                 runtime.find_navigation.cancel();
                 if runtime.selected_subagent.is_none() {
+                    runtime.deferred_hold = false;
                     runtime.scroll_memory.cancel_landing();
                     runtime.sought = None;
                     runtime.deferred_page = None;
@@ -21152,13 +21275,7 @@ impl Cagents {
                             .scroll_memory
                             .request_edge(None, scroll::Edge::Latest);
                     }
-                    if runtime.snapshot.has_later
-                        || runtime.window_held
-                        || runtime.snapshot.history_loading
-                        || runtime
-                            .page_request
-                            .is_some_and(|(page, _)| page == view::Page::Earlier)
-                    {
+                    if runtime.needs_latest_history() {
                         return self.chat_send(target, Command::Refresh, false);
                     }
                     runtime.unseen_activity = false;
@@ -21652,6 +21769,7 @@ impl Cagents {
                 if preserve
                     && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card)
                 {
+                    runtime.deferred_hold = false;
                     runtime.show(false);
                     runtime.parked_queue = snapshot
                         .queued_messages
@@ -21782,8 +21900,11 @@ impl Cagents {
                     return Task::none();
                 }
                 runtime.scroll = scroll;
-                if scroll.at_bottom() && !runtime.snapshot.has_later {
-                    runtime.unseen_activity = false;
+                if scroll.at_bottom() {
+                    runtime.deferred_hold = false;
+                    if !runtime.snapshot.has_later {
+                        runtime.unseen_activity = false;
+                    }
                 }
                 let sought = runtime.history_index(scroll);
                 if sought.is_none() {
@@ -21821,17 +21942,25 @@ impl Cagents {
                 }
                 let mut hold = Task::none();
                 if !runtime.window_held
+                    && runtime.visible.load(Ordering::Relaxed)
                     && direction.is_some()
                     && !scroll.at_bottom()
                     && !runtime.snapshot.has_later
-                    && runtime.commands.is_idle()
-                    && runtime.queued.is_none()
                     && !runtime.disconnected
-                    && let Some(index) = (runtime.snapshot.history.before
-                        + runtime.window_items().count() as u64)
-                        .checked_sub(1)
                 {
-                    hold = self.chat_send(target, Command::Seek { index }, false);
+                    // The live window already has what Latest would fetch.
+                    // This gesture supersedes its deferred snap to the end.
+                    if runtime.deferred_page == Some(HistoryNavigation::Latest)
+                        && !runtime.needs_latest_history()
+                    {
+                        runtime.deferred_page = None;
+                    }
+                    runtime.deferred_hold = !runtime.commands.is_idle() || runtime.queued.is_some();
+                    if !runtime.deferred_hold
+                        && let Some(index) = runtime.live_window_end()
+                    {
+                        hold = self.chat_send(target, Command::Seek { index }, false);
+                    }
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return hold;

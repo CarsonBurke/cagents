@@ -1,6 +1,8 @@
 //! Access the clipboard.
 
 use std::any::Any;
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use dnd::{DndAction, DndDestinationRectangle, DndSurface};
 use mime::{self, AllowedMimeTypes, AsMimeTypes, ClipboardStoreData};
@@ -59,21 +61,15 @@ impl DynIconSurface {
 /// A buffer for short-term storage and transfer within and between
 /// applications.
 pub trait Clipboard {
-    /// Reads the current content of the [`Clipboard`] as text.
-    fn read(&self, kind: Kind) -> Option<String>;
+    /// Requests clipboard text. The window is redrawn when the read completes.
+    fn read_text(
+        &self,
+        kind: Kind,
+        reply: Box<dyn FnOnce(Option<String>) + Send>,
+    );
 
     /// Writes the given text contents to the [`Clipboard`].
     fn write(&mut self, kind: Kind, contents: String);
-
-    /// Consider using [`read_data`] instead
-    /// Reads the current content of the [`Clipboard`] as text.
-    fn read_data(
-        &self,
-        _kind: Kind,
-        _mimes: Vec<String>,
-    ) -> Option<(Vec<u8>, String)> {
-        None
-    }
 
     /// Writes the given contents to the [`Clipboard`].
     fn write_data(
@@ -133,6 +129,84 @@ pub enum Kind {
     Primary,
 }
 
+/// A clipboard transfer failed. An absent selection or representation is
+/// reported separately as a successful read with no contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadError;
+
+impl ReadError {
+    /// User-facing summary of an unsuccessful transfer.
+    pub const MESSAGE: &'static str = "Couldn't read the clipboard";
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(Self::MESSAGE)
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+/// Result of a clipboard read.
+pub type ReadResult<T> = Result<Option<T>, ReadError>;
+
+/// Text reads waiting to be applied by a widget in request order.
+#[derive(Debug, Default)]
+pub struct PendingText(VecDeque<Receiver<Option<String>>>);
+
+impl Clone for PendingText {
+    fn clone(&self) -> Self {
+        // A copy of widget state never inherits the original's paste requests.
+        Self::default()
+    }
+}
+
+impl PendingText {
+    /// Begin a read for this widget.
+    pub fn request(&mut self, clipboard: &dyn Clipboard, kind: Kind) {
+        // Keep key repeats bounded even if their replies arrive before an
+        // earlier read. The queue owns the completed payloads until delivery.
+        const MAX_PENDING: usize = 4;
+        if self.0.len() == MAX_PENDING {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.0.push_back(receiver);
+        clipboard.read_text(
+            kind,
+            Box::new(move |text| {
+                let _ = sender.send(text);
+            }),
+        );
+    }
+
+    /// Take completed reads up to the first outstanding request.
+    pub fn drain_ready(&mut self) -> impl Iterator<Item = String> + '_ {
+        std::iter::from_fn(|| {
+            loop {
+                let result = self.0.front()?.try_recv();
+                if result == Err(TryRecvError::Empty) {
+                    return None;
+                }
+                self.0.pop_front();
+                if let Ok(Some(text)) = result {
+                    return Some(text);
+                }
+            }
+        })
+    }
+
+    /// Returns whether all queued reads have been consumed or discarded.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Discard outstanding reads when the target changes.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// Starts a DnD operation.
 /// icon surface is a tuple of the icon element and optionally the icon element state.
 pub fn start_dnd<T: 'static, R: 'static>(
@@ -157,29 +231,15 @@ pub fn start_dnd<T: 'static, R: 'static>(
 pub struct Null;
 
 impl Clipboard for Null {
-    fn read(&self, _kind: Kind) -> Option<String> {
-        None
+    fn read_text(
+        &self,
+        _kind: Kind,
+        reply: Box<dyn FnOnce(Option<String>) + Send>,
+    ) {
+        reply(None);
     }
 
     fn write(&mut self, _kind: Kind, _contents: String) {}
-}
-
-/// Reads the current content of the [`Clipboard`].
-pub fn read_data<T: AllowedMimeTypes>(
-    clipboard: &mut dyn Clipboard,
-) -> Option<T> {
-    clipboard
-        .read_data(Kind::Standard, T::allowed().into())
-        .and_then(|data| T::try_from(data).ok())
-}
-
-/// Reads the current content of the primary [`Clipboard`].
-pub fn read_primary_data<T: AllowedMimeTypes>(
-    clipboard: &mut dyn Clipboard,
-) -> Option<T> {
-    clipboard
-        .read_data(Kind::Primary, T::allowed().into())
-        .and_then(|data| T::try_from(data).ok())
 }
 
 /// Reads the current content of the primary [`Clipboard`].

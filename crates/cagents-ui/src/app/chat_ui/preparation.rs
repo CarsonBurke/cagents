@@ -1,4 +1,5 @@
 //! Owned Markdown work. Renderer caches and reader interaction stay on the UI.
+use super::logical_prose::ProseStart;
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
@@ -62,7 +63,8 @@ impl Input {
 #[derive(Clone)]
 struct Request {
     input: Input,
-    fence: Option<super::logical_prose::FenceContext>,
+    prose_start: ProseStart,
+    reference_rows: Option<Arc<super::logical_prose::ReferenceRows>>,
     provider: Provider,
     growing: bool,
     version: u64,
@@ -95,6 +97,7 @@ const _: fn() = || {
 #[derive(Default)]
 struct Canonical {
     parsed: Parsed,
+    fence_rewrite: Option<super::logical_prose::FenceRewrite>,
     fences: syntax_fences::WorkerFences,
 }
 
@@ -599,7 +602,8 @@ impl State {
                 shared: Arc::new(Shared::new(SharedData {
                     latest: Mutex::new(Request {
                         input: Input::Local(source.clone()),
-                        fence: None,
+                        prose_start: ProseStart::Markdown,
+                        reference_rows: None,
                         provider: Provider::Claude,
                         growing: false,
                         version: 1,
@@ -863,7 +867,7 @@ impl State {
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
     ) -> bool {
         self.stage_reusing(
-            (&item.id, item, None),
+            (&item.id, item, ProseStart::Markdown, None),
             growing,
             theme,
             append,
@@ -876,10 +880,11 @@ impl State {
     /// new lineage and cancels both queued and currently parsing old input.
     pub(super) fn stage_reusing(
         &mut self,
-        (key, item, fence): (
+        (key, item, prose_start, reference_rows): (
             &str,
             &Arc<chat::Item>,
-            Option<super::logical_prose::FenceContext>,
+            ProseStart,
+            Option<Arc<super::logical_prose::ReferenceRows>>,
         ),
         growing: bool,
         theme: crate::settings::EditorSyntaxTheme,
@@ -924,11 +929,17 @@ impl State {
                 .input
                 .transcript()
                 .is_some_and(|previous| Arc::ptr_eq(previous, item));
-            if same && latest.growing == growing && latest.theme == theme && latest.fence == fence {
+            let same_context = latest.prose_start == prose_start
+                && match (&latest.reference_rows, &reference_rows) {
+                    (None, None) => true,
+                    (Some(previous), Some(current)) => Arc::ptr_eq(previous, current),
+                    _ => false,
+                };
+            if same && latest.growing == growing && latest.theme == theme && same_context {
                 return false;
             }
             if latest.theme == theme
-                && latest.fence == fence
+                && same_context
                 && (same
                     || (latest.input.transcript().is_some_and(|previous| {
                         same_kind(previous, item) && append(previous, item)
@@ -937,7 +948,8 @@ impl State {
             {
                 *latest = Request {
                     input: Input::Transcript(item.clone()),
-                    fence,
+                    prose_start,
+                    reference_rows,
                     provider: self.provider.unwrap_or(Provider::Claude),
                     growing,
                     version: latest.version.wrapping_add(1),
@@ -977,7 +989,8 @@ impl State {
                 shared: Arc::new(Shared::new(SharedData {
                     latest: Mutex::new(Request {
                         input: Input::Transcript(item.clone()),
-                        fence,
+                        prose_start,
+                        reference_rows,
                         provider: self.provider.unwrap_or(Provider::Claude),
                         growing,
                         version: 1,
@@ -988,8 +1001,8 @@ impl State {
                     priority: AtomicU64::new(UNRANKED),
                     place: Place::default(),
                     canonical: Mutex::new(Some(Canonical {
-                        parsed: Parsed::default(),
                         fences: reusable(),
+                        ..Canonical::default()
                     })),
                     cancelled: AtomicBool::new(false),
                     lease,
@@ -1388,6 +1401,8 @@ impl Prepared {
                 .content,
         );
         cached.pull_request_links = self.links;
+        cached.prose_start = self.request.prose_start;
+        cached.reference_rows = self.request.reference_rows.as_ref().map(Arc::downgrade);
         cached.preparing = self.request.growing || managed;
         cached.placeholder = false;
         cached.revision = CachedItem::next_revision();
@@ -2161,23 +2176,36 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         && literal.is_none()
         && let Some(body) = CachedItem::prose(&item.content)
     {
-        // The synthetic delimiter of a partial code line can change when
-        // the row grows. Parse the bounded row again if its input can change
-        // before the appended suffix.
-        if request
-            .fence
-            .is_some_and(super::logical_prose::FenceContext::mid_line)
-        {
-            canonical.parsed = Parsed::default();
+        if request.prose_start == ProseStart::Literal {
+            canonical.parsed.markdown = markdown::Content::literal(body.to_owned());
+        } else {
+            let fenced = match request.prose_start {
+                ProseStart::Fence(fence) => Some(fence.rewrite(body)),
+                _ => None,
+            };
+            if let Some((_, rewrite)) = &fenced {
+                // The source lineage proves the raw append. Keep the parser's
+                // continuation when the synthetic edits preserve that prefix.
+                if canonical
+                    .fence_rewrite
+                    .is_some_and(|previous| !rewrite.extends(previous))
+                {
+                    canonical.parsed = Parsed::default();
+                }
+                canonical.fence_rewrite = Some(*rewrite);
+            }
+            parse_publication(
+                &mut canonical.parsed,
+                fenced.as_ref().map_or(body, |(text, _)| text.as_str()),
+                request.growing,
+                &request.labels,
+                request
+                    .reference_rows
+                    .as_ref()
+                    .map(|rows| rows.definitions()),
+                &shared.cancelled,
+            )?;
         }
-        let fenced = request.fence.map(|fence| fence.add_opener(body));
-        parse_publication(
-            &mut canonical.parsed,
-            fenced.as_deref().unwrap_or(body),
-            request.growing,
-            &request.labels,
-            &shared.cancelled,
-        )?;
         prime_plain(canonical.parsed.markdown.items(), &shared.cancelled)?;
         if !request.reader_proofs.is_empty() {
             verify_markdown_readers(
@@ -2425,6 +2453,7 @@ fn parse_publication(
     body: &str,
     growing: bool,
     labels: &Arc<pull_request_links::Labels>,
+    references: Option<Arc<markdown::ReferenceDefinitions>>,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     if cancelled.load(Ordering::Relaxed) {
@@ -2451,11 +2480,19 @@ fn parse_publication(
         parsed.markdown.set_labels(labels.clone());
         parsed.markdown.set_scope(scope);
     }
+    parsed
+        .markdown
+        .set_reference_definitions(references.clone());
     match parsed.source.advance_append(body, growing) {
         markdown_source::Step::Append(text) => parsed.markdown.push_str(&text),
         markdown_source::Step::Restart(text) => {
             let scope = parsed.markdown.scope().clone();
-            parsed.markdown = markdown::Content::parse_scoped(&text, labels.clone(), scope);
+            let mut markdown = markdown::Content::new();
+            markdown.set_scope(scope);
+            markdown.set_labels(labels.clone());
+            markdown.set_reference_definitions(references);
+            markdown.push_str(&text);
+            parsed.markdown = markdown;
         }
     }
     if cancelled.load(Ordering::Relaxed) {

@@ -6,8 +6,8 @@ use cosmic::iced::wgpu::Backends;
 
 /// RADV opens each AMD render node during Vulkan adapter discovery, even if
 /// iced will use a different adapter. Opening a suspended amdgpu render node
-/// can wait seconds for runtime resume. Give that resume a head start while
-/// the daemon and workspace are starting.
+/// can wait seconds for runtime resume. Prepare the nodes while the daemon
+/// and workspace are starting, including ones that can suspend during restore.
 pub fn start() {
     let iced_backend = std::env::var("ICED_BACKEND").ok();
     if !prefers_vulkan(iced_backend.as_deref(), Backends::from_env())
@@ -27,15 +27,19 @@ pub fn start() {
     let worker = std::thread::Builder::new()
         .name("gpu-wake".into())
         .spawn(|| {
-            for node in suspended_amdgpu_nodes(Path::new("/sys/class/drm"), Path::new("/dev/dri")) {
+            for node in
+                autosuspending_amdgpu_nodes(Path::new("/sys/class/drm"), Path::new("/dev/dri"))
+            {
                 let started = Instant::now();
-                // Closing gives the device back to its normal runtime power policy.
+                // Opening refreshes the driver's autosuspend deadline even
+                // if another client has already woken the device. Leave its
+                // configured runtime power policy in place.
                 let result = fs::File::open(&node).map(drop);
                 tracing::debug!(
                     node = %node.display(),
                     elapsed_ms = started.elapsed().as_millis(),
                     error = result.err().map(tracing::field::display),
-                    "Finished opening a suspended GPU render node"
+                    "Prepared an AMD GPU render node for Vulkan"
                 );
             }
         });
@@ -54,7 +58,7 @@ fn prefers_vulkan(iced_backend: Option<&str>, wgpu_backends: Option<Backends>) -
         && wgpu_backends.is_none_or(|backends| backends.contains(Backends::VULKAN))
 }
 
-fn suspended_amdgpu_nodes(sysfs: &Path, devices: &Path) -> Vec<PathBuf> {
+fn autosuspending_amdgpu_nodes(sysfs: &Path, devices: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(sysfs) else {
         return Vec::new();
     };
@@ -74,8 +78,14 @@ fn suspended_amdgpu_nodes(sysfs: &Path, devices: &Path) -> Vec<PathBuf> {
                 return None;
             }
 
-            let status = fs::read_to_string(device.join("power/runtime_status")).ok()?;
-            (status.trim() == "suspended").then(|| devices.join(name))
+            let power = device.join("power");
+            let automatic = fs::read_to_string(power.join("control"))
+                .is_ok_and(|control| control.trim() == "auto");
+            let suspended = || {
+                fs::read_to_string(power.join("runtime_status"))
+                    .is_ok_and(|status| status.trim() == "suspended")
+            };
+            (automatic || suspended()).then(|| devices.join(name))
         })
         .collect()
 }
@@ -99,17 +109,20 @@ mod tests {
     }
 
     #[test]
-    fn resume_targets_suspended_amdgpu_render_nodes() {
+    fn resume_targets_amd_nodes_that_can_suspend_during_restore() {
         let root = tempfile::tempdir().unwrap();
         let sysfs = root.path().join("drm");
         let devices = root.path().join("dri");
-        for (name, driver, status) in [
-            ("card0", "amdgpu", "suspended"),
-            ("renderD128", "amdgpu", "suspended"),
-            ("renderD129", "amdgpu", "active"),
-            ("renderD130", "nvidia", "suspended"),
-            ("renderD131", "amdgpu", "unsupported"),
-            ("renderD-other", "amdgpu", "suspended"),
+        for (name, driver, control, status) in [
+            ("card0", "amdgpu", "auto", "suspended"),
+            ("renderD128", "amdgpu", "auto", "suspended"),
+            ("renderD129", "amdgpu", "on", "active"),
+            ("renderD130", "nvidia", "auto", "suspended"),
+            ("renderD131", "amdgpu", "auto", "active"),
+            ("renderD132", "amdgpu", "auto", "suspending"),
+            ("renderD133", "amdgpu", "on", "unsupported"),
+            ("renderD134", "amdgpu", "", "suspended"),
+            ("renderD-other", "amdgpu", "auto", "suspended"),
         ] {
             let device = sysfs.join(name).join("device");
             fs::create_dir_all(device.join("power")).unwrap();
@@ -118,14 +131,19 @@ mod tests {
                 device.join("driver"),
             )
             .unwrap();
+            if !control.is_empty() {
+                fs::write(device.join("power/control"), format!("{control}\n")).unwrap();
+            }
             fs::write(device.join("power/runtime_status"), format!("{status}\n")).unwrap();
         }
-        fs::create_dir_all(sysfs.join("renderD132")).unwrap();
+        fs::create_dir_all(sysfs.join("renderD135")).unwrap();
 
+        let mut nodes = autosuspending_amdgpu_nodes(&sysfs, &devices);
+        nodes.sort();
         assert_eq!(
-            suspended_amdgpu_nodes(&sysfs, &devices),
-            [devices.join("renderD128")]
+            nodes,
+            ["renderD128", "renderD131", "renderD132", "renderD134"].map(|name| devices.join(name))
         );
-        assert!(suspended_amdgpu_nodes(&root.path().join("missing"), &devices).is_empty());
+        assert!(autosuspending_amdgpu_nodes(&root.path().join("missing"), &devices).is_empty());
     }
 }

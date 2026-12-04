@@ -378,6 +378,7 @@ enum NoticeKey {
     ChatReattach,
     /// A window whose first startup could not verify its recovered workspace.
     StartupRecovery,
+    ClipboardRead,
     /// A job whose update could not be verified.
     UpdateVerification(String),
 }
@@ -414,8 +415,8 @@ struct LoggedNotice {
     /// Repeats of an identical message collapse onto one entry rather than
     /// flooding the log; a failing poll would otherwise evict everything else.
     repeats: u32,
-    /// When a confirmation retires. Warnings and errors have none: they wait
-    /// for their key to resolve or for the reader to dismiss them.
+    /// When a short-lived notice retires. Other notices stay until they
+    /// resolve or the reader dismisses them.
     expires_at: Option<Instant>,
 }
 
@@ -441,8 +442,9 @@ impl NoticeLog {
         // Recorded while paused, a confirmation's countdown starts with the
         // resume: `resume` moves every deadline on by the pause's length.
         let counted_from = self.paused_at.unwrap_or(now);
-        let expires_at = (notice.severity == NoticeSeverity::Success)
-            .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
+        let expires_at = (notice.severity == NoticeSeverity::Success
+            || notice.key == Some(NoticeKey::ClipboardRead))
+        .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
         // A keyed notice takes over its key's entry, whatever either says, so
         // a key never holds more than one. An unkeyed one only collapses onto
         // an identical message. Scanning the whole log rather than only its
@@ -559,9 +561,8 @@ impl NoticeLog {
 
     /// Newest first: the log reads downward from the most recent event.
     ///
-    /// Only confirmations retire on a timer. A failure the user never saw is
-    /// worse than one that waits: the header carries its severity until the
-    /// operation that raised it resolves it or the reader dismisses it.
+    /// Confirmations and the inline clipboard error expire once shown. Other
+    /// errors stay until the operation resolves them or the reader dismisses them.
     fn recent(&self) -> impl Iterator<Item = &LoggedNotice> {
         self.entries.iter().rev()
     }
@@ -2023,9 +2024,13 @@ fn card_accessible_name(type_label: &str, title: &str, caption: &str, focused: b
 /// toplevel title as a freshly reported one does. A title left with nothing
 /// legible falls back to its card kind rather than blanking the header.
 fn normalize_restored_titles(state: &mut WorkspaceState) {
-    for card in &mut state.cards {
-        card.title = normalize_card_name(&card.title)
+    for index in 0..state.cards.len() {
+        let card = &state.cards[index];
+        let title = normalize_card_name(&card.title)
             .unwrap_or_else(|| card_kind_labels(Some(&card.kind)).type_label.to_owned());
+        if title != card.title {
+            state.cards[index].title = title;
+        }
     }
 }
 
@@ -2038,12 +2043,13 @@ fn normalize_restored_titles(state: &mut WorkspaceState) {
 fn retire_duplicate_utility_cards(state: &mut WorkspaceState) {
     let mut seen = Vec::<CardKind>::new();
     let mut retired = false;
-    for card in &mut state.cards {
+    for index in 0..state.cards.len() {
+        let card = &state.cards[index];
         if !card.existence.is_open() || !card.kind.is_utility() {
             continue;
         }
         if seen.contains(&card.kind) {
-            card.existence = project_ui::removed_existence("duplicate utility pane");
+            state.cards[index].existence = project_ui::removed_existence("duplicate utility pane");
             retired = true;
         } else {
             seen.push(card.kind.clone());
@@ -4157,11 +4163,13 @@ pub enum Message {
         card: CardId,
         message: String,
     },
+    ClipboardReadFailed,
     #[cfg(feature = "integrated-browser")]
     ClipboardRead {
         card: CardId,
+        source: u64,
         request: DelegateRequestId,
-        value: Option<String>,
+        value: iced::runtime::clipboard::ReadResult<String>,
     },
     #[cfg(feature = "integrated-browser")]
     FilePickerResult {
@@ -8774,10 +8782,6 @@ impl Cagents {
     /// window. It visits only cards that wear chrome (`wears_chrome`), so it
     /// costs what the window can show rather than every card it ever held.
     fn sync_chrome(&mut self) -> Task<Message> {
-        self.sync_chrome_with_ordinals(false)
-    }
-
-    fn sync_chrome_with_ordinals(&mut self, force_ordinals: bool) -> Task<Message> {
         let _timing = reconciliation_timing::measure(reconciliation_timing::Stage::Chrome);
         #[cfg(test)]
         terminal_output_tests::record_chrome();
@@ -8787,8 +8791,8 @@ impl Cagents {
         self.terminal_find
             .retain(|card, _| self.cards.contains_key(card));
         self.index_cards();
-        if force_ordinals
-            || self.chrome_ui.terminal_ordinals_revision != Some(self.durable.cards.revision())
+        if self.chrome_ui.terminal_ordinals_revision
+            != Some(self.durable.cards.structural_revision())
         {
             self.sync_terminal_ordinals();
         }
@@ -8886,7 +8890,7 @@ impl Cagents {
         self.chrome_ui
             .terminal_ordinals
             .retain(|id, _| self.card_indices.positions.contains_key(id));
-        self.chrome_ui.terminal_ordinals_revision = Some(self.durable.cards.revision());
+        self.chrome_ui.terminal_ordinals_revision = Some(self.durable.cards.structural_revision());
     }
 
     /// Whether `card` gets chrome, the tab, title and accessible names drawn
@@ -9008,7 +9012,12 @@ impl Cagents {
             if matches!(card.kind, CardKind::Terminal(_))
                 && !self.chrome_ui.terminal_ordinals.contains_key(id)
             {
-                return self.sync_chrome_with_ordinals(true);
+                debug_assert_ne!(
+                    self.chrome_ui.terminal_ordinals_revision,
+                    Some(self.durable.cards.structural_revision()),
+                    "current ordinals cover every saved terminal"
+                );
+                return self.sync_chrome();
             }
             needs_full_chrome |=
                 Self::wears_chrome(card, &held_closed) && !self.card_chrome.contains_key(id);
@@ -11666,10 +11675,15 @@ impl Cagents {
             }
             BrowserEvent::Delegate(delegate) => match delegate {
                 DelegateRequest::ClipboardRead { id: request } => {
+                    let Some(CardRuntime::Browser(browser)) = self.cards.get(&id) else {
+                        return Task::none();
+                    };
+                    let source = browser.handle.event_source_id();
                     tasks.push(
-                        iced::clipboard::read()
+                        iced::runtime::clipboard::read_result()
                             .map(move |value| Message::ClipboardRead {
                                 card: id,
+                                source,
                                 request,
                                 value,
                             })
@@ -14921,15 +14935,15 @@ impl Cagents {
             ));
             return Task::none();
         }
-        self.commit_application_exit()
+        self.commit_application_exit(None)
     }
 
     /// Leaves the application: the window first, the process once the window
     /// is gone and the language servers have actually been reaped.
     ///
-    /// The window is the only part of the exit anyone sees, so it goes at
-    /// once. What follows - the reap below, the final session flush in
-    /// `Drop`, the renderer and runtime teardown after `run` returns - takes
+    /// The window is the only part of the exit anyone sees, so it goes as
+    /// soon as any device placement is committed. The reap below, final
+    /// session flush in `Drop`, and renderer and runtime teardown take
     /// seconds on a busy machine, and winit destroys a closed toplevel only on
     /// an event-loop pass after the close: an exit that reaches iced first
     /// leaves the window on screen, unresponsive, until the process is gone.
@@ -14940,7 +14954,10 @@ impl Cagents {
     /// `rust-analyzer` - and the proc-macro server it owns - from outliving the
     /// application that spawned it. The wait is bounded by the module's own
     /// reap timeout, so a server that refuses to die cannot hold the exit.
-    fn commit_application_exit(&mut self) -> Task<Message> {
+    fn commit_application_exit(
+        &mut self,
+        device_placement: Option<device_ui::SwitchPlacement>,
+    ) -> Task<Message> {
         if self.exit.is_some() {
             return Task::none();
         }
@@ -14981,14 +14998,24 @@ impl Cagents {
                 Message::ExitChatClosesTimedOut
             })
         };
-        let Some((window, close)) = close else {
-            return Task::batch([reap, chats]);
+        let shutdown = if let Some((window, close)) = close {
+            let close_timeout = cosmic::task::future(async move {
+                tokio::time::sleep(EXIT_WINDOW_CLOSE_TIMEOUT).await;
+                Message::WindowClosed(window)
+            });
+            Task::batch([close, reap, close_timeout, chats])
+        } else {
+            Task::batch([reap, chats])
         };
-        let close_timeout = cosmic::task::future(async move {
-            tokio::time::sleep(EXIT_WINDOW_CLOSE_TIMEOUT).await;
-            Message::WindowClosed(window)
-        });
-        Task::batch([close, reap, close_timeout, chats])
+        if let Some(placement) = device_placement {
+            // Update placement off the UI thread before the source disappears
+            // and the launcher can be asked to reopen it.
+            iced::Task::future(placement.record())
+                .discard()
+                .chain(shutdown)
+        } else {
+            shutdown
+        }
     }
 
     /// Records one half of the exit and ends the process once both are done.
@@ -15097,7 +15124,7 @@ impl Cagents {
 
     fn window_close_transient_blocker(&self) -> Option<&'static str> {
         if self.operation_recovery_pending() {
-            return Some("Finish or resolve retained file operations before closing this window.");
+            return Some("Finish or resolve the retained file operations.");
         }
 
         if let Some(blocker) = self.automation_ui.draft_close_blocker() {
@@ -15105,16 +15132,14 @@ impl Cagents {
         }
         if self.device_ui.dirty() {
             return Some(
-                "The device file has unsaved edits. Return to the file to save or discard them, then close the window again.",
+                "The device file has unsaved edits. Return to the file to save or discard them.",
             );
         }
         if self.device_ui.busy() {
-            return Some("Wait for the device operation to finish before closing the window.");
+            return Some("Wait for the device operation to finish.");
         }
         if self.chat_ui.transition_pending() {
-            return Some(
-                "Wait for the chat to finish starting or changing views before closing the window.",
-            );
+            return Some("Wait for the chat to finish starting or changing views.");
         }
         self.cards
             .values()
@@ -15230,6 +15255,25 @@ impl Cagents {
             }
             self.notices.record(notice);
         }
+    }
+
+    fn clipboard_read_banner(&self) -> Element<'_, Message> {
+        let Some(entry) = self
+            .notices
+            .entries
+            .iter()
+            .find(|entry| entry.notice.key == Some(NoticeKey::ClipboardRead))
+        else {
+            return iced::widget::Space::new().into();
+        };
+        notice_surface(
+            entry.notice.severity,
+            design::body(entry.notice.message.as_str())
+                .width(Length::Fill)
+                .into(),
+            None,
+            true,
+        )
     }
 
     fn report_status_notice(&mut self) {
@@ -17245,6 +17289,7 @@ impl Application for Cagents {
                 },
             }),
             event::listen_with(|event, status, event_window| match event {
+                iced::Event::ClipboardReadFailed => Some(Message::ClipboardReadFailed),
                 iced::Event::Keyboard(event) => Some(Message::KeyEvent {
                     event,
                     captured: matches!(status, event::Status::Captured),
@@ -17615,10 +17660,12 @@ impl Application for Cagents {
                 .view()
                 .map(Message::OperationRecovery),
             self.daemon_health_banner(),
+            self.device_switch_banner(),
             self.update_resume_banner(),
             self.pane_follow_banner(),
             self.automation_approval_banner(),
             self.dictation_banner(),
+            self.clipboard_read_banner(),
             bar,
         ])
         .width(Length::Fill)
@@ -19122,7 +19169,7 @@ impl Cagents {
             }
             // A session manager can end the process regardless of any close
             // question. Persist through the usual exit while it can finish.
-            Message::TerminationRequested => self.commit_application_exit(),
+            Message::TerminationRequested => self.commit_application_exit(None),
             Message::CancelTransientWorkClose => {
                 self.transient_work_close = None;
                 let target = if self.automation_ui.draft_dialog_open() {
@@ -19769,16 +19816,28 @@ impl Cagents {
                 self.update_chrome_tip(action)
             }
             Message::BrowserAgent(action) => self.update_browser_agent(action),
+            Message::ClipboardReadFailed => {
+                self.status = Some(
+                    TransientNotice::error(iced::runtime::clipboard::ReadError.to_string())
+                        .with_key(NoticeKey::ClipboardRead),
+                );
+                Task::none()
+            }
             #[cfg(feature = "integrated-browser")]
             Message::ClipboardRead {
                 card,
+                source,
                 request,
                 value,
             } => {
-                if let Some(CardRuntime::Browser(browser)) = self.cards.get(&card) {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get(&card)
+                    && browser.handle.event_source_id() == source
+                {
                     let _ = browser.handle.respond_clipboard(
                         request,
-                        value.ok_or_else(|| "clipboard has no text".into()),
+                        value
+                            .map_err(|error| error.to_string())
+                            .and_then(|text| text.ok_or_else(|| "clipboard has no text".into())),
                     );
                 }
                 Task::none()

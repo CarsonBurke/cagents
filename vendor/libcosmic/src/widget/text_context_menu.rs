@@ -436,14 +436,7 @@ where
                     }
                 }
                 TextCtxAction::Paste => {
-                    let content: String = clipboard
-                        .read(clipboard::Kind::Standard)
-                        .unwrap_or_default();
-                    if let Some(contents) = self.widget.paste_text(self.tree, &content) {
-                        if let Some(on_input) = self.on_input {
-                            shell.publish((on_input)(contents));
-                        }
-                    }
+                    self.widget.request_paste(self.tree, clipboard);
                 }
                 TextCtxAction::SelectAll => {
                     self.widget.select_all(self.tree);

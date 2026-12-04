@@ -1,4 +1,8 @@
-use std::{ops::Range, path::PathBuf};
+use std::{
+    ops::Range,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use cosmic::iced::keyboard::key::Physical as PhysicalKey;
 use serde::{Deserialize, Serialize};
@@ -297,6 +301,14 @@ pub enum EditingAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DelegateRequestId(pub u64);
+
+impl DelegateRequestId {
+    /// Clipboard replies outlive individual webviews and CEF host processes.
+    pub(super) fn clipboard() -> Self {
+        static NEXT_CLIPBOARD_REQUEST: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_CLIPBOARD_REQUEST.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DelegateRequest {

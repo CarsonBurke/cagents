@@ -571,6 +571,9 @@ pub struct Step {
     /// provider turn. Restores only notification metadata, never transcript
     /// deltas that would otherwise be appended a second time.
     pub notification_preview: Option<super::notification::Preview>,
+    /// The decoder released an exact local start reservation while suppressing
+    /// the reply's stale provider turn context.
+    pub released_reservation: Option<String>,
     /// Written in order before the next incoming frame is processed.
     pub writes: Vec<Value>,
     pub events: Vec<Event>,
@@ -699,6 +702,12 @@ pub trait Adapter: Send {
     /// wire, since it may have advanced before the actor sees that event.
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         Ok(Step::default())
+    }
+
+    /// The actor has checked that this exact run still owns an execution.
+    /// Shared providers can target its turn even after another start is visible.
+    fn interrupt_run(&mut self, _run: crate::model::RunId) -> Result<Step, String> {
+        self.command(Command::Interrupt)
     }
 
     fn tracked_compaction(&mut self) -> Result<Step, String> {

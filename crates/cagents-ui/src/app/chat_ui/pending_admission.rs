@@ -597,7 +597,7 @@ impl Cagents {
         runtime.session = replacement;
         runtime.reopening = Some(ReopeningAttachment { scope, source });
         runtime.connection = Connection::Live(handle);
-        runtime.disconnected = false;
+        runtime.set_disconnected(false);
         runtime.error = None;
         runtime.warm = None;
         runtime.release_transcript_caches();

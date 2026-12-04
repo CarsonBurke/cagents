@@ -3487,8 +3487,12 @@ pub(in crate::app) mod tests {
     #[derive(Default)]
     pub(in crate::app) struct ClipboardText(pub(in crate::app) String);
     impl Clipboard for ClipboardText {
-        fn read(&self, _: iced::advanced::clipboard::Kind) -> Option<String> {
-            Some(self.0.clone())
+        fn read_text(
+            &self,
+            _: iced::advanced::clipboard::Kind,
+            reply: Box<dyn FnOnce(Option<String>) + Send>,
+        ) {
+            reply(Some(self.0.clone()));
         }
         fn write(&mut self, _: iced::advanced::clipboard::Kind, contents: String) {
             self.0 = contents;

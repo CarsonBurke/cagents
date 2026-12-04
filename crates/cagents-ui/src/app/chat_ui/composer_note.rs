@@ -144,6 +144,21 @@ impl Runtime {
         notes.standing = Some((state, note.into()));
     }
 
+    /// Updates a note that is still owed without bringing a dismissed one back.
+    pub(super) fn update_standing_note(
+        &mut self,
+        state: Standing,
+        note: impl Into<String>,
+    ) -> bool {
+        if let Some((held, text)) = &mut self.composer_notes.standing
+            && *held == state
+        {
+            *text = note.into();
+            return true;
+        }
+        false
+    }
+
     /// `state` no longer holds, so what was said of it goes.
     pub(super) fn end_standing(&mut self, state: &Standing) {
         let notes = &mut self.composer_notes;

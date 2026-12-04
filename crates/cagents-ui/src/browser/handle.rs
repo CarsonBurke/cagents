@@ -860,6 +860,10 @@ impl BrowserHandle {
         self.mailbox.send(Command::Restore)
     }
 
+    pub(crate) fn event_source_id(&self) -> u64 {
+        self.events.id
+    }
+
     pub fn respond_clipboard(
         &self,
         id: DelegateRequestId,

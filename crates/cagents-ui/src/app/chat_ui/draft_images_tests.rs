@@ -977,7 +977,7 @@ fn copying_a_reference_into_another_draft_brings_its_image() {
         let other = chat_runtime(&app, card).target;
         let paste = |app: &mut Cagents, text: &str| {
             let ticket = app.chat_runtime_mut(other).unwrap().begin_text_paste();
-            drop(app.handle_chat_ui(Action::PastedText(ticket, Some(text.to_owned()))));
+            drop(app.handle_chat_ui(Action::PastedText(ticket, Ok(Some(text.to_owned())))));
         };
         // Text from anywhere else that merely says the same names nothing.
         paste(&mut app, &format!("{reference} too"));
@@ -1022,7 +1022,20 @@ fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once
             .collect();
         app.chat_runtime_mut(other).unwrap().attach(files);
         let ticket = app.chat_runtime_mut(other).unwrap().begin_text_paste();
-        drop(app.handle_chat_ui(Action::PastedText(ticket, Some(reference.clone()))));
+        let task = app.handle_chat_ui(Action::PastedText(
+            ticket.clone(),
+            Ok(Some(reference.clone())),
+        ));
+        assert!(task.units() > 0);
+        drop(task);
+        let carried = attachment_inserts::CarriedImages::read(vec![image.clone()], false, |_| {
+            panic!("the local fixture must use its own receipts")
+        });
+        drop(app.handle_chat_ui(Action::CarriedPastePrepared(
+            ticket,
+            Arc::new(reference.clone()),
+            carried,
+        )));
         let runtime = app.chat_runtime_mut(other).unwrap();
         assert_eq!(runtime.composer.text(), reference);
         assert_eq!(runtime.attachments.len(), limit);

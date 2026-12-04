@@ -32,6 +32,24 @@ impl ControlClient {
         Self::connect_observing_socket(socket_path, |_| Ok(()))
     }
 
+    /// Read status from the current daemon or from protocols 266 and 267.
+    /// A legacy connection is only used for the two read-only status requests.
+    pub fn inspect_daemon(
+        socket_path: &Path,
+    ) -> Result<crate::terminal_ipc::DaemonStatus, ControlError> {
+        let mut client = match Self::connect(socket_path) {
+            Err(ControlError::UnsupportedVersion {
+                actual: protocol @ (266 | 267),
+            }) => Self::connect_with_policy(
+                socket_path,
+                |_| Ok(()),
+                HandshakePolicy::Correlated(protocol),
+            )?,
+            result => result?,
+        };
+        client.daemon_status()
+    }
+
     /// Let a blocking observer hand its owner the cancellation handle before
     /// the daemon handshake starts. Report pre-handshake capacity refusals so
     /// the observer can wait for a slot on the same socket.

@@ -6,7 +6,7 @@ use cagents::{
     instance, notifications,
     settings::{
         self, AppTheme, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
-        PullRequestOpenTarget,
+        PullRequestOpenTarget, ShortcutBinding, ShortcutKey,
     },
     terminal, version,
 };
@@ -23,9 +23,7 @@ use cosmic::{
     widget,
 };
 
-use super::form::{
-    SettingsCategory, SettingsDraft, SettingsFeedback, SettingsField, ShortcutDraft,
-};
+use super::form::{SettingsCategory, SettingsDraft, SettingsFeedback, SettingsField};
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -1785,11 +1783,108 @@ fn fixed_shortcut_matches_pressed_key(
         .any(|chord| shortcut_matches_pressed_key(chord, Some(event)))
 }
 
+struct DraftShortcut {
+    action: workspace_widget::GlobalShortcut,
+    binding: ShortcutBinding,
+    matches_pressed_key: Option<bool>,
+}
+
+/// Base and Shift characters on the standard US and French layouts. The
+/// French digit aliases also match without Shift because digit bindings use
+/// the physical number row. The pressed-key filter can check any layout
+/// directly using the event from the keyboard.
+fn shortcut_conflict_layout(a: ShortcutBinding, b: ShortcutBinding) -> Option<&'static str> {
+    if a.key == b.key || a != (ShortcutBinding { key: a.key, ..b }) {
+        return None;
+    }
+    let (ShortcutKey::Character(a_key), ShortcutKey::Character(b_key)) = (a.key, b.key) else {
+        return None;
+    };
+    let pairs_on_key = |(base, shifted)| {
+        (a_key == base && b_key == shifted) || (b_key == base && a_key == shifted)
+    };
+
+    // On macOS an Option-only chord can change the logical Shift character.
+    let shifted = a.shift && !(cfg!(target_os = "macos") && a.alt && !(a.control || a.logo));
+    if shifted
+        && "1234567890`-=[]\\;',./"
+            .chars()
+            .zip("!@#$%^&*()~_+{}|:\"<>?".chars())
+            .any(pairs_on_key)
+    {
+        return Some("on US keyboards");
+    }
+    if "1234567890"
+        .chars()
+        .zip("&é\"'(-è_çà".chars())
+        .any(pairs_on_key)
+        || shifted
+            && [('=', '+'), (',', '?'), (';', '.'), (':', '/'), ('<', '>')]
+                .into_iter()
+                .any(pairs_on_key)
+    {
+        return Some("on French AZERTY keyboards");
+    }
+    None
+}
+
+fn shortcut_collision_warning(
+    action: workspace_widget::GlobalShortcut,
+    shortcuts: &[DraftShortcut],
+) -> Option<String> {
+    let scope = workspace_widget::shortcut_descriptor(action).scope;
+    let mine = shortcuts
+        .iter()
+        .filter(|shortcut| shortcut.action == action);
+    for shortcut in mine {
+        for other in shortcuts.iter().filter(|other| other.action != action) {
+            let observed = shortcut.matches_pressed_key.is_some();
+            let location = if observed {
+                (shortcut.matches_pressed_key == Some(true)
+                    && other.matches_pressed_key == Some(true))
+                .then_some("on your keyboard")
+            } else {
+                shortcut_conflict_layout(shortcut.binding, other.binding)
+            };
+            let Some(location) = location else { continue };
+            let descriptor = workspace_widget::shortcut_descriptor(other.action);
+            if !scope.overlaps(descriptor.scope) {
+                continue;
+            }
+            let shares = if observed { "shares" } else { "can share" };
+            return Some(format!(
+                "{} {shares} a key with {} ({}) {location}.",
+                interaction::KeyChord::from(shortcut.binding),
+                descriptor.label,
+                interaction::KeyChord::from(other.binding),
+            ));
+        }
+    }
+    None
+}
+
 fn keyboard_groups<'a>(
     draft: &'a SettingsDraft,
     invalid: &'a HashMap<SettingsField, String>,
     pressed_key: Option<&keyboard::Event>,
 ) -> Vec<Group<'a, Action>> {
+    let values = draft.shortcut_values();
+    let parsed: Vec<_> = values
+        .iter()
+        .flat_map(|&(action, value)| {
+            settings::parse_chords(value)
+                .into_iter()
+                .filter_map(move |chord| {
+                    let binding = settings::parse_shortcut(&chord).ok()?;
+                    Some(DraftShortcut {
+                        action,
+                        binding,
+                        matches_pressed_key: pressed_key
+                            .map(|event| workspace_widget::shortcut_event_matches(binding, event)),
+                    })
+                })
+        })
+        .collect();
     let mut groups = vec![settings_group("Keyboard shortcuts", "Leave blank to unbind optional actions. Required actions need at least one chord. Fixed chords belong to native surfaces.", vec![setting_field("Filter shortcuts", "", widget::row::with_children(vec![
         widget::button::text("Filter by pressed key").on_press(Action::FilterByKey).into(),
         widget::button::text("Conflicts").on_press(Action::SettingsSearchChanged("conflicts".into())).into(),
@@ -1800,22 +1895,16 @@ fn keyboard_groups<'a>(
             .filter(|field| shortcut_group(*field) == group)
             .filter_map(|field| {
                 let action = field.shortcut_action().expect("shortcut field");
-                let value = draft
-                    .keyboard_shortcuts
-                    .shortcut_values()
-                    .into_iter()
+                let value = values
+                    .iter()
                     .find(|(candidate, _)| *candidate == action)
                     .expect("registered draft")
                     .1;
-                shortcut_matches_pressed_key(value, pressed_key).then(|| {
-                    shortcut_input(
-                        field.label(),
-                        value,
-                        field,
-                        &draft.keyboard_shortcuts,
-                        invalid,
-                    )
-                })
+                (pressed_key.is_none()
+                    || parsed.iter().any(|shortcut| {
+                        shortcut.action == action && shortcut.matches_pressed_key == Some(true)
+                    }))
+                .then(|| shortcut_input(field.label(), value, field, &parsed, invalid))
             })
             .collect();
         for fixed in settings::FIXED_SHORTCUTS
@@ -1873,7 +1962,7 @@ fn shortcut_input<'a>(
     label: &'static str,
     value: &'a str,
     field: SettingsField,
-    draft: &ShortcutDraft,
+    parsed: &[DraftShortcut],
     invalid: &'a HashMap<SettingsField, String>,
 ) -> Setting<'a, Action> {
     let action = field
@@ -1961,18 +2050,13 @@ fn shortcut_input<'a>(
                         error = Some(sentence(reason));
                         break;
                     }
-                    if let Some((other, _)) =
-                        draft.shortcut_values().into_iter().find(|(other, value)| {
-                            *other != action
-                                && settings::parse_chords(value).iter().any(|chord| {
-                                    settings::parse_shortcut(chord)
-                                        .is_ok_and(|candidate| candidate == binding)
-                                })
-                        })
+                    if let Some(other) = parsed
+                        .iter()
+                        .find(|other| other.action != action && other.binding == binding)
                     {
                         error = Some(format!(
                             "Conflicts with {}",
-                            workspace_widget::shortcut_descriptor(other).label
+                            workspace_widget::shortcut_descriptor(other.action).label
                         ));
                         break;
                     }
@@ -1988,18 +2072,25 @@ fn shortcut_input<'a>(
         .spacing(2.0)
         .label_gap(space::S);
     let mut children = vec![row.into()];
-    if let Some(reason) = &error {
-        children.push(
-            design::caption(reason.clone())
-                .class(cosmic::theme::Text::Custom(design::destructive_text))
-                .into(),
-        );
-    }
-    let conflict = if error.is_some() {
-        "conflicts unsaved"
+    let (feedback, keywords) = if let Some(reason) = error {
+        (
+            Some(
+                design::caption(reason)
+                    .class(cosmic::theme::Text::Custom(design::destructive_text)),
+            ),
+            "conflicts unsaved",
+        )
+    } else if let Some(warning) = shortcut_collision_warning(action, parsed) {
+        (
+            Some(design::caption(warning).class(cosmic::theme::Text::Custom(design::warning_text))),
+            "conflicts",
+        )
     } else {
-        ""
+        (None, "")
     };
+    if let Some(feedback) = feedback {
+        children.push(feedback.into());
+    }
     setting_field(
         label,
         "",
@@ -2008,13 +2099,112 @@ fn shortcut_input<'a>(
     .label_in_control()
     .keywords(value)
     .keywords(settings::shortcut_search_keywords(value))
-    .keywords(format!("keyboard_shortcuts {source} {conflict}"))
+    .keywords(format!("keyboard_shortcuts {source} {keywords}"))
 }
 
 #[cfg(test)]
 mod keyboard_table_tests {
     use super::*;
     use settings::AppSettings;
+
+    #[test]
+    fn conflicts_filter_explains_same_key_bindings_on_us_and_french_layouts() {
+        for (symbol, digit, layout) in [
+            ("Ctrl+Shift+!", "Ctrl+Shift+1", "US"),
+            ("Ctrl+Shift+&", "Ctrl+Shift+1", "French AZERTY"),
+            ("Ctrl+&", "Ctrl+1", "French AZERTY"),
+        ] {
+            let mut settings = AppSettings::default();
+            settings.keyboard_shortcuts.chat_model = vec![symbol.into()];
+            settings.keyboard_shortcuts.rename_pane = vec![digit.into()];
+            let settings = settings.validate().expect("layout conflicts are advisory");
+            let warnings = shortcut_warning_text(&settings, None);
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings.iter().all(|text| text.contains(layout)));
+            for peer in ["Rename focused pane", "Choose chat model"] {
+                assert!(
+                    warnings.iter().any(|text| text.contains(peer)),
+                    "{warnings:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shortcut_warnings_require_overlapping_scopes_and_modifiers() {
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.chat_model = vec!["Ctrl+Shift+!".into()];
+        settings.keyboard_shortcuts.review_next_change = vec!["Ctrl+Shift+1".into()];
+        settings.keyboard_shortcuts.rename_pane = vec!["Ctrl+1".into()];
+        assert!(shortcut_warning_text(&settings, None).is_empty());
+    }
+
+    #[test]
+    fn pressed_key_filter_reports_observed_collisions_outside_the_known_layouts() {
+        use keyboard::key::{Code, Physical};
+
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.chat_model = vec!["Ctrl+Shift+!".into()];
+        settings.keyboard_shortcuts.rename_pane = vec!["Ctrl+Shift+8".into()];
+        assert!(shortcut_warning_text(&settings, None).is_empty());
+        settings
+            .keyboard_shortcuts
+            .rename_pane
+            .insert(0, "Ctrl+Shift+1".into());
+
+        let event = |code| keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("8".into()),
+            modified_key: keyboard::Key::Character("!".into()),
+            physical_key: Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+            text: None,
+            repeat: false,
+        };
+        let warnings = shortcut_warning_text(&settings, Some(&event(Code::Digit8)));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|text| text.contains("on your keyboard"))
+        );
+        assert!(shortcut_warning_text(&settings, Some(&event(Code::Numpad8))).is_empty());
+    }
+
+    fn shortcut_warning_text(
+        settings: &AppSettings,
+        event: Option<&keyboard::Event>,
+    ) -> Vec<String> {
+        use iced::{
+            Size,
+            advanced::{Layout, layout, widget::Tree},
+        };
+
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let draft = SettingsDraft::from_settings(settings);
+        let invalid = HashMap::new();
+        let mut found = Focusables::default();
+        for group in keyboard_groups(&draft, &invalid, event) {
+            let Some(mut element) = group.view("Keyboard", "conflicts") else {
+                continue;
+            };
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(700.0, 1000.0)),
+            );
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+        }
+        found
+            .1
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| text.contains("a key with"))
+            .collect()
+    }
 
     #[test]
     fn default_shortcut_rows_keep_every_control_visible_and_in_order() {
@@ -2065,13 +2255,7 @@ mod keyboard_table_tests {
                     .find(|(candidate, _)| *candidate == action)
                     .unwrap()
                     .1;
-                let row = shortcut_input(
-                    field.label(),
-                    value,
-                    field,
-                    &draft.keyboard_shortcuts,
-                    &invalid,
-                );
+                let row = shortcut_input(field.label(), value, field, &[], &invalid);
                 let mut element = settings_group("Keyboard", "", vec![row])
                     .compact()
                     .view("Keyboard", "")

@@ -6,8 +6,6 @@ pub(super) const ROW_BYTES: usize = 3 * TRANSCRIPT_PART_BYTES;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Block {
-    /// The opening of the message lies outside this window.
-    Unknown,
     #[default]
     Prose,
     Code(Fence),
@@ -23,7 +21,117 @@ enum Line {
         opens: bool,
         info_done: bool,
     },
+    HtmlStart(HtmlStart),
     Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct HtmlStart {
+    prefix: [u8; 9],
+    len: u8,
+    block: Option<Html>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Html {
+    kind: HtmlKind,
+    matched: u8,
+    closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum HtmlKind {
+    Comment,
+    Pre,
+    Script,
+    Style,
+    Textarea,
+}
+
+impl HtmlKind {
+    const OPENERS: [(&'static [u8], Self); 5] = [
+        (b"<!--", Self::Comment),
+        (b"<pre", Self::Pre),
+        (b"<script", Self::Script),
+        (b"<style", Self::Style),
+        (b"<textarea", Self::Textarea),
+    ];
+
+    fn closing(self) -> &'static [u8] {
+        match self {
+            Self::Comment => b"-->",
+            Self::Pre => b"</pre>",
+            Self::Script => b"</script>",
+            Self::Style => b"</style>",
+            Self::Textarea => b"</textarea>",
+        }
+    }
+}
+
+impl HtmlStart {
+    fn push(&mut self, mut bytes: &[u8]) -> bool {
+        while self.block.is_none() {
+            let Some((&byte, rest)) = bytes.split_first() else {
+                return true;
+            };
+            let len = usize::from(self.len);
+            let prefix = &self.prefix[..len];
+            if let Some((_, kind)) = HtmlKind::OPENERS.iter().find(|(opener, kind)| {
+                *opener == prefix
+                    && (*kind == HtmlKind::Comment || matches!(byte, b' ' | b'\t' | b'\r' | b'>'))
+            }) {
+                self.block = Some(Html {
+                    kind: *kind,
+                    matched: 0,
+                    closed: false,
+                });
+                break;
+            }
+            let Some(slot) = self.prefix.get_mut(len) else {
+                return false;
+            };
+            *slot = byte.to_ascii_lowercase();
+            self.len += 1;
+            if !HtmlKind::OPENERS
+                .iter()
+                .any(|(opener, _)| opener.starts_with(&self.prefix[..=len]))
+            {
+                return false;
+            }
+            bytes = rest;
+        }
+        if let Some(block) = &mut self.block {
+            block.push(bytes);
+        }
+        true
+    }
+
+    fn finish(mut self) -> Option<Html> {
+        self.push(b" ");
+        self.block.filter(|block| !block.closed)
+    }
+}
+
+impl Html {
+    fn push(&mut self, bytes: &[u8]) {
+        if self.closed {
+            return;
+        }
+        let closing = self.kind.closing();
+        for &byte in bytes {
+            if byte == closing[usize::from(self.matched)] {
+                self.matched += 1;
+                if usize::from(self.matched) == closing.len() {
+                    self.closed = true;
+                    break;
+                }
+            } else if self.kind == HtmlKind::Comment && self.matched == 2 && byte == b'-' {
+                // The last two hyphens can still start a comment closer.
+            } else {
+                self.matched = u8::from(byte == closing[0]);
+            }
+        }
+    }
 }
 
 /// The synthetic opener for code whose real opener is outside the row.
@@ -34,17 +142,27 @@ pub struct FenceContext {
 }
 
 impl FenceContext {
-    pub(in crate::app::chat_ui) fn mid_line(self) -> bool {
-        self.line != Line::Blank(0)
+    #[cfg(test)]
+    pub(in crate::app::chat_ui) fn after_prefix(prefix: &str) -> Self {
+        let scan = Scan::from_prefix(prefix);
+        Self {
+            fence: scan.display_fence().expect("prefix ends inside a fence"),
+            line: scan.line,
+        }
     }
 
+    #[cfg(test)]
     pub(in crate::app::chat_ui) fn add_opener(self, body: &str) -> String {
+        self.rewrite(body).0
+    }
+
+    pub(in crate::app::chat_ui) fn rewrite(self, body: &str) -> (String, FenceRewrite) {
         let mut fence = self.fence;
         let mut text = String::with_capacity(body.len() + fence.length + 8);
-        if !self.mid_line() {
+        if self.line == Line::Blank(0) {
             fence.write_opener(&mut text);
             text.push_str(body);
-            return text;
+            return (text, FenceRewrite::new(Some(fence), None, body));
         }
 
         // A storage cut can start between two bytes on a line. Classify
@@ -54,12 +172,12 @@ impl FenceContext {
         let mut lengths = [3, 3];
         let mut line = self.line;
         let mut code_end = 0;
-        let mut following = None;
+        let mut close = None;
         for raw in body.split_inclusive('\n') {
             let bytes = raw.strip_suffix('\n').unwrap_or(raw).as_bytes();
             line.push(bytes);
             if line.closes(fence) {
-                following = Some(&body[code_end + raw.len()..]);
+                close = Some((code_end, code_end + raw.len()));
                 break;
             }
             let mut literal = Line::Blank(0);
@@ -75,6 +193,10 @@ impl FenceContext {
             }
             line = Line::Blank(0);
             code_end += raw.len();
+        }
+        if let Some((0, after)) = close {
+            text.push_str(&body[after..]);
+            return (text, FenceRewrite::new(None, close, body));
         }
         let language = &fence.language[..fence.language_len as usize];
         (fence.marker, fence.length) = if lengths[0] <= lengths[1] && !language.contains(&b'`') {
@@ -94,12 +216,39 @@ impl FenceContext {
             text.extend(std::iter::repeat_n(' ', missing_indent as usize));
             text.push_str(&body[..code_end]);
         }
-        if let Some(following) = following {
+        if let Some((_, after)) = close {
             text.extend(std::iter::repeat_n(char::from(fence.marker), fence.length));
             text.push('\n');
-            text.push_str(following);
+            text.push_str(&body[after..]);
         }
-        text
+        (text, FenceRewrite::new(Some(fence), close, body))
+    }
+}
+
+/// The synthetic edits which can invalidate a proven append of raw source.
+#[derive(Clone, Copy)]
+pub(in crate::app::chat_ui) struct FenceRewrite {
+    opener: Option<Fence>,
+    close: Option<(usize, usize)>,
+    bytes: usize,
+}
+
+impl FenceRewrite {
+    fn new(opener: Option<Fence>, close: Option<(usize, usize)>, body: &str) -> Self {
+        Self {
+            opener,
+            close,
+            bytes: body.len(),
+        }
+    }
+
+    pub(in crate::app::chat_ui) fn extends(self, previous: Self) -> bool {
+        self.opener == previous.opener
+            && self.bytes >= previous.bytes
+            && match previous.close {
+                Some(close) => self.close == Some(close),
+                None => self.close.is_none_or(|(start, _)| start >= previous.bytes),
+            }
     }
 }
 
@@ -108,7 +257,11 @@ impl Line {
         matches!(self, Self::Marker { fence, closes: true, .. }
             if fence.marker == open.marker && fence.length >= open.length)
     }
-    fn push(&mut self, mut bytes: &[u8]) {
+    fn push(&mut self, bytes: &[u8]) {
+        self.push_with_html(bytes, false);
+    }
+
+    fn push_with_html(&mut self, mut bytes: &[u8], allow_html: bool) {
         if let Self::Blank(indent) = self {
             let whitespace = bytes
                 .iter()
@@ -121,6 +274,19 @@ impl Line {
             };
             bytes = &bytes[whitespace..];
             let Some(&marker) = bytes.first() else { return };
+            if *indent <= 3 && allow_html && marker == b'<' {
+                let mut start = HtmlStart {
+                    prefix: [0; 9],
+                    len: 0,
+                    block: None,
+                };
+                *self = if start.push(bytes) {
+                    Self::HtmlStart(start)
+                } else {
+                    Self::Text
+                };
+                return;
+            }
             if *indent > 3 || !matches!(marker, b'`' | b'~') {
                 *self = Self::Text;
                 return;
@@ -138,6 +304,12 @@ impl Line {
                 opens: true,
                 info_done: false,
             };
+        }
+        if let Self::HtmlStart(start) = self {
+            if !start.push(bytes) {
+                *self = Self::Text;
+            }
+            return;
         }
         if let Self::Marker {
             fence,
@@ -186,45 +358,66 @@ impl Line {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Scan {
+pub(super) struct Scan {
     block: Block,
     line: Line,
-    proven: bool,
+    html: Option<Html>,
+}
+
+impl Default for Scan {
+    fn default() -> Self {
+        Self {
+            block: Block::Prose,
+            line: Line::Blank(0),
+            html: None,
+        }
+    }
 }
 
 impl Scan {
+    #[cfg(test)]
     pub(super) fn from_prefix(body: &str) -> Self {
-        let mut scan = Self::new(0);
-        for line in body.split_inclusive('\n') {
-            if let Some(line) = line.strip_suffix('\n') {
-                scan.line.push(line.as_bytes());
-                scan.finish_line();
-            } else {
-                scan.line.push(line.as_bytes());
-            }
-        }
+        let mut scan = Self::default();
+        scan.push(body);
         scan
     }
 
-    fn new(at: usize) -> Self {
-        if at == 0 {
-            Self {
-                block: Block::Prose,
-                line: Line::Blank(0),
-                proven: true,
-            }
-        } else {
-            // The first bytes may be the end of an arbitrary line.
-            Self {
-                block: Block::Unknown,
-                line: Line::Text,
-                proven: false,
+    pub(super) fn push(&mut self, body: &str) {
+        for line in body.split_inclusive('\n') {
+            if let Some(line) = line.strip_suffix('\n') {
+                self.push_line(line.as_bytes());
+                self.finish_line();
+            } else {
+                self.push_line(line.as_bytes());
             }
         }
+    }
+
+    fn push_line(&mut self, bytes: &[u8]) {
+        if let Some(html) = &mut self.html {
+            html.push(bytes);
+        }
+        // The renderer escapes HTML. Its Markdown fences still count, even
+        // where we keep the surrounding HTML source together for paging.
+        self.line.push_with_html(
+            bytes,
+            self.html.is_none() && matches!(self.block, Block::Prose),
+        );
     }
 
     fn finish_line(&mut self) {
         let line = std::mem::replace(&mut self.line, Line::Blank(0));
+        if let Some(html) = &mut self.html {
+            if html.closed {
+                self.html = None;
+            } else {
+                html.matched = 0;
+            }
+        }
+        if let Line::HtmlStart(start) = line {
+            self.html = start.finish();
+            return;
+        }
         let Line::Marker { fence, opens, .. } = line else {
             return;
         };
@@ -233,9 +426,13 @@ impl Scan {
         }
         match self.block {
             Block::Code(open) if line.closes(open) => self.block = Block::Prose,
-            Block::Prose | Block::Unknown if opens => self.block = Block::Code(fence),
+            Block::Prose if opens => self.block = Block::Code(fence),
             _ => {}
         }
+    }
+
+    fn protects_html(self) -> bool {
+        self.html.is_some() || matches!(self.line, Line::HtmlStart(_))
     }
 
     fn display_fence(self) -> Option<Fence> {
@@ -254,7 +451,44 @@ struct Part {
     input: Scan,
     end: Scan,
     blank: Option<usize>,
+    trailing_blank: Option<usize>,
     newline: usize,
+    references: bool,
+    first_paragraph: bool,
+}
+
+/// Prefix state and the scans of the parts that were visible when the read
+/// began. The UI can choose row boundaries without scanning that window again.
+#[derive(Clone)]
+pub struct PrefixScan {
+    checkpoint: Scan,
+    parts: Vec<(std::ops::Range<usize>, Part)>,
+}
+
+impl PrefixScan {
+    pub(super) fn new(
+        checkpoint: Scan,
+        mut at: usize,
+        parts: &[Arc<Item>],
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
+        let mut scans = Vec::with_capacity(parts.len());
+        let mut scan = checkpoint;
+        for part in parts {
+            if cancelled() {
+                return None;
+            }
+            let (body, ..) = text(part).expect("a run holds only text");
+            let scanned = Part::scan(body, scan);
+            scans.push((at..at + body.len(), scanned));
+            at += body.len();
+            scan = scanned.end;
+        }
+        Some(Self {
+            checkpoint,
+            parts: scans,
+        })
+    }
 }
 
 fn indented(line: &str) -> Option<&str> {
@@ -286,8 +520,10 @@ fn reference_definition(line: &str, next: &str) -> bool {
         .is_some()
 }
 
-fn paragraph_boundary(tail: &str) -> bool {
-    let line = tail.lines().next().unwrap_or_default();
+fn paragraph_boundary(line: &str) -> bool {
+    if line.trim().is_empty() {
+        return false;
+    }
     let Some(content) = indented(line) else {
         return false;
     };
@@ -309,34 +545,61 @@ impl Part {
     fn scan(body: &str, input: Scan) -> Self {
         let mut end = input;
         let mut blank = None;
+        let mut pending_blank = None;
         let mut reference = false;
+        let mut references = false;
+        let mut first_paragraph = None;
         let mut newline = 0;
         for at in memchr::memchr_iter(b'\n', body.as_bytes()) {
             let begins = matches!(end.line, Line::Blank(0));
             let line = &body[newline..at];
-            end.line.push(line.as_bytes());
-            if !matches!(end.block, Block::Code(_)) {
+            end.push_line(line.as_bytes());
+            if matches!(end.block, Block::Prose) {
+                references |= memchr::memmem::find(line.as_bytes(), b"]:").is_some();
                 if begins && reference_definition(line, &body[at + 1..]) {
                     reference = true;
                     blank = None;
+                    pending_blank = None;
                 }
-                if !reference && matches!(end.line, Line::Blank(_)) {
-                    blank = Some(at + 1);
+                if !reference && !end.protects_html() {
+                    if matches!(end.line, Line::Blank(_)) {
+                        pending_blank = Some(at + 1);
+                    } else if let Some(candidate) = pending_blank.take()
+                        && paragraph_boundary(line)
+                    {
+                        blank = Some(candidate);
+                    }
                 }
+            }
+            if first_paragraph.is_none() && !matches!(end.line, Line::Blank(_)) {
+                first_paragraph = Some(paragraph_boundary(line));
             }
             end.finish_line();
             newline = at + 1;
         }
-        end.line.push(
-            body.as_bytes()
-                .get(newline..)
-                .expect("line ends inside part"),
-        );
+        let remainder = &body[newline..];
+        references |= matches!(end.block, Block::Prose)
+            && (memchr::memmem::find(remainder.as_bytes(), b"]:").is_some()
+                || remainder.ends_with(']'));
+        if let Some(candidate) = pending_blank
+            && !remainder.trim().is_empty()
+        {
+            pending_blank = None;
+            // A storage part can end in the number of a list marker.
+            if paragraph_boundary(remainder) && !remainder.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                blank = Some(candidate);
+            }
+        }
+        end.push_line(remainder.as_bytes());
         Self {
             input,
             end,
-            blank: blank.filter(|&at| paragraph_boundary(&body[at..])),
+            blank,
+            trailing_blank: pending_blank,
             newline,
+            references,
+            first_paragraph: first_paragraph.unwrap_or(false),
         }
     }
 }
@@ -376,11 +639,23 @@ pub(super) struct Row {
     pub(super) item: Arc<Item>,
     pub(super) fence: Option<FenceContext>,
     pub(super) seam: Option<Seam>,
+    pub(super) references: bool,
 }
 
 impl Page {
     pub(super) fn knows(&self, source: Option<&Key>, at: usize) -> bool {
         source.is_some_and(|key| self.checkpoints.contains_key(&(key.clone(), at)))
+    }
+
+    pub(super) fn install_prefix(&mut self, key: &Key, at: usize, scanned: PrefixScan) {
+        self.checkpoints
+            .insert((key.clone(), at), scanned.checkpoint);
+        self.scans.extend(
+            scanned
+                .parts
+                .into_iter()
+                .map(|(range, part)| (Bytes::Source(key.clone(), range), part)),
+        );
     }
 
     pub(super) fn rows(
@@ -389,31 +664,55 @@ impl Page {
         parts: &[Arc<Item>],
         source: Option<&Key>,
         mut at: usize,
-        initial: Option<Scan>,
     ) -> Vec<Row> {
         let mut rows = Vec::with_capacity(parts.len());
-        let mut scan = source
+        let initial = source
             .and_then(|key| previous.checkpoints.get(&(key.clone(), at)).copied())
-            .or(initial)
-            .unwrap_or_else(|| Scan::new(at));
-        let mut first = 0;
-        let mut skip = 0;
-        let mut bytes = 0;
+            .or_else(|| (at == 0).then(Scan::default));
+        let Some(mut scan) = initial else {
+            // A closing delimiter might be the first fence in a cold window.
+            // Keep the resident bytes together until a read establishes context.
+            let stop = text(parts.last().expect("a run holds parts"))
+                .unwrap()
+                .0
+                .len();
+            let end = at
+                + parts
+                    .iter()
+                    .map(|part| text(part).unwrap().0.len())
+                    .sum::<usize>();
+            return vec![Row {
+                last: parts.len() - 1,
+                item: self.row(
+                    previous,
+                    Fragment {
+                        inputs: parts,
+                        skip: 0,
+                        stop,
+                        fence: None,
+                        source: source.map(|key| (key, at..end)),
+                        tail: true,
+                    },
+                ),
+                fence: None,
+                seam: None,
+                references: false,
+            }];
+        };
         let mut fence = scan.display_fence().map(|fence| FenceContext {
             fence,
             line: scan.line,
         });
-        let mut seam = None;
-        for (index, part) in parts.iter().enumerate() {
+        let mut offset = at;
+        let mut scans = Vec::with_capacity(parts.len());
+        for part in parts {
             let (body, ..) = text(part).expect("a run holds only text");
-            if scan.proven
-                && let Some(key) = source
-            {
-                self.checkpoints.insert((key.clone(), at), scan);
+            if let Some(key) = source {
+                self.checkpoints.insert((key.clone(), offset), scan);
             }
             let part_key = source.map_or_else(
                 || Bytes::Items(vec![Arc::as_ptr(part) as usize], 0, body.len()),
-                |key| Bytes::Source(key.clone(), at..at + body.len()),
+                |key| Bytes::Source(key.clone(), offset..offset + body.len()),
             );
             let scanned = previous
                 .scans
@@ -422,6 +721,22 @@ impl Page {
                 .unwrap_or_else(|| Part::scan(body, scan));
             self.scans.insert(part_key, scanned);
             scan = scanned.end;
+            offset += body.len();
+            scans.push(scanned);
+        }
+        if let Some(key) = source {
+            self.checkpoints.insert((key.clone(), offset), scan);
+        }
+
+        let mut first = 0;
+        let mut skip = 0;
+        let mut bytes = 0;
+        let mut seam = None;
+        let mut references = false;
+        for (index, (part, scanned)) in parts.iter().zip(&scans).enumerate() {
+            let (body, ..) = text(part).expect("a run holds only text");
+            references |= scanned.references;
+            let scan = scanned.end;
             at += body.len();
             bytes += body.len();
 
@@ -442,13 +757,20 @@ impl Page {
                     item: row,
                     fence,
                     seam,
+                    references,
                 });
                 break;
             };
-            let next_bytes = text(next).expect("a run holds only text").0.len();
-            let (stop, following_fence, next_seam) = if let Some(stop) = scanned.blank {
+            let (next, ..) = text(next).expect("a run holds only text");
+            let trailing = scanned
+                .trailing_blank
+                .filter(|_| scanned.newline == body.len());
+            let keep_trailing = trailing.is_some() && !scans[index + 1].first_paragraph;
+            let trailing = trailing.filter(|_| !keep_trailing);
+            let (stop, following_fence, next_seam) = if let Some(stop) = trailing.or(scanned.blank)
+            {
                 (stop, None, Seam::Paragraph)
-            } else if bytes + next_bytes > ROW_BYTES {
+            } else if bytes + next.len() > ROW_BYTES && !scan.protects_html() && !keep_trailing {
                 // A physical line boundary also keeps a split code line
                 // from being interpreted as a delimiter in the next row.
                 let stop = if scanned.newline > 0 {
@@ -485,6 +807,7 @@ impl Page {
                 item: row,
                 fence,
                 seam,
+                references,
             });
             (first, skip) = if stop == body.len() {
                 (index + 1, 0)
@@ -494,6 +817,7 @@ impl Page {
             bytes = body.len() - stop;
             fence = following_fence;
             seam = Some(next_seam);
+            references = bytes != 0 && scanned.references;
         }
         rows
     }
@@ -544,7 +868,11 @@ impl Page {
                         .is_some_and(|(_, thought, slot)| (thought, slot) == (thinking, phase))
             })
             .unwrap_or_else(|| {
-                let mut joined = String::new();
+                let capacity = match &slice.bytes {
+                    Bytes::Source(_, range) => range.len(),
+                    Bytes::Items(..) => 0,
+                };
+                let mut joined = String::with_capacity(capacity);
                 for (offset, part) in inputs.iter().enumerate() {
                     let (body, ..) = text(part).expect("a run holds only text");
                     let start = if offset == 0 { skip } else { 0 };
@@ -576,9 +904,87 @@ impl Page {
 mod tests {
     use super::*;
 
+    fn rows(parts: &[&str]) -> Vec<String> {
+        let items = parts
+            .iter()
+            .enumerate()
+            .map(|(index, body)| {
+                Arc::new(Item {
+                    id: index.to_string(),
+                    role: chat::Role::Assistant,
+                    at: None,
+                    started_at: None,
+                    content: ItemContent::Text {
+                        text: (*body).to_owned(),
+                        thinking: false,
+                        phase: chat::Phase::Final,
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        Page::default()
+            .rows(&mut Page::default(), &items, None, 0)
+            .iter()
+            .map(|row| text(&row.item).unwrap().0.to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_later_unsuitable_blank_keeps_the_earlier_cut_before_a_table() {
+        let table = "| Check | Result |\n|---|---|\n| First | Passed |\n";
+        let first = format!("Introduction.\n\n{table}\n- One\n");
+        let rendered = rows(&[&first, "  continued\n"]);
+        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered[0], "Introduction.\n\n");
+        let parsed = super::super::markdown::Content::parse(&rendered[1]);
+        assert!(matches!(
+            parsed.items().first(),
+            Some(super::super::markdown::Item::Table { .. })
+        ));
+    }
+
+    #[test]
+    fn a_trailing_blank_waits_for_the_following_part() {
+        let first = "- List item\n\n";
+        let nested = "    Continuation of the item.\n";
+        assert_eq!(rows(&[first, nested]), [format!("{first}{nested}")]);
+        assert_eq!(
+            rows(&[first, "New paragraph.\n"]),
+            [first, "New paragraph.\n"]
+        );
+        assert_eq!(rows(&[first, "1"]), [format!("{first}1")]);
+        assert_eq!(
+            rows(&["- List item\n\n1", ". Numbered item.\n"]),
+            ["- List item\n\n1. Numbered item.\n"]
+        );
+    }
+
+    #[test]
+    fn blank_lines_do_not_split_multiline_html() {
+        for (opener, rest, closer) in [
+            ("<!", "-- comment\n", "--->"),
+            ("<PRE", ">\n", "</pre>"),
+            ("<scr", "ipt type=\"text/javascript\">\n", "</script>"),
+        ] {
+            let body = format!(
+                "{rest}\n```\n\n{}```\n\n",
+                "content\n".repeat(ROW_BYTES / 8)
+            );
+            let following = format!("{closer}\n\nPlain prose.\n");
+            let rendered = rows(&[opener, &body, &following, "Last line.\n"]);
+            assert_eq!(
+                rendered,
+                [
+                    format!("{opener}{body}{closer}\n\n"),
+                    "Plain prose.\nLast line.\n".into(),
+                ]
+            );
+        }
+    }
+
     #[test]
     fn a_split_delimiter_requires_the_same_marker_and_enough_characters() {
-        let start = Part::scan("Paragraph.\r\n\r\n   ``", Scan::new(0));
+        let start = Part::scan("Paragraph.\r\n\r\n   ``", Scan::default());
         assert!(matches!(
             start.end.line,
             Line::Marker {
@@ -602,28 +1008,28 @@ mod tests {
     #[test]
     fn ordinary_angle_brackets_and_log_labels_leave_paragraph_cuts_available() {
         let text = "[INFO]: this is a log label\nWith Arc<str>.\n\nCheck a < b.";
-        assert!(Part::scan(text, Scan::new(0)).blank.is_some());
+        assert!(Part::scan(text, Scan::default()).blank.is_some());
         assert!(
-            Part::scan("Prefix\n\n<https://example.test>", Scan::new(0))
+            Part::scan("Prefix\n\n<https://example.test>", Scan::default())
                 .blank
                 .is_some()
         );
         assert!(
-            Part::scan("Prefix\n\n<script>\n", Scan::new(0))
+            Part::scan("Prefix\n\n<script>\n", Scan::default())
                 .blank
                 .is_none()
         );
         assert!(
-            Part::scan("[label]: /test\n\nUse [label].", Scan::new(0))
+            Part::scan("[label]: /test\n\nUse [label].", Scan::default())
                 .blank
                 .is_none()
         );
     }
 
     #[test]
-    fn a_bare_fence_after_a_paragraph_opens_in_a_cold_window() {
+    fn a_bare_fence_after_a_paragraph_opens_in_prose() {
         let body = "ordinary prose\n\n```\ncode\n```\n\nMore prose.\n";
-        let part = Part::scan(body, Scan::new(TRANSCRIPT_PART_BYTES));
+        let part = Part::scan(body, Scan::default());
         assert!(part.end.display_fence().is_none());
         assert!(part.blank.is_some());
     }
@@ -631,7 +1037,7 @@ mod tests {
     #[test]
     fn a_reference_destination_on_the_next_line_keeps_the_definition_with_its_use() {
         let body = "[label]:\n  /test\n\nUse [label].";
-        assert!(Part::scan(body, Scan::new(0)).blank.is_none());
+        assert!(Part::scan(body, Scan::default()).blank.is_none());
     }
 
     #[test]
@@ -652,15 +1058,11 @@ mod tests {
 
     #[test]
     fn an_actual_closing_fence_can_start_before_the_storage_cut() {
-        let scan = Scan::from_prefix("```rust\ncode\n``");
-        let context = FenceContext {
-            fence: scan.display_fence().unwrap(),
-            line: scan.line,
-        };
+        let context = FenceContext::after_prefix("```rust\ncode\n``");
         let parsed = super::super::markdown::Content::parse(&context.add_opener("`\n\nAfter.\n"));
-        assert!(parsed.items().iter().any(
-            |item| matches!(item, super::super::markdown::Item::Paragraph(text)
-            if text.plain().contains("After."))
+        assert!(matches!(
+            parsed.items(),
+            [super::super::markdown::Item::Paragraph(text)] if text.plain().as_ref() == "After."
         ));
     }
 }

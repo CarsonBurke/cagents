@@ -2,6 +2,7 @@
 use window_clipboard::mime::{AllowedMimeTypes, AsMimeTypes};
 
 use crate::core::clipboard::Kind;
+pub use crate::core::clipboard::{ReadError, ReadResult};
 use crate::futures::futures::channel::oneshot;
 use crate::task::{self, Task};
 
@@ -14,7 +15,7 @@ pub enum Action {
         /// The clipboard target.
         target: Kind,
         /// The channel to send the read contents.
-        channel: oneshot::Sender<Option<String>>,
+        channel: oneshot::Sender<ReadResult<String>>,
     },
 
     /// Write the given contents to the clipboard.
@@ -32,8 +33,7 @@ pub enum Action {
     /// Read the clipboard and produce `T` with the result.
     ReadData(
         Vec<String>,
-        oneshot::Sender<Option<(Vec<u8>, String)>>,
-        // Box<dyn Fn(Option<(Vec<u8>, String)>) -> T + Send + 'static>,
+        oneshot::Sender<ReadResult<(Vec<u8>, String)>>,
         Kind,
     ),
 }
@@ -62,21 +62,22 @@ impl std::fmt::Debug for Action {
 
 /// Read the current contents of the clipboard.
 pub fn read() -> Task<Option<String>> {
-    task::oneshot(|channel| {
-        crate::Action::Clipboard(Action::Read {
-            target: Kind::Standard,
-            channel,
-        })
-    })
+    read_result().map(Result::unwrap_or_default)
+}
+
+/// Read clipboard text and distinguish transfer failure from missing text.
+pub fn read_result() -> Task<ReadResult<String>> {
+    read_text(Kind::Standard)
 }
 
 /// Read the current contents of the primary clipboard.
 pub fn read_primary() -> Task<Option<String>> {
+    read_text(Kind::Primary).map(Result::unwrap_or_default)
+}
+
+fn read_text(target: Kind) -> Task<ReadResult<String>> {
     task::oneshot(|channel| {
-        crate::Action::Clipboard(Action::Read {
-            target: Kind::Primary,
-            channel,
-        })
+        crate::Action::Clipboard(Action::Read { target, channel })
     })
 }
 
@@ -97,14 +98,25 @@ pub fn write_primary<Message>(contents: String) -> Task<Message> {
 }
 /// Read the current contents of the clipboard.
 pub fn read_data<T: AllowedMimeTypes>() -> Task<Option<T>> {
+    read_data_result().map(Result::unwrap_or_default)
+}
+
+/// Read typed clipboard data and distinguish transfer failure from missing data.
+pub fn read_data_result<T: AllowedMimeTypes>() -> Task<ReadResult<T>> {
+    read_typed(Kind::Standard)
+}
+
+fn read_typed<T: AllowedMimeTypes>(kind: Kind) -> Task<ReadResult<T>> {
     task::oneshot(|tx| {
         crate::Action::Clipboard(Action::ReadData(
             T::allowed().into(),
             tx,
-            Kind::Standard,
+            kind,
         ))
     })
-    .map(|d| d.and_then(|d| T::try_from(d).ok()))
+    .map(|result| {
+        result.map(|data| data.and_then(|data| T::try_from(data).ok()))
+    })
 }
 
 /// Write the given contents to the clipboard.
@@ -119,15 +131,7 @@ pub fn write_data<Message>(
 
 /// Read from the primary clipboard
 pub fn read_primary_data<T: AllowedMimeTypes>() -> Task<Option<T>> {
-    task::oneshot(|tx| {
-        crate::Action::Clipboard(Action::ReadData(
-            T::allowed().into(),
-            tx,
-            // Box::new(move |d| f(d.and_then(|d| T::try_from(d).ok()))),
-            Kind::Primary,
-        ))
-    })
-    .map(|d| d.and_then(|d| T::try_from(d).ok()))
+    read_typed(Kind::Primary).map(Result::unwrap_or_default)
 }
 
 /// Write the given contents to the clipboard.

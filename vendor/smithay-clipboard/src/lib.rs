@@ -10,8 +10,10 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 use std::borrow::Cow;
 use std::ffi::c_void;
-use std::io::Result;
-use std::sync::mpsc::{self, Receiver};
+use std::io::{Error, ErrorKind, Result};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
 
 use sctk::reexports::calloop::channel::{self, Sender};
 use sctk::reexports::client::backend::Backend;
@@ -21,11 +23,13 @@ use sctk::reexports::client::Connection;
 #[cfg(feature = "dnd")]
 pub mod dnd;
 pub mod mime;
+mod read;
 mod state;
 pub mod text;
 mod worker;
 
 use mime::{AllowedMimeTypes, AsMimeTypes, MimeType};
+use read::{ReadReply, READ_TIMEOUT};
 use state::Target;
 use text::Text;
 
@@ -34,7 +38,7 @@ pub type SimpleClipboard = Clipboard<WlSurface>;
 /// Access to a Wayland clipboard.
 pub struct Clipboard<T> {
     request_sender: Sender<worker::Command<T>>,
-    request_receiver: Receiver<Result<(Vec<u8>, MimeType)>>,
+    pending_reads: Arc<AtomicUsize>,
     clipboard_thread: Option<std::thread::JoinHandle<()>>,
     connection: Connection,
 }
@@ -53,14 +57,10 @@ impl<T: 'static + Send + Clone> Clipboard<T> {
 
         // Create channel to send data to clipboard thread.
         let (request_sender, rx_chan) = channel::channel();
-        // Create channel to get data from the clipboard thread.
-        let (clipboard_reply_sender, request_receiver) = mpsc::channel();
-
         let name = String::from("smithay-clipboard");
-        let clipboard_thread =
-            worker::spawn(name, connection.clone(), rx_chan, clipboard_reply_sender);
+        let clipboard_thread = worker::spawn(name, connection.clone(), rx_chan);
 
-        Self { request_receiver, request_sender, clipboard_thread, connection }
+        Self { request_sender, pending_reads: Arc::default(), clipboard_thread, connection }
     }
 
     /// Load custom clipboard data.
@@ -126,6 +126,22 @@ impl<T: 'static + Send + Clone> Clipboard<T> {
         })
     }
 
+    /// Request data for the first matching MIME type without waiting for the
+    /// selection owner.
+    ///
+    /// Set `primary` to read the primary selection instead of the clipboard.
+    /// `reply` runs once, usually on the clipboard worker, and should
+    /// return promptly.
+    pub fn load_mime_async(
+        &self,
+        primary: bool,
+        allowed: impl Into<Cow<'static, [MimeType]>>,
+        reply: impl FnOnce(Result<(Vec<u8>, MimeType)>) + Send + 'static,
+    ) {
+        let target = if primary { Target::Primary } else { Target::Clipboard };
+        self.request_load(target, allowed.into(), reply);
+    }
+
     /// Store custom data to a clipboard.
     ///
     /// Stores data of the provided type to a clipboard on a last observed seat.
@@ -160,21 +176,38 @@ impl<T: 'static + Send + Clone> Clipboard<T> {
         target: Target,
         allowed: impl Into<Cow<'static, [MimeType]>>,
     ) -> Result<D> {
-        let _ = self.request_sender.send(worker::Command::Load(allowed.into(), target));
+        let (sender, receiver) = mpsc::channel();
+        let deadline = self.request_load(target, allowed.into(), move |result| {
+            let _ = sender.send(result);
+        });
+        let data = receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|err| match err {
+                mpsc::RecvTimeoutError::Timeout => read::timed_out(),
+                mpsc::RecvTimeoutError::Disconnected => read::worker_stopped(),
+            })??;
+        D::try_from(data)
+            .map_err(|_| Error::new(ErrorKind::Other, "Failed to load data of the requested type."))
+    }
 
-        match self.request_receiver.recv() {
-            Ok(res) => res.and_then(|(data, mime)| {
-                D::try_from((data, mime)).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "Failed to load data of the requested type.",
-                    )
-                })
-            }),
-            // The clipboard thread is dead, however we shouldn't crash downstream,
-            // so propogating an error.
-            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::Other, "clipboard is dead.")),
+    fn request_load(
+        &self,
+        target: Target,
+        allowed: Cow<'static, [MimeType]>,
+        reply: impl FnOnce(Result<(Vec<u8>, MimeType)>) + Send + 'static,
+    ) -> Instant {
+        let deadline = Instant::now() + READ_TIMEOUT;
+        if let Some(reply) = ReadReply::new(&self.pending_reads, reply) {
+            // The command owns the reply. Rejection or worker shutdown drops it and reports
+            // the failure to the caller.
+            let _ = self.request_sender.send(worker::Command::Load {
+                allowed,
+                target,
+                deadline,
+                reply,
+            });
         }
+        deadline
     }
 
     fn store_inner<D: AsMimeTypes + Send + 'static>(&self, data: D, target: Target) {

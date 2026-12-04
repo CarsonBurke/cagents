@@ -1153,7 +1153,7 @@ impl CardSession {
             frame_ready: frame_ready.clone(),
             restore_scroll_ready: restore_scroll_ready.clone(),
             pending_file_pickers: pending_file_pickers.clone(),
-            request_ids: request_ids.clone(),
+            request_ids,
             ime_control: RefCell::new(None),
             navigation: navigation.clone(),
             faulted: faulted.clone(),
@@ -1162,7 +1162,6 @@ impl CardSession {
         let clipboard = Rc::new(BrowserClipboardDelegate {
             events,
             pending: pending_clipboard.clone(),
-            request_ids,
             faulted: faulted.clone(),
         });
         // A per-webview rendering context earns this card its own painter -
@@ -1554,7 +1553,6 @@ impl servo::WebViewDelegate for BrowserDelegate {
 struct BrowserClipboardDelegate {
     events: Arc<EventBus>,
     pending: Rc<RefCell<HashMap<DelegateRequestId, servo::StringRequest>>>,
-    request_ids: Rc<Cell<u64>>,
     faulted: Rc<Cell<bool>>,
 }
 
@@ -1578,8 +1576,7 @@ impl servo::ClipboardDelegate for BrowserClipboardDelegate {
 
     fn get_text(&self, _webview: servo::WebView, request: servo::StringRequest) {
         self.guard(|| {
-            let id = DelegateRequestId(self.request_ids.get());
-            self.request_ids.set(id.0.wrapping_add(1));
+            let id = DelegateRequestId::clipboard();
             self.pending.borrow_mut().insert(id, request);
             if !self
                 .events

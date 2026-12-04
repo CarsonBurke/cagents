@@ -63,6 +63,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::Authenticate { .. }
         | R::BuildInfo
         | R::StartupState
+        | R::DaemonStatus
         | R::ProviderStatus
         | R::List
         | R::ListPage { .. }
@@ -329,6 +330,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::AccountDefault { .. }
         | O::ReadImage { .. }
         | O::ReadImageAsset { .. }
+        | O::ImageAssetSizes(_)
         | O::StageImagePart(_)
         | O::AccountReset { .. }
         // The proof checks StartupState and reports that it cannot establish
@@ -382,6 +384,7 @@ pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), Pr
                 | ClientRequest::Authenticate { .. }
                 | ClientRequest::BuildInfo
                 | ClientRequest::StartupState
+                | ClientRequest::DaemonStatus
                 | ClientRequest::List
                 | ClientRequest::ListPage { .. }
                 | ClientRequest::ReadTerminalLineage { .. }

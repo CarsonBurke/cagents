@@ -690,6 +690,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 detached_turn_content: None,
                 execution_without_usage: None,
                 notification_preview: None,
+                released_reservation: None,
                 compaction: None,
                 history_append: None,
                 writes: vec![serde_json::json!({"final":true})],
@@ -712,6 +713,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 detached_turn_content: None,
                 execution_without_usage: None,
                 notification_preview: None,
+                released_reservation: None,
                 compaction: None,
                 history_append: None,
                 writes: Vec::new(),
@@ -3629,6 +3631,7 @@ impl Adapter for Echo {
             detached_turn_content: None,
             execution_without_usage: None,
             notification_preview: None,
+            released_reservation: None,
             compaction: None,
             history_append: None,
             writes: vec![json!({"text": "hello"})],
@@ -3644,6 +3647,7 @@ impl Adapter for Echo {
             detached_turn_content: None,
             execution_without_usage: None,
             notification_preview: None,
+            released_reservation: None,
             compaction: None,
             history_append: None,
             writes: vec![json!({"text": " world"})],
@@ -3656,6 +3660,7 @@ impl Adapter for Echo {
             detached_turn_content: None,
             execution_without_usage: None,
             notification_preview: None,
+            released_reservation: None,
             compaction: None,
             history_append: None,
             writes: Vec::new(),
@@ -4422,6 +4427,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 notification_preview: None,
+                released_reservation: None,
                 compaction: None,
                 history_append: None,
                 writes: vec![json!({})],
@@ -4437,6 +4443,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 notification_preview: None,
+                released_reservation: None,
                 compaction: None,
                 history_append: None,
                 writes: Vec::new(),
@@ -4596,6 +4603,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 notification_preview: None,
+                released_reservation: None,
                 compaction: None,
                 history_append: None,
                 writes: vec![json!({}), json!({})],
@@ -4616,6 +4624,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 notification_preview: None,
+                released_reservation: None,
                 compaction: None,
                 history_append: None,
                 writes: Vec::new(),
@@ -4729,6 +4738,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 notification_preview: None,
+                released_reservation: None,
                 compaction: None,
                 history_append: None,
                 writes: vec![json!({})],
@@ -4745,6 +4755,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 notification_preview: None,
+                released_reservation: None,
                 compaction: None,
                 history_append: None,
                 writes: Vec::new(),
@@ -4914,6 +4925,7 @@ impl Adapter for WebSocketFixture {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 notification_preview: None,
+                released_reservation: None,
                 compaction: None,
                 history_append: None,
                 writes: vec![json!({"interrupt": true})],
@@ -6736,6 +6748,96 @@ fn json_line_batches_preserve_order_across_blank_lines_and_the_poll_budget() {
 }
 
 #[test]
+fn json_line_outcome_expires_only_after_buffered_frames_are_drained() {
+    use crate::notifications::Kind;
+
+    struct StopFixture(Option<Instant>);
+    impl StopFixture {
+        fn finish(&mut self, outcome: Kind) -> Option<Step> {
+            self.0.take()?;
+            Some(Step {
+                events: vec![Event::TurnFinished { key: None, outcome }],
+                ..Step::default()
+            })
+        }
+    }
+    impl Adapter for StopFixture {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true), Event::TurnStarted],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("fixture accepts only provider frames".into())
+        }
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            match frame.as_str() {
+                // The deadline is already due when the actor reaches the
+                // end of the first parse pass. No wall-clock wait is needed.
+                Some("settled") => self.0 = Some(Instant::now()),
+                Some("ack") => return Ok(self.finish(Kind::Cancelled).unwrap_or_default()),
+                _ => {}
+            }
+            Ok(Step::default())
+        }
+        fn outcome_deadline(&self) -> Option<Instant> {
+            self.0
+        }
+        fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
+            self.0.filter(|deadline| *deadline <= now)?;
+            self.finish(Kind::Failed)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    for (last_frame, expected) in [("\"ack\"", Kind::Cancelled), ("{}", Kind::Failed)] {
+        let output = format!(
+            "\"settled\"\n{}{last_frame}\n",
+            "{}\n".repeat(FRAMES_PER_POLL - 1)
+        );
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            // Put the entire batch in the pipe in a single small write.
+            program: "/usr/bin/python3".into(),
+            arguments: vec![
+                "-c".into(),
+                "import os, sys; os.write(1, sys.argv[1].encode())".into(),
+                output,
+            ],
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+        };
+        let mut adapter = StopFixture(None);
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let (send, receive) = crossbeam_channel::unbounded();
+        let handle = LocalHandle::start(
+            spec,
+            Box::new(adapter),
+            initial,
+            store,
+            None,
+            move |update| {
+                if let Update::AttentionContext { evidence, .. } = update {
+                    let _ = send.send(evidence.kind);
+                }
+            },
+        )
+        .unwrap();
+        let snapshot = until(&handle, |snapshot| snapshot.exited);
+        handle.close().unwrap();
+        assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+        assert_eq!(receive.try_iter().collect::<Vec<_>>(), vec![expected]);
+    }
+}
+
+#[test]
 fn json_line_noise_resets_its_failure_streak_after_each_valid_frame() {
     let mut output = String::new();
     for text in ["hello", " world"] {
@@ -7265,6 +7367,216 @@ fn direct_provider_non_reaping_observation_preserves_exit_status() {
             "non-reaping observation must match the real Child exit status for {script}"
         );
     }
+}
+
+#[test]
+fn an_active_runs_stop_keeps_its_identity_at_adapter_dispatch() {
+    use crate::agent_execution::ProviderEvent;
+    use crate::model::RunId;
+
+    struct ManagedStop(crossbeam_channel::Sender<RunId>);
+
+    impl Adapter for ManagedStop {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("This fixture requires the run's identity".into())
+        }
+
+        fn command_for_run(&mut self, run: RunId, _: Command) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Execution {
+                    run,
+                    event: ProviderEvent::Started {
+                        key: "managed-stop-fixture".into(),
+                    },
+                }],
+                ..Step::default()
+            })
+        }
+
+        fn interrupt_run(&mut self, run: RunId) -> Result<Step, String> {
+            self.0.send(run).map_err(|error| error.to_string())?;
+            Ok(Step {
+                events: vec![
+                    Event::Status {
+                        busy: false,
+                        detail: "Stopped".into(),
+                    },
+                    Event::Execution {
+                        run,
+                        event: ProviderEvent::Settled,
+                    },
+                    Event::Execution {
+                        run,
+                        event: ProviderEvent::Finished {
+                            outcome: crate::notifications::Kind::Cancelled,
+                        },
+                    },
+                ],
+                ..Step::default()
+            })
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Err("This fixture sends no provider frames".into())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    });
+    let (stopped, received) = crossbeam_channel::bounded(1);
+    let mut adapter = ManagedStop(stopped);
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    let run = RunId::new();
+    handle
+        .command_for_run(
+            run,
+            Command::Prompt {
+                text: "Managed stop".into(),
+                attachments: Vec::new(),
+                mode: crate::chat::PromptMode::Send,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        handle
+            .interrupt_owned(Some(RunId::new()), false)
+            .unwrap_err(),
+        RUN_NO_LONGER_ACTIVE
+    );
+    handle.interrupt_owned(Some(run), false).unwrap();
+    assert_eq!(received.try_recv().unwrap(), run);
+    handle.close().unwrap();
+}
+
+#[test]
+fn a_conversation_reset_preserves_the_interrupted_runs_usage() {
+    use crate::agent_execution::{State, Update as ExecutionUpdate};
+    use crate::chat::Usage;
+    use crate::chat::activity::RunActivity;
+    use crate::model::RunId;
+
+    struct Switching(Option<RunId>);
+
+    impl Adapter for Switching {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command_for_run(&mut self, run: RunId, _: Command) -> Result<Step, String> {
+            self.0 = Some(run);
+            Ok(Step {
+                events: vec![
+                    RunActivity::Started { key: "old".into() }.event(run),
+                    Event::Usage(Usage {
+                        output_tokens: 7,
+                        ..Default::default()
+                    }),
+                ],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            if !matches!(command, Command::Refresh) {
+                return Err("This fixture expects a refresh".into());
+            }
+            let run = self.0.take().ok_or("The fixture has no active run")?;
+            Ok(Step {
+                events: vec![
+                    RunActivity::Interrupted.event(run),
+                    Event::Reset {
+                        reason: "Conversation changed".into(),
+                    },
+                    Event::Session {
+                        id: "new".into(),
+                        title: None,
+                    },
+                    Event::Ready(true),
+                    Event::Usage(Usage {
+                        output_tokens: 13,
+                        ..Default::default()
+                    }),
+                ],
+                ..Step::default()
+            })
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Err("This fixture sends no provider frames".into())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    });
+    let (send, receive) = crossbeam_channel::bounded(1);
+    let mut adapter = Switching(None);
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(
+        spec,
+        Box::new(adapter),
+        initial,
+        store,
+        None,
+        move |update| {
+            if let Update::Execution {
+                run,
+                update: ExecutionUpdate::Finished { state, result },
+            } = update
+            {
+                send.try_send((run, state, result.usage.output_tokens))
+                    .unwrap();
+            }
+        },
+    )
+    .unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    let run = RunId::new();
+    handle
+        .command_for_run(
+            run,
+            Command::Prompt {
+                text: "Old prompt".into(),
+                attachments: Vec::new(),
+                mode: crate::chat::PromptMode::Send,
+            },
+        )
+        .unwrap();
+    handle.command(Command::Refresh).unwrap();
+    assert_eq!(
+        receive.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (run, State::Interrupted, 7)
+    );
+    let snapshot = handle.snapshot(None).unwrap();
+    assert!(snapshot.ready);
+    assert_eq!(snapshot.session_id.as_deref(), Some("new"));
+    assert_eq!(snapshot.usage.output_tokens, 13);
+    handle.close().unwrap();
 }
 
 #[test]

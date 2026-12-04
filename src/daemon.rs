@@ -85,6 +85,8 @@ const POLL_FOREVER: c_int = -1;
 
 #[cfg(feature = "host")]
 static TERMINATION_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "host")]
+static TERMINATION_EDGE: AtomicBool = AtomicBool::new(false);
 
 /// The daemon's wakeup pipe. It is created once and never dropped, because the
 /// signal handler writes to its sending descriptor: that descriptor must never
@@ -169,33 +171,39 @@ pub fn wait_for_activity_until(
     deadline: Option<Instant>,
     holders: &[Arc<PinnedProcess>],
 ) -> io::Result<()> {
-    wait_for_activity_until_with(listener, wakeup()?, deadline, holders)
+    wait_for_activity_until_with(Some(listener), wakeup()?, deadline, holders)
+}
+
+/// Wait for progress while a failed listener is between recovery attempts.
+#[cfg(feature = "host")]
+pub fn wait_for_wake_until(deadline: Instant, holders: &[Arc<PinnedProcess>]) -> io::Result<()> {
+    wait_for_activity_until_with(None, wakeup()?, Some(deadline), holders)
 }
 
 #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
 pub fn wait_for_activity_with(listener: &UnixListener, wakeup: &Wakeup) -> io::Result<()> {
-    wait_for_activity_until_with(listener, wakeup, None, &[])
+    wait_for_activity_until_with(Some(listener), wakeup, None, &[])
 }
 
 #[cfg(feature = "host")]
 fn wait_for_activity_until_with(
-    listener: &UnixListener,
+    listener: Option<&UnixListener>,
     wakeup: &Wakeup,
     deadline: Option<Instant>,
     holders: &[Arc<PinnedProcess>],
 ) -> io::Result<()> {
-    let mut fds = vec![
-        libc::pollfd {
+    let mut fds = vec![libc::pollfd {
+        fd: wakeup.reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    if let Some(listener) = listener {
+        fds.push(libc::pollfd {
             fd: listener.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
-        },
-        libc::pollfd {
-            fd: wakeup.reader.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
+        });
+    }
     fds.extend(holders.iter().map(|holder| libc::pollfd {
         fd: holder.exit_readiness().as_raw_fd(),
         events: libc::POLLIN,
@@ -219,7 +227,7 @@ fn wait_for_activity_until_with(
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
-    } else if fds[1].revents != 0 {
+    } else if fds[0].revents != 0 {
         wakeup.drain();
     }
     Ok(())
@@ -1453,6 +1461,7 @@ fn kernel_boot_id() -> io::Result<String> {
 #[cfg(feature = "host")]
 extern "C" fn request_termination(_signal: c_int) {
     TERMINATION_REQUESTED.store(true, Ordering::Release);
+    TERMINATION_EDGE.store(true, Ordering::Release);
     let fd = WAKEUP_FD.load(Ordering::Acquire);
     if fd < 0 {
         return;
@@ -1491,6 +1500,12 @@ pub fn install_signal_handlers() -> io::Result<()> {
 #[cfg(feature = "host")]
 pub fn termination_requested() -> bool {
     TERMINATION_REQUESTED.load(Ordering::Acquire)
+}
+
+/// Consume the signal edge without clearing the shutdown latch used by startup.
+#[cfg(feature = "host")]
+pub fn take_termination_edge() -> bool {
+    TERMINATION_EDGE.swap(false, Ordering::AcqRel)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1910,7 +1925,7 @@ mod tests {
             let start = Instant::now();
             let deadline = start + Duration::from_millis(80);
             let result =
-                wait_for_activity_until_with(&listener, &owned_channel, Some(deadline), &[]);
+                wait_for_activity_until_with(Some(&listener), &owned_channel, Some(deadline), &[]);
             sent.send((result, start, deadline, Instant::now()))
                 .unwrap();
         });
@@ -1955,7 +1970,8 @@ mod tests {
         let waiter = std::thread::spawn(move || {
             let holders = [original];
             started.send(()).unwrap();
-            let result = wait_for_activity_until_with(&listener, &owned_channel, None, &holders);
+            let result =
+                wait_for_activity_until_with(Some(&listener), &owned_channel, None, &holders);
             sent.send(result).unwrap();
         });
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2014,7 +2030,7 @@ mod tests {
         let waiter = std::thread::spawn(move || {
             started.send(()).unwrap();
             let result = wait_for_activity_until_with(
-                &listener,
+                Some(&listener),
                 &owned_channel,
                 Some(Instant::now() + Duration::from_secs(30)),
                 &[original],

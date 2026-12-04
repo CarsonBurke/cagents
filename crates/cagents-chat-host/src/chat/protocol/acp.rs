@@ -27,7 +27,7 @@
 //! Antigravity's subagents are listed apart from the parent, with the steps
 //! of theirs that reach its session; see [`subagents`].
 use super::{Adapter, MetadataWake, ProcessSpec, QueuedInput, Step};
-use crate::chat::activity::StartedTurn;
+use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Capabilities, Choice, Command, Event, Item, ItemContent, Launch, PlanState, PlanStep,
@@ -413,17 +413,39 @@ struct Turn {
     /// agent answers an earlier one when a later one takes over the turn,
     /// which ends with the reply to the last.
     requests: Vec<u64>,
+    first_request: u64,
+    /// A later steer may be refused. Hold the newest result from a prompt
+    /// that did run until we know what happened to the later requests.
+    latest_result: Option<PromptResult>,
+    /// The newest request that could not run without sign-in or allowance.
+    queue_blocked_at: Option<u64>,
     key: String,
-    start: StartedTurn,
-    /// `session/cancel` has been sent; the reply decides how the turn ended.
-    cancelling: bool,
+    phase: TurnPhase,
     run: Option<crate::model::RunId>,
     /// The turn runs a slash command, such as `/compact`, rather than a
     /// conversation the agent can be told more in.
     command: bool,
-    /// The agent has said all it will until the commands it left running in
-    /// the background finish.
-    on_background: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnPhase {
+    Working,
+    WaitingOnBackground,
+    /// `session/cancel` has been sent; the reply decides how the turn ended.
+    Cancelling,
+}
+
+struct PromptResult {
+    request: u64,
+    outcome: TurnOutcome,
+    /// The provider reported a stop reason, so no earlier prompt still
+    /// owns foreground work once all later requests have answered.
+    has_stop_reason: bool,
+}
+
+struct TurnOutcome {
+    kind: Kind,
+    notice: Option<String>,
 }
 
 /// Why the queue cannot be sent into a turn that answers a correlated run:
@@ -578,6 +600,7 @@ struct Acp {
     /// agent resumes after a tool call continues below it in a new item.
     segment_ids: HashMap<String, u32>,
     next_item: u64,
+    activity: ParentActivity,
     turn: Option<Turn>,
     tracked_compaction: Option<u64>,
     permissions: BTreeMap<String, Permission>,
@@ -629,6 +652,7 @@ impl Acp {
             segment: None,
             segment_ids: HashMap::new(),
             next_item: 0,
+            activity: ParentActivity::default(),
             turn: None,
             tracked_compaction: None,
             permissions: BTreeMap::new(),
@@ -1229,22 +1253,23 @@ impl Acp {
             .map(|policy| policy.mode().to_owned());
         step.events.push(self.capabilities());
         step.events.push(Event::Ready(true));
-        step.events.push(Event::Status {
-            busy: false,
-            detail: "Ready".into(),
-        });
+        step.events.push(self.activity.status("Ready"));
     }
 
     /// Refuses a new turn before the conversation is ready or while one is
     /// still running, before anything is prepared for it.
     fn accepts_turn(&self) -> Result<(), String> {
+        self.check_turn_admission(self.activity.is_busy())
+    }
+
+    fn check_turn_admission(&self, busy: bool) -> Result<(), String> {
         if self.stage != Stage::Ready {
             return Err(format!(
                 "{} is still starting its conversation.",
                 self.profile.label
             ));
         }
-        if self.turn.is_some() {
+        if busy {
             return Err(format!(
                 "{} is still working on the last message; wait for it or stop it.",
                 self.profile.label
@@ -1296,20 +1321,28 @@ impl Acp {
         self.first_reasoning = None;
         self.first_run_mode = None;
         self.segment = None;
-        step.events.extend(items.into_iter().map(Event::Item));
+        let reserved = self.activity.reserve_turn();
+        debug_assert!(reserved);
+        self.activity.set_reserved(false);
         self.turn = Some(Turn {
             requests: vec![id],
+            first_request: id,
+            latest_result: None,
+            queue_blocked_at: None,
             key: format!("acp-prompt:{}:{id}", self.session_id()),
-            start: StartedTurn::publish(&mut step.events),
-            cancelling: false,
+            phase: TurnPhase::Working,
             run: None,
             command: false,
-            on_background: false,
         });
-        step.events.push(Event::Status {
-            busy: true,
-            detail: "Working".into(),
-        });
+        step.events.extend(items.into_iter().map(Event::Item));
+        TurnBoundary::Started.publish(&mut step.events);
+        step.events.push(self.activity.status("Working"));
+    }
+
+    fn confirm_turn_start(activity: &mut ParentActivity, events: &mut Vec<Event>) {
+        if activity.confirm_turn() {
+            TurnBoundary::StartConfirmed.publish(events);
+        }
     }
 
     /// Sends `blocks` into the running turn, which the agent goes on with;
@@ -1328,16 +1361,13 @@ impl Acp {
 
     /// The agent is at work again after waiting on its background commands.
     fn at_work(&mut self, events: &mut Vec<Event>) {
-        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.on_background) {
-            turn.on_background = false;
-            // A turn being stopped already says so.
-            if turn.cancelling {
-                return;
-            }
-            events.push(Event::Status {
-                busy: true,
-                detail: "Working".into(),
-            });
+        if let Some(turn) = self
+            .turn
+            .as_mut()
+            .filter(|turn| turn.phase == TurnPhase::WaitingOnBackground)
+        {
+            turn.phase = TurnPhase::Working;
+            events.push(self.activity.status("Working"));
         }
     }
 
@@ -1359,15 +1389,12 @@ impl Acp {
         let waits = self.permissions.values().all(|request| request.background)
             && !self.subagents.working()
             && self.calls.only_background_live();
-        if let Some(turn) = self.turn.as_mut().filter(|turn| !turn.cancelling)
+        if let Some(turn) = self.turn.as_mut()
             && waits
-            && !turn.on_background
+            && turn.phase == TurnPhase::Working
         {
-            turn.on_background = true;
-            events.push(Event::Status {
-                busy: true,
-                detail: chat::WAITING_ON_BACKGROUND_WORK.into(),
-            });
+            turn.phase = TurnPhase::WaitingOnBackground;
+            events.push(self.activity.status(chat::WAITING_ON_BACKGROUND_WORK));
         }
     }
 
@@ -1446,8 +1473,8 @@ impl Acp {
         Some((blocks, items))
     }
 
-    /// A reply to one of the turn's prompts: the last one's ends the turn,
-    /// and an earlier one's only says that a later one took over.
+    /// The latest prompt the provider took up supplies the turn's outcome.
+    /// An RPC refusal to steer leaves the work with the preceding prompt.
     fn answered(&mut self, request: u64, outcome: Result<&Value, &Value>, step: &mut Step) {
         if let Ok(result) = outcome {
             // The unstable `PromptResponse.usage` is this prompt's own
@@ -1469,7 +1496,7 @@ impl Acp {
         // the one running now.
         let Some(turn) = self
             .turn
-            .as_mut()
+            .as_ref()
             .filter(|turn| turn.requests.contains(&request))
         else {
             return;
@@ -1480,38 +1507,53 @@ impl Acp {
                 Some("end_turn" | "max_tokens" | "max_turn_requests")
             )
         }) {
-            turn.start.confirm(&mut step.events);
+            Self::confirm_turn_start(&mut self.activity, &mut step.events);
         }
+        let cancelling = turn.phase == TurnPhase::Cancelling;
+        let refused_steer = request != turn.first_request && outcome.is_err();
+        let blocks_queue = outcome
+            .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
+        let has_stop_reason = outcome.is_ok_and(|result| result["stopReason"].is_string());
+        let outcome = self.turn_outcome(outcome, cancelling);
+        let turn = self.turn.as_mut().expect("active prompt");
         turn.requests.retain(|pending| *pending != request);
-        // Stopped, the turn is over once any of its prompts says so: an
-        // agent owes the others no reply of their own.
-        let stopped = turn.cancelling
-            && match outcome {
-                Ok(result) => result["stopReason"] == "cancelled",
-                Err(error) => error["code"].as_i64() == Some(rpc::REQUEST_CANCELLED),
-            };
-        if turn.requests.is_empty() || stopped {
-            return self.end_turn(outcome, step);
+        if blocks_queue {
+            turn.queue_blocked_at = Some(turn.queue_blocked_at.unwrap_or(request).max(request));
         }
-        // A later message took the turn over. Only an earlier prompt that
-        // failed has anything to say; one stopped by the reader's Stop is
-        // what they asked for, and the turn's last reply says how it ended.
-        let cancelling = turn.cancelling;
-        if let Err(error) = outcome
-            && !(cancelling && error["code"].as_i64() == Some(rpc::REQUEST_CANCELLED))
+        // Antigravity may answer only one of several prompts after
+        // session/cancel. The first exact cancellation confirms the Stop.
+        if cancelling && outcome.kind == Kind::Cancelled {
+            return self.end_turn(request, outcome, step);
+        }
+        if refused_steer {
+            if let Some(message) = outcome.notice {
+                step.events.push(Event::Error {
+                    message,
+                    fatal: false,
+                });
+            }
+        } else if turn
+            .latest_result
+            .as_ref()
+            .is_none_or(|latest| latest.request < request)
         {
-            step.events.push(Event::Error {
-                message: self.failure(error),
-                fatal: false,
+            turn.latest_result = Some(PromptResult {
+                request,
+                outcome,
+                has_stop_reason,
             });
+        }
+        if turn.latest_result.as_ref().is_some_and(|result| {
+            turn.requests
+                .last()
+                .is_none_or(|pending| result.has_stop_reason && *pending < result.request)
+        }) && let Some(result) = turn.latest_result.take()
+        {
+            self.end_turn(result.request, result.outcome, step);
         }
     }
 
-    fn end_turn(&mut self, outcome: Result<&Value, &Value>, step: &mut Step) {
-        let Some(turn) = self.turn.take() else {
-            return;
-        };
-        self.segment = None;
+    fn turn_outcome(&self, outcome: Result<&Value, &Value>, cancelling: bool) -> TurnOutcome {
         let (kind, notice) = match outcome {
             Ok(result) => match result["stopReason"].as_str() {
                 Some("end_turn") => (Kind::Succeeded, None),
@@ -1545,14 +1587,23 @@ impl Acp {
             },
             // A turn cancelled before the agent could answer is still the
             // cancellation the reader asked for.
-            Err(error)
-                if turn.cancelling && error["code"].as_i64() == Some(rpc::REQUEST_CANCELLED) =>
-            {
+            Err(error) if cancelling && error["code"].as_i64() == Some(rpc::REQUEST_CANCELLED) => {
                 (Kind::Cancelled, None)
             }
             Err(error) => (Kind::Failed, Some(self.failure(error))),
         };
-        // Cancelling a steered turn can settle it through a different
+        TurnOutcome { kind, notice }
+    }
+
+    fn end_turn(&mut self, request: u64, outcome: TurnOutcome, step: &mut Step) {
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        self.activity.end_turn();
+        self.segment = None;
+        let TurnOutcome { kind, notice } = outcome;
+        let cancelling = turn.phase == TurnPhase::Cancelling;
+        // Ending a steered turn can settle it through a different
         // prompt's receipt. The provider may never reply to the original.
         if self
             .tracked_compaction
@@ -1571,10 +1622,10 @@ impl Acp {
         for (id, content) in self.calls.stop_running() {
             step.events.push(Event::Item(tool_item(id, content)));
         }
-        let stop_background = turn.cancelling && self.profile.cancel_stops_background;
+        let stop_background = cancelling && self.profile.cancel_stops_background;
         // A child can retain its request after a successful parent reply,
         // or if the provider has shown that another of its tools is running.
-        if !turn.cancelling && kind != Kind::Cancelled {
+        if !cancelling && kind != Kind::Cancelled {
             for permission in self.permissions.values_mut() {
                 if permission.subagent.as_deref().is_some_and(|child| {
                     (kind == Kind::Succeeded && self.subagents.is_live(child))
@@ -1605,44 +1656,37 @@ impl Acp {
                 fatal: false,
             });
         }
-        step.events.push(Event::TurnSettled);
+        TurnBoundary::Settled.publish(&mut step.events);
         // Keep the busy projection while a queued turn waits behind this
         // settlement. The actor cannot admit other work in that gap.
         // A refusal to work or a cancelled turn leaves the queue for the
         // reader's next message or an explicit queue action.
-        let refused = outcome
-            .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
-        let follows = !refused && kind != Kind::Cancelled && !self.queued.is_empty();
+        let queue_blocked = turn
+            .queue_blocked_at
+            .is_some_and(|blocked| request <= blocked || kind != Kind::Succeeded);
+        let follows = !queue_blocked && kind != Kind::Cancelled && !self.queued.is_empty();
         if follows {
+            self.activity.set_reserved(true);
             self.queued_turn = Some(QueuedTurn::AfterSettlement);
         } else {
-            step.events.push(Event::Status {
-                busy: false,
-                detail: if kind == Kind::Cancelled {
+            step.events
+                .push(self.activity.status(if kind == Kind::Cancelled {
                     chat::TURN_INTERRUPTED
                 } else {
                     "Ready"
-                }
-                .into(),
-            });
+                }));
         }
         if let Some(run) = turn.run {
-            use crate::agent_execution::ProviderEvent;
-            step.events.push(Event::Execution {
-                run,
-                event: ProviderEvent::Settled,
-            });
-            step.events.push(Event::Execution {
-                run,
-                event: ProviderEvent::Finished { outcome: kind },
-            });
+            RunActivity::Settled.publish(run, &mut step.events);
+            RunActivity::Finished { outcome: kind }.publish(run, &mut step.events);
             // The run answered, the conversation takes steering again.
             step.events.push(self.capabilities());
         }
-        step.events.push(Event::TurnFinished {
+        TurnBoundary::Finished {
             key: Some(turn.key),
             outcome: kind,
-        });
+        }
+        .publish(&mut step.events);
         if !follows {
             self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, step);
         }
@@ -1859,7 +1903,7 @@ impl Acp {
         let call = &params["toolCall"];
         let call_id = call["toolCallId"].as_str().unwrap_or_default().to_owned();
         let known_parent_call = self.calls.contains(&call_id);
-        let live = self.turn.is_some() && self.replay.is_none();
+        let live = self.activity.turn_is_busy() && self.replay.is_none();
         let session = self.session.as_deref().filter(|_| self.replay.is_none());
         let child = if self.profile.subagents {
             self.subagents.step(false, call, live, session, None)
@@ -1906,7 +1950,7 @@ impl Acp {
         let background = self.background_request(subagent.as_deref());
         // Explicit Stop takes background requests with it when the
         // profile's session cancellation also stops background work.
-        let stopping = self.turn.as_ref().is_some_and(|turn| turn.cancelling);
+        let stopping = self.outcome_pending();
         if options.is_empty()
             || (stopping && (!background || self.profile.cancel_stops_background))
             || self.permissions.len() >= MAX_PERMISSIONS
@@ -1925,13 +1969,8 @@ impl Acp {
         if background {
             step.events.extend(self.subagents.reopen_request(&call_id));
         }
-        if live
-            && !call_id.is_empty()
-            && subagent.is_none()
-            && !known_parent_call
-            && let Some(turn) = &mut self.turn
-        {
-            turn.start.confirm(&mut step.events);
+        if live && !call_id.is_empty() && subagent.is_none() && !known_parent_call {
+            Self::confirm_turn_start(&mut self.activity, &mut step.events);
         }
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);
@@ -1999,7 +2038,7 @@ impl Acp {
     /// reader answers, the agent withdraws it, or the turn stops or ends.
     fn elicitation(&mut self, rpc: &Value, params: &Value, step: &mut Step) {
         let call = params["toolCallId"].as_str().unwrap_or_default().to_owned();
-        let stopping = self.turn.as_ref().is_some_and(|turn| turn.cancelling);
+        let stopping = self.outcome_pending();
         // MCP takes a request that names no mode for a form, as an agent
         // that predates URL elicitation sends it.
         if !matches!(params["mode"].as_str(), Some("form") | None) {
@@ -2013,7 +2052,7 @@ impl Acp {
         }
         let child = self.profile.subagents && subagents::child_of(&call).is_some();
         if self.permissions.len() >= MAX_PERMISSIONS
-            || (self.turn.is_none() && (!child || self.stage != Stage::Ready))
+            || (!self.activity.turn_is_busy() && (!child || self.stage != Stage::Ready))
         {
             step.writes
                 .push(rpc::result(rpc, json!({"action": "cancel"})));
@@ -2038,7 +2077,7 @@ impl Acp {
                     .step(
                         false,
                         &update,
-                        self.turn.is_some(),
+                        self.activity.turn_is_busy(),
                         self.session.as_deref(),
                         questions,
                     )
@@ -2295,14 +2334,11 @@ impl Acp {
     }
 
     fn update(&mut self, params: &Value, step: &mut Step) {
-        if params["sessionId"].as_str() != self.session.as_deref() || self.session.is_none() {
-            return;
-        }
         let update = &params["update"];
         let mut events = Vec::new();
         // What the agent does live, rather than replays, says whether it is
         // at work or waits on its background commands.
-        let live = self.turn.is_some() && self.replay.is_none();
+        let live = self.activity.turn_is_busy() && self.replay.is_none();
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             kind @ ("user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk") => {
                 let role = if kind == "user_message_chunk" {
@@ -2329,9 +2365,8 @@ impl Acp {
                     && events
                         .iter()
                         .any(|event| matches!(event, Event::Item(_) | Event::TextDelta { .. }))
-                    && let Some(turn) = &mut self.turn
                 {
-                    turn.start.confirm(&mut step.events);
+                    Self::confirm_turn_start(&mut self.activity, &mut step.events);
                 }
             }
             "tool_call" | "tool_call_update" => {
@@ -2343,9 +2378,8 @@ impl Acp {
                 // turn is at work on it.
                 let child = if self.profile.subagents {
                     let session = self.session.as_deref().filter(|_| self.replay.is_none());
-                    let observe_start = session.is_some()
-                        && self.stage == Stage::Ready
-                        && !self.turn.as_ref().is_some_and(|turn| turn.cancelling);
+                    let observe_start =
+                        session.is_some() && self.stage == Stage::Ready && !self.outcome_pending();
                     self.subagents
                         .step(observe_start, update, live, session, questions)
                 } else {
@@ -2369,9 +2403,8 @@ impl Acp {
                         && update["toolCallId"]
                             .as_str()
                             .is_some_and(|id| !id.is_empty() && !self.calls.contains(id))
-                        && let Some(turn) = &mut self.turn
                     {
-                        turn.start.confirm(&mut step.events);
+                        Self::confirm_turn_start(&mut self.activity, &mut step.events);
                     }
                     if self.profile.subagents {
                         events.extend(self.subagents.invoked(update, live));
@@ -2721,13 +2754,15 @@ impl Adapter for Acp {
     fn defer_queued_turn(&mut self) {
         debug_assert!(self.queued_turn_pending());
         self.queued_turn = None;
+        self.activity.set_reserved(false);
     }
 
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
         if !self.queued_turn_pending() || self.queued.is_empty() {
             return Err("ACP has no reserved queued turn to prepare".into());
         }
-        self.accepts_turn()?;
+        // Only this transition can consume the queue's admission reservation.
+        self.check_turn_admission(self.activity.turn_is_busy())?;
         let (mut blocks, mut items) = (Vec::new(), Vec::new());
         let mut staged = Vec::with_capacity(self.queued.len());
         for queued in std::mem::take(&mut self.queued) {
@@ -2788,10 +2823,7 @@ impl Adapter for Acp {
         Ok(Step {
             writes: vec![frame],
             events: vec![
-                Event::Status {
-                    busy: false,
-                    detail: "Starting".into(),
-                },
+                self.activity.status("Starting"),
                 // A new process starts with nothing queued: what an earlier
                 // one held went with it.
                 Event::QueueChanged(Vec::new()),
@@ -2834,7 +2866,9 @@ impl Adapter for Acp {
     }
 
     fn outcome_pending(&self) -> bool {
-        self.turn.as_ref().is_some_and(|turn| turn.cancelling)
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| turn.phase == TurnPhase::Cancelling)
     }
 
     fn answer_declines(&self, request_id: &str, action: &str) -> bool {
@@ -2889,12 +2923,10 @@ impl Adapter for Acp {
         turn.run = Some(run);
         step.events.insert(
             0,
-            Event::Execution {
-                run,
-                event: crate::agent_execution::ProviderEvent::Started {
-                    key: turn.key.clone(),
-                },
-            },
+            RunActivity::Started {
+                key: turn.key.clone(),
+            }
+            .event(run),
         );
         // While it answers the run, the turn takes nothing steered into it.
         step.events.push(self.capabilities());
@@ -2916,7 +2948,7 @@ impl Adapter for Acp {
                 // starts the next one.
                 let mode = match (&self.turn, mode) {
                     (None, _) => PromptMode::Send,
-                    (Some(turn), PromptMode::Steer) if turn.cancelling => {
+                    (Some(turn), PromptMode::Steer) if turn.phase == TurnPhase::Cancelling => {
                         return Err(format!(
                             "{label} is stopping this turn; send the message once it has stopped."
                         ));
@@ -3007,10 +3039,14 @@ impl Adapter for Acp {
             )),
             Command::Interrupt => {
                 let mut step = Step::default();
-                let Some(turn) = self.turn.as_mut().filter(|turn| !turn.cancelling) else {
+                let Some(turn) = self
+                    .turn
+                    .as_mut()
+                    .filter(|turn| turn.phase != TurnPhase::Cancelling)
+                else {
                     return Ok(step);
                 };
-                turn.cancelling = true;
+                turn.phase = TurnPhase::Cancelling;
                 step.writes.push(rpc::notification(
                     "session/cancel",
                     json!({"sessionId": self.session.as_deref().unwrap_or_default()}),
@@ -3020,10 +3056,7 @@ impl Adapter for Acp {
                     self.profile.cancel_stops_background,
                     &mut step,
                 );
-                step.events.push(Event::Status {
-                    busy: true,
-                    detail: chat::TURN_STOPPING.into(),
-                });
+                step.events.push(self.activity.status(chat::TURN_STOPPING));
                 Ok(step)
             }
             Command::Answer {
@@ -3155,7 +3188,7 @@ impl Adapter for Acp {
                 "Signing in again is not yet available for {label} chats."
             )),
             Command::ResumeAfterLogin { failure, expected } => {
-                if self.stage != Stage::Ready || self.turn.is_some() {
+                if self.stage != Stage::Ready || self.activity.is_busy() {
                     return Err("Finish the active turn before resuming".into());
                 }
                 if !failure.starts_with(SIGN_IN_PREFIX) {
@@ -3212,7 +3245,7 @@ impl Adapter for Acp {
                             self.begin_turn(blocks, items, &mut step);
                         }
                     }
-                    Some(turn) if turn.cancelling => {
+                    Some(turn) if turn.phase == TurnPhase::Cancelling => {
                         return Err(format!(
                             "{label} is stopping this turn; send them once it has stopped."
                         ));
@@ -3283,8 +3316,9 @@ impl Adapter for Acp {
     /// `/compact` takes none.
     fn courier_steers(&self) -> bool {
         self.profile.steers
+            && self.activity.turn_started()
             && self.turn.as_ref().is_some_and(|turn| {
-                turn.start.is_confirmed() && turn.run.is_none() && !turn.cancelling && !turn.command
+                turn.run.is_none() && turn.phase != TurnPhase::Cancelling && !turn.command
             })
     }
 
@@ -3326,7 +3360,9 @@ impl Adapter for Acp {
             rpc::Frame::Notification {
                 method: "session/update",
                 params,
-            } => {
+            } if self.session.is_some()
+                && params["sessionId"].as_str() == self.session.as_deref() =>
+            {
                 scoped = true;
                 self.update(params, &mut step);
             }
@@ -3348,10 +3384,7 @@ impl Adapter for Acp {
             }
         }
         if scoped && let Some(run) = run {
-            step.events.push(Event::Execution {
-                run,
-                event: crate::agent_execution::ProviderEvent::Scope,
-            });
+            RunActivity::Scope.publish(run, &mut step.events);
         }
         Ok(step)
     }

@@ -1,7 +1,7 @@
 //! Bounded prompt results, frozen before a deferred provider decision arrives.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     os::unix::process::ExitStatusExt,
     process::ExitStatus,
 };
@@ -202,8 +202,8 @@ impl Tracker {
             Kind::Succeeded => State::Succeeded,
             Kind::Failed => State::Failed,
             Kind::Cancelled => State::Cancelled,
+            Kind::Interrupted => State::Interrupted,
             Kind::Waiting
-            | Kind::Interrupted
             | Kind::ReviewRequested
             | Kind::MessageReceived
             | Kind::AutomationPaused
@@ -212,14 +212,15 @@ impl Tracker {
                 return Err("Attention is not a confirmed provider outcome".into());
             }
         };
-        let mut capture = self
-            .runs
-            .remove(&run)
-            .ok_or("Unknown agent execution outcome")?;
+        let Entry::Occupied(mut capture) = self.runs.entry(run) else {
+            return Err("Unknown agent execution outcome".into());
+        };
         let mut result = capture
+            .get_mut()
             .result
             .take()
             .ok_or("Agent outcome arrived before settlement")?;
+        capture.remove();
         if state == State::Succeeded {
             result.diagnostic = None;
         }
@@ -445,6 +446,30 @@ mod tests {
         };
         assert_eq!(result.text, "Next answer");
         assert_eq!(result.usage.output_tokens, 7);
+    }
+
+    #[test]
+    fn premature_or_duplicate_outcomes_do_not_release_the_active_run() {
+        let mut tracker = Tracker::default();
+        let first = RunId::new();
+        let next = RunId::new();
+        tracker.start(first, "first".into()).unwrap();
+        tracker.observe(first, &text("reply", "First answer"));
+
+        assert!(tracker.finish(first, Kind::Succeeded).is_err());
+        assert_eq!(tracker.active(), Some(first));
+        assert!(tracker.start(next, "next".into()).is_err());
+
+        tracker.settle(first, Usage::default()).unwrap();
+        tracker.start(next, "next".into()).unwrap();
+        let Update::Finished { state, result } = tracker.finish(first, Kind::Failed).unwrap()
+        else {
+            panic!("expected the first result")
+        };
+        assert_eq!(state, State::Failed);
+        assert_eq!(result.text, "First answer");
+        assert!(tracker.finish(first, Kind::Failed).is_err());
+        assert_eq!(tracker.active(), Some(next));
     }
 
     #[test]

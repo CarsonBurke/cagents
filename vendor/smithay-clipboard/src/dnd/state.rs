@@ -17,7 +17,9 @@ use wayland_backend::client::ObjectId;
 use crate::mime::{AsMimeTypes, MimeType};
 use crate::state::{set_non_blocking, State};
 
-use super::{DndDestinationRectangle, DndEvent, DndRequest, DndSurface, Icon, OfferEvent};
+use super::{
+    DndDestinationRectangle, DndEvent, DndRequest, DndSurface, Icon, OfferEvent, PeekReply,
+};
 
 pub(crate) struct DndState<T> {
     pub(crate) sender: Option<Box<dyn crate::dnd::Sender<T>>>,
@@ -194,7 +196,7 @@ where
         dnd_state.set_actions(self.dnd_state.selected_action, self.dnd_state.selected_action);
         dnd_state.accept_mime_type(dnd_state.serial, Some(mime.to_string()));
 
-        _ = self.load_dnd(mime, false);
+        _ = self.load_dnd(mime, None);
     }
 
     pub(crate) fn offer_enter(
@@ -296,9 +298,9 @@ where
                 self.dnd_state.dnd_source = None;
                 self.pool.remove(&0);
             },
-            DndRequest::Peek(mime_type) => {
-                if let Err(err) = self.load_dnd(mime_type, true) {
-                    _ = self.reply_tx.send(Err(err));
+            DndRequest::Peek(mime_type, reply) => {
+                if let Err(err) = self.load_dnd(mime_type, Some(reply.clone())) {
+                    _ = reply.send(Err(err));
                 }
             },
         };
@@ -408,13 +410,17 @@ where
         offer.set_actions(a, a);
 
         if let Some(mime_type) = self.dnd_state.selected_mime.clone() {
-            _ = self.load_dnd(mime_type, false);
+            _ = self.load_dnd(mime_type, None);
         }
         Ok(())
     }
 
     /// Load data for the given target.
-    pub fn load_dnd(&mut self, mut mime_type: MimeType, peek: bool) -> std::io::Result<()> {
+    fn load_dnd(
+        &mut self,
+        mut mime_type: MimeType,
+        peek: Option<PeekReply>,
+    ) -> std::io::Result<()> {
         let cur_id = self.cur_id();
         let latest = self
             .latest_seat
@@ -440,40 +446,38 @@ where
 
         let mut reader_buffer = [0; 4096];
         let mut content = Vec::new();
-        let _ = self.loop_handle.insert_source(read_pipe, move |_, file, state| {
+        let registration = self.loop_handle.insert_source(read_pipe, move |_, file, state| {
             let file = unsafe { file.get_mut() };
 
             loop {
                 match file.read(&mut reader_buffer) {
                     Ok(0) => {
-                        // only finish if not peeking
-                        if !peek {
-                            offer.finish();
-                        }
-
-                        if peek {
-                            _ = state
-                                .reply_tx
+                        if let Some(reply) = &peek {
+                            _ = reply
                                 .send(Ok((mem::take(&mut content), mem::take(&mut mime_type))));
-                        } else if let Some(tx) = state.dnd_state.sender.as_ref() {
-                            let _ = tx.send(DndEvent::Offer(cur_id, OfferEvent::Data {
-                                data: mem::take(&mut content),
-                                mime_type: mem::take(&mut mime_type),
-                            }));
+                        } else {
+                            offer.finish();
+                            if let Some(tx) = state.dnd_state.sender.as_ref() {
+                                let _ = tx.send(DndEvent::Offer(cur_id, OfferEvent::Data {
+                                    data: mem::take(&mut content),
+                                    mime_type: mem::take(&mut mime_type),
+                                }));
+                            }
                         }
                         break PostAction::Remove;
                     },
                     Ok(n) => content.extend_from_slice(&reader_buffer[..n]),
                     Err(err) if err.kind() == ErrorKind::WouldBlock => break PostAction::Continue,
                     Err(err) => {
-                        if peek {
-                            let _ = state.reply_tx.send(Err(err));
+                        if let Some(reply) = &peek {
+                            let _ = reply.send(Err(err));
                         }
                         break PostAction::Remove;
                     },
                 };
             }
         });
+        registration.map_err(|err| err.error)?;
 
         Ok(())
     }
