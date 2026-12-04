@@ -1050,7 +1050,11 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
         else {
             panic!("expected the private daemon's chat inventory");
         };
-        if let Some(session) = sessions.pop() {
+        // The inventory can advertise a pending launch before it has an actor.
+        if let Some(session) = sessions
+            .pop()
+            .filter(|session| session.launch.session_id.is_some())
+        {
             assert!(sessions.is_empty());
             break session;
         }
