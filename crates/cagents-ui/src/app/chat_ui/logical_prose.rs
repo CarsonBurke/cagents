@@ -112,19 +112,36 @@ fn text(item: &chat::Item) -> Option<(&str, bool, chat::Phase)> {
     }
 }
 
-/// The message a presented text item belongs to and where its bytes start:
-/// a later part names both in its ID, anything else is its own message.
-fn place(item: &chat::Item) -> Option<(&str, usize, usize)> {
+fn text_part(id: &str, bytes: usize) -> Option<chat::TranscriptPart<'_>> {
+    let part = chat::TranscriptPart::parse(id)?;
+    let [(start, end), second] = part.fields;
+    (part.layout == "text" && end - start == bytes && second == (0, 0)).then_some(part)
+}
+
+/// A later part names its message and offset in its ID. The first row keeps
+/// the provider's ID, which may itself look like a later part.
+fn place<'a>(
+    items: &'a [Arc<chat::Item>],
+    sources: Option<&[Option<chat::TextCopySource>]>,
+    index: usize,
+) -> Option<(&'a str, usize, usize)> {
+    let item = &items[index];
     let (body, ..) = text(item)?;
-    Some(match chat::TranscriptPart::parse(&item.id) {
-        Some(part)
-            if part.layout == "text"
-                && part.fields == [(part.fields[0].0, part.fields[0].0 + body.len()), (0, 0)] =>
-        {
-            (part.item, part.index, part.fields[0].0)
-        }
-        _ => (item.id.as_str(), 0, 0),
-    })
+    let first = (item.id.as_str(), 0, 0);
+    let Some(part) = text_part(&item.id, body.len()) else {
+        return Some(first);
+    };
+    // Part one names the provider's full ID and starts after the first
+    // row's bytes. Shared copy authority rules out another message's row.
+    if let Some(sources) = sources
+        && let Some(next) = items.get(index + 1)
+        && let Some(key) = sources[index].as_ref().and_then(Key::of)
+        && sources[index + 1].as_ref().and_then(Key::of).as_ref() == Some(&key)
+        && continues(item, next, &item.id, 0, body.len())
+    {
+        return Some(first);
+    }
+    Some((part.item, part.index, part.fields[0].0))
 }
 
 /// The part that `next` claims to be must continue `previous` exactly: same
@@ -133,24 +150,20 @@ fn continues(
     previous: &chat::Item,
     next: &chat::Item,
     item: &str,
-    index: usize,
+    position: usize,
     end: usize,
 ) -> bool {
-    let Some(part) = chat::TranscriptPart::parse(&next.id) else {
-        return false;
-    };
     let (Some((_, thinking, phase)), Some((body, next_thinking, next_phase))) =
         (text(previous), text(next))
     else {
         return false;
     };
-    part.item == item
-        && part.index == index
-        && part.layout == "text"
-        && part.fields == [(end, end + body.len()), (0, 0)]
-        && thinking == next_thinking
+    thinking == next_thinking
         && phase == next_phase
         && previous.role == next.role
+        && text_part(&next.id, body.len()).is_some_and(|part| {
+            part.item == item && part.index - 1 == position && part.fields[0].0 == end
+        })
 }
 
 /// `sources` is `None` when the publication's sources do not align with its
@@ -162,7 +175,7 @@ fn run_at<'a>(
 ) -> Option<Run<'a>> {
     let source_at = |index: usize| sources.and_then(|sources| sources.get(index)?.as_ref());
     let first = &items[index];
-    let (item, mut position, start) = place(first)?;
+    let (item, mut position, start) = place(items, sources, index)?;
     let (body, ..) = text(first)?;
     let source = source_at(index);
     let key = source.and_then(Key::of);
@@ -170,7 +183,7 @@ fn run_at<'a>(
     let mut next = index + 1;
     // Every real part of a message carries that message's source.
     while let Some(candidate) = items.get(next)
-        && continues(&items[next - 1], candidate, item, position + 1, end)
+        && continues(&items[next - 1], candidate, item, position, end)
         && (sources.is_none() || source_at(next).and_then(Key::of) == key)
     {
         end += text(candidate).map_or(0, |(body, ..)| body.len());
@@ -327,7 +340,9 @@ impl State {
                     let key = aligned_sources
                         .and_then(|sources| sources[index + offset].as_ref())
                         .and_then(Key::of);
-                    if let (Some(key), Some((message, _, start))) = (key, place(item)) {
+                    if let (Some(key), Some((message, _, start))) =
+                        (key, place(&raw.items, aligned_sources, index + offset))
+                    {
                         let end = start + text(item).map_or(0, |(body, ..)| body.len());
                         spans.push((
                             item.clone(),
@@ -747,6 +762,66 @@ mod tests {
         let projected = state.project(raw);
         assert_eq!(body(&projected.items[0]), message);
         assert!(state.request().is_none());
+    }
+
+    #[test]
+    fn a_split_message_with_a_part_shaped_id_is_presented_once() {
+        let id = chat::TranscriptPart {
+            item: "answer",
+            index: 1,
+            layout: "text",
+            fields: [(PART, 2 * PART), (0, 0)],
+        }
+        .id();
+        let message = format!("{}{}end", "a".repeat(PART), "b".repeat(PART));
+        let source = source(message.len());
+        let assert_message = |projected: Arc<Snapshot>, expected: &str| {
+            assert_eq!(projected.items.len(), 1);
+            assert_eq!(projected.items[0].id, id);
+            assert_eq!(body(&projected.items[0]), expected);
+            assert_eq!(
+                projected.text_copy_sources.conversation,
+                [Some(source.clone())]
+            );
+        };
+        let mut state = State::default();
+        let fresh = snapshot(parts(&id, &message, 0..3), Some(source.clone()));
+        assert_message(state.project(fresh), &message);
+        assert!(state.request().is_none());
+
+        // Pages can hold either end of the same message. Both hydrate under
+        // the provider's original ID, independently of previous publications.
+        for (window, visible) in [(0..2, &message[..2 * PART]), (1..3, &message[PART..])] {
+            let mut state = State::default();
+            let page = snapshot(parts(&id, &message, window), Some(source.clone()));
+            assert_message(state.project(page.clone()), visible);
+            assert_eq!(state.request(), Some((&source, 0)));
+            assert!(state.complete(&source, Ok(message.clone())));
+            assert_message(state.project(page), &message);
+            assert!(state.request().is_none());
+        }
+    }
+
+    #[test]
+    fn an_adjacent_part_with_another_source_does_not_claim_the_previous_row() {
+        let message = "x".repeat(2 * PART + 3);
+        let first = parts("answer", &message, 1..2).pop().unwrap();
+        let next = parts(&first.id, &message, 1..2).pop().unwrap();
+        let original = source(message.len());
+        let mut other = original.clone();
+        other.token += 1;
+        let mut raw = Snapshot {
+            items: vec![first.clone(), next],
+            ..Snapshot::default()
+        };
+        let sources = vec![Some(original), Some(other)];
+        raw.text_copy_sources.conversation = sources.clone();
+
+        let projected = State::default().project(Arc::new(raw));
+        assert_eq!(projected.items.len(), 2);
+        assert_eq!(projected.items[0].id, "answer");
+        assert_eq!(projected.items[1].id, first.id);
+        assert_eq!(projected.text_copy_sources.conversation, sources);
     }
 
     #[test]
