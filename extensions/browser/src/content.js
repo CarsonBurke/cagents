@@ -225,24 +225,30 @@ async function send(message) {
   }
 }
 
-function feedback(container, { message, action, install }) {
-  container.textContent = message;
-  if (install) container.append(element("code", "install", "cagents browser-extension install"));
-  if (action) {
-    const link = element("a", "", action.label);
-    link.href = action.url;
-    link.addEventListener("click", (event) => {
-      if (!event.isTrusted) event.preventDefault();
-    });
-    container.append(" · ", link);
-  }
+function feedback(container, { message, action, install }, afterUpdate) {
+  // Mount the empty live region before announcing its contents.
+  requestAnimationFrame(() => {
+    if (!container.isConnected) return;
+    container.textContent = message;
+    if (install) container.append(element("code", "install", "cagents browser-extension install"));
+    if (action) {
+      const link = element("a", "", action.label);
+      link.href = action.url;
+      link.addEventListener("click", (event) => {
+        if (!event.isTrusted) event.preventDefault();
+      });
+      container.append(" · ", link);
+    }
+    afterUpdate?.();
+  });
 }
 
 function toast() {
   if (!notices?.host.isConnected) {
     const host = element("div", "cagents-browser-notices");
     notices = { host, root: shadow(host) };
-    document.body.append(host);
+    // Turbo replaces the body, including while a run is waiting for a reply.
+    document.documentElement.append(host);
   }
   const card = element("div", "notice");
   const status = element("div");
@@ -279,7 +285,7 @@ async function openMenu(entry, subject) {
   const menu = { entry, trigger, subject, panel, root, path: location.pathname };
   active = menu;
 
-  const loading = element("div", "menu-status", "Loading commands…");
+  const loading = element("div", "menu-status");
   loading.setAttribute("role", "status");
   root.append(loading);
   trigger.after(panel);
@@ -288,13 +294,13 @@ async function openMenu(entry, subject) {
   panel.showPopover();
   place(menu);
   panel.focus();
+  feedback(loading, { message: "Loading commands…" }, () => place(menu));
 
   const { commands, error } = await send({ op: "list_commands", subject });
   if (active !== menu) return;
   if (!stillCurrent(menu)) return closeMenu();
   if (error || !commands.length) {
-    feedback(loading, error ?? { message: "No saved commands apply here." });
-    place(menu);
+    feedback(loading, error ?? { message: "No saved commands apply here." }, () => place(menu));
     return;
   }
   showCommands(menu, commands);
@@ -340,7 +346,6 @@ function showPrompt(menu, command, back) {
   const error = element("div", "input-error");
   error.id = "cagents-command-input-error";
   error.setAttribute("role", "status");
-  error.hidden = true;
   field.setAttribute("aria-describedby", error.id);
   const actions = element("div", "actions");
   const backButton = button("Back");
@@ -354,25 +359,27 @@ function showPrompt(menu, command, back) {
   const submitInput = (event) => {
     if (!event.isTrusted) return;
     event.preventDefault();
-    if (byteLength(field.value) > maxInputBytes) {
+    const input = field.value.trim();
+    let message;
+    if (!input) message = "Enter input to run this command.";
+    else if (byteLength(input) > maxInputBytes) message = "Enter 4 KiB of text or less.";
+    if (message) {
       field.setAttribute("aria-invalid", "true");
-      error.textContent = "Enter 4 KiB of text or less.";
-      error.hidden = false;
-      place(menu);
+      feedback(error, { message }, () => place(menu));
       field.focus();
       return;
     }
-    void run(menu, command, field.value);
+    void run(menu, command, input);
   };
   submit.addEventListener("click", submitInput);
   field.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) submitInput(event);
   });
   field.addEventListener("input", () => {
-    if (!error.hidden && byteLength(field.value) <= maxInputBytes) {
+    const input = field.value.trim();
+    if (field.hasAttribute("aria-invalid") && input && byteLength(input) <= maxInputBytes) {
       field.removeAttribute("aria-invalid");
-      error.hidden = true;
-      place(menu);
+      feedback(error, { message: "" }, () => place(menu));
     }
   });
   actions.append(backButton, submit);
@@ -402,7 +409,7 @@ async function run(menu, command, input) {
 }
 
 document.addEventListener("click", (event) => {
-  if (active && !event.composedPath().includes(active.panel) && event.target !== active.trigger) closeMenu();
+  if (active && !event.composedPath().includes(active.panel) && !active.trigger.contains(event.target)) closeMenu();
 }, true);
 document.addEventListener("focusin", (event) => {
   if (active && event.target !== active.panel && event.target !== active.trigger) closeMenu();

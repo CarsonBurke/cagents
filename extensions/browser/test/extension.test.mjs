@@ -77,6 +77,21 @@ test("a retained detail heading is refreshed after its text changes", async (t) 
   await panelControl(page, menu, ".choice", "Triage issue");
 });
 
+test("clicking the trigger caret toggles the menu closed", async (t) => {
+  const app = await launchExtension();
+  t.after(app.close);
+  const { page } = app;
+  await page.goto(`${github}/cli/cli/issues/10000`);
+  const control = open(page, 10000);
+  const caret = control.getByText("▾", { exact: true });
+  await caret.click();
+  await panelControl(page, menu, ".choice", "Triage issue");
+  await caret.click();
+  assert.equal(await control.getAttribute("aria-expanded"), "false");
+  assert.equal(await page.locator(menu).count(), 0);
+  assert.equal((await app.requests()).filter(({ op }) => op === "list_commands").length, 1);
+});
+
 test("PR detail runs the selected command from the keyboard with bounded inline input", async (t) => {
   const app = await launchExtension({ viewport: { width: 440, height: 660 } });
   t.after(app.close);
@@ -118,13 +133,17 @@ test("PR detail runs the selected command from the keyboard with bounded inline 
     await page.keyboard.press("Enter");
   };
 
+  await runWithFocus(" \t\n ", "Control+Enter");
+  await panelControl(page, menu, "[role='status']", "Enter input to run this command.");
+  await page.keyboard.press("Escape");
+
   await runWithFocus("🙂".repeat(1025), "Control+Enter");
   assert.match((await panelControl(page, menu, ".input-error")).text, /4 KiB/);
   assert.equal((await app.requests()).filter(({ op }) => op === "run_command").length, 0);
   await page.keyboard.press("Escape");
 
   for (const shortcut of ["Control+Enter", "Meta+Enter", null]) {
-    await runWithFocus(replay.run_command.request.params.input, shortcut);
+    await runWithFocus(`  ${replay.run_command.request.params.input}\n  `, shortcut);
     const success = await panelControl(page, notices, ".notice:last-child [role='status']", 'Started "Review with a focus"');
     assert.match(success.text, /on #10020 · Open in cagents$/);
   }
@@ -143,6 +162,29 @@ test("PR detail runs the selected command from the keyboard with bounded inline 
   }
   assert.equal(new Set(runs.map(({ params }) => params.idempotency_key)).size, runs.length);
   assert.deepEqual(consoleErrors, []);
+});
+
+test("untrusted choice clicks and choices made on a stale menu cannot run a command", async (t) => {
+  const app = await launchExtension();
+  t.after(app.close);
+  const { page } = app;
+  await page.goto(`${github}/cli/cli/issues/10000`);
+  await open(page, 10000).click();
+  const choice = await panelControl(page, menu, ".choice", "Triage issue", { syntheticClick: true });
+  assert.equal(await page.locator(menu).count(), 1);
+  assert.equal(await page.locator(notices).count(), 0);
+
+  // Change the route inside the trusted click, before the observer can remove
+  // the old menu or the choice handler can try to start a run.
+  await page.evaluate(() => {
+    document.addEventListener("click", () => {
+      history.pushState({}, "", "/cli/cli/issues/10001");
+    }, { capture: true, once: true });
+  });
+  await page.mouse.click(choice.x, choice.y);
+  await page.locator(menu).waitFor({ state: "detached" });
+  assert.equal(await page.locator(notices).count(), 0);
+  assert.equal((await app.requests()).filter(({ op }) => op === "run_command").length, 0);
 });
 
 test("command choices support wrapping arrows, Home and End alongside Tab", async (t) => {
@@ -189,15 +231,45 @@ test("issue detail uses dark theme colors and explains run failures", async (t) 
   await control.click();
   await panelControl(page, menu, ".choice", "Triage issue");
   await page.keyboard.press("Enter");
-  const action = await panelControl(page, notices, "a", "Open");
+  const action = await panelControl(page, notices, "a", "Open", { syntheticClick: true });
   assert.equal(action.text, "Open");
   assert.equal(action.href, `cagents://conversation/${replay.run_command.reply.session}`);
+  assert.equal(action.clickPrevented, true);
 
   await app.respondWith("daemon_unavailable");
   await control.click();
   await panelControl(page, menu, ".menu-status", "The cagents daemon is unavailable.");
   assert.equal((await panelControl(page, menu, "a", "Open cagents")).href, "cagents://open");
 });
+
+for (const [response, result] of [
+  ["", 'Started "Triage issue" on #10000'],
+  ["unknown_repository", "This repository is not registered as a cagents project."],
+]) {
+  test(`a run ${response ? "error" : "confirmation"} appears after Turbo replaces the body`, { timeout: 20_000 }, async (t) => {
+    const app = await launchExtension({ response });
+    t.after(app.close);
+    const { context, page } = app;
+    const worker = await holdRunReply(context);
+    await page.goto(`${github}/cli/cli/issues/10000`);
+    await open(page, 10000).click();
+    await panelControl(page, menu, ".choice", "Triage issue");
+    await page.keyboard.press("Enter");
+    await worker.evaluate(() => globalThis.heldRunReply.ready);
+    await panelControl(page, notices, "[role='status']", 'Starting "Triage issue" on #10000');
+
+    const html = await readFile(join(fixtures, "issue-list.html"), "utf8");
+    await page.evaluate((html) => {
+      history.pushState({}, "", "/cli/cli/issues");
+      const next = new DOMParser().parseFromString(html, "text/html");
+      document.body.replaceWith(next.body);
+      document.dispatchEvent(new Event("turbo:render"));
+    }, html);
+    await open(page, 15229).waitFor();
+    await worker.evaluate(() => globalThis.heldRunReply.release());
+    await panelControl(page, notices, "[role='status']", result);
+  });
+}
 
 test("a slow start keeps its longer deadline and offers to open cagents on expiry", { timeout: 20_000 }, async (t) => {
   const app = await launchExtension();

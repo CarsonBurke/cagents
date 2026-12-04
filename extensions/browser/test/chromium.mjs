@@ -170,12 +170,19 @@ export async function panelControl(page, hostSelector, selector, text = "", { sy
           }, 3500);
           observer.observe(this, { childList: true, subtree: true, characterData: true });
         });
-        if (syntheticClick) node.click();
+        let clickPrevented;
+        if (syntheticClick) {
+          node.addEventListener("click", (event) => {
+            clickPrevented = event.defaultPrevented;
+            event.preventDefault();
+          }, { once: true });
+          node.click();
+        }
         if (syntheticKey) node.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, ...syntheticKey }));
         const { x, y, width, height } = node.getBoundingClientRect();
         return {
           x: x + width / 2, y: y + height / 2, text: node.textContent, href: node.getAttribute("href"),
-          focused: this.activeElement === node,
+          focused: this.activeElement === node, clickPrevented,
         };
       }`,
       arguments: [{ value: selector }, { value: text }, { value: syntheticClick }, { value: syntheticKey ?? null }],

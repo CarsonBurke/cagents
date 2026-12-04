@@ -125,7 +125,7 @@ button:focus-visible, a:focus-visible, textarea:focus-visible {
   background: var(--button-primary-bgColor-hover, #1a7f37);
 }
 
-.input-error {
+.input-error:not(:empty) {
   margin-block-start: 6px;
   color: var(--fgColor-danger, var(--color-danger-fg, #cf222e));
 }
