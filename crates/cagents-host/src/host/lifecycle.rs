@@ -271,6 +271,7 @@ impl Lifecycle {
                 .is_some_and(|record| record.handle.same_worker(&handle))
             {
                 dropped.push(state.terminal_retirements.remove(&id));
+                state.retry_failed_ordinary_exit_cleanup();
                 continue;
             }
             let error = match result {
@@ -310,6 +311,8 @@ impl Lifecycle {
         if wake_exit {
             // The accept loop already checked custody before maintenance ran.
             crate::daemon::wake();
+            #[cfg(all(test, target_os = "linux"))]
+            super::exit_drain_tests::owner_cleanup_tests::observe_retirement_wake();
         }
     }
 

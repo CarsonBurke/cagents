@@ -398,6 +398,7 @@ pub(crate) struct HostState {
     ordinary_exit_control_pending: bool,
     ordinary_exit_cleanup_pending: bool,
     ordinary_exit_cleanup_failure: Option<u8>,
+    ordinary_exit_cleanup_retry: bool,
     /// Registration and the final delivery snapshot share this HostState lock.
     /// A client thread accepted before the seal may register only as closed.
     ordinary_exit_registration_closed: bool,
@@ -642,6 +643,7 @@ impl HostState {
             ordinary_exit_control_pending: false,
             ordinary_exit_cleanup_pending: false,
             ordinary_exit_cleanup_failure: None,
+            ordinary_exit_cleanup_retry: false,
             ordinary_exit_registration_closed: false,
             custody_replies: BTreeSet::new(),
             inventory_generation: 0,
@@ -2813,7 +2815,10 @@ impl HostState {
         now: Instant,
     ) -> ShutdownOutcome {
         let count = self.inventory_count();
+        let retry = self.ordinary_exit_cleanup_failed()
+            && matches!(operation, ShutdownOperation::Stop { .. });
         if let ShutdownOperation::Stop { require_empty, .. } = operation
+            && !retry
             && (!self.chat_spawning.is_empty()
                 || self
                     .chats
@@ -2869,8 +2874,7 @@ impl HostState {
             }
             ShutdownOperation::Preflight => return ShutdownOutcome::InvalidCapability,
         };
-        // A duplicate of an accepted request cannot request termination twice.
-        if self.shutting_down {
+        if self.shutting_down && !retry {
             return ShutdownOutcome::AlreadyShuttingDown;
         }
         if expected_generation.is_some_and(|generation| generation != self.inventory_generation) {
@@ -2882,6 +2886,9 @@ impl HostState {
             return ShutdownOutcome::EmptyRequired {
                 current_count: count,
             };
+        }
+        if retry {
+            self.retry_failed_ordinary_exit_cleanup();
         }
         self.shutting_down = true;
         ShutdownOutcome::Accepted {
@@ -2913,6 +2920,25 @@ impl HostState {
 
     pub(super) fn fail_ordinary_exit_cleanup(&mut self, failed_attempts: u8) {
         self.ordinary_exit_cleanup_failure = Some(failed_attempts);
+    }
+
+    pub(super) fn ordinary_exit_cleanup_failed(&self) -> bool {
+        self.ordinary_exit_cleanup_failure.is_some()
+    }
+
+    pub(super) fn retry_failed_ordinary_exit_cleanup(&mut self) {
+        if self.ordinary_exit_cleanup_failed() && !self.ordinary_exit_cleanup_retry {
+            self.ordinary_exit_cleanup_retry = true;
+            crate::daemon::wake();
+        }
+    }
+
+    pub(super) fn take_ordinary_exit_cleanup_retry(&mut self) -> bool {
+        std::mem::take(&mut self.ordinary_exit_cleanup_retry)
+    }
+
+    pub(super) fn begin_ordinary_exit_cleanup_attempt(&mut self) {
+        self.ordinary_exit_cleanup_failure = None;
     }
 
     pub(super) fn shutdown_state(&self) -> crate::terminal_ipc::ShutdownState {

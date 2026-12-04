@@ -1742,9 +1742,8 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             let mut daemon_version = None;
             let mut startup = None;
             let mut shutdown = None;
-            let running = match ControlClient::connect(socket) {
-                Ok(mut client) => {
-                    let status = client.daemon_status().map_err(protocol_error)?;
+            let running = match ControlClient::inspect_daemon(socket) {
+                Ok(status) => {
                     daemon_version = Some(status.version);
                     startup = Some(status.startup);
                     shutdown = status.shutdown;
@@ -1769,6 +1768,14 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                     socket: socket.clone(),
                 })
                 .map_err(|error| AppError::new("daemon_status", error))?;
+            use terminal::ipc::ShutdownState;
+            let shutdown_data = shutdown.map(|shutdown| match shutdown {
+                ShutdownState::Running => json!({"state": "running"}),
+                ShutdownState::Draining => json!({"state": "draining"}),
+                ShutdownState::CleanupFailed { failed_attempts } => {
+                    json!({"state": "cleanup_failed", "failed_attempts": failed_attempts})
+                }
+            });
             let mut data = json!({
                 "instance": instance::NAME,
                 "device": cagents::device::selected().map(|device| device.name.as_str()),
@@ -1777,7 +1784,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 "socket": socket,
                 "daemon_version": daemon_version,
                 "startup": startup,
-                "shutdown": shutdown,
+                "shutdown": shutdown_data,
                 "inherited_lease": cagents::daemon::lease_handoff::has_inherited_lease()
                     .map_err(|error| AppError::new("daemon_status", error))?,
                 "cli_version": cagents::version()
@@ -1829,11 +1836,13 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 }
                 Some(terminal::ipc::StartupState::Ready) | None => {}
             }
-            if let Some(terminal::ipc::ShutdownState::CleanupFailed { failed_attempts }) = shutdown
-            {
-                human.push_str(&format!(
-                    "\nOwner cleanup failed after {failed_attempts} attempts. Inspection and checked Close remain available."
-                ));
+            if matches!(shutdown, Some(ShutdownState::CleanupFailed { .. })) {
+                human.push_str(
+                    "\nThe daemon still holds the lock that keeps another daemon from starting. It could not confirm that all session processes have closed.\n\
+                     On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`.\n\
+                     The daemon retries automatically. To retry now, run `cagents daemon stop`.\n\
+                     Find the log under `daemon-events/` in the directory shown by `cagents diagnostics` on that device.",
+                );
             }
             if let Some((attention, warning)) = upgrade_attention() {
                 data["upgrade_attention"] = attention;
@@ -4089,6 +4098,9 @@ mod tests {
         }
 
         fn accept(listener: &UnixListener) -> UnixStream {
+            accept_at(listener, PROTOCOL_VERSION)
+        }
+        fn accept_at(listener: &UnixListener, protocol: u16) -> UnixStream {
             let mut event = libc::pollfd {
                 fd: listener.as_raw_fd(),
                 events: libc::POLLIN,
@@ -4103,7 +4115,7 @@ mod tests {
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let request: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
-            assert_eq!(request.version, PROTOCOL_VERSION);
+            assert_eq!(request.version, protocol);
             assert_eq!(request.request_id, 1);
             assert_eq!(request.proof, None);
             assert!(matches!(request.request, ClientRequest::Connect { .. }));
@@ -4235,6 +4247,59 @@ mod tests {
                     );
                     assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
                 }
+
+                // An older daemon refuses the current hello. The next
+                // connection must use only the two legacy inspection requests.
+                for protocol in [266, 267] {
+                    let mut incompatible = accept(&listener);
+                    write_frame(
+                        &mut incompatible,
+                        &ServerEnvelope {
+                            version: protocol,
+                            request_id: Some(1),
+                            proof: pinned.clone(),
+                            message: ServerMessage::Error(terminal::ipc::ProtocolError::new(
+                                ProtocolErrorCode::UnsupportedVersion,
+                                format!("Expected protocol {protocol}"),
+                                false,
+                            )),
+                        },
+                    )
+                    .unwrap();
+                    drop(incompatible);
+                    let mut legacy = accept_at(&listener, protocol);
+                    let mut connected = connected_envelope(1, pinned.clone(), pinned.clone());
+                    connected.version = protocol;
+                    write_frame(&mut legacy, &connected).unwrap();
+                    for (expected, reply) in [
+                        (
+                            ClientRequest::BuildInfo,
+                            ServerResponse::BuildInfo {
+                                version: "legacy".into(),
+                            },
+                        ),
+                        (
+                            ClientRequest::StartupState,
+                            ServerResponse::StartupState(terminal::ipc::StartupState::Ready),
+                        ),
+                    ] {
+                        let request: ClientEnvelope = read_frame(&mut legacy).unwrap().unwrap();
+                        assert_eq!(request.version, protocol);
+                        assert_eq!(request.proof, Some(pinned.clone()));
+                        assert_eq!(request.request, expected);
+                        write_frame(
+                            &mut legacy,
+                            &ServerEnvelope {
+                                version: protocol,
+                                request_id: Some(request.request_id),
+                                proof: pinned.clone(),
+                                message: ServerMessage::Response { response: reply },
+                            },
+                        )
+                        .unwrap();
+                    }
+                    assert!(read_frame::<ClientEnvelope>(&mut legacy).unwrap().is_none());
+                }
             });
             assert_eq!(
                 run_from(["cagents", "--json", "--no-start", "daemon", "status"]),
@@ -4245,9 +4310,19 @@ mod tests {
             assert_eq!(output.data["daemon_present"], true);
             assert_eq!(
                 output.data["shutdown"],
-                json!({"cleanup_failed": {"failed_attempts": 3}})
+                json!({"state": "cleanup_failed", "failed_attempts": 3})
             );
             assert!(output.human.contains("shutdown blocked"));
+            assert!(output.human.lines().any(|line| line ==
+                "On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`."));
+            assert!(output.human.lines().any(|line| line
+                == "The daemon retries automatically. To retry now, run `cagents daemon stop`."));
+            assert!(output.human.contains("`daemon-events/`"));
+            for _ in [266, 267] {
+                let legacy = super::execute_daemon(super::DaemonCommand::Status).unwrap();
+                assert_eq!(legacy.data["daemon_version"], "legacy");
+                assert_eq!(legacy.data["shutdown"], Value::Null);
+            }
             server.join().unwrap();
             return;
         }
