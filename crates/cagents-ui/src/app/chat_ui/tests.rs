@@ -31842,10 +31842,25 @@ fn early_completed_queues_recover_in_delivery_order() {
             answer_start(&mut app, target, Ok(handle.clone()));
             snapshot.generation += 1;
             snapshot.exited = true;
-            handle.publish_snapshot_for_test(snapshot);
+            let warning =
+                "The transcript may still show queued messages that did not reach the agent.";
+            snapshot.error = Some(warning.into());
+            snapshot.items = vec![item(
+                "acp:3",
+                chat::Role::User,
+                text("The current actor's queued message"),
+            )];
+            show_chat_snapshot_for_test(&mut app, card, snapshot);
             drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
             let runtime = chat_runtime(&app, card);
             assert!(runtime.complete_exit_queue);
+            assert!(
+                runtime
+                    .failure_ui
+                    .incidents
+                    .iter()
+                    .any(|incident| incident.summary == warning)
+            );
             assert_eq!(
                 runtime.restored_waiting.unwrap().caption(),
                 "The agent didn’t receive 2 queued messages. They’re back in your draft."

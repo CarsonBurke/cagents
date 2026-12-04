@@ -5386,6 +5386,12 @@ impl Actor {
         drop(store);
         if let Err(error) = removal {
             tracing::warn!(%error, "undelivered queued rows could not be removed");
+            self.apply(Event::Error {
+                message:
+                    "The transcript may still show queued messages that did not reach the agent."
+                        .into(),
+                fatal: false,
+            });
         }
     }
 
