@@ -797,7 +797,7 @@ mod tests {
             // lineage predecessors, schema 34 project order, schema 35
             // chat-pane successions, schema 37 agent run continuations,
             // schema 39 agent browser panes and schema 42 local draft
-            // provenance. Schema 44 adds command definitions. These start
+            // provenance. Schemas 44 and 46 add saved commands. These start
             // empty for this fixture.
             for table in [
                 "pane_chat_starts",
@@ -817,6 +817,7 @@ mod tests {
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)
+            .chain(super::super::COMMAND_RUNTIME_TABLES.iter().copied())
             {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }

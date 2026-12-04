@@ -16,6 +16,7 @@ mod browser_cdp;
 mod candidates;
 mod chat;
 mod client;
+mod commands;
 mod control_gate;
 mod delivery;
 mod device_stats;

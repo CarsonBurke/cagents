@@ -30,6 +30,7 @@ mod automations;
 mod candidates;
 mod channels;
 mod chat;
+mod commands;
 mod compact;
 mod completions;
 #[cfg(test)]
@@ -102,6 +103,32 @@ fn project_argument(value: PathBuf) -> Result<PathBuf, AppError> {
         return Ok(value);
     }
     std::path::absolute(value).map_err(|e| AppError::new("target", e))
+}
+
+const MAX_DEFINITION_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_json_definition<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    kind: &'static str,
+    entity: &str,
+) -> Result<T, AppError> {
+    let reader: Box<dyn Read> = if standard_input(path) {
+        Box::new(io::stdin())
+    } else {
+        Box::new(std::fs::File::open(path).map_err(|error| AppError::new(kind, error))?)
+    };
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_DEFINITION_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| AppError::new(kind, error))?;
+    if bytes.len() as u64 > MAX_DEFINITION_BYTES {
+        return Err(AppError::new(
+            kind,
+            format!("The {entity} definition exceeds 2 MiB"),
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| AppError::new(kind, error))
 }
 
 struct CommandOutput {
@@ -750,7 +777,10 @@ where
     // to a staged CLI whose caller-scoped service transport may predate this policy.
     let service_context = (matches!(
         &cli.command,
-        TopCommand::Automation { .. } | TopCommand::Work { .. } | TopCommand::Candidates { .. }
+        TopCommand::Automation { .. }
+            | TopCommand::Command { .. }
+            | TopCommand::Work { .. }
+            | TopCommand::Candidates { .. }
     ) || matches!(
         &cli.command,
         TopCommand::Agent { command } if !matches!(command, AgentCommand::Console { .. })
@@ -925,6 +955,7 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
         | TopCommand::Channel { .. }
         | TopCommand::Browser { .. }
         | TopCommand::Automation { .. }
+        | TopCommand::Command { .. }
         | TopCommand::Work { .. }
         | TopCommand::Candidates { .. }
         | TopCommand::Account { .. }
@@ -1035,6 +1066,10 @@ fn execute_with_model_context(
         TopCommand::Automation { command } => match service_context {
             Some(context) => automations::execute_with_context(command, &context),
             None => automations::execute(command),
+        },
+        TopCommand::Command { command } => match service_context {
+            Some(context) => commands::execute(command, &context),
+            None => commands::execute(command, &ServiceRequestContext::capture()),
         },
         TopCommand::Work { command, list } => {
             let command = command.unwrap_or(WorkCommand::List(list));
@@ -2494,7 +2529,7 @@ fn limit_reached(
     }
 }
 
-/// Agents, Automation, Work and Candidates share endpoint selection, while
+/// Agents, Automations, Commands, Work and Candidates share endpoint selection, while
 /// retaining their business-envelope and connection-authentication contracts.
 #[derive(Clone)]
 struct ServiceRequestContext {

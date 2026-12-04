@@ -1475,6 +1475,7 @@ dependencies = [
  "toml 1.1.4+spec-1.1.0",
  "tracing",
  "tungstenite",
+ "unicode-casefold",
  "ureq 3.5.2",
  "url",
  "uuid",

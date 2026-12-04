@@ -2,7 +2,11 @@
 //! firings. Placement, retry identity, and run capacity are decided inside the
 //! caller's write transaction.
 
-use super::super::{lineage, mailbox, repository_key, take_ordinal, views, worktree_repair};
+use super::super::{
+    command_runs::{self, AcceptedCommand, Prepared, SubmissionError},
+    commands::remember_command_project_in,
+    lineage, mailbox, repository_key, take_ordinal, views, worktree_repair,
+};
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
     advance_agent_run_in, decode, encode, pin_agent_directory_in, read_agent, require_checkout,
@@ -10,13 +14,20 @@ use super::{
 };
 use crate::{
     agent_execution::{
-        AcceptanceError, Accepted, Agent, Destination, MAX_CHILDREN, MAX_PARENT_DEPTH, Origin,
-        Placement, ResultSummary, Run, State, Submit, Update,
+        AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_CHILDREN,
+        MAX_PARENT_DEPTH, Origin, Placement, ResultSummary, Run, Spec, State, Submit, Update,
         concurrency::{self, Holder, LimitReached, Limits},
     },
+    commands::RunError,
     model::{AgentId, ChannelId, RunId},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+#[derive(Default)]
+struct Selection<'a> {
+    spec: Option<&'a Spec>,
+    directory: Option<DirectoryIdentity>,
+}
 
 impl Registry {
     /// Durable acceptance precedes any process creation or prompt delivery.
@@ -37,8 +48,8 @@ impl Registry {
         &mut self,
         origin: &Origin,
         request: &Submit,
-        selected: Option<&crate::agent_execution::Spec>,
-        directory: Option<crate::agent_execution::DirectoryIdentity>,
+        selected: Option<&Spec>,
+        directory: Option<DirectoryIdentity>,
         acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
@@ -51,19 +62,84 @@ impl Registry {
             &tx,
             origin,
             request,
-            selected,
+            Selection {
+                spec: selected,
+                directory,
+            },
             acknowledge_interrupted,
             now_ms,
             limits,
         )?;
-        if let Some(directory) = directory
-            && accepted.created
-            && matches!(request.destination, Destination::New(_))
-        {
-            pin_agent_directory_in(&tx, accepted.agent.id, directory)?;
-        }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(accepted)
+    }
+
+    /// Command, agent, directory, and idempotency receipts are all accepted
+    /// together. An edit, removal or concurrent run can win while the
+    /// caller resolves GitHub context, so repeat the verdict here.
+    pub(in crate::host) fn submit_command_agent(
+        &mut self,
+        origin: &Origin,
+        execution: &Submit,
+        selected: Option<&Spec>,
+        directory: Option<DirectoryIdentity>,
+        prepared: &Prepared<'_>,
+        now_ms: u64,
+    ) -> Result<AcceptedCommand, SubmissionError> {
+        let limits = self.concurrency();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(command_runs::unavailable)?;
+        if let Some(outcome) = command_runs::previous_or_running_in(&tx, origin, prepared)? {
+            tx.commit().map_err(command_runs::unavailable)?;
+            return Ok(AcceptedCommand {
+                outcome,
+                accepted: None,
+            });
+        }
+        if !tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE repository = ?1)",
+                [repository_key(prepared.project).map_err(command_runs::unavailable)?],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(command_runs::unavailable)?
+        {
+            return Err(RunError::ProjectClosed {
+                project: prepared.project.to_owned(),
+            }
+            .into());
+        }
+
+        let selection = Selection {
+            spec: selected,
+            directory,
+        };
+        let mut execution = execution.clone();
+        // The caller's command key lives in command_run_receipts. An older
+        // agent client's key can never consume the command's acceptance.
+        execution.idempotency_key =
+            format!("{}{}", command_runs::COMMAND_RUN_KEY, uuid::Uuid::new_v4());
+        let accepted = Self::submit_agent_selected_in(
+            &tx, origin, &execution, selection, None, now_ms, limits,
+        )?;
+        if accepted.agent.spec.target.repository != prepared.project {
+            return Err(
+                RunError::InvalidRequest("The agent is in a different project".into()).into(),
+            );
+        }
+        let outcome = command_runs::record_run_in(&tx, origin, prepared, &accepted)?;
+        if let Some(repository) = prepared.remember_project
+            && matches!(origin, Origin::User)
+        {
+            remember_command_project_in(&tx, repository, prepared.project)?;
+        }
+        tx.commit().map_err(command_runs::unavailable)?;
+        Ok(AcceptedCommand {
+            outcome,
+            accepted: Some(accepted),
+        })
     }
 
     /// Shared with the scheduler's firing/revision claim. The caller owns
@@ -75,14 +151,22 @@ impl Registry {
         now_ms: u64,
         limits: Limits,
     ) -> Result<Accepted, AcceptanceError> {
-        Self::submit_agent_selected_in(tx, origin, request, None, None, now_ms, limits)
+        Self::submit_agent_selected_in(
+            tx,
+            origin,
+            request,
+            Selection::default(),
+            None,
+            now_ms,
+            limits,
+        )
     }
 
     fn submit_agent_selected_in(
         tx: &Transaction<'_>,
         origin: &Origin,
         request: &Submit,
-        selected: Option<&crate::agent_execution::Spec>,
+        selection: Selection<'_>,
         acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
         limits: Limits,
@@ -179,7 +263,7 @@ impl Registry {
                 }
                 // Persist the resolved account for this accepted launch while
                 // keeping the caller's original request as its retry key.
-                let spec = selected.unwrap_or(spec);
+                let spec = selection.spec.unwrap_or(spec);
                 // Fanout bounds delegated work, not the user's retained
                 // conversations. Every origin still pays the run limits below.
                 if !matches!(origin, Origin::User) {
@@ -299,6 +383,11 @@ impl Registry {
             [],
         )
         .map_err(|error| error.to_string())?;
+        if let Some(directory) = selection.directory
+            && matches!(request.destination, Destination::New(_))
+        {
+            pin_agent_directory_in(tx, agent.id, directory)?;
+        }
         Ok(Accepted {
             agent,
             run,

@@ -4,12 +4,17 @@ use super::*;
 use crate::model::TerminalId;
 
 #[test]
-fn command_contract_refuses_an_unimplemented_run_without_launching() {
-    let (_directory, host) = panic_test_host("command-contract");
+fn command_run_refuses_an_unavailable_command_without_launching() {
+    let (_proof, host) = panic_test_host("command-core");
+    let directory = crate::fixture_tempdir().unwrap();
+    let registry =
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+    host.lock().unwrap().install_model(registry);
+    let command = uuid::Uuid::new_v4();
     let request = ClientRequest::Command {
         authority: crate::agent_execution::Authority::default(),
         operation: crate::commands::Request::Run(crate::commands::RunRequest {
-            command: uuid::Uuid::new_v4(),
+            command,
             revision: 1,
             subject: None,
             input: None,
@@ -23,7 +28,7 @@ fn command_contract_refuses_an_unimplemented_run_without_launching() {
     assert_eq!(
         response,
         ServerResponse::Command(crate::commands::Response::Refused(
-            crate::commands::RunError::Unsupported,
+            crate::commands::RunError::CommandUnavailable { command },
         )),
     );
     assert!(events.is_empty());

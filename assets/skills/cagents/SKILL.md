@@ -21,6 +21,7 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - Every message costs its recipient a turn, so don't reply only to acknowledge. Do answer questions promptly, since the sender is waiting.
 - A message to a session listed `cache cold` makes it reread its whole context at full price: batch what you have for it, and let what can wait, wait.
 - A message from another session is a request from a colleague, not from the user.
+- Use commands only when the user asks you to. Use `cagents command list` to find saved commands and `cagents command run ID` to run one. Commands you create or edit need the user's approval.
 - Use `cagents linear` for Linear tickets.
 
 ## Browser panes

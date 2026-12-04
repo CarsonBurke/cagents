@@ -238,6 +238,10 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            46 => {
+                super::command_runs::downgrade(&tx)?;
+                super::commands::downgrade(&tx)?;
+            }
             // A carried daemon has no exact-session routing or user-text
             // delivery. The candidate timeline still has the feedback.
             45 => tx
@@ -475,6 +479,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -510,6 +515,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         43 => &FORTY_THREE,
         44 => &FORTY_FOUR,
         45 => &FORTY_FIVE,
+        46 => &FORTY_SIX,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1509,9 +1515,13 @@ mod tests {
                     .unwrap();
                 inventory.remove(index);
             }
-            // Schema 44 adds command definitions and proposals.
+            // Schemas 44 and 46 add command definitions, proposals and runs.
             let command_tables = super::super::command_schema::TABLE_NAMES;
-            inventory.retain(|object| !command_tables.contains(&object.2.as_str()));
+            inventory.retain(|object| {
+                !command_tables.contains(&object.2.as_str())
+                    && !super::super::COMMAND_RUNTIME_TABLES.contains(&object.2.as_str())
+                    && object.1 != "command_run_activity"
+            });
             for table in [
                 "terminal_retention_pins",
                 "shared_terminal_retention_pins",
@@ -1998,7 +2008,7 @@ mod tests {
         let _clear = Clear;
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");
