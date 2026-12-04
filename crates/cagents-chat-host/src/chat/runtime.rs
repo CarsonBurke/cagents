@@ -127,6 +127,7 @@ const IDLE_FRAME_BUFFER_CAPACITY: usize = 64 * 1024;
 const STATE_LIMIT: usize = 1024 * 1024;
 const QUEUE_LIMIT: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const OWNERSHIP_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
 /// How long provider frames can keep extending an unfinished initialization.
 /// Hooks, MCP servers and a large resume can legitimately outlast `IO_TIMEOUT`.
 const STARTUP_LIMIT: Duration = Duration::from_secs(300);
@@ -241,11 +242,6 @@ enum ActorCommand {
         written: Option<crossbeam_channel::Sender<()>>,
     },
     IdleCompact(Option<uuid::Uuid>),
-    CloseIfIdle {
-        generation: u64,
-        mode: IdleClose,
-        closed: crossbeam_channel::Sender<bool>,
-    },
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
     #[cfg(target_os = "macos")]
     VerifyUpdateRelease,
@@ -293,7 +289,20 @@ impl Drop for InputEffects {
     }
 }
 
-type CommandRequest = (ActorCommand, CommandReply);
+enum CommandRequest {
+    Actor(ActorCommand, CommandReply),
+    CloseIfIdle(IdleCloseRequest),
+}
+
+struct IdleCloseRequest {
+    generation: u64,
+    mode: IdleClose,
+    reply: crossbeam_channel::Sender<Result<bool, Rejection>>,
+    deadline: Instant,
+    /// Serializes the caller's timeout with publication of the decision.
+    acknowledgement: Arc<Mutex<()>>,
+}
+
 /// Where the actor answers a command: taken, or why not.
 type CommandReply = crossbeam_channel::Sender<Result<(), Rejection>>;
 
@@ -1184,6 +1193,7 @@ impl LocalHandle {
                     observe_next,
                     record_observer,
                     stop,
+                    release_native: release_native.clone(),
                     detached_work: detached_work.clone(),
                     retain_cleanup_receipt: retain_cleanup_receipt.clone(),
                     provider_parked,
@@ -1629,7 +1639,7 @@ impl LocalHandle {
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send((command, reply))
+            .try_send(CommandRequest::Actor(command, reply))
             .map_err(|error| match error {
                 crossbeam_channel::TrySendError::Full(_) => QueueRefusal::Full,
                 crossbeam_channel::TrySendError::Disconnected(_) => QueueRefusal::Closed,
@@ -1857,7 +1867,7 @@ impl LocalHandle {
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send((command, reply))
+            .try_send(CommandRequest::Actor(command, reply))
             .map_err(|error| {
                 let refusal = if error.is_full() {
                     QueueRefusal::Full
@@ -1875,32 +1885,51 @@ impl LocalHandle {
             && !self.0.stop.load(Ordering::Acquire)
     }
 
-    fn ownership_command(&self, command: ActorCommand) -> Result<(), String> {
+    fn enqueue_ownership_request(&self, request: CommandRequest) -> Result<(), String> {
         if !self.accepts_ownership_commands() {
             return Err("The provider actor is no longer accepting ownership commands".into());
         }
-        let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send((command, reply))
+            .try_send(request)
             .map_err(|error| format!("Chat command queue unavailable: {error}"))?;
         self.wake();
+        Ok(())
+    }
+
+    fn ownership_command(&self, command: ActorCommand) -> Result<(), String> {
+        let (reply, response) = crossbeam_channel::bounded(1);
+        self.enqueue_ownership_request(CommandRequest::Actor(command, reply))?;
         response
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(OWNERSHIP_ACKNOWLEDGEMENT)
             .map_err(|_| "Provider ownership command acknowledgement timed out".to_string())?
             .map_err(String::from)
     }
 
     fn claim_idle_close(&self, generation: u64, mode: IdleClose) -> Result<bool, String> {
-        let (closed, response) = crossbeam_channel::bounded(1);
-        self.ownership_command(ActorCommand::CloseIfIdle {
+        let (reply, response) = crossbeam_channel::bounded(1);
+        let acknowledgement = Arc::new(Mutex::new(()));
+        let deadline = Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT;
+        self.enqueue_ownership_request(CommandRequest::CloseIfIdle(IdleCloseRequest {
             generation,
             mode,
-            closed,
-        })?;
-        response
-            .try_recv()
-            .map_err(|error| format!("Provider idle close was not acknowledged: {error}"))
+            reply,
+            deadline,
+            acknowledgement: acknowledgement.clone(),
+        }))?;
+        match response.recv_deadline(deadline) {
+            Ok(result) => result.map_err(String::from),
+            Err(error) => {
+                let _guard = acknowledgement.lock().unwrap_or_else(|p| p.into_inner());
+                // A decision can arrive as the timed receive expires. Take it
+                // here or disconnect the reply before the actor can send it.
+                let result = response.try_recv();
+                drop(response);
+                result
+                    .map_err(|_| format!("Provider idle close was not acknowledged: {error}"))?
+                    .map_err(String::from)
+            }
+        }
     }
 
     /// False proves the actor was idle but its generation changed. No close
@@ -1989,7 +2018,10 @@ impl LocalHandle {
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send((ActorCommand::VerifyUpdateRelease, reply))
+            .try_send(CommandRequest::Actor(
+                ActorCommand::VerifyUpdateRelease,
+                reply,
+            ))
             .ok()?;
         self.wake();
         *pending = Some(response.clone());
@@ -2039,7 +2071,7 @@ impl LocalHandle {
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send((
+            .try_send(CommandRequest::Actor(
                 ActorCommand::UpdateSource(Box::new(SourceUpdate {
                     source,
                     execution_console,
@@ -3617,7 +3649,8 @@ struct Actor {
     observe_next: Arc<AtomicBool>,
     record_observer: Option<Arc<AtomicBool>>,
     stop: Arc<AtomicBool>,
-    /// What teardown leaves running; see [`ActorCommand::CloseIfIdle`].
+    release_native: Arc<AtomicBool>,
+    /// What teardown leaves running; see [`CommandRequest::CloseIfIdle`].
     detached_work: Arc<DetachedDecision>,
     retain_cleanup_receipt: Arc<AtomicBool>,
     provider_parked: Arc<AtomicBool>,
@@ -4182,7 +4215,7 @@ impl Actor {
         // when nobody is subscribed to its presentation.
         (self.notify)(Update::Presentation);
         while !self.stop.load(Ordering::Acquire) {
-            self.drain_commands(false)?;
+            let idle_close_granted = self.drain_commands(false)?;
             if !self.pending.is_empty() {
                 return Err("History reader attempted a provider write".into());
             }
@@ -4192,7 +4225,7 @@ impl Actor {
                 (self.notify)(Update::Presentation);
             }
             self.publish_resident_metadata();
-            if !self.incoming.is_empty() {
+            if idle_close_granted || !self.incoming.is_empty() {
                 continue;
             }
             let ([first, second], timeout) = self.metadata_poll(-1);
@@ -4376,7 +4409,7 @@ impl Actor {
                     ));
                 }
             }
-            self.drain_commands(provider_exited || closing.is_some())?;
+            let idle_close_granted = self.drain_commands(provider_exited || closing.is_some())?;
             // Parse every frame that already arrived. Gating this on an empty stdin
             // queue froze streaming for a whole turn against any provider that reads
             // stdin only between turns, then killed the session by blaming its
@@ -4641,6 +4674,10 @@ impl Actor {
                 (self.notify)(Update::Presentation);
             }
             self.publish_resident_metadata();
+            if idle_close_granted {
+                // Process the stop on the next pass without waiting for a wake.
+                continue;
+            }
             let timeout = if provider_exited
                 || frames_ready
                 || (self.queued <= QUEUE_BACKPRESSURE && !self.incoming.is_empty())
@@ -4912,7 +4949,9 @@ impl Actor {
         Ok(())
     }
 
-    fn drain_commands(&mut self, closing: bool) -> Result<(), String> {
+    /// Returns whether this batch granted an idle close.
+    fn drain_commands(&mut self, closing: bool) -> Result<bool, String> {
+        let mut idle_close_granted = false;
         for _ in 0..64 {
             // Backpressure applies to queued bytes, not to the mere existence of a
             // queued write: a provider that reads stdin only between turns keeps
@@ -4921,8 +4960,15 @@ impl Actor {
             if self.queued > QUEUE_BACKPRESSURE {
                 break;
             }
-            let Ok((command, reply)) = self.incoming.try_recv() else {
+            let Ok(request) = self.incoming.try_recv() else {
                 break;
+            };
+            let (command, reply) = match request {
+                CommandRequest::Actor(command, reply) => (command, reply),
+                CommandRequest::CloseIfIdle(request) => {
+                    idle_close_granted |= self.grant_idle_close(request, closing);
+                    continue;
+                }
             };
             let (command, effects) = match command {
                 ActorCommand::RetainedProvider {
@@ -5232,77 +5278,6 @@ impl Actor {
                     }
                     (None, Command::Interrupt)
                 }
-                ActorCommand::CloseIfIdle {
-                    generation,
-                    mode,
-                    closed,
-                } => {
-                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    // A stale generation must never hide new requests, child
-                    // work or pending transport. Only a proved idle actor can
-                    // return the retryable generation-change receipt.
-                    let readiness = self.update_readiness(&state);
-                    let retirement = matches!(mode, IdleClose::Retirement { .. });
-                    let decline = |reason| {
-                        if retirement {
-                            let _ = closed.send(false);
-                            let _ = reply.send(Ok(()));
-                        } else {
-                            let _ = refuse(reason);
-                        }
-                    };
-                    if readiness != UpdateReadiness::Idle {
-                        decline(idle_close_refusal(readiness, &state));
-                        continue;
-                    }
-                    if retirement || matches!(mode, IdleClose::Capacity(_)) {
-                        if state.background_tasks != 0 {
-                            decline(
-                                "The provider reports background tasks that closing would end"
-                                    .into(),
-                            );
-                            continue;
-                        }
-                        if !state.queued_messages.is_empty() {
-                            decline("The provider still has queued messages".into());
-                            continue;
-                        }
-                        if self.adapter.outcome_pending() || self.adapter.control_pending() {
-                            decline("The provider still owes a response".into());
-                            continue;
-                        }
-                    }
-                    // The boot clock is shared with the daemon. A timed-out
-                    // retirement can still be in either command queue, so
-                    // check its deadline here, immediately before granting it.
-                    if let IdleClose::Retirement { expires_at, .. } = mode
-                        && !crate::process::clock::since_boot().is_ok_and(|now| now < expires_at)
-                    {
-                        decline("Idle provider retirement expired".into());
-                        continue;
-                    }
-                    let unchanged = state.generation == generation;
-                    if unchanged {
-                        if let Some(detached) = mode.detached_work() {
-                            self.detached_work.decide(detached);
-                        }
-                        if matches!(mode, IdleClose::AccountSwitch(_))
-                            && matches!(
-                                state.native_continuity,
-                                super::NativeContinuity::Durable { .. }
-                            )
-                        {
-                            self.retain_cleanup_receipt.store(true, Ordering::Release);
-                        }
-                        if retirement {
-                            self.provider_parked.store(true, Ordering::Release);
-                        }
-                        self.stop.store(true, Ordering::Release);
-                    }
-                    let _ = closed.send(unchanged);
-                    let _ = reply.send(Ok(()));
-                    continue;
-                }
                 #[cfg(target_os = "macos")]
                 ActorCommand::VerifyUpdateRelease => {
                     let result = self
@@ -5540,10 +5515,79 @@ impl Actor {
                 }
             }
         }
-        if closing {
-            return Ok(());
+        if !closing && !idle_close_granted {
+            self.fill_history()?;
         }
-        self.fill_history()
+        Ok(idle_close_granted)
+    }
+
+    fn grant_idle_close(&self, request: IdleCloseRequest, closing: bool) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let retirement = matches!(request.mode, IdleClose::Retirement { .. });
+        // Only a proved idle actor can return the retryable generation-change
+        // receipt. A stale generation must not hide new work or pending I/O.
+        // A retirement is opportunistic, so its caller hears a decline as an
+        // ungranted close rather than an error.
+        let decline = |reason: String| {
+            if retirement {
+                Ok(false)
+            } else {
+                Err(Rejection::Refused(reason))
+            }
+        };
+        let readiness = self.update_readiness(&state);
+        let result = if closing || self.stop.load(Ordering::Acquire) {
+            Err(Rejection::Refused("Chat is closing".into()))
+        } else if readiness != UpdateReadiness::Idle {
+            decline(idle_close_refusal(readiness, &state))
+        } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
+            && state.background_tasks != 0
+        {
+            decline("The provider reports background tasks that closing would end".into())
+        } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
+            && !state.queued_messages.is_empty()
+        {
+            decline("The provider still has queued messages".into())
+        } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
+            && (self.adapter.outcome_pending() || self.adapter.control_pending())
+        {
+            decline("The provider still owes a response".into())
+        } else if let IdleClose::Retirement { expires_at, .. } = request.mode
+            // The boot clock is shared with the daemon, whose deadline this is.
+            && !crate::process::clock::since_boot().is_ok_and(|now| now < expires_at)
+        {
+            decline("Idle provider retirement expired".into())
+        } else {
+            Ok(state.generation == request.generation)
+        };
+        let granted = matches!(result, Ok(true));
+        let _guard = request
+            .acknowledgement
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if Instant::now() >= request.deadline || request.reply.try_send(result).is_err() || !granted
+        {
+            return false;
+        }
+        if let Some(detached) = request.mode.detached_work() {
+            self.detached_work.decide(detached);
+        }
+        if matches!(request.mode, IdleClose::AccountSwitch(_))
+            && matches!(
+                state.native_continuity,
+                super::NativeContinuity::Durable { .. }
+            )
+        {
+            self.retain_cleanup_receipt.store(true, Ordering::Release);
+        }
+        if retirement {
+            self.provider_parked.store(true, Ordering::Release);
+        }
+        if self.native_installed.load(Ordering::Acquire) {
+            self.release_native.store(true, Ordering::Release);
+        }
+        self.stop.store(true, Ordering::Release);
+        true
     }
     /// Asks the provider for the earlier page the transcript window has room
     /// for, which no reader asked for; see [`Store::fill`].
