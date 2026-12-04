@@ -27,6 +27,12 @@ pub enum Action {
     Copy(CardId, String),
     CopySelection(CardId, crate::terminal::SearchMatch),
     PasteClipboard(CardId),
+    ClipboardPasteRead {
+        card: CardId,
+        terminal: TerminalId,
+        execution: Option<uuid::Uuid>,
+        text: String,
+    },
     Paste(CardId, String),
     ConfirmPaste(CardId, bool),
     SelectAll(CardId),
@@ -767,6 +773,37 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_reply_can_only_open_confirmation_for_its_original_terminal_and_execution() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
+            panic!("terminal fixture");
+        };
+        let terminal = session.id;
+        let (handle, _keep_receiver) =
+            cagents_terminal_client::HostedTerminalHandle::blocked_commands_for_test(terminal);
+        app.cards.insert(card, CardRuntime::Terminal(handle.into()));
+        app.settings.confirm_multiline_paste = true;
+
+        let reply = |terminal, execution| Action::ClipboardPasteRead {
+            card,
+            terminal,
+            execution,
+            text: "first line\nsecond line".into(),
+        };
+        drop(app.handle_terminal_find(reply(TerminalId::new(), None)));
+        assert!(app.terminal_paste.is_none());
+        drop(app.handle_terminal_find(reply(terminal, Some(uuid::Uuid::new_v4()))));
+        assert!(app.terminal_paste.is_none());
+
+        drop(app.handle_terminal_find(reply(terminal, None)));
+        assert_eq!(
+            app.terminal_paste,
+            Some((card, "first line\nsecond line".into()))
+        );
+    }
+
+    #[test]
     fn paste_confirmation_dismisses_after_its_runtime_has_retired() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         let card = CardId::new();
@@ -910,6 +947,20 @@ impl Cagents {
                 }
                 return crate::ui_controls::return_focus(opener).map(cosmic::Action::App);
             }
+            Action::ClipboardPasteRead {
+                card,
+                terminal,
+                execution,
+                text,
+            } => {
+                let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
+                    return Task::none();
+                };
+                if handle.terminal_id() != terminal || handle.execution_instance() != execution {
+                    return Task::none();
+                }
+                Action::Paste(card, text)
+            }
             action => action,
         };
         let card = match &action {
@@ -928,7 +979,9 @@ impl Cagents {
             | Action::SelectAll(card)
             | Action::Clear(card)
             | Action::Refresh(card, _) => *card,
-            Action::CloseContext(_) | Action::DismissContext(..) => unreachable!("handled above"),
+            Action::CloseContext(_)
+            | Action::DismissContext(..)
+            | Action::ClipboardPasteRead { .. } => unreachable!("handled above"),
         };
         let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
             // Recovery may have parked the card while this timer was asleep.
@@ -955,7 +1008,9 @@ impl Cagents {
                 }
                 return Task::none();
             }
-            Action::CloseContext(_) | Action::DismissContext(..) => {
+            Action::CloseContext(_)
+            | Action::DismissContext(..)
+            | Action::ClipboardPasteRead { .. } => {
                 unreachable!("handled above")
             }
             Action::Context(_, point, selection, link) => {
@@ -987,8 +1042,15 @@ impl Cagents {
             }
             Action::PasteClipboard(_) => {
                 self.terminal_context = None;
+                let terminal = handle.terminal_id();
+                let execution = handle.execution_instance();
                 return iced::clipboard::read().and_then(move |text| {
-                    cosmic::task::message(Message::TerminalFind(Action::Paste(card, text)))
+                    cosmic::task::message(Message::TerminalFind(Action::ClipboardPasteRead {
+                        card,
+                        terminal,
+                        execution,
+                        text,
+                    }))
                 });
             }
             Action::Paste(_, text) => {

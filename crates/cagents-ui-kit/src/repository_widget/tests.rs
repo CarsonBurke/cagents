@@ -11854,7 +11854,7 @@ async fn context_menu_paste_reply(
         panic!("paste requests clipboard text");
     };
     before_reply(runtime);
-    channel.send(Some("pasted ".into())).unwrap();
+    channel.send(Ok(Some("pasted ".into()))).unwrap();
     let Some(Action::Output(reply)) = stream.next().await else {
         panic!("the clipboard read produces a paste reply");
     };

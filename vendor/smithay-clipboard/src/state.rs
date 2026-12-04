@@ -1,17 +1,16 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::io::{Error, ErrorKind, Result, Write};
 use std::marker::PhantomData;
-use std::mem;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use sctk::compositor::{CompositorHandler, CompositorState};
 use sctk::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
 use sctk::data_device_manager::data_offer::{DataOfferError, DataOfferHandler, DragOffer};
 use sctk::data_device_manager::data_source::{CopyPasteSource, DataSourceHandler};
-use sctk::data_device_manager::{DataDeviceManagerState, WritePipe};
+use sctk::data_device_manager::{DataDeviceManagerState, ReadPipe, WritePipe};
 use sctk::output::{OutputHandler, OutputState};
 use sctk::primary_selection::device::{PrimarySelectionDevice, PrimarySelectionDeviceHandler};
 use sctk::primary_selection::selection::{PrimarySelectionSource, PrimarySelectionSourceHandler};
@@ -46,12 +45,12 @@ use wayland_backend::client::ObjectId;
 use crate::dnd::state::DndState;
 use crate::dnd::{DndEvent, DndSurface};
 use crate::mime::{AsMimeTypes, MimeType};
+use crate::read::{self, ReadReply, MAX_READ_BYTES};
 use crate::text::Text;
 
 pub struct State<T> {
     pub primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub data_device_manager_state: Option<DataDeviceManagerState>,
-    pub reply_tx: Sender<Result<(Vec<u8>, MimeType)>>,
     pub exit: bool,
 
     registry_state: RegistryState,
@@ -86,7 +85,6 @@ impl<T: 'static + Clone> State<T> {
         globals: &GlobalList,
         queue_handle: &QueueHandle<Self>,
         loop_handle: LoopHandle<'static, Self>,
-        reply_tx: Sender<Result<(Vec<u8>, MimeType)>>,
     ) -> Option<Self> {
         let mut seats = HashMap::new();
 
@@ -122,7 +120,6 @@ impl<T: 'static + Clone> State<T> {
             loop_handle,
             exit: false,
             seat_state,
-            reply_tx,
             seats,
             primary_selection_mime_types: Rc::new(Default::default()),
             data_selection_mime_types: Rc::new(Default::default()),
@@ -175,27 +172,51 @@ impl<T: 'static + Clone> State<T> {
     }
 
     /// Load data for the given target.
-    pub fn load(&mut self, ty: Target, allowed_mime_types: &[MimeType]) -> Result<()> {
+    pub fn load(
+        &self,
+        ty: Target,
+        allowed_mime_types: &[MimeType],
+        deadline: Instant,
+        reply: ReadReply,
+    ) {
+        if Instant::now() >= deadline {
+            reply.send(Err(read::timed_out()));
+            return;
+        }
+
+        match self.receive_selection(ty, allowed_mime_types) {
+            Ok((pipe, mime)) => {
+                read::register(&self.loop_handle, pipe, mime, deadline, MAX_READ_BYTES, reply);
+            },
+            Err(err) => reply.send(Err(err)),
+        }
+    }
+
+    fn receive_selection(
+        &self,
+        ty: Target,
+        allowed_mime_types: &[MimeType],
+    ) -> Result<(ReadPipe, MimeType)> {
         let latest = self
             .latest_seat
             .as_ref()
             .ok_or_else(|| Error::new(ErrorKind::Other, "no events received on any seat"))?;
         let seat = self
             .seats
-            .get_mut(latest)
+            .get(latest)
             .ok_or_else(|| Error::new(ErrorKind::Other, "active seat lost"))?;
 
         if !seat.has_focus {
             return Err(Error::new(ErrorKind::Other, "client doesn't have focus"));
         }
 
-        let (read_pipe, mut mime_type) = match ty {
+        match ty {
             Target::Clipboard => {
                 let selection = seat
                     .data_device
                     .as_ref()
                     .and_then(|data| data.data().selection_offer())
-                    .ok_or_else(|| Error::new(ErrorKind::Other, "selection is empty"))?;
+                    .ok_or_else(|| Error::new(ErrorKind::NotFound, "selection is empty"))?;
 
                 let mime_type = selection
                     .with_mime_types(|offered| MimeType::find_allowed(offered, allowed_mime_types))
@@ -203,7 +224,7 @@ impl<T: 'static + Clone> State<T> {
                         Error::new(ErrorKind::NotFound, "supported mime-type is not found")
                     })?;
 
-                (
+                Ok((
                     selection.receive(mime_type.to_string()).map_err(|err| match err {
                         DataOfferError::InvalidReceive => {
                             Error::new(ErrorKind::Other, "offer is not ready yet")
@@ -211,14 +232,14 @@ impl<T: 'static + Clone> State<T> {
                         DataOfferError::Io(err) => err,
                     })?,
                     mime_type,
-                )
+                ))
             },
             Target::Primary => {
                 let selection = seat
                     .primary_device
                     .as_ref()
                     .and_then(|data| data.data().selection_offer())
-                    .ok_or_else(|| Error::new(ErrorKind::Other, "selection is empty"))?;
+                    .ok_or_else(|| Error::new(ErrorKind::NotFound, "selection is empty"))?;
 
                 let mime_type = selection
                     .with_mime_types(|offered| MimeType::find_allowed(offered, allowed_mime_types))
@@ -226,38 +247,9 @@ impl<T: 'static + Clone> State<T> {
                         Error::new(ErrorKind::NotFound, "supported mime-type is not found")
                     })?;
 
-                (selection.receive(mime_type.to_string())?, mime_type)
+                Ok((selection.receive(mime_type.to_string())?, mime_type))
             },
-        };
-
-        // Mark FD as non-blocking so we won't block ourselves.
-        unsafe {
-            set_non_blocking(read_pipe.as_raw_fd())?;
         }
-
-        let mut reader_buffer = [0; 4096];
-        let mut content = Vec::new();
-        let _ = self.loop_handle.insert_source(read_pipe, move |_, file, state| {
-            let file = unsafe { file.get_mut() };
-            loop {
-                match file.read(&mut reader_buffer) {
-                    Ok(0) => {
-                        let _ = state
-                            .reply_tx
-                            .send(Ok((mem::take(&mut content), mem::take(&mut mime_type))));
-                        break PostAction::Remove;
-                    },
-                    Ok(n) => content.extend_from_slice(&reader_buffer[..n]),
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => break PostAction::Continue,
-                    Err(err) => {
-                        let _ = state.reply_tx.send(Err(err));
-                        break PostAction::Remove;
-                    },
-                };
-            }
-        });
-
-        Ok(())
     }
 
     fn send_request(&mut self, ty: Target, write_pipe: WritePipe, mime: String) {

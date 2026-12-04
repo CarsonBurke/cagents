@@ -322,10 +322,7 @@ impl<'a, Message: Clone + 'static> Widget<Message, crate::Theme, crate::Renderer
                                 self.inner.delete_selection(&mut tree.children[0]);
                             }
                             crate::widget::text_context_menu::TextCtxAction::Paste => {
-                                let content: String = clipboard
-                                    .read(iced_core::clipboard::Kind::Standard)
-                                    .unwrap_or_default();
-                                self.inner.paste_text(&mut tree.children[0], &content);
+                                self.inner.request_paste(&mut tree.children[0], clipboard);
                             }
                             crate::widget::text_context_menu::TextCtxAction::SelectAll => {
                                 self.inner.select_all(&mut tree.children[0]);

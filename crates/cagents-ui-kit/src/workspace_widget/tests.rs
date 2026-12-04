@@ -20,10 +20,12 @@ fn unfocused_file_editor_cannot_overwrite_a_finished_primary_selection() {
     struct PrimaryClipboard(Vec<String>);
 
     impl Clipboard for PrimaryClipboard {
-        fn read(&self, kind: clipboard::Kind) -> Option<String> {
-            (kind == clipboard::Kind::Primary)
-                .then(|| self.0.last().cloned())
-                .flatten()
+        fn read_text(&self, kind: clipboard::Kind, reply: Box<dyn FnOnce(Option<String>) + Send>) {
+            reply(if kind == clipboard::Kind::Primary {
+                self.0.last().cloned()
+            } else {
+                None
+            });
         }
 
         fn write(&mut self, kind: clipboard::Kind, contents: String) {
@@ -86,7 +88,7 @@ fn unfocused_file_editor_cannot_overwrite_a_finished_primary_selection() {
     let limits = layout::Limits::new(Size::ZERO, viewport.size());
     let mut tree = Tree::new(strip(&contents.borrow(), cards, &containers, &editors));
     let mut clipboard = PrimaryClipboard::default();
-    let mut send = |event: mouse::Event, point: Point| {
+    let mut send = |event: Event, point: Point| {
         let mut actions = Vec::new();
         {
             let contents = contents.borrow();
@@ -97,7 +99,7 @@ fn unfocused_file_editor_cannot_overwrite_a_finished_primary_selection() {
                 .layout(&mut tree, &renderer, &limits);
             element.as_widget_mut().update(
                 &mut tree,
-                &Event::Mouse(event),
+                &event,
                 Layout::new(&node),
                 mouse::Cursor::Available(point),
                 &renderer,
@@ -108,7 +110,10 @@ fn unfocused_file_editor_cannot_overwrite_a_finished_primary_selection() {
 
             // Focus follows mouse is off. After a press, run the same scoped
             // handoff as the app, preserving the editor's native pointer focus.
-            if matches!(event, mouse::Event::ButtonPressed(mouse::Button::Left)) {
+            if matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            ) {
                 let index = usize::from(point.x >= 320.0);
                 let mut stream = cosmic::iced::runtime::task::into_stream(
                     focus_card_if_outside::<()>(containers[index].clone(), editors[index].clone()),
@@ -141,23 +146,51 @@ fn unfocused_file_editor_cannot_overwrite_a_finished_primary_selection() {
 
     let b_start = Point::new(340.0, 20.0);
     let b_end = Point::new(430.0, 20.0);
-    send(mouse::Event::ButtonPressed(mouse::Button::Left), b_start);
-    send(mouse::Event::CursorMoved { position: b_end }, b_end);
-    send(mouse::Event::ButtonReleased(mouse::Button::Left), b_end);
+    send(
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        b_start,
+    );
+    send(
+        Event::Mouse(mouse::Event::CursorMoved { position: b_end }),
+        b_end,
+    );
+    send(
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        b_end,
+    );
     let stale = contents.borrow()[1].selection().expect("B has a selection");
 
     let a_start = Point::new(20.0, 20.0);
     let a_end = Point::new(110.0, 20.0);
-    send(mouse::Event::ButtonPressed(mouse::Button::Left), a_start);
-    send(mouse::Event::CursorMoved { position: a_end }, a_end);
+    send(
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        a_start,
+    );
+    send(
+        Event::Mouse(mouse::Event::CursorMoved { position: a_end }),
+        a_end,
+    );
     let fresh = contents.borrow()[0].selection().expect("A has a selection");
     assert_ne!(fresh, stale);
     assert_eq!(contents.borrow()[1].selection().as_ref(), Some(&stale));
-    send(mouse::Event::ButtonReleased(mouse::Button::Left), a_end);
+    send(
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        a_end,
+    );
 
-    let pasted = send(mouse::Event::ButtonPressed(mouse::Button::Middle), a_end);
+    let click = send(
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)),
+        a_end,
+    );
+    assert!(matches!(click.as_slice(), [(0, Action::Click(_))]));
+    let pasted = send(
+        Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        )),
+        a_end,
+    );
     assert!(
-        matches!(pasted.as_slice(), [(0, Action::Click(_)), (0, Action::Edit(Edit::Paste(text)))] if text.as_str() == fresh),
+        matches!(pasted.as_slice(), [(0, Action::Edit(Edit::Paste(text)))] if text.as_str() == fresh),
         "middle click must paste A's new selection, got {pasted:?}"
     );
     assert_eq!(clipboard.0, vec![stale, fresh]);

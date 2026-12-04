@@ -40,6 +40,9 @@ pub enum Event {
         iced_accessibility::accesskit::ActionRequest,
     ),
 
+    /// A clipboard transfer failed.
+    ClipboardReadFailed,
+
     /// A DnD event.
     Dnd(DndEvent<DndSurface>),
 

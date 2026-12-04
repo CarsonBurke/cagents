@@ -1,8 +1,7 @@
 //! Bounded raw selection reads for the X11 backend, including ICCCM INCR.
 //!
 //! Each read owns a fresh requestor connection: abandoned transfers and their
-//! queued events cannot contaminate a later paste. Wayland still uses
-//! window_clipboard's existing implementation.
+//! queued events cannot contaminate a later paste.
 use crate::core::clipboard::Kind;
 use clipboard_x11::Context;
 use std::{
@@ -29,6 +28,7 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TARGET_BYTES: usize = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+#[derive(Clone)]
 pub(super) struct Reader {
     display: String,
 }

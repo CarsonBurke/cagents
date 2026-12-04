@@ -21,6 +21,7 @@ use apply::Apply;
 use iced::Limits;
 use iced::clipboard::dnd::{DndAction, DndEvent, OfferEvent, SourceEvent};
 use iced::clipboard::mime::AsMimeTypes;
+use iced_core::clipboard::{Kind, PendingText};
 use iced_core::event::{self, Event};
 use iced_core::input_method::{self, InputMethod, Preedit};
 use iced_core::mouse::{self, click};
@@ -634,7 +635,7 @@ where
                 f.focused = false;
                 f
             });
-            state.is_pasting = None;
+            state.cancel_pastes();
             state.dragging_state = None;
         }
         let old_value = state
@@ -727,11 +728,6 @@ where
             );
         } else {
             self.is_read_only = state.is_read_only;
-        }
-
-        // Stop pasting if input becomes disabled
-        if !self.manage_value && self.on_input.is_none() {
-            state.is_pasting = None;
         }
 
         let mut children: Vec<_> = self
@@ -994,6 +990,7 @@ where
             state.is_focused = None;
             state.context_menu_position = None;
             state.dragging_state = None;
+            state.cancel_pastes();
             if let Some(on_unfocus) = self.on_unfocus.as_ref() {
                 shell.publish(on_unfocus.clone());
             }
@@ -1081,28 +1078,21 @@ where
             if let Some(action) =
                 crate::widget::text_context_menu::take_pending_action(&pending_action)
             {
-                let state = tree.state.downcast_mut::<State>();
+                use iced_core::widget::text::HasSelectableText;
                 match action {
                     crate::widget::text_context_menu::TextCtxAction::Copy => {}
                     crate::widget::text_context_menu::TextCtxAction::Cut => {
+                        let state = tree.state.downcast_mut::<State>();
                         let contents = state.delete_selection();
                         if let Some(on_input) = self.on_input.as_deref() {
                             shell.publish((on_input)(contents));
                         }
                     }
                     crate::widget::text_context_menu::TextCtxAction::Paste => {
-                        let content: String = clipboard
-                            .read(iced_core::clipboard::Kind::Standard)
-                            .unwrap_or_default();
-                        let filtered: String =
-                            content.chars().filter(|c| !c.is_control()).collect();
-                        let contents = state.paste_text(&filtered);
-                        if let Some(on_input) = self.on_input.as_deref() {
-                            shell.publish((on_input)(contents));
-                        }
+                        self.request_paste(tree, clipboard);
                     }
                     crate::widget::text_context_menu::TextCtxAction::SelectAll => {
-                        state.select_all();
+                        tree.state.downcast_mut::<State>().select_all();
                     }
                 }
             }
@@ -1565,7 +1555,7 @@ pub fn update<'a, Message: Clone + 'static>(
     drag_threshold: f32,
     always_active: bool,
 ) {
-    let update_cache = |state, value| {
+    let update_cache = |state: &mut State, value: &Value| {
         replace_paragraph(
             state,
             layout,
@@ -1584,6 +1574,33 @@ pub fn update<'a, Message: Clone + 'static>(
     };
     let unsecured_value = value;
     let value = &mut secured_value;
+
+    let on_paste_complete = on_input.map(|on_input| on_paste.unwrap_or(on_input));
+    let apply_paste = |value: &mut Value,
+                       cursor: &mut Cursor,
+                       tracked_value: &mut Value,
+                       paste: Value,
+                       shell: &mut Shell<'_, Message>| {
+        let mut editor = Editor::new(value, cursor);
+        editor.paste(paste);
+        let contents = editor.contents();
+        *tracked_value = Value::new(&contents);
+        if let Some(on_paste) = on_paste_complete {
+            shell.publish(on_paste(contents));
+        }
+    };
+    let refresh_paste = |state: &mut State, now| {
+        if let Some(focus) = state.is_focused.as_mut() {
+            focus.updated_at = now;
+            LAST_FOCUS_UPDATE.with(|x| x.set(now));
+        }
+        let visible_value = if is_secure {
+            state.tracked_value.secure()
+        } else {
+            state.tracked_value.clone()
+        };
+        update_cache(state, &visible_value);
+    };
 
     // NOTE: Clicks must be captured to prevent mouse areas behind them handling the same clicks.
 
@@ -1604,6 +1621,7 @@ pub fn update<'a, Message: Clone + 'static>(
         state.is_focused = None;
         state.context_menu_position = None;
         state.dragging_state = None;
+        state.cancel_pastes();
         if let Some(on_unfocus) = on_unfocus {
             shell.publish(on_unfocus.clone());
         }
@@ -1971,6 +1989,7 @@ pub fn update<'a, Message: Clone + 'static>(
             text,
             physical_key,
             modifiers,
+            repeat,
             ..
         }) => {
             state.keyboard_modifiers = *modifiers;
@@ -2031,46 +2050,21 @@ pub fn update<'a, Message: Clone + 'static>(
                             }
                         }
                         Some('v') => {
-                            let content = if let Some(content) = state.is_pasting.take() {
-                                content
-                            } else {
-                                let content: String = clipboard
-                                    .read(iced_core::clipboard::Kind::Standard)
-                                    .unwrap_or_default()
-                                    .chars()
-                                    .filter(|c| !c.is_control())
-                                    .collect();
-
-                                Value::new(&content)
-                            };
-
-                            let mut editor = Editor::new(unsecured_value, &mut state.cursor);
-
-                            editor.paste(content.clone());
-
-                            let contents = editor.contents();
-                            let unsecured_value = Value::new(&contents);
-                            state.tracked_value = unsecured_value.clone();
-
-                            if let Some(on_input) = on_input {
-                                let message = if let Some(paste) = &on_paste {
-                                    (paste)(contents)
-                                } else {
-                                    (on_input)(contents)
-                                };
-
-                                shell.publish(message);
+                            if !repeat {
+                                state.is_pasting = None;
+                                // Cache only when this key press is the sole reader.
+                                state.paste_held = state.pending_paste.is_empty();
+                                state.pending_paste.request(clipboard, Kind::Standard);
+                            } else if let Some(content) = state.is_pasting.clone() {
+                                apply_paste(
+                                    unsecured_value,
+                                    &mut state.cursor,
+                                    &mut state.tracked_value,
+                                    content,
+                                    shell,
+                                );
+                                refresh_paste(state, Instant::now());
                             }
-
-                            state.is_pasting = Some(content);
-
-                            let value = if is_secure {
-                                unsecured_value.secure()
-                            } else {
-                                unsecured_value
-                            };
-
-                            update_cache(state, &value);
                             shell.capture_event();
                             return;
                         }
@@ -2095,6 +2089,7 @@ pub fn update<'a, Message: Clone + 'static>(
                     };
 
                     state.is_pasting = None;
+                    state.paste_held = false;
 
                     if !state.keyboard_modifiers.command() && !modifiers.control() {
                         let mut editor = Editor::new(unsecured_value, &mut state.cursor);
@@ -2268,12 +2263,11 @@ pub fn update<'a, Message: Clone + 'static>(
         }
         Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => {
             if state.is_focused() {
-                match key {
-                    keyboard::Key::Character(c) if "v" == c => {
+                match key.as_ref() {
+                    keyboard::Key::Character("v")
+                    | keyboard::Key::Named(keyboard::key::Named::Insert) => {
                         state.is_pasting = None;
-                    }
-                    keyboard::Key::Named(keyboard::key::Named::Insert) => {
-                        state.is_pasting = None;
+                        state.paste_held = false;
                     }
                     keyboard::Key::Named(keyboard::key::Named::Tab)
                     | keyboard::Key::Named(keyboard::key::Named::ArrowUp)
@@ -2335,6 +2329,7 @@ pub fn update<'a, Message: Clone + 'static>(
                 shell.publish(message);
 
                 state.is_pasting = None;
+                state.paste_held = false;
                 let value = if is_secure {
                     unsecured_value.secure()
                 } else {
@@ -2360,7 +2355,33 @@ pub fn update<'a, Message: Clone + 'static>(
                 shell.request_redraw();
             }
         }
+        Event::Window(window::Event::Unfocused) => {
+            state.cancel_pastes();
+        }
         Event::Window(window::Event::RedrawRequested(now)) => {
+            if state.is_focused() && !state.is_read_only && (on_input.is_some() || manage_value) {
+                let mut pasted = false;
+                for text in state.pending_paste.drain_ready() {
+                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                    let content = Value::new(&filtered);
+                    if state.paste_held {
+                        state.is_pasting = Some(content.clone());
+                    }
+                    apply_paste(
+                        unsecured_value,
+                        &mut state.cursor,
+                        &mut state.tracked_value,
+                        content,
+                        shell,
+                    );
+                    pasted = true;
+                }
+                if pasted {
+                    refresh_paste(state, *now);
+                }
+            } else {
+                state.cancel_pastes();
+            }
             if let Some(focus) = state.is_focused.as_mut().filter(|f| f.focused) {
                 focus.now = *now;
 
@@ -3090,6 +3111,8 @@ pub struct State {
     dragging_state: Option<DraggingState>,
     dnd_offer: DndOfferState,
     is_pasting: Option<Value>,
+    paste_held: bool,
+    pending_paste: PendingText,
     last_click: Option<mouse::Click>,
     cursor: Cursor,
     preedit: Option<Preedit>,
@@ -3184,6 +3207,8 @@ impl State {
             dragging_state: None,
             dnd_offer: DndOfferState::default(),
             is_pasting: None,
+            paste_held: false,
+            pending_paste: PendingText::default(),
             last_click: None,
             cursor: Cursor::default(),
             preedit: None,
@@ -3245,8 +3270,14 @@ impl State {
             f
         });
         self.dragging_state = None;
-        self.is_pasting = None;
+        self.cancel_pastes();
         self.keyboard_modifiers = keyboard::Modifiers::default();
+    }
+
+    fn cancel_pastes(&mut self) {
+        self.is_pasting = None;
+        self.paste_held = false;
+        self.pending_paste.clear();
     }
 
     /// Moves the [`Cursor`] of the [`TextInput`] to the front of the input text.
@@ -3569,9 +3600,12 @@ impl<Message: Clone + 'static> iced_core::widget::text::HasSelectableText
         Some(state.delete_selection())
     }
 
-    fn paste_text(&self, tree: &mut WidgetTree, text: &str) -> Option<String> {
-        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-        let state = tree.state.downcast_mut::<State>();
-        Some(state.paste_text(&filtered))
+    fn request_paste(&self, tree: &mut WidgetTree, clipboard: &dyn Clipboard) {
+        if self.on_input.is_some() || self.manage_value {
+            let state = tree.state.downcast_mut::<State>();
+            state.is_pasting = None;
+            state.paste_held = false;
+            state.pending_paste.request(clipboard, Kind::Standard);
+        }
     }
 }

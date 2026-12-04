@@ -562,6 +562,11 @@ where
                             Control::Dnd(e) => {
                                 self.sender.start_send(Event::Dnd(e)).unwrap();
                             }
+                            Control::ClipboardReadCompleted { window, failed } => {
+                                self.sender
+                                    .start_send(Event::ClipboardReadCompleted { window, failed })
+                                    .unwrap();
+                            }
                             #[cfg(feature = "a11y")]
                             Control::Accessibility(id, event) => {
                                 self.process_event(
@@ -812,6 +817,10 @@ enum Event<Message: 'static> {
     },
     Exit,
     Dnd(dnd::DndEvent<dnd::DndSurface>),
+    ClipboardReadCompleted {
+        window: Option<window::Id>,
+        failed: bool,
+    },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
     #[cfg(feature = "a11y")]
@@ -844,6 +853,10 @@ enum Control {
     },
     SetAutomaticWindowTabbing(bool),
     Dnd(dnd::DndEvent<dnd::DndSurface>),
+    ClipboardReadCompleted {
+        window: Option<window::Id>,
+        failed: bool,
+    },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
     #[cfg(feature = "a11y")]
@@ -1234,6 +1247,7 @@ async fn run_instance<P>(
 
                 if !retained {
                     window.needs_draw = false;
+                    clipboard.set_read_window(id);
 
                     let interact_span = debug::interact(id);
                     let mut redraw_count = 0;
@@ -1585,6 +1599,7 @@ async fn run_instance<P>(
                         requested
                     };
 
+                    clipboard.set_read_window(id);
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
                         .expect("Get user interface")
@@ -1766,6 +1781,21 @@ async fn run_instance<P>(
             }
             Event::Exit => {
                 break;
+            }
+            Event::ClipboardReadCompleted { window, failed } => {
+                if let Some(id) = window {
+                    let Some(target) = window_manager.get_mut(id) else {
+                        continue;
+                    };
+                    target.request_draw();
+                }
+                if failed {
+                    runtime.broadcast(subscription::Event::Interaction {
+                        window: window.unwrap_or(window::Id::NONE),
+                        event: core::Event::ClipboardReadFailed,
+                        status: core::event::Status::Ignored,
+                    });
+                }
             }
             Event::Dnd(e) => {
                 use winit::raw_window_handle::HasWindowHandle;
@@ -2305,7 +2335,9 @@ where
         }
         Action::Clipboard(action) => match action {
             clipboard::Action::Read { target, channel } => {
-                let _ = channel.send(clipboard.read(target));
+                clipboard.read_text(target, None, move |result| {
+                    let _ = channel.send(result);
+                });
             }
             clipboard::Action::Write { target, contents } => {
                 clipboard.write(target, contents);
@@ -2314,8 +2346,9 @@ where
                 clipboard.write_data(kind, ClipboardStoreData(contents))
             }
             clipboard::Action::ReadData(allowed, tx, kind) => {
-                let contents = clipboard.read_data(kind, allowed);
-                _ = tx.send(contents);
+                clipboard.read_data(kind, allowed, move |result| {
+                    let _ = tx.send(result);
+                });
             }
         },
         Action::Window(action) => match action {
