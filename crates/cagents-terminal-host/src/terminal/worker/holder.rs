@@ -403,6 +403,28 @@ pub(super) fn spawn_reserved(
     let directory_fd = launch_directory.as_ref().map(|pin| pin.1.as_fd());
     #[cfg(test)]
     let fixture_runtime = command.get_env("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let registered_socket = recovery
+        .as_ref()
+        .map(|recovery| {
+            #[cfg(test)]
+            let directory = match &fixture_runtime {
+                Some(runtime) => runtime
+                    .join(crate::instance::runtime_subdirectory())
+                    .join("holders"),
+                None => registry::directory()?,
+            };
+            #[cfg(not(test))]
+            let directory = registry::directory()?;
+            let socket = registry::socket(&directory, recovery.source.id);
+            // A previous unconfirmed start can still own this endpoint.
+            // Refuse before the retry runs a second copy of the command.
+            match std::fs::symlink_metadata(&socket) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(socket),
+                Err(error) => Err(format!("Inspect terminal holder endpoint: {error}")),
+                Ok(_) => Err("A terminal holder already owns this endpoint".into()),
+            }
+        })
+        .transpose()?;
     // Every image that can start a holder has to be able to serve as one.
     // Referencing the entry here keeps the linker from discarding it.
     std::hint::black_box(&SERVE);
@@ -454,14 +476,16 @@ pub(super) fn spawn_reserved(
         Some(HolderPin::Child(pin.map_err(|error| {
             format!("watch terminal holder: {error}")
         })?));
-    let registered_id = recovery.as_ref().map(|recovery| recovery.source.id);
     let owner = registry::Process::read(holder.process.as_ref().unwrap().child.id() as i32)
         .map_err(|error| error.to_string())?;
-    holder.registered = recovery.is_some();
+    holder.registered = registered_socket.is_some();
 
     let command = postcard::to_stdvec(&command)
         .map(|command| STANDARD.encode(command))
         .map_err(|error| format!("encode terminal command: {error}"))?;
+    // The holder can launch as soon as it receives Spawn. Even a failed
+    // startup handshake must leave its registered endpoint recoverable.
+    holder.fresh_start_pending = holder.registered;
     let deadline = Instant::now() + START_TIMEOUT;
     let started = crate::descriptor_frame::send_json_with_fds_until(
         &holder.control,
@@ -502,23 +526,18 @@ pub(super) fn spawn_reserved(
                 "terminal holder speaks protocol {protocol}, expected {PROTOCOL}"
             ));
         }
-        Report::Failed(message) => return Err(message),
+        Report::Failed(message) => {
+            // The holder refused startup without a registered terminal.
+            holder.finish_fresh_start();
+            return Err(message);
+        }
         _ => return Err("terminal holder answered out of turn".into()),
     };
     crate::daemon::process_scope::warn_if_shared(owner.pid as u32, pid as u32);
     holder.protocol = PROTOCOL;
-    if let Some(id) = registered_id {
-        #[cfg(test)]
-        let directory = match fixture_runtime {
-            Some(runtime) => runtime
-                .join(crate::instance::runtime_subdirectory())
-                .join("holders"),
-            None => registry::directory()?,
-        };
-        #[cfg(not(test))]
-        let directory = registry::directory()?;
-        let record = registry::evidence(&registry::socket(&directory, id))?
-            .ok_or("New terminal holder has no discovery evidence")?;
+    if let Some(socket) = &registered_socket {
+        let record =
+            registry::evidence(socket)?.ok_or("New terminal holder has no discovery evidence")?;
         if record.holder != owner || record.root.pid != pid {
             return Err("New terminal holder evidence does not match its exact child".into());
         }
@@ -1011,6 +1030,7 @@ pub(super) struct Holder {
     acknowledged: Option<Receiver<Result<Acknowledgement, String>>>,
     detached: bool,
     recoverable_shutdown: bool,
+    fresh_start_pending: bool,
     adoption_pending: bool,
     registered: bool,
     screen_lost: bool,
@@ -1048,6 +1068,39 @@ impl Holder {
     }
     pub(super) fn prove_cleanup(&mut self) {
         self.cleanup_proved = true;
+        self.finish_fresh_start();
+    }
+
+    pub(super) fn finish_fresh_start(&mut self) {
+        self.fresh_start_pending = false;
+    }
+
+    pub(super) fn abort_fresh_start(
+        &mut self,
+        child: &HeldChild,
+        identity: Option<&super::RootIdentity>,
+        budget: super::ShutdownBudget,
+    ) {
+        let deadline = Instant::now() + budget.deadline;
+        let cleanup = || {
+            // If the family cannot be pinned, keep the holder and its process
+            // tree intact for recovery. A session scan misses jobs that left it.
+            let root = identity.ok_or("Terminal root identity unavailable")?;
+            let mut family = super::FrozenFamily::capture(root, deadline)?;
+            family.kill(deadline)?;
+            if !family.wait_until(deadline)? {
+                return Err("Terminal process cleanup remains unconfirmed".into());
+            }
+            super::confirm_exited_family(child, deadline)
+        };
+        match cleanup() {
+            Ok(()) => self.finish_fresh_start(),
+            Err(error) => tracing::warn!(
+                %error,
+                registered = self.registered,
+                "terminal startup cleanup remains unconfirmed"
+            ),
+        }
     }
 
     /// Only a checked close of the exact original family authorizes discarding
@@ -1142,6 +1195,7 @@ impl Holder {
             acknowledged: None,
             detached: false,
             recoverable_shutdown: false,
+            fresh_start_pending: false,
             adoption_pending: false,
             registered: false,
             screen_lost: false,
@@ -1201,7 +1255,9 @@ impl Holder {
 
 impl Drop for Holder {
     fn drop(&mut self) {
-        if self.adoption_pending {
+        if self.fresh_start_pending && !self.detached {
+            self.leave_after_unconfirmed_shutdown();
+        } else if self.adoption_pending {
             // A failed emulator/reader setup must leave the original process
             // adoptable. It never acquired authority to close that session.
             self.detached = true;
