@@ -1134,19 +1134,32 @@ mod tests {
         }
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        let repository = root.join("metadata");
+        git(
+            &root,
+            &[
+                "init",
+                "-q",
+                "--template=",
+                "-b",
+                "main",
+                "--separate-git-dir=metadata",
+                "checkout",
+            ],
+        );
         for name in ["a.txt", "b.txt"] {
-            std::fs::write(root.join(name), "before\n").unwrap();
+            std::fs::write(checkout.join(name), "before\n").unwrap();
         }
-        git(&root, &["init", "-q", "--template="]);
-        git(&root, &["add", "a.txt", "b.txt"]);
-        git(&root, &["commit", "-qm", "fixture"]);
+        git(&checkout, &["add", "a.txt", "b.txt"]);
+        git(&checkout, &["commit", "-qm", "fixture"]);
         for name in ["a.txt", "b.txt"] {
-            std::fs::write(root.join(name), "after\n").unwrap();
+            std::fs::write(checkout.join(name), "after\n").unwrap();
         }
         // Read as the device's daemon would, before this window is one on it.
         let snapshot = crate::repository::RepositoryService::system("git")
             .snapshot_with_options(
-                &root,
+                &checkout,
                 crate::repository::SnapshotOptions::default(),
                 &CancellationToken::default(),
             )
@@ -1160,25 +1173,40 @@ mod tests {
         crate::device::select(Some("diff-test")).unwrap();
         let mut app = super::super::super::tests::context_inspector_test_app(true);
         let project_id = ProjectId::new();
-        let worktree_id = crate::model::WorktreeId::new();
         *app.sidebar_model.projects = vec![SidebarProject::new(
             project_id,
             RepositoryId(project_id.as_uuid()),
             "Remote".into(),
-            root.join(".git"),
-            vec![sidebar::SidebarWorktree::from_durable(
-                worktree_id,
-                root.clone(),
-                Some("main".into()),
-            )],
+            repository.clone(),
+            Vec::new(),
             Vec::new(),
         )];
+        // The device's navigation reply establishes where the main checkout lives.
+        let generation = 1;
+        app.repository_generations.insert(project_id, generation);
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation,
+            result: Ok(crate::device_service::Navigation {
+                repository,
+                worktrees: vec![crate::device_service::NavigationWorktree {
+                    path: checkout.clone(),
+                    branch: Some("refs/heads/main".into()),
+                    ..Default::default()
+                }],
+            }),
+        }));
+        let worktree_id = crate::repository::stable_worktree_id(&checkout);
         drop(app.update(Message::Sidebar(SidebarAction::OpenWorktree {
             project_id,
             worktree_id,
-            path: root.clone(),
+            path: checkout.clone(),
         })));
-        let key = app.sidebar_state.active_worktree().cloned().unwrap();
+        let key = app
+            .sidebar_state
+            .active_worktree()
+            .expect("the device's main checkout opens")
+            .clone();
         app.sidebar_model.source_control =
             Some(sidebar::SourceControlModel::ready(key.clone(), &snapshot));
         let shown = |app: &Cagents| {
@@ -1196,6 +1224,7 @@ mod tests {
         assert!(app.device_ui.open, "the change opens in the device dialog");
         assert_eq!(shown(&app).as_deref(), Some("a.txt"));
         let diff = app.device_ui.diff.as_ref().unwrap();
+        assert_eq!(diff.request.worktree, checkout);
         assert_eq!(diff.request.basis, DiffBasis::IndexToWorktree);
         assert!(matches!(diff.content, Content::Loading));
         let read = diff.read;
