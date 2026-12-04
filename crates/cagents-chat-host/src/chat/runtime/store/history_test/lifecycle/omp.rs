@@ -67,13 +67,7 @@ fn independent_turn_does_not_finish_extension(modern: bool) {
     let reads = live
         .receive(json!({"type": "agent_end", "isTerminal": true, "messages": [delivery, answer]}));
     let probe = request(&reads, "type", "get_state");
-    assert!(matches!(
-        live.stored.completions.as_slice(),
-        [Event::TurnFinished {
-            key: None,
-            outcome: Kind::Succeeded
-        }]
-    ));
+    assert!(live.stored.completions.is_empty());
     assert_eq!(
         live.execution,
         [
@@ -113,7 +107,10 @@ fn independent_turn_does_not_finish_extension(modern: bool) {
     assert!(matches!(
         live.stored.completions.as_slice(),
         [
-            Event::TurnFinished { key: None, .. },
+            Event::TurnFinished {
+                key: None,
+                outcome: Kind::Succeeded
+            },
             Event::Execution { .. }
         ]
     ));
