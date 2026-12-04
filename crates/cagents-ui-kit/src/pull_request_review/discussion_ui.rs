@@ -76,16 +76,16 @@ struct Composer {
     ///
     /// The preview takes the editor's place, so nothing reads this while they
     /// type and a keystroke parses nothing.
-    markdown: Vec<markdown::Item>,
-    /// The preview's fences, highlighted when it was parsed.
+    markdown: Arc<[markdown::Item]>,
+    /// Highlights indexed when the preview's Markdown was parsed.
     fences: crate::code_fence::Fences,
 }
 
 impl Composer {
     /// Parses what the reader has written, for its preview.
     fn parse(&mut self, theme: crate::settings::EditorSyntaxTheme) {
-        self.markdown = markdown::parse(&self.content.text()).collect();
-        self.fences.sync(theme, [&self.markdown[..]]);
+        self.markdown = crate::code_fence::parse(&self.content.text());
+        self.fences.sync(theme, [&self.markdown]);
     }
 }
 
@@ -103,7 +103,7 @@ pub(super) struct DiscussionState {
     revision: u64,
     conversation: Option<Arc<PullRequestConversation>>,
     threads: HashMap<String, FileThreads>,
-    markdown: HashMap<String, Vec<markdown::Item>>,
+    markdown: HashMap<String, Arc<[markdown::Item]>>,
     /// The fences of every comment in [`Self::markdown`].
     fences: crate::code_fence::Fences,
     expanded: BTreeSet<String>,
@@ -186,14 +186,13 @@ impl DiscussionState {
     /// written in `theme`, unless they already are.
     pub(super) fn restyle(&mut self, theme: crate::settings::EditorSyntaxTheme) {
         if self.fences.theme() != Some(theme) {
-            self.fences
-                .sync(theme, self.markdown.values().map(Vec::as_slice));
+            self.fences.sync(theme, self.markdown.values());
         }
         if let Some(composer) = &mut self.composer
             && composer.preview
             && composer.fences.theme() != Some(theme)
         {
-            composer.fences.sync(theme, [&composer.markdown[..]]);
+            composer.fences.sync(theme, [&composer.markdown]);
         }
     }
 
@@ -268,7 +267,7 @@ impl State {
             destination: draft.destination,
             content: text_editor::Content::with_text(&draft.body),
             preview: false,
-            markdown: Vec::new(),
+            markdown: Arc::default(),
             fences: crate::code_fence::Fences::default(),
         });
     }
@@ -525,13 +524,12 @@ impl State {
                             .flat_map(|t| &t.comments)
                             .filter_map(|c| {
                                 c.id.as_ref()
-                                    .map(|id| (id.clone(), markdown::parse(&c.body).collect()))
+                                    .map(|id| (id.clone(), crate::code_fence::parse(&c.body)))
                             })
                             .collect();
-                        self.discussion.fences.sync(
-                            self.syntax_theme,
-                            self.discussion.markdown.values().map(Vec::as_slice),
-                        );
+                        self.discussion
+                            .fences
+                            .sync(self.syntax_theme, self.discussion.markdown.values());
                         self.discussion.conversation = Some(conversation);
                     }
                     Err(error) => {
@@ -653,6 +651,9 @@ impl State {
                     composer.preview = !composer.preview;
                     if composer.preview {
                         composer.parse(self.syntax_theme);
+                    } else {
+                        composer.markdown = Arc::default();
+                        composer.fences.clear();
                     }
                 }
             }
@@ -745,7 +746,7 @@ impl State {
                     destination: Destination::Line(anchor),
                     content: text_editor::Content::new(),
                     preview: false,
-                    markdown: Vec::new(),
+                    markdown: Arc::default(),
                     fences: crate::code_fence::Fences::default(),
                 });
             }
@@ -767,7 +768,7 @@ impl State {
                     destination: Destination::File(path),
                     content: text_editor::Content::new(),
                     preview: false,
-                    markdown: Vec::new(),
+                    markdown: Arc::default(),
                     fences: crate::code_fence::Fences::default(),
                 });
                 // File discussions sit above the first diff row.
@@ -785,7 +786,7 @@ impl State {
                     destination: Destination::Reply(id),
                     content: text_editor::Content::new(),
                     preview: false,
-                    markdown: Vec::new(),
+                    markdown: Arc::default(),
                     fences: crate::code_fence::Fences::default(),
                 });
             }
@@ -807,7 +808,7 @@ impl State {
                     destination: Destination::Edit(id),
                     content: text_editor::Content::with_text(&comment.body),
                     preview: false,
-                    markdown: Vec::new(),
+                    markdown: Arc::default(),
                     fences: crate::code_fence::Fences::default(),
                 });
             }
@@ -3408,5 +3409,22 @@ pub(crate) mod tests {
             state.discussion.fences.theme(),
             Some(EditorSyntaxTheme::Auto)
         );
+
+        let parsed = Arc::downgrade(&composer.markdown);
+        drop(state.update_discussion(Action::Preview));
+        let composer = state.discussion.composer.as_ref().unwrap();
+        assert!(!composer.preview);
+        assert!(
+            parsed.upgrade().is_none(),
+            "closing drops the parsed document"
+        );
+        assert!(composer.markdown.is_empty());
+        assert_eq!(composer.fences.len(), 0);
+
+        drop(state.update_discussion(Action::Preview));
+        let composer = state.discussion.composer.as_ref().unwrap();
+        assert!(composer.preview);
+        assert_eq!(composer.markdown.len(), 1);
+        assert_eq!(composer.fences.len(), 1);
     }
 }

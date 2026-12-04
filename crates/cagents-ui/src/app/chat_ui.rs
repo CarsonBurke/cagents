@@ -3998,7 +3998,7 @@ struct FileCompletionMemo {
 /// what the reader is writing should change.
 pub(super) struct PendingPlan {
     text: String,
-    pub(super) items: Vec<cosmic::widget::markdown::Item>,
+    pub(super) items: Arc<[cosmic::widget::markdown::Item]>,
     /// The plan's fences, highlighted when it was parsed.
     pub(super) fences: crate::code_fence::Fences,
     pub(super) feedback: text_editor::Content,
@@ -6671,7 +6671,7 @@ impl Runtime {
         self.syntax_theme = theme;
         self.preparation.clear();
         for plan in self.plans.values_mut() {
-            plan.fences.sync(theme, [&plan.items[..]]);
+            plan.fences.sync(theme, [&plan.items]);
         }
         for cached in self.cache.values_mut().chain(self.child_cache.values_mut()) {
             if cached.item.as_ref().is_some_and(|item| {
@@ -7935,14 +7935,14 @@ impl Runtime {
                 .entry(request.id.clone())
                 .or_insert_with(|| PendingPlan {
                     text: String::new(),
-                    items: Vec::new(),
+                    items: Arc::default(),
                     fences: crate::code_fence::Fences::default(),
                     feedback: text_editor::Content::new(),
                 });
             if plan.text != request.description {
                 plan.text = request.description.clone();
-                plan.items = cosmic::widget::markdown::parse(&request.description).collect();
-                plan.fences.sync(self.syntax_theme, [&plan.items[..]]);
+                plan.items = crate::code_fence::parse(&request.description);
+                plan.fences.sync(self.syntax_theme, [&plan.items]);
             }
         }
         if snapshot.composer != self.snapshot.composer

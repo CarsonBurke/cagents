@@ -9,14 +9,21 @@
 //! syntax theme chose for the current appearance. A syntax theme the reader
 //! chose that is dark in the light appearance, or light in the dark one, keeps
 //! its own background instead, so the ground always suits the palette. The
-//! highlighting is done where the Markdown is parsed, never while drawing.
+//! Markdown parser's output is indexed before it is shown. The syntax worker
+//! fills in the palettes while the document is already readable.
 
 use cosmic::{
     Element,
     iced::{self, Length, widget::text::Span},
     widget::{self, markdown},
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    future::ready,
+    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
+};
+
+use iced::futures::{Stream, StreamExt};
 
 use crate::{design, settings::EditorSyntaxTheme};
 
@@ -27,10 +34,94 @@ const HIGHLIGHT_LIMIT: usize = 64 * 1024;
 /// theme.
 #[derive(Debug, Default)]
 pub struct Fences {
+    pending: Option<Arc<Job>>,
     theme: Option<EditorSyntaxTheme>,
     /// The ground each palette needs instead of the sunken surface, if any.
     papers: [Option<Paper>; 2],
-    blocks: HashMap<blake3::Hash, Fence>,
+    blocks: HashMap<BlockId, Highlight>,
+    by_content: HashMap<blake3::Hash, Highlight>,
+    /// Pin the strings whose addresses key `blocks` for as long as it exists.
+    documents: Vec<Arc<[markdown::Item]>>,
+}
+
+type Highlight = Arc<OnceLock<Fence>>;
+
+/// Identity within a published parse. Each eligible block has its own nonempty
+/// info string, including when it has an empty body or duplicates another block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BlockId(usize);
+
+impl BlockId {
+    fn of(info: &str) -> Self {
+        Self(info.as_ptr() as usize)
+    }
+}
+
+#[derive(Debug)]
+struct Source {
+    language: Box<str>,
+    code: Box<str>,
+    output: Highlight,
+}
+
+#[derive(Debug)]
+struct Job {
+    theme: EditorSyntaxTheme,
+    sources: Mutex<Vec<Source>>,
+}
+
+// A queued request retains no source or spans after its owner is dropped.
+type Jobs = (
+    async_channel::Sender<Weak<Job>>,
+    async_channel::Receiver<Weak<Job>>,
+);
+static JOBS: LazyLock<Jobs> = LazyLock::new(async_channel::unbounded);
+
+/// Redraw when prepared highlights become available. The owner and its worker
+/// share slots belonging to one parse and syntax theme, so a redraw after an
+/// edit, theme change, or close cannot install any obsolete highlighting.
+pub fn updates() -> impl Stream<Item = ()> + Send + 'static {
+    JOBS.1
+        .clone()
+        .filter(|job| ready(job.strong_count() != 0))
+        .map(|job| async move {
+            tokio::task::spawn_blocking(move || Job::run(job))
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Markdown syntax worker failed");
+                    false
+                })
+        })
+        .buffer_unordered(2)
+        .filter_map(|published| ready(published.then_some(())))
+}
+
+impl Job {
+    fn run(owner: Weak<Self>) -> bool {
+        let Some(job) = owner.upgrade() else {
+            return false;
+        };
+        let theme = job.theme;
+        let sources = std::mem::take(&mut *job.sources.lock().expect("no work under lock"));
+        drop(job);
+        let current = || owner.strong_count() != 0;
+        if sources.is_empty() || !current() {
+            return false;
+        }
+        let _syntax = crate::diff_view::syntax_lease();
+        for Source {
+            language,
+            code,
+            output,
+        } in sources
+        {
+            let Some(fence) = Fence::highlight(&language, &code, theme, current) else {
+                return false;
+            };
+            let _ = output.set(fence);
+        }
+        current()
+    }
 }
 
 /// A palette's own background and default ink, for a palette that would not
@@ -66,44 +157,85 @@ struct Fence([Box<[Span<'static>]>; 2]);
 impl Fences {
     /// Makes these the fences of `documents` in `theme`.
     ///
-    /// A fence that was here already, in the same theme, is kept rather than
-    /// highlighted again, so editing a document costs only the fences the edit
-    /// changed; one no longer in `documents` is dropped.
+    /// Reuses settled highlights in the same theme and queues the remaining
+    /// fences. Each view can find a block by its identity in this parse.
     pub fn sync<'a>(
         &mut self,
         theme: EditorSyntaxTheme,
-        documents: impl IntoIterator<Item = &'a [markdown::Item]>,
+        documents: impl IntoIterator<Item = &'a Arc<[markdown::Item]>>,
     ) {
-        let mut previous = std::mem::take(&mut self.blocks);
+        self.pending = None;
+        self.blocks.clear();
+        self.documents.clear();
+        let mut previous = std::mem::take(&mut self.by_content);
         if self.theme.replace(theme) != Some(theme) {
             previous.clear();
             self.papers = [false, true].map(|dark| Paper::of(theme, dark));
         }
+        let mut sources = Vec::new();
         for items in documents {
-            code_blocks(items, &mut |language, code| {
-                let key = key(language, code);
-                if self.blocks.contains_key(&key) {
+            let before = self.blocks.len();
+            code_blocks(items, &mut |info, code| {
+                if code.len() > HIGHLIGHT_LIMIT {
                     return;
                 }
-                if let Some(fence) = previous
-                    .remove(&key)
-                    .or_else(|| Fence::highlight(language, code, theme))
-                {
-                    self.blocks.insert(key, fence);
-                }
+                let Some((info, language)) =
+                    info.and_then(|info| Some((info, fence_language(info)?)))
+                else {
+                    return;
+                };
+                let key = content_key(language, code);
+                let highlight = self.by_content.entry(key).or_insert_with(|| {
+                    if let Some(highlight) =
+                        previous.remove(&key).filter(|slot| slot.get().is_some())
+                    {
+                        return highlight;
+                    }
+                    let output = Highlight::default();
+                    sources.push(Source {
+                        language: language.into(),
+                        code: code.into(),
+                        output: output.clone(),
+                    });
+                    output
+                });
+                self.blocks.insert(BlockId::of(info), highlight.clone());
             });
+            if self.blocks.len() != before {
+                self.documents.push(items.clone());
+            }
+        }
+        if !sources.is_empty() {
+            let job = Arc::new(Job {
+                theme,
+                sources: Mutex::new(sources),
+            });
+            self.pending = Some(job.clone());
+            // The receiver lives for the duration of the application.
+            if !cfg!(test) {
+                JOBS.0
+                    .try_send(Arc::downgrade(&job))
+                    .expect("unbounded queue");
+            }
         }
     }
 
     /// Drops every fence, for Markdown that is gone.
     pub fn clear(&mut self) {
-        self.blocks.clear();
+        *self = Self::default();
     }
 
-    /// How many fences are highlighted.
+    /// How many fences are indexed.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.blocks.len()
+    }
+
+    #[cfg(test)]
+    fn finish(&self) {
+        if let Some(job) = &self.pending {
+            Job::run(Arc::downgrade(job));
+        }
     }
 
     /// The theme these fences were highlighted in, if any.
@@ -111,7 +243,8 @@ impl Fences {
         self.theme
     }
 
-    /// Draws a fence: highlighted if it is one of these, plain otherwise.
+    /// Draws a fence from the given parsed Markdown item. For a highlighting
+    /// lookup, pass the original info string borrowed from the item.
     pub fn view<'a, Message: 'a>(
         &'a self,
         settings: markdown::Settings,
@@ -119,25 +252,32 @@ impl Fences {
         code: &'a str,
     ) -> Element<'a, Message> {
         let palette = usize::from(cosmic::theme::is_dark());
-        let spans = self
-            .blocks
-            .get(&key(language, code))
-            .map(|fence| &fence.0[palette][..]);
+        let spans = self.highlight(language).map(|fence| &fence.0[palette][..]);
         code_block(settings, spans, code, self.papers[palette])
+    }
+
+    fn highlight(&self, info: Option<&str>) -> Option<&Fence> {
+        self.blocks.get(&BlockId::of(info?))?.get()
     }
 }
 
 impl Fence {
-    /// `code` highlighted in both of `theme`'s palettes, if a fence with this
-    /// info string and length is highlighted at all.
-    fn highlight(language: Option<&str>, code: &str, theme: EditorSyntaxTheme) -> Option<Self> {
-        let language = language.and_then(fence_language)?;
-        if code.len() > HIGHLIGHT_LIMIT {
+    /// `code` highlighted in both of `theme`'s palettes, unless superseded.
+    fn highlight(
+        language: &str,
+        code: &str,
+        theme: EditorSyntaxTheme,
+        current: impl Fn() -> bool,
+    ) -> Option<Self> {
+        if !current() {
             return None;
         }
         let mut highlighter = crate::diff_view::SnippetHighlighter::new(language, theme);
         let mut palettes: [Vec<Span<'static>>; 2] = Default::default();
         for (index, line) in body(code).split_inclusive('\n').enumerate() {
+            if !current() {
+                return None;
+            }
             let syntax = highlighter.line(line);
             let text = line
                 .strip_suffix("\r\n")
@@ -156,6 +296,11 @@ impl Fence {
         }
         Some(Self(palettes.map(Vec::into_boxed_slice)))
     }
+}
+
+/// Parses Markdown for this viewer, which supplies its own code highlighting.
+pub fn parse(source: &str) -> Arc<[markdown::Item]> {
+    markdown::parse_with_raw_code(source).collect()
 }
 
 /// Draws Markdown whose fences are `fences`.
@@ -279,9 +424,9 @@ fn body(code: &str) -> &str {
         .unwrap_or(code)
 }
 
-fn key(language: Option<&str>, code: &str) -> blake3::Hash {
+fn content_key(language: &str, code: &str) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(language.unwrap_or_default().as_bytes());
+    hasher.update(language.as_bytes());
     hasher.update(&[0]);
     hasher.update(code.as_bytes());
     hasher.finalize()
@@ -291,12 +436,20 @@ fn key(language: Option<&str>, code: &str) -> blake3::Hash {
 mod tests {
     use super::*;
 
-    fn parsed(text: &str) -> Vec<markdown::Item> {
-        markdown::parse(text).collect()
-    }
-
-    fn spans(fences: &Fences, language: &str, code: &str, dark: bool) -> *const Span<'static> {
-        fences.blocks[&key(Some(language), code)].0[usize::from(dark)].as_ptr()
+    fn fence_at<'a>(
+        fences: &'a Fences,
+        items: &[markdown::Item],
+        index: usize,
+    ) -> Option<&'a Fence> {
+        let mut result = None;
+        let mut current = 0;
+        code_blocks(items, &mut |info, _| {
+            if current == index {
+                result = fences.highlight(info);
+            }
+            current += 1;
+        });
+        result
     }
 
     /// #3430: in the light theme the words of `cargo clean && cargo build`
@@ -308,12 +461,13 @@ mod tests {
     /// it does in the transcript's fences.
     #[test]
     fn every_word_of_a_fence_reads_on_its_ground_in_either_appearance() {
-        let items = parsed(
+        let items = parse(
             "```sh\ncargo clean && cargo build --locked\n```\n\n```rust\nfn main() { let answer = \"42\"; }\n```\n",
         );
         for &syntax in EditorSyntaxTheme::ALL {
             let mut fences = Fences::default();
-            fences.sync(syntax, [&items[..]]);
+            fences.sync(syntax, [&items]);
+            fences.finish();
             for (theme, dark) in [
                 (cosmic::Theme::light(), false),
                 (cosmic::Theme::dark(), true),
@@ -323,6 +477,7 @@ mod tests {
                     |paper| (paper.background, paper.ink),
                 );
                 for fence in fences.blocks.values() {
+                    let fence = fence.get().expect("worker finished this fence");
                     for span in fence.0[usize::from(dark)].iter() {
                         if span.text.trim().is_empty() {
                             continue;
@@ -339,7 +494,7 @@ mod tests {
             }
         }
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items[..]]);
+        fences.sync(EditorSyntaxTheme::Auto, [&items]);
         assert_eq!(
             fences.papers,
             [None, None],
@@ -351,54 +506,81 @@ mod tests {
     fn fences_anywhere_in_a_document_are_highlighted_once_and_kept_across_edits() {
         let kept = "let kept = 1;\n";
         let mut fences = Fences::default();
-        let before = parsed(&format!(
+        let before = parse(&format!(
             "```rust\n{kept}```\n\n- item\n\n  ```sh\n  echo listed\n  ```\n\n> ```py\n> quoted = 1\n> ```\n\n```\nno language\n```\n"
         ));
-        fences.sync(EditorSyntaxTheme::Auto, [&before[..]]);
+        fences.sync(EditorSyntaxTheme::Auto, [&before]);
+        assert!(
+            fence_at(&fences, &before, 0).is_none(),
+            "initial view can draw plain code"
+        );
+        fences.finish();
         assert_eq!(
             fences.blocks.len(),
             3,
             "a fence naming no language is drawn plain"
         );
-        let first = spans(&fences, "rust", kept, false);
+        let first = fence_at(&fences, &before, 0).unwrap().0[0].as_ptr();
+        assert!(fence_at(&fences, &before, 1).is_some());
+        assert!(fence_at(&fences, &before, 2).is_some());
+        assert!(fence_at(&fences, &before, 3).is_none());
 
-        let after = parsed(&format!(
-            "# Edited\n\n```rust\n{kept}```\n\n```sh\necho new\n```\n"
+        let after = parse(&format!(
+            "# Edited\n\n```sh\necho new\n```\n\n```rust,ignore\n{kept}```\n\n```rust\n{kept}```\n"
         ));
-        fences.sync(EditorSyntaxTheme::Auto, [&after[..]]);
+        fences.sync(EditorSyntaxTheme::Auto, [&after]);
         assert_eq!(
-            fences.blocks.len(),
+            fences.by_content.len(),
             2,
-            "fences no longer in the document are dropped"
+            "old fences are dropped and repeated code shares one highlight"
         );
-        assert_eq!(
-            spans(&fences, "rust", kept, false),
-            first,
-            "an unchanged fence is not highlighted again"
-        );
+        assert!(fence_at(&fences, &before, 0).is_none());
+        assert!(fence_at(&fences, &after, 0).is_none());
+        for index in [1, 2] {
+            assert_eq!(
+                fence_at(&fences, &after, index).unwrap().0[0].as_ptr(),
+                first
+            );
+        }
+        let superseded = Arc::downgrade(fences.pending.as_ref().unwrap());
 
         let colors = |fences: &Fences| {
-            fences.blocks[&key(Some("rust"), kept)].0[0]
+            fence_at(fences, &after, 1).unwrap().0[0]
                 .iter()
                 .map(|span| span.color)
                 .collect::<Vec<_>>()
         };
         let auto = colors(&fences);
-        fences.sync(EditorSyntaxTheme::Mocha, [&after[..]]);
+        fences.sync(EditorSyntaxTheme::Mocha, [&after]);
         assert_eq!(fences.theme(), Some(EditorSyntaxTheme::Mocha));
+        assert!(!Job::run(superseded), "a replaced job cannot publish");
+        assert!(fence_at(&fences, &after, 1).is_none());
+        fences.finish();
         assert_ne!(colors(&fences), auto, "a new theme highlights again");
     }
 
     #[test]
     fn a_fence_draws_its_lines_without_a_blank_one_after_them() {
-        let items = parsed("```rust,ignore\nfn a() {}\r\nfn b() {}\n```\n");
+        let source = "```rust,ignore\nfn a() {}\r\nfn b() {}\n```\n";
+        let items = parse(source);
+        let [markdown::Item::CodeBlock { code, lines, .. }] = items.as_ref() else {
+            panic!("expected one fence");
+        };
+        let Some(markdown::Item::CodeBlock {
+            code: standard_code,
+            lines: standard_lines,
+            ..
+        }) = markdown::parse(source).next()
+        else {
+            panic!("expected one fence");
+        };
+        assert_eq!(code, &standard_code);
+        assert!(lines.is_empty());
+        assert!(!standard_lines.is_empty());
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items[..]]);
-        let fence = fences
-            .blocks
-            .values()
-            .next()
-            .expect("the fence is highlighted");
+        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.finish();
+        let fence = fence_at(&fences, &items, 0).expect("the fence is highlighted");
         for palette in &fence.0 {
             let text: String = palette.iter().map(|span| &*span.text).collect();
             assert_eq!(text, "fn a() {}\nfn b() {}");
@@ -406,11 +588,13 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_fence_is_drawn_plain() {
+    fn ineligible_fences_are_neither_indexed_nor_queued() {
         let code = "x\n".repeat(HIGHLIGHT_LIMIT);
-        let items = parsed(&format!("```rust\n{code}```\n"));
+        let items = parse(&format!("```rust\n{code}```\n\n```\nliteral output\n```\n"));
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items[..]]);
+        fences.sync(EditorSyntaxTheme::Auto, [&items]);
         assert!(fences.blocks.is_empty());
+        assert!(fences.by_content.is_empty());
+        assert!(fences.pending.is_none());
     }
 }

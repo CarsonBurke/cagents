@@ -494,7 +494,7 @@ struct EditorLanguageState {
     completion_epoch: CompletionEpoch,
     completion_popup: bool,
     selected: usize,
-    hover: Vec<markdown::Item>,
+    hover: Arc<[markdown::Item]>,
     /// The hover's fences, highlighted when it arrived.
     hover_fences: crate::code_fence::Fences,
     hover_at: Option<text_editor::Position>,
@@ -1100,7 +1100,7 @@ struct EditorDocument {
     /// How many times the content was read to infer its language.
     #[cfg(any(test, feature = "test-support"))]
     inferences: usize,
-    markdown_items: Vec<markdown::Item>,
+    markdown_items: Arc<[markdown::Item]>,
     /// Whether [`EditorDocument::markdown_items`] still describes the buffer.
     ///
     /// Parsing is the whole document's work and only the preview surface
@@ -1108,7 +1108,7 @@ struct EditorDocument {
     /// at the debounce boundary — or at the moment the preview is mounted,
     /// whichever comes first.
     markdown_stale: bool,
-    /// The preview's fences, highlighted when the items were parsed.
+    /// Highlights indexed when the preview's Markdown was parsed.
     fences: crate::code_fence::Fences,
     preview_text: String,
     diagrams: HashMap<blake3::Hash, preview::Diagram>,
@@ -1229,7 +1229,7 @@ impl EditorDocument {
             inferences: 0,
             // Source editing does not consume the preview AST. Parse only
             // when preview is first mounted, alongside its text snapshot.
-            markdown_items: Vec::new(),
+            markdown_items: Arc::default(),
             markdown_stale: true,
             fences: crate::code_fence::Fences::default(),
             preview_text: String::new(),
@@ -1673,21 +1673,20 @@ impl EditorDocument {
     /// that pays for a full document walk, and nothing reads
     /// [`EditorDocument::markdown_items`] until the preview is on screen.
     ///
-    /// The fences are highlighted here too, in `theme`, so drawing the
-    /// preview only looks them up.
+    /// Index the fences for the syntax worker and the preview.
     fn sync_markdown(&mut self, theme: crate::settings::EditorSyntaxTheme) {
         self.sync_language();
         if std::mem::take(&mut self.markdown_stale) {
             self.preview_text = self.content.text();
             self.markdown_items = if self.markdown {
-                markdown::parse(&self.preview_text).collect()
+                crate::code_fence::parse(&self.preview_text)
             } else {
-                Vec::new()
+                Arc::default()
             };
         } else if self.fences.theme() == Some(theme) {
             return;
         }
-        self.fences.sync(theme, [&self.markdown_items[..]]);
+        self.fences.sync(theme, [&self.markdown_items]);
     }
 }
 
@@ -3314,7 +3313,7 @@ impl RepositoryRuntime {
         self.discard_rendered_diffs();
         self.language
             .hover_fences
-            .sync(theme, [&self.language.hover[..]]);
+            .sync(theme, [&self.language.hover]);
         if self.markdown_mode == MarkdownMode::Preview
             && let DocumentState::Editable(document) = &mut self.document
         {
@@ -4346,7 +4345,7 @@ impl RepositoryRuntime {
         self.language.completion_popup = true;
         self.language.completion_epoch = CompletionEpoch::new();
         self.language.completions = items.into_iter().map(Arc::new).collect();
-        self.language.hover.clear();
+        self.language.hover = Arc::default();
         self.language.hover_fences.clear();
         self.language.hover_diagnostic = None;
     }
@@ -4378,10 +4377,10 @@ impl RepositoryRuntime {
 
     pub fn set_editor_hover(&mut self, markdown: Option<&str>, at: Option<LspPosition>) {
         self.language.hover_diagnostic = None;
-        self.language.hover = markdown.map_or_else(Vec::new, |raw| markdown::parse(raw).collect());
+        self.language.hover = markdown.map_or_else(Arc::default, crate::code_fence::parse);
         self.language
             .hover_fences
-            .sync(self.syntax_theme, [&self.language.hover[..]]);
+            .sync(self.syntax_theme, [&self.language.hover]);
         self.language.hover_at = at.and_then(|at| match &self.document {
             DocumentState::Editable(document) => caret_for_position(&document.content, at),
             _ => None,
@@ -4397,7 +4396,7 @@ impl RepositoryRuntime {
     pub fn dismiss_editor_results(&mut self) {
         self.language
             .retire_completions(&mut self.completion_intent);
-        self.language.hover.clear();
+        self.language.hover = Arc::default();
         self.language.hover_fences.clear();
         self.language.hover_diagnostic = None;
         self.language.hover_at = None;

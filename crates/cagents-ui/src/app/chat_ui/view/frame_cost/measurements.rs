@@ -108,6 +108,85 @@ impl Stages {
     }
 }
 
+#[tokio::test]
+#[ignore = "a measurement, not a check; see the module documentation"]
+async fn a_fence_heavy_document_beside_a_long_transcript() {
+    use cosmic::iced::futures::StreamExt as _;
+    use std::fmt::Write as _;
+
+    let mut source = String::from("# Build notes\n\n");
+    for block in 0..32 {
+        let language = if block % 8 == 7 { "" } else { "rust" };
+        let lines = if block % 8 >= 6 {
+            2_048
+        } else if block % 4 == 0 {
+            768
+        } else {
+            24
+        };
+        writeln!(source, "## Example {block}\n\n```{language}").unwrap();
+        for line in 0..lines {
+            writeln!(
+                source,
+                "let example_{block}_{line} = env.get(\"CARGO_TARGET_DIR\");"
+            )
+            .unwrap();
+        }
+        source.push_str("```\n\n");
+    }
+    let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_BODY);
+    let mut parse = Stage::default();
+    let mut highlighted = Stage::default();
+    let mut view = Stage::default();
+    let mut updates = std::pin::pin!(crate::code_fence::updates());
+    for cycle in 0..4 {
+        let clock = Instant::now();
+        let items = crate::code_fence::parse(&source);
+        let mut fences = crate::code_fence::Fences::default();
+        fences.sync(crate::settings::EditorSyntaxTheme::Auto, [&items]);
+        let elapsed = clock.elapsed();
+        println!(
+            "document cycle {cycle}: first parse {:.3} ms",
+            elapsed.as_secs_f64() * 1e3
+        );
+        parse.0.push(elapsed);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(30), updates.next())
+                .await
+                .expect("the document's worker publishes"),
+            Some(())
+        );
+        highlighted.0.push(clock.elapsed());
+        for frame in 0..WARMUP + SAMPLES {
+            let clock = Instant::now();
+            let element = std::hint::black_box(crate::code_fence::view(&items, settings, &fences));
+            let elapsed = clock.elapsed();
+            drop(element);
+            if frame >= WARMUP {
+                view.0.push(elapsed);
+            }
+        }
+    }
+    println!("{} bytes, 32 document fences", source.len());
+    parse.report("parse");
+    highlighted.report("highlighted");
+    view.report("view");
+
+    let items = transcript(16);
+    let mut parse = Stage::default();
+    for _ in 0..4 {
+        let (mut runtime, handle) = cold_runtime(&items);
+        let clock = Instant::now();
+        preparation::drain_fixture(&mut runtime);
+        parse.0.push(clock.elapsed());
+        let mut pane = Pane::showing(runtime, handle, items.clone());
+        pane.settle_geometry();
+        pane.sample(|_, _| {}).report();
+    }
+    println!("{} transcript items, 32 answer fences", items.len());
+    parse.report("parse");
+}
+
 #[test]
 #[ignore = "a measurement, not a check; see the module documentation"]
 fn a_streaming_frame_of_a_full_window() {
