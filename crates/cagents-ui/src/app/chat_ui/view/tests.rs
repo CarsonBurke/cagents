@@ -2791,8 +2791,26 @@ fn the_inspector_reads_ready_only_once_no_subagent_is_at_work() {
     // The conversation's own turn outranks its subagents.
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     assert_eq!(runtime.inspector_status().0, Some(Icon::AgentWorking));
+    // So does its own failure, which its tab still marks while a subagent's
+    // transcript is open, whether the subagents wait or work.
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = false;
+    snapshot.detail = "Turn failed".into();
+    assert_eq!(
+        runtime.inspector_status(),
+        (Some(Icon::Error), "Failed".to_owned())
+    );
+    assert_eq!(
+        runtime.parent_tab_state(),
+        Some((Icon::Error, "Failed".to_owned()))
+    );
+    Arc::make_mut(&mut runtime.snapshot).subagents[0].status = chat::ToolStatus::Running;
+    assert_eq!(
+        runtime.inspector_status(),
+        (Some(Icon::Error), "Failed".to_owned())
+    );
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.detail.clear();
     for child in &mut snapshot.subagents {
         child.status = chat::ToolStatus::Succeeded;
     }

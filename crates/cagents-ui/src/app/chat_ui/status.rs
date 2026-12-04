@@ -308,6 +308,26 @@ impl State {
         transitioning: bool,
         errs: bool,
     ) -> (Option<Icon>, &'a str) {
+        // How the conversation's own last turn ended, once it is at rest.
+        let settled = match self.finished {
+            Some(outcome) => {
+                let label = if outcome == "Finished" && errs {
+                    "Finished with error"
+                } else {
+                    outcome
+                };
+                Some((
+                    Some(match label {
+                        view::TURN_STOPPED => Icon::Ended,
+                        "Finished" => Icon::Check,
+                        _ => Icon::Error,
+                    }),
+                    label,
+                ))
+            }
+            None if errs => Some((Some(Icon::Error), "Error")),
+            None => None,
+        };
         if let Some(retained) = self.closed {
             (
                 Some(Icon::Close),
@@ -345,7 +365,27 @@ impl State {
                 .filter(|state| state.waits_on_user())
                 .unwrap_or(crate::sidebar::AttentionState::Waiting);
             (state.glyph(), state.look().label)
-        } else if !self.busy && self.children.waiting > 0 && self.children.working == 0 {
+        } else if self.busy && text.detail == chat::TURN_STOPPING {
+            (Some(Icon::AgentWorking), chat::TURN_STOPPING)
+        } else if self.busy && text.detail == chat::WAITING_ON_BACKGROUND_WORK {
+            (
+                Some(Icon::AgentBackground),
+                chat::WAITING_ON_BACKGROUND_WORK,
+            )
+        } else if self.busy {
+            (
+                Some(Icon::AgentWorking),
+                if self.activity != "Working" || text.detail.is_empty() {
+                    self.activity
+                } else {
+                    text.detail
+                },
+            )
+        } else if let Some(failed) = settled.filter(|(glyph, _)| *glyph == Some(Icon::Error)) {
+            // The conversation's own failure outranks what its subagents are
+            // still doing: their tabs say that.
+            failed
+        } else if self.children.waiting > 0 && self.children.working == 0 {
             (
                 Some(Icon::AgentWaiting),
                 one_or_many(
@@ -354,27 +394,14 @@ impl State {
                     "Subagents waiting",
                 ),
             )
-        } else if self.busy && text.detail == chat::TURN_STOPPING {
-            (Some(Icon::AgentWorking), chat::TURN_STOPPING)
-        } else if self.busy && text.detail == chat::WAITING_ON_BACKGROUND_WORK {
-            (
-                Some(Icon::AgentBackground),
-                chat::WAITING_ON_BACKGROUND_WORK,
-            )
-        } else if self.busy || self.children.working > 0 {
+        } else if self.children.working > 0 {
             (
                 Some(Icon::AgentWorking),
-                if !self.busy {
-                    one_or_many(
-                        self.children.working,
-                        "Subagent working",
-                        "Subagents working",
-                    )
-                } else if self.activity != "Working" || text.detail.is_empty() {
-                    self.activity
-                } else {
-                    text.detail
-                },
+                one_or_many(
+                    self.children.working,
+                    "Subagent working",
+                    "Subagents working",
+                ),
             )
         } else if self.children.on_background_work > 0 {
             // The conversation is at rest, but its chat still spins on its
@@ -387,22 +414,8 @@ impl State {
                     "Subagents waiting on background work",
                 ),
             )
-        } else if let Some(outcome) = self.finished {
-            let label = if outcome == "Finished" && errs {
-                "Finished with error"
-            } else {
-                outcome
-            };
-            (
-                Some(match label {
-                    view::TURN_STOPPED => Icon::Ended,
-                    "Finished" => Icon::Check,
-                    _ => Icon::Error,
-                }),
-                label,
-            )
-        } else if errs {
-            (Some(Icon::Error), "Error")
+        } else if let Some(settled) = settled {
+            settled
         } else if self.draft {
             (None, "Draft")
         } else if self.ready {
