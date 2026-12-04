@@ -966,7 +966,9 @@ fn pull_request_detail(
         }
     }
     if row.pull_request.is_some() && displayed_pull_request_state(row, now).is_none() {
-        detail.push("State unknown".into());
+        detail.push(crate::ui_controls::unknown_pull_request_state(
+            crate::pull_request_observations::conversation_confirmed_at(row),
+        ));
     } else if let Some(list) = list
         && list.forge_error.is_some()
         && let Some(at) = row.observed_at_unix_ms
@@ -1127,7 +1129,7 @@ fn row_parts<'a>(
             };
             let spoken = match state {
                 Some(state) => format!("{name}, {}, {number}", state.label().to_lowercase()),
-                None if row.pull_request.is_some() => format!("{name}, state unknown, {number}"),
+                None if row.pull_request.is_some() => format!("{name}, {number}"),
                 None => format!("{name}, state unknown"),
             };
             // The folder is said on hover of the number, beneath the title,
@@ -1468,9 +1470,10 @@ fn shows_open_state(state: Option<crate::sidebar::WorktreePullRequestState>) -> 
 fn details_confirmed_until(row: &ConversationPullRequest) -> Option<u64> {
     let pull_request = row.pull_request.as_ref()?;
     let state = crate::sidebar::WorktreePullRequestState::from_work(pull_request);
-    let at = row
-        .observed_at_unix_ms
-        .or(pull_request.read.map(|read| read.at_unix_ms));
+    let at = pull_request
+        .read
+        .map(|read| read.at_unix_ms)
+        .or(row.observed_at_unix_ms);
     Some(state.confirmed_until(at))
 }
 
@@ -2752,7 +2755,8 @@ mod tests {
         let now = Open.confirmed_until(row.observed_at_unix_ms);
         assert_eq!(detail_rows(&row, now - 1), 1);
 
-        row.pull_request.as_mut().unwrap().read = Some(crate::work::Read::new("fixture", now));
+        row.pull_request.as_mut().unwrap().read =
+            Some(crate::work::Read::new("fixture", 0).with_state_confirmation(now));
         assert_eq!(displayed_pull_request_state(&row, now), Some(Open));
         assert!(pull_request_marks(&row, Some(Open), now).is_empty());
         assert_eq!(detail_rows(&row, now), 0);

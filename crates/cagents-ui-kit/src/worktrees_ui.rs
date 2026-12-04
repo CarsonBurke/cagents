@@ -502,8 +502,11 @@ fn row_name(
     }
     if let Some(pr) = indicators.pull_request {
         name.push_str(&format!(", pull request #{}", pr.number));
-        if let Some(state) = pr.state {
+        if let Some(state) = pr.displayed_state() {
             name.push_str(&format!(" {}", state.label().to_lowercase()));
+        } else {
+            name.push_str(", ");
+            name.push_str(&pr.unknown_state_text());
         }
         if pr.review_requested() {
             name.push_str(", review requested");
@@ -1098,7 +1101,13 @@ impl<'a> View<'a> {
             .center(Length::Fixed(f32::from(design::ROW_ICON_SIZE)))
             .into()
         } else if let Some(pr) = indicators.pull_request {
-            crate::ui_controls::pull_request_state_glyph(pr.state, design::ROW_ICON_SIZE)
+            let state = pr.displayed_state();
+            let glyph = crate::ui_controls::pull_request_state_glyph(state, design::ROW_ICON_SIZE);
+            if state.is_some() {
+                glyph
+            } else {
+                crate::interaction::tooltip(glyph, pr.unknown_state_text())
+            }
         } else {
             widget::icon(
                 if primary {
@@ -1316,7 +1325,7 @@ impl<'a> View<'a> {
             // checkout is the one worth cleaning up.
             if let Some(
                 state @ (WorktreePullRequestState::Merged | WorktreePullRequestState::Closed),
-            ) = pr.state
+            ) = pr.displayed_state()
             {
                 facts.push(
                     design::caption(state.label())
@@ -1485,9 +1494,9 @@ impl<'a> View<'a> {
                 } else {
                     None
                 };
-                let merged = worktree
-                    .pull_request()
-                    .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
+                let merged = worktree.pull_request().is_some_and(|pr| {
+                    pr.displayed_state() == Some(WorktreePullRequestState::Merged)
+                });
                 items.push(
                     popover_item(
                         Icon::Delete.handle(),
@@ -1575,6 +1584,37 @@ mod tests {
             worktrees,
             vec![],
         )
+    }
+
+    #[test]
+    fn a_checkout_stops_announcing_a_closed_pull_request_when_its_state_expires() {
+        let mut project = project("widgets", vec![worktree("/src/widgets", "main", 0)]);
+        let mut pull_request = crate::sidebar::SidebarPullRequest::new(
+            project.id,
+            20,
+            "Change 20".into(),
+            "https://github.com/acme/widgets/pull/20".parse().unwrap(),
+            "main".into(),
+            None,
+            false,
+            crate::sidebar::CheckStatus::Unknown,
+        );
+        pull_request.state = Some(WorktreePullRequestState::Closed);
+        project.worktrees[0].set_pull_request(pull_request);
+        let announced = |tree: &SidebarWorktree| {
+            let indicators = crate::sidebar::worktree_indicators(tree);
+            row_name(tree, true, false, &indicators, 0)
+        };
+        let last_read = Some(1_000);
+        let expires = WorktreePullRequestState::Closed.confirmed_until(last_read);
+        project.refresh_pull_request_freshness(last_read, expires - 1);
+        assert!(announced(&project.worktrees[0]).contains("pull request #20 closed"));
+        project.refresh_pull_request_freshness(last_read, expires);
+        let name = announced(&project.worktrees[0]);
+        assert!(
+            name.contains("pull request #20, State unknown · GitHub not read since "),
+            "{name}"
+        );
     }
 
     fn worktree_labels(state: &State, projects: &[SidebarProject]) -> Vec<String> {

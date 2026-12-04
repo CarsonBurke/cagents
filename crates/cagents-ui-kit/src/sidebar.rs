@@ -1109,7 +1109,8 @@ impl SidebarProject {
         let mut changed = false;
         let mut next = None;
         let mut refresh = |row: &mut SidebarPullRequest| {
-            let state = row.state_confirmed_until(listed_at);
+            let last_confirmed = row.state_confirmed_at(listed_at);
+            let state = row.state.map(|state| state.confirmed_until(last_confirmed));
             let details = row
                 .state
                 .map(|state| state.confirmed_until(row.details_read_at.or(listed_at)));
@@ -1123,8 +1124,11 @@ impl SidebarProject {
                 state.is_some_and(|until| until <= now),
                 details.is_some_and(|until| until <= now),
             );
-            let changed = (row.state_expired, row.details_expired) != expired;
+            let lapsed_at = last_confirmed.filter(|_| expired.0);
+            let changed = (row.state_expired, row.details_expired) != expired
+                || row.lapsed_read_at != lapsed_at;
             (row.state_expired, row.details_expired) = expired;
+            row.lapsed_read_at = lapsed_at;
             changed
         };
         for row in rows {
@@ -1531,14 +1535,16 @@ impl SidebarWorktree {
         );
         if let Some(pr) = &self.chrome.pull_request {
             use std::fmt::Write as _;
-            let state = match pr.displayed_state() {
-                Some(WorktreePullRequestState::Draft) => "draft",
-                Some(WorktreePullRequestState::Open) => "open",
-                Some(WorktreePullRequestState::Closed) => "closed",
-                Some(WorktreePullRequestState::Merged) => "merged",
-                None => "unknown state",
-            };
-            let _ = write!(status, ", pull request #{} {state}", pr.number,);
+            let _ = write!(status, ", pull request #{}", pr.number);
+            match pr.displayed_state() {
+                Some(WorktreePullRequestState::Draft) => status.push_str(" draft"),
+                Some(WorktreePullRequestState::Open) => status.push_str(" open"),
+                Some(WorktreePullRequestState::Closed) => status.push_str(" closed"),
+                Some(WorktreePullRequestState::Merged) => status.push_str(" merged"),
+                None => {
+                    let _ = write!(status, ", {}", pr.unknown_state_text());
+                }
+            }
             if let Some(checks) = pr.active_checks() {
                 let _ = write!(status, ", checks {}", check_description(checks));
             }
@@ -1702,6 +1708,7 @@ pub struct SidebarPullRequest {
     details_read_at: Option<u64>,
     state_expired: bool,
     details_expired: bool,
+    lapsed_read_at: Option<u64>,
 }
 
 impl SidebarPullRequest {
@@ -1742,6 +1749,7 @@ impl SidebarPullRequest {
             details_read_at: None,
             state_expired: false,
             details_expired: false,
+            lapsed_read_at: None,
         }
     }
 
@@ -1797,9 +1805,19 @@ impl SidebarPullRequest {
         self.state.filter(|_| !self.state_expired)
     }
 
+    pub(crate) fn unknown_state_text(&self) -> String {
+        crate::ui_controls::unknown_pull_request_state(self.lapsed_read_at)
+    }
+
+    pub fn state_confirmed_at(&self, listed_at: Option<u64>) -> Option<u64> {
+        self.read
+            .map(crate::work::Read::state_confirmed_at)
+            .or(listed_at)
+    }
+
     pub fn state_confirmed_until(&self, listed_at: Option<u64>) -> Option<u64> {
         self.state
-            .map(|state| state.confirmed_until(self.read.map(|read| read.at_unix_ms).or(listed_at)))
+            .map(|state| state.confirmed_until(self.state_confirmed_at(listed_at)))
     }
 
     // Keep the last remote facts for a later refresh or reopening, but do not
@@ -10283,7 +10301,7 @@ fn worktree_view(
     let quick_delete = !primary
         && worktree
             .pull_request()
-            .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
+            .is_some_and(|pr| pr.displayed_state() == Some(WorktreePullRequestState::Merged));
     // A worktree's badges follow its status, so the delete covers them as
     // well as the end of its name.
     let grid = RowGrid::child(compact);
@@ -11049,17 +11067,17 @@ fn worktree_status_icon(
     crate::interaction::tooltip(
         worktree_status_glyph(worktree, update, ink),
         if update {
-            "Unread agent update"
+            Cow::Borrowed("Unread agent update")
         } else if let Some(pr) = &worktree.chrome.pull_request {
             match pr.displayed_state() {
-                Some(WorktreePullRequestState::Merged) => "Merged pull request",
-                Some(WorktreePullRequestState::Closed) => "Closed pull request",
-                Some(WorktreePullRequestState::Draft) => "Draft pull request",
-                Some(WorktreePullRequestState::Open) => "Open pull request",
-                None => "Pull request state unknown",
+                Some(WorktreePullRequestState::Merged) => Cow::Borrowed("Merged pull request"),
+                Some(WorktreePullRequestState::Closed) => Cow::Borrowed("Closed pull request"),
+                Some(WorktreePullRequestState::Draft) => Cow::Borrowed("Draft pull request"),
+                Some(WorktreePullRequestState::Open) => Cow::Borrowed("Open pull request"),
+                None => Cow::Owned(pr.unknown_state_text()),
             }
         } else {
-            "Worktree status"
+            Cow::Borrowed("Worktree status")
         },
     )
 }

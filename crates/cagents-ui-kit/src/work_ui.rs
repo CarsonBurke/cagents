@@ -5,6 +5,7 @@
 //! The daemon owns the board and pushes each changed one; this state only
 //! filters and presents it. A pin is shown at once and confirmed by the next
 //! board, so a card moves the moment it is moved.
+use crate::sidebar::WorktreePullRequestState;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use cosmic::{
@@ -312,6 +313,7 @@ pub struct State {
     error: Option<String>,
     now_unix_ms: u64,
     pull_request_now: u64,
+    forge_syncs: HashMap<PathBuf, u64>,
     pull_request_lapses_at: Option<u64>,
 }
 
@@ -443,6 +445,17 @@ impl State {
                     if self.problems_open && problems(&board, self.scope.as_deref()).is_empty() {
                         self.problems_open = false;
                     }
+                    self.forge_syncs = board
+                        .projects
+                        .iter()
+                        .filter_map(|project| {
+                            let crate::work::Forge::Synced { at_unix_ms, .. } = project.forge
+                            else {
+                                return None;
+                            };
+                            Some((project.repository.clone(), at_unix_ms))
+                        })
+                        .collect();
                     self.confirmed = Some(board);
                     self.apply_pins();
                     self.lost = None;
@@ -739,14 +752,30 @@ impl State {
         self.pull_request_lapses_at
     }
 
+    fn forge_sync(&self, item: &Item) -> Option<u64> {
+        self.forge_syncs.get(&item.project).copied()
+    }
+
     fn schedule_pull_request_lapse(&mut self) {
-        self.pull_request_lapses_at = self
+        let lifecycle = self
             .board
             .iter()
-            .chain(self.confirmed.iter())
+            .flat_map(|board| &board.items)
+            .filter_map(|item| {
+                let pr = item.pull_request.as_ref()?;
+                Some(
+                    WorktreePullRequestState::from_work(pr)
+                        .confirmed_until(pull_request_confirmed_at(pr, self.forge_sync(item))),
+                )
+            });
+        let details = self
+            .confirmed
+            .iter()
             .flat_map(|board| &board.items)
             .filter_map(|item| item.pull_request.as_ref())
-            .map(pull_request_confirmed_until)
+            .map(pull_request_details_until);
+        self.pull_request_lapses_at = lifecycle
+            .chain(details)
             .filter(|&at| at > self.pull_request_now && at != u64::MAX)
             .min();
     }
@@ -809,7 +838,7 @@ impl State {
                     .confirmed
                     .as_ref()
                     .and_then(|board| board.items[index].pull_request.as_ref())
-                    .is_some_and(|read| pull_request_confirmed_until(read) > self.pull_request_now);
+                    .is_some_and(|read| pull_request_details_until(read) > self.pull_request_now);
                 (item, details_confirmed)
             })
     }
@@ -1340,7 +1369,7 @@ impl State {
         let card = CardRef::of(item);
         let destination = primary_destination(item);
         let mut top = vec![
-            status_glyph(item, self.pull_request_now),
+            status_glyph(item, self.forge_sync(item), self.pull_request_now),
             design::heading(title(item))
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .ellipsize(iced::widget::text::Ellipsize::End(
@@ -1389,7 +1418,11 @@ impl State {
         let content = widget::column::with_children(lines).spacing(space::XS);
         let selected = self.menu.as_ref() == Some(&card);
         let button = widget::button::custom(content)
-            .name(open_name(item, self.pull_request_now))
+            .name(open_name(
+                item,
+                self.forge_sync(item),
+                self.pull_request_now,
+            ))
             .id(card.control_id("open"))
             .class(card_style(selected))
             .padding(space::S)
@@ -1411,7 +1444,7 @@ impl State {
         let card = CardRef::of(item);
         let destination = primary_destination(item);
         let mut title = vec![
-            status_glyph(item, self.pull_request_now),
+            status_glyph(item, self.forge_sync(item), self.pull_request_now),
             crate::ui_controls::FadeText::heading(title(item))
                 .width(Length::Fill)
                 .into(),
@@ -1459,7 +1492,11 @@ impl State {
         let selected = self.menu.as_ref() == Some(&card);
         let button =
             widget::button::custom(widget::column::with_children(lines).spacing(space::XXS))
-                .name(open_name(item, self.pull_request_now))
+                .name(open_name(
+                    item,
+                    self.forge_sync(item),
+                    self.pull_request_now,
+                ))
                 .id(card.control_id("open"))
                 .class(card_style(selected))
                 .padding([space::XS + space::XXS, space::S])
@@ -1535,11 +1572,15 @@ impl State {
         if let Some(pull_request) = &item.pull_request {
             // The leading glyph gives the state unless an agent's activity
             // has its place; then a small glyph among the marks says it.
-            let state = displayed_pull_request_state(pull_request, self.pull_request_now);
+            let fallback = self.forge_sync(item);
+            let state = displayed_pull_request_state(pull_request, fallback, self.pull_request_now);
             if !status_glyph_is_pull_request(item) {
                 marks.push(crate::interaction::tooltip(
                     crate::ui_controls::pull_request_state_glyph(state, size),
-                    pull_request_state_words(state),
+                    pull_request_state_words(
+                        state,
+                        pull_request_confirmed_at(pull_request, fallback),
+                    ),
                 ));
             }
             if state.is_some() && details_confirmed {
@@ -2020,11 +2061,11 @@ fn title(item: &Item) -> &str {
 
 /// A card's accessible name: what pressing it opens, and its state and
 /// column, which no word on it draws.
-fn open_name(item: &Item, now: u64) -> String {
+fn open_name(item: &Item, fallback: Option<u64>, now: u64) -> String {
     format!(
         "Open {}, {}",
         spoken_label(item),
-        status_words(item, now).replace(" · ", ", ")
+        status_words(item, fallback, now).replace(" · ", ", ")
     )
 }
 
@@ -2052,8 +2093,11 @@ fn session_state(state: ActivityState) -> &'static str {
     crate::sidebar::AttentionState::of_activity(state).map_or("Idle", |state| state.look().label)
 }
 
-fn status_glyph<'a>(item: &Item, now: u64) -> Element<'a, Action> {
-    crate::interaction::tooltip(leading_glyph(item, now), status_words(item, now))
+fn status_glyph<'a>(item: &Item, fallback: Option<u64>, now: u64) -> Element<'a, Action> {
+    crate::interaction::tooltip(
+        leading_glyph(item, fallback, now),
+        status_words(item, fallback, now),
+    )
 }
 
 /// What a card or row is called aloud: a pull request's title and number,
@@ -2082,13 +2126,14 @@ fn spoken_label(item: &Item) -> String {
 
 /// What a card's leading glyph says, and the column it is in: `Draft pull
 /// request · In review`. Its tooltip, and part of its accessible name.
-fn status_words(item: &Item, now: u64) -> String {
+fn status_words(item: &Item, fallback: Option<u64>, now: u64) -> String {
     let glyph = match Leading::of(item) {
         Leading::Working => "An agent is working".to_owned(),
         Leading::Waiting(state) => format!("An agent is {}", state.in_sentence()),
-        Leading::PullRequest(pull_request) => {
-            pull_request_state_words(displayed_pull_request_state(pull_request, now))
-        }
+        Leading::PullRequest(pull_request) => pull_request_state_words(
+            displayed_pull_request_state(pull_request, fallback, now),
+            pull_request_confirmed_at(pull_request, fallback),
+        ),
         Leading::Branch if item.branch.is_none() => "Detached worktree".to_owned(),
         Leading::Branch if item.worktree.is_some() => "Worktree".to_owned(),
         Leading::Branch => "Branch".to_owned(),
@@ -2096,7 +2141,7 @@ fn status_words(item: &Item, now: u64) -> String {
     format!("{glyph} · {}", item.column.label())
 }
 
-fn leading_glyph<'a>(item: &Item, now: u64) -> Element<'a, Action> {
+fn leading_glyph<'a>(item: &Item, fallback: Option<u64>, now: u64) -> Element<'a, Action> {
     match Leading::of(item) {
         Leading::Working => widget::container(crate::sidebar::attention_mark(
             crate::sidebar::AttentionState::Working,
@@ -2106,7 +2151,7 @@ fn leading_glyph<'a>(item: &Item, now: u64) -> Element<'a, Action> {
         .into(),
         Leading::Waiting(state) => crate::sidebar::attention_mark(state, design::ROW_ICON_SIZE),
         Leading::PullRequest(pull_request) => crate::ui_controls::pull_request_state_glyph(
-            displayed_pull_request_state(pull_request, now),
+            displayed_pull_request_state(pull_request, fallback, now),
             design::ROW_ICON_SIZE,
         ),
         // A checked-out branch is a worktree, drawn as the sidebar draws it.
@@ -2180,22 +2225,28 @@ fn with_tip<'a>(content: Element<'a, Action>, tip: Option<String>) -> Element<'a
     }
 }
 
-fn pull_request_confirmed_until(pull_request: &crate::work::PullRequest) -> u64 {
-    crate::sidebar::WorktreePullRequestState::from_work(pull_request)
-        .confirmed_until(pull_request.read.map(|read| read.at_unix_ms))
+fn pull_request_confirmed_at(pr: &crate::work::PullRequest, fallback: Option<u64>) -> Option<u64> {
+    pr.read
+        .map(crate::work::Read::state_confirmed_at)
+        .or(fallback)
+}
+
+fn pull_request_details_until(pr: &crate::work::PullRequest) -> u64 {
+    WorktreePullRequestState::from_work(pr).confirmed_until(pr.read.map(|read| read.at_unix_ms))
 }
 
 pub fn displayed_pull_request_state(
-    pull_request: &crate::work::PullRequest,
+    pr: &crate::work::PullRequest,
+    fallback: Option<u64>,
     now: u64,
-) -> Option<crate::sidebar::WorktreePullRequestState> {
-    (pull_request_confirmed_until(pull_request) > now)
-        .then(|| crate::sidebar::WorktreePullRequestState::from_work(pull_request))
+) -> Option<WorktreePullRequestState> {
+    let state = WorktreePullRequestState::from_work(pr);
+    (state.confirmed_until(pull_request_confirmed_at(pr, fallback)) > now).then_some(state)
 }
 
-fn pull_request_state_words(state: Option<crate::sidebar::WorktreePullRequestState>) -> String {
+fn pull_request_state_words(state: Option<WorktreePullRequestState>, at: Option<u64>) -> String {
     state.map_or_else(
-        || "Pull request state unknown".into(),
+        || crate::ui_controls::unknown_pull_request_state(at),
         |state| format!("{} pull request", state.label()),
     )
 }
@@ -3569,6 +3620,35 @@ mod tests {
     }
 
     #[test]
+    fn a_board_pull_request_ages_lifecycle_and_details_separately() {
+        let mut pr = PullRequest {
+            number: 42,
+            title: "Fix login redirect".into(),
+            url: "https://github.com/o/redact/pull/42".into(),
+            state: PullRequestState::Open,
+            draft: false,
+            head_oid: "a".into(),
+            contains_local_head: true,
+            checks: None,
+            review: None,
+            updated_at: String::new(),
+            read: None,
+        };
+        let open = WorktreePullRequestState::Open;
+        let due = open.confirmed_until(Some(1_000));
+        assert_eq!(displayed_pull_request_state(&pr, None, due - 1), None);
+        assert_eq!(
+            displayed_pull_request_state(&pr, Some(1_000), due - 1),
+            Some(open)
+        );
+        assert_eq!(displayed_pull_request_state(&pr, Some(1_000), due), None);
+
+        pr.read = Some(crate::work::Read::new("fixture", 1_000).with_state_confirmation(due));
+        assert_eq!(displayed_pull_request_state(&pr, None, due), Some(open));
+        assert_eq!(pull_request_details_until(&pr), due);
+    }
+
+    #[test]
     fn an_open_pull_request_says_its_checks_and_review_as_named_glyphs() {
         use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
         let mut pull_request = PullRequest {
@@ -3859,7 +3939,7 @@ mod tests {
             ActivityState::Working,
         )];
         assert_eq!(
-            open_name(&card, 0),
+            open_name(&card, None, 0),
             "Open pr-207-review, detached HEAD, An agent is working, In progress"
         );
         card.sessions.clear();
@@ -3927,7 +4007,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             [terminal(4), terminal(3), terminal(1), terminal(2)]
         );
-        assert!(status_words(&card, 0).starts_with("An agent is waiting for your permission"));
+        assert!(
+            status_words(&card, None, 0).starts_with("An agent is waiting for your permission")
+        );
         let (texts, names) = card_words(&state, &card);
         // One mark and its count, not a glyph per agent.
         assert_eq!(

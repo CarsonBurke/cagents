@@ -38,11 +38,15 @@ pub fn conversation_state(
 ) -> Option<(WorktreePullRequestState, u64)> {
     let pull_request = row.pull_request.as_ref()?;
     let state = WorktreePullRequestState::from_work(pull_request);
-    let at = pull_request
+    Some((state, state.confirmed_until(conversation_confirmed_at(row))))
+}
+
+pub fn conversation_confirmed_at(row: &ConversationPullRequest) -> Option<u64> {
+    let pull_request = row.pull_request.as_ref()?;
+    pull_request
         .read
-        .map(|read| read.at_unix_ms)
-        .max(row.observed_at_unix_ms);
-    Some((state, state.confirmed_until(at)))
+        .map(Read::state_confirmed_at)
+        .or(row.observed_at_unix_ms)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,22 +144,41 @@ impl Observations {
         updated_at: &str,
         newest: impl FnOnce() -> Lifecycle,
     ) -> bool {
-        let (Some(read), Some(key)) = (read, key(url)) else {
+        let (Some(mut read), Some(key)) = (read, key(url)) else {
             return false;
         };
         let key = (read.reader, key);
         let updated = updated_at.parse().ok();
         let before = self.0.get(&key);
-        if before.is_some_and(|known| {
+        let older_payload = before.is_some_and(|known| {
             (known.updated, known.read.at_unix_ms) >= (updated, read.at_unix_ms)
-        }) {
+        });
+        if older_payload
+            && before.is_some_and(|known| {
+                known.updated != updated
+                    || known.read.state_confirmed_at() >= read.state_confirmed_at()
+            })
+        {
             return false;
         }
         let newest = newest();
+        if let Some(known) = before {
+            if known.newest == newest {
+                let confirmed = known
+                    .read
+                    .state_confirmed_at()
+                    .max(read.state_confirmed_at());
+                read = (if older_payload { known.read } else { read })
+                    .with_state_confirmation(confirmed);
+            } else if older_payload {
+                return false;
+            }
+        }
         let changed = before.is_none_or(|known| {
             known.newest != newest
-                || lifecycle_state(&known.newest).confirmed_until(Some(known.read.at_unix_ms))
-                    <= read.at_unix_ms
+                || lifecycle_state(&known.newest)
+                    .confirmed_until(Some(known.read.state_confirmed_at()))
+                    <= read.state_confirmed_at()
         });
         self.0.insert(
             key,
@@ -176,11 +199,12 @@ impl Observations {
         let mut reads = self
             .0
             .values()
-            .map(|seen| seen.read.at_unix_ms)
+            .map(|seen| seen.read.state_confirmed_at())
             .collect::<Vec<_>>();
         reads.sort_unstable();
         let oldest = reads[KEPT / 4];
-        self.0.retain(|_, seen| seen.read.at_unix_ms > oldest);
+        self.0
+            .retain(|_, seen| seen.read.state_confirmed_at() > oldest);
     }
 
     fn seen(&self, reader: u64, url: &str) -> Option<&Seen> {
@@ -193,11 +217,13 @@ impl Observations {
     /// `row` as the newest read of its pull request has it, when that is
     /// otherwise.
     fn pull_request(&self, row: &PullRequest) -> Option<PullRequest> {
-        let seen = self.seen(row.read?.reader, &row.url)?;
+        let own_read = row.read?;
+        let seen = self.seen(own_read.reader, &row.url)?;
+        let read = own_read.with_state_confirmation(seen.read.state_confirmed_at());
         let newest = &seen.newest;
         if newest.matches(row) {
-            return (row.read? != seen.read).then(|| PullRequest {
-                read: Some(seen.read),
+            return (own_read != read).then(|| PullRequest {
+                read: Some(read),
                 ..row.clone()
             });
         }
@@ -213,7 +239,7 @@ impl Observations {
             contains_local_head: row.contains_local_head && same_head,
             checks: row.checks.filter(|_| same_head && same_phase),
             review: row.review.filter(|_| same_phase),
-            read: Some(seen.read),
+            read: Some(read),
             ..row.clone()
         })
     }
@@ -283,14 +309,7 @@ impl Observations {
         } else {
             Vec::new()
         };
-        // The row says how old its checks and review are while it has any.
-        let observed_at_unix_ms = if checks.is_empty() && shown.review.is_none() {
-            shown.read.map(|read| read.at_unix_ms)
-        } else {
-            row.observed_at_unix_ms
-        };
         Some(ConversationPullRequest {
-            observed_at_unix_ms,
             // Its lines are those of the head they were counted on.
             diff: row.diff.filter(|_| shown.head_oid == own.head_oid),
             checks,
@@ -302,12 +321,13 @@ impl Observations {
     /// Updates a row to the newest read of its pull request, and reports
     /// whether that changed it.
     pub(crate) fn show_sidebar(&self, row: &mut SidebarPullRequest) -> bool {
-        let Some(seen) = row
-            .read
-            .and_then(|read| self.seen(read.reader, row.url.as_str()))
-        else {
+        let Some(own_read) = row.read else {
             return false;
         };
+        let Some(seen) = self.seen(own_read.reader, row.url.as_str()) else {
+            return false;
+        };
+        let read = own_read.with_state_confirmation(seen.read.state_confirmed_at());
         let newest = &seen.newest;
         let same_head = row.head_oid.as_ref() == Some(&newest.head_oid);
         let own_open = matches!(
@@ -323,14 +343,14 @@ impl Observations {
         if same_head
             && (row.checks, row.state, row.draft) == (checks, state, newest.draft)
             && row.title == newest.title
-            && row.read == Some(seen.read)
+            && own_read == read
         {
             return false;
         }
         (row.checks, row.state, row.draft) = (checks, state, newest.draft);
         row.title.clone_from(&newest.title);
         row.head_oid = Some(newest.head_oid.clone());
-        row.read = Some(seen.read);
+        row.read = Some(read);
         true
     }
 }
@@ -490,8 +510,7 @@ mod tests {
                 if checks { &detail[..] } else { &[] }
             );
             assert_eq!(inspector.diff.is_some(), lines);
-            let dated = if checks || review { 1 } else { 2 };
-            assert_eq!(inspector.observed_at_unix_ms, Some(dated));
+            assert_eq!(inspector.observed_at_unix_ms, Some(1));
             assert_eq!(inspector.pull_request.unwrap(), board);
             let mut project = sidebar();
             assert!(seen.show_sidebar(&mut project));
@@ -511,7 +530,8 @@ mod tests {
         };
         assert!(!seen.take_row(&later));
         let board = seen.pull_request(&own).unwrap();
-        assert_eq!(board.read, later.read);
+        let projected = own.read.map(|read| read.with_state_confirmation(2));
+        assert_eq!(board.read, projected);
         assert_eq!(board.checks, own.checks);
         assert_eq!(board.review, own.review);
         let inspector = seen.conversation_row(&listed).unwrap();
@@ -520,9 +540,27 @@ mod tests {
         assert_eq!(inspector.pull_request.unwrap(), board);
         let mut project = sidebar();
         assert!(seen.show_sidebar(&mut project));
-        assert_eq!(project.read, later.read);
+        assert_eq!(project.read, projected);
         assert_eq!(project.checks, CheckStatus::Pending);
         assert!(!seen.take_row(&later));
+    }
+
+    #[test]
+    fn a_probe_of_an_older_payload_can_confirm_only_the_same_lifecycle() {
+        let mut seen = Observations::default();
+        let own = row(URL, PullRequestState::Open, 1, 2);
+        assert!(seen.take_row(&own));
+        let at = WorktreePullRequestState::Open.confirmed_until(Some(2));
+        let probe = Read::new("me", 1).with_state_confirmation(at);
+        let mut stale = row(URL, PullRequestState::Closed, 1, 1);
+        stale.read = Some(probe);
+        assert!(!seen.take_row(&stale));
+        assert!(seen.pull_request(&own).is_none());
+        stale.state = PullRequestState::Open;
+        assert!(seen.take_row(&stale));
+        let shown = seen.pull_request(&own).unwrap().read.unwrap();
+        assert_eq!(shown.at_unix_ms, 2);
+        assert_eq!(shown.state_confirmed_at(), at);
     }
 
     #[test]

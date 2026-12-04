@@ -63,7 +63,8 @@ pub(super) struct Snapshot {
     pub pull_requests: Vec<PullRequest>,
     /// Pull requests for checked-out branches that someone else opened.
     pub others: BTreeMap<String, PullRequest>,
-    /// When and as whom `pull_requests` was read.
+    /// When and as whom `pull_requests` was read, with a separate clock for
+    /// a later probe that confirmed its lifecycle data.
     #[serde(default)]
     pub read: Option<Read>,
     /// When and as whom each of `others` was.
@@ -308,8 +309,9 @@ struct Listing {
 
 impl Listing {
     fn read(&self, key: &ListingKey) -> Read {
-        let at = u64::try_from(self.confirmed_at.as_millisecond()).unwrap_or(0);
-        Read::new(&key.credential, at)
+        let millis = |at: jiff::Timestamp| u64::try_from(at.as_millisecond()).unwrap_or(0);
+        Read::new(&key.credential, millis(self.read_at))
+            .with_state_confirmation(millis(self.confirmed_at).max(millis(self.read_at)))
     }
 }
 
@@ -1126,7 +1128,7 @@ mod tests {
             repository: repository.clone(),
             credential: crate::github_status::credential_fingerprint().unwrap(),
         };
-        let (original, _) = listing(
+        let (original, original_read) = listing(
             &gh,
             &repository,
             &mut memory,
@@ -1151,9 +1153,12 @@ mod tests {
         .unwrap();
         assert_eq!(forge.take(), ["probe"]);
         assert_eq!(confirmed, original);
-        assert!(read.unwrap().at_unix_ms > 0);
+        let read = read.unwrap();
+        assert_eq!(read.at_unix_ms, original_read.unwrap().at_unix_ms);
+        assert!(read.state_confirmed_at() >= read.at_unix_ms);
         memory.listings.listing_mut(&cache_key, |listing| {
             assert_eq!(Some(listing.read_at), payload_at);
+            assert_ne!(listing.confirmed_at, jiff::Timestamp::UNIX_EPOCH);
         });
     }
 

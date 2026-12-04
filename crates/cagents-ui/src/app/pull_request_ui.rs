@@ -203,10 +203,7 @@ impl Cagents {
             // when its payload came from the cache.
             let read = read
                 .zip(self.refresh_ui.listed_at(project))
-                .map(|(read, at)| crate::work::Read {
-                    at_unix_ms: at,
-                    ..read
-                })
+                .map(|(read, at)| read.with_state_confirmation(at.max(read.state_confirmed_at())))
                 .or(*read);
             self.observe_pull_requests(|seen| {
                 seen.take_listed(pull_requests.iter().map(|(found, _)| (found, read)))

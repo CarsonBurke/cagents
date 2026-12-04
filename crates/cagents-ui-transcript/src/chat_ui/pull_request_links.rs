@@ -60,7 +60,7 @@ use crate::ui_controls::WorktreePullRequestState;
 use crate::work::ConversationPullRequests;
 #[cfg(any(test, feature = "test-support"))]
 use crate::work::PullRequestState;
-use cagents_ui_kit::pull_request_observations::conversation_state;
+use cagents_ui_kit::pull_request_observations::{conversation_confirmed_at, conversation_state};
 use cosmic::iced;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -101,15 +101,22 @@ pub struct Label {
     pub text: String,
     /// The reference and the whole title, which the label may shorten.
     summary: String,
+    /// When a state that no longer shows was last confirmed.
+    last_confirmed_at: Option<u64>,
 }
 
 impl Label {
     /// What hovering the link says: what it is, in full, then its state in
     /// words, which a small glyph only suggests, and where it goes.
     pub fn tip(&self, destination: &str) -> String {
-        let state = self
-            .glyph
-            .map_or("State unknown", WorktreePullRequestState::label);
+        let state = self.glyph.map_or_else(
+            || {
+                std::borrow::Cow::Owned(crate::ui_controls::unknown_pull_request_state(
+                    self.last_confirmed_at,
+                ))
+            },
+            |state| std::borrow::Cow::Borrowed(state.label()),
+        );
         format!("{}\n{state} · {destination}", self.summary)
     }
 }
@@ -395,6 +402,7 @@ impl Tooled {
 struct Known<'a> {
     title: &'a str,
     glyph: Glyph,
+    last_confirmed_at: Option<u64>,
     /// Where a reference by number opens.
     address: &'a str,
 }
@@ -421,6 +429,7 @@ impl Facts {
                             title: displayable(&pull_request.title),
                             glyph: conversation_state(row)
                                 .and_then(|(state, until)| (until > now).then_some(state)),
+                            last_confirmed_at: conversation_confirmed_at(row),
                             address: Arc::from(pull_request.url.as_str()),
                         },
                     ))
@@ -438,14 +447,21 @@ impl Facts {
                 .iter()
                 .filter_map(|row| {
                     let key = PullRequestKey::from_url(row.url.as_str()).ok()?;
+                    let glyph = row.state.filter(|_| {
+                        row.state_confirmed_until(polled_at)
+                            .is_some_and(|at| at > now)
+                    });
                     Some((
                         Id::of(&key),
                         Fact {
                             title: displayable(&row.title),
-                            glyph: row.state.filter(|_| {
-                                row.state_confirmed_until(polled_at)
-                                    .is_some_and(|at| at > now)
-                            }),
+                            glyph,
+                            // The current state needs no annotation, so an unchanged poll
+                            // needn't replace every active link's facts.
+                            last_confirmed_at: row
+                                .state
+                                .filter(|_| glyph.is_none())
+                                .and_then(|_| row.state_confirmed_at(polled_at)),
                             address: Arc::from(row.url.as_str()),
                         },
                     ))
@@ -765,6 +781,7 @@ impl Id {
 struct Fact {
     title: String,
     glyph: Glyph,
+    last_confirmed_at: Option<u64>,
     /// Where the pull request is, which a reference by number opens.
     address: Arc<str>,
 }
@@ -778,16 +795,25 @@ impl Labels {
         let conversation = self.conversation.get(id);
         let first = listed.clone().chain(conversation).next()?;
         let merged = |state: &WorktreePullRequestState| *state == WorktreePullRequestState::Merged;
-        let mut states = listed.filter_map(|fact| fact.glyph).chain(
+        let mut states = listed.clone().filter_map(|fact| fact.glyph).chain(
             conversation
                 .and_then(|fact| fact.glyph)
                 .filter(|state| self.watched || merged(state)),
         );
         // A merge is final, so no read that missed it outranks one that saw it.
         let glyph = states.clone().find(merged).or_else(|| states.next());
+        let last_confirmed_at = if glyph.is_none() {
+            listed
+                .chain(conversation)
+                .filter_map(|fact| fact.last_confirmed_at)
+                .max()
+        } else {
+            None
+        };
         Some(Known {
             title: &first.title,
             glyph,
+            last_confirmed_at,
             address: &first.address,
         })
     }
@@ -1048,6 +1074,7 @@ impl Labels {
             glyph: fact.and_then(|fact| fact.glyph),
             text: unbroken(&text) + &rest,
             summary,
+            last_confirmed_at: fact.and_then(|fact| fact.last_confirmed_at),
         }
     }
 }
@@ -2040,6 +2067,17 @@ mod tests {
         inspected.lapse(lapse);
         assert_eq!(shown(&board, &inspected)[0], None);
         let after = board.labels(None, &inspected, &Tooled::default(), true);
+        let address = "https://github.com/acme/widgets/pull/20";
+        let expired_label = after.label(&key(address));
+        assert_eq!(
+            expired_label.last_confirmed_at,
+            list.pull_requests[0].observed_at_unix_ms
+        );
+        assert!(
+            expired_label
+                .tip(address)
+                .contains("State unknown · GitHub not read since ")
+        );
         let link = key("https://github.com/acme/widgets/pull/20").into();
         assert!(!before.reads_alike(&after, &link), "drawn again");
 
@@ -2655,6 +2693,7 @@ mod tests {
                 Fact {
                     title: format!("Twenty in {name}"),
                     glyph: Some(WorktreePullRequestState::Open),
+                    last_confirmed_at: None,
                     address: Arc::from(address),
                 },
             )

@@ -12810,7 +12810,7 @@ impl PullRequestSurfaces {
                 .work_ui
                 .board()
                 .and_then(|board| board.items[0].pull_request.as_ref())
-                .and_then(|row| crate::work_ui::displayed_pull_request_state(row, now)),
+                .and_then(|row| crate::work_ui::displayed_pull_request_state(row, None, now)),
         ]
     }
 }
@@ -12867,10 +12867,11 @@ fn all_surfaces_age_out_together_and_resume_after_an_unchanged_read() {
         ("MERGED", PullRequestState::Merged, Merged, Some(Merged)),
     ] {
         let mut window = PullRequestSurfaces::new();
-        let read = pull_request_read("me", base);
-        window.poll(state, 1, read);
-        window.list(status, 1, read);
-        window.board(status, 1, read);
+        let old_read = pull_request_read("me", base - 2 * 60 * 60 * 1000);
+        window.app.refresh_ui.listing_clock = Some(base);
+        window.poll(state, 1, old_read);
+        window.list(status, 1, old_read);
+        window.board(status, 1, old_read);
         let due = glyph.confirmed_until(window.app.refresh_ui.listed_at(window.project));
         let at = if glyph == Merged { later } else { due };
         assert_eq!(window.shown_at(at - 1), [Some(glyph); 4]);
@@ -12882,10 +12883,22 @@ fn all_surfaces_age_out_together_and_resume_after_an_unchanged_read() {
         assert_eq!(item.key, crate::work::ItemKey::Branch("retry".into()));
         assert_eq!(item.pull_request.as_ref().unwrap().state, status);
 
-        // The window is still offline. A successful daemon read of the same
-        // GitHub revision refreshes all four surfaces.
-        window.board(status, 1, pull_request_read("me", at));
+        // The window's conditional read confirms the old payload again.
+        window.app.refresh_ui.listing_clock = Some(at);
+        window.poll(state, 1, old_read);
         assert_eq!(window.shown_at(at), [Some(glyph); 4]);
+        let row = window.app.work_ui.board().unwrap().items[0]
+            .pull_request
+            .as_ref()
+            .unwrap();
+        assert_eq!(row.read.unwrap().at_unix_ms, old_read.unwrap().at_unix_ms);
+
+        if glyph != Merged {
+            let next = glyph.confirmed_until(Some(at));
+            assert_eq!(window.shown_at(next), [None; 4]);
+            window.board(status, 1, pull_request_read("me", next));
+            assert_eq!(window.shown_at(next), [Some(glyph); 4]);
+        }
     }
 }
 

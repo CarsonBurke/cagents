@@ -1925,6 +1925,39 @@ fn of_two_reads_of_the_same_update_the_later_shows() {
 }
 
 #[test]
+fn a_listing_probe_does_not_hide_a_newer_check_rerun() {
+    let mut facts = facts("/w/app");
+    let project = facts.project.as_mut().unwrap();
+    project.synced_at_unix_ms = Some(3_000);
+    let snapshot = Arc::make_mut(project.snapshot.as_mut().unwrap());
+    snapshot.read = Some(Read::new("me", 1_000).with_state_confirmation(3_000));
+    let old = &mut snapshot.pull_requests[0];
+    old.status_check_rollup = serde_json::from_value(serde_json::json!([
+        {"__typename":"CheckRun", "name":"build", "status":"COMPLETED", "conclusion":"SUCCESS"}
+    ]))
+    .unwrap();
+    let mut rerun = old.clone();
+    rerun.status_check_rollup = serde_json::from_value(serde_json::json!([
+        {"__typename":"CheckRun", "name":"build", "status":"IN_PROGRESS"}
+    ]))
+    .unwrap();
+    let observed = BTreeMap::from([(
+        key("me", 1),
+        observed_now(&rerun, 2_000, Some(Read::new("me", 2_000))),
+    )]);
+
+    let listed = pushed_row(&facts, &BTreeMap::new());
+    assert_eq!(listed.checks[0].state, CheckState::Passed);
+    assert_eq!(listed.observed_at_unix_ms, Some(1_000));
+    let row = pushed_row(&facts, &observed);
+    assert_eq!(row.checks[0].state, CheckState::Pending);
+    assert_eq!(row.observed_at_unix_ms, Some(2_000));
+    let read = row.pull_request.unwrap().read.unwrap();
+    assert_eq!(read.at_unix_ms, 2_000);
+    assert_eq!(read.state_confirmed_at(), 3_000);
+}
+
+#[test]
 fn a_pull_request_looked_up_by_its_branch_is_as_old_as_that_lookup() {
     let mut facts = facts("/w/app");
     let project = facts.project.as_mut().unwrap();
