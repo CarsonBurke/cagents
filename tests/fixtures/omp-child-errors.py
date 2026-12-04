@@ -16,6 +16,8 @@ leaves out; a copy holding that line holds the whole original. The prompt
 `retry-cannot-start` adds a worker whose retry fails before a second agent end.
 `full-child-history` fills its live buffer before sending the saved transcript.
 `hold-for-update` keeps a turn active until the client aborts it.
+With `.config/fixture-omp-history-retry`, branching publishes a partial page
+whose cursor is refused as busy and then stale before the replacement loads.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
 new one.
 
@@ -81,9 +83,12 @@ def message(role, timestamp, text=None, error=None):
 
 
 class Peer:
-    def __init__(self, session, large_history):
+    def __init__(self, session, large_history, history_retry):
         self.session = session
         self.large_history = large_history
+        self.history_retry = history_retry
+        self.branch_pages = None
+        self.busy_state = False
         self.chunk_id = 0
         self.clock = 100
         self.retry_status = None
@@ -114,19 +119,21 @@ class Peer:
         sys.stdout.write(encoded + "\n")
         sys.stdout.flush()
 
-    def answer(self, request, data=None, error=None):
+    def answer(self, request, data=None, error=None, code=None):
         frame = {"type": "response", "id": request.get("id"), "command": request.get("type")}
         if error is None:
             frame.update(success=True, data={} if data is None else data)
         else:
             frame.update(success=False, error=error)
+            if code is not None:
+                frame["code"] = code
         self.send(frame)
 
     def state(self):
         return {
             "sessionId": self.session,
             "sessionName": "Saved OMP output" if self.large_history else "OMP diagnostic fixture",
-            "isStreaming": self.held_turn is not None,
+            "isStreaming": self.held_turn is not None or self.busy_state,
             "isCompacting": False,
             "model": {"provider": "fixture", "id": "offline", "name": "Offline fixture"},
             "thinkingLevel": "off",
@@ -134,6 +141,20 @@ class Peer:
         }
 
     def history_page(self, request):
+        if self.branch_pages is not None:
+            self.branch_pages += 1
+            if self.branch_pages == 1:
+                self.answer(request, {"messages": [message("user", 1, "Superseded branch history")],
+                                      "nextCursor": "branch-cursor", "totalMessages": 2})
+                return
+            if self.branch_pages == 2:
+                self.busy_state = True
+                self.answer(request, error="Cannot page messages while the session is changing",
+                            code="session_busy")
+                return
+            if request.get("cursor") == "branch-cursor":
+                self.answer(request, error="RPC message cursor is stale", code="stale_cursor")
+                return
         if not self.large_history:
             self.answer(request, {"messages": self.history, "nextCursor": None})
             return
@@ -245,6 +266,7 @@ class Peer:
             self.answer(request, {"level": request.get("level", "events")})
         elif kind == "get_state":
             self.answer(request, self.state())
+            self.busy_state = False
         elif kind == "get_available_models":
             self.answer(request, {"models": [self.state()["model"]]})
         elif kind == "get_available_commands":
@@ -254,7 +276,7 @@ class Peer:
         elif kind == "get_messages_page":
             self.history_page(request)
         elif kind == "get_subagents":
-            if self.large_history:
+            if self.large_history or self.history_retry:
                 self.answer(request, {"subagents": []})
                 return
             children = [
@@ -285,6 +307,13 @@ class Peer:
             self.prompt(request)
         elif kind == "abort":
             self.abort(request)
+        elif self.history_retry and kind == "get_branch_messages":
+            self.answer(request, {"messages": [{"entryId": "opening", "text": "Start both offline workers."}]})
+        elif self.history_retry and kind == "branch" and request.get("entryId") == "opening":
+            self.session = str(uuid.uuid4())
+            self.branch_pages = 0
+            self.history = [message("assistant", 2, "The branch history is ready.")]
+            self.answer(request, {"text": "Start both offline workers.", "cancelled": False})
         else:
             self.answer(request)
 
@@ -297,7 +326,8 @@ def main(arguments):
             session = arguments[index + 1]
         elif argument.startswith("--resume="):
             session = argument.split("=", 1)[1]
-    peer = Peer(session, (home / ".config/fixture-omp-large-history").is_file())
+    peer = Peer(session, (home / ".config/fixture-omp-large-history").is_file(),
+                (home / ".config/fixture-omp-history-retry").is_file())
     peer.send({"type": "ready"})
     for line in sys.stdin:
         line = line.strip()
