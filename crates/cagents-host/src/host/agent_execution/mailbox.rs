@@ -4022,16 +4022,21 @@ mod tests {
                 .unwrap();
             assert!(claimed && matches!(handed, HandOver::Waits));
         }
-        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        let partly_released = [
+            (State::Pending, None),
+            (State::Delivered, Some(fixture.session)),
+        ];
+        assert_eq!(fixture.states(), partly_released);
         let retry_at = fixture
             .courier
             .deliver(&fixture.host, true)
             .unwrap()
-            .expect("a failed release keeps a deadline even with no pending mail");
+            .expect("the blocked message still needs a retry");
         fixture.courier.retry_claim_settlements(retry_at);
-        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        assert_eq!(fixture.states(), partly_released);
 
         if late {
+            // The inbox can settle the message whose claim still exists.
             fixture
                 .registry
                 .lock()
@@ -4040,7 +4045,7 @@ mod tests {
                     Some(Lineage(fixture.session)),
                     Some(fixture.session),
                     &Receipt {
-                        ids: vec![fixture.messages[0].id],
+                        ids: vec![fixture.messages[1].id],
                     },
                     super::super::now(),
                 )
@@ -4063,10 +4068,10 @@ mod tests {
         let (expected_states, expected_messages) = if late {
             (
                 vec![
-                    (State::Read, Some(fixture.session)),
                     (State::Delivered, Some(fixture.session)),
+                    (State::Read, Some(fixture.session)),
                 ],
-                &fixture.messages[1..],
+                &fixture.messages[..1],
             )
         } else {
             (fixture.all(State::Delivered), fixture.messages.as_slice())
