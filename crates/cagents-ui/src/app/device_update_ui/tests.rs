@@ -256,7 +256,7 @@ fn an_update_retry_explains_why_a_busy_device_operation_prevents_opening() {
     app.device_ui.devices.push("fixture-device".into());
     offer(&mut app, "fixture-device", Need::Install);
     running(&mut app, "fixture-device", Need::Install);
-    drop(app.update_device(device_ui::Action::Browse));
+    drop(app.update_device(device_ui::Action::OpenAt("/remote/project".into())));
     assert!(app.device_ui.busy());
 
     drop(app.update(Message::DeviceUpdate(Action::Finished(Ok(success())))));
