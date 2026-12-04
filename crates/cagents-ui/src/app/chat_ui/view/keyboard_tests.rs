@@ -13,6 +13,7 @@ fn shift_tab_from_the_composer_reaches_a_notice_dismiss() {
             runtime.restored_waiting = Some(RestoredWaiting {
                 count: 1,
                 whole: true,
+                delivery: RecoveredDelivery::Uncertain,
             });
         },
         |message, target| matches!(message, Message::ChatUi(Action::DismissRestoredWaiting(found)) if *found == target),
