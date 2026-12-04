@@ -16701,7 +16701,10 @@ mod app_tests {
 
     async fn lifecycle_message(task: Task<Message>) -> Message {
         use cosmic::iced::futures::StreamExt;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // The local link test runs an `agy --version` subprocess with its own
+        // deadline, then waits for registry work. Leave headroom for both on a
+        // busy host so this guard only catches a stuck lifecycle task.
+        tokio::time::timeout(Duration::from_secs(60), async {
             let mut stream = iced::runtime::task::into_stream(task).expect("lifecycle task");
             let action = stream.next().await.expect("one completion");
             assert!(
@@ -16714,7 +16717,7 @@ mod app_tests {
             }
         })
         .await
-        .expect("finite synthetic lifecycle reply")
+        .expect("account lifecycle task did not finish within 60 seconds")
     }
 
     #[tokio::test]

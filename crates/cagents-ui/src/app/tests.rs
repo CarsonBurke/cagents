@@ -8233,9 +8233,11 @@ mod repository_clone_navigation {
                     ])
                     .args(arguments)
                     .kill_on_drop(true);
-                let output = tokio::time::timeout(Duration::from_secs(5), git.output())
+                // Allow slow subprocess startup on a busy test host while
+                // still bounding a stuck Git command.
+                let output = tokio::time::timeout(Duration::from_secs(60), git.output())
                     .await
-                    .expect("private Git fixture command finishes")
+                    .expect("private Git fixture command did not finish within 60 seconds")
                     .unwrap();
                 assert!(
                     output.status.success(),
