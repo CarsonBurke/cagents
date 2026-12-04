@@ -50,7 +50,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, TryLockError, Weak},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -64,6 +64,7 @@ use std::sync::Condvar;
 /// conversation or terminal starting, settling or leaving, a window releasing
 /// the person's follow-ups, an account file changing, or a deadline.
 const RETRY: Duration = Duration::from_secs(15);
+const CLAIM_LOCK_RETRY: Duration = Duration::from_millis(50);
 const CLAIM_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 /// Only used when the courier cannot start a thread to wait for an answer.
 const ANSWER_RECHECK: Duration = Duration::from_secs(1);
@@ -1804,7 +1805,6 @@ impl Handle {
     }
 
     fn settle_claim(&self, settlement: ClaimSettlement) -> bool {
-        let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
         let still_busy = self
             .0
             .state
@@ -1813,23 +1813,30 @@ impl Handle {
             .claim_retries
             .as_ref()
             .is_some_and(|retry| retry.busy && retry.retry_at > super::now());
-        let busy = if still_busy {
-            true
+        let (busy, delay) = if still_busy {
+            (true, RETRY)
         } else {
-            match settlement.write(&mut registry) {
-                Ok(()) => return true,
-                Err(error) => {
+            // The provider has already answered. Another request can hold
+            // the registry while waiting out SQLite's normal busy timeout.
+            let registry = match self.0.registry.try_lock() {
+                Ok(registry) => Some(registry),
+                Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            match registry.map(|mut registry| settlement.write(&mut registry)) {
+                Some(Ok(())) => return true,
+                Some(Err(error)) => {
                     self.warn_claim_write(&settlement, &error);
-                    matches!(error, AcceptanceError::StoreBusy(_))
+                    (matches!(error, AcceptanceError::StoreBusy(_)), RETRY)
                 }
+                None => (false, CLAIM_LOCK_RETRY),
             }
         };
         let wake = self.queue_claim_retries(
             [settlement],
             busy,
-            super::now().saturating_add(RETRY.as_millis() as u64),
+            super::now().saturating_add(delay.as_millis() as u64),
         );
-        drop(registry);
         if wake {
             self.wake();
         }
@@ -4196,6 +4203,51 @@ mod tests {
         fixture.courier.retry_claim_settlements(due);
         assert_eq!(fixture.courier.deferred_deadline(due), None);
 
+        fixture
+            .registry
+            .lock()
+            .unwrap()
+            .recover_conversation_claims(uuid::Uuid::new_v4())
+            .unwrap();
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+    }
+
+    #[test]
+    fn an_accepted_handover_does_not_wait_for_the_registry_lock() {
+        let fixture = Delivering::new(&["Accepted"]);
+        let mut registry = fixture.registry.lock().unwrap();
+        let claim = registry
+            .deliver_messages(
+                &[fixture.messages[0].id],
+                fixture.session,
+                super::super::now(),
+                fixture.courier.0.claim_epoch,
+            )
+            .unwrap();
+        let reply = std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let fixture = &fixture;
+            scope.spawn(move || {
+                let handed = answered(
+                    Ok(()),
+                    &fixture.registry,
+                    Some(&fixture.courier),
+                    claim,
+                    || false,
+                );
+                let _ = send.send(handed);
+            });
+            let reply = receive.recv_timeout(Duration::from_secs(5));
+            drop(registry);
+            reply
+        });
+        assert!(matches!(reply.unwrap(), HandOver::Given));
+        let due = fixture
+            .courier
+            .deferred_deadline(super::super::now())
+            .unwrap();
+        fixture.courier.retry_claim_settlements(due);
+        assert_eq!(fixture.courier.deferred_deadline(due), None);
         fixture
             .registry
             .lock()
