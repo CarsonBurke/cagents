@@ -411,6 +411,9 @@ struct LinkedAdministration {
     /// A directory may appear before Git writes enough to list its checkout.
     /// Its direct children include the completion files, but not its reflogs.
     pending: BTreeMap<PathBuf, (u64, u64)>,
+    /// A registration symlink can outlive access to its target. Watching the
+    /// link's parent cannot see the target return.
+    unresolved_links: BTreeMap<PathBuf, (u64, u64)>,
 }
 
 impl LinkedAdministration {
@@ -429,18 +432,43 @@ impl LinkedAdministration {
             .map(|tree| tree.git_dir.as_path())
             .collect::<HashSet<_>>();
         let mut pending = BTreeMap::new();
+        let mut unresolved_links = BTreeMap::new();
         for (index, entry) in entries.enumerate() {
             if index == MAX_DIRECTORIES {
                 return Err(io::Error::other(WATCH_LIMIT));
             }
             let entry = entry?.path();
-            if !known.contains(entry.as_path())
-                && let Some(identity) = directory_identity(&entry)?
-            {
-                pending.insert(entry, identity);
+            if known.contains(entry.as_path()) {
+                continue;
+            }
+            let metadata = match std::fs::symlink_metadata(&entry) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_dir() {
+                pending.insert(entry, (metadata.dev(), metadata.ino()));
+            } else if metadata.is_symlink() {
+                // Match the canonical paths used by existing worktree watches.
+                // An unlisted target that is readable can be watched directly.
+                let target = entry.canonicalize().ok();
+                if let Some(target) = target {
+                    if known.contains(target.as_path()) {
+                        continue;
+                    }
+                    if let Ok(Some(identity)) = directory_identity(&target) {
+                        pending.insert(target, identity);
+                        continue;
+                    }
+                }
+                unresolved_links.insert(entry, (metadata.dev(), metadata.ino()));
             }
         }
-        Ok(Some(Self { root, pending }))
+        Ok(Some(Self {
+            root,
+            pending,
+            unresolved_links,
+        }))
     }
 }
 
@@ -736,13 +764,18 @@ impl Project {
 
     fn catch_up_administrative_watches(
         &self,
+        before: Option<&Self>,
         registered: &BTreeMap<PathBuf, RegisteredPath>,
         change: &mut Change,
     ) {
         let acquired = |path: &Path| registered.get(path).is_some_and(|watch| watch.acquired);
+        let previous = before.and_then(|project| project.administration.as_ref());
         let mut discovery = acquired(&self.common_dir.join("worktrees"))
             || self.administration.as_ref().is_some_and(|administration| {
-                administration.pending.keys().any(|path| acquired(path))
+                administration.pending.iter().any(|(path, identity)| {
+                    acquired(path)
+                        || previous.and_then(|admin| admin.pending.get(path)) != Some(identity)
+                })
             });
         for worktree in &self.worktrees {
             if worktree.git_dir != self.common_dir
@@ -806,6 +839,20 @@ impl Project {
                 change.membership = true;
             }
             if path == &self.common_dir {
+                change.topology = true;
+                change.membership = true;
+            }
+            if self.administration.as_ref().is_some_and(|admin| {
+                !admin.pending.is_empty()
+                    && (admin.pending.contains_key(path)
+                        || path
+                            .parent()
+                            .is_some_and(|parent| admin.pending.contains_key(parent))
+                            && matches!(
+                                path.file_name().and_then(OsStr::to_str),
+                                Some("gitdir" | "HEAD" | "commondir" | "locked")
+                            ))
+            }) {
                 change.topology = true;
                 change.membership = true;
             }
@@ -1126,6 +1173,15 @@ impl Pending {
                 .insert(id);
             for path in project.unavailable_checkouts.keys() {
                 roots.entry(path.clone()).or_default().insert(id);
+            }
+            if let Some(admin) = &project.administration {
+                for path in admin
+                    .pending
+                    .keys()
+                    .filter(|path| !path.starts_with(&project.common_dir))
+                {
+                    roots.entry(path.clone()).or_default().insert(id);
+                }
             }
             for worktree in &project.worktrees {
                 roots.entry(worktree.root.clone()).or_default().insert(id);
@@ -1611,6 +1667,71 @@ impl Registrations {
     }
 }
 
+const FIRST_LINK_CHECK: Duration = Duration::from_secs(2);
+const MAX_LINK_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+struct LinkCheck {
+    identity: (u64, u64),
+    deadline: Instant,
+    interval: Duration,
+}
+
+/// An unresolved administrative link has no directory to watch. Check just
+/// its target on a timer until native events can take over.
+#[derive(Default)]
+struct LinkChecks(BTreeMap<(ProjectId, PathBuf), LinkCheck>);
+
+impl LinkChecks {
+    fn configure(&mut self, projects: &BTreeMap<ProjectId, Arc<Project>>, now: Instant) {
+        let mut previous = std::mem::take(&mut self.0);
+        for (&project, plan) in projects {
+            let Some(administration) = &plan.administration else {
+                continue;
+            };
+            for (path, &identity) in &administration.unresolved_links {
+                let key = (project, path.clone());
+                let check = previous
+                    .remove(&key)
+                    .filter(|check| check.identity == identity)
+                    .unwrap_or(LinkCheck {
+                        identity,
+                        deadline: now + FIRST_LINK_CHECK,
+                        interval: FIRST_LINK_CHECK,
+                    });
+                self.0.insert(key, check);
+            }
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.0.values().map(|check| check.deadline).min()
+    }
+
+    fn check_due(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        mut is_directory: impl FnMut(&Path) -> bool,
+    ) -> BTreeSet<ProjectId> {
+        let now = clock();
+        let mut ready = BTreeSet::new();
+        for ((project, path), check) in &mut self.0 {
+            if check.deadline > now {
+                continue;
+            }
+            if is_directory(path) {
+                ready.insert(*project);
+                // Give the owner time to install the next plan. Retry if
+                // the scan raced another outage or could not finish.
+                check.interval = MAX_LINK_CHECK_INTERVAL;
+            } else {
+                check.interval = (check.interval * 2).min(MAX_LINK_CHECK_INTERVAL);
+            }
+            check.deadline = clock() + check.interval;
+        }
+        ready
+    }
+}
+
 /// One native watcher for its owner, with at most one pending change set
 /// regardless of event rate. Registration happens on its coordinator, never on
 /// the owner's thread.
@@ -1689,7 +1810,41 @@ impl Monitor {
                 // worktree that leaves this set gained watches only now.
                 let mut was_unwatched: BTreeMap<ProjectId, BTreeSet<WorktreeId>> = BTreeMap::new();
                 let mut was_metadata_blind = BTreeSet::new();
-                while requests.recv().is_ok() {
+                let mut links = LinkChecks::default();
+                loop {
+                    // A stream of configuration messages must still leave
+                    // time for due probes. Always receive again after a batch.
+                    if links
+                        .deadline()
+                        .is_some_and(|deadline| deadline <= Instant::now())
+                    {
+                        // Filesystem I/O stays outside the pending lock.
+                        let ready = links.check_due(Instant::now, |path| {
+                            std::fs::metadata(path).is_ok_and(|target| target.is_dir())
+                        });
+                        if !ready.is_empty() {
+                            let mut pending = state.lock().unwrap_or_else(|p| p.into_inner());
+                            for project in ready {
+                                let change = pending.changes.entry(project).or_default();
+                                change.topology = true;
+                                change.membership = true;
+                            }
+                            drop(pending);
+                            wake();
+                        }
+                    }
+                    let request = match links.deadline() {
+                        Some(deadline) => requests
+                            .recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                        None => requests
+                            .recv()
+                            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    };
+                    match request {
+                        Ok(()) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                     let projects = {
                         let configuration = desired_configuration
                             .lock()
@@ -1703,6 +1858,7 @@ impl Monitor {
                         .into_iter()
                         .map(|project: Arc<Project>| (project.id, project))
                         .collect::<BTreeMap<_, _>>();
+                    links.configure(&projects, Instant::now());
                     if watcher.is_err() {
                         watcher = create_watcher();
                     }
@@ -1839,7 +1995,11 @@ impl Monitor {
                             change = Change::recovering(change.worktrees);
                         }
                         if metadata_covered {
-                            project.catch_up_administrative_watches(&registered, &mut change);
+                            project.catch_up_administrative_watches(
+                                before,
+                                &registered,
+                                &mut change,
+                            );
                         }
                         // Acknowledge coverage even when the paths did not change:
                         // this settles fallback after a successful retry.
@@ -2231,6 +2391,7 @@ mod tests {
         // is otherwise current and the monitor has the same plan as before.
         let mut catch_up = Change::default();
         project.catch_up_administrative_watches(
+            None,
             &BTreeMap::from([(
                 known.clone(),
                 RegisteredPath {
@@ -2333,6 +2494,210 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn symlinked_administration_recovers_a_worktree_omitted_by_git() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let main = root.join("main");
+        fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-qm", "init", "--allow-empty"]);
+        git(&main, &["worktree", "add", "-q", "../linked"]);
+
+        let common = main.join(".git");
+        let link = common.join("worktrees/linked");
+        let admin = root.join("linked-admin");
+        let away = root.join("linked-admin-away");
+        fs::rename(&link, &admin).unwrap();
+        fs::write(admin.join("commondir"), format!("{}\n", common.display())).unwrap();
+        symlink(&admin, &link).unwrap();
+
+        let id = ProjectId::new();
+        let cancellation = CancellationToken::new();
+        let service = RepositoryService::system("git");
+        let scan = |previous: Option<&Project>| {
+            let records = service.list_worktrees(&common, &cancellation).unwrap();
+            Arc::new(
+                Project::read_changed_with_interest(
+                    id,
+                    common.clone(),
+                    &records,
+                    &cancellation,
+                    previous,
+                    &BTreeSet::new(),
+                    &|_| Interest::Metadata,
+                )
+                .unwrap(),
+            )
+        };
+        let registrations =
+            |plan| Registrations::within(&BTreeMap::from([(id, plan)]), MAX_DIRECTORIES);
+        let initial = scan(None);
+        assert_eq!(initial.worktrees.len(), 2);
+        assert!(registrations(initial.clone()).failures.is_empty());
+
+        fs::rename(&admin, &away).unwrap();
+        assert!(root.join("linked/.git").is_file());
+        let omitted = scan(Some(&initial));
+        assert_eq!(omitted.worktrees.len(), 1);
+        let watched = registrations(omitted.clone());
+        assert!(watched.failures.is_empty());
+        assert!(watched.desired.contains_key(&common));
+        assert!(
+            omitted
+                .administration
+                .as_ref()
+                .unwrap()
+                .unresolved_links
+                .contains_key(&link)
+        );
+
+        // An injected watcher delivers no events. The timer alone must ask
+        // the owner to list again, with metadata coverage intact.
+        let (wake, events) = mpsc::sync_channel(1);
+        let monitor = Monitor::with_watcher(
+            move || {
+                let _ = wake.try_send(());
+            },
+            |_| {
+                Ok(LimitedWatcher {
+                    capacity: MAX_DIRECTORIES,
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap();
+        let next_change = || {
+            events.recv_timeout(Duration::from_secs(15)).unwrap();
+            monitor.drain().remove(&id).unwrap()
+        };
+        monitor.configure(vec![omitted.clone()]);
+        let registration = next_change();
+        assert_eq!(registration.coverage, Some(true));
+        assert!(registration.error.is_none() && registration.unwatched.is_some());
+
+        // The timer can see the target directory before Git can list it.
+        // Its completion files arrive outside the repository's watched roots.
+        fs::create_dir(&admin).unwrap();
+        let discovery = next_change();
+        assert!(discovery.topology && discovery.membership);
+        assert!(discovery.coverage.is_none() && discovery.worktrees.is_empty());
+        let partial = scan(Some(&omitted));
+        assert_eq!(partial.worktrees.len(), 1);
+        let watched = registrations(partial.clone());
+        assert!(watched.failures.is_empty());
+        assert_eq!(
+            watched.desired.get(&admin),
+            Some(&RecursiveMode::NonRecursive)
+        );
+        monitor.configure(vec![partial.clone()]);
+        assert_eq!(next_change().coverage, Some(true));
+        // The target may already have watch coverage from another claim.
+        // Catch up if Git completed the record before this plan took over.
+        let registered = BTreeMap::from([(
+            admin.clone(),
+            RegisteredPath {
+                mode: RecursiveMode::NonRecursive,
+                identity: directory_identity(&admin).unwrap().unwrap(),
+                acquired: false,
+            },
+        )]);
+        let mut catch_up = Change::default();
+        partial.catch_up_administrative_watches(Some(&omitted), &registered, &mut catch_up);
+        assert!(catch_up.topology && catch_up.membership);
+        let mut unchanged = Change::default();
+        partial.catch_up_administrative_watches(Some(&partial), &registered, &mut unchanged);
+        assert!(!unchanged.topology && !unchanged.membership);
+
+        let projects = BTreeMap::from([(id, partial.clone())]);
+        let roots = Pending::project_roots(&projects);
+        let mut pending = Pending::default();
+        pending.replace_projects(projects, roots);
+        for entry in fs::read_dir(&away).unwrap() {
+            let entry = entry.unwrap();
+            fs::rename(entry.path(), admin.join(entry.file_name())).unwrap();
+        }
+        assert!(!pending.event(Ok(modified(admin.join("index.lock")))));
+        assert!(pending.event(Ok(modified(admin.join("gitdir")))));
+        assert!(pending.changes[&id].topology && pending.changes[&id].membership);
+        let recovered = scan(Some(&partial));
+        assert_eq!(recovered.worktrees.len(), 2);
+        assert_eq!(recovered.worktrees[1].id, initial.worktrees[1].id);
+        assert_eq!(recovered.worktrees[1].git_dir, admin);
+        assert!(registrations(recovered.clone()).failures.is_empty());
+
+        // Removing the registration during another outage leaves no target to recover.
+        fs::rename(&admin, away.join("admin")).unwrap();
+        let omitted = scan(Some(&recovered));
+        let now = Instant::now();
+        let mut checks = LinkChecks::default();
+        checks.configure(&BTreeMap::from([(id, omitted.clone())]), now);
+        assert!(checks.deadline().is_some());
+        fs::remove_file(&link).unwrap();
+        let removed = scan(Some(&omitted));
+        let watched = registrations(removed.clone());
+        assert!(watched.failures.is_empty());
+        assert!(!watched.desired.contains_key(&admin));
+        assert_eq!(removed.worktrees.len(), 1);
+        checks.configure(&BTreeMap::from([(id, removed)]), now);
+        assert!(checks.deadline().is_none());
+    }
+
+    #[test]
+    fn unresolved_admin_link_checks_back_off_without_waking_the_project() {
+        let root = Path::new("/fixture");
+        let mut project = project(root);
+        let link = project.common_dir.join("worktrees/unresolved");
+        project.administration = Some(LinkedAdministration {
+            root: (0, 1),
+            pending: BTreeMap::new(),
+            unresolved_links: BTreeMap::from([(link.clone(), (0, 2))]),
+        });
+        let projects = BTreeMap::from([(project.id, Arc::new(project))]);
+        let mut now = Instant::now();
+        let mut checks = LinkChecks::default();
+        checks.configure(&projects, now);
+        assert_eq!(checks.deadline(), Some(now + FIRST_LINK_CHECK));
+        for seconds in [4, 8, 16, 32, 60, 60] {
+            let deadline = checks.deadline().unwrap();
+            assert!(
+                checks
+                    .check_due(|| now, |_| panic!("checked early"))
+                    .is_empty()
+            );
+            let mut paths = Vec::new();
+            assert!(
+                checks
+                    .check_due(
+                        || deadline,
+                        |path| {
+                            paths.push(path.to_owned());
+                            false
+                        }
+                    )
+                    .is_empty()
+            );
+            assert_eq!(paths, [link.clone()]);
+            let next = deadline + Duration::from_secs(seconds);
+            assert_eq!(checks.deadline(), Some(next));
+            // Routine reconfiguration retains the backoff of the same link.
+            now = deadline;
+            checks.configure(&projects, now);
+            assert_eq!(checks.deadline(), Some(next));
+        }
+        let (id, plan) = projects.into_iter().next().unwrap();
+        let mut replacement = (*plan).clone();
+        replacement
+            .administration
+            .as_mut()
+            .unwrap()
+            .unresolved_links = BTreeMap::from([(link, (0, 3))]);
+        checks.configure(&BTreeMap::from([(id, Arc::new(replacement))]), now);
+        assert_eq!(checks.deadline(), Some(now + FIRST_LINK_CHECK));
     }
 
     #[test]
