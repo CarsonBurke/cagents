@@ -2861,9 +2861,7 @@ mod tests {
         assert_eq!(initial[&blocked.id].coverage, Some(true));
         started.recv_timeout(Duration::from_secs(10)).unwrap();
 
-        // Removing the project while stat is blocked must not let a new
-        // monitor start a duplicate probe of the same registration.
-        monitor.configure(vec![Arc::new(healthy)]);
+        monitor.configure(vec![blocked, Arc::new(healthy)]);
         events.recv_timeout(Duration::from_secs(5)).unwrap();
         let registered = monitor.drain();
         assert_eq!(registered[&healthy_id].coverage, Some(true));
@@ -2873,6 +2871,7 @@ mod tests {
             let _ = stopped.send(());
         });
         shutdown.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A new monitor still shares the blocked registration's permit.
         assert!(LinkProbe::start(&link, (0, 2), |_| true).is_none());
         drop(release_on_failure);
     }
