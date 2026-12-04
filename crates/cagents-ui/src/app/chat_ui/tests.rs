@@ -9843,6 +9843,7 @@ fn dropped_mentions_restart_completion_and_promote_the_recalled_prompt() {
             .begin(
                 &runtime.session.launch.recipe.working_directory,
                 Instant::now(),
+                false,
             )
             .is_none(),
         "the dropped mention already requested a listing"

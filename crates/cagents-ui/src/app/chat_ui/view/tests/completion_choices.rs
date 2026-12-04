@@ -23,7 +23,10 @@ fn fixture(text: &str, column: usize, enter_sends: bool) -> (Cagents, Target) {
     let runtime = app.chat_runtime_mut(target).unwrap();
     let checkout = &runtime.session.launch.recipe.working_directory;
     let now = std::time::Instant::now();
-    let request = runtime.file_suggestions.begin(checkout, now).unwrap();
+    let request = runtime
+        .file_suggestions
+        .begin(checkout, now, false)
+        .unwrap();
     runtime.file_suggestions.finish(
         checkout,
         request,
