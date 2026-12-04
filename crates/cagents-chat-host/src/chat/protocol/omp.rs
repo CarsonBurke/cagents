@@ -714,7 +714,9 @@ impl Omp {
         let report_parent = match &mut self.execution {
             // The receipt may identify this as the managed turn and correct
             // its apparent outcome. The transcript settles independently.
-            Some(execution) if execution.extension_receipt_pending => false,
+            Some(execution) if execution.extension_receipt_pending && execution.observing() => {
+                false
+            }
             Some(Execution {
                 phase:
                     ExecutionPhase::Settled {
@@ -6783,21 +6785,31 @@ mod tests {
 
     #[test]
     fn modern_local_extension_failure_does_not_change_a_newer_turn() {
+        use crate::notifications::Kind;
+
         let (mut adapter, run, prompt) = start_extension_run();
         let id = &prompt.writes[0]["id"];
         let answer = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
             "content":[{"type":"text","text":"Independent reply"}],"usage":{"input":31,"output":17}});
+        let newer_answer = json!({"role":"assistant","timestamp":2,"stopReason":"stop",
+            "content":[{"type":"text","text":"Newer independent reply"}]});
         let frames = [
             json!({"type":"response","id":id,"command":"prompt","success":true}),
             json!({"type":"agent_start"}),
             json!({"type":"message_end","message":answer}),
             json!({"type":"agent_end","messages":[answer]}),
             json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":newer_answer}),
+            json!({"type":"agent_end","messages":[newer_answer]}),
+            json!({"type":"agent_start"}),
             json!({"type":"prompt_result","id":id,"status":"error","agentInvoked":false,
                 "error":{"message":"Extension refused"}}),
         ];
-        let ManagedReplay { snapshot, runs, .. } =
-            replay_managed_frames(&mut adapter, prompt, frames);
+        let ManagedReplay {
+            snapshot,
+            runs,
+            notices,
+        } = replay_managed_frames(&mut adapter, prompt, frames);
         assert_eq!(
             runs,
             [(
@@ -6811,6 +6823,12 @@ mod tests {
         );
         assert!(snapshot.error.is_none());
         assert!(snapshot.busy);
+        let [(newer, content), (older, _)] = notices.as_slice() else {
+            panic!("expected the newer completion and late failure, got {notices:?}");
+        };
+        assert_eq!(newer.kind, Kind::Succeeded);
+        assert_eq!(content.preview, "Newer independent reply");
+        assert_eq!(older.kind, Kind::Failed);
     }
 
     #[test]
