@@ -144,7 +144,8 @@ JOBS = (
               sources=("scripts/cargo-host-test-helper.py", "scripts/cargo_artifacts.py", "scripts/cargo-offload",
                        "scripts/cargo_lease_timing.py")),
         Suite("main build sentinel", "tests/main_build_sentinel.py",
-              sources=("scripts/main-build-sentinel", "scripts/cargo_warnings.py")),
+              sources=("scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/darwin-cc", "mise.toml"),
+              syntax=(("sh", "scripts/darwin-cc"),)),
         Suite("release prebuild", "tests/prebuild_release.py",
               sources=("scripts/prebuild-release", "scripts/release-build-cache",
                        "scripts/release-cache-identity", "scripts/prepare-release-smoke-rootfs")),
@@ -324,7 +325,7 @@ SHELL_SYNTAX = (("sh", "scripts/run-development"), ("sh", "scripts/refuse-compil
                 ("bash", "scripts/package-appimage"), ("bash", "packaging/appimage/prepare-runtime"),
                 ("sh", "scripts/package-linux.sh"), ("sh", "scripts/package-ceditor-linux.sh"),
                 ("sh", "scripts/package-portable-linux"),
-                ("sh", "scripts/check-macos"), ("sh", "scripts/darwin-cc"), ("sh", "scripts/darwin-ar"),
+                ("sh", "scripts/check-macos"), ("sh", "scripts/darwin-ar"),
                 # The macOS packaging runs only on a Mac.
                 ("sh", "packaging/macos/smoke"),
                 ("bash", "packaging/macos/make-icns"))
