@@ -6,6 +6,7 @@ use crate::model::TerminalId;
 mod reconnect_output {
     use super::*;
     use crate::{
+        host::state::before_metadata_read,
         model::{LaunchRecipe, TerminalContinuity, TerminalSession},
         terminal::{CellSnapshot, CellText, RenderSnapshot, RenderStreamFixture, RowSnapshot},
     };
@@ -95,6 +96,66 @@ mod reconnect_output {
                 .unwrap();
         }
         (host, id, stream)
+    }
+
+    #[test]
+    fn reconnect_uses_the_worker_installed_during_the_transcript_read() {
+        let (host, id, _stream) = terminal();
+        let directory = tempfile::tempdir().unwrap();
+        let original_path = directory.path().join("original.log");
+        let replacement_path = directory.path().join("replacement.log");
+        std::fs::write(&original_path, "old").unwrap();
+        std::fs::write(&replacement_path, "replacement").unwrap();
+        {
+            let mut state = host.lock().unwrap();
+            state.register_client(2);
+            state
+                .terminals
+                .get_mut(&id)
+                .unwrap()
+                .session
+                .transcript_path = Some(original_path);
+        }
+        let replacement = RenderStreamFixture::new(|_| {});
+        publish(&replacement, 2, "next");
+        before_metadata_read({
+            let host = Arc::clone(&host);
+            let handle = replacement.handle.clone();
+            let path = replacement_path.clone();
+            move || {
+                let mut state = host.lock().unwrap();
+                let record = state.terminals.get_mut(&id).unwrap();
+                record.handle = handle;
+                record.session.transcript_path = Some(path);
+            }
+        });
+
+        let (resumed, replay) = prepare_resume(
+            &host,
+            2,
+            vec![ResumeCursor {
+                terminal_id: id,
+                generation: crate::terminal_ipc::SUPPRESS_GRID_REPLAY,
+                event_sequence: 0,
+            }],
+            &current_proof(&host),
+            1,
+            PROTOCOL_VERSION,
+        )
+        .unwrap();
+        let [terminal] = resumed.as_slice() else {
+            panic!("expected the replacement terminal to resume");
+        };
+        assert_eq!(terminal.session.id, id);
+        assert_eq!(terminal.generation, 2);
+        let metadata = terminal.transcript.as_ref().unwrap();
+        assert_eq!(metadata.path, replacement_path);
+        assert_eq!(metadata.byte_len, 11);
+        assert!(matches!(
+            replay.first(),
+            Some(ServerMessage::TerminalWorker { terminal_id, instance })
+                if *terminal_id == id && *instance == replacement.handle.execution_instance()
+        ));
     }
 
     fn successive_frames(visibility: TerminalVisibility, reconnect: bool, cursor: u64) {
