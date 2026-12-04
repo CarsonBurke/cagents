@@ -848,35 +848,45 @@ printf 'spawn\n' >> "$HOME/../omp-spawns"
 printf '%s\n' "$@" > "$HOME/../omp-arguments"
 printf '{"type":"ready"}\n'
 n=0
+pending_result=
 while IFS= read -r frame; do
   id=${frame#*'"id":"'}; id=${id%%'"'*}
   kind=${frame#*'"type":"'}; kind=${kind%%'"'*}
   data='{}'
   case "$kind" in
     negotiate_protocol) ;;
-    get_state) data='{"sessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","isStreaming":false}' ;;
+    get_state) data='{"sessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","isStreaming":false,"isCompacting":false,"isSettled":true}' ;;
     get_available_models) data='{"models":[]}' ;;
     get_available_commands) data='{"commands":[]}' ;;
     get_subagents) data='{"subagents":[]}' ;;
     set_subagent_subscription) data='{"level":"events"}' ;;
     get_messages_page) data='{"messages":[],"nextCursor":null}' ;;
-    get_session_stats) data='{"tokens":{"input":7,"output":3},"cost":0.0001}' ;;
+    get_session_stats)
+      data=$(printf '{"tokens":{"input":%s,"output":%s},"cost":%se-4}' "$((7 * n))" "$((3 * n))" "$n")
+      ;;
     prompt)
       n=$((n + 1))
       printf 'prompt\n' >> "$HOME/../omp-prompts"
+      # Ordinary RPC prompts are acknowledged on admission before the model loop.
+      printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
       printf '{"type":"agent_start"}\n'
-      printf '{"type":"message_end","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"OMP_RESULT_%s"}],"stopReason":"stop","timestamp":%s}}\n' "$n" "$n" "$n"
-      printf '{"type":"agent_end","isTerminal":false}\n'
-      printf '{"type":"agent_end","isTerminal":true}\n'
-      printf 'settled\n' > "$HOME/../omp-before-result"
-      while [ ! -e "$HOME/../omp-release-result" ]; do /bin/sleep 0.01; done
-      printf '{"type":"prompt_result","id":"%s","status":"completed","agentInvoked":true}\n' "$id"
-      printf '{"type":"agent_end","isTerminal":true}\n'
+      reply=$(printf '{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"OMP_RESULT_%s"}],"stopReason":"stop","timestamp":%s,"usage":{"input":7,"output":3,"cost":{"total":0.0001}}}' "$n" "$n" "$n")
+      printf '{"type":"message_end","message":%s}\n' "$reply"
+      printf '{"type":"agent_end","isTerminal":true,"yielded":true,"messages":[%s]}\n' "$reply"
+      pending_result=$id
+      continue
       ;;
     abort) ;;
     *) exit 17 ;;
   esac
   printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$id" "$kind" "$data"
+  # The post-turn state request proves the host consumed the terminal frame.
+  if [ "$kind" = get_state ] && [ -n "$pending_result" ]; then
+    printf 'settled\n' > "$HOME/../omp-before-result"
+    while [ ! -e "$HOME/../omp-release-result" ]; do /bin/sleep 0.01; done
+    printf '{"type":"prompt_result","id":"%s","status":"completed","agentInvoked":true,"sessionSettled":true}\n' "$pending_result"
+    pending_result=
+  fi
 done
 "#).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -932,6 +942,8 @@ done
     let second = settled(&host, followup.run.id);
     assert_eq!(second.state, State::Succeeded);
     assert_eq!(second.result.text, "OMP_RESULT_2");
+    assert_eq!(second.result.usage.input_tokens, 14);
+    assert_eq!(second.result.usage.output_tokens, 6);
     assert_ne!(second.provider_key, done.provider_key);
     assert_eq!(
         std::fs::read_to_string(root.join("omp-spawns")).unwrap(),
