@@ -5163,6 +5163,7 @@ impl Actor {
             writes,
             events,
             notification_preview: None,
+            released_reservation: None,
             history_append: None,
             compaction: None,
             suppress_current_notification: false,
