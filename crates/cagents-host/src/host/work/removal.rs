@@ -77,6 +77,9 @@ impl Handle {
             .plan(inspection)
             .permits(removal.keep, removal.delete_branch)?;
         let target = FencedTarget::capture(&subject.item.project, &request.path, branch.clone())?;
+        if !reservation.protects(target.checkout()) {
+            return Err(CHANGED.into());
+        }
         let mut snapshot = None;
         let removed = remove_fenced(
             target,

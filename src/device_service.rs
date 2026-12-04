@@ -1,5 +1,7 @@
 //! Filesystem and Git operations executed by the selected daemon, rather than
 //! interpreting a remote path on the computer displaying the window.
+#[cfg(feature = "host")]
+use crate::worktree_cleanup::WORKTREE_CHANGED;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -991,21 +993,7 @@ impl PreparedWorktreeRemoval {
 
     /// Cheap identity check before acting on a captured session.
     pub fn ensure_directories_current(&self) -> Result<(), String> {
-        use std::os::unix::fs::MetadataExt;
-        let current = |directory: &crate::fs_safety::Root| {
-            let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
-            directory
-                .metadata()
-                .ok()
-                .map(identity)
-                .is_some_and(|expected| {
-                    directory
-                        .path()
-                        .symlink_metadata()
-                        .is_ok_and(|actual| actual.is_dir() && identity(actual) == expected)
-                })
-        };
-        if current(&self.admin) && current(&self.checkout) {
+        if self.admin.is_current() && self.checkout.is_current() {
             return Ok(());
         }
         Err(WORKTREE_CHANGED.into())
@@ -1096,10 +1084,6 @@ impl PreparedWorktreeRemoval {
             .map_err(|_| "Git output is not UTF-8".into())
     }
 }
-
-#[cfg(feature = "host")]
-const WORKTREE_CHANGED: &str =
-    "The worktree changed before it could be removed. Refresh and retry.";
 
 #[cfg(feature = "host")]
 fn worktree_admin_dir(path: &std::path::Path) -> Result<PathBuf, String> {

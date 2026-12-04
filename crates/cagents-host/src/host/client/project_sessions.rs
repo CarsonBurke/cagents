@@ -36,9 +36,7 @@ pub(super) fn remove_worktree(
     let removal = PreparedWorktreeRemoval::prepare(root, name).map_err(refusal)?;
     let reservation = Reservation::install(host, removal.checkout().path())?;
     if !reservation.protects(removal.checkout()) {
-        return Err(refusal(
-            "The worktree changed before it could be removed. Refresh and retry.",
-        ));
+        return Err(refusal(crate::worktree_cleanup::WORKTREE_CHANGED));
     }
     if close_sessions {
         removal.ensure_removable().map_err(refusal)?;

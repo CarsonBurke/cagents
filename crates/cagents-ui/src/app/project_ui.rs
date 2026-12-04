@@ -10,6 +10,7 @@ use crate::{
     github::avatar::{self, OwnerKey},
     model::{ChannelId, WorktreeId},
     sidebar::ProjectCommand,
+    worktree_cleanup::WORKTREE_CHANGED,
 };
 use std::{cell::OnceCell, collections::BTreeSet};
 
@@ -1573,29 +1574,7 @@ impl Cagents {
                         return self.launch_editor(target.path, None, &editor_id);
                     }
                     ProjectCommand::Delete => {
-                        let blocker = self.worktree_deletion_blocker(&target);
-                        let failure = target
-                            .worktree
-                            .and_then(|id| self.project_ui.deletions.get(&id))
-                            .and_then(|deletion| deletion.failure.clone());
-                        // A device says itself whether it would remove the
-                        // worktree, before the user is asked to confirm.
-                        let check = blocker
-                            .is_none()
-                            .then(|| self.check_device_worktree_removal(&target))
-                            .flatten();
-                        let (checking, check) = check.unzip();
-                        self.project_ui.dialog = Some(Dialog {
-                            target,
-                            blocker,
-                            failure,
-                            checking,
-                            device_refusal: false,
-                            unchecked: None,
-                        });
-                        let focus = iced::widget::operation::focus(self.project_ui.focus_target())
-                            .map(cosmic::Action::App);
-                        return Task::batch([focus, check.unwrap_or_else(Task::none)]);
+                        return self.ask_worktree_deletion(target);
                     }
                     ProjectCommand::Remove => {
                         let Some(project) = self.sidebar_model.project(project_id) else {
@@ -1928,6 +1907,9 @@ impl Cagents {
                     self.sync_worktree_operation_rows();
                     return Task::none();
                 };
+                if deletion.failure.as_deref() == Some(WORKTREE_CHANGED) {
+                    return self.ask_worktree_deletion(target);
+                }
                 if let Some(blocker) = self.worktree_deletion_blocker(&target) {
                     self.status = Some(TransientNotice::warning(format!(
                         "Could not delete {}: {blocker}",
@@ -2008,9 +1990,13 @@ impl Cagents {
                 result,
             } => match result {
                 Err(failure) => {
-                    // A blocker names what to resolve, so it outranks Git's
-                    // own account of the same refusal.
-                    let reason = self.worktree_deletion_blocker(&target).unwrap_or(failure);
+                    // An identity refusal requires new consent even if a
+                    // blocker also appeared while the deletion was running.
+                    let reason = if failure == WORKTREE_CHANGED {
+                        failure
+                    } else {
+                        self.worktree_deletion_blocker(&target).unwrap_or(failure)
+                    };
                     self.status = Some(TransientNotice::error(format!(
                         "Could not delete {}: {reason}",
                         target.label
@@ -2167,6 +2153,31 @@ impl Cagents {
             self.project_ui.deletions.remove(&id);
             self.sync_worktree_operation_rows();
         }
+    }
+
+    fn ask_worktree_deletion(&mut self, target: Target) -> Task<Message> {
+        let blocker = self.worktree_deletion_blocker(&target);
+        let failure = target
+            .worktree
+            .and_then(|id| self.project_ui.deletions.get(&id))
+            .and_then(|deletion| deletion.failure.clone());
+        // The device gives its own removal preflight before confirmation.
+        let check = blocker
+            .is_none()
+            .then(|| self.check_device_worktree_removal(&target))
+            .flatten();
+        let (checking, check) = check.unzip();
+        self.project_ui.dialog = Some(Dialog {
+            target,
+            blocker,
+            failure,
+            checking,
+            device_refusal: false,
+            unchecked: None,
+        });
+        let focus =
+            iced::widget::operation::focus(self.project_ui.focus_target()).map(cosmic::Action::App);
+        Task::batch([focus, check.unwrap_or_else(Task::none)])
     }
 
     /// Registers a confirmed deletion on its row and starts it.
@@ -3261,9 +3272,18 @@ fn delete_worktree_with(
     service: &RepositoryService<impl ProcessExecutor>,
     close_sessions: impl FnOnce(&Target) -> Result<(), String>,
 ) -> Result<Option<RemovedWorktree>, String> {
+    use cagents::fs_safety::Root;
+    use std::io::ErrorKind;
+
     let id = target
         .worktree
         .ok_or("The primary repository cannot be deleted.")?;
+    let checkout = match Root::open(&target.path) {
+        Ok(checkout) => Some(checkout),
+        // Git can still retire the registration of a missing directory.
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
     let cancellation = CancellationToken::default();
     let records = service
         .list_worktrees(&target.repository, &cancellation)
@@ -3271,7 +3291,7 @@ fn delete_worktree_with(
     let record = records
         .iter()
         .find(|record| record.id == id && record.path == target.path)
-        .ok_or("Worktree changed or disappeared; refresh before deleting.")?;
+        .ok_or(WORKTREE_CHANGED)?;
     if records.first().is_some_and(|primary| primary.id == id) || record.bare {
         return Err("The primary worktree cannot be deleted.".into());
     }
@@ -3279,27 +3299,61 @@ fn delete_worktree_with(
         return Err("The worktree is locked; unlock it explicitly in Git first.".into());
     }
     refuse_nested_worktrees(&target.path, &records)?;
+    let directories = match checkout {
+        Some(checkout) => {
+            if !checkout.is_current() {
+                return Err(WORKTREE_CHANGED.into());
+            }
+            let admin = service
+                .git_dir(&target.path, &cancellation)
+                .map_err(|error| {
+                    if checkout.is_current() {
+                        error.to_string()
+                    } else {
+                        WORKTREE_CHANGED.into()
+                    }
+                })?;
+            Some((
+                checkout,
+                Root::open(&admin).map_err(|error| error.to_string())?,
+            ))
+        }
+        None => None,
+    };
+    let ensure_directories_current = || {
+        let current = match &directories {
+            Some((checkout, admin)) => admin.is_current() && checkout.is_current(),
+            None => {
+                matches!(target.path.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound)
+            }
+        };
+        current
+            .then_some(())
+            .ok_or_else(|| WORKTREE_CHANGED.to_owned())
+    };
+    ensure_directories_current()?;
     // Checked before any session closes, so a refusal leaves everything
     // running. The dialog's consent covers files, not commits it never named.
     service.refuse_losing_detached_commits(&target.repository, record, &cancellation)?;
-    let removed = service
-        .common_dir(&target.repository, &cancellation)
-        .and_then(|common_dir| {
-            Ok(RemovedWorktree {
+    let removed = directories.as_ref().and_then(|(_, admin)| {
+        service
+            .common_dir(&target.repository, &cancellation)
+            .map(|common_dir| RemovedWorktree {
                 common_dir,
-                admin_dir: service.git_dir(&target.path, &cancellation)?,
+                admin_dir: admin.path().to_owned(),
                 path: target.path.clone(),
                 branch: record.branch.clone(),
             })
-        })
-        .inspect_err(|error| {
-            tracing::warn!(
-                worktree = %target.path.display(),
-                %error,
-                "could not identify a worktree being deleted"
-            );
-        })
-        .ok();
+            .inspect_err(|error| {
+                tracing::warn!(
+                    worktree = %target.path.display(),
+                    %error,
+                    "could not identify a worktree being deleted"
+                );
+            })
+            .ok()
+    });
+    ensure_directories_current()?;
     close_sessions(target)?;
     let current = || {
         service
@@ -3314,34 +3368,16 @@ fn delete_worktree_with(
     let Some(mut record) = current()? else {
         return Ok(removed);
     };
-    let changed = "The worktree changed before it could be removed. Refresh and retry.";
+    ensure_directories_current()?;
     // A checkout can acquire more detached work while its sessions close.
     // Capture the final tip under the same Git ref lock as device removal.
-    let directories = if record.detached {
-        use cagents::fs_safety::Root;
-        match Root::open(&target.path) {
-            Ok(checkout) => {
-                let path = service
-                    .git_dir(&target.path, &cancellation)
-                    .map_err(|error| error.to_string())?;
-                Some((
-                    checkout,
-                    Root::open(&path).map_err(|error| error.to_string())?,
-                ))
-            }
-            // Git can still retire the registration of a missing directory.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.to_string()),
-        }
-    } else {
-        None
-    };
     let mut head = directories
         .as_ref()
+        .filter(|_| record.detached)
         .map(|(_, admin)| service.lock_worktree_head(&target.path, admin, &cancellation))
         .transpose()?;
     if head.is_some() {
-        record = current()?.ok_or(changed)?;
+        record = current()?.ok_or(WORKTREE_CHANGED)?;
     }
     service.refuse_losing_detached_commits(&target.repository, &record, &cancellation)?;
     if record.detached
@@ -3354,45 +3390,31 @@ fn delete_worktree_with(
             &cancellation,
         )?;
     }
-    let ensure_checkout_current = || {
-        if let Some((checkout, _)) = &directories {
-            use std::os::unix::fs::MetadataExt;
-            let opened = checkout.metadata().map_err(|error| error.to_string())?;
-            let current = checkout
-                .path()
-                .symlink_metadata()
-                .map_err(|error| error.to_string())?;
-            if !current.is_dir() || (current.dev(), current.ino()) != (opened.dev(), opened.ino()) {
-                return Err(changed.to_owned());
-            }
-        } else if record.detached
-            && !matches!(target.path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Err(changed.to_owned());
-        }
-        Ok(())
-    };
-    ensure_checkout_current()?;
-    if let Some((head, (_, admin))) = head.as_ref().zip(directories.as_ref()) {
-        if service
-            .git_dir(&target.path, &cancellation)
-            .map_err(|error| error.to_string())?
-            != admin.path()
-        {
-            return Err(changed.into());
-        }
+    ensure_directories_current()?;
+    if let Some(head) = &head {
         head.check()?;
     }
     let records = service
         .list_worktrees(&target.repository, &cancellation)
         .map_err(|error| error.to_string())?;
     refuse_nested_worktrees(&target.path, &records)?;
+    if let Some((_, admin)) = &directories {
+        match service.git_dir(&target.path, &cancellation) {
+            Ok(path) if path == admin.path() => {}
+            Ok(_) => return Err(WORKTREE_CHANGED.into()),
+            Err(error) => {
+                ensure_directories_current()?;
+                return Err(error.to_string());
+            }
+        }
+    }
     // Confirmation authorizes discarding this worktree's changes. Git owns
     // directory removal and still refuses locked worktrees with one --force.
     let command = worktree_removal_command(target);
     // The registration can survive a directory replacement at the same path.
-    ensure_checkout_current()?;
-    let result = SystemProcessExecutor
+    ensure_directories_current()?;
+    let result = service
+        .executor()
         .execute(&command, &cancellation)
         .and_then(|output| output.require_success(&command.program));
     if result.is_ok()
@@ -5729,6 +5751,43 @@ pub(in crate::app) mod tests {
         assert!(app.project_ui.deletions.is_empty());
     }
 
+    #[test]
+    fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
+        let repository = PathBuf::from("/repo");
+        let linked = SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            repository.join("worktrees/feature"),
+            Some("feature".into()),
+        );
+        let primary = SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            repository.clone(),
+            Some("main".into()),
+        );
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(linked.id),
+            command: ProjectCommand::Delete,
+        }));
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        let target = app.project_ui.deletions[&linked.id].target.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            capture: app.capture_worktree_removal(&target),
+            target,
+            result: Err(WORKTREE_CHANGED.into()),
+        }));
+
+        drop(app.handle_project_action(Action::RetryDelete(linked.id)));
+
+        let dialog = app.project_ui.dialog.as_ref().unwrap();
+        assert_eq!(dialog.target.path, linked.path);
+        assert_eq!(dialog.failure.as_deref(), Some(WORKTREE_CHANGED));
+        assert!(!app.project_ui.is_deleting(linked.id));
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert!(app.project_ui.is_deleting(linked.id));
+    }
+
     /// A failed deletion the user decides to live with is put away from its
     /// row: the worktree stays, and its row stops asking. One still under
     /// way is not the row's to dismiss.
@@ -6421,11 +6480,11 @@ pub(in crate::app) mod tests {
         );
         assert_eq!(
             refusal(target(Some(WorktreeId::new()), &linked)),
-            "Worktree changed or disappeared; refresh before deleting."
+            WORKTREE_CHANGED
         );
         assert_eq!(
             refusal(target(Some(linked_id), &root.join("elsewhere"))),
-            "Worktree changed or disappeared; refresh before deleting."
+            WORKTREE_CHANGED
         );
 
         git(&repository, &["worktree", "lock", linked.to_str().unwrap()]);
@@ -6645,101 +6704,165 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
-    fn local_removal_rechecks_detached_checkout_after_registration_read() {
+    fn local_removal_rechecks_directories_before_running_git() {
         use crate::process::{ProcessFailure, ProcessOutput};
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct ReplaceCheckout {
-            checkout: PathBuf,
-            reads_until_replacement: AtomicUsize,
-            git_pointer: Vec<u8>,
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Change {
+            BranchReplaced,
+            DetachedReplaced,
+            CheckoutDisappeared,
+            MissingCheckoutRecreated,
+            AdminReplaced,
         }
 
-        impl ProcessExecutor for ReplaceCheckout {
+        struct ChangeDirectories {
+            checkout: PathBuf,
+            admin: PathBuf,
+            change: Change,
+            git_pointer: Vec<u8>,
+            sessions_closed: AtomicBool,
+        }
+
+        impl ProcessExecutor for ChangeDirectories {
             fn execute(
                 &self,
                 command: &CommandSpec,
                 token: &CancellationToken,
             ) -> Result<ProcessOutput, ProcessFailure> {
+                assert!(
+                    !command
+                        .arguments
+                        .windows(2)
+                        .any(|pair| pair[0] == "worktree" && pair[1] == "remove"),
+                    "Git must not run after {:?}",
+                    self.change
+                );
                 let output = SystemProcessExecutor.execute(command, token)?;
-                if command
-                    .arguments
-                    .ends_with(&["worktree", "list", "--porcelain", "-z"].map(Into::into))
-                    && self.reads_until_replacement.fetch_sub(1, Ordering::Relaxed) == 1
+                // With a checkout, the last Git read resolves its admin path.
+                // For an absent checkout, Git can still retain its detached tip.
+                let trigger = if self.change == Change::MissingCheckoutRecreated {
+                    "update-ref"
+                } else {
+                    "--git-dir"
+                };
+                if self.sessions_closed.load(Ordering::Relaxed)
+                    && command.arguments.iter().any(|argument| argument == trigger)
                 {
                     assert!(output.success);
-                    if self.checkout.is_dir() {
-                        std::fs::rename(&self.checkout, self.checkout.with_file_name("moved"))
-                            .unwrap();
+                    if self.change == Change::AdminReplaced {
+                        let moved = self.admin.with_file_name("moved-admin");
+                        std::fs::rename(&self.admin, &moved).unwrap();
+                        std::fs::create_dir(&self.admin).unwrap();
+                        for name in ["HEAD", "commondir", "gitdir"] {
+                            std::fs::copy(moved.join(name), self.admin.join(name)).unwrap();
+                        }
+                    } else {
+                        if self.checkout.is_dir() {
+                            std::fs::rename(&self.checkout, self.checkout.with_file_name("moved"))
+                                .unwrap();
+                        }
+                        if self.change != Change::CheckoutDisappeared {
+                            std::fs::create_dir(&self.checkout).unwrap();
+                            std::fs::write(self.checkout.join(".git"), &self.git_pointer).unwrap();
+                            std::fs::write(self.checkout.join("notes.txt"), "replacement work")
+                                .unwrap();
+                        }
                     }
-                    std::fs::create_dir(&self.checkout).unwrap();
-                    std::fs::write(self.checkout.join(".git"), &self.git_pointer).unwrap();
-                    std::fs::write(self.checkout.join("notes.txt"), "replacement work").unwrap();
                 }
                 Ok(output)
             }
         }
 
         let Some(_git_fixture) = cagents::repository::isolated_git_test(
-            "app::project_ui::tests::local_removal_rechecks_detached_checkout_after_registration_read",
+            "app::project_ui::tests::local_removal_rechecks_directories_before_running_git",
         ) else {
             return;
         };
-        for missing in [false, true] {
+        for change in [
+            Change::BranchReplaced,
+            Change::DetachedReplaced,
+            Change::CheckoutDisappeared,
+            Change::MissingCheckoutRecreated,
+            Change::AdminReplaced,
+        ] {
             let directory = cagents::repository::retained_managed_fixture_directory();
             let root = directory.path().canonicalize().unwrap();
             let repository = root.join("checkout");
-            let checkout = root.join("detached");
+            let checkout = root.join("linked");
             git(&root, &["init", "-b", "main", "checkout"]);
             git(&repository, &["commit", "--allow-empty", "-m", "initial"]);
-            git(
-                &repository,
-                &["worktree", "add", "--detach", checkout.to_str().unwrap()],
-            );
-            let record = RepositoryService::system("git")
-                .list_worktrees(&repository, &CancellationToken::new())
+            if change == Change::BranchReplaced {
+                git(
+                    &repository,
+                    &[
+                        "worktree",
+                        "add",
+                        "-b",
+                        "feature",
+                        checkout.to_str().unwrap(),
+                    ],
+                );
+            } else {
+                git(
+                    &repository,
+                    &["worktree", "add", "--detach", checkout.to_str().unwrap()],
+                );
+            }
+            let system = RepositoryService::system("git");
+            let cancellation = CancellationToken::new();
+            let record = system
+                .list_worktrees(&repository, &cancellation)
                 .unwrap()
                 .into_iter()
                 .find(|record| record.path == checkout)
                 .unwrap();
+            let admin = system.git_dir(&checkout, &cancellation).unwrap();
             let git_pointer = std::fs::read(checkout.join(".git")).unwrap();
-            if missing {
+            if change == Change::MissingCheckoutRecreated {
                 std::fs::remove_dir_all(&checkout).unwrap();
             }
-            // An existing checkout also gets a registration read under its HEAD lock.
-            let service = RepositoryService::new(
-                "git",
-                Arc::new(ReplaceCheckout {
-                    checkout: checkout.clone(),
-                    reads_until_replacement: AtomicUsize::new(if missing { 3 } else { 4 }),
-                    git_pointer,
-                }),
-            );
+            let executor = Arc::new(ChangeDirectories {
+                checkout: checkout.clone(),
+                admin: admin.clone(),
+                change,
+                git_pointer,
+                sessions_closed: AtomicBool::new(false),
+            });
+            let service = RepositoryService::new("git", Arc::clone(&executor));
             let target = Target {
                 project: ProjectId::new(),
                 worktree: Some(record.id),
                 repository,
                 path: checkout.clone(),
-                label: "detached".into(),
+                label: "linked".into(),
             };
 
-            let failure = delete_worktree_with(&target, &service, |_| Ok(())).unwrap_err();
+            let failure = delete_worktree_with(&target, &service, |_| {
+                executor.sessions_closed.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+            .unwrap_err();
 
-            assert_eq!(
-                failure,
-                "The worktree changed before it could be removed. Refresh and retry."
-            );
-            assert_eq!(checkout.with_file_name("moved").is_dir(), !missing);
-            assert_eq!(
-                std::fs::read_to_string(checkout.join("notes.txt")).unwrap(),
-                "replacement work"
-            );
-            assert!(
-                target
-                    .repository
-                    .join(".git/worktrees/detached/gitdir")
-                    .is_file()
-            );
+            assert_eq!(failure, WORKTREE_CHANGED, "{change:?}");
+            match change {
+                Change::AdminReplaced => {
+                    assert!(admin.with_file_name("moved-admin").join("gitdir").is_file());
+                    assert!(checkout.join(".git").is_file());
+                }
+                Change::CheckoutDisappeared => {
+                    assert!(!checkout.exists());
+                    assert!(checkout.with_file_name("moved").join(".git").is_file());
+                }
+                _ => {
+                    assert_eq!(
+                        std::fs::read_to_string(checkout.join("notes.txt")).unwrap(),
+                        "replacement work"
+                    );
+                }
+            }
+            assert!(admin.join("gitdir").is_file());
         }
     }
 
