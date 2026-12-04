@@ -162,6 +162,62 @@ fn a_proved_connection_proves_itself_again_before_any_request_once_due() {
 }
 
 #[test]
+fn terminal_events_can_interleave_with_both_replies_to_a_bounded_renewal() {
+    let terminal_id = TerminalId::new();
+    let (stream, server) = UnixStream::pair().unwrap();
+    let mut events = server.try_clone().unwrap();
+    let served = thread::spawn(move || {
+        let mut sequence = 0;
+        let mut reply = challenge_then_capability("peer-renewed");
+        serve(
+            server,
+            |request| {
+                sequence += 1;
+                write_frame(
+                    &mut events,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: None,
+                        proof: proof(),
+                        message: ServerMessage::Event {
+                            terminal_id,
+                            sequence,
+                            event: crate::terminal::ipc::WireTerminalEvent::Bell,
+                        },
+                    },
+                )
+                .unwrap();
+                reply(request)
+            },
+            2,
+        );
+    });
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    client.terminal_streams.insert(terminal_id);
+    proved(&mut client, CAPABILITY_RENEWAL);
+    let request = ClientRequest::Snapshot {
+        terminal_id,
+        after_generation: 0,
+    };
+    assert_eq!(
+        client
+            .for_device_with(
+                request.clone(),
+                vouches,
+                Some(Instant::now() + Duration::from_secs(2)),
+            )
+            .unwrap(),
+        request
+    );
+    assert_eq!(
+        client.device_peer.as_ref().unwrap().capability,
+        Authority::session("peer-renewed".into())
+    );
+    drop(client);
+    served.join().unwrap();
+}
+
+#[test]
 fn a_refused_renewal_ends_the_connections_use_of_the_device() {
     let (mut client, served) = device(challenge_then_capability("unused"), 1);
     proved(&mut client, CAPABILITY_RENEWAL);
