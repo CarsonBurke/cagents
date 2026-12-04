@@ -731,9 +731,21 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
             false,
         ));
     }
+    const DRAINING: &str =
+        "The daemon is already shutting down. It is waiting for its session processes to exit.";
+    // The CLI qualifies this command for the selected device. Other requests
+    // can come from remote native panes that would show a local command.
+    let message = if matches!(
+        request,
+        ClientRequest::Shutdown | ClientRequest::ShutdownV1 { .. }
+    ) {
+        format!("{DRAINING} Run `cagents daemon status` to check progress.")
+    } else {
+        DRAINING.to_owned()
+    };
     Err(ProtocolError::new(
         ProtocolErrorCode::TerminalUnavailable,
-        "The daemon is already shutting down. It is waiting for its session processes to exit. Run `cagents daemon status` to check progress.",
+        message,
         chat_startup_request(request),
     ))
 }

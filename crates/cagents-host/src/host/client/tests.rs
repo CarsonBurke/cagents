@@ -486,8 +486,13 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
         for request in [
             ClientRequest::ChatList,
             ClientRequest::ChatCloseRetained { session: source },
+            ClientRequest::ShutdownV1 {
+                version: SHUTDOWN_VERSION,
+                operation: ShutdownOperation::Preflight,
+            },
         ] {
             let startup = chat_startup_request(&request);
+            let shutdown = matches!(request, ClientRequest::ShutdownV1 { .. });
             let failure = process_request(&host, 0, request).unwrap_err();
             assert_eq!(failure.retryable, startup);
             assert_eq!(
@@ -500,8 +505,10 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
             );
             assert_eq!(
                 failure.message,
-                if ordinary_exit {
+                if ordinary_exit && shutdown {
                     "The daemon is already shutting down. It is waiting for its session processes to exit. Run `cagents daemon status` to check progress."
+                } else if ordinary_exit {
+                    "The daemon is already shutting down. It is waiting for its session processes to exit."
                 } else {
                     "Daemon upgrade/shutdown is committed; no further control mutations are accepted"
                 }
