@@ -729,6 +729,49 @@ fn await_exclusive_queue(gate: &ControlGate) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queued_account_switch_is_refused_if_the_workspace_is_reopening() {
+    let (proof, host) = panic_test_host("queued-account-switch");
+    let (source, mut replacement) = account_switch_sessions(proof);
+    replacement
+        .launch
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), "/alternate-account".into());
+    assert!(crate::chat::is_account_recovery(&source, &replacement));
+    let gate = control_gate(&host);
+    thread::scope(|scope| {
+        let slow = gate.shared();
+        let switch = scope.spawn(|| {
+            process_request(
+                &host,
+                1,
+                ClientRequest::ChatRecoverAccount {
+                    source,
+                    replacement,
+                    idle_generation: Some(3),
+                    execution_environment: Default::default(),
+                },
+            )
+        });
+        await_exclusive_queue(&gate);
+        host.lock().unwrap().workspace_reopening = true;
+        drop(slow);
+
+        let failure = switch.join().unwrap().unwrap_err();
+        assert_eq!(failure.code, ProtocolErrorCode::NotAdmitted);
+        assert!(failure.retryable);
+        assert_eq!(
+            failure.message,
+            crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE
+        );
+        let state = host.lock().unwrap();
+        assert!(state.chats.is_empty());
+        assert!(state.chat_spawning.is_empty());
+    });
+}
+
 #[test]
 fn oversized_resume_returns_a_correlated_refusal_without_replay() {
     use crate::{model::LaunchRecipe, terminal::RenderStreamFixture};

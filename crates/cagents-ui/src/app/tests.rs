@@ -6429,6 +6429,32 @@ fn opening_a_terminal_cannot_spawn_without_workspace_write_admission() {
 }
 
 #[test]
+fn terminal_retry_explains_the_workspace_hold_and_can_retry_afterward() {
+    let mut app = context_inspector_test_app(false);
+    let pane = terminal_card_state();
+    let card = pane.id;
+    let source = pane.kind.clone();
+    install_workspace(&mut app, [pane], Some(card));
+    app.cards
+        .insert(card, CardRuntime::Failed("fixture".into()));
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+
+    drop(app.update(Message::RetryCard(card)));
+    assert_eq!(app.card_state(card).unwrap().kind, source);
+    assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+    assert!(!app.terminal_start_in_flight(card));
+    assert_eq!(
+        app.notices.recent().next().unwrap().notice.message,
+        chat_ui::WAITING_FOR_WORKSPACE
+    );
+
+    app.set_workspace_reopening(None);
+    drop(app.update(Message::RetryCard(card)));
+    assert_ne!(app.card_state(card).unwrap().kind, source);
+    assert!(app.terminal_start_in_flight(card));
+}
+
+#[test]
 fn daemon_rejection_preserves_identity_until_safe_recovery() {
     use crate::{
         model::{BootId, HostIncarnation, HostSessionId},

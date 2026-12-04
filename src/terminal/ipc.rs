@@ -2161,8 +2161,7 @@ pub enum ProtocolErrorCode {
     ChatCapacity,
     StoreBusy,
     /// The request was refused before it changed anything, for the reason
-    /// its message gives. Only an automatic account switch is refused this
-    /// way, so the conversation it would have moved is still where it was.
+    /// its message gives.
     /// Postcard encodes variant positions, so append new codes below.
     NotAdmitted,
     DaemonBusy,

@@ -9621,12 +9621,14 @@ impl Cagents {
         {
             return task;
         }
-        if self.failed_card_retry_waits_for_workspace(card)
-            || (self.workspace_write_held()
-                && self
-                    .card_state(card)
-                    .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_))))
+        if self
+            .card_state(card)
+            .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_)))
+            && self.refuse_workspace_write()
         {
+            return Task::none();
+        }
+        if self.failed_card_retry_waits_for_workspace(card) {
             self.status = Some(TransientNotice::warning(chat_ui::WAITING_FOR_WORKSPACE));
             return Task::none();
         }

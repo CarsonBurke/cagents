@@ -25,6 +25,10 @@ pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace
 /// what they start or change back.
 const WORKSPACE_HOLDS_START: &str =
     "This conversation can start once the shared workspace is ready. Try again then.";
+/// Why an automatic account switch refused at admission left the message
+/// unsent, in place of the daemon's internal reason.
+const SWITCH_WAITED_FOR_WORKSPACE: &str =
+    "The shared workspace was still reopening after an update. Send again once it's ready.";
 const WORKSPACE_HOLDS_CHANGE: &str =
     "This draft can change once the shared workspace is ready. Try again then.";
 /// What Enter and Send say while the shared workspace holds a first
@@ -10926,9 +10930,13 @@ impl Cagents {
                 chat::Recovery::Unresponsive => {
                     chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED.to_owned()
                 }
-                chat::Recovery::NotAdmitted => {
-                    chat::failure::account_switch_refused(&failure.message)
-                }
+                chat::Recovery::NotAdmitted => chat::failure::account_switch_refused(
+                    if failure.message == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE {
+                        SWITCH_WAITED_FOR_WORKSPACE
+                    } else {
+                        &failure.message
+                    },
+                ),
                 _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
             });
         }
@@ -17030,6 +17038,23 @@ impl Cagents {
         }
         if self.workspace_write_held() {
             let completing = match &action {
+                Action::Ready(target, ready)
+                    if self.chat_ui.attempt(target.card).is_some_and(|attempt| {
+                        attempt.target == *target
+                            && attempt
+                                .recovery
+                                .as_ref()
+                                .is_some_and(|recovery| recovery.submit.is_none())
+                    }) && ready.0.lock().is_ok_and(|result| {
+                        matches!(result.as_ref(), Some(Err(failure))
+                            if failure.recovery == chat::Recovery::NotAdmitted
+                                && failure.message == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE)
+                    }) =>
+                {
+                    // An explicit recovery refused at admission has no
+                    // candidate to publish once the writer returns.
+                    None
+                }
                 Action::Ready(target, _) | Action::ReadyAfterExitedQueue(target, ..)
                     if self
                         .chat_ui
@@ -18687,6 +18712,23 @@ impl Cagents {
                             target.card,
                             (!cancelled).then_some(&failure),
                         );
+                        return Task::none();
+                    }
+                    Err(failure)
+                        if failure.recovery == chat::Recovery::NotAdmitted
+                            && account_source.is_some()
+                            && automatic_submit.is_none() =>
+                    {
+                        // A refused recovery never started a candidate. Keep
+                        // the original account problem and its recovery controls.
+                        let note = if failure.message
+                            == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE
+                        {
+                            WAITING_FOR_WORKSPACE
+                        } else {
+                            &failure.message
+                        };
+                        self.say_in_chat(target.card, note);
                         return Task::none();
                     }
                     Err(failure)
