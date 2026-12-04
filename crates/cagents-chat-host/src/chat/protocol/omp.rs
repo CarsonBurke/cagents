@@ -1851,10 +1851,18 @@ impl Adapter for Omp {
                 let command = text(&frame, "command");
                 if command == "prompt" {
                     let id = text(&frame, "id");
-                    if self.unresolved_legacy_extension.as_deref() == Some(id)
-                        && (frame["success"] == false || frame["data"]["agentInvoked"] == false)
-                    {
-                        self.unresolved_legacy_extension = None;
+                    if self.unresolved_legacy_extension.as_deref() == Some(id) {
+                        if frame["success"] == false {
+                            self.unresolved_legacy_extension = None;
+                            self.detached_failures
+                                .retain(|failure| failure.request != id);
+                            let reason = prompt_failure_reason(frame["error"].as_str(), None);
+                            publish_detached_failure(id, reason, &mut step);
+                            return Ok(step);
+                        }
+                        if frame["success"] == true && frame["data"]["agentInvoked"] == false {
+                            self.unresolved_legacy_extension = None;
+                        }
                     }
                     let exact_result = self.execution.as_ref().is_some_and(|execution| {
                         execution.request == id && execution.observed_result().is_some()
@@ -6807,6 +6815,12 @@ mod tests {
 
     #[test]
     fn legacy_extension_idle_interrupts_and_blocks_managed_sends_until_the_exact_receipt() {
+        for late_failure in [false, true] {
+            replay_legacy_extension_recovery(late_failure);
+        }
+    }
+
+    fn replay_legacy_extension_recovery(late_failure: bool) {
         let mut adapter = Omp {
             ready: true,
             started: true,
@@ -6878,12 +6892,15 @@ mod tests {
                 .unwrap(),
         );
         assert!(adapter.command_for_run(next_run, follow_up()).is_err());
-        steps.push(
-            adapter
-                .receive(json!({"type":"prompt_result","id":id,
-            "agentInvoked":false}))
-                .unwrap(),
-        );
+        let release = if late_failure {
+            json!({"type":"response","id":id,"command":"prompt","success":false,
+                "error":"The extension failed after returning to idle."})
+        } else {
+            json!({"type":"prompt_result","id":id,"agentInvoked":false})
+        };
+        let release = adapter.receive(release).unwrap();
+        assert_eq!(release.suppress_current_notification, late_failure);
+        steps.push(release);
         let next = adapter.command_for_run(next_run, follow_up()).unwrap();
         let done = adapter
             .receive(json!({"type":"prompt_result","id":next.writes[0]["id"],"agentInvoked":false}))
