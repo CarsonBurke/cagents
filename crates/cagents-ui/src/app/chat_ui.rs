@@ -17347,8 +17347,7 @@ impl Cagents {
                 return self.finish_reopening_chat_checkpoint(target, result);
             }
             Action::ReopeningExpired(deadline) => {
-                self.expire_reopening_chats(deadline);
-                return Task::none();
+                return self.expire_reopening_chats(deadline);
             }
             Action::ResumeCommitted(target, ready, result) => {
                 match result {

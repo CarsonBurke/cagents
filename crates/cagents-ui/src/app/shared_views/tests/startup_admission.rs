@@ -379,6 +379,19 @@ fn settle(app: &mut Cagents, task: Task<Message>) {
 pub(super) fn settle_observing(
     app: &mut Cagents,
     task: Task<Message>,
+    observe: impl FnMut(&mut Cagents, Message) -> Option<Message>,
+) {
+    settle_observing_at(app, "startup admission", task, observe);
+}
+
+fn settle_at(app: &mut Cagents, stage: &str, task: Task<Message>) {
+    settle_observing_at(app, stage, task, |_, message| Some(message));
+}
+
+fn settle_observing_at(
+    app: &mut Cagents,
+    stage: &str,
+    task: Task<Message>,
     mut observe: impl FnMut(&mut Cagents, Message) -> Option<Message>,
 ) {
     use cosmic::iced::futures::StreamExt;
@@ -397,7 +410,7 @@ pub(super) fn settle_observing(
             };
             while let Some(action) = tokio::time::timeout(Duration::from_secs(5), stream.next())
                 .await
-                .expect("startup Task must settle against the scripted daemon")
+                .unwrap_or_else(|error| panic!("{stage}: startup tasks did not settle: {error}"))
             {
                 match action {
                     cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) => {
@@ -1732,6 +1745,7 @@ enum ReopeningAttachment {
     MissingMarker,
     Deadline,
     RefusedWrite,
+    ReopenAfterRefusal,
     BusyWrite,
     RepeatedBusyWrite,
     DisconnectedAtReceipt,
@@ -1820,7 +1834,7 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         .flush(Duration::from_secs(5))
         .unwrap();
     let startup = app.initialize_runtimes();
-    settle(&mut app, startup);
+    settle_at(&mut app, "initialize saved pane", startup);
     assert!(app.chat_awaiting_admission(pane.id));
 
     // Presentation differs from the last committed view. This still needs a
@@ -1847,31 +1861,36 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         proof: proof.clone(),
     });
     let mut changed = false;
-    settle_observing(&mut app, connected, |app, message| {
-        if scenario == ReopeningAttachment::QueueBeforeReady
-            && let Message::ChatUi(chat_ui::Action::ReopeningReady(target, ..)) = &message
-        {
-            drop(app.handle_chat_ui(reopening_completed_queue(*target, &canonical)));
-        }
-        if scenario == ReopeningAttachment::RegistryChanges
-            && !changed
-            && matches!(
-                &message,
-                Message::ChatUi(chat_ui::Action::ReopeningReady(..))
-            )
-        {
-            changed = true;
-            let mut foreign = shared.clone();
-            foreign.identity = uuid::Uuid::new_v4();
-            let task = app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
-                model: foreign,
-                closed: vec![],
-                proof: proof.clone(),
-            });
-            drop(task);
-        }
-        Some(message)
-    });
+    settle_observing_at(
+        &mut app,
+        "attach while the writer is held",
+        connected,
+        |app, message| {
+            if scenario == ReopeningAttachment::QueueBeforeReady
+                && let Message::ChatUi(chat_ui::Action::ReopeningReady(target, ..)) = &message
+            {
+                drop(app.handle_chat_ui(reopening_completed_queue(*target, &canonical)));
+            }
+            if scenario == ReopeningAttachment::RegistryChanges
+                && !changed
+                && matches!(
+                    &message,
+                    Message::ChatUi(chat_ui::Action::ReopeningReady(..))
+                )
+            {
+                changed = true;
+                let mut foreign = shared.clone();
+                foreign.identity = uuid::Uuid::new_v4();
+                let task = app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
+                    model: foreign,
+                    closed: vec![],
+                    proof: proof.clone(),
+                });
+                drop(task);
+            }
+            Some(message)
+        },
+    );
     assert!(!app.shared_views.initialized.contains(&scope));
     assert!(queued_seed_requests(&requests).is_empty());
     assert_eq!(
@@ -1890,7 +1909,7 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
             app.reopening_chat_retry(pane.id).is_none(),
             "only one attach attempt at a time"
         );
-        settle(&mut app, retry);
+        settle_at(&mut app, "retry the retained reader", retry);
         assert_eq!(daemon.resolutions(), vec![source.clone(); 4]);
         assert_eq!(daemon.requests(), vec![canonical.clone(); 2]);
     }
@@ -1948,7 +1967,33 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         target,
         crate::chat::PromptMode::Send,
     ));
-    settle(&mut app, sent);
+    let mut accepted = false;
+    settle_observing_at(
+        &mut app,
+        "send on the retained reader",
+        sent,
+        |app, message| {
+            if let Message::ChatUi(chat_ui::Action::CommandFinished(received, _, result)) = &message
+            {
+                assert_eq!(*received, target);
+                assert!(result.is_ok(), "fixture prompt was refused: {result:?}");
+                accepted = true;
+                let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
+                    panic!("retained chat missing");
+                };
+                let handle = runtime.handle().unwrap();
+                // The scripted daemon accepts the IPC command without running a
+                // provider. Publish its completed turn before reducing the ACK,
+                // so the app needn't wait five seconds for the turn watchdog.
+                let mut snapshot = (*handle.snapshot()).clone();
+                snapshot.generation += 1;
+                snapshot.turn_generation += 1;
+                handle.replace_snapshot_for_test(snapshot);
+            }
+            Some(message)
+        },
+    );
+    assert!(accepted, "the window must process the send acknowledgment");
     assert!(daemon.commands.lock().unwrap().iter().any(|(id, command)| {
         *id == canonical.id
             && matches!(command, crate::chat::Command::Prompt { text: submitted, .. } if submitted == text)
@@ -1995,6 +2040,14 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
             if runtime.handle().is_some_and(|handle| Arc::ptr_eq(handle, &live)))
         );
     };
+    let assert_admitted_reader = |app: &Cagents, expected: &Session| {
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
+            panic!("admitted chat missing");
+        };
+        let handle = runtime.handle().expect("the admitted reader is live");
+        assert!(handle.is_connected());
+        assert_eq!(handle.session(), *expected);
+    };
     app.session = Some(writer);
     let mut writable = shared;
     writable.sequence += 1;
@@ -2003,7 +2056,11 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         closed: vec![],
         proof: Some(proof.clone()),
     });
-    settle(&mut app, connected);
+    settle_at(
+        &mut app,
+        "observe the writer with the predecessor still listed",
+        connected,
+    );
     assert!(app.chat_has_reopening_attachment(pane.id));
     assert_same_attachment(&app);
     assert_eq!(
@@ -2071,7 +2128,7 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         .remove(&scope)
         .expect("migration can begin once the writer returns");
     let admission = app.apply_workspace_model_update(seeded_view(seed, &writable, &writable));
-    settle(&mut app, admission);
+    settle_at(&mut app, "admit the scope", admission);
     assert!(app.shared_views.initialized.contains(&scope));
     assert_same_attachment(&app);
     assert_eq!(
@@ -2085,22 +2142,26 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         let repeated = app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
             model: writable,
             closed: vec![],
-            proof: Some(proof),
+            proof: Some(proof.clone()),
         });
-        settle(&mut app, repeated);
+        settle_at(&mut app, "observe another predecessor snapshot", repeated);
         assert_eq!(app.reopening_chat_deadline(), Some(deadline));
-        drop(app.handle_chat_ui(chat_ui::Action::ReopeningExpired(
+        let early = app.handle_chat_ui(chat_ui::Action::ReopeningExpired(
             deadline - Duration::from_millis(1),
-        )));
+        ));
+        settle_at(&mut app, "ignore a superseded deadline", early);
         assert_same_attachment(&app);
-        drop(app.handle_chat_ui(chat_ui::Action::ReopeningExpired(deadline)));
+        let expired = app.handle_chat_ui(chat_ui::Action::ReopeningExpired(deadline));
         assert_attachment_lost(&app);
-        assert!(app.chat_awaiting_admission(pane.id));
+        settle_at(&mut app, "readmit after the deadline", expired);
+        assert!(!app.chat_awaiting_admission(pane.id));
+        assert!(!app.durable.pending_chat_admissions.contains_key(&pane.id));
         assert_eq!(
             app.card_state(pane.id).unwrap().kind,
-            CardKind::Chat(source)
+            CardKind::Chat(canonical.clone())
         );
-        assert_eq!(daemon.requests(), vec![canonical]);
+        assert_admitted_reader(&app, &canonical);
+        assert_eq!(daemon.requests(), vec![canonical; 2]);
         return;
     }
 
@@ -2111,7 +2172,7 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
             cosmic::iced::widget::text_editor::Edit::Paste(Arc::new(draft.into())),
         ),
     ));
-    settle(&mut app, edit);
+    settle_at(&mut app, "edit the unsent draft", edit);
     assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
 
     let mut upgraded = writable.clone();
@@ -2141,9 +2202,15 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         edit,
         view_effects(&writable, &upgraded, scopes),
     );
-    if scenario == ReopeningAttachment::RefusedWrite {
-        drop(app.session.take());
-    }
+    let write_refused = matches!(
+        scenario,
+        ReopeningAttachment::RefusedWrite | ReopeningAttachment::ReopenAfterRefusal
+    );
+    let writer = if write_refused {
+        app.session.take()
+    } else {
+        None
+    };
     let checkpoint = app.apply_workspace_model_update(update);
     assert!(app.chat_has_reopening_attachment(pane.id));
     assert_same_attachment(&app);
@@ -2160,59 +2227,65 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
     );
     assert_eq!(saved.pending_chat_admissions.get(&pane.id), Some(&source));
     let mut receipts = 0;
-    settle_observing(&mut app, checkpoint, |app, message| {
-        if let Message::ChatUi(chat_ui::Action::ReopeningCommitted(received, result)) = &message {
-            assert_eq!(*received, target);
-            assert_same_attachment(app);
-            receipts += 1;
-            if scenario == ReopeningAttachment::RefusedWrite {
-                assert!(matches!(
-                    result,
-                    Err(crate::session::ChatRebindError::Failed(_))
-                ));
-                return Some(message);
-            }
-            assert!(result.is_ok(), "writer rebind failed: {result:?}");
-            if scenario == ReopeningAttachment::BusyWrite && receipts == 1
-                || scenario == ReopeningAttachment::RepeatedBusyWrite
+    settle_observing_at(
+        &mut app,
+        "settle the successor write",
+        checkpoint,
+        |app, message| {
+            if let Message::ChatUi(chat_ui::Action::ReopeningCommitted(received, result)) = &message
             {
-                // Deliver a typed failure at the receipt boundary. A second
-                // write to this same row is idempotent in the real store.
-                return Some(Message::ChatUi(chat_ui::Action::ReopeningCommitted(
-                    target,
-                    Err(crate::session::ChatRebindError::Busy("fixture busy".into())),
-                )));
+                assert_eq!(*received, target);
+                assert_same_attachment(app);
+                receipts += 1;
+                if write_refused {
+                    assert!(matches!(
+                        result,
+                        Err(crate::session::ChatRebindError::Failed(_))
+                    ));
+                    return Some(message);
+                }
+                assert!(result.is_ok(), "writer rebind failed: {result:?}");
+                if scenario == ReopeningAttachment::BusyWrite && receipts == 1
+                    || scenario == ReopeningAttachment::RepeatedBusyWrite
+                {
+                    // Deliver a typed failure at the receipt boundary. A second
+                    // write to this same row is idempotent in the real store.
+                    return Some(Message::ChatUi(chat_ui::Action::ReopeningCommitted(
+                        target,
+                        Err(crate::session::ChatRebindError::Busy("fixture busy".into())),
+                    )));
+                }
+                if scenario == ReopeningAttachment::DisconnectedAtReceipt {
+                    live.disconnect_for_test();
+                }
+                if scenario == ReopeningAttachment::PredecessorAtReceipt {
+                    let mut predecessor = writable.clone();
+                    predecessor.sequence = upgraded.sequence + 1;
+                    drop(
+                        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                            model: predecessor,
+                            closed: vec![],
+                            proof: Some(proof.clone()),
+                        }),
+                    );
+                    assert_attachment_lost(app);
+                }
+                if scenario == ReopeningAttachment::Closed {
+                    let mut closed = upgraded.clone();
+                    closed.sequence += 1;
+                    drop(
+                        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                            model: closed,
+                            closed: vec![pane.id],
+                            proof: Some(proof.clone()),
+                        }),
+                    );
+                    assert_attachment_lost(app);
+                }
             }
-            if scenario == ReopeningAttachment::DisconnectedAtReceipt {
-                live.disconnect_for_test();
-            }
-            if scenario == ReopeningAttachment::PredecessorAtReceipt {
-                let mut predecessor = writable.clone();
-                predecessor.sequence = upgraded.sequence + 1;
-                drop(
-                    app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
-                        model: predecessor,
-                        closed: vec![],
-                        proof: Some(proof.clone()),
-                    }),
-                );
-                assert_attachment_lost(app);
-            }
-            if scenario == ReopeningAttachment::Closed {
-                let mut closed = upgraded.clone();
-                closed.sequence += 1;
-                drop(
-                    app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
-                        model: closed,
-                        closed: vec![pane.id],
-                        proof: Some(proof.clone()),
-                    }),
-                );
-                assert_attachment_lost(app);
-            }
-        }
-        Some(message)
-    });
+            Some(message)
+        },
+    );
     let retried = matches!(
         scenario,
         ReopeningAttachment::BusyWrite | ReopeningAttachment::RepeatedBusyWrite
@@ -2222,22 +2295,82 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         assert_attachment_lost(&app);
         return;
     }
-    if matches!(
-        scenario,
-        ReopeningAttachment::RefusedWrite | ReopeningAttachment::RepeatedBusyWrite
-    ) {
-        let mut repeated = upgraded;
+    if write_refused || scenario == ReopeningAttachment::RepeatedBusyWrite {
+        let mut repeated = upgraded.clone();
         repeated.sequence += 1;
         let snapshot = app.apply_workspace_model_update(ModelUpdate::Read(repeated));
-        settle(&mut app, snapshot);
+        settle_at(
+            &mut app,
+            "observe a snapshot after a writer refusal",
+            snapshot,
+        );
         assert_attachment_lost(&app);
         assert!(app.chat_awaiting_admission(pane.id));
         assert_eq!(
             app.card_state(pane.id).unwrap().kind,
-            CardKind::Chat(source)
+            CardKind::Chat(source.clone())
         );
         assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
-        assert_eq!(daemon.requests(), vec![canonical]);
+        assert_eq!(daemon.requests(), vec![canonical.clone()]);
+        let visible = element_text(app.card_view(pane.id, true, false));
+        assert!(
+            visible.contains("Retry") && visible.contains("Saved draft"),
+            "{visible}"
+        );
+        let name = app.notice_pane_name(pane.id).unwrap();
+        assert!(app.notices.entries.iter().any(|entry| {
+            entry.notice.key == Some(crate::app::NoticeKey::ChatAttach(pane.id))
+                && entry.notice.message.contains(&name)
+        }));
+        if write_refused {
+            app.session = writer;
+            if scenario == ReopeningAttachment::RefusedWrite {
+                let retry = app.update(Message::RetryCard(pane.id));
+                settle_at(&mut app, "retry the failed writer handoff", retry);
+            } else {
+                writable.sequence = upgraded.sequence + 2;
+                let reopening = app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
+                    model: writable.clone(),
+                    closed: vec![],
+                    proof: proof.clone(),
+                });
+                settle_at(&mut app, "reattach after a second writer loss", reopening);
+                let second_reader = match app.cards.get(&pane.id).unwrap() {
+                    CardRuntime::Chat(runtime) => Arc::clone(runtime.handle().unwrap()),
+                    _ => panic!("second retained reader missing"),
+                };
+                assert!(app.chat_has_reopening_attachment(pane.id));
+                assert!(!Arc::ptr_eq(&live, &second_reader));
+                writable.sequence += 1;
+                let reopened = app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                    model: writable.clone(),
+                    closed: vec![],
+                    proof: Some(proof.clone()),
+                });
+                settle_at(&mut app, "observe the second writer return", reopened);
+                assert!(app.chat_has_reopening_attachment(pane.id));
+                upgraded.sequence = writable.sequence + 1;
+                let successor = app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                    model: upgraded,
+                    closed: vec![],
+                    proof: Some(proof),
+                });
+                settle_at(&mut app, "settle the second writer handoff", successor);
+                let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
+                    panic!("second retained chat missing");
+                };
+                assert!(Arc::ptr_eq(runtime.handle().unwrap(), &second_reader));
+            }
+            assert_eq!(daemon.requests(), vec![canonical.clone(); 2]);
+            assert!(!app.chat_has_reopening_attachment(pane.id));
+            assert!(!app.durable.pending_chat_admissions.contains_key(&pane.id));
+            assert_admitted_reader(&app, &canonical);
+            assert_eq!(
+                app.card_state(pane.id).unwrap().kind,
+                CardKind::Chat(canonical)
+            );
+            assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
+        }
         return;
     }
     if scenario == ReopeningAttachment::PredecessorAtReceipt {
@@ -2254,7 +2387,7 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
             closed: vec![],
             proof: Some(proof.clone()),
         });
-        settle(&mut app, readmit);
+        settle_at(&mut app, "readmit the saved successor", readmit);
     }
     if matches!(
         scenario,
@@ -2414,6 +2547,14 @@ fn reopening_chat_returns_to_admission_on_permanent_write_failure() {
         return;
     }
     exercise_reopening_attachment(ReopeningAttachment::RefusedWrite);
+}
+
+#[test]
+fn reopening_chat_can_keep_its_reader_through_a_second_writer_loss_after_a_refusal() {
+    if isolated("reopening_chat_can_keep_its_reader_through_a_second_writer_loss_after_a_refusal") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::ReopenAfterRefusal);
 }
 
 #[test]

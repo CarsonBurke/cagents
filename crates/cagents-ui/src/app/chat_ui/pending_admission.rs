@@ -474,6 +474,9 @@ impl Cagents {
         {
             return Task::none();
         }
+        // This attachment belongs to a new writer hold. A settled receipt
+        // from the previous hold must not fence its predecessor.
+        self.forget_settled_reopening_checkpoint(card);
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
             card,
@@ -748,9 +751,9 @@ impl Cagents {
         self.chat_ui.reopening_deadline
     }
 
-    pub(super) fn expire_reopening_chats(&mut self, deadline: Instant) {
+    pub(super) fn expire_reopening_chats(&mut self, deadline: Instant) -> Task<Message> {
         if self.chat_ui.reopening_deadline != Some(deadline) {
-            return;
+            return Task::none();
         }
         self.chat_ui.reopening_deadline = None;
         let expired = self
@@ -758,21 +761,28 @@ impl Cagents {
             .filter(|(card, _)| !self.chat_ui.reopening_checkpoints.contains_key(card))
             .map(|(card, _)| card)
             .collect::<Vec<_>>();
-        for card in expired {
+        for &card in &expired {
             self.return_to_shared_chat_admission(card);
-            self.reopening_chat_notice(
-                card,
-                "This chat is taking longer than expected to reconnect. Keep this window open while it reconnects.",
-            );
+            self.reopening_chat_notice(card, |pane| {
+                format!("Reconnecting {pane} is taking longer than expected.")
+            });
+        }
+        if expired.is_empty()
+            || self.workspace_write_held()
+            || self.shared_views.registry_unavailable
+        {
+            Task::none()
+        } else {
+            self.reconcile_shared_views()
         }
     }
 
-    fn reopening_chat_notice(&mut self, card: CardId, what_happened: &str) {
-        self.status = Some(
-            TransientNotice::warning(format!(
-                "{what_happened} You can also copy your draft before reopening the workspace."
-            ))
-            .with_key(NoticeKey::ChatAttach(card)),
+    fn reopening_chat_notice(&mut self, card: CardId, message: impl FnOnce(&str) -> String) {
+        let pane = self
+            .notice_pane_name(card)
+            .unwrap_or_else(|| "this chat".to_owned());
+        self.report_notice(
+            TransientNotice::warning(message(&pane)).with_key(NoticeKey::ChatAttach(card)),
         );
     }
 
@@ -1002,10 +1012,9 @@ impl Cagents {
                 self.return_to_shared_chat_admission(card);
                 checkpoint.write = ReopeningWrite::Failed;
                 self.chat_ui.reopening_checkpoints.insert(card, checkpoint);
-                self.reopening_chat_notice(
-                    card,
-                    "Cagents couldn’t save this chat in this window. Choose Retry to reconnect.",
-                );
+                self.reopening_chat_notice(card, |pane| {
+                    format!("Couldn’t reconnect {pane}. Choose Retry in the pane.")
+                });
             }
             return Task::none();
         }
