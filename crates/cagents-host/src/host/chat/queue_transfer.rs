@@ -812,6 +812,71 @@ mod tests {
     }
 
     #[test]
+    fn archive_restores_newer_receipts_quarantined_by_an_older_daemon() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let archive = Archive::new(root.path(), "b".into());
+        let storage = archive.storage.as_ref().unwrap();
+        crate::secure_file::prepare_private_directory(&storage.directory).unwrap();
+        let future = [&RECEIPT_MAGIC[..], &[RECEIPT_V1 + 1], b"future layout"].concat();
+        let receipt = storage
+            .directory
+            .join(format!("{}.receipt", Uuid::new_v4()));
+        let quarantine = receipt.with_extension("invalid");
+        let mut staged = storage.temporary().unwrap();
+        staged.write_all(&future).unwrap();
+        staged.persist(&quarantine).unwrap();
+
+        // A newer file may already occupy the canonical name. Keep both.
+        let mut staged = storage.temporary().unwrap();
+        staged.write_all(&future).unwrap();
+        let collision = storage
+            .directory
+            .join(format!("{}.receipt", Uuid::new_v4()));
+        let conflicting_quarantine = collision.with_extension("invalid");
+        staged.persist(&conflicting_quarantine).unwrap();
+        let mut staged = storage.temporary().unwrap();
+        let other = [&future[..], b" more"].concat();
+        staged.write_all(&other).unwrap();
+        staged.persist(&collision).unwrap();
+
+        assert!(storage.load(MAX_PENDING_BYTES).unwrap().is_empty());
+        assert_eq!(fs::read(&receipt).unwrap(), future);
+        assert!(!quarantine.exists());
+        assert_eq!(fs::read(&collision).unwrap(), other);
+        assert_eq!(fs::read(&conflicting_quarantine).unwrap(), future);
+    }
+
+    #[test]
+    fn an_unreadable_archive_entry_does_not_block_other_receipts() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let archive = Archive::new(root.path(), "b".into());
+        let source = archived_source();
+        let execution = Uuid::new_v4();
+        archive
+            .retain(source.clone(), source.clone(), execution, [0; 32], b"held")
+            .unwrap();
+        let bad_path = archive
+            .storage
+            .as_ref()
+            .unwrap()
+            .directory
+            .join(format!("{}.receipt", Uuid::new_v4()));
+        let _socket = std::os::unix::net::UnixListener::bind(bad_path).unwrap();
+        drop(archive);
+
+        let successor = Archive::new(root.path(), "b".into());
+        assert_eq!(
+            successor.read(&source, Some(execution)).unwrap(),
+            ReceiptLookup::Found(b"held".to_vec())
+        );
+        let mut another = source;
+        another.id = TerminalId::new();
+        successor
+            .retain(another.clone(), another, Uuid::new_v4(), [0; 32], b"next")
+            .unwrap();
+    }
+
+    #[test]
     fn archive_recreates_a_removed_directory_and_republishes_open_receipts() {
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
         let source = archived_source();
@@ -1174,10 +1239,18 @@ impl Storage {
                 continue;
             };
             let path = entry.path();
-            // The runtime lease excludes another publisher. Neither abandoned
-            // staging files nor receipts quarantined by older daemons can replay.
-            if name.starts_with(STAGING_PREFIX) || name.ends_with(".invalid") {
+            // The runtime lease excludes another publisher. A staging file
+            // left behind here never became a receipt.
+            if name.starts_with(STAGING_PREFIX) {
                 Self::discard(&path);
+                continue;
+            }
+            if let Some(id) = name.strip_suffix(".invalid") {
+                if Uuid::parse_str(id).is_ok() {
+                    self.reap_quarantine(&path);
+                } else {
+                    Self::discard(&path);
+                }
                 continue;
             }
             let Some(id) = name.strip_suffix(".receipt") else {
@@ -1200,7 +1273,7 @@ impl Storage {
                 Ok(Some(file)) => file,
                 Ok(None) => continue,
                 Err(error) => {
-                    Self::handle_unreadable(&path, error)?;
+                    Self::handle_unreadable(&path, &error);
                     continue;
                 }
             };
@@ -1218,7 +1291,7 @@ impl Storage {
             let mut entry = match Self::read_header(file, &path, execution) {
                 Ok(entry) => entry,
                 Err(error) => {
-                    Self::handle_unreadable(&path, error)?;
+                    Self::handle_unreadable(&path, &error);
                     continue;
                 }
             };
@@ -1238,7 +1311,7 @@ impl Storage {
                 continue;
             }
             if let Err(error) = entry.verify() {
-                Self::handle_unreadable(&path, error)?;
+                Self::handle_unreadable(&path, &error);
                 continue;
             }
             bytes += entry.disk_bytes();
@@ -1246,6 +1319,31 @@ impl Storage {
         }
         entries.reverse();
         Ok(entries)
+    }
+
+    fn reap_quarantine(&self, path: &Path) {
+        match Self::open(path) {
+            // An older reader quarantined newer formats as well as corruption.
+            // Put intact newer formats back where their reader will find them.
+            Ok(None) => {
+                let result = crate::fs_safety::Root::open(&self.directory).and_then(|root| {
+                    let receipt = path.with_extension("receipt");
+                    crate::fs_safety::rename_new_within(
+                        &root,
+                        path.file_name().expect("quarantine has a file name"),
+                        receipt.file_name().expect("receipt has a file name"),
+                    )
+                    .map_err(io::Error::other)
+                });
+                if let Err(error) = result {
+                    tracing::warn!(%error, path = %path.display(), "kept a quarantined newer queue receipt in place");
+                }
+            }
+            Ok(Some(_)) => {
+                Self::discard(path);
+            }
+            Err(error) => Self::handle_unreadable(path, &error),
+        }
     }
 
     fn open(path: &Path) -> io::Result<Option<File>> {
@@ -1333,20 +1431,18 @@ impl Storage {
         Self::discard(path);
     }
 
-    fn handle_unreadable(path: &Path, error: io::Error) -> io::Result<()> {
+    fn handle_unreadable(path: &Path, error: &io::Error) {
         match error.kind() {
             io::ErrorKind::NotFound => (),
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-                Self::discard_invalid(path, &error);
+                Self::discard_invalid(path, error);
             }
-            kind if kind == io::ErrorKind::PermissionDenied
-                || error.raw_os_error() == Some(libc::ELOOP) =>
-            {
-                tracing::warn!(%error, path = %path.display(), "could not open completed queue receipt");
+            _ => {
+                // Leave potentially recoverable data in place. A fault on
+                // one file must not hide all other completed queues.
+                tracing::warn!(%error, path = %path.display(), "could not inspect completed queue receipt");
             }
-            _ => return Err(error),
         }
-        Ok(())
     }
 
     fn evict_on_load(path: &Path, execution: Uuid) {
