@@ -5613,6 +5613,7 @@ impl Cagents {
     /// Reads `card_indices`, so a caller first brings them up to date.
     fn closed_here(&self, id: CardId) -> bool {
         self.card_indices
+            .positions
             .get(&id)
             .and_then(|index| self.durable.cards.get(*index))
             .is_some_and(|card| {

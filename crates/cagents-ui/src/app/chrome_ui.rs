@@ -36,6 +36,8 @@ pub(super) struct State {
     pub(super) agent_title_sources: HashMap<CardId, crate::agent_execution::HostedSession>,
     pub(super) terminal_ordinals: HashMap<CardId, u32>,
     pub(super) terminal_next_ordinals: HashMap<PathBuf, u32>,
+    /// Saved card revision for which terminal numbers are assigned and pruned.
+    pub(super) terminal_ordinals_revision: Option<u64>,
     /// Tab visibility follows pane focus even when a creation path already
     /// updated durable focus before applying its viewport changes.
     pub(super) tabs_focus: Option<CardId>,

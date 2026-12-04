@@ -805,15 +805,14 @@ fn projection_tail_timing() {
     timed("project_workspace (Full)", &mut app, &mut |app| {
         drop(app.project_workspace(false))
     });
-    // Most full projections follow an edit, which gives the workspace a new
-    // address, so every cache keyed on it is rebuilt: the card index, the
-    // terminal numbers' pruning and the sidebar's attention fold among them.
-    // With only weak references left, the edit moves the workspace rather
-    // than cloning it; that move is timed alone so it can be subtracted. A
-    // real edit while a save holds the workspace also clones it.
+    // Other caches still keyed on the workspace allocation (such as the
+    // sidebar's attention fold) are invalidated by a metadata edit. Keep a
+    // weak reference so this measures moving the workspace. A save holding
+    // a strong reference would also make the edit clone it.
     timed("workspace move of an edit", &mut app, &mut |app| {
+        let source = Arc::downgrade(&app.durable);
         Arc::make_mut(&mut app.durable);
-        app.card_indices_source = Arc::downgrade(&app.durable);
+        std::hint::black_box(source);
     });
     timed(
         "project_workspace (Full) after an edit",

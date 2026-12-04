@@ -23,6 +23,7 @@ thread_local! {
     static FOLDER_ROOT_REFRESHES: Cell<usize> = const { Cell::new(0) };
     static CHROME_SYNCS: Cell<usize> = const { Cell::new(0) };
     static CARD_INDEXES: Cell<usize> = const { Cell::new(0) };
+    static CARD_LOOKUP_SCANS: Cell<usize> = const { Cell::new(0) };
     static PERSISTS: Cell<usize> = const { Cell::new(0) };
     static SOURCE_CONTROL_REBINDS: Cell<usize> = const { Cell::new(0) };
     static SETTINGS_CAPTURES: Cell<usize> = const { Cell::new(0) };
@@ -65,6 +66,12 @@ pub(super) fn record_card_index() {
         return;
     }
     CARD_INDEXES.set(CARD_INDEXES.get() + 1);
+}
+pub(super) fn record_card_lookup_scan() {
+    if super::projection_oracle::verifying() {
+        return;
+    }
+    CARD_LOOKUP_SCANS.set(CARD_LOOKUP_SCANS.get() + 1);
 }
 pub(super) fn record_persist() {
     if super::projection_oracle::verifying() {
@@ -130,6 +137,7 @@ fn reset() {
     OWNER_RESOLUTIONS.set(0);
     CHROME_SYNCS.set(0);
     CARD_INDEXES.set(0);
+    CARD_LOOKUP_SCANS.set(0);
     PERSISTS.set(0);
     SIDEBAR_REFRESHES.set(0);
 }
@@ -610,49 +618,69 @@ fn background_polls_skip_the_projection_tail() {
     assert_eq!((counts(), CHROME_SYNCS.get()), ((1, 1), 1));
 }
 
-/// `card_indices` is a function of the durable card order alone, so it is
-/// rebuilt only for a workspace it was not built from.
 #[test]
-fn card_indices_rebuild_only_for_a_changed_workspace() {
+fn metadata_edits_keep_saved_card_lookups_current() {
     let (mut app, card, _peer) = fixture();
+    let mut history = app.card_state(card).unwrap().clone();
+    history.id = CardId::new();
+    let closed = history.id;
+    history.existence = project_ui::removed_existence("closed");
+    let CardKind::Terminal(terminal) = &history.kind else {
+        panic!("the fixture card is a terminal");
+    };
+    let terminal = terminal.id;
+    Arc::make_mut(&mut app.durable).cards.push(history);
     drop(app.sync_chrome());
     reset();
-    drop(app.sync_chrome());
-    drop(app.update(Message::ReportedTitleSaveDue));
-    assert_eq!(CHROME_SYNCS.get(), 2);
-    assert_eq!(
-        CARD_INDEXES.get(),
-        0,
-        "an unchanged workspace keeps its index"
-    );
 
-    let mut first = app.card_state(card).unwrap().clone();
-    first.id = CardId::new();
-    Arc::make_mut(&mut app.durable)
-        .cards
-        .insert(0, first.clone());
-    drop(app.sync_chrome());
-    assert_eq!(CARD_INDEXES.get(), 1, "copy-on-write moved the workspace");
-    assert_eq!(app.card_indices.get(&first.id), Some(&0));
-    assert_eq!(app.card_indices.get(&card), Some(&1));
-    assert_eq!(app.card_index(card), Some(1));
+    let saved = app.durable.clone();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.focused = durable.focused.is_none().then_some(card);
+    durable.card_scopes.insert(card, PathBuf::from("/moved"));
+    assert!(!Arc::ptr_eq(&app.durable, &saved));
+    assert!(app.closed_terminal_elsewhere(card, terminal));
+    assert!(!app.closed_terminal_elsewhere(closed, terminal));
+    assert!(!app.closed_terminal_elsewhere(card, TerminalId::new()));
+    assert_eq!(app.card_index(CardId::new()), None);
+    assert_eq!(CARD_LOOKUP_SCANS.get(), 0);
 
-    // A replacement workspace is reindexed even with identical contents.
+    drop(app.sync_chrome());
     app.durable = Arc::new((*app.durable).clone());
     drop(app.sync_chrome());
-    assert_eq!(CARD_INDEXES.get(), 2);
-    Arc::make_mut(&mut app.durable).cards.remove(0);
-    drop(app.sync_chrome());
-    assert_eq!(CARD_INDEXES.get(), 3);
-    assert_eq!(app.card_indices.get(&card), Some(&0));
-    assert!(!app.card_indices.contains_key(&first.id));
+    assert_eq!(CHROME_SYNCS.get(), 2);
+    assert_eq!(CARD_INDEXES.get(), 0, "both workspaces share their cards");
 }
 
-/// A closed card showing a terminal is found by its session, from the cards
-/// while the workspace has changed since the index was built and from the
-/// index once it is current, and a card is never its own closed source.
 #[test]
-fn a_closed_terminal_is_found_by_its_session_after_the_workspace_changes() {
+fn stale_card_positions_follow_insertions_moves_and_removals() {
+    let (mut app, card, _peer) = fixture();
+    app.index_cards();
+    reset();
+    let mut first = app.card_state(card).unwrap().clone();
+    first.id = CardId::new();
+    let inserted = first.id;
+    Arc::make_mut(&mut app.durable).cards.insert(0, first);
+    assert_eq!(app.card_index(inserted), Some(0));
+    assert_eq!(app.card_index(card), Some(1));
+    app.index_cards();
+    assert_eq!(CARD_INDEXES.get(), 1);
+
+    Arc::make_mut(&mut app.durable).cards.swap(0, 1);
+    assert_eq!(app.card_index(card), Some(0));
+    assert_eq!(app.card_index(inserted), Some(1));
+    app.index_cards();
+    assert_eq!(CARD_INDEXES.get(), 2);
+
+    Arc::make_mut(&mut app.durable).cards.remove(1);
+    assert_eq!(app.card_index(inserted), None);
+    app.index_cards();
+    assert_eq!(CARD_INDEXES.get(), 3);
+    assert_eq!(app.card_index(card), Some(0));
+    assert_eq!(app.card_index(inserted), None);
+}
+
+#[test]
+fn closed_terminal_lookup_reflects_card_and_session_changes_before_rebuild() {
     let (mut app, card, _peer) = fixture();
     let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
         panic!("the fixture card is a terminal");
@@ -673,20 +701,29 @@ fn a_closed_terminal_is_found_by_its_session_after_the_workspace_changes() {
             "a card is not its own closed source"
         );
     };
-    // The workspace changed since the index was built, so the cards answer.
-    assert!(!std::ptr::eq(
-        app.card_indices_source.as_ptr(),
-        Arc::as_ptr(&app.durable)
-    ));
+    assert!(!app.card_indices.is_current(&app.durable.cards));
     found(&app);
-    // Once rebuilt, the index answers the same.
     app.index_cards();
-    assert!(std::ptr::eq(
-        app.card_indices_source.as_ptr(),
-        Arc::as_ptr(&app.durable)
-    ));
-    assert_eq!(app.closed_cards_by_terminal[&terminal], [card]);
+    assert!(app.card_indices.is_current(&app.durable.cards));
     found(&app);
+
+    let replacement = TerminalId::new();
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        panic!("the fixture card is a terminal");
+    };
+    session.id = replacement;
+    assert!(!app.closed_terminal_elsewhere(other, terminal));
+    assert!(app.closed_terminal_elsewhere(other, replacement));
+    app.index_cards();
+    assert!(!app.closed_terminal_elsewhere(other, terminal));
+    assert!(app.closed_terminal_elsewhere(other, replacement));
+
+    let mut second = app.card_state(card).unwrap().clone();
+    second.id = other;
+    Arc::make_mut(&mut app.durable).cards.push(second);
+    app.index_cards();
+    assert!(app.closed_terminal_elsewhere(card, replacement));
+    assert!(app.closed_terminal_elsewhere(other, replacement));
 }
 
 #[test]
