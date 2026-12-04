@@ -16,6 +16,8 @@ leaves out; a copy holding that line holds the whole original. The prompt
 `retry-cannot-start` adds a worker whose retry fails before a second agent end.
 `full-child-history` fills its live buffer before sending the saved transcript.
 `hold-for-update` keeps a turn active until the client aborts it.
+`yield-until-stop` emits a legacy nonterminal agent end, then acknowledges Stop
+without emitting a terminal event or prompt result.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
 new one.
 
@@ -89,6 +91,7 @@ class Peer:
         self.retry_status = None
         self.delay_child_history = False
         self.held_turn = None
+        self.yielded = False
         self.history = [
             message("user", 1, "Start both offline workers."),
             message("assistant", 2, "Both workers failed. Their diagnostics are in their tabs."),
@@ -155,7 +158,7 @@ class Peer:
         self.answer(request, {"messages": messages, "nextCursor": next_cursor, "totalMessages": 4})
 
     def prompt(self, request):
-        if self.held_turn is not None:
+        if self.held_turn is not None or self.yielded:
             self.answer(request, error="A fixture turn is already active.")
             return
         self.answer(request)
@@ -168,6 +171,13 @@ class Peer:
         self.send({"type": "message_end", "message": user})
         if prompt == "hold-for-update":
             self.held_turn = user
+            return
+        if prompt == "yield-until-stop":
+            self.yielded = True
+            reply = message("assistant", self.clock, "Paused before the next step.")
+            self.history.append(reply)
+            self.send({"type": "message_end", "message": reply})
+            self.send({"type": "agent_end", "isTerminal": False, "messages": [user, reply]})
             return
         announce_retry = prompt in {"retry-cannot-start", "full-child-history"} and self.retry_status is None
         if announce_retry:
@@ -185,6 +195,7 @@ class Peer:
         self.send({"type": "agent_end", "isTerminal": True, "messages": [user, reply]})
 
     def abort(self, request):
+        self.yielded = False
         self.answer(request)
         if self.held_turn is None:
             return
