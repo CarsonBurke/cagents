@@ -1,5 +1,7 @@
 //! Filesystem and Git operations executed by the selected daemon, rather than
 //! interpreting a remote path on the computer displaying the window.
+#[cfg(feature = "host")]
+use crate::worktree_cleanup::WORKTREE_CHANGED;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -998,21 +1000,7 @@ impl PreparedWorktreeRemoval {
 
     /// Cheap identity check before acting on a captured session.
     pub fn ensure_directories_current(&self) -> Result<(), String> {
-        use std::os::unix::fs::MetadataExt;
-        let current = |directory: &crate::fs_safety::Root| {
-            let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
-            directory
-                .metadata()
-                .ok()
-                .map(identity)
-                .is_some_and(|expected| {
-                    directory
-                        .path()
-                        .symlink_metadata()
-                        .is_ok_and(|actual| actual.is_dir() && identity(actual) == expected)
-                })
-        };
-        if current(&self.checkout) && current(&self.admin) {
+        if self.admin.is_current() && self.checkout.is_current() {
             return Ok(());
         }
         Err(WORKTREE_CHANGED.into())
@@ -1032,6 +1020,19 @@ impl PreparedWorktreeRemoval {
         deadline: std::time::Instant,
         check_occupancy: impl FnOnce() -> Result<(), String>,
     ) -> Result<Reply, String> {
+        self.remove_with(
+            deadline,
+            check_occupancy,
+            &crate::repository::RepositoryService::system("git"),
+        )
+    }
+
+    fn remove_with(
+        self,
+        deadline: std::time::Instant,
+        check_occupancy: impl FnOnce() -> Result<(), String>,
+        service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    ) -> Result<Reply, String> {
         use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
         let path = self.checkout.path();
         // Worktree creation and deletion address the main checkout. Source
@@ -1043,10 +1044,8 @@ impl PreparedWorktreeRemoval {
         // The device locks serialize its requests. Git in another shell can
         // still update detached HEAD, which Git's own clean-worktree check
         // would not protect. Fence that ref before counting unique commits.
-        use crate::repository::RepositoryService;
         self.ensure_directories_current()?;
         let cancellation = CancellationToken::new();
-        let service = RepositoryService::system("git");
         let mut head = service.lock_worktree_head(path, &self.admin, &cancellation)?;
         let detached_head = check_removable_worktree(&self.root, path)?;
         let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
@@ -1078,20 +1077,20 @@ impl PreparedWorktreeRemoval {
             .list_worktrees(&self.root, &cancellation)
             .map_err(|error| error.to_string())?;
         crate::repository::refuse_nested_worktrees(path, &records)?;
+        let command = remove_worktree_command(&self.root, path);
+        // Git will remove by path. Recheck after reading its registrations,
+        // which can still point to the same admin dir after a checkout swap.
+        self.ensure_directories_current()?;
         if time_left() < DEVICE_GIT_TIMEOUT {
             return Err(too_late.into());
         }
-        let output = run(remove_worktree_command(&self.root, path))?;
+        let output = run(command)?;
         head.retired_with_directory();
         String::from_utf8(output.stdout)
             .map(Reply::Text)
             .map_err(|_| "Git output is not UTF-8".into())
     }
 }
-
-#[cfg(feature = "host")]
-const WORKTREE_CHANGED: &str =
-    "The worktree changed before it could be removed. Refresh and retry.";
 
 #[cfg(feature = "host")]
 fn worktree_admin_dir(path: &std::path::Path) -> Result<PathBuf, String> {
@@ -2139,6 +2138,81 @@ mod tests {
         assert_eq!(error, WORKTREE_CHANGED);
         assert!(root.join(".worktrees/moved").is_dir());
         assert!(root.join(".worktrees/feature").is_dir());
+    }
+
+    #[test]
+    fn final_device_worktree_removal_rechecks_checkout_after_registration_read() {
+        use crate::process::{
+            CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput,
+            SystemProcessExecutor,
+        };
+        use crate::repository::RepositoryService;
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        struct ReplaceCheckout(PathBuf);
+
+        impl ProcessExecutor for ReplaceCheckout {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                token: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                let output = SystemProcessExecutor.execute(command, token)?;
+                if command
+                    .arguments
+                    .ends_with(&["worktree", "list", "--porcelain", "-z"].map(Into::into))
+                {
+                    assert!(output.success);
+                    let moved = self.0.with_file_name("moved");
+                    std::fs::rename(&self.0, &moved).unwrap();
+                    std::fs::create_dir(&self.0).unwrap();
+                    // Keep the original registration valid and the replacement clean.
+                    std::fs::copy(moved.join(".git"), self.0.join(".git")).unwrap();
+                    std::fs::write(self.0.join("notes.txt"), "replacement work").unwrap();
+                }
+                Ok(output)
+            }
+        }
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::final_device_worktree_removal_rechecks_checkout_after_registration_read"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path();
+        git_output(root, &["init", "-q", "-b", "main"]);
+        git_output(root, &["config", "user.name", "Test"]);
+        git_output(root, &["config", "user.email", "test@example.invalid"]);
+        git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "notes.txt\n").unwrap();
+        git_output(
+            root,
+            &["worktree", "add", "-b", "feature", ".worktrees/feature"],
+        );
+        let checkout = root.join(".worktrees/feature");
+        let service = RepositoryService::new("git", Arc::new(ReplaceCheckout(checkout.clone())));
+        let failure = PreparedWorktreeRemoval::prepare(root.to_owned(), "feature")
+            .unwrap()
+            .remove_with(
+                Instant::now() + Duration::from_secs(60),
+                || Ok(()),
+                &service,
+            )
+            .unwrap_err();
+
+        assert_eq!(failure, WORKTREE_CHANGED);
+        assert!(checkout.with_file_name("moved").join(".git").is_file());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("notes.txt")).unwrap(),
+            "replacement work"
+        );
+        assert!(root.join(".git/worktrees/feature/gitdir").is_file());
     }
 
     #[test]
