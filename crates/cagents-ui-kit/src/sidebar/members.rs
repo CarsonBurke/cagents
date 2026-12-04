@@ -372,9 +372,8 @@ pub fn view<Message: 'static>(
     }
     let (handle, size) = match lead {
         Member::Agent(provider, _) => (lead_handle(provider, ground, width), LEAD),
-        // The terminal glyph has no cut-out variant, so the badge sits on
-        // it; it is drawn only for a channel of terminals alone.
-        Member::Terminal => (Icon::Terminal.handle(), f32::from(TERMINAL)),
+        // Drawn only for a channel of terminals alone.
+        Member::Terminal => (terminal_handle(ground, width), f32::from(TERMINAL)),
     };
     layers.push(at(
         mark(handle, size, ink, opacity),
@@ -481,36 +480,61 @@ fn badge_label(count: usize) -> String {
     }
 }
 
+/// Every lead's mark cut for each ground and badge width, in the order of
+/// [`Ground`] and [`BADGE_WIDTHS`].
+type BadgeCuts = [[Handle; BADGE_WIDTHS.len()]; 2];
+
+/// `artwork`, drawn `size` square, cut for every ground and badge width.
+fn badge_cuts(artwork: (&[u8], bool), size: f32) -> BadgeCuts {
+    [Ground::Row, Ground::Rail].map(|ground| {
+        BADGE_WIDTHS.map(|width| cut_handle(artwork, size, badge_hole(size, ground, width)))
+    })
+}
+
+/// The clear pill around a badge `width` wide, in the square of a lead drawn
+/// `size` square on `ground`. The lead is centred where the badge is placed
+/// from, so the pill follows the badge whatever the lead's size.
+fn badge_hole(size: f32, ground: Ground, width: f32) -> Hole {
+    let place = ground.badge();
+    Hole::Pill {
+        left: size / 2.0 + place.right - width - BADGE_GAP,
+        top: size / 2.0 + place.centre_y - BADGE / 2.0 - BADGE_GAP,
+        width: width + 2.0 * BADGE_GAP,
+        height: BADGE + 2.0 * BADGE_GAP,
+    }
+}
+
+/// The cut in `cuts` for a badge of `width` on `ground`.
+fn badge_cut(cuts: &BadgeCuts, ground: Ground, width: f32) -> Handle {
+    let index = BADGE_WIDTHS
+        .iter()
+        .position(|known| *known == width)
+        .expect("a badge has one of the known widths");
+    cuts[usize::from(ground == Ground::Rail)][index].clone()
+}
+
 /// The lead's mark, with a clear pill cut where the badge of `badge_width`
 /// sits on it on `ground`, so the badge is set off from the mark by
 /// whatever is behind the row: its resting, hovered or selected fill alike.
 fn lead_handle(provider: Provider, ground: Ground, badge_width: Option<f32>) -> Handle {
-    type Cuts = [[[Handle; BADGE_WIDTHS.len()]; 2]; Provider::ALL.len()];
-    static CUT: LazyLock<Cuts> = LazyLock::new(|| {
-        Provider::ALL.map(|provider| {
-            [Ground::Row, Ground::Rail].map(|ground| {
-                let place = ground.badge();
-                BADGE_WIDTHS.map(|width| {
-                    let hole = Hole::Pill {
-                        left: LEAD / 2.0 + place.right - width - BADGE_GAP,
-                        top: LEAD / 2.0 + place.centre_y - BADGE / 2.0 - BADGE_GAP,
-                        width: width + 2.0 * BADGE_GAP,
-                        height: BADGE + 2.0 * BADGE_GAP,
-                    };
-                    cut_handle(provider, LEAD, hole)
-                })
-            })
-        })
+    static CUT: LazyLock<[BadgeCuts; Provider::ALL.len()]> = LazyLock::new(|| {
+        Provider::ALL.map(|provider| badge_cuts(provider_artwork(provider), LEAD))
     });
     match badge_width {
         None => crate::ui_controls::provider_icon(provider),
-        Some(width) => {
-            let index = BADGE_WIDTHS
-                .iter()
-                .position(|known| *known == width)
-                .expect("a badge has one of the known widths");
-            CUT[provider as usize][usize::from(ground == Ground::Rail)][index].clone()
-        }
+        Some(width) => badge_cut(&CUT[provider as usize], ground, width),
+    }
+}
+
+/// The terminal glyph a channel of terminals alone leads with, cut for its
+/// badge as a provider's mark is: its frame's strokes would otherwise run
+/// into the digits (#3567).
+fn terminal_handle(ground: Ground, badge_width: Option<f32>) -> Handle {
+    static CUT: LazyLock<BadgeCuts> =
+        LazyLock::new(|| badge_cuts((Icon::Terminal.svg(), true), f32::from(TERMINAL)));
+    match badge_width {
+        None => Icon::Terminal.handle(),
+        Some(width) => badge_cut(&CUT, ground, width),
     }
 }
 
@@ -524,7 +548,7 @@ fn peek_handle(provider: Provider) -> Handle {
                 y: PEEK / 2.0 - PEEK_OFFSET.1,
                 radius: LEAD / 2.0 + PEEK_GAP,
             };
-            cut_handle(provider, PEEK, hole)
+            cut_handle(provider_artwork(provider), PEEK, hole)
         })
     });
     CUT[provider as usize].clone()
@@ -547,10 +571,11 @@ enum Hole {
     },
 }
 
-fn cut_handle(provider: Provider, size: f32, hole: Hole) -> Handle {
-    let (svg, symbolic) = provider_artwork(provider);
-    let svg = std::str::from_utf8(svg).expect("provider artwork is UTF-8");
-    let cut = cut(svg, size, hole).expect("provider artwork has a root svg with a viewBox");
+/// `artwork`, an SVG and whether it is drawn in the theme's ink, with `hole`
+/// cut from it.
+fn cut_handle((svg, symbolic): (&[u8], bool), size: f32, hole: Hole) -> Handle {
+    let svg = std::str::from_utf8(svg).expect("mark artwork is UTF-8");
+    let cut = cut(svg, size, hole).expect("mark artwork has a root svg with a viewBox");
     cosmic::widget::icon::from_svg_bytes(cut.into_bytes()).symbolic(symbolic)
 }
 
@@ -935,6 +960,64 @@ mod tests {
                 .unwrap()
                 .contains(r#"<ellipse cx="2" cy="4" rx="6" ry="6" fill="black"/>"#)
         );
+    }
+
+    /// A channel of terminals alone leads with the terminal glyph, and its
+    /// count badge is set off from the glyph's frame as a provider mark's
+    /// is: the glyph is drawn with a clear pill cut around the badge, on the
+    /// row and in the rail, rather than whole beneath it (#3567).
+    #[test]
+    fn a_terminal_leads_badge_is_cut_out_of_its_glyph() {
+        use std::hash::{BuildHasher, RandomState};
+        let hasher = RandomState::new();
+        let id = |handle: &Handle| hasher.hash_one(handle);
+        let whole = id(&Icon::Terminal.handle());
+        assert_eq!(id(&terminal_handle(Ground::Row, None)), whole);
+        let size = f32::from(TERMINAL);
+        for ground in [Ground::Row, Ground::Rail] {
+            let mut cuts = Vec::new();
+            for terminals in [2, 10] {
+                let drawn = layers(&members(&[], terminals), ground);
+                let [lead, badge] = drawn[..] else {
+                    panic!("{ground:?}: the lead and its badge: {drawn:?}");
+                };
+                assert_eq!(lead.width, size, "{ground:?}");
+                let cut_lead = id(&terminal_handle(ground, Some(badge.width)));
+                assert_ne!(
+                    cut_lead, whole,
+                    "{ground:?}: {terminals} terminals draw the glyph cut"
+                );
+                cuts.push(cut_lead);
+                let Hole::Pill {
+                    left,
+                    top,
+                    width,
+                    height,
+                } = badge_hole(size, ground, badge.width)
+                else {
+                    unreachable!()
+                };
+                // The pill, from the glyph's square into the box, rings the
+                // badge with the gap on every side.
+                let (left, top) = (lead.x + left, lead.y + top);
+                assert_eq!(
+                    (left + BADGE_GAP, top + BADGE_GAP),
+                    (badge.x, badge.y),
+                    "{ground:?}, {terminals} terminals"
+                );
+                assert_eq!(
+                    (width - 2.0 * BADGE_GAP, height - 2.0 * BADGE_GAP),
+                    (badge.width, badge.height),
+                    "{ground:?}, {terminals} terminals"
+                );
+            }
+            // A wider badge, two digits, is cut its own wider pill.
+            assert_ne!(cuts[0], cuts[1], "{ground:?}");
+        }
+        let svg = std::str::from_utf8(Icon::Terminal.svg()).unwrap();
+        let cut = cut(svg, size, badge_hole(size, Ground::Row, BADGE_WIDTHS[0]))
+            .expect("the terminal glyph has a viewBox");
+        assert!(cut.contains(r#"<g mask="url(#cagents-cut)">"#));
     }
 
     #[test]

@@ -32,7 +32,9 @@ macro_rules! icons {
             /// Every glyph, in declaration order: the order of [`HANDLES`].
             const ALL: &'static [Self] = &[$(Self::$icon,)*];
 
-            const fn svg(self) -> &'static [u8] {
+            /// The glyph's drawing, for a caller that must alter it, as the
+            /// sidebar cuts a count badge's pill out of a mark.
+            pub(crate) const fn svg(self) -> &'static [u8] {
                 match self {
                     $(Self::$icon => include_bytes!(concat!("../icons/", $file, ".svg")),)*
                 }
