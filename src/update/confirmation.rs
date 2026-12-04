@@ -642,7 +642,9 @@ impl Review {
             {
                 self.nonce = uuid::Uuid::new_v4().to_string();
             }
-            self.preview = current;
+            self.preview = self
+                .preview
+                .keeping_input_consent(current, self.approval == Approval::Granted);
         } else {
             *self = Self::new(self.policy, current, Approval::Required);
         }
@@ -654,7 +656,7 @@ impl Review {
                 !daemon
                     .sessions
                     .iter()
-                    .any(|session| session.disposition == impact::Disposition::WaitsForIdle)
+                    .any(impact::SessionImpact::waits_for_work)
             })
     }
 }
@@ -716,16 +718,15 @@ fn drain_expired(preview: &impact::Preview, limit: Duration, held: bool) -> Upda
             daemon
                 .sessions
                 .iter()
-                .filter(|session| session.disposition == impact::Disposition::WaitsForIdle)
+                .filter(|session| session.waits_for_work())
         })
     };
     let unstoppable =
         waits().any(|session| session.reason == impact::SessionCause::BackgroundUnstoppable);
     // Nothing the update does to a terminal settles its input.
-    let terminals = waits()
-        .filter(|session| session.wait_reason() == Some(impact::WaitReason::TerminalInput))
-        .count();
-    let terminals_only = terminals > 0 && terminals == waits().count();
+    let waiting = preview.waiting_for_idle();
+    let terminals = waiting.iter().filter(|wait| wait.terminal).count();
+    let terminals_only = terminals > 0 && terminals == waiting.len();
     invalid(format!(
         "Update not installed after waiting {waited}; {finishing}. Nothing was interrupted{}. {}",
         if held {
@@ -921,6 +922,11 @@ fn wait_for(
                                     next,
                                 ),
                         );
+                        let current = if approval == Approval::Granted {
+                            review.preview.keeping_input_consent(current, true)
+                        } else {
+                            current
+                        };
                         review = Review::new(next, current, approval);
                         continue;
                     }
@@ -931,6 +937,11 @@ fn wait_for(
                             &review.preview,
                             &current,
                         ));
+                        let current = if approval == Approval::Granted {
+                            review.preview.keeping_input_consent(current, true)
+                        } else {
+                            current
+                        };
                         review = Review::new(policy, current, approval);
                         continue;
                     }
@@ -1413,6 +1424,8 @@ mod tests {
                 identity: "exact accepted turn".into(),
                 disposition: impact::Disposition::WaitsForIdle,
                 reason: "Finishing its turn".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             }],
         });
@@ -2029,6 +2042,61 @@ mod tests {
             item.reason = "The current turn can be interrupted".into();
             assert!(!interruption_preserves_review(&before, &after));
         }
+    }
+
+    #[test]
+    fn an_input_only_review_cannot_authorize_a_later_turn_after_input_clears() {
+        use impact::{Disposition, Policy, SessionCause};
+
+        let mut waiting = working_preview();
+        let daemon = waiting.daemon.as_mut().unwrap();
+        daemon.policy = Policy::Interrupt;
+        daemon.sessions[0].disposition = Disposition::Resumes;
+        daemon.sessions[0].paired_input_pending = true;
+        for (disposition, reason) in [
+            (Disposition::Interrupted, "Its turn stops".into()),
+            (
+                Disposition::WaitsForIdle,
+                SessionCause::BackgroundUnstoppable,
+            ),
+        ] {
+            for approval in [Approval::Granted, Approval::Required] {
+                let mut review = Review::new(Policy::Interrupt, waiting.clone(), approval);
+                let initial_nonce = review.nonce.clone();
+                let mut settled = waiting.clone();
+                settled.daemon.as_mut().unwrap().sessions[0].paired_input_pending = false;
+                review.observe(settled.clone());
+                assert_eq!(review.nonce, initial_nonce);
+                let item = &mut settled.daemon.as_mut().unwrap().sessions[0];
+                item.disposition = disposition;
+                item.reason = reason.clone();
+                review.observe(settled);
+                assert_eq!(review.approval, Approval::Required);
+                assert_ne!(review.nonce, initial_nonce);
+            }
+        }
+    }
+
+    #[test]
+    fn a_review_that_gains_input_before_the_user_answers_does_not_approve_a_turn() {
+        use impact::{Disposition, Policy};
+
+        let mut idle = working_preview();
+        let daemon = idle.daemon.as_mut().unwrap();
+        daemon.policy = Policy::Interrupt;
+        daemon.sessions[0].disposition = Disposition::Resumes;
+        let mut review = Review::new(Policy::Interrupt, idle.clone(), Approval::Required);
+        let mut input = idle.clone();
+        input.daemon.as_mut().unwrap().sessions[0].paired_input_pending = true;
+        review.observe(input);
+        let nonce = review.nonce.clone();
+        review.approval = Approval::Granted;
+        review.observe(idle.clone());
+        assert_eq!(review.nonce, nonce);
+        idle.daemon.as_mut().unwrap().sessions[0].disposition = Disposition::Interrupted;
+        review.observe(idle);
+        assert_eq!(review.approval, Approval::Required);
+        assert_ne!(review.nonce, nonce);
     }
 
     #[test]
@@ -2837,6 +2905,8 @@ mod tests {
                 identity: "reviewed exact owner".into(),
                 disposition,
                 reason: "".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             })
             .collect(),

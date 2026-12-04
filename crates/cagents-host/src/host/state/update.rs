@@ -91,7 +91,13 @@ pub(in crate::host) fn inspect_fenced(
                         && (record.execution_environment.is_none()
                             || state.terminal_update_chat(id).is_some())
                 })
-                .map(|(&id, record)| (id, record.handle.clone()))
+                .map(|(&id, record)| {
+                    (
+                        id,
+                        record.handle.clone(),
+                        state.terminal_update_chat(&id).is_some(),
+                    )
+                })
                 .collect::<Vec<_>>(),
             // The terminals an update ends as it checkpoints the conversation
             // they share an id with, which does not keep its provider.
@@ -114,18 +120,23 @@ pub(in crate::host) fn inspect_fenced(
     // send input meanwhile, and the cut itself answers busy for what a
     // program's own query leaves pending. Waiting would hold every client.
     let settling = input_settling(
-        &terminals,
+        terminals.iter().filter(|(_, _, paired)| !paired),
         if fence_actors {
             Duration::ZERO
         } else {
             INPUT_SETTLING_PATIENCE
         },
     );
-    // Read the processes without freezing them. Once a terminal's pending
-    // input reaches its program, the next review checks what it will restart.
+    let mut settling = settling;
+    // Interruption checks reread the work and its owners for every command.
+    // Do not charge a grace period for paired input on every such check.
+    settling.extend(input_settling(
+        terminals.iter().filter(|(_, _, paired)| *paired),
+        Duration::ZERO,
+    ));
+    // Check process and restart blockers even while input is pending.
     let previews = paired
         .into_iter()
-        .filter(|(id, _)| !settling.contains(id))
         .filter_map(|(id, handle)| match handle.preview_upgrade() {
             Ok(preview) => Some((id, preview)),
             // Preparing looks again and refuses what it cannot checkpoint.
@@ -296,16 +307,16 @@ const INPUT_SETTLING_PAUSE: Duration = Duration::from_millis(20);
 /// refuse to checkpoint. Reading a terminal's settling is a load of what its
 /// worker published, so this sends no terminal anything, holds no lock, and
 /// returns at once when nothing is settling.
-fn input_settling(
-    terminals: &[(TerminalId, crate::terminal::TerminalHandle)],
+fn input_settling<'a>(
+    terminals: impl Iterator<Item = &'a (TerminalId, crate::terminal::TerminalHandle, bool)>,
     patience: Duration,
 ) -> BTreeSet<TerminalId> {
     let deadline = Instant::now() + patience;
-    let mut settling: Vec<_> = terminals.iter().collect();
+    let mut settling: Vec<_> = terminals.collect();
     loop {
-        settling.retain(|(_, handle)| handle.input_settling().is_some());
+        settling.retain(|(_, handle, _)| handle.input_settling().is_some());
         if settling.is_empty() || Instant::now() + INPUT_SETTLING_PAUSE >= deadline {
-            return settling.into_iter().map(|(id, _)| *id).collect();
+            return settling.into_iter().map(|(id, _, _)| *id).collect();
         }
         thread::sleep(INPUT_SETTLING_PAUSE);
     }
@@ -674,6 +685,8 @@ impl HostState {
                 identity: identity(&(record.handle.execution_instance(), &source))?,
                 disposition,
                 reason,
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             });
         }
@@ -786,13 +799,6 @@ impl HostState {
                 (Disposition::Blocked, reason)
             } else if queued.contains(&id) {
                 (Disposition::WaitsForIdle, SessionCause::PendingDelivery)
-            } else if settling.contains(&id) && (durable || !busy || policy == Policy::WhenIdle) {
-                // Review the interruption and its work while the turn is
-                // running. Input still pending after it stops becomes a wait.
-                (
-                    Disposition::WaitsForIdle,
-                    SessionCause::TerminalInputSettling,
-                )
             } else if durable {
                 (
                     Disposition::Continues,
@@ -856,6 +862,10 @@ impl HostState {
                 ))?,
                 disposition,
                 reason,
+                paired_input_pending: disposition != Disposition::Blocked
+                    && !provider_ended
+                    && settling.contains(&id),
+                input_only_consent: None,
                 // Every background subagent the interruption stops, whether
                 // on its own, with the turn, or as the update ends the
                 // provider's process.
@@ -962,6 +972,8 @@ mod tests {
             identity: String::new(),
             disposition,
             reason: reason.into(),
+            paired_input_pending: false,
+            input_only_consent: None,
             interrupted_subagents: Vec::new(),
         };
         let mut sessions = vec![
@@ -1003,6 +1015,8 @@ mod tests {
             identity: String::new(),
             disposition: Disposition::Resumes,
             reason: SessionCause::ProviderEnded,
+            paired_input_pending: false,
+            input_only_consent: None,
             interrupted_subagents: Vec::new(),
         };
         mark_ready_queue(&mut item);

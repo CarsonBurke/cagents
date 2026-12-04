@@ -598,7 +598,10 @@ fn issue(
             let reported = current.sessions.iter().find(|item| item.id == *id);
             // The input wait takes the place of this row's work warning.
             // Use a later observation to choose how to interrupt the turn.
-            if reported.is_some_and(impact::SessionImpact::settles_terminal_input) {
+            if reported.is_some_and(|item| {
+                item.disposition == impact::Disposition::WaitsForIdle
+                    && item.reason == impact::SessionCause::TerminalInputSettling
+            }) {
                 break;
             }
             observed.observe_run(&directory(client, deadline)?)?;
@@ -784,7 +787,7 @@ fn poll_with(
             match observations.get_mut(&item.id) {
                 Some(observed) => {
                     if item.disposition == impact::Disposition::WaitsForIdle
-                        && !item.settles_terminal_input()
+                        && item.wait_reason() != Some(impact::WaitReason::TerminalInput)
                     {
                         observed.late_turn = true;
                         pending.push(item.id);
@@ -915,6 +918,8 @@ mod tests {
                 identity: "exact-owner".into(),
                 disposition: impact::Disposition::Interrupted,
                 reason: "".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             }],
             blockers: Vec::new(),
@@ -1014,6 +1019,8 @@ mod tests {
                 identity: "exact-blocked-owner".into(),
                 disposition: impact::Disposition::Blocked,
                 reason: "Needs the floor's explicit stop review".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             });
             daemon

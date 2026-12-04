@@ -578,6 +578,8 @@ mod tests {
                 identity: "source identity".into(),
                 disposition: impact::Disposition::WaitsForIdle,
                 reason: "Finishing its turn".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             },
         )

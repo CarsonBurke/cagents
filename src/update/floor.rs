@@ -268,6 +268,8 @@ fn descriptor_impact<T: Serialize>(
         identity: format!("{:x}", Sha256::digest(serde_json::to_vec(descriptor)?)),
         disposition: impact::Disposition::Blocked,
         reason: "".into(),
+        paired_input_pending: false,
+        input_only_consent: None,
         interrupted_subagents: Vec::new(),
     })
 }
@@ -910,10 +912,7 @@ fn has_unsettled_chats(preview: &impact::Preview) -> bool {
         .iter()
         .any(|item| {
             item.kind == impact::SessionKind::NativeChat
-                && matches!(
-                    item.disposition,
-                    impact::Disposition::Interrupted | impact::Disposition::WaitsForIdle
-                )
+                && (item.disposition == impact::Disposition::Interrupted || item.waits_for_work())
         })
 }
 
@@ -1126,6 +1125,7 @@ fn quiesce_inner(
             "Session ownership changed before stopping the source; review the update again",
         ));
     }
+    preview = confirmed.keeping_input_consent(preview, true);
     let acknowledged_only = source.preparation_mode() == PreparationMode::AcknowledgedOnly;
     if acknowledged_only
         && let Some(daemon) = preview.daemon.as_ref().filter(|daemon| daemon.blocked())
@@ -1137,12 +1137,13 @@ fn quiesce_inner(
         daemon
             .sessions
             .iter()
-            .any(|item| item.disposition == impact::Disposition::WaitsForIdle)
+            .any(impact::SessionImpact::waits_for_work)
     }) {
         preview = confirmation::wait_approved(state, job, terminal, preview, |policy| {
             source.observe_policy(policy)
         })?;
     }
+    let approved = preview.clone();
     // Whatever the census would refuse, refuse before interrupting anything,
     // so the refusal leaves every conversation's turn as it was.
     if let Some(daemon) = &preview.daemon
@@ -1195,21 +1196,13 @@ fn quiesce_inner(
     if !daemon.blocked() {
         source.begin_preparation(state, job, &daemon)?;
         confirmation::check_cancelled(state, job)?;
-        if let Some(current) = source.observe_before_window_close(&daemon)? {
-            preview = settle_for_preparation(
-                state,
-                job,
-                confirmed,
-                terminal,
-                preview,
-                Some(current),
-                source,
-            )?;
-            daemon = preview
-                .daemon
-                .clone()
-                .ok_or_else(|| invalid("The source disappeared during update review"))?;
-        }
+        let current = source.observe_before_window_close(&daemon)?;
+        preview =
+            settle_for_preparation(state, job, &approved, terminal, preview, current, source)?;
+        daemon = preview
+            .daemon
+            .clone()
+            .ok_or_else(|| invalid("The source disappeared during update review"))?;
         confirmation::check_cancelled(state, job)?;
         // A mixed-protocol successor cannot start until the old windows
         // release their leases. Prove that while the source still serves.
@@ -1294,7 +1287,14 @@ fn quiesce_inner(
         }
         let latest = if interrupts_after_stop_consent {
             interrupts_after_stop_consent = false;
-            after_stop_consent(state, job, latest, terminal, service, source)?
+            after_stop_consent(
+                state,
+                job,
+                preview.keeping_input_consent(latest, true),
+                terminal,
+                service,
+                source,
+            )?
         } else {
             latest
         };
@@ -1451,16 +1451,14 @@ fn quiesce_inner(
             }
             source.retain_closed_queue(&chat);
         }
-        let current = source.observe()?;
+        let current = source.observe_policy(impact::Policy::WhenIdle)?;
         let daemon = current
             .daemon
             .as_ref()
             .ok_or_else(|| invalid("The source disappeared after ending conversations"))?;
-        if daemon
-            .sessions
-            .iter()
-            .any(|item| item.disposition == impact::Disposition::Interrupted)
-        {
+        if daemon.sessions.iter().any(|item| {
+            item.disposition == impact::Disposition::Interrupted || item.waits_for_work()
+        }) {
             return Err(invalid(
                 "A conversation started working again; review the update before preparing it",
             ));
@@ -1590,7 +1588,7 @@ fn settle_for_preparation(
                         .any(|item| item.disposition == impact::Disposition::Interrupted)
             })
         {
-            return Ok(current);
+            return Ok(settled.keeping_input_consent(current, true));
         }
         if confirmed
             .daemon
@@ -1599,7 +1597,45 @@ fn settle_for_preparation(
         {
             break;
         }
-        let interrupting = source.observe_policy(impact::Policy::Interrupt)?;
+        let mut interrupting = source.observe_policy(impact::Policy::Interrupt)?;
+        if confirmed.covers(&interrupting)
+            && interrupting
+                .daemon
+                .as_ref()
+                .is_some_and(impact::DaemonImpact::settling_terminal_input)
+        {
+            interrupting =
+                confirmation::wait_input_settled(state, job, terminal, interrupting, |policy| {
+                    source.observe_policy(policy)
+                })?;
+            confirmation::check_cancelled(state, job)?;
+            if windows_saving {
+                set_phase(
+                    state,
+                    job,
+                    UpdatePhase::ClosingWindows,
+                    "Saving and closing all application windows",
+                )?;
+            }
+            if interrupting.daemon.as_ref().is_some_and(|daemon| {
+                daemon.ready()
+                    && !daemon
+                        .sessions
+                        .iter()
+                        .any(|item| item.disposition == impact::Disposition::Interrupted)
+            }) {
+                let idle = source.observe_policy(impact::Policy::WhenIdle)?;
+                if settled.preserves_consent(&idle)
+                    && idle
+                        .daemon
+                        .as_ref()
+                        .is_some_and(impact::DaemonImpact::ready)
+                {
+                    return Ok(settled.keeping_input_consent(idle, true));
+                }
+            }
+        }
+        let interrupting = confirmed.keeping_input_consent(interrupting, true);
         confirmation::check_cancelled(state, job)?;
         let Some(daemon) = interrupting.daemon.as_ref() else {
             break;
@@ -1619,10 +1655,7 @@ fn settle_for_preparation(
             .collect();
         // Interrupting them must be all the update then waits on, or it
         // would stop those turns only to refuse anyway.
-        if late.is_empty()
-            || !(daemon.ready() || daemon.settling_terminal_input())
-            || !confirmed.covers(&interrupting)
-        {
+        if late.is_empty() || !daemon.ready() || !confirmed.covers(&interrupting) {
             break;
         }
         if pass == LATE_TURN_PASSES {
@@ -1840,7 +1873,7 @@ fn interrupt_turns(
                     "Conversations changed while stopping their turns; review the update again. The source daemon is still running.",
                 ));
             }
-            return Ok(current);
+            return Ok(expected.keeping_input_consent(current, true));
         }
         thread::sleep(interrupt_poll().min(deadline.saturating_duration_since(Instant::now())));
     }

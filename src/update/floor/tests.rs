@@ -170,7 +170,7 @@ impl FloorSource for FakeSource {
             .unwrap()
             .sessions
             .iter()
-            .any(|item| item.reason == impact::SessionCause::TerminalInputSettling);
+            .any(impact::SessionImpact::settles_terminal_input);
         if settling && self.turn_while_terminal_settles {
             for item in &mut self.preview.daemon.as_mut().unwrap().sessions {
                 if item.kind == impact::SessionKind::NativeChat {
@@ -180,7 +180,7 @@ impl FloorSource for FakeSource {
             }
         }
         for item in &mut self.preview.daemon.as_mut().unwrap().sessions {
-            if item.reason != impact::SessionCause::TerminalInputSettling {
+            if !item.settles_terminal_input() {
                 continue;
             }
             if let Some(state) = self.cancel_while_terminal_settles.take() {
@@ -191,17 +191,23 @@ impl FloorSource for FakeSource {
                 .terminal_input_read_after
                 .is_some_and(|after| observed >= after)
             {
-                item.disposition =
-                    match (item.kind, self.turn_after_terminal_input == Some(item.id)) {
-                        (impact::SessionKind::Terminal, _) => impact::Disposition::Continues,
-                        (impact::SessionKind::NativeChat, false) => impact::Disposition::Resumes,
-                        (impact::SessionKind::NativeChat, true) => {
-                            self.turn_after_terminal_input = None;
-                            self.late_turn = Some(item.id);
-                            impact::Disposition::WaitsForIdle
-                        }
-                    };
-                item.reason = "".into();
+                if item.paired_input_pending {
+                    item.paired_input_pending = false;
+                } else {
+                    item.disposition =
+                        match (item.kind, self.turn_after_terminal_input == Some(item.id)) {
+                            (impact::SessionKind::Terminal, _) => impact::Disposition::Continues,
+                            (impact::SessionKind::NativeChat, false) => {
+                                impact::Disposition::Resumes
+                            }
+                            (impact::SessionKind::NativeChat, true) => {
+                                self.turn_after_terminal_input = None;
+                                self.late_turn = Some(item.id);
+                                impact::Disposition::WaitsForIdle
+                            }
+                        };
+                    item.reason = "".into();
+                }
                 self.events
                     .lock()
                     .unwrap()
@@ -372,7 +378,8 @@ impl FloorSource for FakeSource {
         }
         Ok(self.windows_drained)
     }
-    fn prepare(&mut self, _: &impact::DaemonImpact) -> Result<(), source::PrepareError> {
+    fn prepare(&mut self, daemon: &impact::DaemonImpact) -> Result<(), source::PrepareError> {
+        assert_eq!(daemon.policy, impact::Policy::WhenIdle);
         if self.lose_prepare_ack {
             self.event("PrepareConfirmedUpgrade sent; acknowledgement lost");
             return Err(source::PrepareError::Unconfirmed(invalid(
@@ -447,6 +454,9 @@ impl FloorSource for FakeSource {
                 if self.change_after_interrupt {
                     item.identity.push_str(" replacement owner");
                 }
+            } else if self.paired_input_during_interrupt == Some(item.id) {
+                self.paired_input_during_interrupt = None;
+                item.paired_input_pending = true;
             }
         }
         if self
@@ -731,6 +741,8 @@ fn fixture() -> FakeSource {
             identity: "exact terminal owner".into(),
             disposition: impact::Disposition::Continues,
             reason: "".into(),
+            paired_input_pending: false,
+            input_only_consent: None,
             interrupted_subagents: Vec::new(),
         }],
         blockers: Vec::new(),
@@ -889,6 +901,8 @@ fn add_chat(
             identity: id.to_string(),
             disposition,
             reason: "cannot checkpoint".into(),
+            paired_input_pending: false,
+            input_only_consent: None,
             interrupted_subagents: Vec::new(),
         });
     id
@@ -3288,8 +3302,7 @@ fn paired_terminal_input_is_delivered_before_interrupting_other_conversations() 
         .iter_mut()
         .find(|item| item.id == paired)
         .unwrap();
-    session.disposition = impact::Disposition::WaitsForIdle;
-    session.reason = impact::SessionCause::TerminalInputSettling;
+    session.paired_input_pending = true;
     source.terminal_input_read_after = Some(3);
 
     quiesce_source(path, &mut job(path), &confirmed, false, &mut source).unwrap();
@@ -3304,6 +3317,85 @@ fn paired_terminal_input_is_delivered_before_interrupting_other_conversations() 
         position("terminal input read") < position("Interrupt acknowledged"),
         "{events:?}"
     );
+}
+
+#[test]
+fn input_and_the_approved_turn_on_the_same_conversation_both_settle() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, first) = interrupt_fixture();
+    let paired = add_chat(&mut source, impact::Disposition::Interrupted, true);
+    source
+        .preview
+        .daemon
+        .as_mut()
+        .unwrap()
+        .sessions
+        .iter_mut()
+        .find(|session| session.id == paired)
+        .unwrap()
+        .paired_input_pending = true;
+    source.terminal_input_read_after = Some(3);
+    let confirmed = source.preview.clone();
+
+    quiesce_source(path, &mut job(path), &confirmed, false, &mut source).unwrap();
+    assert_eq!(source.confirmed_interruptions, [first, paired]);
+    let events = source.events.lock().unwrap();
+    let position = |prefix: &str| {
+        events
+            .iter()
+            .position(|event| event.starts_with(prefix))
+            .unwrap()
+    };
+    assert!(position("terminal input read") < position("Interrupt acknowledged"));
+    assert!(position("Interrupt acknowledged") < position("PrepareConfirmedUpgrade accepted"));
+}
+
+#[test]
+fn paired_input_does_not_hide_an_approved_warning_after_other_turns_stop() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, interrupted) = interrupt_fixture();
+    let paired = add_chat(&mut source, impact::Disposition::Continues, true);
+    let warning = impact::SessionCause::AgentRunUnconfirmed {
+        queued_prompts: impact::QueuedPrompts::ContinuesWithQueue,
+    };
+    source
+        .preview
+        .daemon
+        .as_mut()
+        .unwrap()
+        .sessions
+        .iter_mut()
+        .find(|session| session.id == paired)
+        .unwrap()
+        .reason = warning.clone();
+    source.paired_input_during_interrupt = Some(paired);
+    source.terminal_input_read_after = Some(3);
+    let confirmed = source.preview.clone();
+
+    quiesce_source(path, &mut job(path), &confirmed, false, &mut source).unwrap();
+    assert_eq!(source.confirmed_interruptions, [interrupted]);
+    let daemon = source.preview.daemon.as_ref().unwrap();
+    assert!(daemon.ready());
+    assert_eq!(
+        daemon
+            .sessions
+            .iter()
+            .find(|session| session.id == paired)
+            .unwrap()
+            .reason,
+        warning
+    );
+    let events = source.events.lock().unwrap();
+    let position = |prefix: &str| {
+        events
+            .iter()
+            .position(|event| event.starts_with(prefix))
+            .unwrap()
+    };
+    assert!(position("provider interruption confirmed") < position("terminal input read"));
+    assert!(position("terminal input read") < position("PrepareConfirmedUpgrade accepted"));
 }
 
 #[test]

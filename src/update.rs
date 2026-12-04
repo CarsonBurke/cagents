@@ -1313,10 +1313,14 @@ fn idle_wait_progress(
         });
         return Some(started);
     };
-    let held = |items: &[impact::Waiting], id| items.iter().any(|other| other.id == id);
+    let held = |items: &[impact::Waiting], item: &impact::Waiting| {
+        items
+            .iter()
+            .any(|other| other.id == item.id && other.terminal == item.terminal)
+    };
     let mut progress = String::new();
     for item in previous {
-        if !held(current, item.id) {
+        if !held(current, item) {
             let ended = if item.terminal {
                 "'s program has read its input"
             } else {
@@ -1327,7 +1331,7 @@ fn idle_wait_progress(
     }
     let joined: Vec<_> = current
         .iter()
-        .filter(|item| !held(previous, item.id))
+        .filter(|item| !held(previous, item))
         .collect();
     if !joined.is_empty() {
         progress.push_str(&format!("Also waiting for:\n  {}\n", names(&joined)));
@@ -1680,6 +1684,10 @@ fn prompt_review(
         .daemon
         .as_ref()
         .is_some_and(impact::DaemonImpact::blocked);
+    let input = preview
+        .daemon
+        .as_ref()
+        .is_some_and(impact::DaemonImpact::settling_terminal_input);
     read_review_choice_from(
         |prompt, answer| {
             terminal.write_all(prompt.as_bytes())?;
@@ -1688,6 +1696,7 @@ fn prompt_review(
         },
         working,
         stops,
+        input,
     )
 }
 
@@ -1706,6 +1715,7 @@ fn read_review_choice(
         },
         working,
         stops,
+        false,
     )
 }
 
@@ -1713,6 +1723,7 @@ fn read_review_choice_from(
     mut read_line: impl FnMut(&str, &mut String) -> io::Result<usize>,
     working: bool,
     stops: bool,
+    input: bool,
 ) -> io::Result<OrdinaryChoice> {
     loop {
         let prompt = if working && stops {
@@ -1721,6 +1732,8 @@ fn read_review_choice_from(
             "Enter: update when they finish   i: interrupt them now   n: cancel\n"
         } else if stops {
             "Enter: review what stops   n: cancel\n"
+        } else if input {
+            "Update after input arrives? [Y/n] "
         } else {
             "Update now? [Y/n] "
         };
@@ -5765,6 +5778,8 @@ sys.exit(7)
                 identity: "exact-private-source-identity".into(),
                 disposition: impact::Disposition::Continues,
                 reason: "Synthetic retained source for read-only preview".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             }],
             blockers: Vec::new(),
@@ -6233,6 +6248,8 @@ finally:
                 identity: "exact-installed-source-owner".into(),
                 disposition: impact::Disposition::Continues,
                 reason: "Checkpoint must preserve this actual source row".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             }],
             blockers: Vec::new(),

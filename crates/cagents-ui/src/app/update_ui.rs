@@ -335,6 +335,7 @@ struct Interruptions {
     conversations: usize,
     subagents: usize,
     delivery_waits: bool,
+    terminal_input_waits: bool,
     recovery_needed: bool,
 }
 
@@ -381,6 +382,10 @@ fn interruptions_available(
         conversations,
         subagents,
         delivery_waits,
+        terminal_input_waits: daemon
+            .sessions
+            .iter()
+            .any(crate::update::impact::SessionImpact::settles_terminal_input),
         recovery_needed,
     })
 }
@@ -397,12 +402,18 @@ fn interruption_choice_summary(impact: Interruptions) -> String {
         conversations,
         subagents,
         delivery_waits,
+        terminal_input_waits,
         recovery_needed,
     } = impact;
-    let mut summary = if conversations == 1 {
-        "Updating now interrupts one running conversation".to_owned()
+    let lead = if terminal_input_waits {
+        "After terminal input arrives, the update interrupts"
     } else {
-        format!("Updating now interrupts {conversations} running conversations")
+        "Updating now interrupts"
+    };
+    let mut summary = if conversations == 1 {
+        format!("{lead} one running conversation")
+    } else {
+        format!("{lead} {conversations} running conversations")
     };
     summary.push_str(match (recovery_needed, conversations) {
         (true, _) => ". See the list for any steps to reopen conversations.",
@@ -562,9 +573,7 @@ impl IdleWait<'_> {
             .daemon
             .iter()
             .flat_map(|daemon| &daemon.sessions)
-            .filter(|session| {
-                session.disposition == crate::update::impact::Disposition::WaitsForIdle
-            })
+            .filter(|session| session.waits_for_work())
     }
 
     /// Each conversation still waited for, as the review names it, with why.
@@ -597,17 +606,29 @@ impl IdleWait<'_> {
     /// reach their programs, rather than conversations' turns.
     fn terminals(&self) -> usize {
         self.sessions()
-            .filter(|session| {
-                session.wait_reason() == Some(crate::update::impact::WaitReason::TerminalInput)
-            })
+            .filter(|session| session.settles_terminal_input())
             .count()
     }
 
     /// The header's compact account, which stays readable at a glance.
     fn label(&self) -> String {
         let terminals = self.terminals();
-        crate::update::impact::waiting_label(self.sessions().count() - terminals, terminals)
+        crate::update::impact::waiting_label(self.conversations(), terminals)
             .unwrap_or_else(|| "Update starting".into())
+    }
+
+    fn conversations(&self) -> usize {
+        self.sessions()
+            .filter(|session| {
+                matches!(
+                    session.wait_reason(),
+                    Some(
+                        crate::update::impact::WaitReason::FinishingTurn
+                            | crate::update::impact::WaitReason::PendingDelivery
+                    )
+                )
+            })
+            .count()
     }
 
     /// When the worker stops waiting and gives the update up, as `14:32`.
@@ -805,6 +826,9 @@ impl Cagents {
                 preview_summary(preview)
             }),
         ];
+        let terminal_input_waits = interruptions
+            .as_ref()
+            .is_some_and(|impact| impact.terminal_input_waits);
         if let Some(impact) = interruptions {
             body.push(notice_body(interruption_choice_summary(impact)));
         }
@@ -885,6 +909,7 @@ impl Cagents {
             );
             actions.push(
                 crate::ui_controls::button::primary("Update now")
+                    .instead("Interrupt after input arrives", terminal_input_waits)
                     .id(confirm_id())
                     .on_press(confirm(Action::ConfirmInterrupt))
                     .into(),
@@ -964,7 +989,11 @@ impl Cagents {
                 .spacing(space::S)
                 .into(),
         ]);
-        if !working || !session.interrupted_subagents.is_empty() || review.warns_about_agent_run {
+        if !working
+            || !session.interrupted_subagents.is_empty()
+            || review.warns_about_agent_run
+            || session.settles_terminal_input()
+        {
             row = row.push(notice_detail(review.reason));
         }
         row.spacing(space::XXS).into()
@@ -1303,7 +1332,7 @@ impl Cagents {
         ])
         .align_y(Alignment::Center)
         .spacing(space::S);
-        let summary = waiting_summary(remaining.len(), wait.terminals());
+        let summary = waiting_summary(wait.conversations() + wait.terminals(), wait.terminals());
         let mut body = vec![heading.into(), notice_body(summary)];
         if !remaining.is_empty() {
             let rows: Vec<Element<'_, Message>> = remaining
@@ -2951,6 +2980,8 @@ pub(in crate::app) mod tests {
             identity: title.into(),
             disposition,
             reason: format!("Why {title} is {}", disposition.label()).into(),
+            paired_input_pending: false,
+            input_only_consent: None,
             interrupted_subagents: Vec::new(),
         }
     }
@@ -3021,10 +3052,10 @@ pub(in crate::app) mod tests {
 
     #[test]
     fn paired_terminal_input_offers_no_interruption_choice() {
-        use crate::update::impact::{Disposition, SessionCause};
+        use crate::update::impact::Disposition;
 
-        let mut chat = session("Code review", Disposition::WaitsForIdle);
-        chat.reason = SessionCause::TerminalInputSettling;
+        let mut chat = session("Code review", Disposition::Resumes);
+        chat.paired_input_pending = true;
         let confirmation = daemon_preview(vec![chat]);
         assert!(initial_interruptions(&confirmation).is_none());
         assert!(interruptions_available(&confirmation).is_none());
@@ -3032,6 +3063,28 @@ pub(in crate::app) mod tests {
         let details = preview_details(&confirmation.preview);
         assert!(
             details.contains("Code review — Waits for input"),
+            "{details}"
+        );
+        assert!(
+            details.contains("Input sent to this conversation's terminal"),
+            "{details}"
+        );
+    }
+
+    #[test]
+    fn paired_terminal_input_keeps_the_active_turn_visible() {
+        use crate::update::impact::{Disposition, Policy};
+
+        let mut chat = session("Code review", Disposition::Interrupted);
+        chat.paired_input_pending = true;
+        let mut confirmation = daemon_preview(vec![chat]);
+        let daemon = confirmation.preview.daemon.as_mut().unwrap();
+        daemon.policy = Policy::Interrupt;
+        assert!(daemon.settling_terminal_input());
+        assert!(policy_choice(daemon).is_some());
+        let details = preview_details(&confirmation.preview);
+        assert!(
+            details.contains("Its current turn is interrupted."),
             "{details}"
         );
         assert!(

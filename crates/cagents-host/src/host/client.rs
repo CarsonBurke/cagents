@@ -2514,10 +2514,7 @@ fn process_admitted_request(
                 let terminals = current
                     .sessions
                     .iter()
-                    .filter(|session| {
-                        session.wait_reason()
-                            == Some(crate::update::impact::WaitReason::TerminalInput)
-                    })
+                    .filter(|session| session.settles_terminal_input())
                     .map(|session| session.title.as_str())
                     .collect::<Vec<_>>();
                 let programs = if terminals.len() == 1 {
