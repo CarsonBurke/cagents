@@ -8,7 +8,6 @@ const openApp = "cagents://open";
 const conversationLink = /^cagents:\/\/conversation\/([0-9a-f-]+)$/i;
 
 let nextRequest = 0;
-let welcome;
 
 class HostError extends Error {
   constructor(code, openUrl) {
@@ -18,55 +17,83 @@ class HostError extends Error {
   }
 }
 
-async function sendNative(message) {
-  let reply;
-  let timer;
-  const startingRun = message.op === "run_command";
-  try {
-    const deadline = new Promise((_, reject) => {
-      timer = setTimeout(
-        () => reject(new HostError(startingRun ? "run_timeout" : "host_timeout")),
-        startingRun ? runTimeoutMs : responseTimeoutMs,
-      );
-    });
-    reply = await Promise.race([runtime.sendNativeMessage(nativeHost, message), deadline]);
-  } catch (error) {
-    welcome = undefined;
-    if (error instanceof HostError) throw error;
-    const missing = /native messaging host (?:not found|was not found)|no such native application/i.test(error.message);
-    throw new HostError(missing ? "host_missing" : "host_connection_failed");
-  } finally {
-    clearTimeout(timer);
-  }
-  if (reply?.type === "error" && (reply.id === undefined || reply.id === message.id)) {
-    const { code, open_url: openUrl } = reply.error ?? {};
-    const conversation = typeof openUrl === "string" && openUrl.match(conversationLink);
-    throw new HostError(code, conversation && uuid.test(conversation[1]) ? openUrl : undefined);
-  }
-  return reply;
+function connectionError(error) {
+  const missing = /native messaging host (?:not found|was not found)|no such native application/i.test(error?.message ?? "");
+  return new HostError(missing ? "host_missing" : "host_connection_failed");
 }
 
-function negotiate() {
-  welcome ??= sendNative({
-    type: "hello",
-    api_min: apiVersion,
-    api_max: apiVersion,
-    client: { name: "cagents-browser", version: runtime.getManifest().version },
-  }).then((reply) => {
-    if (reply?.type !== "welcome" || reply.api !== apiVersion) throw new HostError("unsupported_api");
-  }).catch((error) => {
-    welcome = undefined;
-    throw error;
-  });
-  return welcome;
+function replyError({ code, open_url: openUrl } = {}) {
+  const conversation = typeof openUrl === "string" && openUrl.match(conversationLink);
+  return new HostError(code, conversation && uuid.test(conversation[1]) ? openUrl : undefined);
 }
 
-async function request(op, params) {
-  await negotiate();
+function request(op, params) {
   const id = ++nextRequest;
-  const reply = await sendNative({ type: "request", id, op, params });
-  if (reply?.type !== "ok" || reply.id !== id) throw new HostError("invalid_reply");
-  return reply;
+  const startingRun = op === "run_command";
+  return new Promise((resolve, reject) => {
+    let port;
+    let welcomed = false;
+    const timer = setTimeout(
+      () => finish(new HostError(startingRun ? "run_timeout" : "host_timeout")),
+      startingRun ? runTimeoutMs : responseTimeoutMs,
+    );
+
+    function finish(error, reply) {
+      clearTimeout(timer);
+      if (port) {
+        port.onMessage.removeListener(onMessage);
+        port.onDisconnect.removeListener(onDisconnect);
+        port.disconnect();
+      }
+      if (error) reject(error);
+      else resolve(reply);
+    }
+
+    function onDisconnect() {
+      finish(connectionError(runtime.lastError ?? port.error));
+    }
+
+    function post(message) {
+      try {
+        port.postMessage(message);
+      } catch (error) {
+        finish(connectionError(error));
+      }
+    }
+
+    function onMessage(reply) {
+      if (reply?.type === "error") {
+        const matches = reply.id === undefined || (welcomed && reply.id === id);
+        finish(matches ? replyError(reply.error ?? {}) : new HostError("invalid_reply"));
+      } else if (!welcomed) {
+        if (reply?.type !== "welcome" || reply.api !== apiVersion) {
+          finish(new HostError("unsupported_api"));
+          return;
+        }
+        welcomed = true;
+        post({ type: "request", id, op, params });
+      } else if (reply?.type === "ok" && reply.id === id) {
+        finish(null, reply);
+      } else {
+        finish(new HostError("invalid_reply"));
+      }
+    }
+
+    try {
+      port = runtime.connectNative(nativeHost);
+    } catch (error) {
+      finish(connectionError(error));
+      return;
+    }
+    port.onMessage.addListener(onMessage);
+    port.onDisconnect.addListener(onDisconnect);
+    post({
+      type: "hello",
+      api_min: apiVersion,
+      api_max: apiVersion,
+      client: { name: "cagents-browser", version: runtime.getManifest().version },
+    });
+  });
 }
 
 function listFor(commands, kind) {
@@ -131,7 +158,6 @@ function describeError(error) {
       return { message: "The cagents browser host is not installed.", install: true };
     case "unsupported_api":
     case "unknown_op":
-      welcome = undefined;
       return { message: "The browser extension and cagents use different protocol versions. Update both and try again." };
     case "daemon_unavailable":
       return { message: "The cagents daemon is unavailable.", action: { label: "Open cagents", url: openApp } };

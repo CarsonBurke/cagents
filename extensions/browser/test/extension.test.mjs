@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fixtures, github, launchExtension, panelControl, replay } from "./chromium.mjs";
+import { fixtures, github, holdRunReply, launchExtension, panelControl, replay } from "./chromium.mjs";
 
 const trigger = ".cagents-browser-trigger";
 const menu = "[data-cagents-menu]";
@@ -203,7 +203,7 @@ test("a slow start keeps its longer deadline and offers to open cagents on expir
   const app = await launchExtension();
   t.after(app.close);
   const { context, page } = app;
-  const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
+  const worker = await holdRunReply(context);
   await worker.evaluate(() => {
     // Keep the real host for listing. Hold the run reply and advance only the
     // worker's timers so the browser can exercise the timeout without waiting.
@@ -226,23 +226,15 @@ test("a slow start keeps its longer deadline and offers to open cagents on expir
         }
       }
     };
-    let runRequested;
-    const requested = new Promise((resolve) => { runRequested = resolve; });
-    const sendNativeMessage = chrome.runtime.sendNativeMessage.bind(chrome.runtime);
-    chrome.runtime.sendNativeMessage = (host, frame) => {
-      if (frame.op !== "run_command") return sendNativeMessage(host, frame);
-      runRequested();
-      return new Promise(() => {});
-    };
-    globalThis.testDeadlines = { advance, delays, requested };
+    globalThis.testDeadlines = { advance, delays };
   });
 
   await page.goto(`${github}/cli/cli/issues/10000`);
   await open(page, 10000).click();
   await panelControl(page, menu, ".choice", "Triage issue");
   await page.keyboard.press("Enter");
-  await worker.evaluate(() => globalThis.testDeadlines.requested);
-  assert.deepEqual(await worker.evaluate(() => globalThis.testDeadlines.delays), [10_000, 10_000, 30_000]);
+  await worker.evaluate(() => globalThis.heldRunReply.ready);
+  assert.deepEqual(await worker.evaluate(() => globalThis.testDeadlines.delays), [10_000, 30_000]);
   await worker.evaluate(() => globalThis.testDeadlines.advance(10_000));
   await panelControl(page, notices, "[role='status']", 'Starting "Triage issue" on #10000');
 

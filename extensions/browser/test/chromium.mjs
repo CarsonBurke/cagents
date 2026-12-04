@@ -90,6 +90,56 @@ export async function launchExtension({ host = true, response = "", viewport } =
   }
 }
 
+// Hold the final reply after the real native host has answered. Keep EOF
+// behind the buffered reply so the worker still sees them in protocol order.
+export async function holdRunReply(context) {
+  const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
+  await worker.evaluate(() => {
+    const connectNative = chrome.runtime.connectNative.bind(chrome.runtime);
+    let release;
+    let received;
+    const ready = new Promise((resolve) => { received = resolve; });
+    function relay() {
+      const listeners = new Set();
+      return {
+        addListener: (listener) => listeners.add(listener),
+        removeListener: (listener) => listeners.delete(listener),
+        emit: (value) => listeners.forEach((listener) => listener(value)),
+      };
+    }
+    chrome.runtime.connectNative = (host) => {
+      const native = connectNative(host);
+      const onMessage = relay();
+      const onDisconnect = relay();
+      let running = false;
+      let buffered = false;
+      native.onMessage.addListener((reply) => {
+        if (!running) {
+          onMessage.emit(reply);
+          return;
+        }
+        buffered = true;
+        release = () => onMessage.emit(reply);
+        received();
+      });
+      native.onDisconnect.addListener(() => {
+        if (!buffered) onDisconnect.emit();
+      });
+      return {
+        onMessage,
+        onDisconnect,
+        postMessage(frame) {
+          running = frame.op === "run_command";
+          native.postMessage(frame);
+        },
+        disconnect: () => native.disconnect(),
+      };
+    };
+    globalThis.heldRunReply = { ready, release: () => release() };
+  });
+  return worker;
+}
+
 // Inspect the actual closed shadow root through DevTools, while mouse and
 // keyboard actions still travel through the browser's normal event path.
 export async function panelControl(page, hostSelector, selector, text = "", { syntheticClick = false, syntheticKey } = {}) {

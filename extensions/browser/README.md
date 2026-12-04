@@ -6,7 +6,7 @@ Run saved cagents commands from a GitHub pull request or issue. Select **cagents
 
 From `extensions/browser`, run `npm run build` with Node.js 20 or later. This copies the same JavaScript and CSS into the two MV3 packages. The build needs no npm dependencies.
 
-- **Chromium.** Open `chrome://extensions`, enable Developer mode, and load `dist/chromium` unpacked. For a disposable profile, run `npm run chromium` and set `CHROMIUM` to your Chromium executable if needed.
+- **Chromium 114 or later.** Open `chrome://extensions`, enable Developer mode, and load `dist/chromium` unpacked. For a disposable profile, run `npm run chromium` and set `CHROMIUM` to your Chromium executable if needed.
 - **Firefox 140 or later.** Install the signed XPI from a release, or use `npm run firefox` for a temporary development install with [web-ext](https://extensionworkshop.com/documentation/develop/getting-started-with-web-ext/). Put `web-ext` on your PATH or set `WEB_EXT` to its executable.
 
 With a build of cagents that includes the host installer, run `cagents browser-extension install` and start the browser from your desktop. Open the cagents app before running a command. The installer and desktop opening actions are tracked in [#6420](https://github.com/CarsonBurke/cagents/issues/6420).
@@ -21,7 +21,7 @@ web-ext sign --channel unlisted --source-dir dist/firefox
 
 The extension can add its UI on `https://github.com/*` and use `nativeMessaging` to reach the local cagents host. When you open the menu, the host receives a command-list request. When you run a command, it receives the command ID and revision, the GitHub host, owner, repository, kind and number, a unique request key, and any input you entered. The extension makes no external requests, and sends no GitHub credentials, page titles or bodies. Firefox describes the subject and input sent to the local app as browsing and website activity. Firefox private windows disable the extension because cagents can save command runs. [Firefox data consent](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/)
 
-## Native host integration
+## Host contract (for #6420)
 
 | Setting | Value |
 | --- | --- |
@@ -29,14 +29,27 @@ The extension can add its UI on `https://github.com/*` and use `nativeMessaging`
 | Chromium extension ID | `cmofippendcfjcihbiieabffeiioaffg` |
 | Firefox add-on ID | `browser@cagents.dev` |
 
-Chromium permits underscores and rejects hyphens in native manifest names. The registration points to the `cagents browser-host` executable entry point. Each exchange uses one native message and one reply. [Chromium native messaging documentation](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging#native-messaging-host)
+Chromium permits underscores in native manifest names. The registration points to the `cagents browser-host` executable entry point. The host reads and writes UTF-8 JSON frames over stdio with a 4-byte little-endian length prefix and a 64 KiB limit per incoming frame. [Chromium native messaging documentation](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging#native-messaging-host)
 
-The extension follows the v1 envelopes in [`crates/mobile-api`](../../crates/mobile-api). [`test/fixtures/native.json`](test/fixtures/native.json) records the proposed command exchange until the Rust contract lands.
+The extension opens one `runtime.connectNative()` port per operation. The first frame on each port is `{type: "hello", api_min: 1, api_max: 1, client: {name: "cagents-browser", version}}`. The host replies with `{type: "welcome", api: 1, server_version}` or an error. After a welcome, the extension sends one `{type: "request", id, op, params}` on the same port. The host writes one final reply with that request ID and exits. The handshake reply and the final reply are the complete response stream. The extension disconnects after the reply or deadline. The deadline covers the entire exchange and is 10 seconds for listing and 30 seconds for starting a run.
 
-- `hello` negotiates v1 with `welcome.api`. The worker reuses a successful handshake while active. A fresh command list is requested whenever the menu opens.
-- `list_commands` has empty `params` and returns command summaries in `ok.commands`. Each summary includes an ID, numeric revision, name, optional description and input label, and an `accepts` value such as `pull_request` or `issue`.
-- `run_command` takes `command_id`, `revision`, `subject`, a UUID `idempotency_key`, and optional `input` of up to 4096 UTF-8 bytes. The successful `ok.session` is a conversation UUID. An `already_running` error carries that conversation's `error.open_url`. Typed errors use `error.code`.
-- The desktop integration needs to handle `cagents://open` and `cagents://conversation/<uuid>` for the toast and recovery links. The replay host verifies these link targets without starting cagents.
+The envelopes are defined by [`crates/mobile-api`](../../crates/mobile-api). The command payloads and responses are recorded in [`test/fixtures/native.json`](test/fixtures/native.json).
+
+- `list_commands` takes empty `params`. Its reply is `{type: "ok", id, commands: [...]}` with summaries containing a UUID `id`, positive integer `revision`, `name`, optional `description` and `input` label, and `accepts` set to `nothing`, `pull_request`, or `issue`.
+- `run_command` takes `command_id`, `revision`, `subject`, a UUID `idempotency_key`, and optional `input` up to 4096 UTF-8 bytes. The subject is `{host: "github.com", owner, repo, kind, number}`. The reply is `{type: "ok", id, session}` with a conversation UUID.
+- Errors use `{type: "error", id, error: {code, message, open_url?}}`. Omit `id` on a handshake error. The extension recognizes the codes below and presents a generic failure for other codes.
+
+| `error.code` | Meaning |
+| --- | --- |
+| `unsupported_api`, `unknown_op` | The client and host are incompatible. |
+| `daemon_unavailable` | The daemon is down. |
+| `unknown_repository` | The repository has no matching project. |
+| `already_running` | The command is already running. Include its `cagents://conversation/<uuid>` in `error.open_url`. |
+| `confirmation_required` | The run needs approval in cagents. |
+| `peer_scope_refused` | The browser needs to be opened from the desktop. |
+| `command_changed` | The requested command revision is out of date. |
+
+The desktop integration handles `cagents://open` and `cagents://conversation/<uuid>` for the toast and recovery links.
 
 ## Offline tests
 
