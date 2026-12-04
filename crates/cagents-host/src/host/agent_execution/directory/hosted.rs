@@ -26,9 +26,8 @@ pub(in crate::host) struct Live {
     pub(in crate::host) chat: Option<crate::chat::runtime::Handle>,
 }
 
-/// Membership and the exact worker attached when it was captured. Completion
-/// is sampled with membership, so a paired terminal and its chat cannot both
-/// appear or take each other's place during a read.
+/// Membership and the exact worker attached when it was captured. A paired
+/// terminal is suppressed even if the chat has completed by projection time.
 struct Hosted {
     id: TerminalId,
     directory: PathBuf,
@@ -38,7 +37,6 @@ struct Hosted {
 enum Worker {
     Chat {
         provider: Provider,
-        exited: bool,
         handle: Handle,
     },
     Terminal {
@@ -48,20 +46,15 @@ enum Worker {
 }
 
 impl Hosted {
-    fn capture(host: &SharedHost, include_stopped: bool) -> Vec<Self> {
+    fn capture(host: &SharedHost) -> Vec<Self> {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let mut sessions = Vec::with_capacity(state.chats.len() + state.terminals.len());
         for (id, record) in &state.chats {
-            let exited = !record.provider_running();
-            if exited && !include_stopped {
-                continue;
-            }
             sessions.push(Self {
                 id: *id,
                 directory: record.session.launch.recipe.working_directory.clone(),
                 worker: Worker::Chat {
                     provider: record.session.launch.provider,
-                    exited,
                     handle: record.handle.clone(),
                 },
             });
@@ -69,8 +62,7 @@ impl Hosted {
         for (id, record) in &state.terminals {
             // The chat's own terminal or a managed agent's console would
             // present the same conversation a second time.
-            if record.handle.is_completed()
-                || state.chats.contains_key(id)
+            if state.chats.contains_key(id)
                 || crate::agent_execution::console_agent(&record.session.launch).is_some()
             {
                 continue;
@@ -87,30 +79,35 @@ impl Hosted {
         sessions
     }
 
-    fn project(self) -> Live {
+    fn project(self, include_stopped: bool) -> Option<Live> {
         match self.worker {
-            Worker::Chat {
-                provider,
-                exited,
-                handle,
-            } => Live {
-                id: self.id,
-                surface: Surface::Chat,
-                provider: Some(provider),
-                title: handle.title(),
-                state: if exited {
-                    ActivityState::Idle
-                } else {
-                    handle.activity()
-                },
-                directory: self.directory,
-                exited,
-                failure: handle.failure(),
-                chat: Some(handle),
-            },
+            Worker::Chat { provider, handle } => {
+                let exited = !handle.provider_running();
+                if exited && !include_stopped {
+                    return None;
+                }
+                Some(Live {
+                    id: self.id,
+                    surface: Surface::Chat,
+                    provider: Some(provider),
+                    title: handle.title(),
+                    state: if exited {
+                        ActivityState::Idle
+                    } else {
+                        handle.activity()
+                    },
+                    directory: self.directory,
+                    exited,
+                    failure: handle.failure(),
+                    chat: Some(handle),
+                })
+            }
             Worker::Terminal { title, handle } => {
+                if handle.is_completed() {
+                    return None;
+                }
                 let activity = handle.agent_activity();
-                Live {
+                Some(Live {
                     id: self.id,
                     surface: Surface::Terminal,
                     provider: activity.map(|activity| activity.provider),
@@ -120,7 +117,7 @@ impl Hosted {
                     exited: false,
                     failure: None,
                     chat: None,
-                }
+                })
             }
         }
     }
@@ -133,9 +130,9 @@ pub(in crate::host) fn live_sessions(host: &SharedHost) -> Vec<Live> {
 }
 
 pub(super) fn hosted_sessions(host: &SharedHost, include_stopped: bool) -> Vec<Live> {
-    Hosted::capture(host, include_stopped)
+    Hosted::capture(host)
         .into_iter()
-        .map(Hosted::project)
+        .filter_map(|session| session.project(include_stopped))
         .collect()
 }
 
@@ -143,8 +140,7 @@ pub(super) fn hosted_sessions(host: &SharedHost, include_stopped: bool) -> Vec<L
 mod tests {
     use super::*;
 
-    fn add_chat(host: &SharedHost, handle: Handle) -> TerminalId {
-        let id = TerminalId::new();
+    fn add_chat(host: &SharedHost, id: TerminalId, handle: Handle) {
         host.lock().unwrap().chats.insert(
             id,
             crate::host::chat::Record {
@@ -178,14 +174,15 @@ mod tests {
                 returning_terminal: false,
             },
         );
-        id
     }
 
     #[test]
     fn directory_projects_the_captured_actor_after_membership_changes() {
         let host = crate::host::service::test_host();
-        let active = add_chat(&host, Handle::fixture_waiting_remote());
-        let stopped = add_chat(&host, Handle::fixture_failed_remote());
+        let active = TerminalId::new();
+        let stopped = TerminalId::new();
+        add_chat(&host, active, Handle::fixture_waiting_remote());
+        add_chat(&host, stopped, Handle::fixture_failed_remote());
 
         assert_eq!(
             live_sessions(&host)
@@ -194,19 +191,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![active]
         );
-        let captured = Hosted::capture(&host, true);
+        let captured = Hosted::capture(&host);
         // The worker can be removed while another client projects its
         // snapshot. A membership change must not strip the old actor's
         // failure or cause a second inventory lookup.
-        let mut state = host.lock().unwrap();
-        state.chats.remove(&stopped).unwrap();
+        host.lock().unwrap().chats.remove(&stopped).unwrap();
         let stopped = captured
             .into_iter()
             .find(|session| session.id == stopped)
             .unwrap()
-            .project();
+            .project(true)
+            .unwrap();
         assert!(stopped.exited);
         assert_eq!(stopped.state, ActivityState::Idle);
         assert!(stopped.failure.is_some());
+    }
+
+    #[test]
+    fn a_paired_terminal_stays_suppressed_when_its_captured_chat_is_stopped() {
+        let host = crate::host::service::test_host();
+        let id = TerminalId::new();
+        let terminal = crate::terminal::RenderStreamFixture::new(|_| {});
+        let recipe = crate::model::LaunchRecipe::shell("/".into()).unwrap();
+        {
+            let mut state = host.lock().unwrap();
+            state.register_client(1);
+            state.reserve_spawn(id).unwrap();
+            state
+                .finish_spawn(
+                    1,
+                    crate::terminal_ipc::TerminalDescriptor::relaunchable(id, recipe, None).session,
+                    terminal.handle.clone(),
+                    false,
+                )
+                .unwrap();
+        }
+        add_chat(&host, id, Handle::fixture_ended_remote());
+
+        assert!(live_sessions(&host).is_empty());
+        let captured = hosted_sessions(&host, true);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].id, id);
+        assert!(captured[0].exited);
+        assert!(captured[0].chat.is_some());
     }
 }

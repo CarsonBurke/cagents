@@ -107,7 +107,7 @@ impl Record {
     /// Whether this attachment still runs a provider. A history reader stays
     /// resident to page saved text without running one.
     pub(super) fn provider_running(&self) -> bool {
-        !self.handle.is_read_only_history() && !self.handle.is_completed()
+        self.handle.provider_running()
     }
 
     pub(super) fn unsubscribed_history(&self) -> bool {

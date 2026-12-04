@@ -674,6 +674,11 @@ impl Handle {
     pub fn is_read_only_history(&self) -> bool {
         matches!(&self.0, Owner::Local(local) if local.is_read_only_history())
     }
+    /// Whether this attachment runs a provider. Saved history readers stay
+    /// resident, and completed providers can still own other work.
+    pub fn provider_running(&self) -> bool {
+        !self.is_read_only_history() && !self.is_completed()
+    }
     pub fn resident_generation(&self) -> u64 {
         match &self.0 {
             Owner::Local(local) => {
