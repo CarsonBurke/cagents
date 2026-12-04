@@ -33,6 +33,10 @@ impl ParentActivity {
         !matches!(self.turn, ParentTurn::Idle) || self.compacting
     }
 
+    pub(super) fn has_started_turn(&self) -> bool {
+        matches!(self.turn, ParentTurn::Started)
+    }
+
     pub(super) fn is_compacting(&self) -> bool {
         self.compacting
     }

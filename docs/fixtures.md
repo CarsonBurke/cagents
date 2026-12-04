@@ -780,6 +780,10 @@ automatic retry fails before another `agent_end`. Its transcript shows the
 provider's original failure reason. Without `--omp`, the app sees Oh My Pi
 as not installed.
 
+Use the prompt `yield-before-result` in a managed run to replay a prompt that
+yields while background work keeps the chat active. The chat shows both
+replies, and the run result contains the requested review alone.
+
 ```sh
 evidence cli --json agent spawn --provider omp --surface chat \
     --repository '{fixture}/project' --prompt 'Run the offline check.'
