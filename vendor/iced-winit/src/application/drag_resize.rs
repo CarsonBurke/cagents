@@ -23,6 +23,115 @@ const DRAG_RESIZE_SUPPORTED: bool = true;
 )))]
 const DRAG_RESIZE_SUPPORTED: bool = false;
 
+/// What the resize border makes of a window event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Border {
+    /// The event goes on to the application.
+    Pass,
+    /// The pointer came onto the border (`true`), along it to another
+    /// edge or corner (`true`), or off it (`false`). The event still goes on
+    /// to the application, so that it knows where the pointer is; while the
+    /// pointer is on the border, the window shows the border's cursor.
+    Crossed(bool),
+    /// A press that starts a resize, which the application does not see.
+    Consumed,
+}
+
+/// What the border does with one window event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Nothing: the event is not the border's.
+    Pass,
+    /// The pointer came onto the border, moved along it to another edge or
+    /// corner, or left it for content (`None`). The window shows the cursor
+    /// of where it now is; the event still reaches the application.
+    Cross(Option<ResizeDirection>),
+    /// A press on the border starts a resize from there, and the application
+    /// does not see it.
+    Resize(ResizeDirection),
+}
+
+impl Step {
+    fn border(self) -> Border {
+        match self {
+            Step::Pass => Border::Pass,
+            Step::Cross(direction) => Border::Crossed(direction.is_some()),
+            Step::Resize(_) => Border::Consumed,
+        }
+    }
+}
+
+/// Where on the border the pointer last was, if it was on it.
+#[derive(Debug, Default)]
+struct Tracker {
+    direction: Option<ResizeDirection>,
+}
+
+impl Tracker {
+    /// What the border does with `event`, given the resize direction at a
+    /// position in the window.
+    ///
+    /// Only a press is ever kept from the application. A motion that crossed
+    /// the border used to be consumed too, which left the application's
+    /// pointer where it was before that motion: content the pointer came to
+    /// rest on just past the border showed no hover until the pointer moved
+    /// again (#3205).
+    fn step(
+        &mut self,
+        event: &winit::event::WindowEvent,
+        direction_at: impl Fn(
+            winit::dpi::PhysicalPosition<f64>,
+        ) -> Option<ResizeDirection>,
+    ) -> Step {
+        match event {
+            // Only a mouse has a cursor to show on the border: a touch is
+            // located by its own press. Entering the window places the
+            // pointer without a motion, so an entry counts as one: the
+            // pointer can come in over the border, and a resize hands it
+            // back on the edge it dragged. Leaving the window changes
+            // nothing, so a pointer that comes back where it left keeps the
+            // cursor it had.
+            winit::event::WindowEvent::PointerEntered {
+                position,
+                kind: winit::event::PointerKind::Mouse,
+                ..
+            }
+            | winit::event::WindowEvent::PointerMoved {
+                position,
+                source: winit::event::PointerSource::Mouse,
+                ..
+            } => {
+                let direction = direction_at(*position);
+                if direction == self.direction {
+                    return Step::Pass;
+                }
+                self.direction = direction;
+                Step::Cross(direction)
+            }
+            winit::event::WindowEvent::PointerButton {
+                state: winit::event::ElementState::Pressed,
+                button:
+                    winit::event::ButtonSource::Mouse(
+                        winit::event::MouseButton::Left,
+                    )
+                    | winit::event::ButtonSource::Touch { .. },
+                primary: true,
+                position,
+                ..
+            } => {
+                // The press is located by its own position, not the last
+                // motion: the window state can change under a still
+                // pointer.
+                match direction_at(*position) {
+                    Some(direction) => Step::Resize(direction),
+                    None => Step::Pass,
+                }
+            }
+            _ => Step::Pass,
+        }
+    }
+}
+
 /// If supported by winit, returns a closure that implements cursor resize support.
 ///
 /// `resize_border` is in logical pixels. It is scaled by the window's current
@@ -36,63 +145,30 @@ pub fn event_func(
         dyn FnMut(
             &dyn winit::window::Window,
             &winit::event::WindowEvent,
-        ) -> bool,
+        ) -> Border,
     >,
 > {
     if DRAG_RESIZE_SUPPORTED {
-        // Keep track of cursor when it is within a resizeable border.
-        let mut cursor_prev_resize_direction = None;
+        let mut tracker = Tracker::default();
 
         Some(Box::new(
             move |window: &dyn winit::window::Window,
                   window_event: &winit::event::WindowEvent|
-                  -> bool {
+                  -> Border {
                 let border_size = resize_border * window.scale_factor();
-
-                // Keep track of border resize state and set cursor icon when in range
-                match window_event {
-                    winit::event::WindowEvent::PointerMoved {
-                        position,
-                        ..
-                    } => {
-                        let location =
-                            resize_direction(window, *position, border_size);
-                        if location != cursor_prev_resize_direction {
-                            window.set_cursor(
-                                resize_direction_cursor_icon(location).into(),
-                            );
-                            cursor_prev_resize_direction = location;
-                            return true;
-                        }
+                let step = tracker.step(window_event, |position| {
+                    resize_direction(window, position, border_size)
+                });
+                match step {
+                    Step::Pass => {}
+                    Step::Cross(direction) => window.set_cursor(
+                        resize_direction_cursor_icon(direction).into(),
+                    ),
+                    Step::Resize(direction) => {
+                        let _res = window.drag_resize_window(direction);
                     }
-                    winit::event::WindowEvent::PointerButton {
-                        state: winit::event::ElementState::Pressed,
-                        button:
-                            winit::event::ButtonSource::Mouse(
-                                winit::event::MouseButton::Left,
-                            )
-                            | winit::event::ButtonSource::Touch {
-                                finger_id: _, ..
-                            },
-                        primary: true,
-                        position,
-                        ..
-                    } => {
-                        // The press is located by its own position, not the
-                        // last motion: the pointer can re-enter the window
-                        // without moving, and the window state can change
-                        // under a still pointer.
-                        if let Some(direction) =
-                            resize_direction(window, *position, border_size)
-                        {
-                            let _res = window.drag_resize_window(direction);
-                            return true;
-                        }
-                    }
-                    _ => (),
                 }
-
-                false
+                step.border()
             },
         ))
     } else {
@@ -282,6 +358,161 @@ mod tests {
         assert_eq!(at(1915.0, 1196.0, edges), Some(ResizeDirection::SouthEast));
         assert_eq!(at(3.0, 3.0, edges), Some(ResizeDirection::NorthWest));
         assert_eq!(at(1900.0, 600.0, edges), None);
+    }
+
+    /// The border's step for each event, on a floating window.
+    fn steps(events: &[winit::event::WindowEvent]) -> Vec<(Step, Border)> {
+        let mut tracker = Tracker::default();
+        events
+            .iter()
+            .map(|event| {
+                let step = tracker.step(event, |position| {
+                    cursor_resize_direction(SIZE, position, BORDER, Edges::ALL)
+                });
+                (step, step.border())
+            })
+            .collect()
+    }
+
+    fn moved(x: f64, y: f64) -> winit::event::WindowEvent {
+        winit::event::WindowEvent::PointerMoved {
+            device_id: None,
+            position: PhysicalPosition::new(x, y),
+            primary: true,
+            source: winit::event::PointerSource::Mouse,
+        }
+    }
+
+    fn entered(x: f64, y: f64) -> winit::event::WindowEvent {
+        winit::event::WindowEvent::PointerEntered {
+            device_id: None,
+            position: PhysicalPosition::new(x, y),
+            primary: true,
+            kind: winit::event::PointerKind::Mouse,
+        }
+    }
+
+    fn left() -> winit::event::WindowEvent {
+        winit::event::WindowEvent::PointerLeft {
+            device_id: None,
+            position: None,
+            primary: true,
+            kind: winit::event::PointerKind::Mouse,
+        }
+    }
+
+    fn pressed(
+        x: f64,
+        y: f64,
+        button: winit::event::ButtonSource,
+    ) -> winit::event::WindowEvent {
+        winit::event::WindowEvent::PointerButton {
+            device_id: None,
+            state: winit::event::ElementState::Pressed,
+            position: PhysicalPosition::new(x, y),
+            primary: true,
+            button,
+        }
+    }
+
+    fn finger() -> winit::event::FingerId {
+        winit::event::FingerId::from_raw(0)
+    }
+
+    /// A motion that crosses the border reaches the application, which so
+    /// knows where the pointer came to rest: one consumed as it left the
+    /// border kept the application's pointer on the border, and the content
+    /// it came to rest on showed no hover (#3205).
+    #[test]
+    fn a_motion_across_the_border_reaches_the_application() {
+        use ResizeDirection::{North, NorthWest};
+        use Step::{Cross, Pass};
+
+        assert_eq!(
+            steps(&[
+                moved(3.0, 3.0),
+                moved(4.0, 4.0),
+                moved(900.0, 3.0),
+                moved(120.0, 204.0),
+                moved(121.0, 204.0),
+            ]),
+            [
+                (Cross(Some(NorthWest)), Border::Crossed(true)),
+                (Pass, Border::Pass),
+                (Cross(Some(North)), Border::Crossed(true)),
+                (Cross(None), Border::Crossed(false)),
+                (Pass, Border::Pass),
+            ]
+        );
+    }
+
+    /// Entering the window places the pointer without a motion: an entry
+    /// onto the border shows its cursor, and one where the pointer left
+    /// keeps the cursor it had, as when a resize hands the pointer back on
+    /// the edge it dragged.
+    #[test]
+    fn an_entry_onto_the_border_is_on_it() {
+        use ResizeDirection::East;
+        use Step::{Cross, Pass};
+
+        assert_eq!(
+            steps(&[
+                entered(1915.0, 600.0),
+                left(),
+                entered(1915.0, 600.0),
+                left(),
+                entered(900.0, 600.0),
+            ]),
+            [
+                (Cross(Some(East)), Border::Crossed(true)),
+                (Pass, Border::Pass),
+                (Pass, Border::Pass),
+                (Pass, Border::Pass),
+                (Cross(None), Border::Crossed(false)),
+            ]
+        );
+    }
+
+    /// Only a left-button or touch press on the border starts a resize and is
+    /// kept from the application. A press just past the border, another
+    /// button, and a touch moving over the border all reach it.
+    #[test]
+    fn only_a_press_on_the_border_is_kept_from_the_application() {
+        use ResizeDirection::{SouthEast, West};
+        use Step::{Pass, Resize};
+        use winit::event::{ButtonSource, MouseButton, PointerSource};
+
+        let left_button = ButtonSource::Mouse(MouseButton::Left);
+        let touch = ButtonSource::Touch {
+            finger_id: finger(),
+            force: None,
+        };
+        assert_eq!(
+            steps(&[
+                pressed(3.0, 600.0, left_button.clone()),
+                pressed(12.0, 600.0, left_button.clone()),
+                pressed(3.0, 600.0, ButtonSource::Mouse(MouseButton::Right)),
+                pressed(1915.0, 1196.0, touch.clone()),
+                pressed(1900.0, 1180.0, touch),
+                winit::event::WindowEvent::PointerMoved {
+                    device_id: None,
+                    position: PhysicalPosition::new(3.0, 600.0),
+                    primary: true,
+                    source: PointerSource::Touch {
+                        finger_id: finger(),
+                        force: None,
+                    },
+                },
+            ]),
+            [
+                (Resize(West), Border::Consumed),
+                (Pass, Border::Pass),
+                (Pass, Border::Pass),
+                (Resize(SouthEast), Border::Consumed),
+                (Pass, Border::Pass),
+                (Pass, Border::Pass),
+            ]
+        );
     }
 
     #[test]
