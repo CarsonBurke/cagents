@@ -900,17 +900,28 @@ thread_local! {
 /// The application notes every press in its window, and a popover's
 /// surface, which may be drawn apart from it, the press that closes it, so
 /// that only a reader on the keyboard is handed back to its opener.
-///
-/// While nothing in `content` holds keyboard focus, Tab and Shift+Tab also
-/// continue from the control [`continue_tab_from`] names, if it is here,
-/// and that key goes no further. Wrapping the window's whole view, it
-/// counts the stops the window's own traversal would.
 pub fn notes_input<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
         kind: Kind::NotesInput,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Notes input for the whole window. If the window owns Tab traversal and
+/// nothing holds focus, an unclaimed Tab can continue from a closed
+/// popover's opener.
+pub fn window_input<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    keyboard_nav: bool,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::WindowInput { keyboard_nav },
         tip: None,
         on_focused_key: None,
     }
@@ -2733,6 +2744,9 @@ enum Kind {
     UnclaimedKey,
     FocusScope,
     NotesInput,
+    WindowInput {
+        keyboard_nav: bool,
+    },
 }
 
 struct Effect<'a, Message> {
@@ -3228,7 +3242,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::FocusScope => tree::Tag::of::<FocusScopeTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
-            Kind::NotesInput => tree::Tag::of::<NotesInputTag>(),
+            Kind::NotesInput | Kind::WindowInput { .. } => tree::Tag::of::<NotesInputTag>(),
         }
     }
     fn state(&self) -> tree::State {
@@ -3337,7 +3351,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if matches!(self.kind, Kind::NotesInput) {
+        if matches!(self.kind, Kind::NotesInput | Kind::WindowInput { .. }) {
             // Wherever the press lands: one outside still means the reader
             // has the pointer in hand.
             match event {
@@ -3654,11 +3668,32 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.capture_event();
             return;
         }
-        // Only the next Tab uses the place, even one a focused control
-        // captures: that focus came after the place was left.
+        // A popover overlay sees Tab before the window. Leave the opener
+        // available unless the overlay claims the key or already has focus.
         if matches!(self.kind, Kind::NotesInput)
+            && tab_step(event).is_some()
+            && TAB_START.with(|start| start.borrow().is_some())
+        {
+            let mut focus = ChildFocus::default();
+            if !shell.is_event_captured() {
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut focus,
+                );
+            }
+            if shell.is_event_captured() || focus.0 {
+                TAB_START.set(None);
+            }
+            return;
+        }
+        // Consume the opener even when local controls handle this Tab or
+        // the window has handed traversal to another surface.
+        if let Kind::WindowInput { keyboard_nav } = self.kind
             && let Some(backwards) = tab_step(event)
             && let Some(start) = TAB_START.take()
+            && keyboard_nav
             && !shell.is_event_captured()
         {
             let mut stops = TabStart {
@@ -3687,7 +3722,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         if matches!(
             self.kind,
-            Kind::TabHistory(_) | Kind::A11yTarget | Kind::NotesInput
+            Kind::TabHistory(_) | Kind::A11yTarget | Kind::NotesInput | Kind::WindowInput { .. }
         ) {
             return;
         }
@@ -4580,6 +4615,7 @@ mod tests {
                 state: &mut dyn focusable::Focusable,
             ) {
                 if state.is_focused() {
+                    assert!(self.0.is_none(), "more than one focused control");
                     self.0 = id.cloned();
                 }
             }
@@ -4587,8 +4623,9 @@ mod tests {
 
         let ids = ["first", "opener", "last"].map(Id::new);
         // A disabled opener is no stop of its own, yet still a place.
-        let view = |opener_enabled: bool| {
-            super::notes_input(cosmic::widget::row::with_children(
+        let overlay_control = Id::new("overlay");
+        let view = |opener_enabled: bool, keyboard_nav: bool, overlay_open: bool| {
+            let controls = cosmic::widget::row::with_children(
                 ids.iter()
                     .enumerate()
                     .map(|(index, id)| {
@@ -4599,7 +4636,16 @@ mod tests {
                             .into()
                     })
                     .collect::<Vec<_>>(),
-            ))
+            );
+            let mut surface = cosmic::widget::popover(controls);
+            if overlay_open {
+                surface = surface.popup(super::notes_input(
+                    cosmic::widget::button::custom(crate::design::caption("Overlay control"))
+                        .id(overlay_control.clone())
+                        .on_press(()),
+                ));
+            }
+            super::window_input(surface, keyboard_nav)
         };
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let press = |key: keyboard::Key, modifiers: keyboard::Modifiers| {
@@ -4625,30 +4671,32 @@ mod tests {
         );
         // Each case starts from nothing focused, or from `focused`, sends
         // `events` in order, and reports where focus is after the last.
-        let mut in_view = |opener_enabled: bool, focused: Option<&Id>, events: &[Event]| {
-            let mut ui = UserInterface::build(
-                view(opener_enabled),
-                Size::new(600.0, 100.0),
-                Cache::new(),
-                &mut renderer,
-            );
-            if let Some(focused) = focused {
-                ui.operate(&renderer, &mut focusable::focus::<()>(focused.clone()));
-            }
-            for event in events {
-                let _ = ui.update(
-                    std::slice::from_ref(event),
-                    mouse::Cursor::Available(Point::new(590.0, 90.0)),
+        let mut in_view =
+            |opener_enabled, keyboard_nav, overlay_open, focused: Option<&Id>, events: &[Event]| {
+                let mut ui = UserInterface::build(
+                    view(opener_enabled, keyboard_nav, overlay_open),
+                    Size::new(600.0, 100.0),
+                    Cache::new(),
                     &mut renderer,
-                    &mut clipboard::Null,
-                    &mut Vec::new(),
                 );
-            }
-            let mut found = Focused::default();
-            ui.operate(&renderer, &mut found);
-            found.0
-        };
-        let mut after = |focused: Option<&Id>, events: &[Event]| in_view(true, focused, events);
+                if let Some(focused) = focused {
+                    ui.operate(&renderer, &mut focusable::focus::<()>(focused.clone()));
+                }
+                for event in events {
+                    let _ = ui.update(
+                        std::slice::from_ref(event),
+                        mouse::Cursor::Available(Point::new(590.0, 90.0)),
+                        &mut renderer,
+                        &mut clipboard::Null,
+                        &mut Vec::new(),
+                    );
+                }
+                let mut found = Focused::default();
+                ui.operate(&renderer, &mut found);
+                found.0
+            };
+        let mut after =
+            |focused: Option<&Id>, events: &[Event]| in_view(true, true, false, focused, events);
         let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
         let [first, opener, last] = &ids;
 
@@ -4717,13 +4765,37 @@ mod tests {
         assert_eq!(after(None, &[tab.clone()]), None, "a place no longer here");
 
         super::continue_tab_from(opener.clone());
-        assert_eq!(in_view(false, None, &[tab]), Some(last.clone()), "disabled");
+        assert_eq!(
+            in_view(false, true, false, None, &[tab.clone()]),
+            Some(last.clone()),
+            "disabled"
+        );
         super::continue_tab_from(opener.clone());
         assert_eq!(
-            in_view(false, None, &[shift_tab]),
+            in_view(false, true, false, None, &[shift_tab]),
             Some(first.clone()),
             "disabled, backwards"
         );
+
+        super::continue_tab_from(opener.clone());
+        assert_eq!(
+            in_view(true, true, true, None, &[tab.clone()]),
+            Some(last.clone()),
+            "an unfocused overlay leaves traversal to the window"
+        );
+        super::continue_tab_from(opener.clone());
+        assert_eq!(
+            in_view(true, true, true, Some(&overlay_control), &[tab.clone()]),
+            Some(overlay_control.clone()),
+            "existing focus in an overlay takes precedence"
+        );
+        super::continue_tab_from(opener.clone());
+        assert_eq!(
+            in_view(true, false, false, None, &[tab.clone()]),
+            None,
+            "the saved opener cannot bypass disabled window traversal"
+        );
+        assert_eq!(in_view(true, true, false, None, &[tab]), None);
     }
 
     #[test]
