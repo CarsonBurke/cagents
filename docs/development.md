@@ -1438,10 +1438,12 @@ membership, content digests and timestamps beside its target. The sentinel
 can also publish one reflink snapshot for the pool, usable while its source
 slot is leased. Snapshot attempts are at least 15 minutes apart, use the
 offload disk floor, and leave the previous snapshot in place if a copy fails.
-Disk-floor recovery can reclaim it. A cold or materially moved canonical
-slot can clone the snapshot or an idle main slot’s target when it has the
-requested lane or a matching build profile, toolchain and target. The
-sources must have the same membership and Cargo configuration.
+Disk-floor recovery can reclaim it. A cold canonical slot can clone the
+snapshot or an idle main slot’s target when it has a matching build profile,
+toolchain and target. Replacing an existing target requires a materially
+moved lease and a donor that built the exact command. The sources must have
+the same membership and Cargo configuration. Snapshots contain compiled
+units without the donor’s incremental sessions.
 Changed sources get newer timestamps. A cold slot without legacy artifacts
 can also preserve the donor’s timestamps for equal inputs. A manifest,
 build-script, lockfile or toolchain change, unavailable compatible donor, or

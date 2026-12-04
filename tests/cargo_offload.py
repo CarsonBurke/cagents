@@ -3616,6 +3616,15 @@ class Trim(unittest.TestCase):
     def trim(self, budget, pressed=False):
         return self.agent["trim"](str(self.slot), budget, pressed)
 
+    def test_trim_reclaims_cancelled_canonical_copies_without_a_canonical_build(self):
+        abandoned = self.slot / "canonical-seed-abandoned"
+        abandoned.mkdir()
+        (abandoned / "library.rmeta").write_bytes(b"partial copy")
+        self.trim(0, pressed=True)
+        self.assertFalse(abandoned.exists())
+        self.assertEqual([item.read_bytes() for item in (self.slot / "evicted").glob("*/library.rmeta")],
+                         [b"partial copy"])
+
     def test_incremental_repair_evicts_legacy_state_once_but_keeps_compiled_outputs(self):
         build = self.slot / "src/target"
         output = build / "debug/deps/libcached.rlib"

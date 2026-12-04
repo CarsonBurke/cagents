@@ -1256,6 +1256,7 @@ def trim(slot, budget, pressed):
     compiled units no build has looked at for days.
     Returns the bytes moved out. A crate whose session a rustc holds stays,
     whatever started it."""
+    canonical.clear_seed_stages(Path(slot))
     if pressed:
         budget //= PRESSED_SHARE
     # Rustc names each finalized session afresh, so measure its size when
@@ -2530,7 +2531,7 @@ if command == "lease":
         lease_proof.flush()
         os.replace(proof_path + ".new", proof_path)
     say("slot", json.dumps({"index": index, "path": os.path.realpath(slot), "generation": generation,
-                            "distance": near}))
+                            "distance": near, "own": own}))
     while True:
         time.sleep(3600)
 
@@ -2767,6 +2768,12 @@ elif command in ("run", "run-client"):
                     process.wait()
                     child = None
 
+    def copy_snapshot(arguments):
+        copy_seed(["nice", "-n", "10", *arguments], before_admission=False)
+        # The receiving slot's epoch cannot attest to a donor's sessions.
+        for directory in layout.incremental_directories(arguments[-1]):
+            evict(base, directory)
+
     if command == "run-client":
         # A complete request can still lose its SSH channel while waiting for
         # the slot or preparing Cargo. Revoke it before that work can start.
@@ -2904,7 +2911,6 @@ elif command in ("run", "run-client"):
             # receipt for a potentially changed target.
             baseline = canonical.read_baseline(Path(base))
             Path(base, canonical.BASELINE).unlink(missing_ok=True)
-            canonical.clear_seed_stages(Path(base))
             if baseline_sources and request.get("canonical_main") is not True:
                 donor = canonical.seed(Path(base), baseline_sources, request.get("compiles"),
                                        group=request.get("canonical_group"),
@@ -2987,8 +2993,7 @@ elif command in ("run", "run-client"):
                                             group=request.get("canonical_group"))
                 if canonical.publish_snapshot(
                         Path(base), receipt, floor=request.get("canonical_floor", 40) * GIB,
-                        copy=lambda arguments: copy_seed(["nice", "-n", "10", *arguments],
-                                                         before_admission=False)):
+                        copy=copy_snapshot):
                     remove_evicted([os.path.dirname(base)])
         except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             pass
@@ -3696,6 +3701,7 @@ class Offload:
             details = json.loads(line.removeprefix("slot "))
             self.slot_generation = details["generation"]
             self.slot_distance = details.get("distance")
+            self.slot_exchanged = details.get("own") is False
             trace(f"leased slot {details['index']} at distance {details.get('distance')}")
             return "slot", details["path"]
         if words[:1] == ["refuse"]:
@@ -3892,7 +3898,8 @@ class Offload:
             request["canonical_floor"] = self.floor
             request["canonical_group"] = self.canonical_group()
             distance = getattr(self, "slot_distance", None)
-            request["canonical_moved"] = isinstance(distance, int) and distance >= UNBUILT
+            request["canonical_moved"] = (getattr(self, "slot_exchanged", False)
+                                          and isinstance(distance, int) and distance >= UNBUILT)
         if self.plan.subcommand in TIMED_COMMANDS and self.held_operation is None:
             request["phase_sync_ms"] = sync_ms
         command, status = self.start_command(slot, os.path.relpath(cwd, top), arguments, request)

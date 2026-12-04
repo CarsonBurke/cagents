@@ -194,12 +194,10 @@ def read_baseline(slot):
 
 
 def clear_seed_stages(slot):
-    """Move abandoned copies out of the way under the receiver's running lock."""
+    """Reclaim stages left by a copier that lost its connection."""
     for stage in slot.glob("canonical-seed-*"):
         if stage.is_dir() and not stage.is_symlink():
-            evicted = slot / "evicted"
-            evicted.mkdir(exist_ok=True)
-            stage.rename(evicted / stage.name)
+            evict(stage, slot / "evicted")
 
 
 def publish(slot, sources, lane, previous, *, group=None):
@@ -360,7 +358,10 @@ def seed(slot, sources, lane, *, group=None, replace=False, copy=None):
                 previous = receipt.get("sources", {})
                 # Never import a target without the complete source membership
                 # it compiled against. Cargo may miss a newly added module.
-                matching = lane in receipt.get("lanes", ()) or group in receipt.get("groups", ())
+                # An overlapping profile may supply a cold target's dependencies.
+                # Replacing a populated target requires the donor's full command.
+                matching = lane in receipt.get("lanes", ()) or (
+                    not populated and group in receipt.get("groups", ()))
                 if (receipt.get("layout") != LAYOUT or receipt.get("settings") != settings
                         or not matching or not compatible(sources, previous)
                         or not 0 < receipt.get("finished_ns", 0) < time.time_ns()

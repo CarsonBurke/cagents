@@ -106,6 +106,12 @@ class CanonicalPaths(unittest.TestCase):
             self.assertTrue(canonical.publish_snapshot(donor, receipt, floor=0, copy=clone))
             product.write_text("next build")
             self.assertIsNone(canonical.seed(receiver, current, "package", group="linked", copy=clone))
+            local = receiver / canonical.TARGET / "local.rmeta"
+            local.write_text("receiver's warm output")
+            self.assertIsNone(canonical.seed(receiver, current, "package", group="metadata",
+                                             replace=True, copy=clone))
+            self.assertEqual(local.read_text(), "receiver's warm output")
+            local.unlink()
             self.assertEqual(canonical.seed(receiver, current, "package", group="metadata", copy=clone),
                              canonical.SNAPSHOT)
         self.assertEqual((receiver / canonical.TARGET / product.name).read_text(), "built metadata")
