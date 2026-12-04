@@ -604,7 +604,7 @@ struct HeldProjectDiscovery {
 struct DirectoryRead {
     path_edited: bool,
     pathspec_edited: bool,
-    queued_browse: Option<String>,
+    queued_browse: Option<PathBuf>,
 }
 
 struct WorktreeSource {
@@ -1585,7 +1585,7 @@ impl Cagents {
                 });
             }
             Action::ConfigSaved(result) => {
-                self.device_ui.busy = false;
+                self.device_ui.busy = self.device_ui.pending.is_some();
                 match result {
                     Ok(()) => {
                         match crate::device::list() {
@@ -1617,7 +1617,7 @@ impl Cagents {
                 replace,
                 source_token,
             } => {
-                self.device_ui.busy = false;
+                self.device_ui.busy = self.device_ui.pending.is_some();
                 self.device_ui.switching = None;
                 if result.is_ok() {
                     self.device_window_opened(&device);
@@ -1759,7 +1759,8 @@ impl Cagents {
                 self.device_ui.panel = Panel::Files;
                 self.device_ui.file = None;
                 self.device_ui.entries.clear();
-                // Start at home, not inside whatever was browsed or opened last.
+                // Start at home with no previously loaded folder.
+                self.device_ui.directory.clear();
                 self.device_ui.path.clear();
                 self.device_ui.entering = None;
                 let task = self.update_device(Action::Open);
@@ -1886,19 +1887,19 @@ impl Cagents {
                 return Task::none();
             }
             Action::Browse => {
-                let path = self.device_ui.path.clone();
-                if self.device_ui.choosing && path.is_empty() {
+                if !self.device_ui.can_browse() {
                     return Task::none();
                 }
+                let path = PathBuf::from(&self.device_ui.path);
                 if let Some(read) = &mut self.device_ui.directory_read {
                     // Remember the submitted folder and leave the field editable while it waits.
                     let already_loading = matches!(&self.device_ui.pending,
-                        Some(Operation::List { path: loading }) if loading.as_os_str() == path.as_str());
+                        Some(Operation::List { path: loading }) if loading == &path);
                     read.path_edited = false;
                     read.queued_browse = (!already_loading).then_some(path);
                     return Task::none();
                 }
-                Some(Operation::List { path: path.into() })
+                Some(Operation::List { path })
             }
             Action::Visit(path) => Some(Operation::List { path }),
             Action::Read(path) => {
@@ -2012,7 +2013,7 @@ impl Cagents {
                     // A file link belongs to the directory read this browse supersedes.
                     self.device_ui.linked_file = None;
                     self.device_ui.linked_fragment = None;
-                    let task = self.start_device_list(path.into(), read);
+                    let task = self.start_device_operation(Operation::List { path }, read);
                     if let (Some(Operation::Discover { .. }), Err(error)) = (pending, result) {
                         self.device_ui.notice = Some(error);
                     }
@@ -2212,9 +2213,12 @@ impl Cagents {
                             self.device_ui.notice = None;
                             return loaded;
                         }
-                        let browse_path = queued_browse
-                            .map_or_else(|| self.device_ui.directory.clone(), PathBuf::from);
-                        return Task::batch([loaded, self.start_device_list(browse_path, read)]);
+                        let path =
+                            queued_browse.unwrap_or_else(|| self.device_ui.directory.clone());
+                        return Task::batch([
+                            loaded,
+                            self.start_device_operation(Operation::List { path }, read),
+                        ]);
                     }
                     Ok(_) => self.device_ui.notice = Some("Unexpected device response".into()),
                 }
@@ -2249,22 +2253,17 @@ impl Cagents {
         if self.device_ui.busy {
             return Task::none();
         }
-        match operation {
-            Operation::List { path } => self.start_device_list(path, DirectoryRead::default()),
-            Operation::Discover { .. } if !self.device_ui.choosing => {
-                self.device_ui.directory_read = Some(DirectoryRead::default());
-                self.start_device_operation(operation)
-            }
-            operation => self.start_device_operation(operation),
-        }
+        self.start_device_operation(operation, DirectoryRead::default())
     }
 
-    fn start_device_list(&mut self, path: PathBuf, read: DirectoryRead) -> Task<Message> {
-        self.device_ui.directory_read = Some(read);
-        self.start_device_operation(Operation::List { path })
-    }
-
-    fn start_device_operation(&mut self, operation: Operation) -> Task<Message> {
+    fn start_device_operation(
+        &mut self,
+        operation: Operation,
+        read: DirectoryRead,
+    ) -> Task<Message> {
+        self.device_ui.directory_read = (matches!(operation, Operation::List { .. })
+            || (!self.device_ui.choosing && matches!(operation, Operation::Discover { .. })))
+        .then_some(read);
         if let Operation::Git { operation, .. } = &operation {
             if matches!(operation, GitOperation::Commit { .. }) {
                 self.device_ui.commit_message_edited = false;
@@ -2317,6 +2316,7 @@ impl Cagents {
         self.device_ui.notice = None;
         self.device_ui.linked_file = None;
         self.device_ui.linked_fragment = None;
+        self.device_ui.directory_read = None;
         self.device_ui.generation = self.device_ui.generation.wrapping_add(1);
         let generation = self.device_ui.generation;
         self.device_ui.pending = Some(Operation::ReadImage {
@@ -2724,8 +2724,8 @@ impl Cagents {
         if let Some(notice) = &state.notice {
             rows.push(design::caption(notice).into());
         }
-        if let Some(path) = state.queued_browse() {
-            rows.push(design::caption(format!("Waiting to go to {path}…")).into());
+        if let Some(caption) = state.queued_browse_caption() {
+            rows.push(design::caption(caption).into());
         } else if state.busy {
             rows.push(design::caption("Connecting…").into());
         }
@@ -3100,10 +3100,7 @@ impl Cagents {
                     .width(Length::Fill)
                     .into(),
                 crate::ui_controls::icon_button(Icon::Refresh, "Go to folder")
-                    .on_press_maybe(
-                        (browse && !state.path.is_empty())
-                            .then_some(Message::Device(Action::Browse)),
-                    )
+                    .on_press_maybe(browse.then_some(Message::Device(Action::Browse)))
                     .into(),
             ])
             .align_y(Alignment::Center)
@@ -3152,8 +3149,8 @@ impl Cagents {
         if let Some(notice) = &state.notice {
             rows.push(design::caption(notice).into());
         }
-        if let Some(path) = state.queued_browse() {
-            rows.push(design::caption(format!("Waiting to go to {path}…")).into());
+        if let Some(caption) = state.queued_browse_caption() {
+            rows.push(design::caption(caption).into());
         } else if state.busy {
             rows.push(design::caption("Loading…").into());
         }
@@ -3283,11 +3280,16 @@ impl State {
     }
 
     fn can_browse(&self) -> bool {
-        !self.busy || self.directory_read.is_some()
+        !self.path.is_empty() && (!self.busy || self.directory_read.is_some())
     }
 
-    fn queued_browse(&self) -> Option<&str> {
-        self.directory_read.as_ref()?.queued_browse.as_deref()
+    fn queued_browse_caption(&self) -> Option<String> {
+        let path = self.directory_read.as_ref()?.queued_browse.as_deref()?;
+        let folder = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        Some(format!("Waiting to go to {folder}…"))
     }
     /// A read can be abandoned; a write or Git change must be seen through.
     pub(super) fn can_close(&self) -> bool {
@@ -5437,7 +5439,7 @@ mod tests {
         assert!(!app.device_ui.can_browse());
         drop(app.update_device(Action::Browse));
         assert_eq!(app.device_ui.generation, generation);
-        assert!(app.device_ui.queued_browse().is_none());
+        assert!(app.device_ui.queued_browse_caption().is_none());
         assert!(app.device_ui.file.is_none());
         drop(app.update_device(Action::Loaded {
             generation: generation.wrapping_add(1),
@@ -5650,6 +5652,75 @@ mod tests {
     }
 
     #[test]
+    fn a_late_window_reply_cannot_let_browse_swallow_a_commit_result() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.directory = "/remote/project".into();
+        drop(app.update_device(Action::OpenIn {
+            path: Some("/remote/project".into()),
+            panel: Panel::Changes,
+        }));
+        let listing = app.device_ui.generation;
+        // Replay the reply independently of the window-open admission guard.
+        drop(app.update_device(Action::DeviceOpened {
+            device: "other-device".into(),
+            result: Ok(None),
+            replace: false,
+            source_token: None,
+        }));
+        drop(app.update_device(Action::CommitMessage("Fix startup".into())));
+        let commit = Action::Git(GitOperation::Commit {
+            message: "Fix startup".into(),
+        });
+        drop(app.update_device(commit.clone()));
+        drop(app.update_device(Action::Path("/remote/queued".into())));
+        drop(app.update_device(Action::Browse));
+        drop(app.update_device(Action::Loaded {
+            generation: listing,
+            result: Ok(Reply::Directory {
+                path: "/remote/project".into(),
+                entries: Vec::new(),
+            }),
+        }));
+        assert!(
+            matches!(&app.device_ui.pending, Some(Operation::List { path })
+            if path == Path::new("/remote/queued"))
+        );
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/queued".into(),
+                entries: Vec::new(),
+            }),
+        }));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Text("Git status".into())),
+        }));
+
+        drop(app.update_device(commit));
+        let committing = app.device_ui.generation;
+        drop(app.update_device(Action::Path("/remote/later".into())));
+        drop(app.update_device(Action::Browse));
+        drop(app.update_device(Action::Loaded {
+            generation: committing,
+            result: Ok(Reply::Text("Committed".into())),
+        }));
+        assert_eq!(app.device_ui.output, "Committed");
+        assert!(app.device_ui.commit_message.is_empty());
+        assert!(!app.device_ui.busy);
+        assert!(app.device_ui.pending.is_none());
+    }
+
+    #[test]
+    fn a_device_configuration_reply_does_not_unlock_a_pending_operation() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::OpenAt("/remote/project".into())));
+        drop(app.update_device(Action::ConfigSaved(Err("Save failed".into()))));
+        assert!(app.device_ui.busy);
+        assert_eq!(app.device_ui.notice.as_deref(), Some("Save failed"));
+    }
+
+    #[test]
     fn reopening_the_chooser_clears_old_folders_during_home_and_queued_reads() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         drop(app.update_device(Action::ChooseProject));
@@ -5685,15 +5756,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_home_read_leaves_no_parent_in_a_reopened_chooser() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.directory = "/remote/old/folder".into();
+        drop(app.update_device(Action::ChooseProject));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Err("Home unavailable".into()),
+        }));
+        assert!(app.device_ui.directory.parent().is_none());
+        assert_eq!(app.device_ui.notice.as_deref(), Some("Home unavailable"));
+    }
+
+    #[test]
     fn submitting_the_folder_already_loading_drops_the_queued_browse() {
         let mut app = super::super::tests::context_inspector_test_app(false);
-        drop(app.update_device(Action::ChooseProject));
+        drop(app.update_device(Action::OpenAt("/remote/loading".into())));
         let generation = app.device_ui.generation;
-        let loading = app.device_ui.path.clone();
         drop(app.update_device(Action::Path("/remote/queued".into())));
         drop(app.update_device(Action::Browse));
-        assert_eq!(app.device_ui.queued_browse(), Some("/remote/queued"));
-        drop(app.update_device(Action::Path(loading)));
+        assert_eq!(
+            app.device_ui.queued_browse_caption().as_deref(),
+            Some("Waiting to go to queued…")
+        );
+        drop(app.update_device(Action::Path("/remote/loading/".into())));
         drop(app.update_device(Action::Browse));
         drop(app.update_device(Action::Loaded {
             generation,
@@ -5705,6 +5791,24 @@ mod tests {
         assert_eq!(app.device_ui.generation, generation);
         assert_eq!(app.device_ui.path, "/remote/loading");
         assert!(!app.device_ui.busy);
+    }
+
+    #[test]
+    fn an_empty_files_path_does_not_replace_a_queued_browse_or_start_a_read() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::Open));
+        drop(app.update_device(Action::Path("/remote/projects".into())));
+        drop(app.update_device(Action::Browse));
+        drop(app.update_device(Action::Path(String::new())));
+        drop(app.update_device(Action::Browse));
+        assert_eq!(
+            app.device_ui.queued_browse_caption().as_deref(),
+            Some("Waiting to go to projects…")
+        );
+
+        drop(app.update_device(Action::Close));
+        drop(app.update_device(Action::Browse));
+        assert!(app.device_ui.pending.is_none());
     }
 
     #[test]
