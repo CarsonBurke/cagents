@@ -223,6 +223,10 @@ file is removed first, so pressing it resumes normally.
 With `fixture-stop-without-record`, the fixture acknowledges Stop and ends the
 turn with a success result. Its saved transcript contains no stop record.
 
+With `fixture-stop-without-reply`, Stop yields an abort result and the provider
+stays connected. The turn ends with a diagnostic after the acknowledgement
+deadline. Add `fixture-session-idle` to send an idle frame after the result.
+
 Claude Code 2.1.325 can fold a message steered into a turn (priority `next`)
 into that turn as it is stopped, without saying the message started; only its
 answer to the Stop, which no longer lists the message as queued, says so. To

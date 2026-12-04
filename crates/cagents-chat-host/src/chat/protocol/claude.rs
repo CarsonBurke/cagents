@@ -57,6 +57,7 @@ const MAX_IMAGE: u64 = ATTACHMENTS.max_image_bytes;
 const MAX_DOCUMENT: u64 = ATTACHMENTS.max_file_bytes.unwrap();
 const MAX_PAYLOAD: usize = 30 * 1024 * 1024;
 const HISTORY_PAGE: u64 = 4 * 1024 * 1024;
+const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How much of each recorded background task's summary a restored history
@@ -925,6 +926,7 @@ struct ManualCompaction {
 }
 
 struct DeferredAttention {
+    deadline: Instant,
     key: Option<String>,
     outcome: crate::notifications::Kind,
     execution: Option<crate::model::RunId>,
@@ -1244,6 +1246,7 @@ struct Claude {
     confirmed_start_generation: Option<u64>,
     root_message_starts: VecDeque<[u8; 32]>,
     deferred_attention: HashMap<u64, DeferredAttention>,
+    expired_stop_replies: VecDeque<String>,
     saved_root: Option<PathBuf>,
     turn_carriers: stop_markers::Carriers,
     execution: Option<crate::model::RunId>,
@@ -2237,7 +2240,15 @@ impl Claude {
             }
             crate::notifications::Kind::Cancelled
         } else {
-            if latest && let Some(message) = ended.abort_diagnostic {
+            if let Some(message) = ended.abort_diagnostic
+                && (latest || ended.execution.is_some())
+            {
+                if let Some(run) = ended.execution {
+                    step.events.push(Event::Execution {
+                        run,
+                        event: crate::agent_execution::ProviderEvent::Scope,
+                    });
+                }
                 step.events.push(Event::Error {
                     message,
                     fatal: false,
@@ -5216,6 +5227,41 @@ impl Adapter for Claude {
     fn outcome_pending(&self) -> bool {
         !self.deferred_attention.is_empty()
     }
+    fn outcome_deadline(&self) -> Option<Instant> {
+        self.deferred_attention
+            .values()
+            .map(|ended| ended.deadline)
+            .min()
+    }
+    fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
+        let (&generation, _) = self
+            .deferred_attention
+            .iter()
+            .filter(|(_, ended)| ended.deadline <= now)
+            .min_by_key(|(_, ended)| ended.deadline)?;
+        let mut ended = self.deferred_attention.remove(&generation)?;
+        self.controls.retain(|id, request| {
+            if interrupt_generation(request) != Some(generation) {
+                return true;
+            }
+            self.expired_stop_replies.push_back(id.clone());
+            if self.expired_stop_replies.len() > MAX_PENDING {
+                self.expired_stop_replies.pop_front();
+            }
+            false
+        });
+        // A named abort can arrive in a success envelope. The turn ended
+        // early, but only the matching reply can attribute that to Stop.
+        ended.outcome = crate::notifications::Kind::Failed;
+        let reason = "Claude ended the turn before confirming Stop";
+        ended.abort_diagnostic = Some(match ended.abort_diagnostic.take() {
+            Some(detail) => format!("{reason}. {detail}"),
+            None => reason.into(),
+        });
+        let mut step = Step::default();
+        self.finish_deferred(generation, ended, false, &mut step);
+        Some(step)
+    }
 
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
         if !self.async_input {
@@ -6152,6 +6198,15 @@ impl Claude {
             "control_response" => {
                 let response = &frame["response"];
                 let id = required(response, "request_id")?;
+                // This reply belongs to a settled turn. Its queue snapshot
+                // cannot speak for messages held for a newer turn.
+                if self
+                    .expired_stop_replies
+                    .iter()
+                    .any(|expired| expired == id)
+                {
+                    return Ok(step);
+                }
                 if let Some(stop) = self.courier_gap_stops.iter().find(|stop| {
                     stop.request_id == id
                         && (stop.generation != self.attention_generation
@@ -6745,6 +6800,7 @@ impl Claude {
                         self.deferred_attention.insert(
                             self.attention_generation,
                             DeferredAttention {
+                                deadline: Instant::now() + STOP_REPLY_GRACE,
                                 key,
                                 outcome,
                                 execution,

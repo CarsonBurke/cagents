@@ -11293,6 +11293,109 @@ fn correlated_run_keeps_its_identity_when_interrupt_ack_follows_the_next_prompt(
 }
 
 #[test]
+fn an_expired_stop_reply_cannot_settle_the_next_run() {
+    use crate::{agent_execution::ProviderEvent, model::RunId, notifications::Kind};
+
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
+    let prompt = |text: &str| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    };
+    let first = RunId::new();
+    adapter.command_for_run(first, prompt("First")).unwrap();
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    let retry = adapter.command(Command::Interrupt).unwrap();
+    adapter
+        .receive(
+            json!({"type":"result","uuid":"first-result","subtype":"success",
+            "terminal_reason":"aborted_streaming","is_error":false}),
+        )
+        .unwrap();
+    let deadline = adapter.outcome_deadline().unwrap();
+    assert!(
+        adapter
+            .expire_outcome(deadline - Duration::from_millis(1))
+            .is_none()
+    );
+
+    let second = RunId::new();
+    adapter.command_for_run(second, prompt("Second")).unwrap();
+    let second_stop = adapter.command(Command::Interrupt).unwrap();
+    adapter.receive(json!({"type":"keep_alive"})).unwrap();
+    assert_eq!(adapter.outcome_deadline(), Some(deadline));
+
+    let expired = adapter.expire_outcome(deadline).unwrap();
+    assert!(expired.suppress_current_notification);
+    assert!(expired.events.iter().any(|event| matches!(event,
+        Event::TurnFinished { key, outcome: Kind::Failed } if key.as_deref() == Some("claude:first-result"))));
+    assert!(expired.events.iter().any(|event| matches!(event,
+        Event::Execution { run, event: ProviderEvent::Finished { outcome: Kind::Failed } } if *run == first)));
+    assert!(!adapter.outcome_pending());
+    assert!(adapter.expire_outcome(deadline).is_none());
+    assert_eq!(adapter.controls.len(), 1);
+
+    for old in [stop, retry] {
+        let id = old.writes[0]["request_id"].as_str().unwrap();
+        let late = adapter
+            .receive(reply(id, json!({"still_queued":[]})))
+            .unwrap();
+        assert!(late.events.is_empty());
+        assert_eq!(adapter.interruption, Some(false));
+    }
+    let id = second_stop.writes[0]["request_id"].as_str().unwrap();
+    adapter.receive(reply(id, json!({}))).unwrap();
+    let finished = adapter.receive(stopped_result()).unwrap();
+    assert!(finished.events.iter().any(|event| matches!(event,
+        Event::Execution { run, event: ProviderEvent::Finished { outcome: Kind::Cancelled } } if *run == second)));
+}
+
+#[test]
+fn an_expired_stop_reply_cannot_release_a_later_courier_message() {
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    adapter.receive(stopped_result()).unwrap();
+    adapter
+        .expire_outcome(adapter.outcome_deadline().unwrap())
+        .unwrap();
+
+    adapter
+        .send_prompt("Next turn".into(), Vec::new(), PromptMode::Send)
+        .unwrap();
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    let courier = adapter
+        .courier_steer(Command::Prompt {
+            text: "A message for the next turn".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Steer,
+        })
+        .unwrap();
+    let id = &courier.writes[0]["uuid"];
+    adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
+        .unwrap();
+    adapter
+        .receive(json!({"type":"result","uuid":"next","subtype":"success","is_error":false}))
+        .unwrap();
+    assert!(adapter.busy_only_for_courier());
+
+    let old = stop.writes[0]["request_id"].as_str().unwrap();
+    adapter
+        .receive(reply(old, json!({"still_queued":[]})))
+        .unwrap();
+    assert!(adapter.busy_only_for_courier());
+    assert_eq!(adapter.take_courier_steer(), None);
+}
+
+#[test]
 fn notification_questions_use_real_claude_prompts_across_pending_requests() {
     let question = |id: &str, text: &str| {
         json!({
