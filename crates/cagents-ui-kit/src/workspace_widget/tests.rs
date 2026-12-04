@@ -1844,6 +1844,23 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
         );
         assert!(is_global_shortcut_press(&press, &shortcuts, focused));
     }
+
+    let workspace_symbol = KeyboardShortcuts {
+        chat_model: vec!["Ctrl+Shift+1".into()],
+        rename_pane: vec!["Ctrl+Shift+!".into()],
+        ..linux_shortcuts()
+    };
+    for (focused, action) in [
+        (FocusedPane::Other, GlobalShortcut::RenamePane),
+        (FocusedPane::Chat, GlobalShortcut::ChatModel),
+    ] {
+        assert_eq!(
+            global_shortcut(&press, &workspace_symbol, focused),
+            Some(action)
+        );
+        assert!(is_global_shortcut_press(&press, &workspace_symbol, focused));
+    }
+
     shortcuts.rename_pane.clear();
     assert_eq!(
         global_shortcut(&press, &shortcuts, FocusedPane::Chat),
