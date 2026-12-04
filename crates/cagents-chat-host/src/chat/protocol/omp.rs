@@ -20,6 +20,7 @@ const MAX_IMAGE: u64 =
 /// The same bound the Codex adapter puts on the items it keeps live, so the two
 /// adapters retain a comparable amount of a session's tool history.
 const MAX_CALLS: usize = 128;
+const MAX_INTERACTIVE_PROMPTS: usize = 128;
 const MAX_CHILDREN: usize = 32;
 const MAX_ROSTER_FINISHED: usize = 256;
 const MAX_DETACHED_FAILURES: usize = 16;
@@ -177,6 +178,7 @@ struct Omp {
     call_order: VecDeque<String>,
     usage: chat::Usage,
     direct_prompt: Option<DirectPrompt>,
+    interactive_prompts: VecDeque<InteractivePrompt>,
     execution: Option<Execution>,
     extension_commands: HashSet<String>,
     /// Legacy idle does not prove the handler stopped. An unscoped late turn
@@ -211,6 +213,11 @@ struct DirectPrompt {
     id: String,
     session: Option<String>,
     start: DirectStart,
+}
+
+struct InteractivePrompt {
+    id: String,
+    acknowledged: bool,
 }
 
 enum DirectStart {
@@ -631,6 +638,82 @@ impl Omp {
     fn release_direct_prompt(&mut self) {
         self.direct_prompt = None;
         self.activity.set_reserved(false);
+    }
+
+    fn track_interactive_prompt(&mut self, request: &Value) {
+        // Old peers need not send a terminal prompt_result after an ACK.
+        if self.interactive_prompts.len() == MAX_INTERACTIVE_PROMPTS {
+            self.interactive_prompts.pop_front();
+        }
+        self.interactive_prompts.push_back(InteractivePrompt {
+            id: text(request, "id").into(),
+            acknowledged: false,
+        });
+    }
+
+    fn take_interactive_prompt(&mut self, request: &str) -> Option<InteractivePrompt> {
+        let index = self
+            .interactive_prompts
+            .iter()
+            .position(|prompt| prompt.id == request)?;
+        self.interactive_prompts.remove(index)
+    }
+
+    fn report_prompt_failure(&mut self, request: &str, reason: &str, step: &mut Step) {
+        let direct = self.observe_direct_prompt(DirectEvidence::Resolved(request));
+        let interactive = self.take_interactive_prompt(request);
+        let execution = self.execution.as_ref().filter(|run| run.request == request);
+        if !direct && interactive.is_none() && execution.is_none() {
+            return;
+        }
+
+        // Judge the activity after releasing the refused prompt's local reservation.
+        let busy = self.activity.is_busy();
+        if busy && execution.is_none() {
+            step.suppress_current_notification = true;
+            let refused = interactive.is_some_and(|prompt| !prompt.acknowledged);
+            step.events
+                .push(Event::Item(prompt_failure_notice(reason, refused)));
+            return;
+        }
+        step.events.push(Event::Error {
+            message: reason.into(),
+            fatal: false,
+        });
+        if let Some(execution) = execution {
+            // A newer local submission can own admission before its first
+            // agent_start marks this execution's capture as stale.
+            step.suppress_current_notification = self.direct_prompt.is_some();
+            if !execution.capturing() && !execution.settled() {
+                step.execution_without_usage = Some(execution.run);
+                step.suppress_current_notification |= busy;
+            }
+            if has_diagnostic(reason) {
+                RunActivity::Scope.publish(execution.run, &mut step.events);
+            }
+            // An extension command's capture stays provisional until its
+            // receipt confirms the turn; a refusal confirms nothing.
+            if execution.extension_receipt_pending {
+                self.finish_uncaptured_execution(
+                    request,
+                    crate::notifications::Kind::Failed,
+                    Some(reason),
+                    step,
+                );
+            } else {
+                self.finish_execution(
+                    request,
+                    crate::notifications::Kind::Failed,
+                    Some(reason),
+                    step,
+                );
+            }
+        }
+        if direct && !busy && step.suppress_current_notification {
+            step.released_reservation = Some("Ready".into());
+        } else if !busy {
+            step.events.push(self.activity_status());
+        }
     }
 
     fn retire_parent_turn(&mut self) -> bool {
@@ -1644,6 +1727,7 @@ impl Adapter for Omp {
                     self.extension_commands.contains(name)
                 });
         let key = format!("omp-request:{request}");
+        self.take_interactive_prompt(&request);
         self.turn_error = TurnError::default();
         self.execution = Some(Execution {
             run,
@@ -1739,6 +1823,7 @@ impl Adapter for Omp {
                     });
                     self.activity.set_reserved(true);
                     step.events.push(self.activity_status());
+                    self.track_interactive_prompt(&request);
                 }
                 step.writes.push(request);
             }
@@ -1800,7 +1885,12 @@ impl Adapter for Omp {
             Command::SideQuestion(_) => return Err(crate::chat::SideQuestion::unavailable(crate::agent::Provider::Omp)),
             Command::DismissPermissionDenial { tool_use_id } => step.events.push(Event::PermissionDenialDismissed { tool_use_id }),
             Command::RefreshPermissions | Command::UpdatePermissionSettings { .. } => return Err("Permission rule settings are available for Claude sessions".into()),
-            Command::Slash{command} => {let mut request=self.request("prompt");request["message"]=command.into();step.writes.push(request);}
+            Command::Slash{command} => {
+                let mut request = self.request("prompt");
+                request["message"] = command.into();
+                self.track_interactive_prompt(&request);
+                step.writes.push(request);
+            }
         }
         Ok(step)
     }
@@ -1919,6 +2009,28 @@ impl Adapter for Omp {
                     self.legacy_continuation = Some(LegacyContinuation::Paused);
                 }
                 let success = frame["success"].as_bool();
+                if command == "prompt" {
+                    let request = text(&frame, "id");
+                    match success {
+                        Some(true) if frame["data"]["agentInvoked"] == false => {
+                            self.take_interactive_prompt(request);
+                        }
+                        Some(true) => {
+                            if let Some(prompt) = self
+                                .interactive_prompts
+                                .iter_mut()
+                                .find(|prompt| prompt.id == request)
+                            {
+                                prompt.acknowledged = true;
+                            }
+                        }
+                        Some(false) => {
+                            self.report_prompt_failure(request, text(&frame, "error"), &mut step);
+                            return Ok(step);
+                        }
+                        None => return Ok(step),
+                    }
+                }
                 if success != Some(true) {
                     let error = text(&frame, "error");
                     if tracked_compaction {
@@ -1946,41 +2058,6 @@ impl Adapter for Omp {
                         message: error.into(),
                         fatal,
                     });
-                    if command == "prompt" && success == Some(false) {
-                        // Only the exact refused prompt's error belongs to its
-                        // run. A refusal can arrive before any stream scope.
-                        let request = text(&frame, "id");
-                        self.observe_direct_prompt(DirectEvidence::Resolved(request));
-                        let mut provisional = false;
-                        if let Some(execution) = self
-                            .execution
-                            .as_ref()
-                            .filter(|execution| execution.request == request)
-                        {
-                            provisional = execution.extension_receipt_pending;
-                            if has_diagnostic(error) {
-                                RunActivity::Scope.publish(execution.run, &mut step.events);
-                            }
-                        }
-                        if !self.activity.is_busy() {
-                            step.events.push(self.activity_status());
-                        }
-                        if provisional {
-                            self.finish_uncaptured_execution(
-                                request,
-                                crate::notifications::Kind::Failed,
-                                Some(error),
-                                &mut step,
-                            );
-                        } else {
-                            self.finish_execution(
-                                request,
-                                crate::notifications::Kind::Failed,
-                                Some(error),
-                                &mut step,
-                            );
-                        }
-                    }
                     return Ok(step);
                 }
                 let data = &frame["data"];
@@ -2039,6 +2116,7 @@ impl Adapter for Omp {
                             self.previous_session_sequence = self.sequence;
                             requested_at = self.activity.switch_conversation(request.activity);
                             self.direct_prompt = None;
+                            self.interactive_prompts.clear();
                             self.legacy_continuation = None;
                             self.ready = false;
                             self.history_request = None;
@@ -2615,8 +2693,25 @@ impl Adapter for Omp {
                 {
                     execution_scope = None;
                 }
-                if valid_result && self.observe_direct_prompt(DirectEvidence::Resolved(request)) {
-                    step.events.push(self.activity_status());
+                if valid_result {
+                    if !invoked
+                        && frame["status"] == "error"
+                        && self
+                            .interactive_prompts
+                            .iter()
+                            .any(|prompt| prompt.id == request)
+                    {
+                        self.report_prompt_failure(
+                            request,
+                            text(&frame["error"], "message"),
+                            &mut step,
+                        );
+                    } else {
+                        self.take_interactive_prompt(request);
+                        if self.observe_direct_prompt(DirectEvidence::Resolved(request)) {
+                            step.events.push(self.activity_status());
+                        }
+                    }
                 }
                 if let Some(execution) = self.execution.as_mut().filter(|execution| {
                     frame["id"].as_str() == Some(execution.request.as_str())
@@ -2720,6 +2815,40 @@ fn has_diagnostic(reason: &str) -> bool {
     !reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)]
         .trim()
         .is_empty()
+}
+
+fn prompt_failure_notice(reason: &str, refused: bool) -> Item {
+    const REASON_PREVIEW_BYTES: usize = 160;
+    let heading = if refused {
+        "Your prompt was not sent."
+    } else {
+        "Oh My Pi reported a prompt failure."
+    };
+    let reason = reason.trim();
+    let (first, rest) = reason
+        .split_once(['\r', '\n'])
+        .map_or((reason, ""), |(first, rest)| (first, rest.trim_start()));
+    let (summary, body) = if first.len() > REASON_PREVIEW_BYTES {
+        let preview = &first[..first.floor_char_boundary(REASON_PREVIEW_BYTES)];
+        (format!("{heading} {preview}…"), reason)
+    } else if first.is_empty() {
+        (heading.into(), rest)
+    } else {
+        (format!("{heading} {first}"), rest)
+    };
+    Item {
+        id: format!("omp-prompt-refusal:{}", uuid::Uuid::new_v4()),
+        role: Role::System,
+        content: ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary,
+            body: body.into(),
+        },
+        started_at: None,
+        at: None,
+    }
 }
 
 fn prompt_failure_reason<'a>(
@@ -6449,6 +6578,14 @@ mod tests {
         prompt: Step,
         decoded: impl IntoIterator<Item = Step>,
     ) -> ManagedReplay {
+        replay_prompt_steps(Command::Refresh, prompt, decoded)
+    }
+
+    fn replay_prompt_steps(
+        send_prompt: Command,
+        prompt: Step,
+        decoded: impl IntoIterator<Item = Step>,
+    ) -> ManagedReplay {
         use crate::{
             agent_execution::Update as RunUpdate,
             chat::runtime::{Handle, Update, preflight},
@@ -6466,7 +6603,9 @@ mod tests {
 
             fn command(&mut self, command: Command) -> Result<Step, String> {
                 match command {
-                    Command::Refresh => self.0.pop_front().ok_or("fixture steps exhausted".into()),
+                    Command::Refresh | Command::Prompt { .. } => {
+                        self.0.pop_front().ok_or("fixture steps exhausted".into())
+                    }
                     Command::Interrupt if self.0.is_empty() => Ok(Step {
                         events: vec![Event::Status {
                             busy: false,
@@ -6525,7 +6664,8 @@ mod tests {
         )
         .unwrap();
         handle.check_update_readiness().unwrap();
-        for _ in 0..count {
+        handle.command(send_prompt).unwrap();
+        for _ in 1..count {
             handle.command(Command::Refresh).unwrap();
         }
         let snapshot = handle.snapshot(None).unwrap();
@@ -7447,6 +7587,190 @@ mod tests {
         assert!(replay.snapshot.busy && replay.snapshot.parent_turn_active);
         assert_eq!(replay.snapshot.error, None);
         assert!(replay.notices.is_empty());
+    }
+
+    #[test]
+    fn a_managed_prompt_refusal_cannot_claim_the_independent_turns_error_or_usage() {
+        let (mut adapter, run, prompt) = managed_test_prompt();
+        let request = &prompt.writes[0]["id"];
+        let refusal = json!({"type":"response","command":"prompt","id":request,"success":false,
+            "error":"The request was refused."});
+        let frames = [
+            json!({"type":"agent_start"}),
+            json!({"type":"response","command":"get_session_stats","success":true,
+                "data":{"tokens":{"input":97,"output":61}}}),
+            json!({"type":"response","command":"get_available_models","success":false,
+                "error":"Could not load available models."}),
+            refusal.clone(),
+            refusal,
+        ];
+        let replay = replay_managed_frames(&mut adapter, prompt, frames);
+        let [(finished, State::Failed, result)] = replay.runs.as_slice() else {
+            panic!("expected one failed run, got {:?}", replay.runs);
+        };
+        assert_eq!(*finished, run);
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some("The request was refused.")
+        );
+        assert_eq!(result.usage, chat::Usage::default());
+        assert_eq!(replay.snapshot.usage.output_tokens, 61);
+        assert_eq!(
+            replay.snapshot.error.as_deref(),
+            Some("Could not load available models.")
+        );
+        assert!(replay.snapshot.busy && replay.snapshot.parent_turn_active);
+        assert!(replay.notices.is_empty());
+    }
+
+    #[test]
+    fn an_old_managed_failure_cannot_replace_a_new_submission_waiting_for_admission() {
+        let (mut adapter, run, prompt) = managed_test_prompt();
+        let request = &prompt.writes[0]["id"];
+        let mut steps = vec![
+            adapter
+                .receive(json!({"type":"response","command":"prompt","id":request,"success":true}))
+                .unwrap(),
+            adapter.receive(json!({"type":"agent_start"})).unwrap(),
+            adapter
+                .receive(json!({"type":"agent_end","isTerminal":true}))
+                .unwrap(),
+            adapter
+                .command(Command::Prompt {
+                    text: "Send the follow-up".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                })
+                .unwrap(),
+        ];
+        steps.push(
+            adapter
+                .receive(json!({"type":"response","command":"prompt","id":request,
+            "success":false,"error":"The earlier prompt failed."}))
+                .unwrap(),
+        );
+        let replay = replay_managed_steps(prompt, steps);
+        let [(finished, State::Failed, result)] = replay.runs.as_slice() else {
+            panic!("expected one failed run, got {:?}", replay.runs);
+        };
+        assert_eq!(*finished, run);
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some("The earlier prompt failed.")
+        );
+        assert!(replay.snapshot.busy);
+        assert_eq!(replay.snapshot.error, None);
+    }
+
+    #[test]
+    fn a_composer_prompt_refusal_is_visible_once_and_keeps_the_extension_turn_working() {
+        let long_reason = "雪".repeat(22_000);
+        for (reason, heading, body) in [
+            (
+                "Another turn is already running.\r\nWait for it to finish.",
+                "Your prompt was not sent. Another turn is already running.".to_owned(),
+                "Wait for it to finish.",
+            ),
+            (
+                long_reason.as_str(),
+                format!("Your prompt was not sent. {}…", "雪".repeat(53)),
+                long_reason.as_str(),
+            ),
+        ] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                ..Omp::default()
+            };
+            let send = Command::Prompt {
+                text: "Review this attachment".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
+            };
+            let prompt = adapter.command(send.clone()).unwrap();
+            let request = &prompt.writes[0]["id"];
+            let refusal = json!({"type":"response","command":"prompt","id":request,"success":false,
+                "error":reason});
+            let frames = [
+                json!({"type":"agent_start"}),
+                json!({"type":"response","command":"get_available_models","success":false,
+                    "error":"Could not load available models."}),
+                json!({"type":"response","command":"prompt","id":request,"error":"Unconfirmed"}),
+                refusal.clone(),
+                json!({"type":"response","command":"prompt","id":request,"success":true}),
+                json!({"type":"prompt_result","id":request,"status":"error","agentInvoked":false,
+                    "error":{"message":reason}}),
+                refusal,
+            ];
+            let replay = replay_prompt_steps(
+                send,
+                prompt,
+                frames.map(|frame| adapter.receive(frame).unwrap()),
+            );
+            assert!(replay.runs.is_empty());
+            assert!(replay.notices.is_empty());
+            assert_eq!(
+                replay.snapshot.error.as_deref(),
+                Some("Could not load available models.")
+            );
+            assert_eq!(replay.snapshot.detail, "Working");
+            assert!(replay.snapshot.busy && replay.snapshot.parent_turn_active);
+            let [notice] = replay.snapshot.items.as_slice() else {
+                panic!(
+                    "expected one refusal notice, got {:?}",
+                    replay.snapshot.items
+                );
+            };
+            assert_eq!(notice.role, Role::System);
+            assert!(matches!(
+                &notice.content,
+                ItemContent::Delivery { kind: chat::DeliveryKind::Notice, summary, body: details, .. }
+                    if summary == &heading && details == body
+            ));
+        }
+    }
+
+    #[test]
+    fn only_an_uninvoked_failed_prompt_result_reports_an_acknowledged_prompt_failure() {
+        for invoked in [false, true] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                ..Omp::default()
+            };
+            let prompt = adapter
+                .command(Command::Prompt {
+                    text: "Run the check".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                })
+                .unwrap();
+            let request = &prompt.writes[0]["id"];
+            adapter
+                .receive(json!({"type":"response","command":"prompt","id":request,"success":true}))
+                .unwrap();
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            assert!(adapter.direct_prompt.is_none());
+
+            let failure = adapter
+                .receive(json!({"type":"prompt_result","id":request,"status":"error",
+            "agentInvoked":invoked,"error":{"message":"The model connection failed."}}))
+                .unwrap();
+            if invoked {
+                assert!(failure.events.is_empty());
+            } else {
+                assert!(matches!(failure.events.as_slice(),
+                    [Event::Item(Item { content: ItemContent::Delivery { summary, .. }, .. })]
+                        if summary == "Oh My Pi reported a prompt failure. The model connection failed."
+                ));
+            }
+            let duplicate = adapter
+                .receive(json!({"type":"response","command":"prompt","id":request,
+            "success":false,"error":"The model connection failed."}))
+                .unwrap();
+            assert!(duplicate.events.is_empty());
+            assert!(adapter.activity.turn_started());
+        }
     }
 
     #[test]
@@ -9273,7 +9597,12 @@ mod tests {
             answer.writes,
             vec![json!({"type":"extension_ui_response","id":"permission","confirmed":true})]
         );
-        let failure = adapter.receive(json!({"type":"response","id":"slash","command":"prompt","success":false,"error":"Extension failed"})).unwrap();
+        let slash = adapter
+            .command(Command::Slash {
+                command: "/check".into(),
+            })
+            .unwrap();
+        let failure = adapter.receive(json!({"type":"response","id":slash.writes[0]["id"],"command":"prompt","success":false,"error":"Extension failed"})).unwrap();
         assert!(
             matches!(&failure.events[0],Event::Error {message,fatal:false} if message=="Extension failed")
         );

@@ -17,6 +17,7 @@ leaves out; a copy holding that line holds the whole original. The prompt
 `full-child-history` fills its live buffer before sending the saved transcript.
 `late-child-end` sends a saved reply before the live end of that same reply.
 `hold-for-update` keeps a turn active until the client aborts it.
+`refuse-while-working` starts an extension turn before refusing the prompt.
 `yield-before-result` emits a background reply before the original prompt result.
 `late-failed-result` fails that prompt while the background reply succeeds.
 `late-failed-result-after-switch` moves the background reply to a new conversation.
@@ -222,10 +223,12 @@ class Peer:
         if str(request.get("message", "")).strip() == f"/{EXTENSION_COMMAND}":
             self.extension_command(request)
             return
-        self.answer(request)
-        self.clock += 2
         prompt = str(request.get("message", ""))
-        user = message("user", self.clock - 1, prompt)
+        refuse = prompt == "refuse-while-working"
+        if not refuse:
+            self.answer(request)
+        self.clock += 2
+        user = message("user", self.clock - 1, "Run the extension's check." if refuse else prompt)
         self.history.append(user)
         self.send({"type": "agent_start"})
         self.send({"type": "message_start", "message": user})
@@ -239,8 +242,14 @@ class Peer:
             reply = message("assistant", self.clock + 1, "The queued messages were delivered.")
             self.finish(user, reply, queued=queued)
             return
-        if prompt == "hold-for-update":
+        if refuse or prompt == "hold-for-update":
             self.held_turn = user
+            if refuse:
+                reason = "Another turn is already running."
+                self.answer(request, error=reason)
+                self.answer(request)
+                self.send({"type": "prompt_result", "id": request["id"], "status": "error",
+                           "agentInvoked": False, "error": {"message": reason}})
             return
         if prompt in {"yield-before-result", "late-failed-result", "late-failed-result-after-switch"}:
             self.yield_before_result(request, user, prompt)
