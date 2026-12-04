@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -1229,6 +1230,124 @@ if Path('warning-' + lane).exists():
         self.tick()
         self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], merged)
 
+    def test_untracked_build_artifacts_are_cleaned_before_checking_the_next_commit(self):
+        (self.origin / ".gitignore").write_text("/ignored-build-output\n")
+        self.commit("ignore build output")
+        self.tick()
+        checkout = self.repo / ".worktrees/main-build-sentinel"
+        artifact = checkout / "vendor/libsqlite3-sys/a.o"
+        artifact.parent.mkdir(parents=True)
+        artifact.touch()
+        target = checkout / "target"
+        target.mkdir()
+        (target / "warm-cache").touch()
+        ignored = checkout / "ignored-build-output"
+        ignored.touch()
+
+        merged = self.commit("merge after the compiler probe")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], merged)
+        self.assertIn([merged, "cli"], [entry[:2] for entry in self.recorded()])
+        self.assertIn([merged, "cli"], self.recorded_tests())
+        self.assertFalse(artifact.exists())
+        self.assertTrue((target / "warm-cache").exists())
+        self.assertTrue(ignored.exists())
+        self.assertFalse(any(entry[0] == "issue" for entry in self.recorded()))
+
+    def test_a_tracked_edit_stops_the_watcher_and_is_reported_once_until_recovery(self):
+        self.tick()
+        checkout = self.repo / ".worktrees/main-build-sentinel"
+        manifest = checkout / "Cargo.toml"
+        original = manifest.read_text()
+        changed = original + "# retain this edit\n"
+        manifest.write_text(changed)
+        merged = self.commit("merge while the watcher is blocked")
+
+        for _ in range(2):
+            self.now += 120
+            with self.assertRaisesRegex(RuntimeError, r"sentinel checkout is dirty[\s\S]*Cargo\.toml"):
+                self.tick()
+            # The fetch cooldown skips this tick even though the edit is still there.
+            self.tick()
+        self.assertEqual(manifest.read_text(), changed)
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], self.first)
+        notifications = [entry for entry in self.recorded() if entry[0] == "issue"]
+        self.assertEqual([entry[1] for entry in notifications], ["list", "create"])
+        issue = notifications[-1]
+        self.assertIn("Cargo.toml", issue[issue.index("--body") + 1])
+
+        manifest.write_text(original)
+        self.now += 120
+        self.tick()
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], merged)
+        self.assertTrue(any(entry[:3] == ["issue", "comment", "42"] and "recovered" in entry[4]
+                            for entry in self.recorded()))
+
+    def test_checkout_cannot_overwrite_an_ignored_file_that_the_new_tip_tracks(self):
+        filename = "ignored-build-output"
+        (self.origin / ".gitignore").write_text(f"/{filename}\n")
+        baseline = self.commit("ignore build output")
+        self.tick()
+        output = self.repo / ".worktrees/main-build-sentinel" / filename
+        output.write_text("keep the existing output\n")
+        (self.origin / filename).write_text("main tracks this file now\n")
+        self.command("git", "-C", str(self.origin), "add", "-f", filename)
+        self.commit("track a previously ignored path")
+
+        self.now += 120
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.tick()
+        self.assertEqual(output.read_text(), "keep the existing output\n")
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], baseline)
+        issue = next(entry for entry in self.recorded() if entry[:2] == ["issue", "create"])
+        self.assertIn(filename, issue[issue.index("--body") + 1])
+
+    def test_watcher_error_is_reported_with_unreadable_build_state(self):
+        self.state.mkdir()
+        state_path = self.state / "state.json"
+        state_path.write_text("{")
+        with self.assertRaises(json.JSONDecodeError):
+            self.tick()
+        issue = next(entry for entry in self.recorded() if entry[:2] == ["issue", "create"])
+        self.assertIn("JSONDecodeError", issue[issue.index("--body") + 1])
+        self.assertEqual(state_path.read_text(), "{")
+
+    def test_an_unpublished_watcher_error_is_retried_after_recovery_and_rate_limit_reset(self):
+        self.state.mkdir()
+        state_path = self.state / "state.json"
+        state_path.write_text("{")
+        with patch.dict(os.environ, SENTINEL_RATE_LIMIT="1"):
+            with self.assertRaises(json.JSONDecodeError):
+                self.tick()
+        before = self.recorded()
+        self.assertEqual(before[-1], ["api", "rate_limit"])
+        self.assertEqual(state_path.read_text(), "{")
+
+        state_path.unlink()
+        self.now += 120
+        self.tick()
+        self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+        self.assertFalse(any(entry[:2] == ["issue", "create"] for entry in self.recorded()))
+
+        self.now = 10_000_000_000
+        self.tick()
+        issue = next(entry for entry in self.recorded() if entry[:2] == ["issue", "create"])
+        body = issue[issue.index("--body") + 1]
+        self.assertIn("JSONDecodeError", body)
+        self.assertIn("recovered", body)
+
+    def test_an_ordinary_directory_cannot_redirect_checkout_cleanup_to_the_parent(self):
+        checkout = self.repo / ".worktrees/main-build-sentinel"
+        checkout.mkdir(parents=True)
+        local_file = self.repo / "local-file"
+        local_file.touch()
+        with self.assertRaisesRegex(RuntimeError, "not the sentinel worktree"):
+            self.tick()
+        self.assertTrue(local_file.exists())
+        self.assertEqual(self.command("git", "-C", str(self.repo), "symbolic-ref", "--short", "HEAD"), "main")
+
     def test_a_required_commit_not_yet_fetched_is_fetched_and_the_checkout_returned(self):
         self.tick()
         checked = json.loads((self.state / "state.json").read_text())["checked"]
@@ -1445,6 +1564,29 @@ for name in BINS:
         (self.state / "builds" / ".abandoned.new").mkdir(parents=True)
         self.tick()
         self.assertFalse((self.state / "builds" / ".abandoned.new").exists())
+
+
+class DarwinCompilerTests(unittest.TestCase):
+    def test_the_version_probe_discards_its_output_file(self):
+        wrapper = ROOT / "scripts/darwin-cc"
+        pin = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]["zig"]
+        with tempfile.TemporaryDirectory(prefix="darwin-compiler-") as directory:
+            checkout = Path(directory)
+            zig = checkout / "zig"
+            zig.write_text(f'''#!/bin/sh
+set -eu
+if [ "$1" = version ]; then
+    printf '%s\\n' {pin!r}
+elif [ "$*" = 'cc -target aarch64-macos --version' ]; then
+    touch a.o
+else
+    test "$*" = 'cc -target aarch64-macos --version -o /dev/null'
+fi
+''')
+            zig.chmod(0o755)
+            subprocess.run([wrapper, "--version"], cwd=checkout,
+                           env=dict(os.environ, PATH=f"{checkout}:{os.environ['PATH']}"), check=True)
+            self.assertFalse((checkout / "a.o").exists())
 
 
 class LaneSelectionTests(unittest.TestCase):

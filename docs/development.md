@@ -1013,9 +1013,8 @@ moved. A passing tip vouches for the commits merged before it: for one of them
 to hide a break, a later one would have to undo it. When the tip fails after a
 passing check, the sentinel bisects the first-parent commits in between for
 each lane the tip fails, checking only that lane, and comments on the issue
-the earliest commit at which each fails. It does not fetch again until it has,
-so a bisection that cannot finish, such as on a dirty checkout or a comment
-GitHub keeps refusing, holds the sentinel until it is fixed. Each tip it checks
+the earliest commit at which each fails. It does not fetch again until it has
+finished the bisection and posted its report. Each tip it checks
 gets separate `scripts/cargo-gate clippy --locked --no-default-features`
 commands. See `LANES` in `scripts/main-build-sentinel` for the package selections.
 The host and application lanes include the Git watcher, and both application
@@ -1155,8 +1154,14 @@ service also cancels its current gate command; it does not stop other builds.
 
 The detached `.worktrees/main-build-sentinel` checkout belongs to the sentinel.
 A repository lock prevents simultaneous runs from changing it during a check.
+Before switching commits, the watcher removes untracked build artifacts from
+that checkout and preserves `target/` and ignored files. A tracked change or
+an untracked file that Git cannot clean stops the checkout and names the path.
+An unexpected watcher error appears in the service journal and on a dedicated
+**Main Rust build sentinel: watcher error** issue. The watcher reports an
+identical active error once and comments when a later tick completes.
 State and full per-commit lane logs live in
-`~/.local/state/cagents-main-sentinel` (`--state` overrides it). On failure it
+`~/.local/state/cagents-main-sentinel` (`--state` overrides it). A failed check
 creates or updates one issue titled **Main Rust build sentinel: compilation
 failure**, reopens it if closed, and includes the SHA, parents, last passing SHA,
 lane statuses with their warning counts, and diagnostic tails. A later passing commit adds a recovery
