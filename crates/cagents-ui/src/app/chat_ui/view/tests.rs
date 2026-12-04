@@ -7,6 +7,8 @@ use crate::app::chat_ui::test_support::{
 use crate::app::chat_ui::tests::chat_runtime;
 use crate::app::dialog_ui::tests::key_press;
 
+mod completion_choices;
+
 /// `runtime` drawn `width` wide with `shortcuts`: settled, with no branch,
 /// account choice or offers, accepting drops and able to start fresh.
 pub(super) fn view_with<'a>(
@@ -215,9 +217,26 @@ fn draft_send_shares_the_workspace_hold_between_the_view_and_dispatch() {
         true,
         crate::settings::EditorSyntaxTheme::default(),
     );
-    let original = "Keep this first message";
-    draft.composer = text_editor::Content::with_text(original);
+    let original = "/review Keep this first message";
+    draft.composer = text_editor::Content::with_text("/rev Keep this first message");
+    Arc::make_mut(&mut draft.snapshot).skills = vec![chat::Skill {
+        name: "review".into(),
+        invocation: "$review".into(),
+        description: String::new(),
+    }];
     let target = mount_focused(&mut app, draft);
+    app.settings.chat_enter_sends = true;
+    completion_choices::move_caret(&mut app, target, 4);
+    let enter = completion_choices::drawn_action(
+        &app,
+        target,
+        Some((keyboard::key::Named::Enter, keyboard::key::Code::Enter)),
+    );
+    assert!(
+        matches!(&enter, Action::Complete(_, choice, Some(otherwise))
+        if choice.insertion == "$review" && matches!(**otherwise, Action::Submit(_, PromptMode::Send)))
+    );
+    completion_choices::type_text(&mut app, target, "iew");
     app.set_workspace_reopening(Some(
         crate::app::shared_views::WorkspaceReopening::Unverified,
     ));
@@ -230,13 +249,13 @@ fn draft_send_shares_the_workspace_hold_between_the_view_and_dispatch() {
             .any(|text| text == WAITING_FOR_WORKSPACE)
     );
     drop(view);
+    drop(app.handle_chat_ui(enter));
+    assert_eq!(
+        chat_runtime(&app, target.card).composer_note(),
+        Some(WORKSPACE_REFUSAL)
+    );
     drop(app.handle_chat_ui(Action::SubmitControl(target, PromptMode::Send)));
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-    drop(app.handle_chat_ui(Action::Complete(
-        target,
-        "missing choice".into(),
-        Some(Box::new(Action::Submit(target, PromptMode::Send))),
-    )));
     let draft = chat_runtime(&app, target.card);
     assert_eq!(draft.composer.text(), original);
     // Said where Send was pressed.
@@ -10533,8 +10552,21 @@ fn an_open_list_takes_only_the_keys_it_answers_to() {
         card: CardId::new(),
         generation: 1,
     };
+    let source = Arc::new(completion::Source {
+        revision: 1,
+        token: completion::Token::at(
+            "$com",
+            text_editor::Position { line: 0, column: 4 },
+            &['$'],
+            || false,
+        )
+        .unwrap(),
+    });
     let list = |enter_chooses| OpenList {
-        insertion: "$commits".into(),
+        choice: completion::Choice {
+            source: Arc::clone(&source),
+            insertion: "$commits".into(),
+        },
         enter_chooses,
     };
     let none = keyboard::Modifiers::empty();
@@ -10561,14 +10593,16 @@ fn an_open_list_takes_only_the_keys_it_answers_to() {
     // it lands.
     assert!(matches!(
         route(Named::Tab, none, &list(false)),
-        Some(Action::Complete(_, insertion, None)) if insertion == "$commits"
+        Some(Action::Complete(_, choice, None))
+            if choice.insertion == "$commits" && Arc::ptr_eq(&choice.source, &source)
     ));
     // Enter chooses only when the list says it would change the word, and
-    // sends as it would have if the word moved on before it landed.
+    // carries the ordinary send action for when the word is fully spelled.
     assert!(matches!(
         route(Named::Enter, none, &list(true)),
-        Some(Action::Complete(_, insertion, Some(otherwise)))
-            if insertion == "$commits"
+        Some(Action::Complete(_, choice, Some(otherwise)))
+            if choice.insertion == "$commits"
+                && Arc::ptr_eq(&choice.source, &source)
                 && matches!(*otherwise, Action::Submit(_, PromptMode::Send))
     ));
     assert!(route(Named::Enter, none, &list(false)).is_none());

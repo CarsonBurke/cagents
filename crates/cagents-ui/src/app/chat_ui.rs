@@ -831,11 +831,9 @@ pub enum Action {
     PlanFeedback(Target, String, String, text_editor::Action),
     Choice(Target, String, String, String),
     Answer(Target, String, String),
-    /// Puts a completion row's text over the word being completed. When the
-    /// row is no longer offered, because the word changed under the key that
-    /// chose it, the key does what it does without the list: the action
-    /// given, if any.
-    Complete(Target, String, Option<Box<Action>>),
+    /// Chooses a drawn row for its draft and token. Enter can still do its
+    /// ordinary action if that same token has already been spelled out.
+    Complete(Target, completion::Choice, Option<Box<Action>>),
     AcceptSuggestion(Target, chat::PromptSuggestion),
     /// Moves the completion highlight down, or up when `false`.
     CompletionMove(Target, bool),
@@ -4337,6 +4335,7 @@ pub(super) struct Runtime {
     model_picker: Option<ModelPicker>,
     /// The composer's completion list.
     completion: completion::State,
+    completion_typing: Option<completion::Typing>,
     suggestion_dismissed: Option<(Option<String>, u64)>,
 }
 impl Drop for Runtime {
@@ -4567,30 +4566,6 @@ impl Runtime {
         (!rows.is_empty()).then_some((token, rows))
     }
 
-    /// Puts `insertion` over the word being completed when it is one of the
-    /// rows offered for that word, leaving the rest of the draft as it was.
-    ///
-    /// Enter chose the row by what the list showed when it was drawn, and
-    /// keys typed since may have spelled the word out: it only completes
-    /// while it still would choose that row.
-    fn complete(&mut self, insertion: &str, by_enter: bool) -> bool {
-        let Some(token) = self.completion().and_then(|(token, rows)| {
-            rows.iter()
-                .any(|row| {
-                    row.insertion == insertion
-                        && (!by_enter
-                            || self
-                                .completion
-                                .enter_chooses(&token, row, &self.snapshot.skills))
-                })
-                .then_some(token)
-        }) else {
-            return false;
-        };
-        self.apply_completion(&token, insertion);
-        true
-    }
-
     /// Puts `insertion` over `token` as one edit of the draft, which ends any
     /// history browsing and invalidates attachment positions read before it.
     fn apply_completion(&mut self, token: &completion::Token, insertion: &str) {
@@ -4663,6 +4638,10 @@ impl Runtime {
         let mut inserted_file_mention = false;
         match action {
             text_editor::Action::Edit(edit) => {
+                let revision_before = self.revision;
+                self.revision = self.revision.wrapping_add(1);
+                let previous_typing = self.completion_typing.take();
+                let typed = matches!(edit, text_editor::Edit::Insert(_));
                 self.end_history_walk();
                 // An edit takes an image's reference whole or not at all.
                 // Undo returns to the cursor as the edit found it once whole,
@@ -4684,6 +4663,14 @@ impl Runtime {
                     self.reconcile_changed_references(&change);
                     self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
                     self.dictation_edited(&change);
+                    if typed {
+                        self.completion_typing = completion::Typing::extend(
+                            previous_typing,
+                            revision_before,
+                            self.revision,
+                            &change,
+                        );
+                    }
                     self.composer_undo.record(
                         change,
                         kind,
@@ -5934,6 +5921,7 @@ impl Runtime {
             later_asked: None,
             model_picker: None,
             completion: completion::State::default(),
+            completion_typing: None,
             suggestion_dismissed: None,
         };
         runtime.refresh();
@@ -19026,7 +19014,6 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     if action.is_edit() {
                         runtime.dismiss_suggestion();
-                        runtime.revision = runtime.revision.wrapping_add(1);
                     }
                     // The completion rows follow the word at the caret, so
                     // anything that can change that word starts them afresh.
@@ -21380,18 +21367,18 @@ impl Cagents {
                 }
                 return Task::none();
             }
-            Action::Complete(target, insertion, otherwise) => {
+            Action::Complete(target, choice, otherwise) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                if !runtime.complete(&insertion, otherwise.is_some()) {
-                    // Enter pressed while the list still showed a row the
-                    // word has since moved past sends or breaks the line, as
-                    // it would have without the list, rather than doing
-                    // nothing at all.
-                    return otherwise.map_or_else(Task::none, |otherwise| {
-                        self.handle_chat_ui_inner(*otherwise)
-                    });
+                match runtime.complete(&choice, otherwise.is_some()) {
+                    completion::ChoiceResult::Stale => return Task::none(),
+                    completion::ChoiceResult::AlreadySpelled => {
+                        return otherwise.map_or_else(Task::none, |otherwise| {
+                            self.handle_chat_ui_inner(*otherwise)
+                        });
+                    }
+                    completion::ChoiceResult::Applied => {}
                 }
                 // A row chosen with the pointer took the keyboard from the
                 // draft, and the reader is mid-sentence.
