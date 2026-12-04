@@ -969,7 +969,9 @@ fn global_shortcut_event_descriptor(
     })
 }
 
-fn is_global_shortcut_press(
+/// Whether a press matches a workspace chord in the focused pane, including
+/// repeats of chords whose commands run only on the initial press.
+pub fn is_global_shortcut_press(
     event: &keyboard::Event,
     shortcuts: &KeyboardShortcuts,
     focused: FocusedPane,

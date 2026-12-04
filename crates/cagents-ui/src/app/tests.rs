@@ -9836,15 +9836,53 @@ fn request_test_completion(
         .unwrap()
 }
 
-fn navigate_find_key(app: &mut Cagents, backwards: bool) {
-    drop(
-        app.update(
-            KeyPress::named(keyboard::key::Named::F3)
-                .code(keyboard::key::Code::F3)
-                .shift(backwards)
-                .message(false),
-        ),
-    );
+fn editor_find_key(backwards: bool) -> KeyPress {
+    KeyPress::named(keyboard::key::Named::F3)
+        .code(keyboard::key::Code::F3)
+        .shift(backwards)
+}
+
+#[test]
+fn editor_find_respects_configured_f3_shortcuts() {
+    for (backwards, chord, first, second) in [(false, "F3", 1, 2), (true, "Shift+F3", 2, 1)] {
+        let mut app = context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let (runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "tail tail tail\n");
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        drop(app.update(Message::Repository(RepositoryAction::OpenFind { card })));
+        drop(
+            app.update(Message::Repository(RepositoryAction::FindQueryChanged {
+                card,
+                query: "tail".into(),
+            })),
+        );
+        let position = |app: &Cagents| repository_runtime(app, card).find_match_position();
+        assert_eq!(position(&app), Some((0, 3)));
+
+        let key = || editor_find_key(backwards);
+        // A focused Find field captures both the initial press and repeats.
+        drop(app.update(key().message(true)));
+        assert_eq!(position(&app), Some((first, 3)), "{chord}");
+        drop(app.update(key().repeat(true).message(true)));
+        assert_eq!(position(&app), Some((second, 3)), "held {chord}");
+
+        app.settings.keyboard_shortcuts.command_palette = settings::parse_chords(chord);
+        // The workspace captures a bound chord before the editor sees it.
+        drop(app.update(key().message(true)));
+        assert!(app.palette.is_open(), "{chord} opens the palette");
+        assert_eq!(position(&app), Some((second, 3)), "bound {chord}");
+
+        // Dismiss the palette while the chord is still held, so the next
+        // repeat reaches the workspace again.
+        drop(app.update(Message::Palette(palette_ui::Action::Close)));
+        drop(app.update(key().repeat(true).message(true)));
+        assert!(
+            !app.palette.is_open(),
+            "held {chord} leaves the palette closed"
+        );
+        assert_eq!(position(&app), Some((second, 3)), "held, bound {chord}");
+    }
 }
 
 #[test]
@@ -9862,12 +9900,12 @@ fn find_navigation_retires_shown_and_pending_completion_across_caret_round_trip(
     let shown = publish_test_completions(&mut app, card, vec![completion_item("shown")]).remove(0);
     let pending = request_test_completion(&mut app, card);
     let version = app.lsp.document_version(doc);
-    navigate_find_key(&mut app, false);
+    drop(app.update(editor_find_key(false).message(false)));
     let runtime = repository_runtime(&app, card);
     assert_ne!(runtime.cursor_position(), Some(pending.1));
     assert!(runtime.editor_completion_targets(card).is_empty());
     assert_completion_retired(&app, card);
-    navigate_find_key(&mut app, true);
+    drop(app.update(editor_find_key(true).message(false)));
     let runtime = repository_runtime(&app, card);
     assert_eq!(runtime.cursor_position(), Some(pending.1));
     assert_eq!(runtime.editor_text().as_deref(), Some("tail tail\n"));
