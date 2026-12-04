@@ -58,13 +58,14 @@ const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub enum StagingError {
     Refused(String),
+    TimedOut(String),
     Failed(String),
 }
 
 impl StagingError {
     fn message(&self) -> &str {
         match self {
-            Self::Refused(message) | Self::Failed(message) => message,
+            Self::Refused(message) | Self::TimedOut(message) | Self::Failed(message) => message,
         }
     }
 }

@@ -565,9 +565,12 @@ pub enum Action {
         Arc<String>,
         Result<attachment_inserts::CarriedImages, Vec<Attachment>>,
     ),
-    /// A clipboard image the chat cannot take, offered without any text to
-    /// paste in its place.
-    PasteRefused(attachment_inserts::Work<draft_input::Text>, &'static str),
+    /// A clipboard image the chat could not take, with any text to keep.
+    PasteRefused(
+        attachment_inserts::Work<draft_input::Text>,
+        &'static str,
+        Option<String>,
+    ),
     ImageSaved(
         attachment_inserts::Work<draft_input::Image>,
         Result<Attachment, clipboard_image::StagingError>,
