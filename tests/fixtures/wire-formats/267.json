@@ -7932,6 +7932,16 @@
               "Container": "cagents::close_proof::RetainedCloseRequest"
             }
           }
+        ],
+        [
+          "ImageAssetSizes",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::chat::ImageReference"
+              }
+            }
+          }
         ]
       ]
     },
@@ -8160,6 +8170,16 @@
         [
           "TerminalRetainedClosed",
           "Unit"
+        ],
+        [
+          "ImageAssetSizes",
+          {
+            "Newtype": {
+              "Seq": {
+                "Option": "U64"
+              }
+            }
+          }
         ]
       ]
     },

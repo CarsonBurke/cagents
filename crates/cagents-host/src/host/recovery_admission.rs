@@ -329,6 +329,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::AccountDefault { .. }
         | O::ReadImage { .. }
         | O::ReadImageAsset { .. }
+        | O::ImageAssetSizes(_)
         | O::StageImagePart(_)
         | O::AccountReset { .. }
         // The proof checks StartupState and reports that it cannot establish

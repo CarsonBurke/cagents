@@ -112,6 +112,8 @@ pub enum Operation {
     /// every check has let its pane go. Appended wire tag.
     CloseTerminalProof(Box<crate::close_proof::CloseProofRequest>),
     CloseTerminalRetained(Box<crate::close_proof::RetainedCloseRequest>),
+    /// Receipt sizes on this backend, with no displaying-machine paths.
+    ImageAssetSizes(Vec<crate::chat::ImageReference>),
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -233,6 +235,8 @@ pub enum Reply {
     /// wire tag.
     TerminalCloseProof(crate::close_proof::CloseProofReply),
     TerminalRetainedClosed,
+    /// One size (or unknown) per requested receipt, in request order.
+    ImageAssetSizes(Vec<Option<u64>>),
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -415,6 +419,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::ReadImageAsset { reference } => {
             crate::chat::attachment_assets::read(&reference, MAX_DEVICE_IMAGE_BYTES)
                 .map(Reply::Image)
+        }
+        Operation::ImageAssetSizes(references) => {
+            crate::chat::attachment_assets::sizes(&references).map(Reply::ImageAssetSizes)
         }
         Operation::Write {
             root,
@@ -1333,6 +1340,25 @@ mod tests {
         forged["antigravity_account"][0]["linked_home"] = serde_json::json!("/other/home");
         let forged = serde_json::from_value(forged).unwrap();
         assert!(update_accounts_in(&store, current.revision(), forged).is_err());
+    }
+
+    #[test]
+    fn image_asset_sizes_only_use_receipts_on_this_backend() {
+        crate::chat::attachment_assets::with_test_image(|image| {
+            let size = std::fs::metadata(&image.path).unwrap().len();
+            let reference = image.reference.unwrap();
+            let mut missing = reference.clone();
+            missing.id = uuid::Uuid::new_v4();
+            let mut foreign = reference.clone();
+            foreign.device = uuid::Uuid::new_v4();
+            let request = Operation::ImageAssetSizes(vec![missing, reference.clone(), foreign]);
+            let encoded = postcard::to_allocvec(&request).unwrap();
+            let request = postcard::from_bytes(&encoded).unwrap();
+            let reply = execute(request).unwrap();
+            assert_eq!(reply, Reply::ImageAssetSizes(vec![None, Some(size), None]));
+            let encoded = postcard::to_allocvec(&reply).unwrap();
+            assert_eq!(postcard::from_bytes::<Reply>(&encoded).unwrap(), reply);
+        });
     }
 
     #[test]

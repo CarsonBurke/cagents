@@ -9875,18 +9875,11 @@ fn a_drop_that_leaves_items_out_says_so_at_the_composer() {
                 .composer_note()
                 .is_some_and(|note| note.starts_with("Skipped a dropped item"))
         };
-        assert!(
-            skipped(&app),
-            "{:?}",
-            chat_runtime(&app, card).composer_note()
-        );
         assert!(app.status.is_none(), "{:?}", app.status);
         let runtime = chat_runtime(&app, card);
         assert!(
-            runtime
-                .composer
-                .text()
-                .contains("https://example.invalid/comparison")
+            runtime.composer.text().is_empty(),
+            "the drop is still pending"
         );
         let ticket = attachment_inserts::Work::from_pending(
             runtime
@@ -9895,7 +9888,15 @@ fn a_drop_that_leaves_items_out_says_so_at_the_composer() {
                 .pending_files()
                 .expect("the image is staged"),
         );
-        drop(app.handle_chat_ui(Action::AttachmentsPrepared(ticket, Ok(vec![image.clone()]))));
+        drop(app.handle_chat_ui(Action::DropPrepared(
+            ticket,
+            Provider::Codex,
+            Arc::new(file_drop::Insertion {
+                text: "https://example.invalid/comparison ".into(),
+                refused: 1,
+            }),
+            Ok(vec![image.clone()]),
+        )));
         assert_eq!(chat_runtime(&app, card).attachments, [image.clone()]);
         assert!(
             skipped(&app),
@@ -11359,13 +11360,7 @@ fn a_mixed_drop_replaces_selection_once_and_keeps_its_images_after_its_own_prose
             file_drop::Payload::new("text/uri-list".into(), payload.into_bytes()),
         )));
         let runtime = chat_runtime(&app, card);
-        assert!(!runtime.composer.text().contains("replace me"));
-        assert!(
-            runtime
-                .composer
-                .text()
-                .contains("https://example.invalid/comparison")
-        );
+        assert_eq!(runtime.composer.text(), "replace me");
         assert_eq!(runtime.attachment_inserts.count(), 1);
         let ticket = attachment_inserts::Work::from_pending(
             runtime
@@ -11381,13 +11376,19 @@ fn a_mixed_drop_replaces_selection_once_and_keeps_its_images_after_its_own_prose
                 .insertion_caret(ticket.id())
                 .unwrap()
                 .selection
-                .is_none()
+                .is_some(),
+            "the measured selection belongs to the whole drop"
         );
-        assert!(
-            ticket.active(),
-            "same-drop prose must preserve actual staging admission"
-        );
-        drop(app.handle_chat_ui(Action::AttachmentsPrepared(ticket, Ok(vec![image.clone()]))));
+        assert!(ticket.active());
+        drop(app.handle_chat_ui(Action::DropPrepared(
+            ticket,
+            Provider::Codex,
+            Arc::new(file_drop::Insertion {
+                text: "https://example.invalid/comparison ".into(),
+                refused: 0,
+            }),
+            Ok(vec![image.clone()]),
+        )));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.composer_note(), None);
         assert_eq!(runtime.error, None);
