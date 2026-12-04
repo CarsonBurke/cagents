@@ -1196,8 +1196,14 @@ fn quiesce_inner(
         source.begin_preparation(state, job, &daemon)?;
         confirmation::check_cancelled(state, job)?;
         if let Some(current) = source.observe_before_window_close(&daemon)? {
-            preview = settle_before_window_close(
-                state, job, confirmed, terminal, preview, current, source,
+            preview = settle_for_preparation(
+                state,
+                job,
+                confirmed,
+                terminal,
+                preview,
+                Some(current),
+                source,
             )?;
             daemon = preview
                 .daemon
@@ -1525,9 +1531,9 @@ const INTERRUPT_SETTLE: Duration = Duration::from_secs(30);
 /// the windows saving indefinitely.
 const LATE_TURN_PASSES: usize = 3;
 
-/// Checks, before the windows close, that the work is still as `settled`,
-/// with every confirmed interruption done, and returns what the update then
-/// prepares. `current` is what the source reports as the windows save.
+/// Checks that the work is still as `settled`, with every confirmed
+/// interruption done. `before_window_close` is what the source reports when
+/// windows are already saving.
 ///
 /// A turn a provider starts after its interruption, such as one it takes up
 /// on its own or work admitted just before the launch fence, is one the
@@ -1535,24 +1541,62 @@ const LATE_TURN_PASSES: usize = 3;
 /// refusing the update after they were stopped. A carried terminal given
 /// input meanwhile is waited for. Anything else the confirmation does not
 /// cover ends the update before it prepares anything.
-fn settle_before_window_close(
+fn settle_for_preparation(
     state: &Path,
     job: &mut UpdateJob,
     confirmed: &impact::Preview,
     terminal: bool,
     mut settled: impact::Preview,
-    mut current: impact::Preview,
+    before_window_close: Option<impact::Preview>,
     source: &mut impl FloorSource,
 ) -> Result<impact::Preview, UpdateError> {
-    let unsettled = |settled: &impact::Preview, current: &impact::Preview| {
-        !settled.preserves_consent(current)
-            || current
+    let windows_saving = before_window_close.is_some();
+    let mut current = before_window_close.unwrap_or_else(|| settled.clone());
+    // Preparing must recheck with the idle policy, which cannot accept a
+    // turn that starts after the final observation.
+    if let Some(daemon) = settled
+        .daemon
+        .as_mut()
+        .filter(|daemon| daemon.policy == impact::Policy::Interrupt)
+    {
+        daemon.policy = impact::Policy::WhenIdle;
+        current = source.observe_policy(impact::Policy::WhenIdle)?;
+    }
+    for pass in 0..=LATE_TURN_PASSES {
+        if settled.preserves_consent(&current)
+            && current
                 .daemon
                 .as_ref()
-                .is_none_or(|daemon| !daemon.ready() && !daemon.settling_terminal_input())
-    };
-    for pass in 0..=LATE_TURN_PASSES {
-        if !unsettled(&settled, &current) {
+                .is_some_and(impact::DaemonImpact::settling_terminal_input)
+        {
+            current = confirmation::wait_input_settled(state, job, terminal, current, |policy| {
+                source.observe_policy(policy)
+            })?;
+            if windows_saving {
+                set_phase(
+                    state,
+                    job,
+                    UpdatePhase::ClosingWindows,
+                    "Saving and closing all application windows",
+                )?;
+            }
+        }
+        if settled.preserves_consent(&current)
+            && current.daemon.as_ref().is_some_and(|daemon| {
+                daemon.ready()
+                    && !daemon
+                        .sessions
+                        .iter()
+                        .any(|item| item.disposition == impact::Disposition::Interrupted)
+            })
+        {
+            return Ok(current);
+        }
+        if confirmed
+            .daemon
+            .as_ref()
+            .is_none_or(|daemon| daemon.policy != impact::Policy::Interrupt)
+        {
             break;
         }
         let interrupting = source.observe_policy(impact::Policy::Interrupt)?;
@@ -1589,50 +1633,28 @@ fn settle_before_window_close(
                 if late.len() == 1 { "it is" } else { "they are" },
             )));
         }
-        settled = settle_interrupts(state, job, interrupting, terminal, source, INTERRUPT_SETTLE)?;
-        set_phase(
-            state,
-            job,
-            UpdatePhase::ClosingWindows,
-            "Saving and closing all application windows",
-        )?;
-        let daemon = settled
-            .daemon
-            .as_ref()
-            .ok_or_else(|| invalid("The source disappeared during update review"))?;
-        let Some(next) = source.observe_before_window_close(daemon)? else {
-            return Ok(settled);
+        settled = interrupt_turns(state, job, &interrupting, source, INTERRUPT_SETTLE)?;
+        current = if windows_saving {
+            set_phase(
+                state,
+                job,
+                UpdatePhase::ClosingWindows,
+                "Saving and closing all application windows",
+            )?;
+            let daemon = settled
+                .daemon
+                .as_ref()
+                .ok_or_else(|| invalid("The source disappeared during update review"))?;
+            source
+                .observe_before_window_close(daemon)?
+                .unwrap_or_else(|| settled.clone())
+        } else {
+            settled.clone()
         };
-        current = next;
     }
-    // A carried terminal given input since the review delays the update,
-    // cancellably, until its program has it. The windows are saving and
-    // cannot reach the terminal, so this waits only as long as a program
-    // reading by itself plausibly takes.
-    if settled.preserves_consent(&current)
-        && current
-            .daemon
-            .as_ref()
-            .is_some_and(impact::DaemonImpact::settling_terminal_input)
-    {
-        current = confirmation::wait_input_settled(state, job, terminal, current, |policy| {
-            source.observe_policy(policy)
-        })?;
-        set_phase(
-            state,
-            job,
-            UpdatePhase::ClosingWindows,
-            "Saving and closing all application windows",
-        )?;
-    }
-    if !settled.preserves_consent(&current)
-        || current.daemon.as_ref().is_none_or(|daemon| !daemon.ready())
-    {
-        return Err(invalid(
-            "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
-        ));
-    }
-    Ok(settled)
+    Err(invalid(
+        "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
+    ))
 }
 
 /// A preparation still refused as busy after the reviewed conversations ended.
@@ -1647,8 +1669,26 @@ fn settle_interrupts(
     source: &mut impl FloorSource,
     timeout: Duration,
 ) -> Result<impact::Preview, UpdateError> {
+    let settled = interrupt_turns(state, job, &preview, source, timeout)?;
+    if settled
+        .daemon
+        .as_ref()
+        .is_some_and(impact::DaemonImpact::settling_terminal_input)
+    {
+        return settle_for_preparation(state, job, &preview, terminal, settled, None, source);
+    }
+    Ok(settled)
+}
+
+fn interrupt_turns(
+    state: &Path,
+    job: &mut UpdateJob,
+    preview: &impact::Preview,
+    source: &mut impl FloorSource,
+    timeout: Duration,
+) -> Result<impact::Preview, UpdateError> {
     let Some(daemon) = preview.daemon.as_ref() else {
-        return Ok(preview);
+        return Ok(preview.clone());
     };
     let interrupted: BTreeMap<_, _> = daemon
         .sessions
@@ -1660,7 +1700,7 @@ fn settle_interrupts(
         })
         .collect();
     if interrupted.is_empty() {
-        return Ok(preview);
+        return Ok(preview.clone());
     }
     confirmation::check_cancelled(state, job)?;
     let deadline = Instant::now() + timeout;
@@ -1799,15 +1839,6 @@ fn settle_interrupts(
                 return Err(invalid(
                     "Conversations changed while stopping their turns; review the update again. The source daemon is still running.",
                 ));
-            }
-            if current
-                .daemon
-                .as_ref()
-                .is_some_and(impact::DaemonImpact::settling_terminal_input)
-            {
-                return confirmation::wait_input_settled(state, job, terminal, current, |policy| {
-                    source.observe_policy(policy)
-                });
             }
             return Ok(current);
         }

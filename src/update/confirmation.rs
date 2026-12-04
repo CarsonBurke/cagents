@@ -470,8 +470,9 @@ fn input_settling_limit() -> Duration {
     }
 }
 
-/// Waits, cancellably and for at most [`INPUT_SETTLING_LIMIT`], until input
-/// that arrived after confirmation reaches the terminals' programs.
+/// Waits, cancellably and for at most [`INPUT_SETTLING_LIMIT`], while input
+/// is the only thing holding up preparation. Returns a changed observation
+/// to the caller, which still holds the original approval.
 pub(super) fn wait_input_settled(
     state: &Path,
     job: &mut UpdateJob,
@@ -490,14 +491,6 @@ pub(super) fn wait_input_settled(
         observe,
     )
     .map(|(preview, _)| preview)
-}
-
-/// A change outside the confirmation ends this short wait. The update may
-/// already have interrupted turns or started saving windows.
-fn changed_while_settling() -> UpdateError {
-    invalid(
-        "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
-    )
 }
 
 /// Why an update was not installed when a carried terminal's input stayed
@@ -783,9 +776,6 @@ fn wait_for(
     // again, the lock that holds new turns meanwhile.
     let mut draining: Option<Drain> = None;
     loop {
-        if settling && review.approval == Approval::Required {
-            return Err(changed_while_settling());
-        }
         // Confirming starts the drain; a review that needs answering again
         // ends it, and its own lifetime starts over.
         match (review.approval, draining.is_some()) {
@@ -832,6 +822,15 @@ fn wait_for(
                 // An answer admitted while observing the source belongs to
                 // the published review. Read it before replacing that review.
                 if answered.as_ref() == Some(&path) || !path.try_exists()? {
+                    if settling
+                        && (!review.preview.preserves_consent(&current)
+                            || !current
+                                .daemon
+                                .as_ref()
+                                .is_some_and(impact::DaemonImpact::settling_terminal_input))
+                    {
+                        return Ok((current, draining.unwrap_or_default()));
+                    }
                     review.observe(current);
                     true
                 } else {
@@ -842,16 +841,6 @@ fn wait_for(
             };
             if initial_review {
                 check_window_checkpoint(terminal, &review.preview)?;
-            }
-            if settling
-                && (review.approval == Approval::Required
-                    || review
-                        .preview
-                        .daemon
-                        .as_ref()
-                        .is_none_or(|daemon| !daemon.ready() && !daemon.settling_terminal_input()))
-            {
-                return Err(changed_while_settling());
             }
             if refreshed && review.can_finish_review(&review.preview) {
                 if !terminal && let Some(refused) = refused(&review.preview, false) {
@@ -908,6 +897,7 @@ fn wait_for(
                 }
                 match decision.choice {
                     Choice::Cancel => return Err(closed(&review.preview)),
+                    _ if settling => (),
                     Choice::Confirm => {
                         // A window cannot confirm stopping blocked work:
                         // refuse now rather than wait on idle sessions first.

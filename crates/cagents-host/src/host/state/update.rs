@@ -784,13 +784,15 @@ impl HostState {
                 )
             } else if let Some(reason) = paired_refusal() {
                 (Disposition::Blocked, reason)
-            } else if settling.contains(&id) {
+            } else if queued.contains(&id) {
+                (Disposition::WaitsForIdle, SessionCause::PendingDelivery)
+            } else if settling.contains(&id) && (durable || !busy || policy == Policy::WhenIdle) {
+                // Review the interruption and its work while the turn is
+                // running. Input still pending after it stops becomes a wait.
                 (
                     Disposition::WaitsForIdle,
                     SessionCause::TerminalInputSettling,
                 )
-            } else if queued.contains(&id) {
-                (Disposition::WaitsForIdle, SessionCause::PendingDelivery)
             } else if durable {
                 (
                     Disposition::Continues,
