@@ -68,6 +68,10 @@ one: the running prompt ends at once with `end_turn`, and the turn goes on
 under the new prompt, answering it before the turn's own reply. Muse's shape
 refuses it as a prompt already running.
 
+For a failed first prompt followed by a successful steer in Antigravity,
+send "Wait for a steer after a prompt failure", then steer with
+"Continue after the first prompt fails".
+
 Environment switches:
   FAKE_ACP_SHAPE=agy|muse   which agent's replies to copy
   FAKE_ACP_STATE=DIR        where conversations are saved
@@ -630,9 +634,12 @@ class Agent:
         blocks = params.get("prompt") or []
         for block in blocks:
             session.update({"sessionUpdate": "user_message_chunk", "content": block}, record=True)
-        reply(self.owed[session.id], {"stopReason": "end_turn", "usage": USAGE})
-        self.owed[session.id] = id
         text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        if text.strip() == "Continue after the first prompt fails":
+            fail(self.owed[session.id], -32603, "The first prompt failed its offline check.")
+        else:
+            reply(self.owed[session.id], {"stopReason": "end_turn", "usage": USAGE})
+        self.owed[session.id] = id
         self.steered.setdefault(session.id, []).append(text)
 
     def answer_steered(self, session):
@@ -849,6 +856,8 @@ class Agent:
         if session.title is None:
             session.title = text.strip().splitlines()[0][:60] if text.strip() else None
         self.remember(session)
+        if SHAPE == "agy" and text.strip() == "Wait for a steer after a prompt failure":
+            return self.wait_for_steer(session, id)
         words = set(re.findall(r"[a-z]+", text.lower()))
         stop = "end_turn"
         after = None
@@ -944,6 +953,18 @@ class Agent:
             result["usage"] = USAGE
         reply(self.owed[session.id], result)
         return after if stop == "end_turn" else None
+
+    def wait_for_steer(self, session, first):
+        self.say(session, "Waiting for the next message.")
+        deadline = time.monotonic() + 60
+        while (time.monotonic() < deadline and session.id not in self.cancelled
+               and self.owed[session.id] == first):
+            self.pump(0.25)
+        if session.id in self.cancelled:
+            reply(self.owed[session.id], {"stopReason": "cancelled"})
+        else:
+            self.answer_steered(session)
+            reply(self.owed[session.id], {"stopReason": "end_turn", "usage": USAGE})
 
     def say(self, session, text, message=None):
         message = message or str(uuid.uuid4())

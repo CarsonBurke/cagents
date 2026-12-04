@@ -2180,6 +2180,69 @@ fn a_steer_refusal_reports_its_error_without_changing_the_surviving_outcome() {
 }
 
 #[test]
+fn a_later_success_keeps_the_original_prompts_error_visible() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let first = prompt(&mut acp, "Start work");
+    let steer = acp.command(send("More work", PromptMode::Steer)).unwrap();
+
+    let failed = acp
+        .receive(refusal(&first, -32603, "The first prompt failed"))
+        .unwrap();
+    assert_eq!(finished(&failed), None);
+    assert!(failed.events.iter().any(|event| matches!(event,
+        Event::Error { message, fatal: false } if message == "The first prompt failed"
+    )));
+
+    let completed = acp
+        .receive(reply(only_write(&steer), json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert_eq!(finished(&completed), Some(Kind::Succeeded));
+    assert!(
+        !completed
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }))
+    );
+}
+
+#[test]
+fn a_steer_that_takes_up_work_can_fail_the_turn() {
+    for new_work in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let first = prompt(&mut acp, "Start work");
+        let steer = acp.command(send("More work", PromptMode::Steer)).unwrap();
+        let first = acp
+            .receive(reply(&first, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert_eq!(finished(&first), None);
+
+        let work = if new_work {
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Checking that too."}})
+        } else {
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "earlier-call", "status": "completed"})
+        };
+        acp.receive(update(&session, work)).unwrap();
+
+        let failed = acp
+            .receive(refusal(only_write(&steer), -32603, "Could not finish"))
+            .unwrap();
+        assert_eq!(
+            finished(&failed),
+            Some(if new_work {
+                Kind::Failed
+            } else {
+                Kind::Succeeded
+            })
+        );
+        assert!(failed.events.iter().any(|event| matches!(event,
+            Event::Error { message, fatal: false } if message == "Could not finish"
+        )));
+    }
+}
+
+#[test]
 fn a_steer_auth_or_allowance_refusal_holds_the_queue_after_older_success() {
     for (code, reason) in [
         (rpc::AUTH_REQUIRED, "Authentication required"),
