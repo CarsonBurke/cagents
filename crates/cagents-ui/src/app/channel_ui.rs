@@ -3186,19 +3186,22 @@ impl Cagents {
                 let mut has_panes = false;
                 let mut members = sidebar::ChannelMembers::default();
                 let mut notification_preview: Option<&super::notification_ui::Preview> = None;
+                let mut session_channel_title = None;
                 for (pane, id) in channel.cards.iter().enumerate() {
                     // A visiting utility pane is not what the channel holds.
                     let Some(card) = cards.get(id) else {
                         continue;
                     };
                     has_panes = true;
-                    // A session shown in several channels is named by the
-                    // first, as the sidebar lists them.
+                    // Focus also takes the first channel in durable order.
                     if let Some(session) = super::notification_ui::card_session(card) {
                         places
                             .entry(session)
                             .or_insert_with(|| crate::work_ui::SessionPlace {
-                                channel: title.as_ref().to_owned(),
+                                channel: Arc::clone(
+                                    session_channel_title
+                                        .get_or_insert_with(|| Arc::from(title.as_ref())),
+                                ),
                                 position: pane,
                             });
                     }
