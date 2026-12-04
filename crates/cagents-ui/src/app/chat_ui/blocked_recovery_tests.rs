@@ -378,10 +378,12 @@ fn blocked_fresh_keeps_source_and_draft_until_checked_close_and_rejects_stale_me
     }
 }
 
-fn shared_fresh_app() -> (
+fn shared_fresh_app(
+    connected: bool,
+) -> (
     Cagents,
     CardId,
-    crate::app::workspace_model_sync::TestModelRequests,
+    Option<crate::app::workspace_model_sync::TestModelRequests>,
 ) {
     use crate::model::{ChannelId, ProjectChannel, ProjectId};
     use crate::workspace_model::views::{Pane, Scope, View};
@@ -413,6 +415,7 @@ fn shared_fresh_app() -> (
     app.shared_views.initialize(scope, vec![pane]);
     let (publisher, requests) = crate::app::workspace_model_sync::test_model_channel();
     app.workspace_model_tx = publisher;
+    let requests = connected.then_some(requests);
 
     drop(app.handle_chat_ui(Action::StartFresh(card)));
     let closing = fresh_close_request(&app, card);
@@ -422,7 +425,7 @@ fn shared_fresh_app() -> (
 
 #[test]
 fn shared_fresh_waits_for_the_daemon_to_publish_its_exact_draft() {
-    let (mut app, card, _requests) = shared_fresh_app();
+    let (mut app, card, _requests) = shared_fresh_app(true);
     let (registry, fresh) = app.chat_ui.fresh_starts[&card].clone();
     assert!(fresh.is_unstarted());
     assert!(app.chat_ui.attempt(card).is_none());
@@ -451,11 +454,23 @@ fn shared_fresh_waits_for_the_daemon_to_publish_its_exact_draft() {
 }
 
 #[test]
+fn a_shared_fresh_with_no_publisher_returns_to_its_draft() {
+    let (app, card, _requests) = shared_fresh_app(false);
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert!(!app.chat_ui.fresh_starts.contains_key(&card));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "Keep this unsent note."
+    );
+}
+
+#[test]
 fn a_refused_shared_fresh_reports_the_reason_and_keeps_the_composer_text() {
     use crate::app::workspace_model_sync::ModelUpdate;
     use crate::workspace_model::{ModelEdit, views::Change};
 
-    let (mut app, card, requests) = shared_fresh_app();
+    let (mut app, card, requests) = shared_fresh_app(true);
+    let requests = requests.unwrap();
     let (scope, operation) = std::iter::from_fn(|| requests.try_recv().ok())
         .find_map(|edit| match edit {
             ModelEdit::ChangeView {

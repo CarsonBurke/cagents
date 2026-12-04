@@ -800,16 +800,18 @@ impl Cagents {
                 .any(|view| view.panes.iter().any(|pane| pane.id == target.card));
         self.chat_forget(target.card);
         self.cards.insert(target.card, CardRuntime::Loading);
-        self.replace_chat_conversation(target.card, replacement.clone());
         if !shared {
+            self.replace_chat_conversation(target.card, replacement.clone());
             return self.start_chat(target.card, replacement, chat::Intent::Start, None, false);
         }
 
         // Model edits and chat starts use different connections. The local
         // snapshot and pending edit don't establish what the daemon shows.
-        self.chat_ui
-            .fresh_starts
-            .insert(target.card, (self.workspace_model.identity, replacement));
+        self.chat_ui.fresh_starts.insert(
+            target.card,
+            (self.workspace_model.identity, replacement.clone()),
+        );
+        self.replace_chat_conversation(target.card, replacement);
         self.settle_fresh_chat_starts()
     }
 

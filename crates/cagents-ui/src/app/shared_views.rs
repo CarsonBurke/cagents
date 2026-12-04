@@ -3139,6 +3139,7 @@ impl Cagents {
                     }
                     _ => None,
                 };
+                let fresh = self.is_pending_fresh_chat_edit(&change);
                 let operation = creation.map_or_else(uuid::Uuid::new_v4, |card| card.as_uuid());
                 self.shared_views
                     .pending
@@ -3167,6 +3168,12 @@ impl Cagents {
                             .retain(|(id, _, _)| *id != operation);
                         self.shared_views.unqueued_creations.insert(card);
                         unqueued.push(card);
+                    }
+                    None if fresh && !queued => {
+                        self.shared_views.refused(operation);
+                        self.status = Some(TransientNotice::warning(
+                            "The shared workspace is unavailable. The conversation didn't start.",
+                        ));
                     }
                     None => {}
                 }
