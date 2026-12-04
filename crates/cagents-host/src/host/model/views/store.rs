@@ -976,7 +976,18 @@ pub(in crate::host::model) fn move_pane_with_source(
 /// in this scope or another.
 fn put(db: &Connection, scope: i64, position: i64, pane: &Pane) -> Result<(), String> {
     pane.validate()?;
-    insert(db, scope, position, pane)
+    insert(db, scope, position, pane)?;
+    // A crash can leave a receipt behind. Once the confirmed chat descriptor
+    // is saved, that receipt must no longer fence a later History reopen.
+    if let CardKind::Chat(session) = &pane.kind
+        && session
+            .proof
+            .as_ref()
+            .is_some_and(crate::model::HostSessionProof::is_complete)
+    {
+        super::super::pane_chat_starts::finish_prepared_resume(db, session.id)?;
+    }
+    Ok(())
 }
 
 /// [`put`] without validation, for panes an earlier schema already accepted.

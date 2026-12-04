@@ -28,7 +28,7 @@ const PANE_CLOSED: &str =
     "This pane was closed before the conversation could start. Nothing was started.";
 const PANE_RUNNING: &str =
     "This pane's conversation is already starting or running. Nothing was started.";
-const PANE_EDIT_BUSY: &str = "A conversation in this pane is still starting or running. Wait for it to stop, then try again.";
+const PANE_EDIT_BUSY: &str = "A conversation is starting or running in this pane. Stop it before starting a new one, or close this pane.";
 const NOT_A_CHAT: &str = "This pane no longer holds a conversation. Nothing was started.";
 const REPLACED: &str =
     "This pane moved on to another conversation before this one started. Nothing was started.";
@@ -137,17 +137,26 @@ fn allocation_writer(host: &SharedHost) -> Option<super::super::agent_execution:
 pub(super) fn validate_known_allocation(
     host: &SharedHost,
     session: &Session,
-) -> Result<bool, ProtocolError> {
+) -> Result<(), ProtocolError> {
     // Standalone legacy hosts need no pane namespace. Once present, registry
     // failures are refusals rather than permission to revive an old allocation.
     let Some(writer) = allocation_writer(host) else {
-        return Ok(false);
+        return Ok(());
     };
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
-    registry
-        .admit_pane_chat_allocation(session.id)
-        .map_err(unavailable)?
-        .ok_or_else(|| error(REPLACED))
+    let allowed = registry
+        .admit_pane_chat_allocation(session, |allocation| {
+            // A competing Start may have reserved capacity after the edit.
+            // It still needs this writer to pass its placement check.
+            host.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_live_without_chat_reservation(&allocation)
+        })
+        .map_err(unavailable)?;
+    if !allowed {
+        return Err(error(REPLACED));
+    }
+    Ok(())
 }
 
 pub(super) fn validate_resume_source(
@@ -1646,6 +1655,122 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn raw_fresh_start_reclaims_its_pane_before_or_after_the_prepared_resume_is_refused() {
+        for refused_first in [false, true] {
+            let fixture = Fixture::new();
+            let stopped = stopped_omp_pane(&fixture);
+            let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+            let fresh = stopped.fresh_start().unwrap();
+            assert_eq!(fresh.id, stopped.id);
+            assert!(fresh.is_unstarted());
+            crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &stopped, &fresh))
+                .unwrap();
+
+            let raced = if refused_first {
+                assert_eq!(
+                    start_omp_fixture(&fixture.host, prepared.clone())
+                        .unwrap_err()
+                        .message,
+                    REPLACED
+                );
+                assert!(
+                    binding(&fixture.host, fixture.request.card)
+                        .current
+                        .as_uuid()
+                        .is_nil()
+                );
+                None
+            } else {
+                // Window B can reserve capacity after A edits the pane and
+                // before either ChatStart reaches the writer.
+                Some(capacity::Reservation::new(&fixture.host, &prepared).unwrap())
+            };
+
+            // The restart in blocked_recovery sends a raw ChatStart with
+            // the old ID, with neither PaneChatStart nor source proof.
+            let response = super::super::process(
+                &fixture.host,
+                1,
+                ClientRequest::ChatStart {
+                    session: fresh,
+                    source: None,
+                    terminate_source: false,
+                    execution_environment: Default::default(),
+                },
+            )
+            .unwrap();
+            let ServerResponse::ChatAttached { session, .. } = response else {
+                panic!("the fresh provider should attach");
+            };
+            assert_eq!(session.id, stopped.id);
+            assert_eq!(
+                binding(&fixture.host, fixture.request.card).current,
+                session.id
+            );
+            assert_eq!(
+                fixture.host.lock().unwrap().chats[&session.id].session.id,
+                session.id
+            );
+            drop(raced);
+            assert_eq!(
+                start_omp_fixture(&fixture.host, prepared.clone())
+                    .unwrap_err()
+                    .message,
+                REPLACED
+            );
+            assert_eq!(
+                prepare_omp_resume(&fixture.host, &prepared)
+                    .unwrap_err()
+                    .message,
+                REPLACED
+            );
+            super::super::process(
+                &fixture.host,
+                1,
+                ClientRequest::ChatClose {
+                    chat_id: session.id,
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn publishing_a_started_resume_preserves_its_history_after_a_leftover_preparation() {
+        let fixture = Fixture::new();
+        let stopped = stopped_omp_pane(&fixture);
+        let mut started = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+        // A previous daemon published the confirmed descriptor but its
+        // completion didn't clear the prepared resume. Replaying the model
+        // publication must make the receipt irrelevant to later History.
+        started.proof = stopped.proof.clone();
+        {
+            let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+            let mut registry = writer.lock().unwrap();
+            assert!(
+                registry
+                    .adopt_resumed_chat_pane(&stopped, &started)
+                    .unwrap()
+            );
+        }
+        let fresh = started.fresh_start().unwrap();
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &started, &fresh)).unwrap();
+        let reopened = prepare_omp_resume(&fixture.host, &started).unwrap();
+        assert_ne!(reopened.id, started.id);
+        assert_eq!(reopened.launch.session_id, started.launch.session_id);
+        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+        assert!(
+            writer
+                .lock()
+                .unwrap()
+                .chat_placement(reopened.id)
+                .unwrap()
+                .panes
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn a_prepared_resume_cannot_start_after_another_window_replaces_its_source() {
         for typed in [false, true] {
             let fixture = Fixture::new();
@@ -1681,7 +1806,7 @@ for line in sys.stdin:
                 crate::host::workspace::edit(&fixture.host, 1, edit.clone())
                     .unwrap_err()
                     .message,
-                "A conversation in this pane is still starting or running. Wait for it to stop, then try again."
+                "A conversation is starting or running in this pane. Stop it before starting a new one, or close this pane."
             );
             drop(admission);
             crate::host::workspace::edit(&fixture.host, 1, edit).unwrap();

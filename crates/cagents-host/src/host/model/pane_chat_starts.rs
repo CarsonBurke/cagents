@@ -196,30 +196,39 @@ impl Registry {
         allocation_in(&self.db, allocation)
     }
 
-    /// `None` refuses the start. An admitted preparation remains recorded
-    /// until its provider is installed, so an unsuccessful launch can be retried.
+    /// A raw start may come from Start a new conversation, which keeps the
+    /// stopped chat's allocation ID. The saved draft authorizes taking over
+    /// only an empty binding or an unstarted preparation.
     pub(in crate::host) fn admit_pane_chat_allocation(
         &mut self,
-        allocation: TerminalId,
-    ) -> Result<Option<bool>, String> {
+        session: &Session,
+        live: impl FnOnce(TerminalId) -> bool,
+    ) -> Result<bool, String> {
         // Coordinate with the execution registry's separate SQLite connection,
         // not just this workspace writer's mutex. Capacity is already reserved.
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let allocation = session.id;
         let prepared = prepared_resume(&tx, allocation)?;
-        let allowed = prepared != Some(true)
-            && match allocation_binding(&tx, allocation)? {
-                Some(binding) if binding.current == allocation => binding.still_presented(&tx)?,
-                Some(_) => false,
-                None => true,
-            };
+        let binding = allocation_binding(&tx, allocation)?;
+        let allowed = if prepared == Some(true) {
+            false
+        } else if let Some(binding) = binding {
+            if binding.current == allocation {
+                binding.still_presented(&tx)?
+            } else {
+                binding.admit_fresh(&tx, session, live)?
+            }
+        } else {
+            true
+        };
         if !allowed && prepared == Some(false) {
             refuse_prepared_resume(&tx, allocation)?;
         }
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(allowed.then_some(prepared.is_some()))
+        Ok(allowed)
     }
 
     /// Re-preparing from an unstarted successor must honor the same placement
@@ -231,20 +240,35 @@ impl Registry {
         if prepared_resume(&self.db, allocation)?.is_none() {
             return Ok(false);
         }
-        Ok(self.admit_pane_chat_allocation(allocation)?.is_none())
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let stale = match prepared_resume(&tx, allocation)? {
+            None => false,
+            Some(true) => true,
+            Some(false) => {
+                let presented = match allocation_binding(&tx, allocation)? {
+                    Some(binding) if binding.current == allocation => {
+                        binding.still_presented(&tx)?
+                    }
+                    _ => false,
+                };
+                if !presented {
+                    refuse_prepared_resume(&tx, allocation)?;
+                }
+                !presented
+            }
+        };
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(stale)
     }
 
     pub(in crate::host) fn finish_prepared_resume(
         &mut self,
         allocation: TerminalId,
     ) -> Result<(), String> {
-        self.db
-            .execute(
-                "DELETE FROM pane_chat_prepared_resumes WHERE allocation=?1 AND refused=0",
-                [allocation.to_string()],
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        finish_prepared_resume(&self.db, allocation)
     }
 
     /// A fresh draft can replace a quiescent successor once the original
@@ -391,6 +415,19 @@ pub(super) fn prepared_resume(
         .map_err(|error| error.to_string())
 }
 
+pub(super) fn finish_prepared_resume(
+    db: &Connection,
+    allocation: TerminalId,
+) -> Result<(), String> {
+    if prepared_resume(db, allocation)? != Some(false) {
+        return Ok(());
+    }
+    db.prepare_cached("DELETE FROM pane_chat_prepared_resumes WHERE allocation=?1 AND refused=0")
+        .and_then(|mut statement| statement.execute([allocation.to_string()]))
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub(super) fn refuse_prepared_resume(
     tx: &rusqlite::Transaction<'_>,
     allocation: TerminalId,
@@ -418,6 +455,36 @@ struct AllocationBinding {
 }
 
 impl AllocationBinding {
+    fn admit_fresh(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        requested: &Session,
+        live: impl FnOnce(TerminalId) -> bool,
+    ) -> Result<bool, String> {
+        if !requested.is_unstarted()
+            || !matches!(views::store::saved_pane(tx, self.pane)?.map(|pane| pane.kind),
+                Some(CardKind::Chat(saved)) if saved == *requested)
+        {
+            return Ok(false);
+        }
+        if !self.current.as_uuid().is_nil() {
+            if prepared_resume(tx, self.current)? != Some(false)
+                || in_succession(self.current)
+                || live(self.current)
+                || retained_owner(self.current)?
+            {
+                return Ok(false);
+            }
+            refuse_prepared_resume(tx, self.current)?;
+        }
+        tx.execute(
+            "UPDATE pane_chat_starts SET current_allocation=?2 WHERE pane=?1",
+            params![self.pane.to_string(), requested.id.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
     fn still_presented(self, db: &Connection) -> Result<bool, String> {
         let shown = match views::store::saved_pane(db, self.pane)?.map(|pane| pane.kind) {
             // Local panes have no shared placement. A retired shared pane does.
@@ -760,7 +827,7 @@ mod tests {
         drop(registry);
 
         let path = directory.path().join("model.sqlite3");
-        assert_eq!(schema::downgrade(&path, 42).unwrap(), Some(SCHEMA_VERSION));
+        assert_eq!(schema::downgrade(&path, 43).unwrap(), Some(SCHEMA_VERSION));
         let registry = Registry::at(&path).unwrap();
         assert!(registry.pane_chat_start(legacy).unwrap().is_none());
         assert_eq!(
@@ -771,6 +838,41 @@ mod tests {
             })
         );
         assert!(prepared_resume(&registry.db, prepared).unwrap().is_none());
+    }
+
+    #[test]
+    fn downgrade_preserves_the_current_allocation_of_a_pending_resume() {
+        let (directory, mut registry, pane, source) = fixture();
+        let successor = TerminalId::new();
+        let tx = registry.db.transaction().unwrap();
+        ResumePane {
+            pane,
+            current: Some(source.id),
+        }
+        .record(&tx, &source, successor)
+        .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            prepared_resume(&registry.db, successor).unwrap(),
+            Some(false)
+        );
+        drop(registry);
+
+        let path = directory.path().join("model.sqlite3");
+        assert_eq!(schema::downgrade(&path, 43).unwrap(), Some(SCHEMA_VERSION));
+        let registry = Registry::at(&path).unwrap();
+        assert_eq!(
+            registry.pane_chat_start(pane).unwrap(),
+            Some(Binding {
+                candidate: Some(source),
+                current: successor,
+            })
+        );
+        assert_eq!(
+            registry.pane_chat_allocation(successor).unwrap(),
+            Some(successor)
+        );
+        assert_eq!(prepared_resume(&registry.db, successor).unwrap(), None);
     }
 
     #[test]

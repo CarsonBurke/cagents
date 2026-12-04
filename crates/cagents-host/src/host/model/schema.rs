@@ -239,14 +239,13 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     for step in (target + 1..=version).rev() {
         match step {
             // Schema 43 expects every pane binding to record a first send.
-            // Its saved pane descriptors remain present even for panes that
-            // only gained a binding through a resume.
+            // The saved views still describe legacy panes. Keep a nonempty
+            // owner for typed panes: the receipt alone cannot prove it never ran.
             44 => tx
                 .execute_batch(
                     "DELETE FROM pane_chat_starts WHERE candidate='null';
                      UPDATE pane_chat_starts SET current_allocation=json_extract(candidate,'$.id')
-                     WHERE current_allocation='00000000-0000-0000-0000-000000000000'
-                        OR current_allocation IN (SELECT allocation FROM pane_chat_prepared_resumes);
+                     WHERE current_allocation='00000000-0000-0000-0000-000000000000';
                      DROP TABLE pane_chat_prepared_resumes;",
                 )
                 .map_err(|error| error.to_string())?,
@@ -476,6 +475,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -509,6 +509,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         41 => &FORTY_ONE,
         42 => &FORTY_TWO,
         43 => &FORTY_THREE,
+        44 => &FORTY_FOUR,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1459,7 +1460,7 @@ mod tests {
             // records agent browser panes, schema 40 records the agent
             // runs an update stops or carries, and schema 41 those that
             // carry on a turn an update stopped. Schema 42 remembers which
-            // local draft each first send consumed. Schema 43 records prepared
+            // local draft each first send consumed. Schema 44 records prepared
             // and refused resumes separately from first-send candidates.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
@@ -1894,7 +1895,7 @@ mod tests {
         let _clear = Clear;
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");
