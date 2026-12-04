@@ -1846,7 +1846,7 @@ fn process_admitted_request(
     host: &SharedHost,
     client_id: ClientId,
     request: ClientRequest,
-    mut _shared: Option<Shared<'_>>,
+    mut shared: Option<Shared<'_>>,
     inventory_close: bool,
     stream: Option<&UnixStream>,
 ) -> Result<RequestOutcome, ProtocolError> {
@@ -2648,7 +2648,7 @@ fn process_admitted_request(
         | ClientRequest::ChatCapacitySet { .. }
         | ClientRequest::ChatReleaseInspect { .. }
         | ClientRequest::ChatRelease { .. }) => {
-            let response = super::chat::process_admitted(host, client_id, request, &mut _shared)?;
+            let response = super::chat::process_admitted(host, client_id, request, &mut shared)?;
             let mut extras = Vec::new();
             if let ServerResponse::ChatAttached { session, .. } = &response {
                 // The courier tells a new subscriber the conversation's usage limit.

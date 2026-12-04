@@ -956,14 +956,9 @@ fn chat_read_releases_admission_while_retained_presentation_waits() {
     }
 }
 
-#[test]
-fn retained_cache_reads_release_admission_and_require_the_visible_attachment() {
-    use crate::host::client::process_request;
-
-    if isolated_chat_case("CAGENTS_CHAT_CACHE_READ_PREFLIGHT_CASE") {
-        return;
-    }
-    let (host, chat_id, helper) = retained_read_fixture();
+fn retained_cache_reads(
+    chat_id: TerminalId,
+) -> [(Command, &'static str, Value, ServerResponse); 3] {
     let summary = chat::FileChangesSummary {
         request_id: 1,
         ..Default::default()
@@ -992,7 +987,7 @@ fn retained_cache_reads_release_admission_and_require_the_visible_attachment() {
         done: true,
     };
 
-    let reads = [
+    [
         (
             Command::LoadFileChanges {
                 request_id: summary.request_id,
@@ -1028,8 +1023,18 @@ fn retained_cache_reads_release_admission_and_require_the_visible_attachment() {
                 page: copy,
             },
         ),
-    ];
-    for (command, method, answer, expected) in reads {
+    ]
+}
+
+#[test]
+fn retained_cache_reads_release_admission_and_require_the_visible_attachment() {
+    use crate::{chat::failure::cache_read, host::client::process_request};
+
+    if isolated_chat_case("CAGENTS_CHAT_CACHE_READ_PREFLIGHT_CASE") {
+        return;
+    }
+    let (host, chat_id, helper) = retained_read_fixture();
+    for (command, method, answer, expected) in retained_cache_reads(chat_id) {
         for visible in [true, false] {
             let pending = helper.hold_next_json(method);
             thread::scope(|scope| {
@@ -1060,7 +1065,7 @@ fn retained_cache_reads_release_admission_and_require_the_visible_attachment() {
                     let failure =
                         response.expect_err("a hidden subscriber should receive no cached data");
                     assert_eq!(failure.code, ProtocolErrorCode::InvalidRequest);
-                    assert!(failure.message.contains("attachment changed"));
+                    assert_eq!(failure.message, cache_read::ATTACHMENT_CHANGED);
                 }
             });
         }
@@ -1074,6 +1079,139 @@ fn retained_cache_reads_release_admission_and_require_the_visible_attachment() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn retained_cache_reads_keep_agent_ownership_for_commands_and_deliveries() {
+    use crate::{
+        agent_execution::{Destination, HostedSession, Origin, Spec, Submit, Surface, Target},
+        chat::failure::cache_read,
+        host::{client::process_request, model::Registry},
+        workspace_model::ModelEdit,
+    };
+
+    let (host, chat_id, helper) = retained_read_fixture();
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().canonicalize().unwrap();
+    let mut registry = Registry::at(&repository.join("registry.sqlite3")).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: repository.clone(),
+            name: "Cache read fixture".into(),
+            kind: crate::model::ProjectKind::Folder,
+        })
+        .unwrap();
+    let accepted = registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: repository.clone(),
+                        directory: repository,
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Run owned by the agent".into(),
+                idempotency_key: "cache-read-fixture".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let session = HostedSession::Chat(host.lock().unwrap().chats[&chat_id].session.clone());
+    let agent = registry
+        .bind_agent(accepted.agent.id, None, session)
+        .unwrap();
+    assert_eq!(
+        registry.agent_for_session(chat_id).unwrap(),
+        Some(agent.clone())
+    );
+    let registry = Arc::new(std::sync::Mutex::new(registry));
+    host.lock().unwrap().execution_registry = Some(registry.clone());
+    let assert_owned = || {
+        let registry = registry.lock().unwrap();
+        assert!(!registry.agent_is_interactive(agent.id).unwrap());
+        assert!(
+            registry
+                .agent_dispatch_is_authorized(agent.id, accepted.run.id)
+                .unwrap()
+        );
+    };
+    assert_owned();
+
+    let visibility = |visible| {
+        process_request(&host, 1, ClientRequest::ChatVisibility { chat_id, visible }).unwrap();
+    };
+    for (command, method, answer, expected) in retained_cache_reads(chat_id) {
+        let command_request = ClientRequest::ChatCommand {
+            chat_id,
+            command: command.clone(),
+        };
+        let delivery_request = ClientRequest::ChatDeliver {
+            chat_id,
+            command,
+            delivery: uuid::Uuid::new_v4(),
+        };
+        for request in [command_request, delivery_request] {
+            // Client 2 stays visible. Cache admission belongs to the requesting client.
+            visibility(false);
+            let calls = helper.script.lock().unwrap().calls_of(method);
+            let rejected = process_request(&host, 1, request.clone()).unwrap_err();
+            assert_eq!(rejected, error(cache_read::HIDDEN));
+            assert_eq!(helper.script.lock().unwrap().calls_of(method), calls);
+            assert_owned();
+
+            visibility(true);
+            let pending = helper.hold_next_json(method);
+            thread::scope(|scope| {
+                let read = scope.spawn(|| process_request(&host, 1, request));
+                pending
+                    .recv_timeout(crate::test_timing::EVENTUALLY)
+                    .expect("a visible reader should reach the helper")
+                    .send(answer.clone())
+                    .unwrap();
+                assert_eq!(json!(read.join().unwrap().unwrap().0), json!(expected));
+            });
+            assert_owned();
+        }
+    }
+}
+
+#[test]
+fn retained_cache_reads_discard_a_reply_from_a_replaced_attachment() {
+    use crate::{chat::failure::cache_read, host::client::process_request};
+
+    let (host, chat_id, helper) = retained_read_fixture();
+    let [(command, method, answer, _), ..] = retained_cache_reads(chat_id);
+    let pending = helper.hold_next_json(method);
+    thread::scope(|scope| {
+        let read = scope
+            .spawn(|| process_request(&host, 1, ClientRequest::ChatCommand { chat_id, command }));
+        let reply = pending
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .expect("the old attachment should reach the helper");
+        {
+            let mut state = host.lock().unwrap();
+            let record = state.chats.get_mut(&chat_id).unwrap();
+            let replacement = record.handle.fixture_distinct_remote_attachment();
+            assert!(record.handle.same_actor(&replacement));
+            assert!(!record.handle.same_attachment(&replacement));
+            assert!(record.subscribers[&1]);
+            record.handle = replacement;
+        }
+        reply.send(answer).unwrap();
+        assert_eq!(
+            read.join().unwrap().unwrap_err(),
+            error(cache_read::ATTACHMENT_CHANGED)
+        );
+    });
 }
 
 #[test]

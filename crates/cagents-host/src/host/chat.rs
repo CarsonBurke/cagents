@@ -5828,9 +5828,7 @@ fn chat_command(
         }
         let record = attached(&state, client, chat_id)?;
         if reads_cache && !record.subscribers.get(&client).copied().unwrap_or(false) {
-            return Err(error(
-                "Make the chat visible before reading its cached content",
-            ));
+            return Err(error(chat::failure::cache_read::HIDDEN));
         }
         let handle = record.handle.clone();
         let deliveries = delivery.and_then(|_| state.chat_deliveries.clone());
@@ -5862,7 +5860,7 @@ fn chat_command(
             client,
             chat_id,
             &handle,
-            "Chat attachment changed while reading its cached content",
+            chat::failure::cache_read::ATTACHMENT_CHANGED,
         )?;
         return Ok(response);
     }
