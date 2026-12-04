@@ -16543,7 +16543,9 @@ mod row_interaction {
                         });
                     }
                 }
-                if let Some(clip) = header.bounds().intersection(viewport) {
+                // Out as far as a focused control's ring reaches, which a
+                // clip at the header's own bounds would cut top and bottom.
+                if let Some(clip) = crate::ui_controls::ring_clip(header.bounds(), viewport) {
                     renderer.with_layer(clip, |renderer| {
                         if pinned > 0.0 {
                             renderer.fill_quad(
