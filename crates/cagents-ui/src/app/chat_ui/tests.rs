@@ -7765,6 +7765,12 @@ fn the_account_clock_ticks_only_for_a_ring_on_screen() {
         Some(VisibilityClass::Visible)
     );
     assert!(app.footer_shows_account_usage());
+    chat_runtime_mut(&mut app, card).connection = Connection::AwaitingAdmission;
+    assert!(
+        !app.footer_shows_account_usage(),
+        "the admission view has no composer"
+    );
+    chat_runtime_mut(&mut app, card).connection = Connection::Draft;
     app.account_ui.set_session_usage_fixture(&system, None);
     assert!(
         !app.footer_shows_account_usage(),

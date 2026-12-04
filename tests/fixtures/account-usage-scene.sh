@@ -24,6 +24,7 @@ ne=${CAGENTS_EVIDENCE_COMMAND:-$here/../../scripts/native-evidence}
 : "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 alternate=alt-codex
+require_fixture_home CODEX_HOME "$fixture/home/$alternate"
 
 limits() { # HOME-relative Codex home, 5-hour % used, weekly % used
     "$ne" env sh -c 'now=$(date +%s)
