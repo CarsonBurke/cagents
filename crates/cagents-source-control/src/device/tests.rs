@@ -113,15 +113,18 @@ fn device_stage_keeps_the_checkout_selected_for_the_mutation_lock() {
 #[test]
 fn source_control_requests_are_answered_by_the_devices_git() {
     use cagents::repository::{
-        ChangeArea, DiffBasis, DiffContent, DiffRequest, DiffSide, MutationOutcome, PathSelection,
-        RepoPath, RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead, StageRequest,
+        ChangeArea, CommitOutcome, CommitRequest, DiffBasis, DiffContent, DiffRequest, DiffSide,
+        MutationOutcome, PathSelection, RepoPath, RepositoryReply, RepositoryRequest,
+        SnapshotOptions, SnapshotRead, StageRequest,
     };
     let directory = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(directory.path()).unwrap();
     for arguments in [
-        &["init", "-q"][..],
+        &["init", "-q", "--template="][..],
         &["config", "user.name", "Test"],
         &["config", "user.email", "test@example.invalid"],
+        &["config", "commit.gpgSign", "false"],
+        &["config", "core.hooksPath", "/dev/null"],
     ] {
         git_output(&root, arguments);
     }
@@ -193,6 +196,27 @@ fn source_control_requests_are_answered_by_the_devices_git() {
     );
     let after = snapshot(&answer);
     assert_eq!(after.status.entries[0].area, ChangeArea::Staged);
+
+    let commit = answer(RepositoryRequest::Commit {
+        request: CommitRequest {
+            worktree: root.clone(),
+            message: "#42 Keep the full subject".into(),
+        },
+        amend: false,
+    });
+    let RepositoryReply::Commit(CommitOutcome::Created { oid, warnings }) = commit else {
+        panic!("expected a created commit, got {commit:?}");
+    };
+    assert!(warnings.is_empty());
+    assert_eq!(
+        git_output(&root, &["rev-parse", "HEAD"]).strip_suffix(b"\n"),
+        Some(oid.as_str().as_bytes())
+    );
+    assert_eq!(
+        git_output(&root, &["log", "-1", "--format=%s"]),
+        b"#42 Keep the full subject\n"
+    );
+    assert!(snapshot(&answer).status.entries.is_empty());
 }
 
 #[test]

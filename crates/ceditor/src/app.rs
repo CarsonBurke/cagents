@@ -12,7 +12,7 @@ use cagents::{
     settings::{self, AppSettings, AppTheme},
     splitter::{self, Splitter},
 };
-use cagents_source_control::Index;
+use cagents_source_control::{HistoryMutations, Index};
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     editor::language::DocumentLanguage,
@@ -4327,7 +4327,11 @@ impl Application for Editor {
                         }
                         SidebarAction::ConfirmAbortOperation { kind, .. } => {
                             self.git_command(id, MutationKind::Abort, move |service, root| {
-                                service.abort_operation(root, kind, &CancellationToken::default())
+                                HistoryMutations::new(service).abort_operation(
+                                    root,
+                                    kind,
+                                    &CancellationToken::default(),
+                                )
                             })
                         }
                         SidebarAction::ContinueOperation { kind, .. } => {
@@ -4338,7 +4342,7 @@ impl Application for Editor {
                                 .unwrap_or_default();
                             let message = (kind == OperationKind::Rebase).then(|| draft.clone());
                             self.git_step(id, MutationKind::Continue, draft, move |service, root| {
-                                service.continue_operation(
+                                HistoryMutations::new(service).continue_operation(
                                     root,
                                     kind,
                                     message.as_deref(),
@@ -4353,7 +4357,11 @@ impl Application for Editor {
                                 .map(|tab| tab.navigation.commit_message().to_owned())
                                 .unwrap_or_default();
                             self.git_step(id, MutationKind::Skip, draft, move |service, root| {
-                                service.skip_operation(root, kind, &CancellationToken::default())
+                                HistoryMutations::new(service).skip_operation(
+                                    root,
+                                    kind,
+                                    &CancellationToken::default(),
+                                )
                             })
                         }
                         SidebarAction::ConfirmDiscard { request, .. } => {
@@ -4382,7 +4390,8 @@ impl Application for Editor {
                             cosmic::task::future(async move {
                                 let submitted = message.clone();
                                 let result = tokio::task::spawn_blocking(move || {
-                                    RepositoryService::system("git").commit(
+                                    let service = RepositoryService::system("git");
+                                    HistoryMutations::new(&service).commit(
                                         &CommitRequest { worktree, message },
                                         &CancellationToken::default(),
                                     )

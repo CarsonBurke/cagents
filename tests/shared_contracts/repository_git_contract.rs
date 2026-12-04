@@ -31,7 +31,7 @@ use cagents::repository::{
     SnapshotOptions, SnapshotRead, StageRequest, SystemProcessExecutor, TrackingState,
     UnstageRequest, ValidatedBranchName, ValidatedRefName,
 };
-use cagents_source_control::Index;
+use cagents_source_control::{HistoryMutations, Index};
 
 #[path = "../support/repository_git_fixture.rs"]
 mod git_fixture;
@@ -644,7 +644,7 @@ fn the_first_commit_on_an_unborn_branch_is_created() {
             .expect("staged check")
     );
 
-    let outcome = service
+    let outcome = HistoryMutations::new(&service)
         .commit(
             &CommitRequest {
                 worktree: fixture.work(),
@@ -912,8 +912,7 @@ fn a_hook_that_backgrounds_a_pipe_holder_still_releases_the_mutation_lock() {
     fixture.write("a.txt", b"two\n");
     fixture.git_in_work(&["add", "-A"]);
 
-    let command = fixture
-        .service()
+    let command = HistoryMutations::new(&fixture.service())
         .commit_command(&CommitRequest {
             worktree: fixture.work(),
             message: "hooked".into(),
@@ -1654,7 +1653,7 @@ fn a_commit_reports_the_object_id_and_message_it_created() {
     fixture.commit("initial");
 
     let service = fixture.service();
-    let empty = service
+    let empty = HistoryMutations::new(&service)
         .commit(
             &CommitRequest {
                 worktree: fixture.work(),
@@ -1671,7 +1670,7 @@ fn a_commit_reports_the_object_id_and_message_it_created() {
     fixture.write("a.txt", b"one\ntwo\n");
     fixture.git_in_work(&["add", "a.txt"]);
     let before = fixture.head();
-    let outcome = service
+    let outcome = HistoryMutations::new(&service)
         .commit(
             &CommitRequest {
                 worktree: fixture.work(),
@@ -1715,7 +1714,7 @@ fn a_commit_message_keeps_the_lines_the_user_typed() {
     let service = fixture.service();
     fixture.write("a.txt", b"two\n");
     fixture.git_in_work(&["add", "-A"]);
-    let outcome = service
+    let outcome = HistoryMutations::new(&service)
         .commit(
             &CommitRequest {
                 worktree: fixture.work(),
@@ -1738,7 +1737,7 @@ fn a_commit_message_keeps_the_lines_the_user_typed() {
     // empty message and abort the commit.
     fixture.write("a.txt", b"three\n");
     fixture.git_in_work(&["add", "-A"]);
-    let outcome = service
+    let outcome = HistoryMutations::new(&service)
         .commit(
             &CommitRequest {
                 worktree: fixture.work(),
@@ -1801,8 +1800,7 @@ fn a_merge_resolved_in_favour_of_ours_is_still_committed() {
     );
     assert_eq!(fixture.porcelain(), "");
 
-    let outcome = fixture
-        .service()
+    let outcome = HistoryMutations::new(&fixture.service())
         .commit(
             &CommitRequest {
                 worktree: fixture.work(),
@@ -1830,8 +1828,7 @@ fn a_merge_resolved_in_favour_of_ours_is_still_committed() {
         "the merge is concluded"
     );
     // And with the merge concluded, the same refusal applies again.
-    let outcome = fixture
-        .service()
+    let outcome = HistoryMutations::new(&fixture.service())
         .commit(
             &CommitRequest {
                 worktree: fixture.work(),
@@ -3518,8 +3515,7 @@ fn a_hook_that_prepends_to_the_message_does_not_fail_the_users_own_commit() {
 
     fixture.write("a.txt", b"two\n");
     fixture.git_in_work(&["add", "-A"]);
-    let outcome = fixture
-        .service()
+    let outcome = HistoryMutations::new(&fixture.service())
         .commit(
             &CommitRequest {
                 worktree: fixture.work(),
@@ -6500,7 +6496,7 @@ fn abort_restores_the_pre_merge_state_and_continue_finishes_a_rebase() {
     let cancel = CancellationToken::new();
 
     // The operation the user saw must be the one aborted.
-    let refused = service
+    let refused = HistoryMutations::new(&service)
         .abort_operation(&fixture.work(), OperationKind::Rebase, &cancel)
         .expect("abort");
     assert!(
@@ -6509,7 +6505,7 @@ fn abort_restores_the_pre_merge_state_and_continue_finishes_a_rebase() {
     );
     assert!(fixture.work().join(".git/MERGE_HEAD").exists());
 
-    let aborted = service
+    let aborted = HistoryMutations::new(&service)
         .abort_operation(&fixture.work(), OperationKind::Merge, &cancel)
         .expect("abort");
     assert!(
@@ -6525,7 +6521,7 @@ fn abort_restores_the_pre_merge_state_and_continue_finishes_a_rebase() {
     fixture.write("f.txt", b"rebased\n");
     fixture.write("g.txt", b"rebased\n");
     fixture.git_in_work(&["add", "f.txt", "g.txt"]);
-    let continued = service
+    let continued = HistoryMutations::new(&service)
         .continue_operation(
             &fixture.work(),
             OperationKind::Rebase,
@@ -6567,7 +6563,7 @@ fn an_empty_cherry_pick_is_skipped_rather_than_committed() {
     let cancel = CancellationToken::new();
     assert!(!service.has_pending_merge(&fixture.work(), &cancel).unwrap());
 
-    let committed = service
+    let committed = HistoryMutations::new(&service)
         .commit(
             &CommitRequest {
                 worktree: fixture.work(),
@@ -6582,14 +6578,14 @@ fn an_empty_cherry_pick_is_skipped_rather_than_committed() {
     );
     assert_eq!(fixture.head(), ours);
 
-    let refused = service
+    let refused = HistoryMutations::new(&service)
         .skip_operation(&fixture.work(), OperationKind::Merge, &cancel)
         .expect("skip");
     assert!(
         matches!(refused, MutationOutcome::NotApplied { .. }),
         "{refused:?}"
     );
-    let skipped = service
+    let skipped = HistoryMutations::new(&service)
         .skip_operation(&fixture.work(), OperationKind::CherryPick, &cancel)
         .expect("skip");
     assert!(
@@ -6626,8 +6622,7 @@ fn a_continue_that_stops_at_the_next_conflict_is_progress() {
 
     fixture.write("f.txt", b"resolved\n");
     fixture.git_in_work(&["add", "f.txt"]);
-    let continued = fixture
-        .service()
+    let continued = HistoryMutations::new(&fixture.service())
         .continue_operation(
             &fixture.work(),
             OperationKind::Rebase,
@@ -6755,8 +6750,7 @@ fn a_continue_with_nothing_staged_leaves_later_messages_alone() {
     let stopped = operation(&fixture).expect("stopped at the edit");
     assert_eq!(stopped.kind, OperationKind::Rebase);
 
-    let continued = fixture
-        .service()
+    let continued = HistoryMutations::new(&fixture.service())
         .continue_operation(
             &fixture.work(),
             OperationKind::Rebase,
@@ -6816,7 +6810,7 @@ fn a_refresh_sees_an_operation_that_changes_nothing_else() {
     );
     let picking = digest.expect("nothing changed recently");
 
-    service
+    HistoryMutations::new(&service)
         .skip_operation(&fixture.work(), OperationKind::CherryPick, &cancel)
         .expect("skip");
     let SnapshotRead::Changed { snapshot, .. } = read(Some(&picking)) else {
@@ -6850,8 +6844,7 @@ fn a_continue_that_stops_for_another_reason_says_why() {
     fixture.write("new.txt", b"in the way\n");
     let before = fixture.head();
 
-    let continued = fixture
-        .service()
+    let continued = HistoryMutations::new(&fixture.service())
         .continue_operation(
             &fixture.work(),
             OperationKind::Rebase,
