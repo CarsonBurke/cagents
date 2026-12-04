@@ -59,7 +59,7 @@ const fn const_str_eq(a: &str, b: &str) -> bool {
 pub(super) fn return_run_message_in(
     db: &Connection,
     run: crate::model::RunId,
-) -> Result<bool, String> {
+) -> Result<bool, super::ExecutionError> {
     db.execute(
         "UPDATE messages SET state = 'pending', delivered_session = NULL, settled_ms = NULL
          WHERE state = 'delivered' AND id = (
@@ -68,7 +68,7 @@ pub(super) fn return_run_message_in(
         params![run.to_string(), MESSAGE_RUN_KEY],
     )
     .map(|changed| changed == 1)
-    .map_err(|error| error.to_string())
+    .map_err(Into::into)
 }
 
 /// Marks message `?1` read by session `?2` at `?3`. One still pending is

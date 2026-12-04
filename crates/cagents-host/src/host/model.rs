@@ -48,7 +48,7 @@ mod execution_deltas;
 #[cfg(any(debug_assertions, feature = "development"))]
 pub(crate) mod fixture_seed;
 pub(super) mod floor;
-pub(super) use execution::{AuthorityError, NativeObservationError, ResidentRelease, Retained};
+pub(super) use execution::{AuthorityError, ExecutionError, ResidentRelease, Retained};
 mod lineage;
 mod mailbox;
 pub(super) use execution::{

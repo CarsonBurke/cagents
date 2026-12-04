@@ -3,7 +3,7 @@
 use super::{IdentityPublication, announce, now, persist_confirmed_identity};
 use crate::{
     agent_execution::Update,
-    host::{automations, model::NativeObservationError, service, state::SharedHost},
+    host::{automations, model::ExecutionError, service, state::SharedHost},
     model::{RunId, TerminalId},
 };
 use std::{
@@ -35,7 +35,7 @@ struct Queue {
 }
 
 struct Failure {
-    since: Instant,
+    unclassified_since: Option<Instant>,
     retry_at: Instant,
     warn_at: Instant,
     delay: Duration,
@@ -55,18 +55,25 @@ impl Queue {
             .is_none_or(|failure| at >= failure.retry_at)
     }
 
-    fn failed(&mut self, at: Instant) -> RetryDecision {
+    fn failed(&mut self, at: Instant, may_poison: bool) -> RetryDecision {
         let failure = self.failure.get_or_insert(Failure {
-            since: at,
+            unclassified_since: None,
             retry_at: at,
             warn_at: at,
             delay: RETRY,
         });
-        let abandon_at = failure.since + RETRY_WINDOW;
-        if at >= abandon_at {
-            return RetryDecision::Complete;
+        failure.retry_at = at + failure.delay;
+        if may_poison {
+            let abandon_at = *failure.unclassified_since.get_or_insert(at) + RETRY_WINDOW;
+            if at >= abandon_at {
+                return RetryDecision::Complete;
+            }
+            failure.retry_at = failure.retry_at.min(abandon_at);
+        } else {
+            // A storage outage is independent of this observation. Keep the
+            // evidence even if it takes longer than the poison retry window.
+            failure.unclassified_since = None;
         }
-        failure.retry_at = (at + failure.delay).min(abandon_at);
         failure.delay = (failure.delay * 2).min(MAX_RETRY_DELAY);
         if at >= failure.warn_at {
             failure.warn_at = at + WARN_INTERVAL;
@@ -120,7 +127,7 @@ pub(in crate::host) fn observed(
 }
 
 /// Drain a joined local actor before removing its attachment or settling its
-/// remaining runs as stopped. Keep retryable writes pending within their window.
+/// remaining runs as stopped. Keep writes pending while storage is unavailable.
 pub(in crate::host) fn flush_observations(
     host: &SharedHost,
     session: TerminalId,
@@ -178,7 +185,7 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
                     &observation.update,
                     observation.at,
                 ),
-                None => Err(NativeObservationError::Retry(
+                None => Err(ExecutionError::Storage(
                     "The agent execution registry is unavailable".into(),
                 )),
             };
@@ -208,10 +215,10 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
                 {
                     return Ok(());
                 }
-                let retry = if let Err(NativeObservationError::Retry(_)) = &result {
-                    queue.failed(Instant::now())
-                } else {
-                    RetryDecision::Complete
+                let retry = match &result {
+                    Err(ExecutionError::Retry(_)) => queue.failed(Instant::now(), true),
+                    Err(ExecutionError::Storage(_)) => queue.failed(Instant::now(), false),
+                    _ => RetryDecision::Complete,
                 };
                 if retry == RetryDecision::Complete {
                     queue.observations.pop_front();
@@ -241,11 +248,11 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
                         }
                     }
                 }
-                Err(NativeObservationError::Reject(error)) => {
+                Err(ExecutionError::Reject(error)) => {
                     tracing::warn!(%error, chat = %session.id, %instance, %run,
                         "discarding provider execution observation for an unusable registry record");
                 }
-                Err(NativeObservationError::Retry(error)) => match retry {
+                Err(ExecutionError::Retry(error) | ExecutionError::Storage(error)) => match retry {
                     RetryDecision::Warn => {
                         tracing::warn!(%error, chat = %session.id, %instance, %run,
                             "provider execution observation is pending");
@@ -278,22 +285,45 @@ mod tests {
     fn retries_back_off_warn_periodically_and_expire() {
         let start = Instant::now();
         let mut queue = Queue::default();
-        assert_eq!(queue.failed(start), RetryDecision::Warn);
+        assert_eq!(queue.failed(start, true), RetryDecision::Warn);
         assert!(!queue.ready(start));
         let second_attempt = start + RETRY;
         assert!(queue.ready(second_attempt));
-        assert_eq!(queue.failed(second_attempt), RetryDecision::Wait);
+        assert_eq!(queue.failed(second_attempt, true), RetryDecision::Wait);
         assert!(!queue.ready(second_attempt + RETRY));
         assert!(queue.ready(second_attempt + RETRY * 2));
 
         let warning_at = start + WARN_INTERVAL;
-        assert_eq!(queue.failed(warning_at), RetryDecision::Warn);
-        assert_eq!(queue.failed(warning_at + RETRY), RetryDecision::Wait);
+        assert_eq!(queue.failed(warning_at, true), RetryDecision::Warn);
+        assert_eq!(queue.failed(warning_at + RETRY, true), RetryDecision::Wait);
         let end = start + RETRY_WINDOW;
-        assert_eq!(queue.failed(end - RETRY), RetryDecision::Warn);
+        assert_eq!(queue.failed(end - RETRY, true), RetryDecision::Warn);
         assert!(!queue.ready(end - RETRY));
         assert!(queue.ready(end));
-        assert_eq!(queue.failed(end), RetryDecision::Complete);
+        assert_eq!(queue.failed(end, true), RetryDecision::Complete);
+    }
+
+    #[test]
+    fn storage_outages_keep_evidence_past_the_poison_retry_window() {
+        let disk_full = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        );
+        assert!(matches!(
+            ExecutionError::from(disk_full),
+            ExecutionError::Storage(_)
+        ));
+
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        assert_eq!(queue.failed(start, false), RetryDecision::Warn);
+        let long_outage = start + RETRY_WINDOW * 2;
+        assert_eq!(queue.failed(long_outage, false), RetryDecision::Warn);
+        assert!(queue.ready(long_outage + MAX_RETRY_DELAY));
+        assert_eq!(
+            queue.failed(long_outage + MAX_RETRY_DELAY, true),
+            RetryDecision::Wait
+        );
     }
 }
 
