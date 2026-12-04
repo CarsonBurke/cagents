@@ -5386,10 +5386,20 @@ impl Actor {
         drop(store);
         if let Err(error) = removal {
             tracing::warn!(%error, "undelivered queued rows could not be removed");
+            let warning =
+                "The transcript may still show queued messages that did not reach the agent.";
+            let message = self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .error
+                .as_ref()
+                .map_or_else(
+                    || warning.to_owned(),
+                    |cause| format!("{warning}\n\n{cause}"),
+                );
             self.apply(Event::Error {
-                message:
-                    "The transcript may still show queued messages that did not reach the agent."
-                        .into(),
+                message,
                 fatal: false,
             });
         }

@@ -448,10 +448,13 @@ fn assert_successor(successor: Successor) {
             "exact queued input must be recoverable"
         );
         if reject_removal {
+            let error = final_snapshot.error.as_deref().unwrap();
+            let (warning, cause) = error.split_once("\n\n").unwrap();
             assert_eq!(
-                final_snapshot.error.as_deref(),
-                Some("The transcript may still show queued messages that did not reach the agent.")
+                warning,
+                "The transcript may still show queued messages that did not reach the agent."
             );
+            assert!(cause.starts_with(&handle.failure().unwrap()));
         } else {
             assert_eq!(transcript, [PROMPT, REPLY]);
         }

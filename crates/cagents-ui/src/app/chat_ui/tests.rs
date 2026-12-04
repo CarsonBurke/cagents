@@ -31844,7 +31844,7 @@ fn early_completed_queues_recover_in_delivery_order() {
             snapshot.exited = true;
             let warning =
                 "The transcript may still show queued messages that did not reach the agent.";
-            snapshot.error = Some(warning.into());
+            snapshot.error = Some(format!("{warning}\n\nProvider stdin: Broken pipe"));
             snapshot.items = vec![item(
                 "acp:3",
                 chat::Role::User,
