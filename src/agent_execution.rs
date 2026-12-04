@@ -224,6 +224,7 @@ impl std::fmt::Display for Lineage {
 /// Assigned after caller authentication. A raw parent ID in a request grants
 /// no authority to address another session's children.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub enum Origin {
     User,
     /// Started by a session; every session of its lineage owns it.
@@ -233,6 +234,33 @@ pub enum Origin {
     Automation {
         id: uuid::Uuid,
     },
+    /// Started by a saved command from the browser.
+    Browser,
+}
+
+/// The first protocol whose execution receipts identify browser command runs.
+pub(crate) const BROWSER_ORIGIN_PROTOCOL: u16 = 271;
+
+impl Serialize for Origin {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Older CLI clients show browser-started work as user-started. This
+        // projection is only applied to IPC; the daemon keeps its exact origin.
+        let origin = if matches!(self, Self::Browser)
+            && !serializer.is_human_readable()
+            && crate::terminal_ipc::encoding_before(BROWSER_ORIGIN_PROTOCOL)
+        {
+            &Self::User
+        } else {
+            self
+        };
+        Self::serialize(origin, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Origin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -965,6 +993,52 @@ pub enum ProviderEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_origin_appends_a_tag_and_projects_as_user_for_older_ipc_peers() {
+        use crate::terminal_ipc::{
+            CANDIDATE_LINE_PROTOCOL, PROTOCOL_VERSION, ServerMessage, ServerResponse, encoding_for,
+        };
+
+        let origins = [
+            Origin::User,
+            Origin::Child {
+                parent: Lineage(TerminalId::new()),
+            },
+            Origin::Automation {
+                id: uuid::Uuid::new_v4(),
+            },
+            Origin::Browser,
+        ];
+        for (tag, origin) in origins.iter().enumerate() {
+            let encoded = encoding_for(PROTOCOL_VERSION, || postcard::to_stdvec(origin)).unwrap();
+            assert_eq!(encoded[0], tag as u8);
+            assert_eq!(&postcard::from_bytes::<Origin>(&encoded).unwrap(), origin);
+        }
+        let before_browser = encoding_for(BROWSER_ORIGIN_PROTOCOL - 1, || {
+            postcard::to_stdvec(&Origin::Browser)
+        })
+        .unwrap();
+        assert_eq!(before_browser, postcard::to_stdvec(&Origin::User).unwrap());
+        let (browser, user, persisted) = encoding_for(CANDIDATE_LINE_PROTOCOL, || {
+            let mut agent = Agent::fixture_placed_in(ChannelId::new());
+            let closed = |agent| ServerMessage::Response {
+                response: ServerResponse::Agent(Reply::Closed(agent)),
+            };
+            let user = postcard::to_stdvec(&closed(agent.clone())).unwrap();
+            agent.origin = Origin::Browser;
+            (
+                postcard::to_stdvec(&closed(agent)).unwrap(),
+                user,
+                serde_json::to_string(&Origin::Browser).unwrap(),
+            )
+        });
+        assert_eq!(browser, user);
+        assert_eq!(
+            serde_json::from_str::<Origin>(&persisted).unwrap(),
+            Origin::Browser
+        );
+    }
 
     #[test]
     fn agent_labels_share_a_bounded_first_line_without_formatting_controls() {

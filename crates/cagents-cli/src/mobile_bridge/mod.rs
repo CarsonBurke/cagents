@@ -80,6 +80,7 @@ fn serve(socket: &Path, input: &mut impl BufRead, outbox: &Outbox) -> Result<(),
         outbox.error(
             None,
             api::Error {
+                open_url: None,
                 code: api::ErrorCode::UnsupportedApi,
                 message: format!(
                     "This computer's cagents speaks mobile API {}–{}; the app speaks {}–{}. Update {}.",
@@ -364,7 +365,12 @@ impl Outbox {
     }
 
     pub fn ok(&self, id: u64) {
-        self.send(api::ServerLine::Ok { id, page: None });
+        self.send(api::ServerLine::Ok {
+            id,
+            page: None,
+            commands: None,
+            session: None,
+        });
     }
 
     pub fn error(&self, id: Option<u64>, error: api::Error) {
@@ -378,6 +384,7 @@ impl Outbox {
 
 fn bad_request(message: &str) -> api::Error {
     api::Error {
+        open_url: None,
         code: api::ErrorCode::BadRequest,
         message: message.into(),
     }
@@ -579,6 +586,7 @@ impl Bridge {
                 // slot until the daemon replies or the watch ends.
                 if Arc::strong_count(&self.upload_slot) != 1 {
                     return Err(Failure::Refused(api::Error {
+                        open_url: None,
                         code: api::ErrorCode::Unavailable,
                         message: "Another image is still sending.".into(),
                     }));
@@ -645,6 +653,13 @@ impl Bridge {
                         .collect(),
                 },
             ),
+            api::Call::ListCommands {} | api::Call::RunCommand { .. } => {
+                Err(Failure::Refused(api::Error {
+                    open_url: None,
+                    code: api::ErrorCode::Unavailable,
+                    message: "Saved commands are not yet supported over this connection.".into(),
+                }))
+            }
         }
     }
 
@@ -690,6 +705,7 @@ impl Bridge {
         )
         .map_err(|error| {
             Failure::Refused(api::Error {
+                open_url: None,
                 code: api::ErrorCode::Unavailable,
                 message: format!("Could not follow the conversation: {error}"),
             })
@@ -710,6 +726,7 @@ impl Bridge {
             )
             .map_err(|error| {
                 Failure::Refused(api::Error {
+                    open_url: None,
                     code: api::ErrorCode::Unavailable,
                     message: format!("Could not follow the terminal: {error}"),
                 })
@@ -732,6 +749,7 @@ impl Bridge {
         request.validate().map_err(Failure::Refused)?;
         let slot = self.detail.reserve().ok_or_else(|| {
             Failure::Refused(api::Error {
+                open_url: None,
                 code: api::ErrorCode::Unavailable,
                 message: "Another transcript detail is still loading.".into(),
             })
@@ -748,12 +766,14 @@ impl Bridge {
         let conversations = self.conversations.lock().unwrap();
         let Some((_, watch)) = conversations.get(&session) else {
             return Err(Failure::Refused(api::Error {
+                open_url: None,
                 code: api::ErrorCode::NotWatching,
                 message: "Open the conversation before acting on it.".into(),
             }));
         };
         if !watch.send(command) {
             return Err(Failure::Refused(api::Error {
+                open_url: None,
                 code: api::ErrorCode::NotWatching,
                 message: "The conversation is no longer followed; open it again.".into(),
             }));
@@ -787,6 +807,7 @@ impl Failure {
                 outbox.error(
                     Some(id),
                     api::Error {
+                        open_url: None,
                         code: api::ErrorCode::Unavailable,
                         message: message.clone(),
                     },
@@ -819,6 +840,7 @@ fn daemon_lost(error: cagents::control::ControlError) -> Failure {
 
 fn not_found(message: &str) -> api::Error {
     api::Error {
+        open_url: None,
         code: api::ErrorCode::NotFound,
         message: message.into(),
     }
@@ -846,6 +868,7 @@ fn parse_request(line: &[u8]) -> Result<api::Request, (Option<u64>, api::Error)>
                 id,
                 match op {
                     Some(op) if !known => api::Error {
+                        open_url: None,
                         code: api::ErrorCode::UnknownOp,
                         message: format!("This computer's cagents doesn't know {op:?}."),
                     },

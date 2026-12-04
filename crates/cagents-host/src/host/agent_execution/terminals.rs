@@ -112,6 +112,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         } => Access::AccountReset,
         R::Agent { authority, .. }
         | R::Automation { authority, .. }
+        | R::Command { authority, .. }
         | R::SignDeviceChallenge { authority, .. } => Access::Scoped(authority),
         R::ReserveTerminalIds
         | R::CompletePendingTerminal { .. }
@@ -214,7 +215,7 @@ pub(in crate::host) fn authenticate(
     }
     let lineage = match super::origin(host, authority).map_err(denied)? {
         Origin::Child { parent } => parent,
-        Origin::User | Origin::Automation { .. } => {
+        Origin::User | Origin::Automation { .. } | Origin::Browser => {
             return Err(denied(
                 "Only an agent session's capability can authenticate",
             ));
@@ -563,13 +564,14 @@ pub(in crate::host) fn authorize_move(
     )))
 }
 
-/// A linked computer's session sends its agent and automation requests on the
+/// A linked computer's session sends its scoped requests on the
 /// connection it proved, carrying the capability that proof issued; each is
 /// then held to that capability's scope as it is handled. Any other authority
 /// on that connection is refused, as on a local session's.
 fn own_peer_request(host: &SharedHost, client_id: ClientId, request: &ClientRequest) -> bool {
-    let (ClientRequest::Agent { authority, .. } | ClientRequest::Automation { authority, .. }) =
-        request
+    let (ClientRequest::Agent { authority, .. }
+    | ClientRequest::Automation { authority, .. }
+    | ClientRequest::Command { authority, .. }) = request
     else {
         return false;
     };
@@ -589,8 +591,9 @@ fn carries_foreign_peer_capability(
     client_id: ClientId,
     request: &ClientRequest,
 ) -> bool {
-    let (ClientRequest::Agent { authority, .. } | ClientRequest::Automation { authority, .. }) =
-        request
+    let (ClientRequest::Agent { authority, .. }
+    | ClientRequest::Automation { authority, .. }
+    | ClientRequest::Command { authority, .. }) = request
     else {
         return false;
     };

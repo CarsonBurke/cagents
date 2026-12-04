@@ -1,0 +1,646 @@
+//! Saved command contracts shared by the daemon, CLI and windows.
+//!
+//! IPC uses postcard. Definitions, listed summaries and run requests each
+//! carry a payload version. Freeze the fields inside each released version.
+//! To grow one, keep its original layout as V1, add a new payload version, and
+//! use the negotiated peer protocol to select a version the peer understands.
+//! JSON uses named fields and defaults for new optional data. A command run
+//! wraps the ordinary execution receipt to preserve its existing layout.
+
+use std::{fmt, path::PathBuf, time::UNIX_EPOCH};
+
+use serde::{Deserialize, Deserializer, Serialize, de};
+use uuid::Uuid;
+
+pub use crate::account::routing::{ScoredWindow, UsageGap};
+use crate::{
+    account::{
+        AccountId,
+        routing::{RoutingAlternative, RoutingBasis, RoutingEvaluation, RoutingRefusal},
+    },
+    agent::Provider,
+    agent_execution::{self, Lineage},
+    github_identity::GitHubRepoKey,
+    model::{AgentId, RunId},
+};
+
+pub const MAX_INPUT_BYTES: usize = 4 * 1024;
+pub const MAX_PAGE: usize = 100;
+pub const MAX_CAUSE_CHAIN: usize = 16;
+/// Run history carries decisions inline, so bound each refusal trace.
+pub const MAX_REFUSED_CANDIDATES: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    List {
+        after: Option<Uuid>,
+        limit: u32,
+    },
+    Show {
+        id: Uuid,
+    },
+    Create {
+        request: Uuid,
+        #[serde(with = "versioned")]
+        definition: Definition,
+    },
+    Edit {
+        request: Uuid,
+        id: Uuid,
+        revision: u64,
+        #[serde(with = "versioned")]
+        definition: Definition,
+    },
+    Remove {
+        id: Uuid,
+        revision: u64,
+    },
+    Run(#[serde(with = "versioned")] RunRequest),
+    History {
+        command: Uuid,
+        before: Option<HistoryCursor>,
+        limit: u32,
+    },
+    Proposals {
+        after: Option<Uuid>,
+        limit: u32,
+    },
+    Proposal {
+        id: Uuid,
+    },
+    ResolveProposal {
+        id: Uuid,
+        revision: u64,
+        approved: bool,
+    },
+    ShowRun {
+        id: RunId,
+    },
+    ConfirmRun {
+        id: RunId,
+        approved: bool,
+    },
+    Find {
+        name: String,
+    },
+    /// Read pending consent when a window opens or after reconnecting.
+    PendingRunConfirmations {
+        after: Option<RunId>,
+        limit: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Response {
+    Listed(#[serde(with = "versioned")] Vec<Summary>),
+    Command(Box<Command>),
+    Removed,
+    Run(Box<RunOutcome>),
+    History(Vec<RunSummary>),
+    Proposals(Vec<ProposalSummary>),
+    Proposal(Box<Proposal>),
+    RunStatus(Box<Run>),
+    Refused(RunError),
+    RunConfirmations(Vec<RunSummary>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Command {
+    pub id: Uuid,
+    pub revision: u64,
+    #[serde(with = "versioned")]
+    pub definition: Definition,
+    pub created_by: CreatedBy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub id: Uuid,
+    pub revision: u64,
+    pub name: String,
+    pub description: String,
+    pub accepts: Accepts,
+    pub input_label: Option<String>,
+    pub providers: Vec<Provider>,
+    pub created_by: CreatedBy,
+    /// Unix milliseconds when the current revision was published.
+    pub updated_at: u64,
+    /// Unix milliseconds when the most recent run was accepted.
+    pub last_run_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Definition {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub accepts: Accepts,
+    pub prompt: String,
+    #[serde(default)]
+    pub input_label: Option<String>,
+    pub variants: Vec<Variant>,
+    #[serde(default)]
+    pub accounts: Accounts,
+    #[serde(default)]
+    pub session: Session,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accepts {
+    Nothing,
+    PullRequest,
+    Issue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Variant {
+    pub provider: Provider,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accounts {
+    #[default]
+    Auto,
+    Pinned(Vec<AccountId>),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Session {
+    #[default]
+    Foreground,
+    Background,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CreatedBy {
+    User,
+    Agent { lineage: Lineage, name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Change {
+    Create,
+    Edit { command: Uuid, revision: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub id: Uuid,
+    pub revision: u64,
+    pub owner: Lineage,
+    pub change: Change,
+    #[serde(with = "versioned")]
+    pub requested: Definition,
+    /// The definition with the proposer's permission ceiling applied.
+    #[serde(with = "versioned")]
+    pub definition: Definition,
+    pub created_ms: u64,
+    pub state: ProposalState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalSummary {
+    pub id: Uuid,
+    pub revision: u64,
+    pub owner: Lineage,
+    pub change: Change,
+    pub name: String,
+    pub state: ProposalState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProposalState {
+    Pending,
+    Approved { command: Uuid, revision: u64 },
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubjectKind {
+    PullRequest,
+    Issue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Subject {
+    pub kind: SubjectKind,
+    /// Omitted for a number relative to the selected project.
+    pub repository: Option<GitHubRepoKey>,
+    pub number: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRequest {
+    pub command: Uuid,
+    pub revision: u64,
+    pub subject: Option<Subject>,
+    pub input: Option<String>,
+    /// Selected project or CLI working project. For a subject URL, a matching
+    /// project takes precedence.
+    pub project: Option<PathBuf>,
+    pub agent: Option<AgentId>,
+    pub idempotency_key: Uuid,
+    /// An explicit account choice for this run, within the command's accounts.
+    pub account: Option<AccountId>,
+}
+
+mod versioned {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    enum Payload<T> {
+        V1(T),
+    }
+
+    pub(super) fn serialize<T: Serialize, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            value.serialize(serializer)
+        } else {
+            Payload::V1(value).serialize(serializer)
+        }
+    }
+
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        if deserializer.is_human_readable() {
+            T::deserialize(deserializer)
+        } else {
+            let Payload::V1(value) = Payload::deserialize(deserializer)?;
+            Ok(value)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRun {
+    pub command: Uuid,
+    pub revision: u64,
+    pub hook: Option<HookId>,
+    pub cause_chain: CauseChain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HookId(pub Uuid);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Cause {
+    Hook(HookId),
+    Run(RunId),
+}
+
+/// Ancestor IDs in execution order. Hook loop detection compares typed IDs:
+/// any hook ancestor suppresses downstream hook dispatch, irrespective of its
+/// event or subject. Run and hook IDs never compare equal across kinds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct CauseChain(Vec<Cause>);
+
+impl CauseChain {
+    pub fn as_slice(&self) -> &[Cause] {
+        &self.0
+    }
+
+    pub fn push(&mut self, cause: Cause) -> Result<(), CauseChainFull> {
+        if self.0.len() == MAX_CAUSE_CHAIN {
+            return Err(CauseChainFull);
+        }
+        self.0.push(cause);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("A command can have at most 16 causes")]
+pub struct CauseChainFull;
+
+impl<'de> Deserialize<'de> for CauseChain {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = CauseChain;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "at most {MAX_CAUSE_CHAIN} command causes")
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut chain = CauseChain::default();
+                while let Some(cause) = sequence.next_element()? {
+                    chain.push(cause).map_err(de::Error::custom)?;
+                }
+                Ok(chain)
+            }
+        }
+
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub summary: RunSummary,
+    pub execution: agent_execution::Run,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub id: RunId,
+    pub agent: AgentId,
+    pub provenance: CommandRun,
+    pub origin: agent_execution::Origin,
+    pub subject: Option<Subject>,
+    pub input: Option<String>,
+    pub project: PathBuf,
+    pub session: Session,
+    pub routing: Option<RoutingDecision>,
+    pub accepted_ms: u64,
+    pub state: agent_execution::State,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryCursor {
+    pub accepted_ms: u64,
+    pub run: RunId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunOutcome {
+    Started(RunSummary),
+    AlreadyRunning(RunSummary),
+    Replayed(RunSummary),
+    /// A foreground request accepted without an open app window.
+    ContinuedInBackground(RunSummary),
+    AwaitingConfirmation(RunSummary),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum RunError {
+    #[error("Commands are not yet supported")]
+    Unsupported,
+    #[error("{0}")]
+    InvalidRequest(String),
+    #[error("This command was removed or renamed")]
+    CommandUnavailable { command: Uuid },
+    #[error("The command changed since it was listed (current revision {current_revision})")]
+    CommandChanged { current_revision: u64 },
+    #[error("Open a project for {}", repository.gh_selector())]
+    UnknownRepository { repository: GitHubRepoKey },
+    #[error("Choose a project for {}", repository.gh_selector())]
+    AmbiguousRepository {
+        repository: GitHubRepoKey,
+        projects: Vec<PathBuf>,
+    },
+    #[error("Project {} is closed", project.display())]
+    ProjectClosed { project: PathBuf },
+    #[error("Select a project to run this command")]
+    NoFocusedProject,
+    #[error("No eligible account{}", reset_notice(earliest.as_ref()))]
+    NoEligibleAccount { earliest: Option<AccountReset> },
+    #[error("Sign in to {} to run this command", provider.label())]
+    LoginNeeded {
+        provider: Provider,
+        account: Option<AccountId>,
+    },
+    #[error("{} does not offer the model {model}", provider.label())]
+    ModelNotOffered { provider: Provider, model: String },
+    #[error("Could not read GitHub context: {0}")]
+    ContextUnavailable(String),
+    #[error("{0}")]
+    PermissionDenied(String),
+    #[error("This request ID was already used for different work")]
+    IdempotencyConflict,
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("A command named {name:?} already exists")]
+    CommandNameTaken { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountReset {
+    pub provider: Provider,
+    pub account: AccountId,
+    pub reset_ms: u64,
+}
+
+fn reset_notice(earliest: Option<&AccountReset>) -> String {
+    let Some(reset) = earliest else {
+        return String::new();
+    };
+    let now_ms = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis();
+    let remaining_ms = u128::from(reset.reset_ms).saturating_sub(now_ms);
+    if remaining_ms == 0 {
+        return format!(". The earliest {} reset has passed", reset.provider.label());
+    }
+    let minutes = remaining_ms.div_ceil(60_000);
+    format!(
+        ". The earliest {} account resets in {minutes} min",
+        reset.provider.label()
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingDecision {
+    pub provider: Provider,
+    pub account: AccountId,
+    pub model: Option<String>,
+    pub reason: RoutingReason,
+    pub effort: Option<String>,
+    /// Index in the command revision's provider variants, starting at zero.
+    #[serde(default)]
+    pub variant_index: u32,
+    pub window: Option<ScoredWindow>,
+    #[serde(default)]
+    pub refused: Vec<RefusedCandidate>,
+}
+
+impl RoutingDecision {
+    /// Capture the winning route and its evidence at the time of evaluation.
+    pub fn from_evaluation(evaluation: &RoutingEvaluation) -> Option<Self> {
+        let chosen = evaluation.chosen()?;
+        let (window, reason) = match chosen.outcome.as_ref().ok()? {
+            RoutingBasis::Pace(score) => (
+                Some(score.window),
+                RoutingReason::PaceSurplus {
+                    remaining_basis_points: score.remaining_basis_points,
+                    window_remaining_basis_points: score.window_remaining_basis_points,
+                    in_flight_debit_basis_points: score.in_flight_debit_basis_points,
+                    reset_ms: score.reset_ms,
+                },
+            ),
+            RoutingBasis::Unmeasured(gap) => (None, RoutingReason::MissingUsage { gap: *gap }),
+        };
+        let refused = evaluation
+            .alternatives()
+            .filter_map(|(candidate, alternative)| {
+                let RoutingAlternative::Refused(refusal) = alternative else {
+                    return None;
+                };
+                Some(RefusedCandidate {
+                    provider: candidate.provider,
+                    account: Some(candidate.account.clone()),
+                    variant_index: candidate.variant_index,
+                    reason: refusal.into(),
+                })
+            })
+            .take(MAX_REFUSED_CANDIDATES)
+            .collect();
+        Some(Self {
+            provider: chosen.provider,
+            account: chosen.account.clone(),
+            model: chosen.model.clone(),
+            reason,
+            effort: chosen.effort.clone(),
+            variant_index: chosen.variant_index,
+            window,
+            refused,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedCandidate {
+    pub provider: Provider,
+    pub account: Option<AccountId>,
+    pub variant_index: u32,
+    pub reason: RefusalReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RefusalReason {
+    LoginNeeded,
+    Limited {
+        reset_ms: Option<u64>,
+    },
+    ModelNotOffered,
+    PermissionDenied,
+    AccountUnavailable,
+    LowAllowance {
+        window: ScoredWindow,
+        /// Remaining allowance after subtracting the in-flight debit.
+        remaining_basis_points: u16,
+        /// Unix milliseconds when all known low allowances have reset.
+        reset_ms: Option<u64>,
+    },
+    Disabled,
+    UsageUnconfirmed {
+        gap: UsageGap,
+    },
+    OutsidePinnedSet,
+}
+
+impl From<&RoutingRefusal> for RefusalReason {
+    fn from(refusal: &RoutingRefusal) -> Self {
+        match *refusal {
+            RoutingRefusal::LoginNeeded => Self::LoginNeeded,
+            RoutingRefusal::Limited { reset_ms } => Self::Limited { reset_ms },
+            RoutingRefusal::ModelNotOffered => Self::ModelNotOffered,
+            RoutingRefusal::PermissionDenied => Self::PermissionDenied,
+            RoutingRefusal::AccountUnavailable => Self::AccountUnavailable,
+            RoutingRefusal::LowAllowance {
+                window,
+                remaining_basis_points,
+                reset_ms,
+                ..
+            } => Self::LowAllowance {
+                window,
+                remaining_basis_points,
+                reset_ms,
+            },
+            RoutingRefusal::Disabled => Self::Disabled,
+            RoutingRefusal::UsageUnconfirmed { gap } => Self::UsageUnconfirmed { gap },
+            RoutingRefusal::OutsidePinnedSet => Self::OutsidePinnedSet,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoutingReason {
+    SelectedAccount,
+    PaceSurplus {
+        /// Provider-reported allowance before the in-flight debit.
+        remaining_basis_points: u16,
+        /// Fraction of the window's time remaining, in basis points.
+        window_remaining_basis_points: u16,
+        in_flight_debit_basis_points: u16,
+        /// Absolute reset time in Unix milliseconds.
+        reset_ms: Option<u64>,
+    },
+    MissingUsage {
+        gap: UsageGap,
+    },
+    UserOverride,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventKind {
+    PullRequestOpened,
+    PullRequestMerged,
+    PullRequestChecksFailed,
+    ReviewRequested,
+    AgentFinished {
+        outcome: Option<agent_execution::State>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hook {
+    pub id: HookId,
+    pub command: Uuid,
+    pub event: EventKind,
+    pub repository: Option<GitHubRepoKey>,
+    pub enabled: bool,
+    pub enabled_ms: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cause_chain_is_typed_and_bounded_on_the_wire() {
+        let id = Uuid::new_v4();
+        let hook = Cause::Hook(HookId(id));
+        let run = Cause::Run(RunId::from(id));
+        assert_ne!(hook, run);
+        let mut chain = CauseChain::default();
+        for _ in 0..MAX_CAUSE_CHAIN {
+            chain.push(hook).unwrap();
+        }
+        assert_eq!(chain.push(run), Err(CauseChainFull));
+
+        let bytes = postcard::to_stdvec(&chain).unwrap();
+        assert_eq!(postcard::from_bytes::<CauseChain>(&bytes).unwrap(), chain);
+        let too_long = vec![hook; MAX_CAUSE_CHAIN + 1];
+        let bytes = postcard::to_stdvec(&too_long).unwrap();
+        assert!(postcard::from_bytes::<CauseChain>(&bytes).is_err());
+        let too_long = serde_json::to_vec(&too_long).unwrap();
+        assert!(serde_json::from_slice::<CauseChain>(&too_long).is_err());
+    }
+
+    #[test]
+    fn a_removed_command_error_uses_a_label_without_its_id() {
+        let error = RunError::CommandUnavailable {
+            command: Uuid::new_v4(),
+        };
+        assert_eq!(error.to_string(), "This command was removed or renamed");
+    }
+}

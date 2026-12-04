@@ -1052,6 +1052,38 @@
         ]
       ]
     },
+    "cagents::account::routing::ScoredWindow": {
+      "Enum": [
+        [
+          "Other",
+          "Unit"
+        ],
+        [
+          "Session",
+          "Unit"
+        ],
+        [
+          "Weekly",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::account::routing::UsageGap": {
+      "Enum": [
+        [
+          "Missing",
+          "Unit"
+        ],
+        [
+          "Stale",
+          "Unit"
+        ],
+        [
+          "Incomplete",
+          "Unit"
+        ]
+      ]
+    },
     "cagents::agent::Activity": {
       "Struct": [
         [
@@ -1724,6 +1756,10 @@
               ]
             ]
           }
+        ],
+        [
+          "Browser",
+          "Unit"
         ]
       ]
     },
@@ -7408,6 +7444,1364 @@
         ]
       ]
     },
+    "cagents::commands::Accepts": {
+      "Enum": [
+        [
+          "nothing",
+          "Unit"
+        ],
+        [
+          "pull_request",
+          "Unit"
+        ],
+        [
+          "issue",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::commands::AccountReset": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "account",
+          {
+            "Container": "cagents::account::AccountId"
+          }
+        ],
+        [
+          "reset_ms",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::commands::Accounts": {
+      "Enum": [
+        [
+          "auto",
+          "Unit"
+        ],
+        [
+          "pinned",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::account::AccountId"
+              }
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::commands::Cause": {
+      "Enum": [
+        [
+          "Hook",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "Run",
+          {
+            "Newtype": "Bytes"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::Change": {
+      "Enum": [
+        [
+          "Create",
+          "Unit"
+        ],
+        [
+          "Edit",
+          {
+            "Struct": [
+              [
+                "command",
+                "Bytes"
+              ],
+              [
+                "revision",
+                "U64"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::commands::Command": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "definition",
+          {
+            "Container": "cagents::commands::versioned::Payload<cagents::commands::Definition>"
+          }
+        ],
+        [
+          "created_by",
+          {
+            "Container": "cagents::commands::CreatedBy"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::CommandRun": {
+      "Struct": [
+        [
+          "command",
+          "Bytes"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "hook",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "cause_chain",
+          {
+            "Seq": {
+              "Container": "cagents::commands::Cause"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::commands::CreatedBy": {
+      "Enum": [
+        [
+          "User",
+          "Unit"
+        ],
+        [
+          "Agent",
+          {
+            "Struct": [
+              [
+                "lineage",
+                "Bytes"
+              ],
+              [
+                "name",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::commands::Definition": {
+      "Struct": [
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "accepts",
+          {
+            "Container": "cagents::commands::Accepts"
+          }
+        ],
+        [
+          "prompt",
+          "Str"
+        ],
+        [
+          "input_label",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "variants",
+          {
+            "Seq": {
+              "Container": "cagents::commands::Variant"
+            }
+          }
+        ],
+        [
+          "accounts",
+          {
+            "Container": "cagents::commands::Accounts"
+          }
+        ],
+        [
+          "session",
+          {
+            "Container": "cagents::commands::Session"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::HistoryCursor": {
+      "Struct": [
+        [
+          "accepted_ms",
+          "U64"
+        ],
+        [
+          "run",
+          "Bytes"
+        ]
+      ]
+    },
+    "cagents::commands::Proposal": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "owner",
+          "Bytes"
+        ],
+        [
+          "change",
+          {
+            "Container": "cagents::commands::Change"
+          }
+        ],
+        [
+          "requested",
+          {
+            "Container": "cagents::commands::versioned::Payload<cagents::commands::Definition>"
+          }
+        ],
+        [
+          "definition",
+          {
+            "Container": "cagents::commands::versioned::Payload<cagents::commands::Definition>"
+          }
+        ],
+        [
+          "created_ms",
+          "U64"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::commands::ProposalState"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::ProposalState": {
+      "Enum": [
+        [
+          "Pending",
+          "Unit"
+        ],
+        [
+          "Approved",
+          {
+            "Struct": [
+              [
+                "command",
+                "Bytes"
+              ],
+              [
+                "revision",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "Rejected",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::commands::ProposalSummary": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "owner",
+          "Bytes"
+        ],
+        [
+          "change",
+          {
+            "Container": "cagents::commands::Change"
+          }
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::commands::ProposalState"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::RefusalReason": {
+      "Enum": [
+        [
+          "LoginNeeded",
+          "Unit"
+        ],
+        [
+          "Limited",
+          {
+            "Struct": [
+              [
+                "reset_ms",
+                {
+                  "Option": "U64"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "ModelNotOffered",
+          "Unit"
+        ],
+        [
+          "PermissionDenied",
+          "Unit"
+        ],
+        [
+          "AccountUnavailable",
+          "Unit"
+        ],
+        [
+          "LowAllowance",
+          {
+            "Struct": [
+              [
+                "window",
+                {
+                  "Container": "cagents::account::routing::ScoredWindow"
+                }
+              ],
+              [
+                "remaining_basis_points",
+                "U16"
+              ],
+              [
+                "reset_ms",
+                {
+                  "Option": "U64"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Disabled",
+          "Unit"
+        ],
+        [
+          "UsageUnconfirmed",
+          {
+            "Struct": [
+              [
+                "gap",
+                {
+                  "Container": "cagents::account::routing::UsageGap"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "OutsidePinnedSet",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::commands::RefusedCandidate": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "account",
+          {
+            "Option": {
+              "Container": "cagents::account::AccountId"
+            }
+          }
+        ],
+        [
+          "variant_index",
+          "U32"
+        ],
+        [
+          "reason",
+          {
+            "Container": "cagents::commands::RefusalReason"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::Request": {
+      "Enum": [
+        [
+          "List",
+          {
+            "Struct": [
+              [
+                "after",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "limit",
+                "U32"
+              ]
+            ]
+          }
+        ],
+        [
+          "Show",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "Create",
+          {
+            "Struct": [
+              [
+                "request",
+                "Bytes"
+              ],
+              [
+                "definition",
+                {
+                  "Container": "cagents::commands::versioned::Payload<cagents::commands::Definition>"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Edit",
+          {
+            "Struct": [
+              [
+                "request",
+                "Bytes"
+              ],
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "revision",
+                "U64"
+              ],
+              [
+                "definition",
+                {
+                  "Container": "cagents::commands::versioned::Payload<cagents::commands::Definition>"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Remove",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "revision",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "Run",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::versioned::Payload<cagents::commands::RunRequest>"
+            }
+          }
+        ],
+        [
+          "History",
+          {
+            "Struct": [
+              [
+                "command",
+                "Bytes"
+              ],
+              [
+                "before",
+                {
+                  "Option": {
+                    "Container": "cagents::commands::HistoryCursor"
+                  }
+                }
+              ],
+              [
+                "limit",
+                "U32"
+              ]
+            ]
+          }
+        ],
+        [
+          "Proposals",
+          {
+            "Struct": [
+              [
+                "after",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "limit",
+                "U32"
+              ]
+            ]
+          }
+        ],
+        [
+          "Proposal",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "ResolveProposal",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "revision",
+                "U64"
+              ],
+              [
+                "approved",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "ShowRun",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "ConfirmRun",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "approved",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "Find",
+          {
+            "Struct": [
+              [
+                "name",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "PendingRunConfirmations",
+          {
+            "Struct": [
+              [
+                "after",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "limit",
+                "U32"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::commands::Response": {
+      "Enum": [
+        [
+          "Listed",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::versioned::Payload<alloc::vec::Vec<cagents::commands::Summary>>"
+            }
+          }
+        ],
+        [
+          "Command",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::Command"
+            }
+          }
+        ],
+        [
+          "Removed",
+          "Unit"
+        ],
+        [
+          "Run",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::RunOutcome"
+            }
+          }
+        ],
+        [
+          "History",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::commands::RunSummary"
+              }
+            }
+          }
+        ],
+        [
+          "Proposals",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::commands::ProposalSummary"
+              }
+            }
+          }
+        ],
+        [
+          "Proposal",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::Proposal"
+            }
+          }
+        ],
+        [
+          "RunStatus",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::Run"
+            }
+          }
+        ],
+        [
+          "Refused",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::RunError"
+            }
+          }
+        ],
+        [
+          "RunConfirmations",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::commands::RunSummary"
+              }
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::commands::RoutingDecision": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "account",
+          {
+            "Container": "cagents::account::AccountId"
+          }
+        ],
+        [
+          "model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reason",
+          {
+            "Container": "cagents::commands::RoutingReason"
+          }
+        ],
+        [
+          "effort",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "variant_index",
+          "U32"
+        ],
+        [
+          "window",
+          {
+            "Option": {
+              "Container": "cagents::account::routing::ScoredWindow"
+            }
+          }
+        ],
+        [
+          "refused",
+          {
+            "Seq": {
+              "Container": "cagents::commands::RefusedCandidate"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::commands::RoutingReason": {
+      "Enum": [
+        [
+          "SelectedAccount",
+          "Unit"
+        ],
+        [
+          "PaceSurplus",
+          {
+            "Struct": [
+              [
+                "remaining_basis_points",
+                "U16"
+              ],
+              [
+                "window_remaining_basis_points",
+                "U16"
+              ],
+              [
+                "in_flight_debit_basis_points",
+                "U16"
+              ],
+              [
+                "reset_ms",
+                {
+                  "Option": "U64"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "MissingUsage",
+          {
+            "Struct": [
+              [
+                "gap",
+                {
+                  "Container": "cagents::account::routing::UsageGap"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "UserOverride",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::commands::Run": {
+      "Struct": [
+        [
+          "summary",
+          {
+            "Container": "cagents::commands::RunSummary"
+          }
+        ],
+        [
+          "execution",
+          {
+            "Container": "cagents::agent_execution::Run"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::RunError": {
+      "Enum": [
+        [
+          "Unsupported",
+          "Unit"
+        ],
+        [
+          "InvalidRequest",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "CommandUnavailable",
+          {
+            "Struct": [
+              [
+                "command",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "CommandChanged",
+          {
+            "Struct": [
+              [
+                "current_revision",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "UnknownRepository",
+          {
+            "Struct": [
+              [
+                "repository",
+                {
+                  "Container": "cagents::github_identity::GitHubRepoKey"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "AmbiguousRepository",
+          {
+            "Struct": [
+              [
+                "repository",
+                {
+                  "Container": "cagents::github_identity::GitHubRepoKey"
+                }
+              ],
+              [
+                "projects",
+                {
+                  "Seq": "Str"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "ProjectClosed",
+          {
+            "Struct": [
+              [
+                "project",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "NoFocusedProject",
+          "Unit"
+        ],
+        [
+          "NoEligibleAccount",
+          {
+            "Struct": [
+              [
+                "earliest",
+                {
+                  "Option": {
+                    "Container": "cagents::commands::AccountReset"
+                  }
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "LoginNeeded",
+          {
+            "Struct": [
+              [
+                "provider",
+                {
+                  "Container": "cagents::agent::Provider"
+                }
+              ],
+              [
+                "account",
+                {
+                  "Option": {
+                    "Container": "cagents::account::AccountId"
+                  }
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "ModelNotOffered",
+          {
+            "Struct": [
+              [
+                "provider",
+                {
+                  "Container": "cagents::agent::Provider"
+                }
+              ],
+              [
+                "model",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "ContextUnavailable",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "PermissionDenied",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "IdempotencyConflict",
+          "Unit"
+        ],
+        [
+          "Unavailable",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "CommandNameTaken",
+          {
+            "Struct": [
+              [
+                "name",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::commands::RunOutcome": {
+      "Enum": [
+        [
+          "Started",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::RunSummary"
+            }
+          }
+        ],
+        [
+          "AlreadyRunning",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::RunSummary"
+            }
+          }
+        ],
+        [
+          "Replayed",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::RunSummary"
+            }
+          }
+        ],
+        [
+          "ContinuedInBackground",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::RunSummary"
+            }
+          }
+        ],
+        [
+          "AwaitingConfirmation",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::RunSummary"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::commands::RunRequest": {
+      "Struct": [
+        [
+          "command",
+          "Bytes"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "subject",
+          {
+            "Option": {
+              "Container": "cagents::commands::Subject"
+            }
+          }
+        ],
+        [
+          "input",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "project",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "agent",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "idempotency_key",
+          "Bytes"
+        ],
+        [
+          "account",
+          {
+            "Option": {
+              "Container": "cagents::account::AccountId"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::commands::RunSummary": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "agent",
+          "Bytes"
+        ],
+        [
+          "provenance",
+          {
+            "Container": "cagents::commands::CommandRun"
+          }
+        ],
+        [
+          "origin",
+          {
+            "Container": "cagents::agent_execution::Origin"
+          }
+        ],
+        [
+          "subject",
+          {
+            "Option": {
+              "Container": "cagents::commands::Subject"
+            }
+          }
+        ],
+        [
+          "input",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "project",
+          "Str"
+        ],
+        [
+          "session",
+          {
+            "Container": "cagents::commands::Session"
+          }
+        ],
+        [
+          "routing",
+          {
+            "Option": {
+              "Container": "cagents::commands::RoutingDecision"
+            }
+          }
+        ],
+        [
+          "accepted_ms",
+          "U64"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::agent_execution::State"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::Session": {
+      "Enum": [
+        [
+          "foreground",
+          "Unit"
+        ],
+        [
+          "background",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::commands::Subject": {
+      "Struct": [
+        [
+          "kind",
+          {
+            "Container": "cagents::commands::SubjectKind"
+          }
+        ],
+        [
+          "repository",
+          {
+            "Option": {
+              "Container": "cagents::github_identity::GitHubRepoKey"
+            }
+          }
+        ],
+        [
+          "number",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::commands::SubjectKind": {
+      "Enum": [
+        [
+          "pull_request",
+          "Unit"
+        ],
+        [
+          "issue",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::commands::Summary": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "accepts",
+          {
+            "Container": "cagents::commands::Accepts"
+          }
+        ],
+        [
+          "input_label",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "providers",
+          {
+            "Seq": {
+              "Container": "cagents::agent::Provider"
+            }
+          }
+        ],
+        [
+          "created_by",
+          {
+            "Container": "cagents::commands::CreatedBy"
+          }
+        ],
+        [
+          "updated_at",
+          "U64"
+        ],
+        [
+          "last_run_at",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::Variant": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reasoning_effort",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "permission_mode",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::commands::versioned::Payload<alloc::vec::Vec<cagents::commands::Summary>>": {
+      "Enum": [
+        [
+          "V1",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::commands::Summary"
+              }
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::commands::versioned::Payload<cagents::commands::Definition>": {
+      "Enum": [
+        [
+          "V1",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::Definition"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::commands::versioned::Payload<cagents::commands::RunRequest>": {
+      "Enum": [
+        [
+          "V1",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::RunRequest"
+            }
+          }
+        ]
+      ]
+    },
     "cagents::device_service::Entry": {
       "Struct": [
         [
@@ -11489,6 +12883,25 @@
         [
           "DaemonStatus",
           "Unit"
+        ],
+        [
+          "Command",
+          {
+            "Struct": [
+              [
+                "authority",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "operation",
+                {
+                  "Container": "cagents::commands::Request"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -12259,6 +13672,27 @@
                 "answer",
                 {
                   "Container": "cagents::chat::SideAnswer"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "commands_changed",
+          "Unit"
+        ],
+        [
+          "command_proposals_changed",
+          "Unit"
+        ],
+        [
+          "command_run_confirmation",
+          {
+            "Struct": [
+              [
+                "run",
+                {
+                  "Container": "cagents::commands::RunSummary"
                 }
               ]
             ]
@@ -13251,6 +14685,14 @@
           {
             "Newtype": {
               "Container": "cagents::terminal::ipc::DaemonStatus"
+            }
+          }
+        ],
+        [
+          "command",
+          {
+            "Newtype": {
+              "Container": "cagents::commands::Response"
             }
           }
         ]

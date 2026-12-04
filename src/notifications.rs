@@ -493,6 +493,9 @@ pub enum Update {
     /// The pending automation requests of the project at this repository
     /// changed.
     AutomationProposalsChanged(std::path::PathBuf),
+    CommandsChanged,
+    CommandProposalsChanged,
+    CommandRunConfirmation(Box<crate::commands::RunSummary>),
 }
 
 impl Preferences {

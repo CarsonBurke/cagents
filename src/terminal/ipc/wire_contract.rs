@@ -185,6 +185,11 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
 /// a variant it knows: the enum's type name, the variant, and the protocol that
 /// added it. The wire format proof accepts exactly these.
 const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
+    (
+        "cagents::agent_execution::Origin",
+        "Browser",
+        crate::agent_execution::BROWSER_ORIGIN_PROTOCOL,
+    ),
     ("cagents::chat::ToolStatus", "Waiting", WAITING_TOOL_STATUS),
     ("cagents::chat::ToolStatus", "Ended", ENDED_TOOL_STATUS),
     ("cagents::agent::ActivityState", "Approval", WAIT_KINDS),

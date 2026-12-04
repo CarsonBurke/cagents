@@ -36,7 +36,7 @@ The extension opens one `runtime.connectNative()` port per operation. The first 
 The envelopes are defined by [`crates/mobile-api`](../../crates/mobile-api). The command payloads and responses are recorded in [`test/fixtures/native.json`](test/fixtures/native.json).
 
 - `list_commands` takes empty `params`. Its reply is `{type: "ok", id, commands: [...]}` with summaries containing a UUID `id`, positive integer `revision`, `name`, optional `description` and `input` label, and `accepts` set to `nothing`, `pull_request`, or `issue`.
-- `run_command` takes `command_id`, `revision`, `subject`, a UUID `idempotency_key`, and optional `input` up to 4096 UTF-8 bytes. The subject is `{host: "github.com", owner, repo, kind, number}`. The extension trims input and requires text when the command provides an input label. The reply is `{type: "ok", id, session}` with a conversation UUID.
+- `run_command` takes `command_id`, `revision`, a UUID `idempotency_key`, and optional `input` up to 4096 UTF-8 bytes. For pull request and issue commands, include `subject` as `{host: "github.com", owner, repo, kind, number}`. Omit `subject` for a command that accepts `nothing`. The extension trims input and requires text when the command provides an input label. The reply is `{type: "ok", id, session}` with a conversation UUID.
 - Errors use `{type: "error", id, error: {code, message, open_url?}}`. Omit `id` on a handshake error. The extension recognizes the codes below and presents a generic failure for other codes.
 
 | `error.code` | Meaning |

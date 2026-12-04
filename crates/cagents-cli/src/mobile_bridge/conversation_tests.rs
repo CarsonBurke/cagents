@@ -182,7 +182,15 @@ fn finish_watch(removed: bool) {
     ));
     daemon.respond(&visibility, ServerResponse::Accepted);
     daemon.approve_watch(chat_id);
-    assert_eq!(next_line(&lines), api::ServerLine::Ok { id: 1, page: None });
+    assert_eq!(
+        next_line(&lines),
+        api::ServerLine::Ok {
+            id: 1,
+            page: None,
+            commands: None,
+            session: None
+        }
+    );
     let api::ServerLine::Event(api::Event::Conversation(update)) = next_line(&lines) else {
         panic!("the watch did not publish its first reset");
     };
@@ -216,7 +224,15 @@ fn finish_watch(removed: bool) {
     ));
     assert!(lines.outgoing.try_recv().is_err());
     daemon.respond(&dismiss, ServerResponse::Accepted);
-    assert_eq!(next_line(&lines), api::ServerLine::Ok { id: 3, page: None });
+    assert_eq!(
+        next_line(&lines),
+        api::ServerLine::Ok {
+            id: 3,
+            page: None,
+            commands: None,
+            session: None
+        }
+    );
     assert!(watch.send(Command::Chat {
         id: 7,
         command: chat::Command::Interrupt,
@@ -311,7 +327,15 @@ fn refresh_read_checkpoint(transient_read: bool) {
     let visibility = daemon.receive();
     daemon.respond(&visibility, ServerResponse::Accepted);
     daemon.approve_watch(chat_id);
-    assert_eq!(next_line(&lines), api::ServerLine::Ok { id: 1, page: None });
+    assert_eq!(
+        next_line(&lines),
+        api::ServerLine::Ok {
+            id: 1,
+            page: None,
+            commands: None,
+            session: None
+        }
+    );
     let api::ServerLine::Event(api::Event::Conversation(initial)) = next_line(&lines) else {
         panic!("the watch did not publish its reset");
     };
@@ -386,7 +410,15 @@ fn refresh_read_checkpoint(transient_read: bool) {
             }),
         );
         daemon.respond(&interrupt, ServerResponse::Accepted);
-        assert_eq!(next_line(&lines), api::ServerLine::Ok { id: 2, page: None });
+        assert_eq!(
+            next_line(&lines),
+            api::ServerLine::Ok {
+                id: 2,
+                page: None,
+                commands: None,
+                session: None
+            }
+        );
 
         // Commands can still use the watch while the actor waits to publish
         // its scheduled reread, and no extra presentation request races them.
@@ -418,7 +450,15 @@ fn refresh_read_checkpoint(transient_read: bool) {
             }),
         },
     );
-    assert_eq!(next_line(&lines), api::ServerLine::Ok { id: 3, page: None });
+    assert_eq!(
+        next_line(&lines),
+        api::ServerLine::Ok {
+            id: 3,
+            page: None,
+            commands: None,
+            session: None
+        }
+    );
     let api::ServerLine::Event(api::Event::Conversation(fresh)) = next_line(&lines) else {
         panic!("the watch did not publish a refreshed presentation");
     };
@@ -452,14 +492,24 @@ fn refresh_read_checkpoint(transient_read: bool) {
         ClientRequest::AcknowledgeNotification { id: notice.id }
     );
     daemon.respond(&dismiss, ServerResponse::Accepted);
-    assert_eq!(next_line(&lines), api::ServerLine::Ok { id: 5, page: None });
+    assert_eq!(
+        next_line(&lines),
+        api::ServerLine::Ok {
+            id: 5,
+            page: None,
+            commands: None,
+            session: None
+        }
+    );
 
     daemon.respond(&pending_command, ServerResponse::Accepted);
     assert_eq!(
         next_line(&lines),
         api::ServerLine::Ok {
             id: command_id,
-            page: None
+            page: None,
+            commands: None,
+            session: None,
         }
     );
 }

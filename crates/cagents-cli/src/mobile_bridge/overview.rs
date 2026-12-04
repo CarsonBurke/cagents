@@ -44,6 +44,7 @@ impl Watch {
             .name("mobile-overview".into())
             .spawn(move || {
                 let stopped = || api::Error {
+                    open_url: None,
                     code: api::ErrorCode::Unavailable,
                     message: "The watch stopped before it opened.".into(),
                 };
@@ -90,6 +91,7 @@ impl Watch {
             })
             .map_err(|error| {
                 Failure::Refused(api::Error {
+                    open_url: None,
                     code: api::ErrorCode::Unavailable,
                     message: format!("Could not start following changes: {error}"),
                 })
@@ -310,7 +312,15 @@ mod tests {
             Outgoing::Exit => panic!("the bridge exited"),
             Outgoing::TerminalScreen(_) => panic!("unexpected terminal screen"),
         };
-        assert_eq!(line(), api::ServerLine::Ok { id: 1, page: None });
+        assert_eq!(
+            line(),
+            api::ServerLine::Ok {
+                id: 1,
+                page: None,
+                commands: None,
+                session: None
+            }
+        );
         assert!(
             matches!(line(), api::ServerLine::Event(api::Event::Notifications(event))
             if event.notices.is_empty())

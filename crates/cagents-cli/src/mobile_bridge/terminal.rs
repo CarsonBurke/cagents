@@ -84,6 +84,7 @@ impl Drop for Watch {
             self.publisher.outbox.error(
                 Some(id),
                 api::Error {
+                    open_url: None,
                     code: api::ErrorCode::Unavailable,
                     message: "The terminal was closed on the phone before it opened.".into(),
                 },
@@ -137,6 +138,7 @@ impl Publisher {
 
 fn unavailable(message: impl Into<String>) -> api::Error {
     api::Error {
+        open_url: None,
         code: api::ErrorCode::Unavailable,
         message: message.into(),
     }
@@ -144,6 +146,7 @@ fn unavailable(message: impl Into<String>) -> api::Error {
 
 fn exited(exit_code: u32, signal: Option<&str>) -> api::Error {
     api::Error {
+        open_url: None,
         code: api::ErrorCode::NotWatchable,
         message: if let Some(signal) = signal {
             format!("The terminal exited after receiving {signal}.")
@@ -173,6 +176,7 @@ fn find_provider(
         .find(|member| member.session.id == session)
         .and_then(translate::terminal_provider)
         .ok_or_else(|| api::Error {
+            open_url: None,
             code: api::ErrorCode::NotWatchable,
             message: "Only a listed, running terminal agent can be followed.".into(),
         })

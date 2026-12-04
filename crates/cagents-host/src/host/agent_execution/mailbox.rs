@@ -1176,7 +1176,7 @@ fn parent(
     };
     match agent.map(|agent| agent.origin) {
         Some(Origin::Child { parent }) => Ok(Some(parent)),
-        Some(Origin::User) => Ok(None),
+        Some(Origin::User | Origin::Browser) => Ok(None),
         Some(Origin::Automation { .. }) => {
             Err("An automation started this session; it has no parent to message".into())
         }

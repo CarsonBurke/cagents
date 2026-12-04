@@ -2215,6 +2215,13 @@ fn process_admitted_request(
                     .map_err(super::automations::service::Error::into_protocol)?;
             Ok((ServerResponse::Automation(reply), Vec::new(), false))
         }
+        ClientRequest::Command { .. } => Ok((
+            ServerResponse::Command(crate::commands::Response::Refused(
+                crate::commands::RunError::Unsupported,
+            )),
+            Vec::new(),
+            false,
+        )),
         ClientRequest::Agent {
             authority,
             operation,

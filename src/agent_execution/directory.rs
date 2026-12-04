@@ -59,7 +59,7 @@ pub enum Owner {
 impl From<&super::Origin> for Owner {
     fn from(origin: &super::Origin) -> Self {
         match origin {
-            super::Origin::User => Self::User,
+            super::Origin::User | super::Origin::Browser => Self::User,
             super::Origin::Child { parent } => Self::Session(*parent),
             super::Origin::Automation { id } => Self::Automation(*id),
         }

@@ -15,6 +15,28 @@ use std::{
 
 const DETAIL: &str = "Upgrade restore retained original ownership: Codex server did not open its local socket within 15 seconds";
 
+#[test]
+fn command_requests_wait_for_startup_recovery() {
+    use crate::commands::Request;
+
+    for operation in [
+        Request::List {
+            after: None,
+            limit: 10,
+        },
+        Request::ConfirmRun {
+            id: crate::model::RunId::new(),
+            approved: true,
+        },
+    ] {
+        let request = ClientRequest::Command {
+            authority: crate::agent_execution::Authority::default(),
+            operation,
+        };
+        assert!(matches!(access(&request), Access::Held));
+    }
+}
+
 fn claude(root: &Path, session_id: Option<String>) -> Session {
     Session {
         id: TerminalId::new(),
