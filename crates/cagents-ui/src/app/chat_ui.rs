@@ -10540,10 +10540,6 @@ impl Cagents {
         if !chat::is_account_recovery(&source, &replacement) {
             return Task::none();
         }
-        if self.workspace_holds_chat_start(card) {
-            self.say_in_chat(card, WAITING_FOR_WORKSPACE);
-            return Task::none();
-        }
         // What answered an earlier send, such as a refused switch, no longer
         // describes this attempt, which may take as long to answer.
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
@@ -16677,6 +16673,23 @@ impl Cagents {
         }
         if self.workspace_write_held() {
             let completing = match &action {
+                Action::Ready(target, ready)
+                    if self.chat_ui.attempt(target.card).is_some_and(|attempt| {
+                        attempt.target == *target
+                            && attempt
+                                .recovery
+                                .as_ref()
+                                .is_some_and(|recovery| recovery.submit.is_none())
+                    }) && ready.0.lock().is_ok_and(|result| {
+                        matches!(result.as_ref(), Some(Err(failure))
+                            if failure.recovery == chat::Recovery::NotAdmitted
+                                && failure.message == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE)
+                    }) =>
+                {
+                    // An explicit recovery refused at admission has no
+                    // candidate to publish once the writer returns.
+                    None
+                }
                 Action::Ready(target, _) | Action::ReadyAfterExitedQueue(target, ..)
                     if self
                         .chat_ui
@@ -18314,6 +18327,23 @@ impl Cagents {
                             target.card,
                             (!cancelled).then_some(&failure),
                         );
+                        return Task::none();
+                    }
+                    Err(failure)
+                        if failure.recovery == chat::Recovery::NotAdmitted
+                            && account_source.is_some()
+                            && automatic_submit.is_none() =>
+                    {
+                        // A refused recovery never started a candidate. Keep
+                        // the original account problem and its recovery controls.
+                        let note = if failure.message
+                            == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE
+                        {
+                            WAITING_FOR_WORKSPACE
+                        } else {
+                            &failure.message
+                        };
+                        self.say_in_chat(target.card, note);
                         return Task::none();
                     }
                     Err(failure)

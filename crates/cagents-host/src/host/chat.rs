@@ -4939,7 +4939,7 @@ fn admit_account_recovery(
     // Check before staging history or closing the original actor.
     if super::workspace_reopening(host) {
         return Err(ProtocolError::new(
-            ProtocolErrorCode::StoreBusy,
+            ProtocolErrorCode::NotAdmitted,
             crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
             true,
         ));

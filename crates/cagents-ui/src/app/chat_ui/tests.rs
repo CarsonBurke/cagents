@@ -22830,7 +22830,44 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             CardKind::Chat(source.clone())
         );
         assert!(app.chat_ui.removed_accounts.contains(&card));
+        assert_eq!(
+            app.notices.recent().next().unwrap().notice.message,
+            WORKSPACE_HOLDS_START
+        );
         app.set_workspace_reopening(None);
+
+        // The window can learn about the hold before or after the refusal.
+        for observed_hold in [false, true] {
+            drop(app.update(Message::ChatUi(Action::RecoverAccount(
+                card,
+                system.clone(),
+            ))));
+            let target = chat_runtime_attempt(&app, card);
+            if observed_hold {
+                app.set_workspace_reopening(Some(
+                    super::super::shared_views::WorkspaceReopening::Unverified,
+                ));
+            }
+            fail_start(
+                &mut app,
+                target,
+                crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
+                chat::Recovery::NotAdmitted,
+            );
+            assert!(!app.chat_start_pending(card));
+            assert!(app.chat_ui.retiring.is_empty());
+            assert!(app.chat_ui.removed_accounts.contains(&card));
+            assert!(matches!(
+                app.cards.get(&card),
+                Some(CardRuntime::Failed(failure)) if failure.message() == "The saved account was removed"
+            ));
+            assert_eq!(
+                app.notices.recent().next().unwrap().notice.message,
+                WAITING_FOR_WORKSPACE
+            );
+            assert_eq!(saved(&app), CardKind::Chat(source.clone()));
+            app.set_workspace_reopening(None);
+        }
 
         let _ = app.update(Message::ChatUi(Action::RecoverAccount(
             card,

@@ -977,6 +977,26 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     // at the operation that a working adopted pane actually needs.
     terminal_exchange(&mut client, terminal, "while locked");
     let restored = adopted_chat(&mut client, &original);
+    let mut replacement = restored.clone();
+    replacement.id = TerminalId::new();
+    replacement.proof = None;
+    replacement.terminal = None;
+    replacement.owned_codex_listener = None;
+    replacement.launch.recipe.environment.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        root.join("alternate-account").to_str().unwrap().into(),
+    );
+    assert!(chat::is_account_recovery(&restored, &replacement));
+    assert!(matches!(
+        client.request_strict(ClientRequest::ChatRecoverAccount {
+            source: restored.clone(),
+            replacement,
+            idle_generation: None,
+            execution_environment: Default::default(),
+        }),
+        Err(ControlError::Remote { code: ProtocolErrorCode::NotAdmitted, message, retryable: true })
+            if message == cagents::workspace_model::WORKSPACE_WRITER_UNAVAILABLE
+    ));
     let chat = ClientHandle::fixture_connect(
         UnixStream::connect(&paths.socket).unwrap(),
         restored,

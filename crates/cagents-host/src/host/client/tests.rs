@@ -734,6 +734,7 @@ fn a_queued_account_switch_is_refused_if_the_workspace_is_reopening() {
 
         let failure = switch.join().unwrap().unwrap_err();
         assert_eq!(failure.code, ProtocolErrorCode::NotAdmitted);
+        assert!(failure.retryable);
         assert_eq!(
             failure.message,
             crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE
