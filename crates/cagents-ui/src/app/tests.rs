@@ -1,25 +1,50 @@
 mod automation_work_authority;
 
+pub(super) const DAEMON_OUTAGE_ERROR: &str = "the daemon closed the connection before responding";
+
+pub(super) const DAEMON_OUTAGE: crate::daemon_health::State =
+    crate::daemon_health::State::Unreachable {
+        since: std::time::SystemTime::UNIX_EPOCH,
+    };
+
 #[test]
-fn a_worktree_creation_error_survives_the_daemon_health_banner() {
+fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
+    use workspace_model_sync::ModelUpdate;
+
     let mut app = context_inspector_test_app(false);
-    let reason = "Timed out waiting for the daemon response";
-    drop(app.update(Message::WorktreeCreated {
-        project_id: crate::model::ProjectId::new(),
-        repository: PathBuf::from("/repo/.git"),
-        result: Err(reason.into()),
-    }));
-    let notice = app.notices.recent().next().unwrap().notice.clone();
-    app.notices.clear();
-    app.report_notice_under(
-        notice,
-        &crate::daemon_health::State::Unresponsive {
-            since: std::time::SystemTime::UNIX_EPOCH,
-            timeout: Duration::from_secs(30),
-        },
-    );
-    let notice = &app.notices.recent().next().unwrap().notice;
-    assert_eq!(notice.message, reason);
+    for (error, expected) in [
+        (
+            DAEMON_OUTAGE_ERROR,
+            "Try again once cagents reconnects.\nthe daemon closed the connection before responding",
+        ),
+        ("The project was renamed.", "The project was renamed."),
+    ] {
+        let repository = PathBuf::from("/repo/.git");
+        app.project_ui
+            .reopening
+            .insert(ProjectId::new(), repository.clone());
+        for (update, heading) in [
+            (
+                ModelUpdate::NavigationFailed(error.into()),
+                "Could not reorder the sidebar",
+            ),
+            (
+                ModelUpdate::ReopenFailed {
+                    repository,
+                    error: error.into(),
+                },
+                "Could not reopen project",
+            ),
+        ] {
+            drop(app.apply_workspace_model_update(update));
+            let notice = app.status.take().unwrap();
+            app.report_notice_under(notice, &DAEMON_OUTAGE);
+            let notice = &app.notices.recent().next().unwrap().notice;
+            assert_eq!(notice.message, heading);
+            assert_eq!(notice.details.as_deref(), Some(expected));
+        }
+        assert!(app.project_ui.reopening.is_empty());
+    }
 }
 
 #[test]
@@ -6488,6 +6513,7 @@ fn daemon_rejection_preserves_identity_until_safe_recovery() {
         generation: wake.generation,
     });
     let _ = app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Background,
         card,
         terminal: old_id,
         result: Ok(StartedTerminal {
@@ -6505,6 +6531,7 @@ fn daemon_rejection_preserves_identity_until_safe_recovery() {
     // identity or replay recipe may enter the durable state.
     assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
     let _ = app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Background,
         card,
         terminal: old_id,
         result: Err("replacement ownership cannot be established".into()),
@@ -6554,6 +6581,7 @@ fn recovered_live_terminal_identity_survives_save_exit_and_reload() {
     };
     drop(app.terminal_started(
         card,
+        TerminalStartIntent::Background,
         original.id,
         Ok(StartedTerminal {
             handle: unconnected_surface(directory.path(), recovered.id),
@@ -7020,6 +7048,7 @@ fn an_agent_opened_during_its_row_attach_keeps_one_connection() {
         TerminalVisibility::Hibernated
     );
     let _ = app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Background,
         card,
         terminal: session.id,
         result: Ok(started()),

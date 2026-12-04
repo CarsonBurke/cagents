@@ -25030,8 +25030,8 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
 }
 
 #[test]
-fn a_switch_reports_a_changed_terminal_launch_and_keeps_the_current_pane() {
-    for started in [false, true] {
+fn a_switch_reports_a_changed_terminal_and_keeps_the_current_pane() {
+    for (replaced, started) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut app, card) = live_codex_terminal_app();
         drop(app.update(Message::ChatUi(Action::Switch(card))));
         let target = app.chat_ui.phases[&card].target();
@@ -25046,7 +25046,11 @@ fn a_switch_reports_a_changed_terminal_launch_and_keeps_the_current_pane() {
         let CardKind::Terminal(session) = &mut current.kind else {
             panic!("expected the switching terminal");
         };
-        session.launch.arguments.push("--no-alt-screen".into());
+        if replaced {
+            session.id = TerminalId::new();
+        } else {
+            session.launch.arguments.push("--no-alt-screen".into());
+        }
         let current = current.clone();
 
         let task = app.update(Message::ChatUi(Action::Ready(

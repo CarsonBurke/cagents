@@ -240,11 +240,9 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
     let before = projections();
     app.dispatching = 1;
     app.status = Some(TransientNotice::warning("An earlier worktree notice"));
-    let task = app.dispatch(Message::WorktreeCreated {
-        project_id: ProjectId::new(),
-        repository: "/repo/.git".into(),
-        result: Err("The checkout could not be created".into()),
-    });
+    let task = app.dispatch(Message::FileRevealed(Err(
+        "The file could not be revealed".into()
+    )));
     app.status = Some(TransientNotice::warning("A later worktree notice"));
     app.dispatching = 0;
     assert_eq!(projections(), before);
@@ -269,7 +267,7 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
         notices,
         [
             "An earlier worktree notice",
-            "The checkout could not be created",
+            "The file could not be revealed",
             "A later worktree notice",
         ]
     );

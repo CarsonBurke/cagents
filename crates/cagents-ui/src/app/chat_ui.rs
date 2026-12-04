@@ -17713,11 +17713,11 @@ impl Cagents {
                         self.persist();
                         return retained.0;
                     }
-                    let launch_changed = self.card_state(target.card).is_some_and(|card| {
+                    let terminal_changed = self.card_state(target.card).is_some_and(|card| {
                         card.existence.is_open()
                             && matches!(&card.kind, CardKind::Terminal(current)
                                 if attempt.session.terminal.as_ref().is_some_and(|source|
-                                    source.id == current.id && source.launch != current.launch))
+                                    source.id != current.id || source.launch != current.launch))
                     });
                     // The conversation may have started, but this card can no longer
                     // hold it. Leaving it alone left a daemon writer and its
@@ -17737,7 +17737,7 @@ impl Cagents {
                             self.adopt_stored_draft_session(target.card)
                         }
                     };
-                    if launch_changed {
+                    if terminal_changed {
                         return Task::batch([
                             cleanup,
                             self.drain_terminal(target.card, 0),

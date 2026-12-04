@@ -1242,7 +1242,7 @@ impl Cagents {
         self.shared_views
             .refused_creations
             .insert(card, reason.to_owned());
-        self.fail_terminal_creation(card, reason);
+        self.fail_terminal_creation(card, reason, true);
     }
 
     /// Asks the registry again for a new terminal it refused. The pane waits
@@ -2536,7 +2536,11 @@ impl Cagents {
             operation,
             change,
         }) {
-            self.reject_pane_transfer(operation, "The workspace connection is unavailable.".into());
+            self.reject_pane_transfer(
+                operation,
+                "The workspace connection is unavailable. Try again once cagents reconnects."
+                    .into(),
+            );
         }
         // Runtime and local placement remain authoritative until the daemon
         // acknowledges the atomic transfer. Reconciliation retains the actor.
@@ -2550,7 +2554,7 @@ impl Cagents {
         self.shared_views.refused(operation);
         self.report_notice(
             TransientNotice::warning("Could not move pane")
-                .with_details(error)
+                .with_workspace_error(error)
                 .answering_request(),
         );
     }
@@ -5103,7 +5107,12 @@ impl Cagents {
                     && let CardKind::Terminal(session) = &pane.kind
                 {
                     self.shared_views.attached.insert(pane.id);
-                    tasks.push(self.start_terminal(pane.id, session.clone(), true, false));
+                    let intent = if explicit {
+                        TerminalStartIntent::Open
+                    } else {
+                        TerminalStartIntent::Background
+                    };
+                    tasks.push(self.start_terminal(pane.id, session.clone(), true, intent));
                 }
             }
             // A terminal this window restored as its own saved terminal can be
