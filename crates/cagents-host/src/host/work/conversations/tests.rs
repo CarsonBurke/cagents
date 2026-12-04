@@ -231,7 +231,14 @@ fn the_list_ranks_worked_on_first_and_marks_the_current_branch() {
         key("other", 7),
         observed_now(&listed(7, "x", "OPEN"), now_unix_ms(), None),
     );
-    let list = assemble(&watched, Some(&facts), &observed, &BTreeMap::new(), None);
+    let list = assemble(
+        &watched,
+        Some(&facts),
+        &observed,
+        &BTreeMap::new(),
+        None,
+        &BTreeMap::new(),
+    );
     assert_eq!(list.repository, Some(repo("me")));
     assert_eq!(
         rows(&list),
@@ -268,6 +275,7 @@ fn rows_use_the_repository_s_own_spelling_and_the_board_s_sync_time() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     let row = &first.pull_requests[0];
     // The key is kept in one case, but the row names the repository as the
@@ -282,6 +290,7 @@ fn rows_use_the_repository_s_own_spelling_and_the_board_s_sync_time() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(first.pull_requests, second.pull_requests);
 }
@@ -295,6 +304,7 @@ fn the_current_branch_s_pull_request_is_listed_before_anything_touches_it() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(rows(&list), vec![(1, Relation::CheckedOut, true, false)]);
     // On a branch without one, there is nothing.
@@ -304,6 +314,7 @@ fn the_current_branch_s_pull_request_is_listed_before_anything_touches_it() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert!(list.pull_requests.is_empty());
 }
@@ -321,6 +332,7 @@ fn an_old_merged_pull_request_of_the_branch_is_listed_only_once_touched() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert!(list.pull_requests.is_empty());
     let watched = watched(&[(
@@ -334,6 +346,7 @@ fn an_old_merged_pull_request_of_the_branch_is_listed_only_once_touched() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(rows(&list), vec![(2, Relation::Pushed, true, false)]);
 }
@@ -364,7 +377,14 @@ fn numbers_appear_only_once_github_says_they_are_pull_requests() {
             ..Observed::default()
         },
     );
-    let list = assemble(&watched, Some(&facts), &observed, &BTreeMap::new(), None);
+    let list = assemble(
+        &watched,
+        Some(&facts),
+        &observed,
+        &BTreeMap::new(),
+        None,
+        &BTreeMap::new(),
+    );
     let mut numbers = rows(&list).into_iter().map(|row| row.0).collect::<Vec<_>>();
     numbers.sort();
     // #41 is an issue and #42 is not known yet; a URL names a pull request
@@ -435,7 +455,14 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
             ..Observed::default()
         },
     );
-    let list = assemble(&watched, Some(&facts), &observed, &BTreeMap::new(), None);
+    let list = assemble(
+        &watched,
+        Some(&facts),
+        &observed,
+        &BTreeMap::new(),
+        None,
+        &BTreeMap::new(),
+    );
     let mut listed = list
         .pull_requests
         .iter()
@@ -484,6 +511,7 @@ fn a_pull_request_is_by_a_subagent_only_when_every_signal_was() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     let mut found = rows(&list);
     found.sort();
@@ -511,6 +539,7 @@ fn the_list_carries_why_github_could_not_be_asked() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         Some("gh: rate limited".into()),
+        &BTreeMap::new(),
     );
     assert_eq!(list.forge_error.as_deref(), Some("gh: rate limited"));
     // The board's own poll failing says more about the project than a lookup.
@@ -521,6 +550,7 @@ fn the_list_carries_why_github_could_not_be_asked() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(list.forge_error.as_deref(), Some("gh is not signed in"));
     // What the board listed is still shown.
@@ -954,6 +984,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(
         list.worktrees
@@ -1000,6 +1031,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(
         list.worktrees
@@ -1055,6 +1087,7 @@ fn an_edit_stays_with_the_pull_request_it_was_made_for_and_not_with_a_reused_nam
             &BTreeMap::new(),
             &BTreeMap::new(),
             None,
+            &BTreeMap::new(),
         )
     };
     let edited_two = |list: &ConversationPullRequests| {
@@ -1171,6 +1204,7 @@ fn merged_branch_list(
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     )
 }
 
@@ -1306,12 +1340,13 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
     let mut watched = Watched::new();
     watched.edited_in(PathBuf::from("/w/app/src"), false);
     watched.edited_in(PathBuf::from("/w/app/.worktrees/feat"), false);
-    let mut list = assemble(
+    let list = assemble(
         &watched,
         Some(&facts),
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     let counted = |list: &ConversationPullRequests| {
         list.worktrees
@@ -1344,7 +1379,14 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
             }),
         },
     )]);
-    with_measured(&mut list, &measured);
+    let list = assemble(
+        &watched,
+        Some(&facts),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+        &measured,
+    );
     assert_eq!(
         counted(&list)["/w/app"],
         (
@@ -1359,7 +1401,59 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
     // fingerprint and so is measured again.
     let mut edited = main.clone();
     edited.dirty.as_mut().unwrap().newest_modified_at_unix_ms = Some(6);
-    assert_ne!(Fingerprint::of(&edited), Fingerprint::of(main));
+    assert!(!measured[&main.path].fingerprint.matches(&edited));
+    let mut recreated = main.clone();
+    recreated.created_at_unix_ms = Some(7);
+    assert!(!measured[&main.path].fingerprint.matches(&recreated));
+}
+
+#[test]
+fn closing_the_inspector_keeps_its_diff_until_the_watch_expires() {
+    let host = crate::host::service::test_host();
+    let handle = Handle::idle(Arc::downgrade(&host));
+    let conversation = TerminalId::new();
+    let facts = Arc::new(facts("/w/app"));
+    let edited = PathBuf::from("/w/app/.worktrees/feat");
+    let worktree = facts.project.as_ref().unwrap().worktree(&edited).unwrap();
+    let fingerprint = Fingerprint::of(worktree);
+    let diff = Some(DiffStat {
+        additions: 7,
+        deletions: 2,
+    });
+    let expiry = {
+        let mut state = handle.conversations();
+        let mut watched = Watched::new();
+        watched.edited_in(edited.clone(), false);
+        watched.facts = Some((0, Some(facts.clone())));
+        watched.stop_watching(Instant::now());
+        let expiry = watched.unwatched_until();
+        state.watched.insert(conversation, watched);
+        state
+            .measured
+            .insert(edited.clone(), Measured { fingerprint, diff });
+        expiry
+    };
+    let mut files = files::Watches::new(|| {});
+    assert_eq!(handle.conversation_pass(&host, &mut files).deadline, expiry);
+    {
+        let mut state = handle.conversations();
+        let list = assemble(
+            &state.watched[&conversation],
+            Some(&facts),
+            &state.observed,
+            &state.branches,
+            None,
+            &state.measured,
+        );
+        assert_eq!(list.worktrees[0].diff, diff);
+        state
+            .watched
+            .get_mut(&conversation)
+            .unwrap()
+            .unwatched_since = Some(Instant::now() - KEPT_UNWATCHED);
+    }
+    handle.conversation_pass(&host, &mut files);
+    assert!(handle.conversations().measured.is_empty());
 }
 
 #[test]
@@ -1437,6 +1531,7 @@ fn a_recorded_conversation_lists_the_worktree_it_edited_and_the_pull_request_it_
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(list.transcript, TranscriptCoverage::Complete);
     assert_eq!(rows(&list), vec![(1, Relation::Created, false, false)]);
@@ -1596,7 +1691,7 @@ fn a_watch_arriving_after_a_pass_takes_its_watches_preserves_lookups() {
     work.watch_conversation(&host, 1, conversation, Arc::downgrade(&delivery))
         .unwrap();
     let mut state = work.conversations();
-    state.prune_lookups();
+    state.prune_caches();
     assert!(state.observed.contains_key(&key));
 }
 
@@ -2336,7 +2431,7 @@ fn invalid_branch_identity_is_displayed_with_escapes_without_a_forge_query() {
         Resolved::Nothing
     ));
     let project = facts.project.as_ref().unwrap();
-    let worktrees = edited_worktrees(&watched, project, |_| None);
+    let worktrees = edited_worktrees(&watched, project, &BTreeMap::new(), |_| None);
     assert_eq!(worktrees.len(), 1);
     assert_eq!(worktrees[0].branch.as_deref(), Some(r"legacy-\xFF"));
     assert!(worktrees[0].pull_request.is_none());
@@ -2352,11 +2447,18 @@ fn pushed_row(
         Relation::Pushed,
         false,
     )]);
-    assemble(&watched, Some(facts), observed, &BTreeMap::new(), None)
-        .pull_requests
-        .into_iter()
-        .find(|row| row.number == 1)
-        .unwrap()
+    assemble(
+        &watched,
+        Some(facts),
+        observed,
+        &BTreeMap::new(),
+        None,
+        &BTreeMap::new(),
+    )
+    .pull_requests
+    .into_iter()
+    .find(|row| row.number == 1)
+    .unwrap()
 }
 
 /// #1 as `state`, updated at `updated`, read at `at`.
@@ -2458,6 +2560,7 @@ fn a_pull_request_looked_up_by_its_branch_is_as_old_as_that_lookup() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     let row = list
         .pull_requests
