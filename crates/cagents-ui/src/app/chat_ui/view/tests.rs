@@ -2,7 +2,7 @@ use super::*;
 use crate::app::chat_ui::selection::tests::{ClipboardText, command};
 use crate::app::chat_ui::test_support::{
     PlacedProse, PlacedTexts, Prose, Texts, TextsAndProse, a11y_nodes, button_bounds, centre,
-    coded_key, laid_out, mount_focused, mounted_chat, operated, said, texts,
+    click, coded_key, laid_out, mount_focused, mounted_chat, operated, said, texts,
 };
 use crate::app::chat_ui::tests::chat_runtime;
 use crate::app::dialog_ui::tests::key_press;
@@ -75,34 +75,6 @@ fn drag_copy(
         }
     }
     clipboard.0
-}
-
-/// Presses and releases the left button at `cursor` over `element`, laid
-/// out at `layout`, adding what it publishes to `messages`.
-fn click(
-    element: &mut Element<'_, Message>,
-    tree: &mut iced::advanced::widget::Tree,
-    layout: iced::advanced::Layout<'_>,
-    renderer: &cosmic::Renderer,
-    cursor: iced::mouse::Cursor,
-    viewport: &iced::Rectangle,
-    messages: &mut Vec<Message>,
-) {
-    for event in [
-        iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
-        iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
-    ] {
-        element.as_widget_mut().update(
-            tree,
-            &iced::Event::Mouse(event),
-            layout,
-            cursor,
-            renderer,
-            &mut iced::advanced::clipboard::Null,
-            &mut iced::advanced::Shell::new(messages),
-            viewport,
-        );
-    }
 }
 
 #[test]

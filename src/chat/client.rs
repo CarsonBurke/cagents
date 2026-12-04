@@ -1432,6 +1432,9 @@ fn text_copy_response(
         ServerMessage::Response {
             response: ServerResponse::ChatTextCopy { chat_id, page },
         } if chat_id == chat => Ok(page),
+        ServerMessage::Error(error) if super::failure::cache_read::interrupted(&error.message) => {
+            Err("Copy stopped when the chat view changed. Try copying again.".into())
+        }
         ServerMessage::Error(error) => Err(error.message),
         _ => Err("Unexpected text copy reply".into()),
     }

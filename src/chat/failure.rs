@@ -126,6 +126,16 @@ fn reports_command_out_of_memory(report: &str) -> bool {
 /// Opens the runtime's report of a provider process that exited on its own.
 pub const PROVIDER_EXITED: &str = "Provider exited with ";
 
+/// Daemon refusals for cache reads when the requester's chat view changes.
+pub mod cache_read {
+    pub const HIDDEN: &str = "Make the chat visible before reading its cached content";
+    pub const ATTACHMENT_CHANGED: &str = "Chat attachment changed while reading its cached content";
+
+    pub fn interrupted(message: &str) -> bool {
+        matches!(message, HIDDEN | ATTACHMENT_CHANGED)
+    }
+}
+
 /// How the retained actor's socket transport reports a request it could not
 /// complete. Each opens its message, and the request's name may follow, as in
 /// "… during the `state` request". The runtime composes these; provider text
