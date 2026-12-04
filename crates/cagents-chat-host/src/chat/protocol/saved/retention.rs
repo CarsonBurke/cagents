@@ -41,6 +41,15 @@ struct PassTime {
     boot: Option<(crate::model::BootId, Duration)>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ClockAnchor {
+    #[serde(flatten)]
+    trusted: PassTime,
+    /// The first time a rejected interval could have started dating writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suspect_since: Option<SystemTime>,
+}
+
 impl PassTime {
     fn current() -> Self {
         let wall = SystemTime::now();
@@ -50,11 +59,16 @@ impl PassTime {
         Self { wall, boot }
     }
 
-    fn age_evidence(&self, previous: Option<&Self>) -> AgeEvidence {
+    fn inferred_boot_wall(&self) -> Option<SystemTime> {
+        self.wall.checked_sub(self.boot.as_ref()?.1)
+    }
+
+    fn age_evidence(&self, anchor: Option<&ClockAnchor>) -> AgeEvidence {
         use AgeEvidence::{Trusted, Untrusted};
-        let Some(previous) = previous else {
+        let Some(anchor) = anchor else {
             return Trusted;
         };
+        let previous = &anchor.trusted;
         let Ok(wall) = self.wall.duration_since(previous.wall) else {
             // Preserve the trusted baseline so correcting this clock later
             // does not look like a large forward jump.
@@ -83,16 +97,28 @@ impl PassTime {
         if wall.saturating_sub(*now) <= CLOCK_JUMP {
             return Trusted;
         }
-        self.wall
-            .checked_sub(*now)
-            .and_then(|boot_wall| boot_wall.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map_or(Untrusted, AgeEvidence::NeedsPreBootWrite)
+        let Some(boot_wall) = self.inferred_boot_wall() else {
+            return Untrusted;
+        };
+        let cutoff = anchor
+            .suspect_since
+            .map_or(boot_wall, |since| since.min(boot_wall));
+        match (
+            boot_wall.duration_since(SystemTime::UNIX_EPOCH),
+            cutoff.duration_since(SystemTime::UNIX_EPOCH),
+        ) {
+            (Ok(boot_wall), Ok(cutoff)) => AgeEvidence::NeedsPreBootWrite { boot_wall, cutoff },
+            _ => Untrusted,
+        }
     }
 }
 
 enum AgeEvidence {
     Trusted,
-    NeedsPreBootWrite(Duration),
+    NeedsPreBootWrite {
+        boot_wall: Duration,
+        cutoff: Duration,
+    },
     Untrusted,
 }
 
@@ -101,13 +127,12 @@ impl AgeEvidence {
         // A write after a jump on this boot cannot corroborate the jump.
         // Check ctime too so a newly published file with a backdated mtime
         // (including our own access marker) cannot supply that evidence.
-        if let Self::NeedsPreBootWrite(boot_wall) = *self
+        if let Self::NeedsPreBootWrite { boot_wall, cutoff } = *self
             && let Ok(modified) = modified.duration_since(SystemTime::UNIX_EPOCH)
-            && modified < boot_wall
+            && modified < cutoff
             && boot_wall - modified <= CLOCK_JUMP
             && u64::try_from(file.ctime()).is_ok_and(|seconds| {
-                (seconds, file.ctime_nsec())
-                    < (boot_wall.as_secs(), i64::from(boot_wall.subsec_nanos()))
+                (seconds, file.ctime_nsec()) < (cutoff.as_secs(), i64::from(cutoff.subsec_nanos()))
             })
         {
             *self = Self::Trusted;
@@ -709,12 +734,22 @@ fn inventory(
     Ok(())
 }
 
-fn last_pass(locks: &Root) -> io::Result<Option<PassTime>> {
+fn last_pass(locks: &Root) -> io::Result<Option<ClockAnchor>> {
     match read_bytes(locks, OsStr::new(LAST_PASS), 512) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn save_clock_anchor(locks: &Root, anchor: &ClockAnchor) -> io::Result<()> {
+    publish(
+        locks,
+        OsStr::new(LAST_PASS),
+        &serde_json::to_vec(anchor)?,
+        true,
+    )
+    .map(drop)
 }
 
 /// A legacy UUID has no working directory key. Check the default provider
@@ -781,7 +816,7 @@ fn prune<T, G>(
     };
     drop(roster_guard);
     let initial_hosted = project(initial_hosted);
-    let previous = last_pass(&locks)?;
+    let mut previous = last_pass(&locks)?;
     let mut age_evidence = time.age_evidence(previous.as_ref());
     let system = Root::open(Path::new("/"))?;
     let mut conversations = HashMap::new();
@@ -821,13 +856,27 @@ fn prune<T, G>(
     }
 
     let allow_age = matches!(age_evidence, AgeEvidence::Trusted);
-    // Keep the last good timestamp when the clock looks wrong. Otherwise
-    // the next daily pass could validate the jump using its own new marker.
     let stamp = if allow_age {
         now
     } else {
         tracing::warn!("Skipping age-based transcript cleanup because the clock changed");
-        previous.map_or(now, |pass| pass.wall)
+        let anchor = previous
+            .as_mut()
+            .expect("untrusted time requires a prior pass");
+        let wall = anchor.trusted.wall;
+        if now
+            .duration_since(wall)
+            .is_ok_and(|elapsed| elapsed > CLOCK_JUMP)
+        {
+            // Keep the trusted baseline and remember the rejected interval.
+            // A fact written on this boot must not validate the jump after reboot.
+            let cutoff = time.inferred_boot_wall().unwrap_or(wall).max(wall);
+            if anchor.suspect_since.is_none_or(|since| cutoff < since) {
+                anchor.suspect_since = Some(cutoff);
+                save_clock_anchor(&locks, anchor)?;
+            }
+        }
+        wall
     };
     let mut usage = Usage::default();
     for conversation in conversations.values_mut() {
@@ -927,11 +976,12 @@ fn prune<T, G>(
         );
     }
     if allow_age {
-        publish(
+        save_clock_anchor(
             &locks,
-            OsStr::new(LAST_PASS),
-            &serde_json::to_vec(&time)?,
-            true,
+            &ClockAnchor {
+                trusted: time,
+                suspect_since: None,
+            },
         )?;
     }
     Ok(status)

@@ -179,7 +179,7 @@ fn a_persistent_forward_jump_defers_age_and_preserves_the_clock_anchor() {
     prune(data.path(), future + ORPHAN_GRACE, BUDGET).unwrap();
     assert!(old.exists() && upgrading.exists());
     let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
-    assert_eq!(last_pass(&locks).unwrap().unwrap().wall, now);
+    assert_eq!(last_pass(&locks).unwrap().unwrap().trusted.wall, now);
     assert_eq!(
         fs::metadata(upgrading.parent().unwrap().join(ACCESSED))
             .unwrap()
@@ -204,15 +204,19 @@ fn time_elapsed_on_the_same_boot_confirms_a_long_gap_between_passes() {
         wall: now + MAX_AGE,
         boot: Some((boot.clone(), 2 * ORPHAN_GRACE)),
     };
+    let anchor = ClockAnchor {
+        trusted: previous,
+        suspect_since: None,
+    };
     assert!(matches!(
-        jumped.age_evidence(Some(&previous)),
+        jumped.age_evidence(Some(&anchor)),
         AgeEvidence::Untrusted
     ));
     assert!(matches!(
-        wall(now - MAX_AGE).age_evidence(Some(&previous)),
+        wall(now - MAX_AGE).age_evidence(Some(&anchor)),
         AgeEvidence::Untrusted
     ));
-    stamp_pass(data.path(), &previous);
+    stamp_pass(data.path(), &anchor.trusted);
     prune_at(
         data.path(),
         PassTime {
@@ -253,7 +257,72 @@ fn a_post_boot_write_does_not_validate_a_forward_jump() {
 
     assert!(old.exists() && fresh.exists());
     let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
-    assert_eq!(last_pass(&locks).unwrap().unwrap().wall, before);
+    assert_eq!(last_pass(&locks).unwrap().unwrap().trusted.wall, before);
+}
+
+#[test]
+fn a_write_during_a_rejected_clock_jump_cannot_validate_it_after_reboot() {
+    let data = tempfile::tempdir().unwrap();
+    let jumped = SystemTime::now();
+    let trusted = jumped - MAX_AGE - CLOCK_JUMP;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", trusted);
+    stamp_access(&old, trusted);
+    stamp_pass(
+        data.path(),
+        &PassTime {
+            wall: trusted,
+            boot: Some((crate::model::BootId::from("trusted"), ORPHAN_GRACE)),
+        },
+    );
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: jumped,
+            boot: Some((crate::model::BootId::from("jumped"), ORPHAN_GRACE / 2)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+
+    let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
+    let bytes = read_bytes(&locks, OsStr::new(LAST_PASS), 512).unwrap();
+    let downgrade: PassTime = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(downgrade.wall, trusted);
+    assert_eq!(
+        last_pass(&locks).unwrap().unwrap().suspect_since,
+        Some(jumped - ORPHAN_GRACE / 2)
+    );
+    let recent = legacy(
+        data.path(),
+        QUESTIONS,
+        SECOND_QUESTION,
+        "written after jump",
+        jumped,
+    );
+    stamp_access(&recent, jumped);
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: jumped + ORPHAN_GRACE,
+            boot: Some((crate::model::BootId::from("rebooted"), ORPHAN_GRACE / 2)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+    assert!(old.exists() && recent.exists());
+    assert_eq!(last_pass(&locks).unwrap().unwrap().trusted.wall, trusted);
+
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: trusted + ORPHAN_GRACE,
+            boot: Some((crate::model::BootId::from("rebooted"), ORPHAN_GRACE / 2)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+    assert!(old.exists());
+    assert_eq!(last_pass(&locks).unwrap().unwrap().suspect_since, None);
 }
 
 #[test]
@@ -287,7 +356,7 @@ fn a_fresh_pre_boot_file_allows_age_cleanup_after_a_long_gap() {
     assert!(!old.exists());
     assert!(pre_boot.exists() && post_boot.exists());
     let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
-    assert_eq!(last_pass(&locks).unwrap().unwrap().wall, now);
+    assert_eq!(last_pass(&locks).unwrap().unwrap().trusted.wall, now);
 }
 
 #[test]
