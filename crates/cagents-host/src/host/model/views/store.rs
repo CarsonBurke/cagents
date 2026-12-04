@@ -706,17 +706,33 @@ pub(in crate::host::model) fn predecessor_panes(
         .map_err(sql)?;
     let parse = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
     for id in bound.query_map([&current], parse).map_err(sql)? {
-        panes.insert(saved_card_id(id)?);
+        insert_resume_source(db, &mut panes, saved_card_id(id)?)?;
     }
     for predecessor in super::Registry::predecessors_in(db, session)? {
         for id in saved
             .query_map(params![predecessor.to_string(), current], parse)
             .map_err(sql)?
         {
-            panes.insert(saved_card_id(id)?);
+            insert_resume_source(db, &mut panes, saved_card_id(id)?)?;
         }
     }
     Ok(panes)
+}
+
+fn insert_resume_source(
+    db: &Connection,
+    panes: &mut BTreeSet<CardId>,
+    id: CardId,
+) -> Result<(), String> {
+    let is_source = match saved_pane(db, id)?.map(|pane| pane.kind) {
+        Some(CardKind::Chat(chat)) => super::super::is_saved_resume_source(&chat),
+        Some(CardKind::Terminal(_)) => true,
+        _ => false,
+    };
+    if is_source {
+        panes.insert(id);
+    }
+    Ok(())
 }
 
 /// A same-ID terminal can present a chat after a terminal handoff.
@@ -758,6 +774,23 @@ pub(in crate::host::model) fn saved_chat_pane(
          AND NOT EXISTS (
              SELECT 1 FROM retired_panes r WHERE r.scope = p.scope AND r.pane = p.id
          )"
+    ))
+    .and_then(|mut statement| {
+        statement
+            .query_row([id.to_string()], |r| row(r, 0))
+            .optional()
+    })
+    .map_err(sql)?
+    .map(Row::pane)
+    .transpose()
+}
+
+pub(in crate::host::model) fn saved_pane(
+    db: &Connection,
+    id: CardId,
+) -> Result<Option<Pane>, String> {
+    db.prepare_cached(&format!(
+        "SELECT {ROW_COLUMNS} FROM panes p WHERE p.id = ?1"
     ))
     .and_then(|mut statement| {
         statement

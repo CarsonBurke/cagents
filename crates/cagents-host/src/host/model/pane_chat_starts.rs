@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     chat::Session,
-    model::{CardId, TerminalId},
+    model::{CardId, CardKind, TerminalId},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,9 +23,8 @@ pub(in crate::host) struct Binding {
 ///
 /// The gap is in-process: a successor's start that outlives its request, as
 /// after a prepared resume, is a separate request that checks under the
-/// workspace writer that its allocation is still its pane's current one
-/// (`validate_known_allocation`), so it is refused once a first send has
-/// rebound the pane. A new daemon therefore starts with none listed.
+/// workspace writer that its allocation is still current and the pane still
+/// presents it or its predecessor. A new daemon starts with none listed.
 static IN_SUCCESSION: std::sync::Mutex<std::collections::BTreeMap<TerminalId, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
@@ -197,9 +196,13 @@ impl Registry {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let current = allocation_in(&tx, allocation)?;
+        let allowed = match allocation_binding(&tx, allocation)? {
+            Some(binding) if binding.current == allocation => binding.still_presented(&tx)?,
+            Some(_) => false,
+            None => true,
+        };
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(current.is_none_or(|current| current == allocation))
+        Ok(allowed)
     }
 
     /// A fresh draft can replace a quiescent successor once the original
@@ -319,20 +322,171 @@ pub(super) fn allocation_in(
     db: &Connection,
     allocation: TerminalId,
 ) -> Result<Option<TerminalId>, String> {
-    let raw: Option<String> = db
-        .query_row(
-            "SELECT b.current_allocation FROM pane_chat_starts b
-         JOIN pane_chat_allocations a ON a.pane=b.pane WHERE a.allocation=?1",
-            [allocation.to_string()],
-            |row| row.get(0),
+    Ok(allocation_binding(db, allocation)?.map(|binding| binding.current))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AllocationBinding {
+    pane: CardId,
+    current: TerminalId,
+}
+
+impl AllocationBinding {
+    fn still_presented(self, db: &Connection) -> Result<bool, String> {
+        let shown = match views::store::saved_pane(db, self.pane)?.map(|pane| pane.kind) {
+            // Local panes have no shared placement. A retired shared pane does.
+            None => return Ok(!views::store::is_retired(db, self.pane)?),
+            Some(CardKind::Chat(chat))
+                if chat.id == self.current || is_saved_resume_source(&chat) =>
+            {
+                chat.id
+            }
+            Some(CardKind::Terminal(terminal)) => terminal.id,
+            // Fresh conversation can keep the stopped allocation's ID while
+            // clearing its proof and conversation ID.
+            Some(_) => return Ok(false),
+        };
+        if shown == self.current {
+            return Ok(true);
+        }
+        let predecessors = Registry::predecessors_in(db, self.current)?;
+        if !predecessors.is_empty() {
+            return Ok(predecessors.contains(&shown));
+        }
+        // A typed start can fork its agent lineage while retaining the pane
+        // allocation it succeeded.
+        Ok(allocation_binding(db, shown)? == Some(self))
+    }
+}
+
+fn resume_source_pane(db: &Connection, source: &Session) -> Result<Option<CardId>, String> {
+    Ok(
+        views::store::saved_chat_pane(db, source.id)?.and_then(|pane| match pane.kind {
+            CardKind::Chat(session)
+                if is_saved_resume_source(&session)
+                    && session.launch.provider == source.launch.provider
+                    && session
+                        .launch
+                        .session_id
+                        .as_ref()
+                        .zip(source.launch.session_id.as_ref())
+                        .is_none_or(|(saved, requested)| saved == requested) =>
+            {
+                Some(pane.id)
+            }
+            _ => None,
+        }),
+    )
+}
+
+pub(in crate::host) fn is_saved_resume_source(session: &Session) -> bool {
+    session.proof.is_some() || session.launch.session_id.is_some()
+}
+
+fn allocation_binding(
+    db: &Connection,
+    allocation: TerminalId,
+) -> Result<Option<AllocationBinding>, String> {
+    let raw: Option<(String, String)> = db
+        .prepare_cached(
+            "SELECT b.pane,b.current_allocation FROM pane_chat_starts b
+             JOIN pane_chat_allocations a ON a.pane=b.pane WHERE a.allocation=?1",
         )
-        .optional()
+        .and_then(|mut statement| {
+            statement
+                .query_row([allocation.to_string()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()
+        })
         .map_err(|error| error.to_string())?;
-    raw.map(|raw| {
-        raw.parse()
-            .map_err(|_| "Stored pane allocation is invalid".to_owned())
+    raw.map(|(pane, current)| {
+        Ok(AllocationBinding {
+            pane: pane.parse().map_err(|_| "Stored pane ID is invalid")?,
+            current: current
+                .parse()
+                .map_err(|_| "Stored pane allocation is invalid")?,
+        })
     })
     .transpose()
+}
+
+/// A history resume inherits the conversation without claiming its former
+/// pane. A shared pane must still show its source or the predecessor of an
+/// earlier preparation; an unpublished local pane retains its existing claim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResumePane {
+    pane: CardId,
+    pub current: Option<TerminalId>,
+}
+
+impl ResumePane {
+    pub(super) fn find(db: &Connection, source: &Session) -> Result<Option<Self>, String> {
+        if let Some(pane) = resume_source_pane(db, source)? {
+            let current: Option<String> = db
+                .query_row(
+                    "SELECT current_allocation FROM pane_chat_starts WHERE pane=?1",
+                    [pane.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            let current = current
+                .map(|current| {
+                    current
+                        .parse()
+                        .map_err(|_| "Stored pane allocation is invalid")
+                })
+                .transpose()?;
+            return Ok(Some(Self { pane, current }));
+        }
+        let Some(binding) = allocation_binding(db, source.id)? else {
+            return Ok(None);
+        };
+        let presented = if views::store::owner(db, binding.pane)?.is_none() {
+            !views::store::is_retired(db, binding.pane)?
+        } else {
+            // A retry can name the earlier preparation while the stopped
+            // source still shows. A draft with that same ID does not count.
+            binding.current == source.id
+                && views::store::chat_pane(db, source.id)?.is_none()
+                && binding.still_presented(db)?
+        };
+        Ok(presented.then_some(Self {
+            pane: binding.pane,
+            current: Some(binding.current),
+        }))
+    }
+
+    pub(super) fn record(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        source: &Session,
+        successor: TerminalId,
+    ) -> Result<(), String> {
+        let pane = self.pane.to_string();
+        let successor = successor.to_string();
+        if self.current.is_some() {
+            tx.execute(
+                "UPDATE pane_chat_starts SET current_allocation=?1 WHERE pane=?2",
+                params![successor, pane],
+            )
+            .map_err(|error| error.to_string())?;
+        } else {
+            let candidate = serde_json::to_string(source).map_err(|error| error.to_string())?;
+            tx.execute(
+                "INSERT INTO pane_chat_starts(pane,candidate,current_allocation) VALUES(?1,?2,?3)",
+                params![pane, candidate, successor],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        // A restored pane can show an allocation previously recorded for a
+        // different pane. Its lineage still proves the source.
+        if allocation_in(tx, source.id)?.is_none() {
+            record_allocation(tx, &source.id.to_string(), &pane)?;
+        }
+        record_allocation(tx, &successor, &pane)
+    }
 }
 
 pub(super) fn retained_owner(allocation: TerminalId) -> Result<bool, String> {

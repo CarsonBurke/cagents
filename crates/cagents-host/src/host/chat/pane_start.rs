@@ -383,7 +383,11 @@ pub(in crate::host) fn requires_edit_check(edit: &ModelEdit) -> bool {
                 Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. },
             ..
         } => match (&before.kind, &pane.kind) {
-            (CardKind::Chat(before), CardKind::Chat(after)) => !same_launch(before, after),
+            (CardKind::Chat(before), CardKind::Chat(after)) => {
+                !same_launch(before, after)
+                    || (crate::host::model::is_saved_resume_source(before)
+                        && !crate::host::model::is_saved_resume_source(after))
+            }
             (before, after) => before != after,
         },
         _ => false,
@@ -1589,7 +1593,7 @@ for line in sys.stdin:
         Ok(session)
     }
 
-    fn resume_omp_history(host: &SharedHost, source: &Session) -> Result<Session, ProtocolError> {
+    fn prepare_omp_resume(host: &SharedHost, source: &Session) -> Result<Session, ProtocolError> {
         let response = super::super::process(
             host,
             2,
@@ -1600,7 +1604,85 @@ for line in sys.stdin:
         let ServerResponse::ChatResumePrepared { session } = response else {
             panic!("expected a prepared history resume");
         };
-        start_omp_fixture(host, session)
+        Ok(session)
+    }
+
+    #[test]
+    fn a_prepared_resume_cannot_start_after_another_window_replaces_its_source() {
+        for typed in [false, true] {
+            let fixture = Fixture::new();
+            let stopped = stopped_omp_pane(&fixture);
+            if typed {
+                let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+                let mut registry = writer.lock().unwrap();
+                let first = fixture.candidate();
+                assert!(
+                    registry
+                        .bind_pane_chat_start(fixture.request.card, None, &first)
+                        .unwrap()
+                );
+                drop(
+                    registry
+                        .succeed(stopped.id, first.id, None, |_| false)
+                        .unwrap(),
+                );
+            }
+            let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+            let fresh = stopped.fresh_start().unwrap();
+            assert_eq!(fresh.id, stopped.id);
+            let edit = update(&fixture, &stopped, &fresh);
+            let admission = capacity::Reservation::new(&fixture.host, &prepared).unwrap();
+            validate_known_allocation(&fixture.host, &prepared).unwrap();
+            assert!(crate::host::workspace::edit(&fixture.host, 1, edit.clone()).is_err());
+            drop(admission);
+            crate::host::workspace::edit(&fixture.host, 1, edit).unwrap();
+
+            let refused = match start_omp_fixture(&fixture.host, prepared) {
+                Err(refused) => refused,
+                Ok(started) => {
+                    close_omp_fixture(&fixture.host, &started);
+                    panic!("a replaced pane's prepared provider attached (typed = {typed})");
+                }
+            };
+            assert_eq!(refused.message, REPLACED);
+
+            let resumed = start_omp_fixture(
+                &fixture.host,
+                prepare_omp_resume(&fixture.host, &stopped).unwrap(),
+            )
+            .unwrap();
+            let launched = omp_fixture_launched(&fixture, &resumed);
+            let candidate = Session {
+                id: TerminalId::new(),
+                ..fresh.clone()
+            };
+            let request = PaneChatStart {
+                source: fresh,
+                ..fixture.request.clone()
+            };
+            let first_send = super::super::process(
+                &fixture.host,
+                1,
+                ClientRequest::ChatStartInPane {
+                    pane: request,
+                    session: candidate,
+                    execution_environment: Default::default(),
+                },
+            );
+            close_omp_fixture(&fixture.host, &resumed);
+            let ServerResponse::ChatAttached { session, .. } = first_send.unwrap() else {
+                panic!("the fresh draft should start while the history resume runs independently");
+            };
+            super::super::process(
+                &fixture.host,
+                1,
+                ClientRequest::ChatClose {
+                    chat_id: session.id,
+                },
+            )
+            .unwrap();
+            assert!(launched);
+        }
     }
 
     fn omp_fixture_launched(fixture: &Fixture, session: &Session) -> bool {
@@ -1756,22 +1838,23 @@ for line in sys.stdin:
     fn history_resume_preserves_the_fresh_draft_in_its_former_pane() {
         let fixture = Fixture::new();
         let stopped = stopped_omp_pane(&fixture);
-        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
-        assert!(
-            writer
-                .lock()
-                .unwrap()
-                .bind_pane_chat_start(fixture.request.card, None, &stopped)
-                .unwrap()
-        );
-
-        let fresh = fixture.candidate();
+        let fresh = stopped.fresh_start().unwrap();
         crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &stopped, &fresh)).unwrap();
 
-        let resumed = resume_omp_history(&fixture.host, &stopped).unwrap();
+        let resumed = start_omp_fixture(
+            &fixture.host,
+            prepare_omp_resume(&fixture.host, &stopped).unwrap(),
+        )
+        .unwrap();
         let launched = omp_fixture_launched(&fixture, &resumed);
+        let placement = crate::host::workspace::writer(&fixture.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .chat_placement(resumed.id);
         close_omp_fixture(&fixture.host, &resumed);
         assert!(launched);
+        assert!(placement.unwrap().panes.is_empty());
         assert_ne!(resumed.id, stopped.id);
         assert_eq!(resumed.launch.session_id, stopped.launch.session_id);
         assert_eq!(
@@ -1821,7 +1904,8 @@ for line in sys.stdin:
         }
         let other = start_omp_fixture(&fixture.host, other).unwrap();
         let other_launched = omp_fixture_launched(&fixture, &other);
-        let resumed = resume_omp_history(&fixture.host, &stopped);
+        let resumed = prepare_omp_resume(&fixture.host, &stopped)
+            .and_then(|session| start_omp_fixture(&fixture.host, session));
         let resumed_launched = resumed
             .as_ref()
             .is_ok_and(|session| omp_fixture_launched(&fixture, session));

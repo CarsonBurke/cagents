@@ -6007,11 +6007,21 @@ fn prepare_resume(
     } else {
         retained_resume::unstarted_for_start(host, &source).map_err(setup_error)?
     };
-    // A successor no lineage records here resumes on its own, as any
-    // conversation reopened without an owner to take over.
+    // An unrecorded successor has no agent to take over, but the pane it
+    // came from still needs to fence the later Start request.
     if unstarted == Some(retained_resume::Unstarted::Unrecorded) {
         let mut session = source;
         session.id = TerminalId::new();
+        let registry = super::agent_execution::registry(host).map_err(retryable_unavailable)?;
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .prepare_unrecorded_chat_successor(session.id, &ended, |members| {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .any_other_live(members, ended.id)
+            })
+            .map_err(retryable_unavailable)?;
         return Ok(session);
     }
     let closed =
@@ -6057,11 +6067,6 @@ fn prepare_resume(
     // authority and unfinished runs end and its agent stays open, so
     // the successor's start can take the agent over.
     super::agent_execution::stopped(host, &ended).map_err(retryable_unavailable)?;
-    let predecessor = source.id;
-    let root = source
-        .terminal
-        .as_ref()
-        .and_then(|terminal| terminal.recovery_origin);
     let mut session = source;
     session.reset_owned_codex_listener();
     session.id = TerminalId::new();
@@ -6072,17 +6077,15 @@ fn prepare_resume(
     // client starts it in a later request, which refuses it if its pane
     // has moved on (`pane_start::validate_known_allocation`).
     if let Ok(registry) = super::agent_execution::registry(host) {
-        drop(
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .succeed(session.id, predecessor, root, |members| {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .any_other_live(members, predecessor)
-                })
-                .map_err(retryable_unavailable)?,
-        );
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .prepare_chat_successor(session.id, &ended, |members| {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .any_other_live(members, ended.id)
+            })
+            .map_err(retryable_unavailable)?;
     }
     Ok(session)
 }
