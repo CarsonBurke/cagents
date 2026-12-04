@@ -5,6 +5,7 @@ use std::{
     os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -390,7 +391,14 @@ fn start_and_verify_daemon_at(
 ) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
     let started = Instant::now();
     let deadline = started + timeout;
-    let connection = start_daemon_at(socket, timeout, daemon_binary, scoped, launch);
+    let connection = start_daemon_at(
+        socket,
+        timeout,
+        daemon_binary,
+        scoped,
+        reserve_daemon_reaper,
+        launch,
+    );
     #[cfg(target_os = "macos")]
     if matches!(
         &connection,
@@ -520,17 +528,32 @@ fn verify_daemon_protocol(
     })
 }
 
+fn reserve_daemon_reaper() -> io::Result<mpsc::SyncSender<Child>> {
+    let (sender, receiver) = mpsc::sync_channel::<Child>(1);
+    thread::Builder::new()
+        .name("cagentsd-reaper".into())
+        .spawn(move || {
+            if let Ok(mut child) = receiver.recv() {
+                let _ = child.wait();
+            }
+        })?;
+    Ok(sender)
+}
+
 fn start_daemon_at(
     socket: &Path,
     timeout: Duration,
     daemon_binary: &Path,
     mut scoped: bool,
+    reserve_reaper: impl FnOnce() -> io::Result<mpsc::SyncSender<Child>>,
     mut launch: impl FnMut(bool) -> io::Result<Child>,
 ) -> Result<UnixStream, HostedTerminalStartError> {
     let launch_error = |source| HostedTerminalStartError::LaunchHost {
         path: daemon_binary.to_owned(),
         source,
     };
+    // Child does not reap on drop. Secure a waiter before either launch path.
+    let reaper = reserve_reaper().map_err(launch_error)?;
     let mut child = match launch(scoped) {
         Ok(child) => child,
         Err(source) if scoped => {
@@ -561,19 +584,15 @@ fn start_daemon_at(
                 tracing::warn!(target: "cagents::terminal::hosted",%status, "daemon user scope exited before readiness; using process-group fallback");
                 scoped = false;
                 let _ = child.wait();
-                child = match launch(false) {
-                    Ok(child) => child,
-                    Err(source) => break Err(launch_error(source)),
-                };
+                child = launch(false).map_err(launch_error)?;
             }
             Err(error) => break Err(error),
         }
     };
-    let _ = thread::Builder::new()
-        .name("cagentsd-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
+    // The worker waits for this single handoff even when readiness fails.
+    reaper
+        .send(child)
+        .expect("daemon reaper is waiting for its child");
     result
 }
 
