@@ -646,7 +646,11 @@ impl Cagents {
         // device's panels show the device, not this work.
         let named_beneath = open && owner && readable && view == WorkspaceView::SourceControl;
         let header = (!named_beneath && !crate::device::is_remote())
-            .then(|| scope.header().map(|(icon, label)| (icon, label.to_owned())))
+            .then(|| {
+                scope
+                    .header()
+                    .map(|(icon, label)| (icon, label.into_owned()))
+            })
             .flatten();
         Pane {
             section: Section::Workspace,
@@ -770,25 +774,26 @@ impl Cagents {
             .unwrap_or_default()
     }
 
-    /// The channel's worktree is gone. Its panes run in the main checkout,
-    /// whose changes are not this channel's, so nothing is offered to commit
-    /// until the worktree is back.
+    /// The channel's worktree is out of reach. Its panes run in the main
+    /// checkout, whose changes are not this channel's, so nothing is offered
+    /// to commit until the worktree is back.
     fn removed_body(
         &self,
         missing: &super::channel_ui::missing_checkout::Missing,
     ) -> Element<'_, Message> {
-        widget::container(
-            widget::column::with_children(vec![
-                design::heading(format!("{} was removed", missing.label()))
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill)
-                    .into(),
-                design::caption(
-                    "Its changes and files show here again once the worktree is recreated.",
-                )
+        let (heading, caption) = missing.explanation();
+        let mut body = vec![
+            design::heading(heading)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into(),
+            design::caption(caption)
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into(),
+        ];
+        if missing.recreatable() {
+            body.push(
                 crate::ui_controls::button::secondary("Recreate worktree")
                     .id(widget::Id::new("inspector.missing-checkout.recreate"))
                     .name(format!("Recreate {}", missing.label()))
@@ -796,9 +801,12 @@ impl Cagents {
                         super::channel_ui::missing_checkout::Action::Recreate(missing.channel),
                     )))
                     .into(),
-            ])
-            .spacing(space::S)
-            .width(Length::Fill),
+            );
+        }
+        widget::container(
+            widget::column::with_children(body)
+                .spacing(space::S)
+                .width(Length::Fill),
         )
         .padding(space::L)
         .width(Length::Fill)

@@ -122,8 +122,26 @@ pub(super) enum FirstSendAdmission {
     Admitted,
     /// The pane's scope is still loading or held back; the message waits.
     Waiting,
-    /// The registry refused the scope's view, so its panes are not shared.
+    /// The scope's saved checkout or view was refused.
     Refused,
+}
+
+/// Why a saved channel's checkout was not shared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::app) enum CheckoutRefusal {
+    /// This window found something at the saved path that is not one of
+    /// the project's worktrees.
+    Occupied,
+    /// The checkout couldn't be confirmed, here or by the daemon, for
+    /// `error`, the most precise reason known. `present` when this window
+    /// found something at the saved path, which then wasn't removed.
+    Failed { error: String, present: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SavedCheckoutWait {
+    Project,
+    Publication { attempt: uuid::Uuid, retry: bool },
 }
 
 /// Which scopes need local presentation projected. A selected pass still
@@ -389,7 +407,9 @@ fn view_scope_hold<'a>(
     mut scopes: impl Iterator<Item = &'a Scope>,
 ) -> Option<&'static str> {
     scopes.find_map(|scope| {
-        if !state.initialized.contains(scope) {
+        if state.refused_saved_checkouts.contains_key(scope) {
+            Some("its saved checkout could not be verified")
+        } else if !state.initialized.contains(scope) {
             Some("the shared workspace has not admitted its view")
         } else if state.seed_failures.contains_key(scope) {
             Some("the shared workspace refused its saved view")
@@ -544,7 +564,14 @@ pub(super) struct State {
     pub deferred_default: Option<(Scope, PathBuf)>,
     pub defaults: Revisioned<HashMap<CardId, TerminalSession>>,
     default_requests: HashSet<CardId>,
-    /// Scopes whose local aliases cannot yet adopt their canonical panes.
+    /// Saved channels waiting for their project or their registry row.
+    pub(super) awaiting_saved_checkouts: HashMap<Scope, SavedCheckoutWait>,
+    /// Saved channels held locally until checkout publication can be
+    /// retried, with why each was refused.
+    pub(super) refused_saved_checkouts: HashMap<Scope, CheckoutRefusal>,
+    /// Saved channels whose explicit Retry sharing attempt failed.
+    pub(super) saved_checkout_retry_failures: HashSet<Scope>,
+    /// Scopes waiting for channel publication or canonical pane adoption.
     pub blocked: HashSet<Scope>,
     /// Cards fenced from shared projection and publication, keeping their
     /// local presentation and saved evidence: managed panes that fail their
@@ -576,11 +603,36 @@ struct DeferredViewConflict {
 }
 
 impl State {
+    /// Holds saved channel `scope` in this window, for `refusal`, which
+    /// decides how the channel explains itself.
+    pub(super) fn refuse_saved_checkout(
+        &mut self,
+        scope: Scope,
+        retry: bool,
+        refusal: CheckoutRefusal,
+    ) {
+        if retry {
+            self.saved_checkout_retry_failures.insert(scope.clone());
+        }
+        self.refused_saved_checkouts.insert(scope, refusal);
+    }
+
+    pub(super) fn reset_blocked_scopes(&mut self) {
+        self.blocked.clear();
+        self.blocked.extend(
+            self.refused_saved_checkouts
+                .keys()
+                .chain(self.awaiting_saved_checkouts.keys())
+                .cloned(),
+        );
+    }
+
     /// Whether an empty local strip means `scope` is empty rather than not
-    /// yet loaded: its shared panes have been admitted, or the registry
-    /// refused its seed and this window keeps the scope's panes locally.
+    /// yet loaded: its shared panes have been admitted, or a refusal means
+    /// this window keeps the scope's panes locally.
     pub(super) fn scope_settled(&self, scope: &Scope) -> bool {
-        self.seed_failures.contains_key(scope)
+        self.refused_saved_checkouts.contains_key(scope)
+            || self.seed_failures.contains_key(scope)
             || (self.initialized.contains(scope)
                 && !self.seeding.contains(scope)
                 && !self.blocked.contains(scope))
@@ -782,6 +834,9 @@ impl State {
             deferred_default,
             defaults,
             default_requests,
+            awaiting_saved_checkouts,
+            refused_saved_checkouts,
+            saved_checkout_retry_failures,
             blocked,
             quarantined,
             detached_closes,
@@ -835,6 +890,9 @@ impl State {
             deferred_default: deferred_default.clone(),
             defaults: defaults.clone(),
             default_requests: default_requests.clone(),
+            awaiting_saved_checkouts: awaiting_saved_checkouts.clone(),
+            refused_saved_checkouts: refused_saved_checkouts.clone(),
+            saved_checkout_retry_failures: saved_checkout_retry_failures.clone(),
             blocked: blocked.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
@@ -1553,7 +1611,20 @@ impl Cagents {
         };
         view_scope_hold(
             &self.shared_views,
-            discovery.scopes.iter().map(|scope| &**scope),
+            discovery
+                .scopes
+                .iter()
+                .map(|scope| &**scope)
+                .filter(|scope| {
+                    // A missing project may never load. Its saved channel's
+                    // own view waits without holding unrelated startup work.
+                    !self
+                        .shared_views
+                        .refused_saved_checkouts
+                        .contains_key(*scope)
+                        && self.shared_views.awaiting_saved_checkouts.get(*scope)
+                            != Some(&SavedCheckoutWait::Project)
+                }),
         )
     }
 
@@ -2673,6 +2744,13 @@ impl Cagents {
     /// held back or refused has not published it. Its start waits for the
     /// reconcile that admits the scope (see `release_admitted_first_sends`).
     pub(super) fn first_send_admission(&self, card: CardId, scope: &Scope) -> FirstSendAdmission {
+        if self
+            .shared_views
+            .refused_saved_checkouts
+            .contains_key(scope)
+        {
+            return FirstSendAdmission::Refused;
+        }
         // Without a registry there is no shared view to wait for.
         if self.shared_views.registry_unavailable {
             return FirstSendAdmission::Admitted;
@@ -4523,7 +4601,7 @@ impl Cagents {
         selected: Option<&HashSet<Scope>>,
         topology: &ViewScopeTopology<'_>,
     ) {
-        self.shared_views.blocked.clear();
+        self.shared_views.reset_blocked_scopes();
         let display_index = views::ManagedDisplayIndex::new(&self.workspace_model);
         let fenced_before = std::mem::replace(
             &mut self.shared_views.quarantined,

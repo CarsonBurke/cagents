@@ -70,15 +70,20 @@ pub(super) enum WorkScope {
 
 impl WorkScope {
     /// What the section beneath the Work list names as its subject, and the
-    /// glyph beside the name.
-    pub(super) fn header(&self) -> Option<(widget::icon::Handle, &str)> {
+    /// glyph beside the name. A worktree out of reach is not drawn as one.
+    pub(super) fn header(&self) -> Option<(widget::icon::Handle, Cow<'_, str>)> {
         match self {
             Self::Focus => None,
             Self::Worktree { label, .. } | Self::Unlisted { label } => {
-                Some((crate::sidebar::worktree_icon(), label))
+                Some((crate::sidebar::worktree_icon(), Cow::Borrowed(label)))
             }
-            Self::Elsewhere { label, .. } => Some((Icon::PullRequest.handle(), label)),
-            Self::Removed(missing) => Some((crate::sidebar::worktree_icon(), missing.label())),
+            Self::Elsewhere { label, .. } => {
+                Some((Icon::PullRequest.handle(), Cow::Borrowed(label)))
+            }
+            Self::Removed(missing) => Some((
+                Icon::Warning.handle(),
+                Cow::Owned(format!("{} unavailable", missing.label())),
+            )),
         }
     }
 }

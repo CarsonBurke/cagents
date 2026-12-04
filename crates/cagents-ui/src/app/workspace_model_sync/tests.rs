@@ -7007,36 +7007,411 @@ fn a_window_joining_with_an_unshared_channel_keeps_and_publishes_it() {
     );
 }
 
-/// A channel introduced after its worktree was removed keeps the saved checkout
-/// for recovery. An existing directory that is no longer a worktree falls back
-/// to the main checkout.
 #[test]
-fn an_unshared_channel_keeps_its_removed_checkout_when_published() {
+fn saved_checkouts_publish_absent_worktrees_and_confirmed_main_checkouts() {
+    let checkout = git_checkout().expect("git initializes a temporary repository");
+    let main_checkout = checkout.path().canonicalize().unwrap();
+    let repository = main_checkout.join(".git");
     let (mut app, project, _) = app_with_project();
-    let directory = tempfile::tempdir().unwrap();
+    app.sidebar_model.projects[0].repository = repository.clone();
     let removed = ChannelId::new();
-    let broken = ChannelId::new();
-    let removed_checkout = directory.path().join("removed-worktree");
+    let main = ChannelId::new();
+    let removed_checkout = main_checkout.join("removed-worktree");
     let mut gone = local(removed, project, "gone", 0);
     gone.checkout = Some(removed_checkout.clone());
-    let mut plain = local(broken, project, "plain directory", 1);
-    plain.checkout = Some(directory.path().to_path_buf());
+    let mut primary = local(main, project, "main checkout", 1);
+    primary.checkout = Some(main_checkout);
     Arc::make_mut(&mut app.durable)
         .channels
-        .extend([gone, plain]);
+        .extend([gone, primary]);
     let published = intercept_publishes(&mut app);
+    let mut replacement = registry(Vec::new());
+    replacement.projects.push(held_project(&repository));
 
-    let _ = app.apply_workspace_model_update(connected(registry(Vec::new())));
+    drop(app.apply_workspace_model_update(connected(replacement)));
 
     let created = drain(&published)
         .into_iter()
-        .filter_map(|edit| match edit {
-            ModelEdit::CreateChannel { id, checkout, .. } => Some((id, checkout)),
-            _ => None,
-        })
-        .collect::<HashMap<_, _>>();
-    assert_eq!(created.get(&removed), Some(&Some(removed_checkout)));
-    assert_eq!(created.get(&broken), Some(&None));
+        .filter(|edit| matches!(edit, ModelEdit::CreateChannel { .. }))
+        .collect::<Vec<_>>();
+    let mut missing_row = shared(removed, &repository, "gone", 1);
+    missing_row.checkout = Some(removed_checkout);
+    let main_row = shared(main, &repository, "main checkout", 2);
+    assert_eq!(
+        created,
+        [
+            create_channel_edit(&missing_row),
+            create_channel_edit(&main_row)
+        ]
+    );
+
+    for row in [missing_row, main_row] {
+        let receipt = published_channel(&app, &row);
+        drop(app.apply_workspace_model_update(receipt));
+        let saved = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == row.id)
+            .unwrap();
+        assert!(saved.shared);
+        assert_eq!(saved.checkout, row.checkout);
+    }
+}
+
+#[test]
+fn a_saved_checkout_awaits_its_project_before_publication() {
+    use crate::workspace_model::views::Scope;
+
+    let main = git_checkout().expect("git initializes the project's repository");
+    let root = main.path().canonicalize().unwrap();
+    let repository = root.join(".git");
+    let checkout = root.join("saved-worktree");
+    let (mut app, project, _) = app_with_project();
+    app.sidebar_model.projects.clear();
+    let id = ChannelId::new();
+    let scope = Scope::Channel(id);
+    let mut channel = local(id, project, "saved", 1);
+    channel.checkout = Some(checkout.clone());
+    channel.cards = vec![app.durable.cards[0].id];
+    Arc::make_mut(&mut app.durable).channels.push(channel);
+    let published = intercept_publishes(&mut app);
+
+    drop(app.apply_workspace_model_update(connected(registry(Vec::new()))));
+
+    assert_eq!(
+        app.shared_views.awaiting_saved_checkouts.get(&scope),
+        Some(&SavedCheckoutWait::Project)
+    );
+    assert!(!app.checkout_sharing_refused(id));
+    assert!(!app.shared_views.scope_settled(&scope));
+    assert!(app.shared_views_ready_for_startup());
+    assert!(drain(&published).iter().all(|edit| !matches!(
+        edit,
+        ModelEdit::CreateChannel { .. }
+            | ModelEdit::SeedView {
+                scope: Scope::Channel(_),
+                ..
+            }
+    )));
+
+    let load = app.repository_load_task(root, Some(project), false);
+    let loaded = first_message(load).expect("the project loads into the sidebar");
+    drop(app.update(loaded));
+    drop(app.reconcile_pending_repositories());
+    let edits = drain(&published);
+    assert!(edits.iter().any(|edit| matches!(edit,
+        ModelEdit::CreateChannel { id: sent, repository: owner, checkout: Some(path), .. }
+            if *sent == id && owner == &repository && path == &checkout)));
+    assert!(!edits.iter().any(|edit| matches!(edit,
+        ModelEdit::SeedView { scope: seeded, .. } if seeded == &scope)));
+    assert!(!app.checkout_sharing_refused(id));
+    assert!(matches!(
+        app.shared_views.awaiting_saved_checkouts.get(&scope),
+        Some(SavedCheckoutWait::Publication { retry: false, .. })
+    ));
+}
+
+#[test]
+fn a_saved_channel_waits_for_its_checkout_and_then_shares_its_panes() {
+    use crate::workspace_model::views::Scope;
+
+    let main = git_checkout().expect("git initializes the project's repository");
+    let repository = main.path().canonicalize().unwrap().join(".git");
+    let foreign = git_checkout().expect("git initializes a foreign repository");
+    let checkout = foreign.path().canonicalize().unwrap();
+    let (mut app, project, _) = app_with_project();
+    app.sidebar_model.projects[0].repository = repository.clone();
+    let id = ChannelId::new();
+    let scope = Scope::Channel(id);
+    let pane = app.durable.cards[0].id;
+    let mut channel = local(id, project, "feature", 4);
+    channel.checkout = Some(checkout.clone());
+    channel.shared = true;
+    channel.cards = vec![pane];
+    channel.focused = Some(pane);
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.channels.push(channel);
+    durable.active_channel = Some(id);
+    durable.workspace_model_identity = Some(uuid::Uuid::new_v4());
+    let published = intercept_publishes(&mut app);
+    let mut replacement = registry(Vec::new());
+    replacement.projects.push(held_project(&repository));
+
+    drop(app.apply_workspace_model_update(connected(replacement)));
+
+    assert!(app.shared_views_ready_for_startup());
+    assert!(app.shared_views.scope_settled(&scope));
+    assert!(app.checkout_sharing_refused(id));
+    let edits = drain(&published);
+    assert!(
+        !edits
+            .iter()
+            .any(|edit| matches!(edit, ModelEdit::CreateChannel { .. }))
+    );
+    let seeds_channel = |edit: &ModelEdit| matches!(edit, ModelEdit::SeedView { scope: seeded, .. } if seeded == &scope);
+    assert!(!edits.iter().any(seeds_channel));
+    let kept = &app.durable.channels[0];
+    assert!(!kept.shared);
+    assert_eq!(kept.checkout.as_ref(), Some(&checkout));
+    assert_eq!(kept.cards, [pane]);
+    assert_eq!(app.durable.active_channel, Some(id));
+    // It says another folder holds the place, and offers no Recreate there.
+    let held = app
+        .missing_checkout(id)
+        .expect("a held channel explains itself");
+    assert_eq!(
+        held.absence,
+        super::super::channel_ui::missing_checkout::Absence::Occupied
+    );
+    assert!(!held.recreatable());
+    assert!(held.notice().starts_with("This channel isn't shared: "));
+    let reason = format!(" is a different folder, not the {} worktree.", held.label());
+    assert!(held.notice().ends_with(&reason));
+    assert_eq!(held.detail, None);
+
+    assert!(
+        !app.shared_views
+            .saved_checkout_retry_failures
+            .contains(&scope)
+    );
+    let retry = || {
+        Message::MissingCheckout(
+            super::super::channel_ui::missing_checkout::Action::RetrySharing(id),
+        )
+    };
+    drop(app.update(retry()));
+    assert!(app.checkout_sharing_refused(id));
+    assert!(
+        app.shared_views
+            .saved_checkout_retry_failures
+            .contains(&scope)
+    );
+    // The retry shows as in progress for a moment, though it answered at once.
+    assert!(app.missing_checkout(id).expect("still held").retrying);
+    drop(app.update(Message::MissingCheckout(
+        super::super::channel_ui::missing_checkout::Action::RetryShown(id),
+    )));
+    // A retry that fails again says so, and why, rather than leaving the
+    // banner as it was.
+    let blocked = app.missing_checkout(id).expect("still held");
+    assert!(!blocked.retrying);
+    assert!(blocked.notice().starts_with("Still blocked: "));
+    assert!(blocked.notice().ends_with(&reason));
+    assert!(
+        !drain(&published)
+            .iter()
+            .any(|edit| matches!(edit, ModelEdit::CreateChannel { .. }) || seeds_channel(edit))
+    );
+
+    // Freeing the path makes it a valid absent checkout. The next repository
+    // reconciliation can publish it without requiring a registry restart.
+    foreign.close().unwrap();
+    drop(app.update(retry()));
+    let mut row = shared(id, &repository, "feature", 1);
+    row.checkout = Some(checkout);
+    let edits = drain(&published);
+    assert!(edits.contains(&create_channel_edit(&row)));
+    assert!(!edits.iter().any(seeds_channel));
+
+    let receipt = published_channel(&app, &row);
+    drop(app.apply_workspace_model_update(receipt));
+    assert!(drain(&published).iter().any(|edit| matches!(edit,
+        ModelEdit::SeedView { scope: seeded, panes, .. }
+            if seeded == &scope && panes.iter().any(|saved| saved.id == pane))));
+    let shared = &app.durable.channels[0];
+    assert!(shared.shared);
+    assert!(!app.checkout_sharing_refused(id));
+    assert!(
+        !app.shared_views
+            .saved_checkout_retry_failures
+            .contains(&scope)
+    );
+    assert_eq!(shared.checkout, row.checkout);
+    assert_eq!(shared.cards, [pane]);
+}
+
+/// A folder that still claims to be the project's worktree is not "a
+/// different folder": its link is broken, and the window says it couldn't be
+/// confirmed instead, with Git's reason under Details.
+#[test]
+fn only_a_folder_that_does_not_claim_the_worktree_counts_as_occupying_it() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let repository = root.join("main/.git");
+    let administrative = repository.join("worktrees/reporting");
+    std::fs::create_dir_all(&administrative).unwrap();
+    let checkout = root.join("reporting");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        administrative.join("gitdir"),
+        format!("{}\n", checkout.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(
+        checkout.join(".git"),
+        format!("gitdir: {}\n", administrative.display()),
+    )
+    .unwrap();
+    assert!(super::claims_worktree(&repository, &checkout));
+
+    // Git forgot it, but the folder still names this repository.
+    std::fs::remove_dir_all(&administrative).unwrap();
+    assert!(super::claims_worktree(&repository, &checkout));
+
+    let plain = root.join("notes");
+    std::fs::create_dir_all(&plain).unwrap();
+    assert!(!super::claims_worktree(&repository, &plain));
+
+    // A plain folder put where a worktree was deleted claims nothing, though
+    // Git still records the worktree there until it prunes it.
+    std::fs::create_dir_all(&administrative).unwrap();
+    std::fs::write(
+        administrative.join("gitdir"),
+        format!("{}\n", checkout.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::remove_file(checkout.join(".git")).unwrap();
+    std::fs::write(checkout.join("notes.md"), "Draft figures\n").unwrap();
+    assert!(!super::claims_worktree(&repository, &checkout));
+
+    // Git can write the pointer relative to the checkout.
+    let relative = root.join("relative");
+    std::fs::create_dir_all(&relative).unwrap();
+    std::fs::write(
+        relative.join(".git"),
+        "gitdir: ../main/.git/worktrees/relative\n",
+    )
+    .unwrap();
+    assert!(super::claims_worktree(&repository, &relative));
+
+    let foreign = root.join("foreign");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(
+        foreign.join(".git"),
+        "gitdir: /elsewhere/.git/worktrees/foreign\n",
+    )
+    .unwrap();
+    assert!(!super::claims_worktree(&repository, &foreign));
+}
+
+#[test]
+fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
+    use crate::workspace_model::views::Scope;
+
+    let (mut app, project, repository) = app_with_project();
+    let fixture = tempfile::tempdir().unwrap();
+    let checkout = fixture.path().join("saved-worktree");
+    let id = ChannelId::new();
+    let scope = Scope::Channel(id);
+    let mut channel = local(id, project, "saved", 1);
+    channel.checkout = Some(checkout.clone());
+    channel.cards = vec![app.durable.cards[0].id];
+    Arc::make_mut(&mut app.durable).channels.push(channel);
+    let published = intercept_publishes(&mut app);
+    let mut replacement = registry(Vec::new());
+    replacement.projects.push(held_project(&repository));
+    drop(app.apply_workspace_model_update(connected(replacement)));
+
+    let request = std::iter::from_fn(|| published.try_recv_request().ok())
+        .find(|request| matches!(request.edit, ModelEdit::CreateChannel { id: sent, .. } if sent == id))
+        .unwrap();
+    assert!(!app.shared_views_ready_for_startup());
+    let expected = request.edit.clone();
+    let (mut client, server) = publisher_connection(move |peer, proof| {
+        let received: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(
+            received.request,
+            ClientRequest::ApplyWorkspaceEdit { edit: expected }
+        );
+        publisher_reply(
+            peer,
+            proof,
+            received.request_id,
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::InvalidRequest,
+                "The saved checkout belongs to another repository",
+                false,
+            )),
+        );
+    });
+    let (requests, receiver) = async_channel::unbounded();
+    requests.try_send(request).unwrap();
+    drop(requests);
+    let (updates, received) = async_channel::unbounded();
+    let mut pending = None;
+    let _ = publish_with_client(&updates, &receiver, &mut pending, &mut client);
+    server.join().unwrap();
+    assert!(pending.is_none());
+    let refusal = received.try_recv().unwrap();
+    drop(app.apply_workspace_model_update(refusal.clone()));
+
+    assert!(app.shared_views_ready_for_startup());
+    assert!(app.checkout_sharing_refused(id));
+    // The daemon's refusal is not taken for another folder in the way.
+    assert_ne!(
+        app.missing_checkout(id).map(|held| held.absence),
+        Some(super::super::channel_ui::missing_checkout::Absence::Occupied)
+    );
+    assert_eq!(app.durable.channels[0].checkout.as_ref(), Some(&checkout));
+    drop(app.reconcile_workspace_model());
+    assert!(!drain(&published).iter().any(|edit| matches!(edit,
+        ModelEdit::CreateChannel { id: sent, .. } if *sent == id)));
+
+    drop(app.retry_saved_checkout_sharing(id));
+    let pending = app.shared_views.awaiting_saved_checkouts[&scope];
+    // A retry waiting on the daemon shows as in progress until it answers.
+    assert!(app.missing_checkout(id).expect("still held").retrying);
+    drop(app.apply_workspace_model_update(refusal));
+    assert_eq!(app.shared_views.awaiting_saved_checkouts[&scope], pending);
+    assert!(
+        !app.shared_views
+            .saved_checkout_retry_failures
+            .contains(&scope)
+    );
+    assert!(app.shared_views_ready_for_startup());
+    assert!(!drain(&published).iter().any(|edit| matches!(edit,
+        ModelEdit::SeedView { scope: seeded, .. } if seeded == &scope)));
+    let SavedCheckoutWait::Publication {
+        attempt,
+        retry: true,
+    } = pending
+    else {
+        panic!("the explicit retry waits for publication");
+    };
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::SavedCheckoutRefused {
+            channel: id,
+            attempt,
+            error: "The saved checkout is still unavailable".into(),
+        }),
+    );
+    assert!(app.checkout_sharing_refused(id));
+    assert!(
+        app.shared_views
+            .saved_checkout_retry_failures
+            .contains(&scope)
+    );
+    // The daemon's reason is kept for the banner's details.
+    let held = app.missing_checkout(id).expect("still held");
+    assert!(!held.retrying);
+    assert_eq!(
+        held.detail.as_deref(),
+        Some("The saved checkout is still unavailable")
+    );
+    assert!(held.notice().starts_with("Still blocked: "));
+}
+
+fn published_channel(app: &Cagents, row: &ModelChannel) -> ModelUpdate {
+    published(
+        create_channel_edit(row).into(),
+        EditReceipt {
+            identity: app.workspace_model.identity,
+            sequence: app.workspace_model.sequence + 1,
+            effects: channel_effect(row.clone()),
+        },
+        vec![],
+    )
 }
 
 /// Once this window has recorded that the registry holds a channel, the

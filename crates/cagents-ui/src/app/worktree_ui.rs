@@ -935,6 +935,7 @@ impl Cagents {
             channel
                 .checkout
                 .as_deref()
+                .filter(|_| !self.checkout_sharing_refused(id))
                 .and_then(|checkout| listed_worktree(project, &self.known_worktree_roots, checkout))
                 .map_or_else(|| project_main_checkout(project), Path::to_path_buf),
         )

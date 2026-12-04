@@ -528,6 +528,13 @@ pub struct State {
     /// a channel whose worktree is removed can recreate it on that branch:
     /// once Git forgets the worktree, nothing else records it.
     pub(in crate::app) known_branches: HashMap<PathBuf, String>,
+    /// Held channels whose Retry sharing was just chosen. They show as
+    /// retrying for a moment even when the check answers at once, so a
+    /// retry that fails the same way is still seen to have happened.
+    pub(in crate::app) retrying_checkouts: HashSet<ChannelId>,
+    /// Held channels whose banner shows why sharing failed, in technical
+    /// terms.
+    pub(in crate::app) checkout_details_open: HashSet<ChannelId>,
 }
 
 /// The startup sweep waits for this window's restore to verify what it saved,
