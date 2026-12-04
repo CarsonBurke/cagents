@@ -1,7 +1,7 @@
 //! Provider JSON protocols used by daemon-owned pipe and Unix WebSocket transports.
 use super::{Command, Event, Launch};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
 pub mod acp;
 pub mod claude;
@@ -15,6 +15,11 @@ pub mod omp;
 mod protobuf;
 mod saved;
 mod terminal_output;
+
+/// Collect instance-local transcript facts during daemon storage maintenance.
+pub fn prune_saved_transcripts(hosted: impl Fn() -> Option<Vec<Launch>>) -> std::io::Result<()> {
+    saved::retention::collect(hosted)
+}
 
 /// The step that shows context a hook added for the model, whichever
 /// provider ran the hook.
@@ -557,10 +562,18 @@ pub struct Step {
     /// cannot replace the current conversation's notification context/error.
     /// This transport-local flag never enters the shared wire codec.
     pub suppress_current_notification: bool,
+    /// Context for the keyed outcome in a suppressed step. It supplies the
+    /// prior turn's notice without changing the live conversation's state.
+    pub detached_turn_content: Option<crate::notifications::Content>,
+    /// An exact run is settling without an attributable stream or usage.
+    pub execution_without_usage: Option<crate::model::RunId>,
     /// Bounded pre-acknowledgement context selected by the exact accepted
     /// provider turn. Restores only notification metadata, never transcript
     /// deltas that would otherwise be appended a second time.
     pub notification_preview: Option<super::notification::Preview>,
+    /// The decoder released an exact local start reservation while suppressing
+    /// the reply's stale provider turn context.
+    pub released_reservation: Option<String>,
     /// Written in order before the next incoming frame is processed.
     pub writes: Vec<Value>,
     pub events: Vec<Event>,
@@ -666,9 +679,17 @@ pub trait Adapter: Send {
     }
     /// Whether a settled turn's outcome still waits on a provider reply, such
     /// as the acknowledgement of an interrupt sent before its result arrived.
-    /// Closing keeps reading the provider until that reply decides it.
+    /// Closing keeps reading while the outcome is pending.
     fn outcome_pending(&self) -> bool {
         false
+    }
+    /// The first pending outcome that can settle without another frame.
+    fn outcome_deadline(&self) -> Option<Instant> {
+        None
+    }
+    /// Settle one due outcome in its own step so its turn keeps its scope.
+    fn expire_outcome(&mut self, _now: Instant) -> Option<Step> {
+        None
     }
     /// Exact inputs still known to be held, in the order they would run.
     /// `None` means this adapter has no verified recovery queue to report.
@@ -681,6 +702,12 @@ pub trait Adapter: Send {
     /// wire, since it may have advanced before the actor sees that event.
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         Ok(Step::default())
+    }
+
+    /// The actor has checked that this exact run still owns an execution.
+    /// Shared providers can target its turn even after another start is visible.
+    fn interrupt_run(&mut self, _run: crate::model::RunId) -> Result<Step, String> {
+        self.command(Command::Interrupt)
     }
 
     fn tracked_compaction(&mut self) -> Result<Step, String> {
@@ -764,16 +791,21 @@ pub trait Adapter: Send {
     /// The decoded frame settled its parent and reserved a queued successor.
     /// The actor applies all of that frame's events before preparing the next
     /// prompt. The adapter keeps the exact input recoverable until the actor
-    /// stages the writes and applies the successor's events.
+    /// writes the full successor prompt frame to the provider.
     fn queued_turn_pending(&self) -> bool {
         false
     }
+    /// Releases an unprepared successor reservation while retaining its input.
+    fn defer_queued_turn(&mut self) {}
+    /// A local send step with one `session/prompt` write. The events start
+    /// with the new queue listing, followed by the transcript items and
+    /// turn-start state. The actor commits them before releasing the writes.
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
         Err("Provider has no queued turn to prepare".into())
     }
-    /// The actor has staged all successor writes and applied its events.
-    /// This acknowledges local custody, independent of provider consumption.
-    fn queued_turn_staged(&mut self) {}
+    /// The transport accepted the full successor prompt frame. This makes
+    /// the input ineligible for replay, independent of provider consumption.
+    fn queued_turn_written(&mut self) {}
     /// Optional provider work that may start when a conversation is shown.
     fn refresh_visible_context(&mut self, _observed: &dyn Fn() -> bool) -> Option<Step> {
         None

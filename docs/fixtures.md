@@ -102,6 +102,20 @@ conversation shows that answer's end; scroll up within it and back down to
 check that the end stays loaded and the conversation's newest lines are still
 there.
 
+To check bare fences and tables in the same long answer, seed a second chat
+in that project:
+
+```sh
+scripts/native-evidence env python3 "$PWD/tests/fixtures/claude-long-history.py" \
+    "$CAGENTS_EVIDENCE_TASK/fixture/project" --turns 129 --final-bytes 7900000 \
+    --bare-fences --tag bare --title "Bare fenced report"
+```
+
+The tag gives this chat its own saved session. Resume **Bare fenced report**
+at the end of the conversation, then page back through the answer. The code
+comments should stay inside code blocks, and the report tables should keep
+their column headings.
+
 Omit `--tool-bytes` for ordinary completed prose. `--scale 64` increases the
 paragraph count enough to exercise provider history paging with prose alone.
 `--untitled` leaves out the conversation's name and `--first-prompt TEXT`
@@ -442,8 +456,8 @@ reaps its daemon with the session's.
 
 ## An offline GitHub
 
-The app shows GitHub state, including a project's owner avatar in the sidebar,
-only once `gh` reports the project's repository as signed in and readable.
+The app can show a project's owner avatar as soon as `gh` resolves the
+repository and confirms sign-in, even if the pull request listing fails.
 The fixture's `gh` is [`tests/fixtures/fixture-gh.sh`](../tests/fixtures/fixture-gh.sh),
 the same file on both sides. It refuses every command until
 `$CAGENTS_EVIDENCE_FIXTURE/home/.config/fixture-forge` exists. That is the
@@ -535,9 +549,9 @@ repository, the forge copies every seed into the app's avatar cache,
 `$XDG_CACHE_HOME/cagents-development-NAME/github-avatars/github.com-OWNER.image`
 for the evidence task's named instance (`cagents-development` for an unnamed run)
 with the owner in lower case, and gives it a fresh modification time, so the
-app reads it instead of downloading. Write the seed first, as below. The app
-loads each owner's avatar once, as soon as an open project has both the remote
-and the switch, and remembers a missing one until it restarts.
+app reads it instead of downloading. Write the seed first, as below. Open
+projects with the same owner share the avatar. After a failed avatar lookup,
+the next successful GitHub refresh at least 30 seconds later retries it.
 
 For a worktree's pull request, `home/.config/fixture-forge-prs.json` holds an
 array in the shape `gh pr list --json` prints; `PR_VIEW_FIELDS` in
@@ -780,10 +794,23 @@ automatic retry fails before another `agent_end`. Its transcript shows the
 provider's original failure reason. Without `--omp`, the app sees Oh My Pi
 as not installed.
 
+Use the prompt `yield-before-result` in a managed run to replay a prompt that
+yields while background work keeps the chat active. The chat shows both
+replies, and the run result contains the requested review alone.
+
+Use `late-failed-result` to see a cost-cap notice after the background reply
+finishes. `late-failed-result-after-switch` delivers that failure while the new
+conversation's turn is still active.
+
 ```sh
 evidence cli --json agent spawn --provider omp --surface chat \
     --repository '{fixture}/project' --prompt 'Run the offline check.'
 ```
+
+To replay a late roster reply, run `evidence env touch
+'{fixture}/home/.config/fixture-omp-stale-roster'` before opening a new OMP
+chat. Records worker should appear under **Finished** after the roster arrives.
+Open it there to read its saved reply.
 
 ## An offline Codex
 
@@ -795,7 +822,7 @@ the separate option below.
 | PEER | Script | Each prompt |
 | --- | --- | --- |
 | `tool-rows` | `codex-tool-rows.py` | plays one turn of MCP, dynamic and function tools, collaboration calls, a hook prompt, image generation, a compaction, a renamed and edited file, and a diff, started then completed |
-| `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn; the prompts `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases |
+| `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
 
@@ -1106,6 +1133,7 @@ does not sandbox the real executable's network access.
 | A populated saved Claude conversation before starting a provider | [`tests/fixtures/claude-resume-history.py`](#saved-claude-history) |
 | A permanent startup refusal for an already retired synthetic Claude actor | [`tests/fixtures/native-retired-ownership.py`](#a-permanent-retired-actor-refusal) |
 | A pane Close the registry refuses and keeps the pane through | [`.cagents-fixture-refuse-close`](#a-refused-pane-close) |
+| A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
 
 ### A refused pane close
@@ -1116,6 +1144,16 @@ holds `.cagents-fixture-refuse-close`. The marker is removed, so the Close
 after it goes through. Create it between steps, for example with
 `scripts/native-evidence env sh -c 'touch "$HOME/.cagents-fixture-refuse-close"'`,
 then close a pane to see the window keep it and say so.
+
+### A refused scrollback clear
+
+In a native-evidence session with an ordinary shell, select terminal text and
+open Find on a term in scrollback. Run `scripts/native-evidence env sh -c
+'touch "$CAGENTS_EVIDENCE_FIXTURE/refuse-clear-scrollback"'` to make the fixture
+daemon refuse the next Clear scrollback with a full-queue reply. Choose
+**Clear scrollback** from the terminal context menu. The pane, selection and
+Find results stay in place and a notice reports the refusal. Choose
+**Clear scrollback** again to verify the normal clear.
 
 ### Close a hosted legacy Codex actor without removing its pane
 
@@ -1799,6 +1837,10 @@ session with `session/new`, or write an entry into `acp/AGENT/index.json`
 `session/list` lists as it is. `session/load` replays it only once
 `acp/AGENT/sessions/ID.jsonl` holds its session updates, one a line; an
 empty file loads it with no history.
+
+`acp/AGENT/slow-list` delays each listing by 12 seconds. To exercise a
+refresh, open Resume conversation once to cache the results, close it, add
+the marker, then reopen it more than 10 seconds after the first listing.
 
 A plain start installs neither, so Antigravity and Muse are not installed.
 

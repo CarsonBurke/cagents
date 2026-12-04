@@ -54,6 +54,7 @@ CASES = (
     Case("chat-composer-claude.sh", "CLAUDE_CONFIG_DIR", "version"),
     Case("console-transcript-claude.sh", "CLAUDE_CONFIG_DIR"),
     Case("execution-console-claude.sh", "CLAUDE_CONFIG_DIR"),
+    Case("exited-acp-queue.sh", "HOME"),
     Case("wait-outcomes-claude.sh", "CLAUDE_CONFIG_DIR"),
     Case("fixture-codex.sh", "CODEX_HOME", "login", "codex"),
     Case("rehearsal-codex.sh", "CODEX_HOME", "version", "codex"),
@@ -129,6 +130,7 @@ EXTERNAL_GUARDED = {
     "claude-terminal.js": "NewWriterContracts",
     "codex-terminal.js": "NewWriterContracts",
     "cleared-terminal-recovery.py": "NewWriterContracts",
+    "courier-receipt-lock.py": "NewWriterContracts",
     "stale-chat-copy.py": "NewWriterContracts",
     "pull-request-reference-scope.py": "NewWriterContracts",
     "offline-review-cache.py": "NewWriterContracts and tests/offline_review_cache_fixture.py",
@@ -441,6 +443,14 @@ runpy.run_path(target,run_name='__main__')
 
 
 class FixtureEntryContracts(Home):
+    def test_exited_acp_queue_refuses_unmarked_working_directory(self):
+        self.marked()
+        command = self.prepare_case(Case("exited-acp-queue.sh", "HOME"))
+        before = snapshot(self.base)
+        result = self.run_command(command, cwd=self.account)
+        self.assert_refusal(result, "PWD", self.account)
+        self.assertEqual(snapshot(self.base), before)
+
     def test_claude_continuity_publishes_a_complete_completion_marker(self):
         provider = self.install_claude_continuity().resolve()
         root = provider.parent.parent
@@ -764,8 +774,13 @@ class Inventory(unittest.TestCase):
         for filename in sorted(guarded):
             with self.subTest(fixture=filename):
                 source = (FIXTURES / filename).read_text()
-                check = "requireFixtureHome" if filename.endswith(".js") else "require_fixture_home"
-                self.assertIn(check, source, "provider/app-state fixture must call the shared helper")
+                if filename.endswith(".js"):
+                    check = r"\brequireFixtureHome\b"
+                elif filename.endswith(".py"):
+                    check = r"\b(?:require_fixture_home|require_fixture_write_target)\b"
+                else:
+                    check = r"\brequire_fixture_home\b"
+                self.assertRegex(source, check, "provider/app-state fixture must call the shared helper")
                 helper = "fixture-home" if filename.endswith((".sh", ".js")) else "fixture_home"
                 self.assertIn(helper, source)
         # Reference scanning also catches a provider fixture whose name does
@@ -1278,6 +1293,19 @@ class NewWriterContracts(Home):
         before = snapshot(self.base)
         self.assert_refusal(self.run_command(command), variable, path)
         self.assertEqual(snapshot(self.base), before)
+
+    def test_courier_receipt_lock_checks_both_paths_before_opening_sqlite(self):
+        self.marked()
+        command = [sys.executable, "-I", "-B", str(FIXTURES / "courier-receipt-lock.py")]
+        database = self.home / "data/frames.sqlite3"
+        release = self.home / "home/.claude/fixture-release.steered"
+        outside = self.account / "frames.sqlite3"
+        for arguments, variable, destination in (
+            ([outside, release], "courier receipt database", outside),
+            ([database, outside], "Claude fixture echo gate", outside),
+        ):
+            with self.subTest(variable=variable):
+                self.assert_untouched([*command, *map(str, arguments)], variable, destination)
 
     def test_terminal_claude_checks_its_effective_home_before_starting(self):
         self.marked()

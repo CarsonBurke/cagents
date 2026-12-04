@@ -528,7 +528,7 @@ class Scenario:
                 else:
                     latest["items"][present] = copy.deepcopy(item)
         elif method == "thread/status/changed":
-            if params["status"] != self.metadata(thread)["status"]:
+            if not notification.pop("_stale_status", False) and params["status"] != self.metadata(thread)["status"]:
                 return False
         return True
 
@@ -946,6 +946,10 @@ class Scenario:
                                        unnamed_child=(Path(codex_home) / "fixture-unnamed-child").is_file(),
                                        user=params.get("input", []) if echoes(codex_home) else None,
                                        script=script)
+            if (Path(codex_home) / "fixture-stale-idle").is_file():
+                pause_index = next(index for index, frame in enumerate(after) if "_sleep" in frame)
+                after.insert(pause_index, {"_stale_status": True, "method": "thread/status/changed",
+                                           "params": {"threadId": self.thread, "status": {"type": "idle"}}})
             held = Path(codex_home) / "fixture-turn-start-delay"
             if held.is_file():
                 # Codex learns a turn's id only from this response or its

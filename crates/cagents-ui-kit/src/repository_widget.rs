@@ -494,16 +494,35 @@ struct EditorLanguageState {
     completion_epoch: CompletionEpoch,
     completion_popup: bool,
     selected: usize,
-    hover: Vec<markdown::Item>,
+    hover: Arc<[markdown::Item]>,
+    hover_source: Option<Box<str>>,
+    hover_visible: bool,
     /// The hover's fences, highlighted when it arrived.
     hover_fences: crate::code_fence::Fences,
     hover_at: Option<text_editor::Position>,
 }
 
+/// Keep one compact hover response for the reader's next pass over the symbol.
+const HOVER_CACHE_BYTES: usize = 8 * 1024;
+
 impl EditorLanguageState {
     fn retire_completions(&mut self, intent: &mut u64) {
         *intent = intent.wrapping_add(1);
         self.completions.clear();
+    }
+
+    fn hover_items(&self) -> &[markdown::Item] {
+        if self.hover_visible { &self.hover } else { &[] }
+    }
+
+    fn hide_hover(&mut self) {
+        self.hover_visible = false;
+        self.hover_diagnostic = None;
+        self.hover_at = None;
+        if self.hover_source.is_none() {
+            self.hover = Arc::default();
+            self.hover_fences.clear();
+        }
     }
 }
 
@@ -682,6 +701,10 @@ pub enum RepositoryAction {
     Clipboard {
         card: CardId,
         op: ClipboardOp,
+    },
+    ClipboardPasteRead {
+        identity: AsyncIdentity,
+        text: Arc<String>,
     },
     Save {
         card: CardId,
@@ -1034,6 +1057,7 @@ impl RepositoryAction {
             | Self::DiskComparisonLoaded { identity, .. }
             | Self::DiffBasisResolved { identity, .. }
             | Self::DiffBasisRefreshed { identity, .. }
+            | Self::ClipboardPasteRead { identity, .. }
             | Self::AutoSaveDue { identity, .. }
             | Self::SaveFinished { identity, .. }
             | Self::RetainedSaveFinished { identity, .. } => identity.card,
@@ -1100,7 +1124,7 @@ struct EditorDocument {
     /// How many times the content was read to infer its language.
     #[cfg(any(test, feature = "test-support"))]
     inferences: usize,
-    markdown_items: Vec<markdown::Item>,
+    markdown_items: Arc<[markdown::Item]>,
     /// Whether [`EditorDocument::markdown_items`] still describes the buffer.
     ///
     /// Parsing is the whole document's work and only the preview surface
@@ -1108,7 +1132,7 @@ struct EditorDocument {
     /// at the debounce boundary — or at the moment the preview is mounted,
     /// whichever comes first.
     markdown_stale: bool,
-    /// The preview's fences, highlighted when the items were parsed.
+    /// Highlights indexed when the preview's Markdown was parsed.
     fences: crate::code_fence::Fences,
     preview_text: String,
     diagrams: HashMap<blake3::Hash, preview::Diagram>,
@@ -1229,7 +1253,7 @@ impl EditorDocument {
             inferences: 0,
             // Source editing does not consume the preview AST. Parse only
             // when preview is first mounted, alongside its text snapshot.
-            markdown_items: Vec::new(),
+            markdown_items: Arc::default(),
             markdown_stale: true,
             fences: crate::code_fence::Fences::default(),
             preview_text: String::new(),
@@ -1673,21 +1697,20 @@ impl EditorDocument {
     /// that pays for a full document walk, and nothing reads
     /// [`EditorDocument::markdown_items`] until the preview is on screen.
     ///
-    /// The fences are highlighted here too, in `theme`, so drawing the
-    /// preview only looks them up.
+    /// Index the fences for the syntax worker and the preview.
     fn sync_markdown(&mut self, theme: crate::settings::EditorSyntaxTheme) {
         self.sync_language();
         if std::mem::take(&mut self.markdown_stale) {
             self.preview_text = self.content.text();
             self.markdown_items = if self.markdown {
-                markdown::parse(&self.preview_text).collect()
+                crate::code_fence::parse(&self.preview_text)
             } else {
-                Vec::new()
+                Arc::default()
             };
-        } else if self.fences.theme() == Some(theme) {
+        } else if self.fences.theme() == Some(theme) && !self.fences.was_evicted() {
             return;
         }
-        self.fences.sync(theme, [&self.markdown_items[..]]);
+        self.fences.sync(theme, [&self.markdown_items]);
     }
 }
 
@@ -3312,9 +3335,11 @@ impl RepositoryRuntime {
         }
         self.syntax_theme = theme;
         self.discard_rendered_diffs();
-        self.language
-            .hover_fences
-            .sync(theme, [&self.language.hover[..]]);
+        if self.language.hover_visible {
+            self.language
+                .hover_fences
+                .sync(theme, [&self.language.hover]);
+        }
         if self.markdown_mode == MarkdownMode::Preview
             && let DocumentState::Editable(document) = &mut self.document
         {
@@ -3533,12 +3558,6 @@ impl RepositoryRuntime {
     }
 
     /// Performs the editor context menu's clipboard commands.
-    ///
-    /// Implemented here rather than deferred to the host because both shells
-    /// mount the same menu from [`editable_document_view`], and a host that
-    /// declines to act leaves four enabled-looking dead menu items. A host
-    /// that wants its own behaviour still has one: it can intercept
-    /// [`RepositoryAction::Clipboard`] before forwarding it here.
     fn clipboard(&mut self, card: CardId, op: ClipboardOp) -> Task<RepositoryAction> {
         match op {
             ClipboardOp::Copy => self
@@ -3556,14 +3575,21 @@ impl RepositoryRuntime {
                     }),
                 ])
             }
-            // `clipboard::read` yields nothing at all for an empty clipboard,
-            // so there is no empty paste to guard against here.
-            ClipboardOp::Paste => iced::clipboard::read().and_then(move |text: String| {
-                cosmic::task::message(RepositoryAction::EditorAction {
-                    card,
-                    action: text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))),
+            ClipboardOp::Paste => {
+                let Some(path) = self.selected_path() else {
+                    return Task::none();
+                };
+                if !self.editable_surface_visible() {
+                    return Task::none();
+                }
+                let identity = self.current_identity(card, path.to_path_buf());
+                iced::clipboard::read().and_then(move |text| {
+                    cosmic::task::message(RepositoryAction::ClipboardPasteRead {
+                        identity: identity.clone(),
+                        text: Arc::new(text),
+                    })
                 })
-            }),
+            }
             ClipboardOp::SelectAll => self.update(RepositoryAction::EditorAction {
                 card,
                 action: text_editor::Action::SelectAll,
@@ -4346,9 +4372,7 @@ impl RepositoryRuntime {
         self.language.completion_popup = true;
         self.language.completion_epoch = CompletionEpoch::new();
         self.language.completions = items.into_iter().map(Arc::new).collect();
-        self.language.hover.clear();
-        self.language.hover_fences.clear();
-        self.language.hover_diagnostic = None;
+        self.language.hide_hover();
     }
 
     /// Cache the same response for a host that renders its own completion list.
@@ -4377,11 +4401,25 @@ impl RepositoryRuntime {
     }
 
     pub fn set_editor_hover(&mut self, markdown: Option<&str>, at: Option<LspPosition>) {
-        self.language.hover_diagnostic = None;
-        self.language.hover = markdown.map_or_else(Vec::new, |raw| markdown::parse(raw).collect());
-        self.language
-            .hover_fences
-            .sync(self.syntax_theme, [&self.language.hover[..]]);
+        if let Some(raw) = markdown {
+            self.language.hover_diagnostic = None;
+            self.language.hover_visible = true;
+            let same = self.language.hover_source.as_deref() == Some(raw);
+            if !same {
+                self.language.hover = crate::code_fence::parse(raw);
+                self.language.hover_source = (raw.len() <= HOVER_CACHE_BYTES).then(|| raw.into());
+            }
+            if !same
+                || self.language.hover_fences.theme() != Some(self.syntax_theme)
+                || self.language.hover_fences.was_evicted()
+            {
+                self.language
+                    .hover_fences
+                    .sync(self.syntax_theme, [&self.language.hover]);
+            }
+        } else {
+            self.language.hide_hover();
+        }
         self.language.hover_at = at.and_then(|at| match &self.document {
             DocumentState::Editable(document) => caret_for_position(&document.content, at),
             _ => None,
@@ -4397,10 +4435,7 @@ impl RepositoryRuntime {
     pub fn dismiss_editor_results(&mut self) {
         self.language
             .retire_completions(&mut self.completion_intent);
-        self.language.hover.clear();
-        self.language.hover_fences.clear();
-        self.language.hover_diagnostic = None;
-        self.language.hover_at = None;
+        self.language.hide_hover();
     }
 
     /// Moves the caret to a protocol position, for jump-to-location.
@@ -7183,6 +7218,15 @@ impl RepositoryRuntime {
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => self.clipboard(card, op),
+            RepositoryAction::ClipboardPasteRead { identity, text } => {
+                if !self.accepts_selected(&identity) {
+                    return Task::none();
+                }
+                self.update_inner(RepositoryAction::EditorAction {
+                    card: identity.card,
+                    action: text_editor::Action::Edit(text_editor::Edit::Paste(text)),
+                })
+            }
             RepositoryAction::StageSelected { .. } | RepositoryAction::StageHunk { .. } => {
                 Task::none()
             }
@@ -12100,7 +12144,8 @@ fn editable_document_view<'a>(
                 .padding(space::M)
                 .into(),
             )
-        } else if runtime.language.hover_diagnostic.is_some() || !runtime.language.hover.is_empty()
+        } else if runtime.language.hover_diagnostic.is_some()
+            || !runtime.language.hover_items().is_empty()
         {
             let settings = crate::design::markdown_settings(
                 &cosmic::theme::active(),
@@ -12129,7 +12174,7 @@ fn editable_document_view<'a>(
                 } else {
                     runtime
                         .language
-                        .hover
+                        .hover_items()
                         .iter()
                         .enumerate()
                         .map(|(index, item)| {
@@ -12267,7 +12312,7 @@ fn editable_document_view<'a>(
                     }),
                     Key::Named(Named::Escape)
                         if has_completions
-                            || !runtime.language.hover.is_empty()
+                            || !runtime.language.hover_items().is_empty()
                             || runtime.language.hover_diagnostic.is_some() =>
                     {
                         Some(EditorLspAction::Dismiss)

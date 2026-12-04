@@ -137,9 +137,10 @@ impl Cagents {
             .iter()
             .find(|project| project.id == key.project_id)
             .and_then(|project| {
-                project.worktrees.iter().find(|worktree| {
-                    sidebar::is_primary_worktree(&project.repository, &worktree.path)
-                })
+                project
+                    .worktrees
+                    .iter()
+                    .find(|worktree| project.is_primary_worktree(&worktree.path))
             })
             .filter(|worktree| !worktree.detached)
             .and_then(|worktree| worktree.branch.as_deref());

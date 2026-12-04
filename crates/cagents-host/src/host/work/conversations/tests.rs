@@ -231,7 +231,14 @@ fn the_list_ranks_worked_on_first_and_marks_the_current_branch() {
         key("other", 7),
         observed_now(&listed(7, "x", "OPEN"), now_unix_ms(), None),
     );
-    let list = assemble(&watched, Some(&facts), &observed, &BTreeMap::new(), None);
+    let list = assemble(
+        &watched,
+        Some(&facts),
+        &observed,
+        &BTreeMap::new(),
+        None,
+        &BTreeMap::new(),
+    );
     assert_eq!(list.repository, Some(repo("me")));
     assert_eq!(
         rows(&list),
@@ -268,6 +275,7 @@ fn rows_use_the_repository_s_own_spelling_and_the_board_s_sync_time() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     let row = &first.pull_requests[0];
     // The key is kept in one case, but the row names the repository as the
@@ -282,6 +290,7 @@ fn rows_use_the_repository_s_own_spelling_and_the_board_s_sync_time() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(first.pull_requests, second.pull_requests);
 }
@@ -295,6 +304,7 @@ fn the_current_branch_s_pull_request_is_listed_before_anything_touches_it() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(rows(&list), vec![(1, Relation::CheckedOut, true, false)]);
     // On a branch without one, there is nothing.
@@ -304,6 +314,7 @@ fn the_current_branch_s_pull_request_is_listed_before_anything_touches_it() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert!(list.pull_requests.is_empty());
 }
@@ -321,6 +332,7 @@ fn an_old_merged_pull_request_of_the_branch_is_listed_only_once_touched() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert!(list.pull_requests.is_empty());
     let watched = watched(&[(
@@ -334,6 +346,7 @@ fn an_old_merged_pull_request_of_the_branch_is_listed_only_once_touched() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(rows(&list), vec![(2, Relation::Pushed, true, false)]);
 }
@@ -364,7 +377,14 @@ fn numbers_appear_only_once_github_says_they_are_pull_requests() {
             ..Observed::default()
         },
     );
-    let list = assemble(&watched, Some(&facts), &observed, &BTreeMap::new(), None);
+    let list = assemble(
+        &watched,
+        Some(&facts),
+        &observed,
+        &BTreeMap::new(),
+        None,
+        &BTreeMap::new(),
+    );
     let mut numbers = rows(&list).into_iter().map(|row| row.0).collect::<Vec<_>>();
     numbers.sort();
     // #41 is an issue and #42 is not known yet; a URL names a pull request
@@ -435,7 +455,14 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
             ..Observed::default()
         },
     );
-    let list = assemble(&watched, Some(&facts), &observed, &BTreeMap::new(), None);
+    let list = assemble(
+        &watched,
+        Some(&facts),
+        &observed,
+        &BTreeMap::new(),
+        None,
+        &BTreeMap::new(),
+    );
     let mut listed = list
         .pull_requests
         .iter()
@@ -484,6 +511,7 @@ fn a_pull_request_is_by_a_subagent_only_when_every_signal_was() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     let mut found = rows(&list);
     found.sort();
@@ -511,6 +539,7 @@ fn the_list_carries_why_github_could_not_be_asked() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         Some("gh: rate limited".into()),
+        &BTreeMap::new(),
     );
     assert_eq!(list.forge_error.as_deref(), Some("gh: rate limited"));
     // The board's own poll failing says more about the project than a lookup.
@@ -521,6 +550,7 @@ fn the_list_carries_why_github_could_not_be_asked() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(list.forge_error.as_deref(), Some("gh is not signed in"));
     // What the board listed is still shown.
@@ -954,6 +984,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(
         list.worktrees
@@ -1000,6 +1031,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(
         list.worktrees
@@ -1055,6 +1087,7 @@ fn an_edit_stays_with_the_pull_request_it_was_made_for_and_not_with_a_reused_nam
             &BTreeMap::new(),
             &BTreeMap::new(),
             None,
+            &BTreeMap::new(),
         )
     };
     let edited_two = |list: &ConversationPullRequests| {
@@ -1171,6 +1204,7 @@ fn merged_branch_list(
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     )
 }
 
@@ -1306,12 +1340,13 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
     let mut watched = Watched::new();
     watched.edited_in(PathBuf::from("/w/app/src"), false);
     watched.edited_in(PathBuf::from("/w/app/.worktrees/feat"), false);
-    let mut list = assemble(
+    let list = assemble(
         &watched,
         Some(&facts),
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     let counted = |list: &ConversationPullRequests| {
         list.worktrees
@@ -1344,7 +1379,14 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
             }),
         },
     )]);
-    with_measured(&mut list, &measured);
+    let list = assemble(
+        &watched,
+        Some(&facts),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+        &measured,
+    );
     assert_eq!(
         counted(&list)["/w/app"],
         (
@@ -1359,7 +1401,59 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
     // fingerprint and so is measured again.
     let mut edited = main.clone();
     edited.dirty.as_mut().unwrap().newest_modified_at_unix_ms = Some(6);
-    assert_ne!(Fingerprint::of(&edited), Fingerprint::of(main));
+    assert!(!measured[&main.path].fingerprint.matches(&edited));
+    let mut recreated = main.clone();
+    recreated.created_at_unix_ms = Some(7);
+    assert!(!measured[&main.path].fingerprint.matches(&recreated));
+}
+
+#[test]
+fn closing_the_inspector_keeps_its_diff_until_the_watch_expires() {
+    let host = crate::host::service::test_host();
+    let handle = Handle::idle(Arc::downgrade(&host));
+    let conversation = TerminalId::new();
+    let facts = Arc::new(facts("/w/app"));
+    let edited = PathBuf::from("/w/app/.worktrees/feat");
+    let worktree = facts.project.as_ref().unwrap().worktree(&edited).unwrap();
+    let fingerprint = Fingerprint::of(worktree);
+    let diff = Some(DiffStat {
+        additions: 7,
+        deletions: 2,
+    });
+    let expiry = {
+        let mut state = handle.conversations();
+        let mut watched = Watched::new();
+        watched.edited_in(edited.clone(), false);
+        watched.facts = Some((0, Some(facts.clone())));
+        watched.stop_watching(Instant::now());
+        let expiry = watched.unwatched_until();
+        state.watched.insert(conversation, watched);
+        state
+            .measured
+            .insert(edited.clone(), Measured { fingerprint, diff });
+        expiry
+    };
+    let mut files = files::Watches::new(|| {});
+    assert_eq!(handle.conversation_pass(&host, &mut files).deadline, expiry);
+    {
+        let mut state = handle.conversations();
+        let list = assemble(
+            &state.watched[&conversation],
+            Some(&facts),
+            &state.observed,
+            &state.branches,
+            None,
+            &state.measured,
+        );
+        assert_eq!(list.worktrees[0].diff, diff);
+        state
+            .watched
+            .get_mut(&conversation)
+            .unwrap()
+            .unwatched_since = Some(Instant::now() - KEPT_UNWATCHED);
+    }
+    handle.conversation_pass(&host, &mut files);
+    assert!(handle.conversations().measured.is_empty());
 }
 
 #[test]
@@ -1437,6 +1531,7 @@ fn a_recorded_conversation_lists_the_worktree_it_edited_and_the_pull_request_it_
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     assert_eq!(list.transcript, TranscriptCoverage::Complete);
     assert_eq!(rows(&list), vec![(1, Relation::Created, false, false)]);
@@ -1552,6 +1647,511 @@ fn host_chat(
     );
     state.chat_added(id);
     id
+}
+
+#[test]
+fn a_watch_arriving_after_a_pass_takes_its_watches_preserves_lookups() {
+    let host = crate::host::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    let directory = tempfile::tempdir().unwrap();
+    let conversation = host_chat(
+        &host,
+        Provider::Antigravity,
+        crate::model::LaunchRecipe {
+            program: "unused-history-reader".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().to_owned(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        None,
+        Vec::new(),
+    );
+    let key = key("me", 8);
+    {
+        let mut state = work.conversations();
+        state.watched.insert(
+            conversation,
+            watched(&[(
+                Reference::PullRequest(key.clone()),
+                Relation::Mentioned,
+                false,
+            )]),
+        );
+        state.observed.insert(
+            key.clone(),
+            observed_now(&listed(key.number, "feature", "OPEN"), 1, None),
+        );
+        assert!(state.watched[&conversation].watchers.is_empty());
+    }
+
+    // The pass captured no watches before I/O. Reconciliation must use
+    // the facts installed by the watch that arrived while it was out.
+    let delivery = Arc::new(DeliveryQueue::new(1, 16));
+    work.watch_conversation(&host, 1, conversation, Arc::downgrade(&delivery))
+        .unwrap();
+    let mut state = work.conversations();
+    state.prune_caches();
+    assert!(state.observed.contains_key(&key));
+}
+
+#[test]
+fn unchanged_forge_polls_stamp_activity_only_after_an_hour() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("work.sqlite3");
+    let store = super::super::store::Store::open(&database).unwrap();
+    let work = Handle::load(std::sync::Weak::new(), Some(store), 7);
+    let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
+    let audit = rusqlite::Connection::open(&database).unwrap();
+    audit
+        .execute_batch(
+            "CREATE TABLE activity_updates (recorded INTEGER);
+             CREATE TRIGGER count_activity AFTER UPDATE OF last_used_at_unix_ms ON forge
+             BEGIN INSERT INTO activity_updates VALUES (1); END;",
+        )
+        .unwrap();
+    for number in 0..14 {
+        let repository = directory.path().join(format!("repo-{number}"));
+        work.shared().track(&repository, "repo", 0, None).local = Some(Arc::default());
+    }
+    let mut tickets = super::super::tickets::Memory::default();
+    let mut poll_wave = || {
+        for tracked in work.shared().projects.values_mut() {
+            tracked.poll_requested = true;
+        }
+        let mut polls = 0;
+        work.forge_tick(&mut tickets, |_, _, _, _| {
+            polls += 1;
+            forge::Outcome::Synced((*snapshot).clone())
+        });
+        assert_eq!(polls, 14);
+    };
+    poll_wave();
+    for _ in 0..2 {
+        // Unchanged polls observed in distinct wall-clock milliseconds.
+        std::thread::sleep(Duration::from_millis(2));
+        poll_wave();
+    }
+    let updates: u32 = audit
+        .query_row("SELECT count(*) FROM activity_updates", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(updates, 0);
+    let repository = directory.path().join("repo-0");
+    let previous = work
+        .store(|store| store.forge_snapshot(&repository))
+        .unwrap();
+    work.shared()
+        .projects
+        .get_mut(&repository)
+        .unwrap()
+        .last_forge_activity_write = Some(Instant::now() - super::super::FORGE_ACTIVITY_STAMP);
+    poll_wave();
+    assert_eq!(
+        audit
+            .query_row("SELECT count(*) FROM activity_updates", [], |row| row
+                .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        work.store(|store| store.forge_snapshot(&repository))
+            .unwrap(),
+        previous
+    );
+}
+
+#[test]
+fn a_changed_poll_publishes_while_the_store_is_busy_and_rechecks_the_checkout() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("repo");
+    let mut store =
+        super::super::store::Store::open(&directory.path().join("work.sqlite3")).unwrap();
+    let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
+    let json = serde_json::to_string(snapshot.as_ref()).unwrap();
+    store.save_forge_snapshot(&repository, 1, &json).unwrap();
+    let work = Handle::load(std::sync::Weak::new(), Some(store), 7);
+    work.shared()
+        .track(&repository, "repo", 0, Some((1, (*snapshot).clone())))
+        .local = Some(Arc::default());
+    let mut changed = (*snapshot).clone();
+    changed.pull_requests.clear();
+    let result = std::thread::scope(|scope| {
+        let store = work.0.store.lock().unwrap();
+        scope.spawn(|| {
+            work.forge_tick(
+                &mut super::super::tickets::Memory::default(),
+                |_, _, _, _| forge::Outcome::Synced(changed.clone()),
+            );
+        });
+        let (reopened, done) = std::sync::mpsc::channel();
+        let work = &work;
+        let repository = &repository;
+        scope.spawn(move || {
+            let (mut shared, timeout) = work
+                .0
+                .updated
+                .wait_timeout_while(work.shared(), Duration::from_secs(5), |shared| {
+                    shared.projects[repository].polls == 0
+                })
+                .unwrap();
+            assert!(!timeout.timed_out(), "poll facts were not published");
+            assert!(
+                shared.projects[repository]
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .pull_requests
+                    .is_empty()
+            );
+            shared.track(repository, "repo", 1, Some((1, (*snapshot).clone())));
+            reopened.send(()).unwrap();
+        });
+        let result = done.recv_timeout(Duration::from_secs(5));
+        drop(store);
+        result
+    });
+    assert_eq!(result, Ok(()), "the store held up a board reader");
+    assert_eq!(
+        work.store(|store| store.forge_snapshot(&repository))
+            .unwrap(),
+        Some((1, json))
+    );
+}
+
+#[test]
+fn a_poll_from_before_a_close_does_not_overwrite_a_reopened_checkout() {
+    use crate::{host::model::Registry, workspace_model::ModelEdit};
+
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("repo");
+    let registry = Arc::new(Mutex::new(
+        Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    ));
+    let kind = crate::model::ProjectKind::Git;
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .apply(&ModelEdit::OpenProject {
+                repository: repository.clone(),
+                name: "repo".into(),
+                kind,
+            })
+            .unwrap()
+            .changed
+    );
+    let host = crate::host::service::test_host();
+    host.lock().unwrap().execution_registry = Some(registry.clone());
+    let mut store =
+        super::super::store::Store::open(&directory.path().join("work.sqlite3")).unwrap();
+    let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
+    let json = serde_json::to_string(snapshot.as_ref()).unwrap();
+    store.save_forge_snapshot(&repository, 1, &json).unwrap();
+    let work = Handle::load(Arc::downgrade(&host), Some(store), 7);
+    let scanner = super::super::Scanner::default();
+    assert!(scanner.refresh_projects(&work, &host));
+    let id = {
+        let mut shared = work.shared();
+        let tracked = shared.projects.get_mut(&repository).unwrap();
+        tracked.local = Some(Arc::default());
+        tracked.id
+    };
+    work.forge_tick(
+        &mut super::super::tickets::Memory::default(),
+        |target, _, _, _| {
+            assert_eq!(target.repository, repository);
+            {
+                let mut registry = registry.lock().unwrap();
+                registry
+                    .apply(&ModelEdit::CloseProject {
+                        repository: repository.clone(),
+                    })
+                    .unwrap();
+                assert!(
+                    registry
+                        .apply(&ModelEdit::ReopenProject {
+                            repository: repository.clone(),
+                            name: "repo".into(),
+                            kind,
+                        })
+                        .unwrap()
+                        .changed
+                );
+            }
+            work.projects_changed();
+            assert!(scanner.refresh_projects(&work, &host));
+            let mut changed = (*snapshot).clone();
+            changed.pull_requests.clear();
+            forge::Outcome::Synced(changed)
+        },
+    );
+
+    {
+        let shared = work.shared();
+        let reopened = &shared.projects[&repository];
+        assert_ne!(reopened.id, id);
+        assert_eq!(reopened.snapshot.as_deref(), Some(snapshot.as_ref()));
+    }
+    assert_eq!(
+        work.store(|store| store.forge_snapshot(&repository))
+            .unwrap(),
+        Some((1, json))
+    );
+}
+
+#[test]
+fn closing_projects_and_watches_releases_forge_history_before_restart() {
+    use crate::{
+        host::{
+            model::Registry,
+            service::test_host,
+            work::{Scanner, store, tickets},
+        },
+        model::{LaunchRecipe, ProjectKind},
+        workspace_model::ModelEdit,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let closing = root.join("closing");
+    let remaining = root.join("remaining");
+    let database = root.join("work.sqlite3");
+    let registry = Arc::new(Mutex::new(
+        Registry::at(&root.join("registry.sqlite3")).unwrap(),
+    ));
+    for repository in [&closing, &remaining] {
+        std::fs::create_dir(repository).unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .apply(&ModelEdit::OpenProject {
+                repository: repository.clone(),
+                name: repository.file_name().unwrap().to_str().unwrap().into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+    }
+
+    let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
+    let json = serde_json::to_string(snapshot.as_ref()).unwrap();
+    let mut persisted = store::Store::open(&database).unwrap();
+    persisted.save_forge_snapshot(&remaining, 1, &json).unwrap();
+    persisted.save_forge_snapshot(&closing, 2, &json).unwrap();
+    for ordinal in 0..store::INACTIVE_FORGE_SNAPSHOTS {
+        // Legacy inactive payloads need never be decoded during restoration.
+        persisted
+            .save_forge_snapshot(
+                &root.join(format!("history-{ordinal}")),
+                u64::try_from(ordinal).unwrap() + 3,
+                "old snapshot format",
+            )
+            .unwrap();
+    }
+
+    let host = test_host();
+    host.lock().unwrap().execution_registry = Some(registry.clone());
+    let work = Handle::load(Arc::downgrade(&host), Some(persisted), 7);
+    let scanner = Scanner::default();
+    assert!(scanner.refresh_projects(&work, &host));
+    let closing_snapshot =
+        Arc::downgrade(work.shared().projects[&closing].snapshot.as_ref().unwrap());
+
+    let watch = |client, repository: &Path| {
+        let id = host_chat(
+            &host,
+            Provider::Antigravity,
+            LaunchRecipe {
+                program: "unused-history-reader".into(),
+                arguments: Vec::new(),
+                working_directory: repository.to_owned(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            None,
+            Vec::new(),
+        );
+        let delivery = Arc::new(DeliveryQueue::new(client, 16));
+        work.watch_conversation(&host, client, id, Arc::downgrade(&delivery))
+            .unwrap();
+        (id, delivery)
+    };
+    let (closing_chat, closing_delivery) = watch(1, &closing);
+    let (remaining_chat, _remaining_delivery) = watch(2, &remaining);
+    let mut files = files::Watches::new(|| {});
+    work.conversation_pass(&host, &mut files);
+
+    let shared_branch = (RepoKeyOrd::from(&repo("me")), "shared".to_owned());
+    let closing_branch = (RepoKeyOrd::from(&repo("me")), "closing".to_owned());
+    let closing_pr = key("me", 8);
+    let shared_pr = key("me", 9);
+    {
+        let mut state = work.conversations();
+        state.branches.extend([
+            (
+                shared_branch.clone(),
+                BranchLookup {
+                    number: Some(9),
+                    checked: Instant::now(),
+                },
+            ),
+            (
+                closing_branch.clone(),
+                BranchLookup {
+                    number: None,
+                    checked: Instant::now(),
+                },
+            ),
+        ]);
+        for (key, branch) in [(&closing_pr, "closing"), (&shared_pr, "shared")] {
+            state.observed.insert(
+                key.clone(),
+                observed_now(&listed(key.number, branch, "OPEN"), 3, None),
+            );
+        }
+        for (id, references) in [
+            (
+                closing_chat,
+                vec![
+                    branch(None, "shared"),
+                    branch(None, "closing"),
+                    Reference::PullRequest(closing_pr.clone()),
+                ],
+            ),
+            (remaining_chat, vec![branch(None, "shared")]),
+        ] {
+            let watched = state.watched.get_mut(&id).unwrap();
+            for reference in references {
+                watched.record(transcript::Found {
+                    signal: Signal {
+                        reference,
+                        relation: Relation::Mentioned,
+                    },
+                    by_subagent: false,
+                });
+            }
+        }
+    }
+    work.conversation_pass(&host, &mut files);
+    assert_eq!(work.conversations().branches.len(), 2);
+    assert_eq!(work.conversations().observed.len(), 2);
+
+    let switch = |conversation| {
+        work.watch_conversation(&host, 1, conversation, Arc::downgrade(&closing_delivery))
+            .unwrap()
+            .1
+    };
+    switch(remaining_chat);
+    work.conversation_pass(&host, &mut files);
+    let reopened = switch(closing_chat);
+    for number in [8, 9] {
+        let row = reopened
+            .pull_requests
+            .iter()
+            .find(|row| row.number == number)
+            .unwrap();
+        assert_eq!(
+            row.pull_request.as_ref().unwrap().state,
+            PullRequestState::Open
+        );
+    }
+    {
+        let state = work.conversations();
+        let (_, facts) = state.watched[&closing_chat].facts.as_ref().unwrap();
+        let (lookups, _) = state.due_lookups(
+            &[closing_chat],
+            &BTreeMap::from([(closing_chat, facts.clone())]),
+        );
+        assert!(lookups.is_empty());
+    }
+
+    // Deliver a successful poll after its checkout has closed and the
+    // scanner has pruned the oldest inactive row. Keeping a recently closed
+    // checkout warm must preserve the snapshot from before it closed.
+    work.shared().projects.get_mut(&closing).unwrap().local = Some(Arc::default());
+    work.forge_tick(&mut tickets::Memory::default(), |target, _, _, _| {
+        assert_eq!(target.repository, closing);
+        registry
+            .lock()
+            .unwrap()
+            .apply(&ModelEdit::CloseProject {
+                repository: closing.clone(),
+            })
+            .unwrap();
+        assert!(scanner.refresh_projects(&work, &host));
+        work.unwatch_conversation(1);
+        let mut changed = (*snapshot).clone();
+        changed.pull_requests.clear();
+        forge::Outcome::Synced(changed)
+    });
+    work.conversation_pass(&host, &mut files);
+
+    {
+        let mut state = work.conversations();
+        assert!(state.watched[&closing_chat].facts.is_some());
+        assert!(state.watched[&closing_chat].sent.is_none());
+        state
+            .watched
+            .get_mut(&closing_chat)
+            .unwrap()
+            .unwatched_since = Some(Instant::now() - KEPT_UNWATCHED);
+    }
+    work.conversation_pass(&host, &mut files);
+    {
+        let state = work.conversations();
+        assert!(state.watched[&closing_chat].facts.is_none());
+        assert!(state.watched[&closing_chat].sent.is_none());
+        assert!(
+            state.watched[&closing_chat]
+                .references
+                .contains_key(&Reference::PullRequest(closing_pr))
+        );
+        assert_eq!(state.observed.keys().collect::<Vec<_>>(), [&shared_pr]);
+        assert_eq!(state.branches.keys().collect::<Vec<_>>(), [&shared_branch]);
+    }
+    assert!(closing_snapshot.upgrade().is_none());
+    assert_eq!(
+        work.store(|store| store.forge_snapshot(&closing)).unwrap(),
+        Some((2, json))
+    );
+    work.unwatch_conversation(2);
+    work.conversation_pass(&host, &mut files);
+    assert_eq!(
+        work.conversations().observed.keys().collect::<Vec<_>>(),
+        [&shared_pr]
+    );
+    work.conversations()
+        .watched
+        .get_mut(&remaining_chat)
+        .unwrap()
+        .unwatched_since = Some(Instant::now() - KEPT_UNWATCHED);
+    work.conversation_pass(&host, &mut files);
+    assert!(work.conversations().observed.is_empty());
+    assert!(work.conversations().branches.is_empty());
+    drop(work);
+
+    let restarted = Handle::load(
+        Arc::downgrade(&host),
+        Some(store::Store::open(&database).unwrap()),
+        7,
+    );
+    assert!(Scanner::default().refresh_projects(&restarted, &host));
+    let shared = restarted.shared();
+    assert_eq!(shared.projects.keys().collect::<Vec<_>>(), [&remaining]);
+    let tracked = &shared.projects[&remaining];
+    assert_eq!(tracked.snapshot.as_deref(), Some(snapshot.as_ref()));
+    assert!(matches!(
+        tracked.forge,
+        crate::work::Forge::Synced { at_unix_ms: 1, .. }
+    ));
+    drop(shared);
+    assert!(
+        restarted
+            .store(|store| store.forge_snapshot(&root.join("history-0")))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1824,7 +2424,7 @@ fn invalid_branch_identity_is_displayed_with_escapes_without_a_forge_query() {
         Resolved::Nothing
     ));
     let project = facts.project.as_ref().unwrap();
-    let worktrees = edited_worktrees(&watched, project, |_| None);
+    let worktrees = edited_worktrees(&watched, project, &BTreeMap::new(), |_| None);
     assert_eq!(worktrees.len(), 1);
     assert_eq!(worktrees[0].branch.as_deref(), Some(r"legacy-\xFF"));
     assert!(worktrees[0].pull_request.is_none());
@@ -1840,11 +2440,18 @@ fn pushed_row(
         Relation::Pushed,
         false,
     )]);
-    assemble(&watched, Some(facts), observed, &BTreeMap::new(), None)
-        .pull_requests
-        .into_iter()
-        .find(|row| row.number == 1)
-        .unwrap()
+    assemble(
+        &watched,
+        Some(facts),
+        observed,
+        &BTreeMap::new(),
+        None,
+        &BTreeMap::new(),
+    )
+    .pull_requests
+    .into_iter()
+    .find(|row| row.number == 1)
+    .unwrap()
 }
 
 /// #1 as `state`, updated at `updated`, read at `at`.
@@ -1946,6 +2553,7 @@ fn a_pull_request_looked_up_by_its_branch_is_as_old_as_that_lookup() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &BTreeMap::new(),
     );
     let row = list
         .pull_requests

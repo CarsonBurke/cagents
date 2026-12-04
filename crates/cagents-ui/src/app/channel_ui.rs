@@ -1451,7 +1451,7 @@ impl Cagents {
             }
         }
         if active {
-            self.status = Some(TransientNotice::warning(error));
+            self.status = Some(TransientNotice::warning(error).answering_request());
         }
     }
 
@@ -3461,7 +3461,7 @@ fn default_channel_title(project: Option<&SidebarProject>) -> Cow<'static, str> 
         project
             .worktrees
             .iter()
-            .find(|worktree| sidebar::is_primary_worktree(&project.repository, &worktree.path))
+            .find(|worktree| project.is_primary_worktree(&worktree.path))
             .and_then(|worktree| worktree.branch.as_deref())
     });
     match branch {

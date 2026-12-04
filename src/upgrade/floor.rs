@@ -1,7 +1,7 @@
 //! Durable evidence of the exact panes a person chose to stop for an update.
 //! It prevents orphan adoption and automatic reopening from undoing that choice.
 use crate::{
-    chat::Session,
+    chat::{ExitedQueue, Session},
     model::{HostSessionProof, TerminalId},
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,8 @@ pub struct Record {
     pub service_stopped: bool,
     #[serde(default)]
     pub snapshots: Vec<StoppedSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exited_queues: Vec<StoppedQueue>,
     #[serde(default)]
     pub aliases: Vec<Session>,
     pub chats: Vec<Session>,
@@ -44,6 +46,20 @@ pub struct StoppedSnapshot {
     pub snapshot: crate::chat::Snapshot,
     #[serde(default)]
     pub limitation: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoppedQueue {
+    original: Session,
+    current: Session,
+    queue: Box<serde_json::value::RawValue>,
+}
+
+#[cfg(any(feature = "host", test))]
+impl StoppedQueue {
+    fn names(&self, source: &Session) -> bool {
+        &self.original == source || &self.current == source
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,6 +104,7 @@ impl From<RecordIndex> for Record {
             protocol: index.protocol,
             service_stopped: index.service_stopped,
             snapshots: Vec::new(),
+            exited_queues: Vec::new(),
             aliases: index.aliases,
             chats: index.chats,
             terminals: index.terminals,
@@ -103,6 +120,7 @@ impl Record {
             protocol: 0,
             service_stopped: false,
             snapshots: Vec::new(),
+            exited_queues: Vec::new(),
             aliases: Vec::new(),
             chats,
             terminals,
@@ -163,6 +181,11 @@ impl Record {
                 .chats
                 .iter()
                 .any(|chat| chat.proof.as_ref() != Some(&record.source))
+            || record.exited_queues.iter().any(|saved| {
+                !record.chats.contains(&saved.current)
+                    || !record.aliases.contains(&saved.original)
+                    || saved.original.proof.as_ref() != Some(&record.source)
+            })
         {
             return Err("Stopped update panes have no exact source proof".into());
         }
@@ -203,6 +226,16 @@ impl Record {
         for chat in previous.chats {
             if !self.chats.iter().any(|current| current.id == chat.id) {
                 self.chats.push(chat);
+            }
+        }
+        for saved in previous.exited_queues {
+            if self.chats.contains(&saved.current)
+                && !self
+                    .exited_queues
+                    .iter()
+                    .any(|current| current.original.id == saved.original.id)
+            {
+                self.exited_queues.push(saved);
             }
         }
         for id in previous.terminals {
@@ -500,6 +533,7 @@ impl Record {
                 + record.terminals.len()
                 + record.aliases.len()
                 + record.snapshots.len()
+                + record.exited_queues.len()
                 + record.presentations.len()
         };
         let before = entries(self);
@@ -515,6 +549,8 @@ impl Record {
         self.aliases.retain(|chat| kept.contains(&chat.id));
         self.snapshots
             .retain(|saved| kept.contains(&saved.source.id));
+        self.exited_queues
+            .retain(|saved| kept.contains(&saved.original.id));
         self.presentations
             .retain(|pane| kept.contains(&pane.session.id));
         self.terminals.retain(|id| referenced.contains(id));
@@ -798,6 +834,19 @@ pub fn snapshot(source: &Session) -> Result<StoppedSnapshot, String> {
         .ok_or_else(|| "The stopped update transcript is unavailable".into())
 }
 
+/// Exact held input moved from the daemon's runtime archive to the stopped
+/// pane record. Aliases used only for presentation never identify a queue.
+#[cfg(feature = "host")]
+pub fn exited_queue(source: &Session) -> Result<Option<ExitedQueue>, String> {
+    let Some(proof) = &source.proof else {
+        return Ok(None);
+    };
+    let Some(record) = record_for_source(proof)? else {
+        return Ok(None);
+    };
+    record.exited_queue(source)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,6 +877,59 @@ mod tests {
             owned_codex_listener: None,
             native_continuity: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_stopped_pane_keeps_the_exact_exited_queue_through_save_and_prune() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = crate::fs_safety::Root::open(directory.path()).unwrap();
+        let mut original = chat();
+        original.launch.session_id = None;
+        let mut record = Record::new(source(), vec![original.clone()], vec![]);
+        let snapshot = crate::chat::Snapshot {
+            session_id: Some("confirmed".into()),
+            queued_messages: vec![crate::chat::QueuedMessage::new(
+                "optimistic".into(),
+                "Not confirmed by Close".into(),
+            )],
+            ..Default::default()
+        };
+        record.acknowledge_snapshot(&original, snapshot).unwrap();
+        let current = record.chats[0].clone();
+        let queue = ExitedQueue {
+            messages: vec![crate::chat::QueuedMessage::new(
+                "held".into(),
+                "Keep this for History".into(),
+            )],
+            account_scope: Some([1; 32]),
+            confirmed_session: current.launch.session_id.clone(),
+        };
+        assert!(record.retain_exited_queue(&original, queue.clone()));
+
+        // A later capture can refresh the paused transcript for the same
+        // source without overwriting the custody of its separately saved input.
+        let mut refreshed = Record::new(source(), vec![current.clone()], vec![]);
+        refreshed
+            .acknowledge_snapshot(&current, Default::default())
+            .unwrap();
+        refreshed.absorb(record, &[]);
+        let mut display_alias = current.clone();
+        display_alias
+            .launch
+            .recipe
+            .arguments
+            .push("presentation-only".into());
+        refreshed.aliases.push(display_alias.clone());
+        refreshed.write_to(&root).unwrap();
+
+        let path = directory.path().join(refreshed.file_name().unwrap());
+        let mut saved = read_record(&root, &path, true).unwrap();
+        assert!(saved.snapshots[0].snapshot.queued_messages.is_empty());
+        assert_eq!(saved.exited_queue(&original).unwrap(), Some(queue.clone()));
+        assert_eq!(saved.exited_queue(&current).unwrap(), Some(queue));
+        assert_eq!(saved.exited_queue(&display_alias).unwrap(), None);
+        assert!(saved.prune_allocations(&Default::default()));
+        assert_eq!(saved.exited_queue(&original).unwrap(), None);
     }
     #[test]
     fn an_exact_issued_display_alias_can_resolve_only_its_stopped_chat() {
@@ -1142,6 +1244,53 @@ pub fn same_allocation(source: &Session, saved: &Session) -> bool {
 }
 
 impl Record {
+    pub(crate) fn retain_exited_queue(&mut self, source: &Session, queue: ExitedQueue) -> bool {
+        let Some(saved) = self
+            .snapshots
+            .iter()
+            .find(|saved| saved.source.id == source.id)
+        else {
+            return false;
+        };
+        if source.native_continuity.retains_provider()
+            || saved.source.native_continuity.retains_provider()
+            || !self.aliases.contains(source)
+            || !self.chats.contains(&saved.source)
+            || queue.messages.is_empty()
+            || queue
+                .confirmed_session
+                .as_ref()
+                .is_none_or(String::is_empty)
+            || queue.confirmed_session != saved.source.launch.session_id
+        {
+            return false;
+        }
+        let Ok(queue) = serde_json::value::to_raw_value(&queue) else {
+            return false;
+        };
+        self.exited_queues
+            .retain(|queue| queue.original.id != source.id);
+        self.exited_queues.push(StoppedQueue {
+            original: source.clone(),
+            current: saved.source.clone(),
+            queue,
+        });
+        true
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn exited_queue(&self, source: &Session) -> Result<Option<ExitedQueue>, String> {
+        self.exited_queues
+            .iter()
+            .find(|saved| {
+                saved.names(source)
+                    && self.chats.contains(&saved.current)
+                    && self.aliases.contains(&saved.original)
+            })
+            .map(|saved| serde_json::from_str(saved.queue.get()).map_err(|error| error.to_string()))
+            .transpose()
+    }
+
     /// A descriptor of a stopped pane captured before the source learned its
     /// conversation ID. Panes and agents saved earlier in the source epoch keep
     /// that form, so it must resolve to the same stopped chat as the exact one.

@@ -15,6 +15,8 @@ keywords = ["gui", "ui", "graphics", "interface", "widgets"]
 wayland = [
     "winit/wayland",
     "dep:winit-wayland",
+    "dep:clipboard_wayland",
+    "dep:smithay-clipboard",
     "wayland-csd-adwaita",
     "wayland-protocols",
     "raw-window-handle",
@@ -62,6 +64,8 @@ iced_program = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c
 
 [target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
 
+clipboard_wayland = { git = "https://github.com/pop-os/window_clipboard.git", tag = "sctk-0.20", optional = true }
+smithay-clipboard = { git = "https://github.com/pop-os/smithay-clipboard", tag = "sctk-0.20", features = ["dnd"], optional = true }
 clipboard_x11 = { git = "https://github.com/pop-os/window_clipboard.git", tag = "sctk-0.20", optional = true }
 winit-wayland = { git = "https://github.com/pop-os/winit.git", tag = "cosmic-0.14", default-features = false, optional = true }
 x11rb = { version = "0.13", optional = true }
@@ -79,6 +83,9 @@ xkbcommon = { version = "0.7", features = ["wayland"], optional = true }
 xkbcommon-dl = { version = "0.4.1", optional = true }
 xkeysym = { version = "0.2.0", optional = true }
 rustix = { version = "0.38" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { version = "0.3" }

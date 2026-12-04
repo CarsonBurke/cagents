@@ -186,6 +186,15 @@ impl ProjectSchedule {
         self.listed.retain(|&project, _| open(project));
     }
 
+    fn forget(&mut self, project: ProjectId) {
+        self.unread.remove(&project);
+        self.read.remove(&project);
+        self.host_ready.remove(&project);
+        self.stale.remove(&project);
+        self.failures.remove(&project);
+        self.listed.remove(&project);
+    }
+
     fn mark_stale(&mut self, project: ProjectId) {
         self.stale.insert(project);
     }
@@ -296,6 +305,10 @@ impl ProjectSchedule {
 }
 
 impl State {
+    pub(super) fn forget_project(&mut self, project: ProjectId) {
+        self.schedule.forget(project);
+    }
+
     /// Request a one-shot reconciliation wake. Hooks which run outside the
     /// application's `update` path use this for work which otherwise has no
     /// event to deliver it.
@@ -831,6 +844,9 @@ impl Cagents {
                 });
         }
         let mut tasks = Vec::new();
+        if regained_focus && !self.shared_repository_retries.is_empty() {
+            tasks.push(self.reconcile_workspace_model());
+        }
         tasks.push(self.git_fallback_tick());
         tasks.push(self.commit_terminal_handoffs());
         for (&card, runtime) in &mut self.cards {

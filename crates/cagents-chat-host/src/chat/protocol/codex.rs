@@ -5,7 +5,7 @@
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
 use super::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, ServerIdentity, Step, TransportSpec};
 use crate::account::{self, LiveReport};
-use crate::chat::activity::NamedTurnBoundary;
+use crate::chat::activity::{NamedTurnBoundary, ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Answer, Attachment, Capabilities, ChangeKind, Choice, Command, CommandAction, Event,
@@ -532,11 +532,11 @@ fn create_inner(
             default_reasoning: Default::default(),
             pricing: Default::default(),
             turn_pricing: Default::default(),
-            turn: None,
+            history_turn: None,
             held_stop: HeldStop::None,
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
-            busy: false,
+            activity: ParentActivity::default(),
             compaction_starting: false,
             tracked_compaction: None,
             compaction_attribution_lost: false,
@@ -573,6 +573,7 @@ fn create_inner(
             child_names: BTreeMap::new(),
             branch_points: Vec::new(),
             is_child: false,
+            child_deleted: false,
             child_failure: None,
             child_buffer: BTreeMap::new(),
             waiting_child_resumes: BTreeMap::new(),
@@ -713,6 +714,7 @@ enum Pending {
     },
     ReadThread {
         name_revision: u64,
+        activity_revision: (u64, u64),
     },
     Models,
     Skills,
@@ -731,6 +733,7 @@ enum Pending {
         /// Completion can precede this exact request's acknowledgement.
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
+        terminal_ids_overflowed: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
@@ -798,13 +801,12 @@ struct PendingRequest {
     kind: RequestKind,
 }
 fn execution_end(run: crate::model::RunId, outcome: crate::notifications::Kind, step: &mut Step) {
-    use crate::agent_execution::ProviderEvent;
-    for event in [
-        ProviderEvent::Scope,
-        ProviderEvent::Settled,
-        ProviderEvent::Finished { outcome },
+    for evidence in [
+        RunActivity::Scope,
+        RunActivity::Settled,
+        RunActivity::Finished { outcome },
     ] {
-        step.events.push(Event::Execution { run, event });
+        evidence.publish(run, &mut step.events);
     }
 }
 
@@ -924,7 +926,9 @@ struct Codex {
     default_reasoning: BTreeMap<String, String>,
     pricing: chat::pricing::CostTracker,
     turn_pricing: std::collections::VecDeque<(String, Option<String>, Option<String>)>,
-    turn: Option<String>,
+    /// A fenced history read can name a control target without proving a live
+    /// boundary. Once a live start establishes an ID, only the boundary owns it.
+    history_turn: Option<String>,
     /// A stop asked for while this thread's `turn/start` was unanswered,
     /// sent as `turn/interrupt` once the turn's ID is known.
     held_stop: HeldStop,
@@ -932,7 +936,7 @@ struct Codex {
     /// replace it; they can arrive after a newer turn's start.
     turn_boundary: NamedTurnBoundary,
     notification_revision: u64,
-    busy: bool,
+    activity: ParentActivity,
     /// The server acknowledges submission before its turn starts. Keep
     /// admission closed until the turn is visible or the request is refused.
     compaction_starting: bool,
@@ -991,6 +995,8 @@ struct Codex {
     child_names: BTreeMap<String, ChildName>,
     branch_points: Vec<chat::BranchPoint>,
     is_child: bool,
+    /// A deleted child stays in the roster, but can no longer ask for input.
+    child_deleted: bool,
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,
@@ -1087,6 +1093,8 @@ struct EarlyNotification {
     superseded: bool,
     preview: crate::chat::notification::Preview,
     preview_transferred: bool,
+    /// A terminal notice was seen before this request's exact ACK.
+    terminal_observed: bool,
 }
 
 struct Execution {
@@ -1095,8 +1103,7 @@ struct Execution {
     turn: Option<String>,
     /// A shared server may deliver completion before its turn/start response.
     /// Do not guess which observed turn belongs to this accepted request.
-    early: BTreeMap<String, Value>,
-    early_bytes: usize,
+    early: BTreeMap<String, EarlyCompletion>,
 }
 impl Drop for Codex {
     fn drop(&mut self) {
@@ -1107,14 +1114,86 @@ impl Drop for Codex {
     }
 }
 impl Codex {
+    fn observe_scalar_busy(&mut self, busy: bool) {
+        self.activity
+            .observe_snapshot(self.activity.stamp(), Some(busy), None);
+    }
+
+    fn adopt_turn(&mut self, id: String) {
+        self.bind_model_turn(&id);
+        self.turn_boundary.adopt(id);
+        if !self.is_child {
+            self.activity.continue_turn();
+        }
+    }
+
+    fn publish_released_start(&self, step: &mut Step) {
+        if self.activity.is_busy() {
+            return;
+        }
+        let detail = || {
+            if self.subagent_detail.is_empty() {
+                "Ready".into()
+            } else {
+                self.subagent_detail.clone()
+            }
+        };
+        if step.suppress_current_notification {
+            step.released_reservation = Some(detail());
+        } else if !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Status { busy: false, .. }))
+        {
+            step.events.push(Event::Waiting(false));
+            step.events.push(Event::Status {
+                busy: false,
+                detail: detail(),
+            });
+        }
+    }
+
+    fn turn(&self) -> Option<&str> {
+        if self.activity.is_busy() {
+            self.turn_boundary
+                .current()
+                .or(self.history_turn.as_deref())
+        } else {
+            None
+        }
+    }
+
+    fn confirmed_turn(&self) -> Option<&str> {
+        self.turn_boundary
+            .current()
+            .filter(|id| self.activity.is_busy() && self.turn_boundary.last_started() == Some(*id))
+    }
+
+    fn stop_active_items(&mut self, step: &mut Step) {
+        for mut item in std::mem::take(&mut self.active_items).into_values() {
+            if let Some(status @ ToolStatus::Running) = item.content.status_mut() {
+                *status = ToolStatus::Stopped;
+                step.events.push(Event::Item(item));
+            }
+        }
+        self.output_streams.clear();
+        self.output_windows.clear();
+    }
+
     /// Announces `id`'s start once, whichever of its notification or RPC
     /// reply arrives first. Returns whether this step announced it.
     fn observe_turn_start(&mut self, id: &str, step: &mut Step) -> bool {
+        self.history_turn = None;
+        if self.is_child {
+            self.observe_scalar_busy(true);
+        } else {
+            self.activity.start_turn();
+        }
         if !self.turn_boundary.confirm_start(id) {
             return false;
         }
-        step.events
-            .extend([Event::TurnStarted, Event::TurnStartConfirmed]);
+        TurnBoundary::Started.publish(&mut step.events);
+        TurnBoundary::StartConfirmed.publish(&mut step.events);
         true
     }
 
@@ -1351,8 +1430,12 @@ impl Codex {
                     .find(|(child_id, child)| {
                         !ancestors.contains(child_id.as_str())
                             && child.ready
-                            && !child.busy
+                            && !child.activity.is_busy()
                             && !self.child_buffer.contains_key(*child_id)
+                            // Keep the lineage of the children still loaded.
+                            && !self.children.values().any(|nested| {
+                                nested.parent_child.as_deref() == Some(child_id.as_str())
+                            })
                             && !self.requests.values().any(|request| {
                                 request.frame["params"]["threadId"].as_str()
                                     == Some(child_id.as_str())
@@ -1415,6 +1498,7 @@ impl Codex {
                 None => self.resume_child(id, step)?,
             }
         }
+        self.remember_child_parent(id, parent_thread(metadata), step);
         let model = metadata["model"]
             .as_str()
             .filter(|model| !model.is_empty())
@@ -1505,6 +1589,24 @@ impl Codex {
             Pending::ChildResume(id.into()),
         )
     }
+    fn remember_child_parent(&mut self, id: &str, parent: Option<&str>, step: &mut Step) {
+        let Some(child) = self.children.get_mut(id) else {
+            return;
+        };
+        if let Some(parent) = parent.filter(|parent| *parent != id) {
+            child.parent_child.get_or_insert_with(|| parent.into());
+        }
+        if self
+            .children
+            .get(id)
+            .filter(|child| !child.child_deleted)
+            .and_then(|child| child.parent_child.as_deref())
+            .and_then(|parent| self.children.get(parent))
+            .is_some_and(|parent| parent.child_deleted)
+        {
+            self.clear_child_requests(id, true, step);
+        }
+    }
     /// Request a page of the conversation's subagent threads.
     fn list_children(
         &mut self,
@@ -1585,7 +1687,7 @@ impl Codex {
         }
         if quiet
             && let Some(child) = self.children.get_mut(id)
-            && !child.busy
+            && !child.activity.is_busy()
             && child.subagent_detail != chat::UNLOADED_CHILD_RUNNING
         {
             child.settle_idle_child(id, step);
@@ -1747,17 +1849,25 @@ impl Codex {
         };
         let id = string(turn, "id")?;
         if execution.turn.is_none() {
-            let bytes = encoded_len(turn, usize::MAX).map_err(|error| error.to_string())?;
-            if execution.early.len() >= MAX_EARLY_TURNS
-                || execution.early_bytes.saturating_add(bytes)
-                    > crate::agent_execution::MAX_RESULT_BYTES
-            {
-                return Err(
-                    "Codex completed turns exceeded pending request correlation capacity".into(),
-                );
+            let limit_error = "Codex completed turns exceeded pending request correlation capacity";
+            if !execution.early.contains_key(id) && execution.early.len() >= MAX_EARLY_TURNS {
+                return Err(limit_error.into());
             }
-            execution.early_bytes += bytes;
-            execution.early.insert(id.to_owned(), turn.clone());
+            let retained_bytes: usize = execution
+                .early
+                .iter()
+                .filter(|(other, _)| other.as_str() != id)
+                .map(|(_, completed)| completed.encoded_bytes)
+                .sum();
+            let available = crate::agent_execution::MAX_RESULT_BYTES - retained_bytes;
+            let encoded_bytes = encoded_len(turn, available).map_err(|_| limit_error.to_owned())?;
+            execution.early.insert(
+                id.to_owned(),
+                EarlyCompletion {
+                    turn: turn.clone(),
+                    encoded_bytes,
+                },
+            );
             return Ok(());
         }
         if execution.turn.as_deref() != Some(id) {
@@ -2209,6 +2319,7 @@ impl Codex {
             json!({"threadId":self.thread,"includeTurns":false}),
             Pending::ReadThread {
                 name_revision: self.name_revision,
+                activity_revision: (self.lifecycle_revision, self.notification_revision),
             },
         )?;
         self.history(step, None)
@@ -2267,7 +2378,10 @@ impl Codex {
     /// Recover that outcome from the latest page, never an older page or while
     /// live work is running. Buffered live notifications are replayed afterward.
     fn child_history_outcome(&mut self, turn: Option<&Value>, step: &mut Step) {
-        if !self.is_child || self.busy || self.subagent_detail == chat::UNLOADED_CHILD_RUNNING {
+        if !self.is_child
+            || self.activity.is_busy()
+            || self.subagent_detail == chat::UNLOADED_CHILD_RUNNING
+        {
             return;
         }
         let Some(turn) = turn else {
@@ -2390,7 +2504,7 @@ impl Codex {
                     })?
                 };
                 for item in parsed {
-                    if active && self.busy {
+                    if active && self.activity.is_busy() {
                         // Completed history releases an unseen completion;
                         // live history cannot replace a more recent stream.
                         self.track_snapshot_item(value, &item, windows.remove(&item.id), false);
@@ -2527,30 +2641,68 @@ impl Codex {
             step.events.push(Event::RequestResolved { id });
         }
     }
+    fn clear_child_requests(&mut self, id: &str, deleted: bool, step: &mut Step) {
+        let mut threads = std::collections::BTreeSet::from([id.to_owned()]);
+        if deleted {
+            // All live children share this map, including nested ones.
+            loop {
+                let descendants: Vec<_> = self
+                    .children
+                    .iter()
+                    .filter(|(id, child)| {
+                        !threads.contains(id.as_str())
+                            && child
+                                .parent_child
+                                .as_deref()
+                                .is_some_and(|id| threads.contains(id))
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if descendants.is_empty() {
+                    break;
+                }
+                threads.extend(descendants);
+            }
+        }
+        // The parent owns all routed requests, even during child hydration.
+        self.requests.retain(|id, request| {
+            if request.frame["params"]["threadId"]
+                .as_str()
+                .is_some_and(|thread| threads.contains(thread))
+            {
+                step.events.push(Event::RequestResolved { id: id.clone() });
+                false
+            } else {
+                true
+            }
+        });
+        if deleted {
+            for id in threads {
+                if let Some(child) = self.children.get_mut(&id) {
+                    child.child_deleted = true;
+                }
+            }
+        }
+    }
     fn request(&mut self, frame: Value, step: &mut Step) -> Result<(), String> {
         let id = rpc_id(&frame["id"])?;
         let method = string(&frame, "method")?;
         let params = &frame["params"];
-        if let Some(child_id) = params["threadId"].as_str()
-            && let Some(child) = self.children.get_mut(child_id)
-        {
-            child.request(frame.clone(), step)?;
-            self.requests.append(&mut child.requests);
-            for event in &mut step.events {
-                if let Event::Request(request) = event {
-                    request.title = format!("Child agent · {}", request.title);
-                }
-            }
-            return Ok(());
-        }
-        if params["threadId"].as_str() != self.thread.as_deref() {
+        let thread = params["threadId"].as_str();
+        let child = thread
+            .and_then(|id| self.children.get(id))
+            .is_some_and(|child| !child.child_deleted);
+        if !child && (thread.is_none() || thread != self.thread.as_deref()) {
             // A shared connection may see non-thread-scoped auth requests. Never
             // answer another thread's approval or manufacture authentication.
             step.events.push(Event::Error { message: format!("Codex request {method} is not scoped to this thread and cannot be answered here"), fatal: false });
             return Ok(());
         }
         if self.requests.len() >= MAX_PENDING && !self.requests.contains_key(&id) {
-            return Err("Too many pending Codex approval requests".into());
+            step.writes.push(json!({"id":frame["id"],"error":{
+                "code":SERVER_OVERLOADED,"message":"Too many pending Codex requests"
+            }}));
+            return Ok(());
         }
         let mut actions = BTreeMap::new();
         let mut fields = Vec::new();
@@ -2709,7 +2861,11 @@ impl Codex {
                 RequestKind::Elicitation => chat::RequestKind::Consent,
             },
             id: id.clone(),
-            title: title.into(),
+            title: if child {
+                format!("Child agent · {title}")
+            } else {
+                title.into()
+            },
             description,
             fields,
             actions: choices,
@@ -2731,10 +2887,10 @@ impl Codex {
         answers: Vec<Answer>,
         step: &mut Step,
     ) -> Result<(), String> {
-        let request = self
-            .requests
-            .get(&id)
-            .ok_or("This Codex request was already resolved or is no longer available")?;
+        // The UI can submit an answer while a resolution is on its way.
+        let Some(request) = self.requests.get(&id) else {
+            return Ok(());
+        };
         let choice = request
             .actions
             .get(&action)
@@ -2794,11 +2950,33 @@ impl Adapter for Codex {
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         // Only interrupt a named turn. The ordinary stop can wait for a
         // provider turn ID, which could name the next queued prompt.
-        if self.turn.is_some() && self.turn.as_deref() == self.turn_boundary.last_started() {
+        if self.confirmed_turn().is_some() {
             self.command(Command::Interrupt)
         } else {
             Ok(Step::default())
         }
+    }
+
+    fn interrupt_run(&mut self, run: crate::model::RunId) -> Result<Step, String> {
+        if !self.ready {
+            return Err("Codex native connection is not ready".into());
+        }
+        let inactive = crate::chat::runtime::RUN_NO_LONGER_ACTIVE;
+        let execution = self
+            .execution
+            .as_ref()
+            .filter(|execution| execution.run == run)
+            .ok_or(inactive)?;
+        let mut step = Step::default();
+        if let Some(turn) = execution.turn.as_deref() {
+            let params = json!({"threadId":self.thread,"turnId":turn});
+            self.call(&mut step, "turn/interrupt", params, Pending::Other)?;
+        } else if self.starting_turn() {
+            self.held_stop = HeldStop::Waiting;
+        } else {
+            return Err(inactive.into());
+        }
+        Ok(step)
     }
 
     fn needs_private_temp(&self) -> bool {
@@ -2833,12 +3011,12 @@ impl Adapter for Codex {
         // A turn Codex has named, with nothing about to start or compact
         // ahead of the message. Once it answers `turn/steer`, it records
         // what it took into that turn even if the turn then ends.
+        let Some(turn) = self.confirmed_turn() else {
+            return false;
+        };
         self.ready
             && self.direct_input
-            && self.busy
-            && self.turn.is_some()
-            && self.turn.as_deref() == self.turn_boundary.last_started()
-            && self.turn != self.courier_refused_turn
+            && Some(turn) != self.courier_refused_turn.as_deref()
             && !self.courier_steer_pending()
             && self.courier_steer.is_none()
             && !self.compaction_admission_pending()
@@ -2857,9 +3035,9 @@ impl Adapter for Codex {
             return Err("This Codex turn takes no message now".into());
         }
         let turn = self
-            .turn
-            .clone()
-            .ok_or("There is no known active Codex turn to steer")?;
+            .turn()
+            .ok_or("There is no known active Codex turn to steer")?
+            .to_owned();
         let input = self.input(text, attachments)?;
         let mut step = Step::default();
         self.call(
@@ -2932,16 +3110,13 @@ impl Adapter for Codex {
             request: request.clone(),
             turn: None,
             early: BTreeMap::new(),
-            early_bytes: 0,
         });
         step.events.insert(
             0,
-            Event::Execution {
-                run,
-                event: crate::agent_execution::ProviderEvent::Started {
-                    key: format!("codex-request:{request}"),
-                },
-            },
+            RunActivity::Started {
+                key: format!("codex-request:{request}"),
+            }
+            .event(run),
         );
         Ok(step)
     }
@@ -2959,7 +3134,9 @@ impl Adapter for Codex {
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
         let mut step = Step::default();
-        if !self.ready {
+        if !self.ready
+            && !matches!(&command, Command::Answer { request_id, .. } if !self.requests.contains_key(request_id))
+        {
             return Err("Codex native connection is not ready".into());
         }
         // Other submitted input can start or change work before Codex names
@@ -2973,19 +3150,19 @@ impl Adapter for Codex {
                 if !self.direct_input { return Err("This Codex thread does not advertise direct input support".into()); }
                 let input = self.input(text, attachments.clone())?;
                 match mode {
-                    PromptMode::Send if self.busy || self.pending.values().any(|p| matches!(p, Pending::Turn { .. })) => return Err("A Codex turn is active; explicitly steer or queue instead".into()),
-                    PromptMode::Steer if self.turn.is_none() => return Err("There is no known active Codex turn to steer".into()),
+                    PromptMode::Send if self.activity.is_busy() => return Err("A Codex turn is active; explicitly steer or queue instead".into()),
+                    PromptMode::Steer if self.turn().is_none() => return Err("There is no known active Codex turn to steer".into()),
                     _ => {}
                 }
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
                 match mode {
                     PromptMode::Send => {
-                        if self.busy || self.pending.values().any(|p| matches!(p, Pending::Turn { .. })) { return Err("A Codex turn is active; explicitly steer or queue instead".into()); }
                         self.held_stop = HeldStop::None;
                         let mut params = json!({"threadId":self.thread,"input":input});
                         if self.selection_dirty { params["model"] = json!(self.selected); params["effort"] = json!(self.reasoning); }
                         self.notification_revision = self.notification_revision.wrapping_add(1);
-                        self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new() })?;
+                        self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new(), terminal_ids_overflowed: false })?;
+                        self.activity.set_reserved(true);
                         self.turn_boundary.retire();
                         step.notification_preview = Some(Default::default());
                         self.suggestion_turn = None;
@@ -2993,18 +3170,18 @@ impl Adapter for Codex {
                         step.events.push(Event::PromptSuggestionCleared);
                     }
                     PromptMode::Steer => {
-                        let turn = self.turn.as_ref().ok_or("There is no known active Codex turn to steer")?;
+                        let turn = self.turn().ok_or("There is no known active Codex turn to steer")?;
                         self.call(&mut step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}), Pending::Other)?;
                     }
                     PromptMode::Queue => {
                         self.call(&mut step, "thread/queue/add", json!({"threadId":self.thread,"clientUserMessageId":uuid::Uuid::new_v4().to_string(),"input":input}), Pending::QueueAdd)?;
-                        step.events.push(Event::Status { busy: self.busy, detail: "Submitting to Codex's native queue".into() });
+                        step.events.push(Event::Status { busy: self.activity.is_busy(), detail: "Submitting to Codex's native queue".into() });
                     }
                 }
             }
-            // Codex names a turn only once it has started, so a stop given
-            // while its start is unanswered waits for that name.
-            Command::Interrupt => match self.turn.clone() {
+            // Only the exact start reply names this request's turn, so a Stop
+            // asked before a turn is known waits for that reply.
+            Command::Interrupt => match self.turn().map(str::to_owned) {
                 Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
                 None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
                 None => return Err("There is no known active Codex turn to interrupt".into()),
@@ -3015,10 +3192,10 @@ impl Adapter for Codex {
             // for a child the server keeps from direct use.
             Command::StopSubagent { id } => {
                 let child = self.children.get(&id).ok_or("This Codex subagent is no longer followed")?;
-                match child.turn.clone() {
+                match child.turn().map(str::to_owned) {
                     Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":id,"turnId":turn}), Pending::StopChild)?,
                     // Working, but Codex hasn't named the turn a stop must target.
-                    None if child.busy || child.starting_turn()
+                    None if child.activity.is_busy() || child.starting_turn()
                         || child.subagent_detail == chat::UNLOADED_CHILD_RUNNING
                         || self.child_resume_pending(&id)
                         => return Err("This Codex subagent's current turn isn't known yet; stop it again in a moment".into()),
@@ -3040,7 +3217,7 @@ impl Adapter for Codex {
             Command::SideQuestion(question) => self.side_question(question, &mut step)?,
             Command::ListBranches => self.history(&mut step, None)?,
             Command::Branch { id } => {
-                if self.busy || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
+                if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
                 self.call(&mut step, "thread/fork", json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true}), Pending::Fork)?;
             }
@@ -3052,7 +3229,7 @@ impl Adapter for Codex {
                 if reasoning.as_ref().is_some_and(|r| !selected.reasoning.contains(r)) { return Err("The model does not advertise this reasoning effort".into()); }
                 self.selected = Some(model); self.reasoning = reasoning; self.selection_dirty = true;
                 self.model_events(&mut step);
-                step.events.push(Event::Status { busy: self.busy, detail: "Model/reasoning selection will apply to your next new turn, not the running turn".into() });
+                step.events.push(Event::Status { busy: self.activity.is_busy(), detail: "Model/reasoning selection will apply to your next new turn, not the running turn".into() });
             }
             Command::SetFastMode { enabled } => {
                 if !self.capabilities().fast_mode {
@@ -3076,7 +3253,7 @@ impl Adapter for Codex {
                 })?;
             }
             Command::SetPermissionMode { mode } => {
-                if !self.direct_input || self.busy {
+                if !self.direct_input || self.activity.is_busy() {
                     return Err("Codex permissions can be changed only on an idle, writable thread".into());
                 }
                 let (approval, sandbox) = match mode.as_str() {
@@ -3092,14 +3269,14 @@ impl Adapter for Codex {
                 }), Pending::Other)?;
             }
             Command::Compact => {
-                if !self.capabilities().compact || self.busy || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
+                if !self.capabilities().compact || self.activity.is_busy() || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
                 self.call(&mut step, "thread/compact/start", json!({"threadId":self.thread}), Pending::Compact)?;
                 self.compaction_starting = true;
                 self.compaction_attribution_lost |= self.tracked_compaction.is_some();
                 self.tracked_compaction = Some(TrackedCompaction::default());
             }
             Command::ResumeAfterLogin { failure, expected } => {
-                if self.busy || self.pending.values().any(|pending| matches!(pending, Pending::Turn { .. } | Pending::LoginRecovery { .. })) {
+                if self.activity.is_busy() || self.pending.values().any(|pending| matches!(pending, Pending::Turn { .. } | Pending::LoginRecovery { .. })) {
                     return Err("Finish the active turn or login verification before resuming".into());
                 }
                 if !chat::requires_sign_in(crate::agent::Provider::Codex, &failure) {
@@ -3152,22 +3329,7 @@ impl Adapter for Codex {
         self.held_stop
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
-        let mut step = self.receive_frame(frame)?;
-        if self.held_stop == HeldStop::Waiting {
-            if let Some(turn) = self.turn.clone() {
-                self.held_stop = HeldStop::Sent;
-                self.call(
-                    &mut step,
-                    "turn/interrupt",
-                    json!({"threadId":self.thread,"turnId":turn}),
-                    Pending::Other,
-                )?;
-            } else if !self.starting_turn() {
-                // The start failed: there is nothing left to stop.
-                self.held_stop = HeldStop::Dropped;
-            }
-        }
-        Ok(step)
+        self.receive_frame(frame)
     }
 }
 
@@ -3274,6 +3436,11 @@ impl Codex {
             if matches!(pending, Pending::History { .. }) {
                 self.history_loading = false;
             }
+            let releases_reservation =
+                matches!(pending, Pending::Turn { .. }) && self.activity.is_busy();
+            if releases_reservation {
+                self.activity.set_reserved(false);
+            }
             if let Some(error) = frame.get("error") {
                 // The courier delivers it after the turn instead; the
                 // conversation has nothing to show for it.
@@ -3310,7 +3477,7 @@ impl Codex {
                     failure, revision, ..
                 } = &pending
                 {
-                    if *revision == self.lifecycle_revision && !self.busy {
+                    if *revision == self.lifecycle_revision && !self.activity.is_busy() {
                         step.events.push(Event::LoginVerificationFailed {
                             failure: failure.clone(),
                             detail: format!(
@@ -3414,6 +3581,9 @@ impl Codex {
                 // notification to release that optimistic state. Only repair
                 // the lifecycle this request observed: a newer genuine turn
                 // must retain its own activity and waiting state.
+                if matches!(pending, Pending::Turn { .. }) && self.held_stop == HeldStop::Waiting {
+                    self.held_stop = HeldStop::Dropped;
+                }
                 if let Pending::Turn {
                     notification_revision,
                     ..
@@ -3427,8 +3597,8 @@ impl Codex {
                 if let Pending::Turn { revision, .. } = &pending
                     && *revision == self.lifecycle_revision
                 {
-                    self.busy = false;
-                    self.turn = None;
+                    self.activity.end_turn();
+                    self.history_turn = None;
                     step.events.push(Event::Waiting(false));
                     step.events.push(Event::Status {
                         busy: false,
@@ -3460,6 +3630,9 @@ impl Codex {
                     let execution = self.execution.take().unwrap();
                     execution_end(execution.run, crate::notifications::Kind::Failed, &mut step);
                 }
+                if releases_reservation {
+                    self.publish_released_start(&mut step);
+                }
                 return Ok(step);
             }
             let result = frame
@@ -3471,7 +3644,7 @@ impl Codex {
                     expected,
                     revision,
                 } => {
-                    if revision != self.lifecycle_revision || self.busy {
+                    if revision != self.lifecycle_revision || self.activity.is_busy() {
                         return Ok(step);
                     }
                     let Ok(identity) = crate::account::codex::parse_account(result) else {
@@ -3572,7 +3745,7 @@ impl Codex {
                     self.model_turn = None;
                     self.running_model = self.effective_model.clone();
                     self.running_reasoning = self.effective_reasoning.clone();
-                    self.busy = thread["status"]["type"] == "active";
+                    self.observe_scalar_busy(thread["status"]["type"] == "active");
                     step.events.push(Event::PermissionMode(
                         permission_mode(&result["approvalPolicy"], &result["sandbox"])
                             .map(str::to_owned),
@@ -3599,7 +3772,7 @@ impl Codex {
                             .push(Event::ProviderTitleCleared { id: id.into() });
                     }
                     step.events.push(Event::Status {
-                        busy: self.busy,
+                        busy: self.activity.is_busy(),
                         detail: "Connected to Codex".into(),
                     });
                     step.events.push(Event::Commands(Vec::new()));
@@ -3609,18 +3782,17 @@ impl Codex {
                     if result["initialTurnsPage"].is_object() {
                         let turn = self.page(&result["initialTurnsPage"], &mut step, false)?;
                         self.observe_latest_turn_page(&result["initialTurnsPage"], source_order);
-                        if self.busy && self.turn.is_none() {
-                            self.turn = turn;
+                        if self.activity.is_busy() && self.turn().is_none() {
+                            self.history_turn = turn;
                         }
                         // Only the initial coherent attach response may bind
                         // an active history turn. Later pages are display data.
                         if self.lifecycle_revision == 0
                             && self.notification_revision == 0
                             && self.turn_boundary.current().is_none()
-                            && let Some(id) = self.turn.clone()
+                            && let Some(id) = self.history_turn.take()
                         {
-                            self.bind_model_turn(&id);
-                            self.turn_boundary.adopt(id);
+                            self.adopt_turn(id);
                         }
                     } else {
                         self.history(&mut step, None)?;
@@ -3878,19 +4050,18 @@ impl Codex {
                         && !self.starting_turn()
                         && adoption_binding
                             == Some((self.lifecycle_revision, self.notification_revision))
-                        && self.busy
-                        && self.turn.is_none()
+                        && self.activity.is_busy()
+                        && self.turn().is_none()
                     {
-                        self.turn = turn;
+                        self.history_turn = turn;
                     }
                     if initial_notification_binding
                         == Some((self.lifecycle_revision, self.notification_revision))
                         && self.turn_boundary.current().is_none()
-                        && self.busy
-                        && let Some(id) = self.turn.clone()
+                        && self.activity.is_busy()
+                        && let Some(id) = self.history_turn.take()
                     {
-                        self.bind_model_turn(&id);
-                        self.turn_boundary.adopt(id);
+                        self.adopt_turn(id);
                     }
                     self.finish_history(&mut step)?;
                 }
@@ -3907,7 +4078,7 @@ impl Codex {
                         if model.is_some() {
                             self.effective_model = model;
                             self.effective_reasoning = reasoning;
-                            if !self.busy {
+                            if !self.activity.is_busy() {
                                 self.model_turn = None;
                                 self.running_model = self.effective_model.clone();
                                 self.running_reasoning = self.effective_reasoning.clone();
@@ -3926,30 +4097,32 @@ impl Codex {
                     reasoning,
                     tier,
                     mut early,
-                    ..
+                    terminal_ids_overflowed,
                 } => {
                     self.materialized = true;
                     let id = string(&result["turn"], "id")?;
                     let owns_current = notification_revision == self.notification_revision
                         || self.turn_boundary.current() == Some(id);
                     let early_completion = early.remove(id);
-                    // The answer names the very turn a stop given while it
-                    // was unanswered was for, whichever lifecycle it now
-                    // belongs to. One that already finished needs none.
+                    // Only this answer binds the held Stop to our submitted
+                    // request. A shared connection can announce another
+                    // client's start before the answer names our turn. The
+                    // ACK reports InProgress even if completion arrived first.
                     if self.held_stop == HeldStop::Waiting {
-                        if early_completion
-                            .as_ref()
-                            .is_some_and(|early| early.completed.is_some())
+                        if terminal_ids_overflowed
+                            || early_completion
+                                .as_ref()
+                                .is_some_and(|early| early.terminal_observed)
                         {
                             self.held_stop = HeldStop::Dropped;
                         } else {
-                            self.held_stop = HeldStop::Sent;
                             self.call(
                                 &mut step,
                                 "turn/interrupt",
                                 json!({"threadId":self.thread,"turnId":id}),
                                 Pending::Other,
                             )?;
+                            self.held_stop = HeldStop::Sent;
                         }
                     }
                     // An active-status update may announce newer work before
@@ -3960,7 +4133,7 @@ impl Codex {
                             || self.turn_boundary.current() == Some(id)
                             // Scalar idle can follow this early completion.
                             // It announces no newer work to protect from replay.
-                            || (!self.busy
+                            || (!self.activity.is_busy()
                                 && !early_completion.as_ref().is_some_and(|entry| entry.superseded)));
                     let early_completion = early_completion.filter(|_| owns_lifecycle);
                     // A completion can beat its ACK too. Confirming that
@@ -3984,9 +4157,7 @@ impl Codex {
                         self.latest_turn = Some(id.into());
                         self.latest_turn_evidence = self.next_id;
                     }
-                    if revision == self.lifecycle_revision {
-                        self.turn = Some(id.into());
-                        self.busy = true;
+                    if owns_lifecycle && (announced_start || revision == self.lifecycle_revision) {
                         self.subagent_status = Some(ToolStatus::Running);
                         step.events.push(Event::Waiting(false));
                         step.events.push(Event::Status {
@@ -3999,9 +4170,11 @@ impl Codex {
                     {
                         let turn = string(&result["turn"], "id")?.to_owned();
                         execution.turn = Some(turn.clone());
-                        let completed = execution.early.remove(&turn);
+                        let completed = execution
+                            .early
+                            .remove(&turn)
+                            .map(|completed| completed.turn);
                         execution.early.clear();
-                        execution.early_bytes = 0;
                         completed
                     } else {
                         None
@@ -4019,7 +4192,6 @@ impl Codex {
                         if let Some(completed) = early.completed {
                             // Preserve the original final frame's context, rather
                             // than sampling whatever the actor currently shows.
-                            self.turn = Some(id.to_owned());
                             let mut replay = json!({
                                 "method":"turn/completed",
                                 "params":{"threadId":self.thread},
@@ -4039,9 +4211,7 @@ impl Codex {
                         // execution too. Otherwise retain its outcome without
                         // changing a newer conversation lifecycle.
                         self.finish_execution(&completed, &mut step, true)?;
-                        if !self.busy || self.turn.as_deref() == Some(id) {
-                            self.busy = false;
-                            self.turn = None;
+                        if !self.activity.is_busy() {
                             step.events.push(Event::Status {
                                 busy: false,
                                 detail: turn_detail(&completed["status"]),
@@ -4190,6 +4360,11 @@ impl Codex {
                     self.resume_waiting_children(&id, &mut step)?;
                     let exact = result["thread"]["id"].as_str() == Some(id.as_str());
                     if exact {
+                        self.remember_child_parent(
+                            &id,
+                            parent_thread(&result["thread"]),
+                            &mut step,
+                        );
                         self.read_child_name(&id, &result["thread"], &mut step);
                     }
                     // Overflow abandons only hydration, retaining live content.
@@ -4206,25 +4381,24 @@ impl Codex {
                             .filter(|model| !model.is_empty())
                             .map(str::to_owned)
                             .or_else(|| child.selected.clone());
-                        child.thread_state(&result["thread"], true, &mut content)?;
+                        child.thread_state(&result["thread"], true, true, &mut content)?;
                         child.ready = true;
                         child.materialized = true;
                         if result["initialTurnsPage"].is_object() {
                             let turn =
                                 child.page(&result["initialTurnsPage"], &mut content, false)?;
-                            if child.busy && child.turn.is_none() {
-                                child.turn = turn;
+                            if child.activity.is_busy() && child.turn().is_none() {
+                                child.history_turn = turn;
                             }
                             // This is the child's coherent initial attachment;
                             // buffered live frames have not been replayed yet.
                             // Later history pages remain presentation only.
                             if child.notification_revision == 0
                                 && child.turn_boundary.current().is_none()
-                                && child.busy
-                                && let Some(id) = child.turn.clone()
+                                && child.activity.is_busy()
+                                && let Some(id) = child.history_turn.take()
                             {
-                                child.bind_model_turn(&id);
-                                child.turn_boundary.adopt(id);
+                                child.adopt_turn(id);
                             }
                         } else {
                             for turn in result["thread"]["turns"].as_array().into_iter().flatten() {
@@ -4297,21 +4471,30 @@ impl Codex {
                 Pending::SideSource { source_order, .. } => {
                     self.observe_latest_turn_page(result, source_order)
                 }
-                Pending::ReadThread { name_revision } => {
+                Pending::ReadThread {
+                    name_revision,
+                    activity_revision,
+                } => {
                     if result["thread"].is_object() {
                         self.thread_state(
                             &result["thread"],
                             name_revision == self.name_revision,
+                            activity_revision
+                                == (self.lifecycle_revision, self.notification_revision),
                             &mut step,
                         )?;
                     }
                 }
                 Pending::Other => {
                     if result["thread"].is_object() {
-                        self.thread_state(&result["thread"], true, &mut step)?;
+                        // This reply was not a fenced read of thread activity.
+                        self.thread_state(&result["thread"], true, false, &mut step)?;
                     }
                 }
                 Pending::CourierSteer { .. } => self.courier_steer = Some(Ok(())),
+            }
+            if releases_reservation {
+                self.publish_released_start(&mut step);
             }
             return Ok(step);
         }
@@ -4334,10 +4517,11 @@ impl Codex {
                 return Ok(step);
             }
         }
-        if thread.is_some() && thread != self.thread.as_deref() {
-            if let Some(id) = thread
-                && self.children.contains_key(id)
-            {
+        if let Some(id) = thread.filter(|id| Some(*id) != self.thread.as_deref()) {
+            if matches!(method, "thread/closed" | "thread/deleted") {
+                self.clear_child_requests(id, method == "thread/deleted", &mut step);
+            }
+            if self.children.contains_key(id) {
                 if method == "serverRequest/resolved" {
                     let request_id = rpc_id(&params["requestId"])?;
                     if self.requests.get(&request_id).is_some_and(|request| {
@@ -4348,33 +4532,25 @@ impl Codex {
                     }
                     return Ok(step);
                 }
-                if method == "thread/closed" {
-                    let requests = self
-                        .requests
-                        .iter()
-                        .filter(|(_, request)| {
-                            request.frame["params"]["threadId"].as_str() == Some(id)
-                        })
-                        .map(|(id, _)| id.clone())
-                        .collect::<Vec<_>>();
-                    for request in requests {
-                        self.requests.remove(&request);
-                        step.events.push(Event::RequestResolved { id: request });
-                    }
-                }
                 if params["item"]["type"] == "collabAgentToolCall" {
-                    for receiver in params["item"]["receiverThreadIds"]
+                    let item = &params["item"];
+                    for receiver in item["receiverThreadIds"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
                         .take(32)
                     {
-                        self.discover_child(
-                            receiver,
-                            &params["item"]["agentsStates"][receiver],
-                            &mut step,
-                        )?;
+                        let metadata = &item["agentsStates"][receiver];
+                        if matches!(item["tool"].as_str(), Some("spawnAgent" | "spawn_agent"))
+                            && parent_thread(metadata).is_none()
+                        {
+                            let mut metadata = metadata.as_object().cloned().unwrap_or_default();
+                            metadata.insert("parentThreadId".into(), json!(id));
+                            self.discover_child(receiver, &Value::Object(metadata), &mut step)?;
+                        } else {
+                            self.discover_child(receiver, metadata, &mut step)?;
+                        }
                     }
                 }
                 if params["item"]["type"] == "subAgentActivity"
@@ -4407,11 +4583,9 @@ impl Codex {
         }
         let notification_frame_turn = params["turnId"]
             .as_str()
-            .or_else(|| params["turn"]["id"].as_str())
-            .map(str::to_owned);
+            .or_else(|| params["turn"]["id"].as_str());
         if method != "turn/started"
             && notification_frame_turn
-                .as_deref()
                 .is_some_and(|turn| self.turn_boundary.current() != Some(turn))
         {
             step.suppress_current_notification = true;
@@ -4419,23 +4593,20 @@ impl Codex {
         match method {
             "thread/started" => {
                 if self.ready {
-                    self.thread_state(&params["thread"], self.name_revision == 0, &mut step)?;
+                    self.thread_state(&params["thread"], self.name_revision == 0, true, &mut step)?;
                 }
             }
-            "thread/status/changed" => {
-                self.observe_thread_status(&params["status"]);
-                step.events
-                    .push(Event::Waiting(waiting_on_user(&params["status"])));
-                if !self.busy {
-                    self.turn = None;
+            "thread/status/changed" if thread.is_some() => {
+                if self.observe_thread_status(&params["status"], &mut step) {
+                    step.events.push(Event::Waiting(self.subagent_waiting));
+                    step.events.push(Event::Status {
+                        busy: self.activity.is_busy(),
+                        detail: self.subagent_detail.clone(),
+                    });
                 }
-                step.events.push(Event::Status {
-                    busy: self.busy,
-                    detail: status_detail(&params["status"]),
-                });
             }
             "thread/prediction/updated" => {
-                if !self.busy
+                if !self.activity.is_busy()
                     && params["sourceTurnId"].as_str() == self.suggestion_turn.as_deref()
                     && self.suggestion_turn.is_some()
                 {
@@ -4489,7 +4660,7 @@ impl Codex {
                 if settings.get("effort").is_some() {
                     self.effective_reasoning = settings["effort"].as_str().map(str::to_owned);
                 }
-                if !self.busy {
+                if !self.activity.is_busy() {
                     self.model_turn = None;
                     self.running_model = self.effective_model.clone();
                     self.running_reasoning = self.effective_reasoning.clone();
@@ -4517,6 +4688,10 @@ impl Codex {
                 self.model_events(&mut step);
             }
             "turn/started" | "turn/completed" => {
+                let Some(thread_id) = thread else {
+                    step.suppress_current_notification = true;
+                    return Ok(step);
+                };
                 let turn = &params["turn"];
                 let turn_id = string(turn, "id")?;
                 if method == "turn/started" {
@@ -4524,7 +4699,8 @@ impl Codex {
                     if (self.recent_model_turns.iter().any(|id| id == turn_id) && !same_model_turn)
                         || (same_model_turn
                             && (self.model_turn_settled
-                                || (!self.busy && self.turn_boundary.current() != Some(turn_id))))
+                                || (!self.activity.is_busy()
+                                    && self.turn_boundary.current() != Some(turn_id))))
                     {
                         step.suppress_current_notification = true;
                         return Ok(step);
@@ -4556,29 +4732,56 @@ impl Codex {
                 // or exact accepted request reply has established ownership.
                 let current =
                     method == "turn/started" || self.turn_boundary.current() == Some(turn_id);
-                if !current {
-                    step.suppress_current_notification = true;
-                    if let Some(Pending::Turn { early, .. }) =
-                        self.pending.values_mut().find(|pending| matches!(pending,
-                            Pending::Turn { notification_revision, .. } if *notification_revision == self.notification_revision))
-                    {
-                        let limit_error = "Codex notification completion exceeded pending request correlation capacity";
-                        if early.len() >= MAX_EARLY_TURNS && !early.contains_key(turn_id) {
+                if method == "turn/completed"
+                    && let Some(Pending::Turn {
+                        notification_revision,
+                        early,
+                        terminal_ids_overflowed,
+                        ..
+                    }) = self
+                        .pending
+                        .values_mut()
+                        .find(|pending| matches!(pending, Pending::Turn { .. }))
+                {
+                    let replay = !current && *notification_revision == self.notification_revision;
+                    let limit_error = "Codex notification completion exceeded pending request correlation capacity";
+                    if !early.contains_key(turn_id) && early.len() >= MAX_EARLY_TURNS {
+                        if replay {
                             return Err(limit_error.into());
                         }
-                        let retained_bytes: usize = early
-                            .iter()
-                            .filter(|(id, _)| id.as_str() != turn_id)
-                            .filter_map(|(_, entry)| entry.completed.as_ref())
-                            .map(|completed| completed.encoded_bytes)
-                            .sum();
-                        let available = crate::agent_execution::MAX_RESULT_BYTES - retained_bytes;
-                        let encoded_bytes = encoded_len(turn, available).map_err(|_| limit_error.to_owned())?;
-                        early.entry(turn_id.to_owned()).or_default().completed = Some(EarlyCompletion {
-                            turn: turn.clone(),
-                            encoded_bytes,
-                        });
+                        // A Stop can arrive later. Keep the loss of evidence
+                        // with this request until its exact reply.
+                        *terminal_ids_overflowed = true;
+                    } else {
+                        // Charge the ID only once its payload fits. A rejected
+                        // candidate must leave room for subsequent receipts.
+                        let completion = if replay {
+                            let retained_bytes: usize = early
+                                .iter()
+                                .filter(|(id, _)| id.as_str() != turn_id)
+                                .filter_map(|(_, entry)| entry.completed.as_ref())
+                                .map(|completed| completed.encoded_bytes)
+                                .sum();
+                            let available =
+                                crate::agent_execution::MAX_RESULT_BYTES - retained_bytes;
+                            let encoded_bytes =
+                                encoded_len(turn, available).map_err(|_| limit_error.to_owned())?;
+                            Some(EarlyCompletion {
+                                turn: turn.clone(),
+                                encoded_bytes,
+                            })
+                        } else {
+                            None
+                        };
+                        let entry = early.entry(turn_id.to_owned()).or_default();
+                        entry.terminal_observed = true;
+                        if let Some(completion) = completion {
+                            entry.completed = Some(completion);
+                        }
                     }
+                }
+                if !current {
+                    step.suppress_current_notification = true;
                 }
                 if method == "turn/started" {
                     // The observed start now proves the early stream's exact
@@ -4598,7 +4801,7 @@ impl Codex {
                         .push(Event::PromptCache(chat::prompt_cache::Evidence::Request));
                 }
                 self.materialized = true;
-                if method == "turn/completed" && thread.is_some() {
+                if method == "turn/completed" {
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
                 if method == "turn/completed" && current {
@@ -4610,14 +4813,11 @@ impl Codex {
                         _ => None,
                     };
                     if let Some(outcome) = outcome {
-                        step.events.push(Event::TurnFinished {
-                            key: Some(format!(
-                                "codex:{}:{}",
-                                string(params, "threadId")?,
-                                string(turn, "id")?
-                            )),
+                        TurnBoundary::Finished {
+                            key: Some(format!("codex:{thread_id}:{turn_id}")),
                             outcome,
-                        });
+                        }
+                        .publish(&mut step.events);
                     }
                 }
                 if method == "turn/started" {
@@ -4655,19 +4855,20 @@ impl Codex {
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
-                        step.events.push(Event::TurnSettled);
+                        TurnBoundary::Settled.publish(&mut step.events);
                     }
                     self.lifecycle_revision = self.lifecycle_revision.saturating_add(1);
-                    self.busy = method == "turn/started";
+                    if method == "turn/completed" {
+                        self.activity.end_turn();
+                    }
                     self.subagent_waiting = false;
                     self.subagent_detail = turn_detail(&turn["status"]);
-                    self.subagent_status = if self.busy {
+                    self.subagent_status = if method == "turn/started" {
                         Some(ToolStatus::Running)
                     } else {
                         agent_status(&turn["status"])
                     };
                     step.events.push(Event::Waiting(false));
-                    self.turn = self.busy.then(|| turn_id.to_owned());
                     self.model_events(&mut step);
                 }
                 for value in array(turn, "items")? {
@@ -4704,21 +4905,18 @@ impl Codex {
                 // Non-blocking questions can outlive their originating turn.
                 // Only serverRequest/resolved or thread closure invalidates them.
                 if current {
-                    if !self.busy {
+                    if method == "turn/completed" {
                         // A call the turn ended without finishing, as a stop
                         // leaves one, ran no further than the turn did.
-                        for mut item in std::mem::take(&mut self.active_items).into_values() {
-                            if let Some(status @ ToolStatus::Running) = item.content.status_mut() {
-                                *status = ToolStatus::Stopped;
-                                step.events.push(Event::Item(item));
-                            }
-                        }
-                        self.output_streams.clear();
-                        self.output_windows.clear();
+                        self.stop_active_items(&mut step);
                     }
                     step.events.push(Event::Status {
-                        busy: self.busy,
-                        detail: turn_detail(&turn["status"]),
+                        busy: self.activity.is_busy(),
+                        detail: if method == "turn/completed" && self.activity.is_busy() {
+                            "Waiting for Codex to acknowledge the prompt".into()
+                        } else {
+                            self.subagent_detail.clone()
+                        },
                     });
                 }
                 if turn["error"].is_object() {
@@ -5007,13 +5205,18 @@ impl Codex {
                 // managed outcomes may still settle independently at their ACK.
                 self.notification_revision = self.notification_revision.wrapping_add(1);
                 self.turn_boundary.retire();
+                self.history_turn = None;
+                if self.held_stop == HeldStop::Waiting {
+                    self.held_stop = HeldStop::Dropped;
+                }
                 self.ready = false;
                 self.attached = false;
                 self.subagent_waiting = false;
                 self.subagent_detail = "Agent disconnected".into();
                 step.events.push(Event::Ready(false));
-                let interrupted = self.busy;
-                self.busy = false;
+                let interrupted = self.activity.is_busy();
+                self.activity.end_turn();
+                self.activity.set_reserved(false);
                 self.compaction_starting = false;
                 if thread.is_some()
                     && self
@@ -5140,10 +5343,13 @@ impl Codex {
                 && let Some(Pending::Turn { early, .. }) = self.pending.values_mut().find(|pending|
                     matches!(pending, Pending::Turn { notification_revision, .. } if *notification_revision == self.notification_revision))
                 {
-                    if !early.contains_key(&turn) && early.len() >= MAX_EARLY_TURNS {
-                        return Err("Codex notification context exceeded pending request correlation capacity".into());
+                    if !early.contains_key(turn) {
+                        if early.len() >= MAX_EARLY_TURNS {
+                            return Err("Codex notification context exceeded pending request correlation capacity".into());
+                        }
+                        early.insert(turn.to_owned(), EarlyNotification::default());
                     }
-                    let context = early.entry(turn).or_default();
+                    let context = early.get_mut(turn).expect("notification context was inserted");
                     for event in &step.events { context.preview.observe(event); }
                 }
         Ok(step)
@@ -5188,16 +5394,20 @@ fn provider_error_notice(text: String) -> Event {
 }
 
 impl Codex {
-    fn observe_thread_status(&mut self, status: &Value) {
+    fn observe_thread_status(&mut self, status: &Value, step: &mut Step) -> bool {
+        let kind = status["type"].as_str();
         if self.subagent_detail == chat::UNLOADED_CHILD_RUNNING
-            && !matches!(
-                status["type"].as_str(),
-                Some("active" | "idle" | "notLoaded" | "systemError")
-            )
+            && !matches!(kind, Some("active" | "idle" | "notLoaded" | "systemError"))
         {
-            return;
+            return false;
         }
-        if matches!(status["type"].as_str(), Some("active" | "systemError")) {
+        // Scalar status has no turn identity. An idle sample cannot release
+        // admission or clear a wait while exact parent evidence is outstanding.
+        if !self.is_child && self.turn_boundary.current().is_some() && kind == Some("idle") {
+            return false;
+        }
+        let lost_parent = !self.is_child && matches!(kind, Some("notLoaded" | "systemError"));
+        if lost_parent || kind == Some("active") {
             for pending in self.pending.values_mut() {
                 if let Pending::Turn { early, .. } = pending {
                     for entry in early.values_mut().filter(|entry| entry.completed.is_some()) {
@@ -5207,12 +5417,39 @@ impl Codex {
             }
         }
         self.lifecycle_revision = self.lifecycle_revision.saturating_add(1);
-        self.busy = status["type"] == "active";
+        let active = kind == Some("active");
+        if lost_parent {
+            self.notification_revision = self.notification_revision.wrapping_add(1);
+            if let Some(turn) = self.turn_boundary.current() {
+                if self.model_turn.as_deref() == Some(turn) {
+                    self.model_turn_settled = true;
+                }
+                self.turn_diffs.remove(turn);
+                self.turn_boundary.retire();
+                TurnBoundary::Settled.publish(&mut step.events);
+                self.stop_active_items(step);
+            }
+            // Thread loss ends activity. An unanswered local start and an
+            // exact managed outcome retain their own receipt lifetimes.
+            self.activity.end_turn();
+            self.suggestion_turn = None;
+            self.prediction_turn = None;
+        } else {
+            self.observe_scalar_busy(active);
+        }
+        if !active {
+            self.history_turn = None;
+        }
         self.subagent_waiting = waiting_on_user(status);
         self.subagent_detail = status_detail(status);
-        match status["type"].as_str() {
+        match kind {
             Some("active") => self.subagent_status = Some(ToolStatus::Running),
             Some("systemError") => self.subagent_status = Some(ToolStatus::Failed),
+            Some("notLoaded")
+                if lost_parent && self.subagent_status == Some(ToolStatus::Running) =>
+            {
+                self.subagent_status = Some(ToolStatus::Stopped);
+            }
             Some("idle" | "notLoaded")
                 if self
                     .subagent_status
@@ -5222,11 +5459,13 @@ impl Codex {
             }
             _ => {}
         }
+        active || lost_parent || !self.activity.is_busy()
     }
     fn thread_state(
         &mut self,
         thread: &Value,
         read_name: bool,
+        read_activity: bool,
         step: &mut Step,
     ) -> Result<(), String> {
         let id = string(thread, "id")?;
@@ -5239,17 +5478,20 @@ impl Codex {
         {
             self.selected = Some(model.to_owned());
         }
-        self.observe_thread_status(&thread["status"]);
-        step.events
-            .push(Event::Waiting(waiting_on_user(&thread["status"])));
+        let observe_activity = read_activity && self.observe_thread_status(&thread["status"], step);
+        if observe_activity {
+            step.events.push(Event::Waiting(self.subagent_waiting));
+        }
         step.events.push(Event::Session {
             id: id.into(),
             title: read_name.then(|| thread_name(&thread["name"])).flatten(),
         });
-        step.events.push(Event::Status {
-            busy: self.busy,
-            detail: status_detail(&thread["status"]),
-        });
+        if observe_activity {
+            step.events.push(Event::Status {
+                busy: self.activity.is_busy(),
+                detail: self.subagent_detail.clone(),
+            });
+        }
         step.events.push(Event::Capabilities(self.capabilities()));
         Ok(())
     }

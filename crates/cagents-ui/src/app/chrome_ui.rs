@@ -36,6 +36,8 @@ pub(super) struct State {
     pub(super) agent_title_sources: HashMap<CardId, crate::agent_execution::HostedSession>,
     pub(super) terminal_ordinals: HashMap<CardId, u32>,
     pub(super) terminal_next_ordinals: HashMap<PathBuf, u32>,
+    /// Structural revision for which terminal numbers are assigned and pruned.
+    pub(super) terminal_ordinals_revision: Option<u64>,
     /// Tab visibility follows pane focus even when a creation path already
     /// updated durable focus before applying its viewport changes.
     pub(super) tabs_focus: Option<CardId>,
@@ -547,6 +549,42 @@ mod tests {
         app.workspace = Cagents::rebuild_workspace(&app.durable);
         drop(app.sync_chrome());
         assert!(app.card_chrome[&added].title.ends_with("(4)"));
+    }
+
+    #[test]
+    fn new_terminal_after_scope_edit_uses_the_destination_counter() {
+        let mut app = tab_fixture(6, 1600.0);
+        let moved = app.durable.cards[2].id;
+        assert_eq!(app.chrome_ui.terminal_ordinals[&moved], 3);
+
+        let destination = PathBuf::from("/destination-worktree");
+        let resident = super::super::tests::terminal_card_state();
+        let resident_id = resident.id;
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.card_scopes.insert(resident_id, destination.clone());
+        durable.cards.push(resident);
+        drop(app.sync_chrome());
+        assert_eq!(app.chrome_ui.terminal_ordinals[&resident_id], 1);
+
+        let cards_revision = app.durable.cards.revision();
+        Arc::make_mut(&mut app.durable)
+            .card_scopes
+            .insert(moved, destination.clone());
+        drop(app.sync_scoped_chrome(&[moved]));
+        assert_eq!(app.durable.cards.revision(), cards_revision);
+
+        let added = super::super::tests::terminal_card_state();
+        let added_id = added.id;
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.card_scopes.insert(added_id, destination.clone());
+        durable.cards.insert(0, added);
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        drop(app.sync_scoped_chrome(&[added_id]));
+
+        assert_eq!(app.chrome_ui.terminal_ordinals[&resident_id], 1);
+        assert_eq!(app.chrome_ui.terminal_ordinals[&moved], 3);
+        assert_eq!(app.chrome_ui.terminal_ordinals[&added_id], 4);
+        assert_eq!(app.chrome_ui.terminal_next_ordinals[&destination], 4);
     }
 
     #[test]
@@ -1720,8 +1758,8 @@ mod tests {
         struct Clipboard(Vec<String>);
 
         impl iced::advanced::Clipboard for Clipboard {
-            fn read(&self, _: clipboard::Kind) -> Option<String> {
-                None
+            fn read_text(&self, _: clipboard::Kind, reply: Box<dyn FnOnce(Option<String>) + Send>) {
+                reply(None);
             }
 
             fn write(&mut self, kind: clipboard::Kind, contents: String) {

@@ -1,0 +1,81 @@
+{
+  "hello": {
+    "request": {
+      "type": "hello",
+      "api_min": 1,
+      "api_max": 1,
+      "client": { "name": "cagents-browser", "version": "0.1.0" }
+    },
+    "reply": { "type": "welcome", "api": 1, "server_version": "0.1.0" }
+  },
+  "list_commands": {
+    "request": { "type": "request", "id": 1, "op": "list_commands", "params": {} },
+    "reply": {
+      "type": "ok",
+      "id": 1,
+      "commands": [
+        {
+          "id": "8ebf3216-c335-4b6c-b884-9e8449befd66",
+          "revision": 1,
+          "name": "Review pull request",
+          "description": "Check the change for regressions and missing tests.",
+          "accepts": "pull_request"
+        },
+        {
+          "id": "08c029bc-fe65-4a73-a6c7-f94d07a96a0a",
+          "revision": 2,
+          "name": "Review with a focus",
+          "description": "Ask for a review of a specific area.",
+          "accepts": "pull_request",
+          "input": "What should the review focus on?"
+        },
+        {
+          "id": "f9ece3f6-9f1f-4c10-a432-7ad874b5afa6",
+          "revision": 1,
+          "name": "Triage issue",
+          "description": "Summarize the report and suggest the next step.",
+          "accepts": "issue"
+        },
+        {
+          "id": "43dd613e-45f8-4bd4-9cfe-a4a786a4cc08",
+          "revision": 1,
+          "name": "Summarize project",
+          "accepts": "nothing"
+        }
+      ]
+    }
+  },
+  "run_command": {
+    "request": {
+      "type": "request",
+      "id": 2,
+      "op": "run_command",
+      "params": {
+        "command_id": "08c029bc-fe65-4a73-a6c7-f94d07a96a0a",
+        "revision": 2,
+        "subject": { "host": "github.com", "owner": "cli", "repo": "cli", "kind": "pull_request", "number": 10020 },
+        "idempotency_key": "58ac15e8-b726-467c-82ca-9267feb30c07",
+        "input": "Check accessibility."
+      }
+    },
+    "reply": { "type": "ok", "id": 2, "session": "f986434a-554b-4283-9421-9a53533ee8ba" }
+  },
+  "errors": {
+    "unsupported_api": {
+      "type": "error", "error": { "code": "unsupported_api", "message": "Update cagents." }
+    },
+    "daemon_unavailable": {
+      "type": "error", "error": { "code": "daemon_unavailable", "message": "The cagents daemon is unavailable." }
+    },
+    "unknown_repository": {
+      "type": "error", "error": { "code": "unknown_repository", "message": "The repository has no matching project." }
+    },
+    "already_running": {
+      "type": "error", "error": {
+        "code": "already_running",
+        "message": "The command is already running.",
+        "open_url": "cagents://conversation/f986434a-554b-4283-9421-9a53533ee8ba"
+      }
+    }
+  }
+}

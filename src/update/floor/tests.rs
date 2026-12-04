@@ -477,7 +477,11 @@ impl FloorSource for FakeSource {
             ..Default::default()
         })
     }
-    fn retain_closed_queue(&mut self, chat: &crate::chat::Session) {
+    fn retain_closed_queue(
+        &mut self,
+        chat: &crate::chat::Session,
+        _: crate::upgrade::floor::Record,
+    ) {
         let Some(mut census) = self.queue_census.take() else {
             return;
         };

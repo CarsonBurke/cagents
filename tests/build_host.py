@@ -507,8 +507,7 @@ class TheBuildsEnvironment(BuildHostFixture):
         result = self.run_host("count", env=env)
         memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         # /proc/meminfo's total is a little below the physical pages'.
-        # Two extra shares follow the host's own.
-        self.assertIn(int(result.stdout), range(4, max(2, memory * 3 // 4 // 2**32) + 3))
+        self.assertIn(int(result.stdout), range(4, max(2, memory * 3 // 4 // 2**32) + build_host.EXTRA_SHARES + 1))
 
 
 class ExtraShares(BuildHostFixture):
@@ -570,16 +569,40 @@ class ExtraShares(BuildHostFixture):
         self.assertIn("an extra share is free, but not the memory for it", stderr)
         self.assertIn("admitted on 1 extra build memory share, as memory allows", stderr)
 
-    def test_extra_shares_others_hold_count_against_memory_available(self):
-        # Another build took an extra share and may not have used its memory yet.
+    def test_extra_share_admission_counts_only_the_incoming_estimate(self):
+        # MemAvailable already reflects memory in use by the other build.
         self.hold(self.share(2))
         self.memory(available=(4 + 8) * self.GiB)
         build = self.held_build("second", 1)
-        self.assert_waits("second", "memory counted once for two builds")
-        self.memory(available=(2 * 4 + 8) * self.GiB)
-        self.wait_for(lambda: self.started("second"), "the build once memory held both")
+        self.wait_for(lambda: self.started("second"), "the build once its estimate fits")
         self.assertTrue(self.is_locked(self.share(3)))
         self.assertEqual(self.finish(build, "second")[0], 0)
+
+    def test_legacy_share_range_and_new_extras_share_the_same_locks(self):
+        for index in range(self.slots, self.slots + 2):
+            self.hold(self.share(index))
+        queue = self.hold(f"{self.lock}.queue")
+        env = self.env | {"CAGENTS_BUILD_EXTRA_SHARES": "6"}
+        build = self.start("build", "--", str(self.cargo), "new",
+                           env=env | {"FIXTURE_HOLD": "new"})
+        self.assert_waiting_for_share(build)
+        self.assertFalse(self.is_locked(self.share(4)))
+        queue.close()
+        self.wait_for(lambda: self.started("new"), "new build to use a share above the old cap")
+        self.assertTrue(self.is_locked(self.share(4)))
+        self.assertEqual(self.finish(build, "new")[0], 0)
+
+    def test_peak_uses_recent_successful_scope_observations_with_margin(self):
+        with unittest.mock.patch.dict(os.environ, {
+                "CAGENTS_BUILD_SCOPE": "1", "CAGENTS_BUILD_JOBSERVER": str(self.root / "jobserver"),
+        }):
+            self.assertIsNone(build_host.estimated_peak("test-2", 2))
+            for size in (3, 4, 3, 4, 3, 4):
+                build_host.peak_history("test-2", size * self.GiB)
+            self.assertEqual(build_host.estimated_peak("test-2", 2), 5 * self.GiB)
+            self.assertIsNone(build_host.estimated_peak("check-1", 1))
+            with unittest.mock.patch.object(build_host.time, "time", return_value=time.time() + 86401):
+                self.assertIsNone(build_host.estimated_peak("test-2", 2))
 
     def test_a_build_waits_under_memory_pressure_and_starts_once_it_eases(self):
         self.memory(pressure=5.0)
@@ -679,8 +702,8 @@ class ExtraShares(BuildHostFixture):
                 self.write(stat, "file 1\n")
                 self.assertFalse(build_host.memory_allows(8 * self.GiB, str(stat)))
 
-    def test_the_host_has_two_extra_shares_unless_its_share_count_is_configured(self):
-        for env, extra in (({}, 2), ({"CAGENTS_BUILD_SLOTS": "1"}, 0),
+    def test_the_host_has_six_extra_shares_unless_its_share_count_is_configured(self):
+        for env, extra in (({}, 6), ({"CAGENTS_BUILD_SLOTS": "1"}, 0),
                            ({"CAGENTS_BUILD_SLOTS": "1", "CAGENTS_BUILD_EXTRA_SHARES": "3"}, 3)):
             with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env, clear=True):
                 self.assertEqual(build_host.extra_share_count(), extra)
@@ -693,6 +716,32 @@ class ExtraShares(BuildHostFixture):
         result = self.run_host("build", "--", "true", env=self.env | {"CAGENTS_BUILD_EXTRA_SHARES": "x"})
         self.assertEqual(result.returncode, 2)
         self.assertIn("CAGENTS_BUILD_EXTRA_SHARES must be a whole number", result.stderr)
+
+
+class YieldingBuild(BuildHostFixture):
+    def test_background_build_does_not_queue_for_a_share(self):
+        for index in range(self.slots):
+            self.hold(self.share(index))
+        result = self.run_host("cargo", "--", str(self.cargo), "check",
+                               env=self.env | {"CAGENTS_BUILD_YIELD": "1"})
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertIn("deferring background build", result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.is_locked(f"{self.lock}.queue"))
+
+    def test_background_build_gives_up_its_shares_for_a_waiter(self):
+        background = self.start("build", "--shares", str(self.slots), "--",
+                                str(self.cargo), "background", env=self.env | {
+                                    "CAGENTS_BUILD_YIELD": "1", "FIXTURE_HOLD": "background",
+                                })
+        self.wait_for(lambda: self.started("background"), "the background command")
+        foreground = self.held_build("foreground", 1)
+        self.assert_waiting_for_share(foreground)
+        status, _, errors = self.finish(background)
+        self.assertEqual(status, 124, errors)
+        self.assertIn("yielding build memory shares", errors)
+        self.wait_for(lambda: self.started("foreground"), "the foreground command")
+        self.assertEqual(self.finish(foreground, "foreground")[0], 0)
 
 
 class CargoPhases(BuildHostFixture):
@@ -1179,6 +1228,12 @@ class IdleBuilds(unittest.TestCase):
         self.assertEqual(self.scope_slice(False), f"--slice={build_host.BUILD_SLICE}")
         # Idle only among its siblings, which must be app.slice and background.slice.
         self.assertNotIn("-", build_host.IDLE_SLICE)
+
+    def test_a_queued_background_scope_gets_a_positive_cpu_weight(self):
+        with unittest.mock.patch.dict(os.environ, {build_host.IDLE_SETTING: "queued"}):
+            self.assertTrue(build_host.idle())
+            self.assertEqual(self.scope_slice(True), f"--slice={build_host.QUEUED_SLICE}")
+        self.assertIn("CPUWeight=5", build_host.BACKGROUND_SLICE_SETTINGS[build_host.QUEUED_SLICE])
 
     def test_the_idle_slice_is_made_idle_and_capped_where_it_differs(self):
         calls = []

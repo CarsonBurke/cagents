@@ -10,9 +10,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-// Each case owns the process-global daemon wake pipe in an exact child;
-// unrelated tests cannot supply the wake this regression is waiting for.
-fn isolated_completion_wake_case(marker: &str) -> bool {
+// Each case has its own daemon wake pipe, child reaper, and fixture home.
+fn isolated_chat_case(marker: &str) -> bool {
     const AUTH_PRESENT: &str = "CAGENTS_COMPLETION_WAKE_AUTH_PRESENT";
     if std::env::var_os(marker).is_some() {
         assert_eq!(
@@ -40,7 +39,7 @@ fn isolated_completion_wake_case(marker: &str) -> bool {
     let output = fixture_test::run_logged(&command, root, "stdout.log", "stderr.log");
     if !output.passed() {
         eprintln!(
-            "saved completion-wake child logs: {}",
+            "saved chat fixture child logs: {}",
             directory.keep().display()
         );
     }
@@ -153,6 +152,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
             chat,
             Command::Compact,
             Some(uuid::Uuid::new_v4()),
+            None,
         )
     };
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
@@ -184,29 +184,21 @@ fn close_archives_an_acp_queue_published_during_teardown_and_retries_storage_fai
     use crate::{chat::PromptMode, terminal_ipc::ProtocolErrorCode};
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    if isolated_completion_wake_case("CAGENTS_CLOSE_LATE_ACP_QUEUE_CASE") {
+    if isolated_chat_case("CAGENTS_CLOSE_LATE_ACP_QUEUE_CASE") {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join(".cagents-fixture-root"), "").unwrap();
+    fs::create_dir(directory.path().join("lib")).unwrap();
+    fs::write(
+        directory.path().join("lib/fixture-home.sh"),
+        include_str!("../../../../../tests/fixtures/lib/fixture-home.sh"),
+    )
+    .unwrap();
     let provider = directory.path().join("agy");
     fs::write(
         &provider,
-        r#"#!/bin/sh
-while IFS= read -r frame; do
-    case "$frame" in
-        *'"method":"initialize"'*)
-            printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}' ;;
-        *'"method":"session/new"'*)
-            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ended-acp-conversation"}}' ;;
-        *'"method":"session/prompt"'*)
-            [ ! -f received-prompt ] || exit 10
-            : > received-prompt ;;
-        *'"method":"session/cancel"'*)
-            : > received-close
-            exit 0 ;;
-    esac
-done
-"#,
+        include_str!("../../../../../tests/fixtures/exited-acp-queue.sh"),
     )
     .unwrap();
     fs::set_permissions(&provider, PermissionsExt::from_mode(0o700)).unwrap();
@@ -218,7 +210,10 @@ done
             program: provider.to_string_lossy().into_owned(),
             arguments: Vec::new(),
             working_directory: directory.path().into(),
-            environment: BTreeMap::new(),
+            environment: BTreeMap::from([(
+                "HOME".into(),
+                directory.path().to_str().unwrap().into(),
+            )]),
             unset_environment: Default::default(),
         },
         draft_model: None,
@@ -265,6 +260,13 @@ done
     // Refuse publication of the archive on the first attempt. This is the
     // isolated child's own runtime directory, never the user's running daemon.
     let runtime = crate::daemon::RuntimePaths::discover().unwrap().directory;
+    {
+        let mut state = host.lock().unwrap();
+        state.exited_queue_archive = Arc::new(queue_transfer::Archive::new(
+            &runtime,
+            state.proof().boot_id.clone(),
+        ));
+    }
     let saved = runtime.with_extension("archive-test-saved");
     let had_runtime = runtime.exists();
     if had_runtime {
@@ -376,7 +378,7 @@ fn mobile_inventory_and_conversation_watches_see_provider_completion() {
 
 #[test]
 fn hidden_completion_wakes_parked_daemon_after_rearm_is_consumed_and_fences_old_owners() {
-    if isolated_completion_wake_case("CAGENTS_LOCAL_COMPLETION_WAKE_CASE") {
+    if isolated_chat_case("CAGENTS_LOCAL_COMPLETION_WAKE_CASE") {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -525,7 +527,7 @@ fn hidden_completion_wakes_parked_daemon_after_rearm_is_consumed_and_fences_old_
 
 #[test]
 fn retained_hidden_completion_forwards_final_metadata_and_wakes_parked_daemon() {
-    if isolated_completion_wake_case("CAGENTS_RETAINED_COMPLETION_WAKE_CASE") {
+    if isolated_chat_case("CAGENTS_RETAINED_COMPLETION_WAKE_CASE") {
         return;
     }
     use std::io::Write;
@@ -799,6 +801,279 @@ fn only_detaching_the_last_visible_chat_subscriber_wakes_the_actor() {
             .collect::<Vec<_>>(),
         [&5]
     );
+}
+
+fn retained_read_fixture() -> (SharedHost, TerminalId, chat::runtime::ScriptedHelper) {
+    let host = completion_wake_host();
+    let chat_id = TerminalId::new();
+    let source = Session {
+        id: chat_id,
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: LaunchRecipe::shell("/".into()).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: Some(host.lock().unwrap().proof().clone()),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+    };
+    let (handle, helper) = Handle::fixture_scripted(&source, Err("fixture has no account".into()));
+    {
+        let mut state = host.lock().unwrap();
+        state.register_client(1);
+        state.register_client(2);
+        state.chats.insert(
+            chat_id,
+            Record {
+                execution_instance: handle.actor_identity().unwrap().instance,
+                console_recipe: None,
+                paired_terminal: None,
+                session: source,
+                handle,
+                source_process: None,
+                subscribers: BTreeMap::from([(1, true), (2, true)]),
+                observations: BTreeMap::new(),
+                completion_observed: false,
+                returning_terminal: false,
+            },
+        );
+    }
+    (host, chat_id, helper)
+}
+
+fn assert_shutdown_preflight_admitted(host: &SharedHost) {
+    use crate::terminal_ipc::{SHUTDOWN_VERSION, ShutdownOperation};
+
+    let (preflight, _, _) = super::super::client::process_request(
+        host,
+        2,
+        ClientRequest::ShutdownV1 {
+            version: SHUTDOWN_VERSION,
+            operation: ShutdownOperation::Preflight,
+        },
+    )
+    .expect("shutdown preflight should be admitted before the retained helper replies");
+    assert!(matches!(preflight, ServerResponse::ShutdownPreflight(_)));
+}
+
+#[test]
+fn chat_read_releases_admission_while_retained_presentation_waits() {
+    use crate::host::client::process_request;
+
+    // Shutdown preflight also checks the process-global child reaper.
+    if isolated_chat_case("CAGENTS_CHAT_READ_PREFLIGHT_CASE") {
+        return;
+    }
+    let (host, chat_id, helper) = retained_read_fixture();
+
+    for hide_during_read in [false, true] {
+        let pending = helper.hold_next_presentation();
+        thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                process_request(
+                    &host,
+                    1,
+                    ClientRequest::ChatRead {
+                        chat_id,
+                        after_generation: None,
+                    },
+                )
+            });
+            let reply = pending
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .expect("the retained helper should receive the transcript request");
+            assert_shutdown_preflight_admitted(&host);
+            assert!(!read.is_finished());
+            if hide_during_read {
+                process_request(
+                    &host,
+                    1,
+                    ClientRequest::ChatVisibility {
+                        chat_id,
+                        visible: false,
+                    },
+                )
+                .unwrap();
+            } else {
+                // The helper can serve another connection while the transcript
+                // is paused. The production transport gives each its own read.
+                let pending = helper.hold_next_json("file_query");
+                let files = scope.spawn(|| {
+                    process_request(
+                        &host,
+                        2,
+                        ClientRequest::ChatCommand {
+                            chat_id,
+                            command: Command::LoadFileChanges {
+                                request_id: 1,
+                                after: None,
+                            },
+                        },
+                    )
+                });
+                let summary = chat::FileChangesSummary {
+                    request_id: 1,
+                    ..Default::default()
+                };
+                pending
+                    .recv_timeout(crate::test_timing::EVENTUALLY)
+                    .expect("the helper should serve file queries while the transcript waits")
+                    .send(json!(chat::FileChangeReply::Files(summary.clone())))
+                    .unwrap();
+                assert!(matches!(
+                    files.join().unwrap().unwrap().0,
+                    ServerResponse::ChatFileChanges { chat_id: id, summary: reply }
+                        if id == chat_id && reply == summary
+                ));
+                assert!(!read.is_finished());
+            }
+            reply
+                .send(ServerResponse::ChatSnapshot {
+                    chat_id,
+                    snapshot: Some(chat::Snapshot {
+                        generation: 7,
+                        ..Default::default()
+                    }),
+                })
+                .unwrap();
+            let read = read.join().unwrap();
+            if hide_during_read {
+                let failure = read.expect_err("a hidden subscriber should receive no transcript");
+                assert_eq!(failure.code, ProtocolErrorCode::InvalidRequest);
+                assert!(failure.message.contains("attachment changed"));
+            } else {
+                assert!(matches!(
+                    read.unwrap().0,
+                    ServerResponse::ChatSnapshot {
+                        chat_id: id,
+                        snapshot: Some(snapshot),
+                    } if id == chat_id && snapshot.generation == 7
+                ));
+            }
+        });
+    }
+}
+
+#[test]
+fn retained_cache_reads_release_admission_and_require_the_visible_attachment() {
+    use crate::host::client::process_request;
+
+    if isolated_chat_case("CAGENTS_CHAT_CACHE_READ_PREFLIGHT_CASE") {
+        return;
+    }
+    let (host, chat_id, helper) = retained_read_fixture();
+    let summary = chat::FileChangesSummary {
+        request_id: 1,
+        ..Default::default()
+    };
+    let patches = chat::FileChangePage {
+        request_id: 2,
+        key: chat::FileChangeKey {
+            source: chat::FileChangeSource::Conversation,
+            path: "src/main.rs".into(),
+        },
+        revision: 3,
+        patches: Vec::new(),
+        next: None,
+        error: None,
+    };
+    let copy = chat::TextCopyPage {
+        source: chat::TextCopySource {
+            cache: uuid::Uuid::new_v4(),
+            scope: chat::TextCopyScope::Conversation,
+            token: 1,
+            revision: 1,
+            bytes: 4,
+        },
+        offset: 0,
+        text: "text".into(),
+        done: true,
+    };
+
+    let reads = [
+        (
+            Command::LoadFileChanges {
+                request_id: summary.request_id,
+                after: None,
+            },
+            "file_query",
+            json!(chat::FileChangeReply::Files(summary.clone())),
+            ServerResponse::ChatFileChanges { chat_id, summary },
+        ),
+        (
+            Command::LoadFileChangePatches {
+                request_id: patches.request_id,
+                key: patches.key.clone(),
+                cursor: None,
+                revision: patches.revision,
+            },
+            "file_query",
+            json!(chat::FileChangeReply::Patches(patches.clone())),
+            ServerResponse::ChatFileChangePatches {
+                chat_id,
+                page: patches,
+            },
+        ),
+        (
+            Command::ReadTextCopy {
+                source: copy.source.clone(),
+                offset: copy.offset,
+            },
+            "text_copy",
+            json!(copy),
+            ServerResponse::ChatTextCopy {
+                chat_id,
+                page: copy,
+            },
+        ),
+    ];
+    for (command, method, answer, expected) in reads {
+        for visible in [true, false] {
+            let pending = helper.hold_next_json(method);
+            thread::scope(|scope| {
+                let read = scope.spawn(|| {
+                    process_request(
+                        &host,
+                        1,
+                        ClientRequest::ChatCommand {
+                            chat_id,
+                            command: command.clone(),
+                        },
+                    )
+                });
+                let reply = pending
+                    .recv_timeout(crate::test_timing::EVENTUALLY)
+                    .expect("the retained helper should receive the cache request");
+                assert_shutdown_preflight_admitted(&host);
+                assert!(!read.is_finished());
+                if !visible {
+                    process_request(&host, 1, ClientRequest::ChatVisibility { chat_id, visible })
+                        .unwrap();
+                }
+                reply.send(answer.clone()).unwrap();
+                let response = read.join().unwrap();
+                if visible {
+                    assert_eq!(json!(response.unwrap().0), json!(expected));
+                } else {
+                    let failure =
+                        response.expect_err("a hidden subscriber should receive no cached data");
+                    assert_eq!(failure.code, ProtocolErrorCode::InvalidRequest);
+                    assert!(failure.message.contains("attachment changed"));
+                }
+            });
+        }
+        process_request(
+            &host,
+            1,
+            ClientRequest::ChatVisibility {
+                chat_id,
+                visible: true,
+            },
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -2113,7 +2388,7 @@ fn muse_return_during_close(converted: bool) {
     use crate::chat::client::ClientHandle;
     use std::os::unix::{fs::PermissionsExt, net::UnixStream};
 
-    if isolated_completion_wake_case("CAGENTS_MUSE_HANDOFF_FIXTURE") {
+    if isolated_chat_case("CAGENTS_MUSE_HANDOFF_FIXTURE") {
         return;
     }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
@@ -3324,11 +3599,6 @@ fn automatic_handoff(fail_publication: bool) {
         }
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
-                writes: Vec::new(),
                 events: vec![
                     Event::Ready(true),
                     Event::Session {
@@ -3336,6 +3606,7 @@ fn automatic_handoff(fail_publication: bool) {
                         title: None,
                     },
                 ],
+                ..Step::default()
             })
         }
     }
@@ -3416,10 +3687,6 @@ done
     process_recipe.program = "/bin/cat".into();
     let spec = ProcessSpec::from(&process_recipe);
     let mut initial = Step {
-        suppress_current_notification: false,
-        notification_preview: None,
-        compaction: None,
-        history_append: None,
         writes: vec![json!({"ready": true})],
         events: vec![
             Event::Ready(true),
@@ -3428,6 +3695,7 @@ done
                 title: None,
             },
         ],
+        ..Step::default()
     };
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
     let handle = Handle::start_owned(
@@ -3760,25 +4028,17 @@ fn account_recovery_requires_provider_confirmation_not_the_resume_hint() {
         }
         fn command(&mut self, _: Command) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
                 writes: vec![json!({"id":"saved-conversation"})],
-                events: Vec::new(),
+                ..Step::default()
             })
         }
         fn receive(&mut self, value: Value) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
-                writes: Vec::new(),
                 events: vec![Event::Session {
                     id: value["id"].as_str().unwrap().to_owned(),
                     title: None,
                 }],
+                ..Step::default()
             })
         }
     }
@@ -3854,11 +4114,6 @@ impl Adapter for ActiveFixture {
     }
     fn command(&mut self, command: Command) -> Result<Step, String> {
         Ok(Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
-            history_append: None,
-            writes: Vec::new(),
             events: if matches!(command, Command::Interrupt) {
                 vec![Event::Status {
                     busy: false,
@@ -3867,6 +4122,7 @@ impl Adapter for ActiveFixture {
             } else {
                 Vec::new()
             },
+            ..Step::default()
         })
     }
     fn receive(&mut self, _: Value) -> Result<Step, String> {
@@ -3962,15 +4218,11 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
     };
     let spec = ProcessSpec::from(&recipe);
     let mut initial = Step {
-        suppress_current_notification: false,
-        notification_preview: None,
-        compaction: None,
-        history_append: None,
-        writes: Vec::new(),
         events: vec![Event::Status {
             busy: true,
             detail: "working".into(),
         }],
+        ..Step::default()
     };
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
     let identity = "12345678-1234-4234-8234-123456789abc";
@@ -4158,23 +4410,15 @@ impl Adapter for Echo {
     }
     fn command(&mut self, _: Command) -> Result<Step, String> {
         Ok(Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
-            history_append: None,
             writes: vec![json!({"tick": true})],
-            events: Vec::new(),
+            ..Step::default()
         })
     }
     fn receive(&mut self, _: Value) -> Result<Step, String> {
         self.0 = !self.0;
         Ok(Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
-            history_append: None,
-            writes: Vec::new(),
             events: vec![Event::Waiting(self.0)],
+            ..Step::default()
         })
     }
 }
@@ -4246,21 +4490,12 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
         fn command(&mut self, command: Command) -> Result<Step, String> {
             assert_eq!(command, Command::Interrupt);
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
                 writes: vec![json!({"interrupt": true})],
-                events: Vec::new(),
+                ..Step::default()
             })
         }
         fn receive(&mut self, value: Value) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
-                writes: Vec::new(),
                 events: vec![if value.get("ready").is_some() {
                     Event::Session {
                         id: "12345678-1234-4234-8234-123456789abc".into(),
@@ -4272,6 +4507,7 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
                         detail: "Interrupted".into(),
                     }
                 }],
+                ..Step::default()
             })
         }
     }
@@ -4468,25 +4704,17 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
         }
         fn command(&mut self, _: Command) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
                 writes: vec![json!({"tick": true})],
-                events: Vec::new(),
+                ..Step::default()
             })
         }
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
-                history_append: None,
-                writes: Vec::new(),
                 events: vec![Event::AgentAddress(chat::AgentAddress {
                     address: "a1892b93e88999a7d".into(),
                     subagent: "toolu_relocate".into(),
                 })],
+                ..Step::default()
             })
         }
     }

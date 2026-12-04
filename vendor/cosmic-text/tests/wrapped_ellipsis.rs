@@ -339,6 +339,51 @@ fn shortening_a_wrapped_word_releases_its_oversized_buffer() {
 }
 
 #[test]
+fn splitting_a_wrapped_word_releases_its_oversized_buffer() {
+    let mut fonts = font_system();
+    let prefix = "keep ".repeat(4_000);
+    let text = format!("{prefix}{}", "a".repeat(40_000));
+    let mut editor = wrapped_editor(&text);
+    let whole_word = prefix.len()..text.len();
+    let initial = glyph_buffers(&mut editor, &mut fonts, &whole_word);
+    assert_eq!(initial.len(), 1, "the original word must be unbroken");
+    assert!(initial
+        .iter()
+        .all(|&(_, capacity)| capacity >= whole_word.len()));
+    let prefix_range = 0..prefix.len();
+    let unchanged = glyph_buffers(&mut editor, &mut fonts, &prefix_range);
+
+    let start = Cursor::new(0, whole_word.start + 3);
+    let end = Cursor::new(0, whole_word.end - 3);
+    editor.set_cursor(end);
+    editor.set_selection(Selection::Normal(start));
+    editor.start_change();
+    editor.insert_string(" ", None);
+    let mut change = editor.finish_change().unwrap();
+    assert_eq!(editor.cursor(), Cursor::new(0, start.index + 1));
+
+    let expected = format!("{prefix}aaa aaa");
+    let split_words = prefix.len()..expected.len();
+    let active = glyph_buffers(&mut editor, &mut fonts, &split_words);
+    assert_eq!(
+        active.len(),
+        3,
+        "both short words and the space must be shaped"
+    );
+    let largest = active.iter().map(|&(_, capacity)| capacity).max().unwrap();
+    assert!(
+        largest <= 16,
+        "short words retained a glyph capacity of {largest}"
+    );
+    assert!(glyph_buffers(&mut editor, &mut fonts, &prefix_range) == unchanged);
+    assert_same_editor_layout(&mut fonts, &mut editor, &expected, 311.0);
+
+    change.reverse();
+    assert!(editor.apply_change(&change));
+    assert_same_editor_layout(&mut fonts, &mut editor, &text, 311.0);
+}
+
+#[test]
 fn long_ascii_wrap_keeps_a_single_span_without_reserving_one_per_byte() {
     let mut fonts = font_system();
     let attrs = AttrsList::new(&Attrs::new().family(Family::Name("Open Sans")));

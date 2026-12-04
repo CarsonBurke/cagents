@@ -40,3 +40,4 @@ mod store_maintenance_contract;
 mod terminal_load_contract;
 mod terminal_metadata_contract;
 mod upgrade_inspection_contract;
+mod work_removal_contract;

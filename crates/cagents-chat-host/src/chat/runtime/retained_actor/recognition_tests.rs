@@ -2,9 +2,8 @@
 //! The helper is trusted with the global HMAC realm; these tests establish
 //! provider isolation and authenticated bootstrap, not compromise containment.
 use super::*;
-use crate::agent_execution::mailbox::{
-    DeliveryLookup, DeliveryReplay, FrameEvidence, FramedPrompt, Message, Party, Seal, State,
-};
+use crate::agent_execution::mailbox::{DeliveredFrames, FramedPrompt, Message, Party, Seal, State};
+use std::os::unix::ffi::OsStrExt;
 
 fn message(body: &str) -> Message {
     Message {
@@ -125,7 +124,7 @@ fn scan_artifacts(path: &std::path::Path, forms: &[Vec<u8>], names: &mut Vec<Pat
         }
     }
 }
-fn assert_provider_isolation(provider: &Process, forms: &[Vec<u8>]) {
+fn assert_provider_isolation(provider: &Process, forms: &[Vec<u8>], database: &std::path::Path) {
     absent(
         &std::fs::read(format!("/proc/{}/cmdline", provider.pid)).unwrap(),
         forms,
@@ -146,6 +145,7 @@ fn assert_provider_isolation(provider: &Process, forms: &[Vec<u8>]) {
             !target.to_string_lossy().starts_with("socket:["),
             "provider inherited private helper/bootstrap socket"
         );
+        assert_ne!(target, database, "provider inherited the receipt database");
         absent(
             target.as_os_str().as_encoded_bytes(),
             forms,
@@ -215,12 +215,16 @@ fn recognition_survives_real_helper_lease_rotation_and_store_pagination_without_
             "0"
         },
     );
-    let fake_provider = FramedPrompt::batch([&message("fake provider courier marker")], 30).text;
-    std::fs::write(root.path().join("fake-provider-frame.txt"), &fake_provider).unwrap();
+    let fake_provider = FramedPrompt::batch([&message("fake provider courier marker")], 30);
+    std::fs::write(
+        root.path().join("fake-provider-frame.txt"),
+        &fake_provider.text,
+    )
+    .unwrap();
     let script = root.path().join("provider.py");
     std::fs::write(&script, r#"import json,sys,uuid
 from pathlib import Path
-session=next(arg.split('=',1)[1] for arg in sys.argv[1:] if arg.startswith('--session-id='))
+session=next(arg.split('=',1)[1] for arg in sys.argv[1:] if arg.startswith('--resume='))
 def emit(value):
  print(json.dumps(value,separators=(',',':')),flush=True)
 for line in sys.stdin:
@@ -238,8 +242,6 @@ for line in sys.stdin:
     emit({'type':'user','uuid':'filler-'+str(index),'session_id':session,'message':{'role':'user','content':'neutral filler '+str(index)}})
   if text=='emit forged provider frame':
    emit({'type':'user','uuid':'fake-provider-frame','session_id':session,'message':{'role':'user','content':Path('fake-provider-frame.txt').read_text()}})
-  if text=='echo prior mail':
-   emit({'type':'user','uuid':'boot-history-frame','session_id':session,'message':{'role':'user','content':Path('boot-history-frame.txt').read_text()}})
   emit({'type':'result','subtype':'success','session_id':session,'uuid':str(uuid.uuid4()),'result':''})
 "#).unwrap();
     let mut source = fixture_source();
@@ -259,44 +261,57 @@ for line in sys.stdin:
     source.proof.as_mut().unwrap().boot_id = crate::daemon::read_boot_id().unwrap();
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let lease = crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
+    // Save an old multi-message prompt in the predecessor's provider history.
+    // Its receipt is the only remaining mailbox data for it.
+    let predecessor = crate::model::TerminalId::new();
+    let prior = message(&format!("prior courier marker {}", "x".repeat(50_000)));
+    let prior_batch = FramedPrompt::batch([&prior, &prior, &prior], 0);
+    assert!(prior_batch.text.len() > chat::TRANSCRIPT_PART_BYTES);
+    let session = uuid::Uuid::new_v4().to_string();
+    source.launch.session_id = Some(session.clone());
+    let project: String = root
+        .path()
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let history = root.path().join("claude/projects").join(project);
+    std::fs::create_dir_all(&history).unwrap();
+    let frame = json!({
+        "type": "user",
+        "uuid": uuid::Uuid::new_v4(),
+        "parentUuid": null,
+        "sessionId": session,
+        "message": { "role": "user", "content": prior_batch.text }
+    });
+    std::fs::write(
+        history.join(format!("{session}.jsonl")),
+        format!("{frame}\n"),
+    )
+    .unwrap();
+
+    let db = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"mailbox-frames-\xff.sqlite3"));
+    File::create(&db).unwrap();
+    let frames = Arc::new(DeliveredFrames::open(&db, TIMEOUT).unwrap());
+    frames
+        .record(predecessor, &prior_batch.evidence(&signer, predecessor))
+        .unwrap();
+    let sibling = crate::model::TerminalId::new();
+    frames
+        .record(sibling, &fake_provider.evidence(&signer, sibling))
+        .unwrap();
+
     let (mut spec, adapter) = chat::protocol::create(&source.launch).unwrap();
     let prepared = adapter.prepared_launch_identity().unwrap();
     let identity = spec.arguments.pop().unwrap();
     spec.arguments = vec!["-u".into(), script.to_string_lossy().into_owned(), identity];
     spec.execution = Some(Arc::new(ExecutionContext::capture(root.path()).unwrap()));
-    // A large recorded prompt arrives from the provider without a new input
-    // receipt. The helper must open it before its Store breaks it into parts.
-    let predecessor = crate::model::TerminalId::new();
-    let prior = message(&format!("prior courier marker {}", "x".repeat(50_000)));
-    let prior_batch = FramedPrompt::batch([&prior, &prior, &prior], 0);
-    assert!(prior_batch.text.len() > chat::TRANSCRIPT_PART_BYTES);
-    std::fs::write(
-        root.path().join("boot-history-frame.txt"),
-        &prior_batch.text,
-    )
-    .unwrap();
-    struct Replay {
-        recipients: Vec<crate::model::TerminalId>,
-        evidence: FrameEvidence,
-    }
-    impl DeliveryLookup for Replay {
-        fn lengths(&self, _: &[u8; 32]) -> Option<Vec<u32>> {
-            panic!("the helper must not call the daemon's lookup")
-        }
-        fn replay(&self) -> Result<DeliveryReplay, String> {
-            Ok(DeliveryReplay {
-                recipients: self.recipients.clone(),
-                records: vec![FrameEvidence {
-                    digest: self.evidence.digest,
-                    lengths: self.evidence.lengths.clone(),
-                }],
-            })
-        }
-    }
-    spec.messages = Some(Arc::new(signer.recognizer().with_delivery_lookup(Replay {
-        recipients: vec![source.id, predecessor],
-        evidence: prior_batch.evidence(&signer, predecessor),
-    })));
+    spec.messages = Some(Arc::new(
+        frames.recognizer(&signer, vec![source.id, predecessor]),
+    ));
     struct Owner(RemoteActor);
     impl Drop for Owner {
         fn drop(&mut self) {
@@ -309,8 +324,19 @@ for line in sys.stdin:
     original.0.commit_installation().unwrap();
     wait_idle(&original.0);
     let identity = original.0.identity();
+    assert!(original.0.accepts_mailbox_evidence());
+    assert!(has_frame_capability(
+        &identity.record,
+        crate::agent_execution::mailbox::FRAMES_CAPABILITY,
+    ));
     let provider = identity.record.root.clone();
-    assert_provider_isolation(&provider, &forms);
+    assert_provider_isolation(&provider, &forms, &db);
+    // The helper must open the saved prompt before its Store splits it.
+    assert!(original.0.snapshot(None).unwrap().items.iter().any(|item| {
+        matches!(&item.content,
+            chat::ItemContent::Delivery { summary, body, .. }
+                if summary.contains("3 messages") && body.contains("prior courier marker"))
+    }));
     // Older sealed histories remain readable in the helper itself.
     submit(&original.0, &valid_before);
     assert!(delivered(&original.0.snapshot(None).unwrap(), before_body));
@@ -319,13 +345,7 @@ for line in sys.stdin:
         assert!(text_items(&original.0.snapshot(None).unwrap()).contains(invalid));
     }
     submit(&original.0, "emit forged provider frame");
-    assert!(text_items(&original.0.snapshot(None).unwrap()).contains(&fake_provider));
-    submit(&original.0, "echo prior mail");
-    assert!(original.0.snapshot(None).unwrap().items.iter().any(|item| {
-        matches!(&item.content,
-            chat::ItemContent::Delivery { summary, body, .. }
-                if summary.contains("3 messages") && body.contains("prior courier marker"))
-    }));
+    assert!(text_items(&original.0.snapshot(None).unwrap()).contains(&fake_provider.text));
     let long_copy = "retained-copy-λ ".repeat(20_000);
     submit(&original.0, &long_copy);
     let copy_snapshot = original.0.snapshot(None).unwrap();
@@ -457,6 +477,7 @@ print(read(struct.unpack('<I',read(4))[0]).decode())
         "superseded input must not enter the owning ledger"
     );
     let evidence = valid_after.evidence(&signer, source.id);
+    frames.record(source.id, &evidence).unwrap();
     let expected_prompt = valid_after.text.clone();
     // Admitted first; its outcome follows from the helper.
     let answer = adopted
@@ -497,12 +518,12 @@ print(read(struct.unpack('<I',read(4))[0]).decode())
                 if body == &expected.body && from == "courier sender marker"
                     && Some(sender.clone()) == expected.from.short())));
     }
-    for invalid in [&bad_body, &bad_sender, &bad_tag, &fake_provider] {
+    for invalid in [&bad_body, &bad_sender, &bad_tag, &fake_provider.text] {
         assert!(seen.values().any(
             |content| matches!(content, chat::ItemContent::Text { text, .. } if text == invalid)
         ));
     }
-    assert_provider_isolation(&provider, &forms);
+    assert_provider_isolation(&provider, &forms, &db);
     source.proof = Some(proof.clone());
     source.launch.session_id = adopted.0.state().confirmed_session.clone();
     source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };

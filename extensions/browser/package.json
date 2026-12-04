@@ -1,0 +1,15 @@
+{
+  "name": "cagents-browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "chromium": "node scripts/run.mjs chromium",
+    "firefox": "node scripts/run.mjs firefox"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

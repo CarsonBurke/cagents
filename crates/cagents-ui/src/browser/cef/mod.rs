@@ -196,7 +196,7 @@ struct Card {
     pane: Option<PaneId>,
     /// The pane each paste the UI hasn't answered came from. An answer
     /// reaches only that pane, while the card still has it.
-    requests: HashMap<u64, PaneId>,
+    requests: HashMap<DelegateRequestId, (PaneId, u64)>,
     surface: Option<surface::PaneSurface>,
     /// Dropped with the card, after its surface: see `BrowserHandle::shutdown`.
     _teardown: Sender<()>,
@@ -563,7 +563,7 @@ impl Client {
                 let text = result
                     .inspect_err(|error| tracing::debug!(error, "a page's paste found no text"))
                     .ok();
-                self.paste(index, id.0, text);
+                self.paste(index, id, text);
             }
             // Chromium shows a page's file dialogs itself.
             Command::FilePickerResult { .. } => {}
@@ -580,19 +580,15 @@ impl Client {
         }
     }
 
-    /// The pane awaiting the answer to request `id`, if the card still
-    /// shows it.
-    fn answering(&mut self, index: usize, id: u64) -> Option<PaneId> {
-        let card = &mut self.cards[index];
-        let pane = card.requests.remove(&id)?;
-        (card.pane == Some(pane)).then_some(pane)
-    }
-
     /// Answers a page's paste, with the text in a memfd when it is long.
-    fn paste(&mut self, index: usize, id: u64, text: Option<String>) {
-        let Some(pane) = self.answering(index, id) else {
+    fn paste(&mut self, index: usize, request: DelegateRequestId, text: Option<String>) {
+        let card = &mut self.cards[index];
+        let Some((pane, id)) = card.requests.remove(&request) else {
             return;
         };
+        if card.pane != Some(pane) {
+            return;
+        }
         let Some(host) = &mut self.host else { return };
         let (text, fds) = match text {
             Some(text) if text.len() > wire::MAX_CLIPBOARD_TEXT => {
@@ -1037,14 +1033,15 @@ impl Client {
                     }));
             }
             Event::ClipboardRead { pane, id } => {
-                card.requests.insert(id, pane);
+                let request = DelegateRequestId::clipboard();
+                card.requests.insert(request, (pane, id));
                 if !card
                     .events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::ClipboardRead {
-                        id: DelegateRequestId(id),
+                        id: request,
                     }))
                 {
-                    paste = Some(id);
+                    paste = Some(request);
                 }
             }
             // An agent's pane offers the person nothing to choose; its

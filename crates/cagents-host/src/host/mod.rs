@@ -68,6 +68,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use thiserror::Error;
@@ -655,6 +656,12 @@ fn start_runtime_collection(
         let now = std::time::Instant::now();
         if now >= next_daily_collection {
             next_daily_collection = now + std::time::Duration::from_secs(24 * 60 * 60);
+            if let Err(error) = service::attempt("saved transcript cleanup", || {
+                crate::chat::protocol::prune_saved_transcripts(|| chat::hosted_transcript_launches(&host))
+                    .map_err(|error| error.to_string())
+            }) {
+                tracing::warn!(%error, "saved transcripts were not pruned");
+            }
             let serving = host
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
@@ -1397,6 +1404,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             |dirs| dirs.data_dir().to_path_buf(),
         );
     let mut state = HostState::new(proof);
+    state.exited_queue_archive = Arc::new(chat::queue_transfer::Archive::new(
+        &paths.directory,
+        state.proof().boot_id.clone(),
+    ));
     #[cfg(not(target_os = "linux"))]
     let managed_candidate = false;
     #[cfg(target_os = "linux")]
@@ -1828,6 +1839,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
     let mut ordinary_cleanup = None;
     let mut ordinary_cleanup_finished = false;
+    let mut cleanup_retries = OwnerCleanupRetries::default();
+    let mut listener_retry_at = None;
     let mut sealed_deliveries = None;
     let mut lifecycle = lifecycle::Lifecycle::new();
     tracing::info!(
@@ -1898,9 +1911,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
         reap_finished(&mut clients);
         if daemon::termination_requested() {
-            host.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .request_shutdown();
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if daemon::take_termination_edge() {
+                state.retry_failed_ordinary_exit_cleanup();
+            }
+            state.request_shutdown();
         }
         // Read the epoch BEFORE checking absence. A final ticket release
         // between this check and a fatal-listener wait must not be lost.
@@ -1945,33 +1960,39 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        runtime_error = Some(io::Error::other("Ordinary owner cleanup stopped"));
+                        // The attempt ended without proof. Reconcile current
+                        // custody through the same gates as the first attempt.
+                        ordinary_cleanup = None;
+                        let error = io::Error::other("Ordinary owner cleanup stopped");
+                        cleanup_retries.record_failure(&host, &error);
+                        runtime_error = Some(error);
                     }
                 }
             }
             if !ordinary_cleanup_finished
                 && ordinary_cleanup.is_none()
-                && !host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .ordinary_exit_cleanup_blocked()
+                && cleanup_retries.prepare_attempt(
+                    Instant::now(),
+                    &mut host.lock().unwrap_or_else(|p| p.into_inner()),
+                )
             {
                 let owner = Arc::clone(&host);
                 let (send, receive) = std::sync::mpsc::sync_channel(1);
-                match thread::Builder::new()
-                    .name("cagents-shutdown-owners".into())
-                    .spawn(move || {
-                        chat::retained_actor::settle_startups_for_exit(&owner);
-                        let mut error = None;
-                        let finished = finish_shutdown_owners(&owner, &mut error, false);
-                        let _ = send.send((finished, error));
-                        daemon::wake();
-                    }) {
+                match spawn_owner_cleanup(move || {
+                    let _wake = WakeOnOwnerCleanupExit;
+                    // During unwind, disconnect before waking the listener.
+                    let result_sender = send;
+                    #[cfg(all(test, target_os = "linux"))]
+                    exit_drain_tests::owner_cleanup_tests::unwind_before_owner_cleanup();
+                    chat::retained_actor::settle_startups_for_exit(&owner);
+                    let mut error = None;
+                    let finished = finish_shutdown_owners(&owner, &mut error, false);
+                    let _ = result_sender.send((finished, error));
+                }) {
                     Ok(_) => ordinary_cleanup = Some(receive),
                     Err(error) => {
+                        cleanup_retries.record_failure(&host, &error);
                         runtime_error = Some(error);
-                        thread::sleep(std::time::Duration::from_millis(100));
-                        continue;
                     }
                 }
             }
@@ -2014,11 +2035,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
 
         let waiting_for_control = exit_requested && ordinary_exit_drain.is_none();
-        let deadline = if waiting_for_control {
+        let lifecycle_deadline = if waiting_for_control {
             None
         } else {
             lifecycle.maintain(&host, client_capacity.active.load(Ordering::Acquire) != 0)
         };
+        let deadline = lifecycle_deadline
+            .into_iter()
+            .chain(cleanup_retries.retry_at)
+            .min();
         if !exit_requested
             && host
                 .lock()
@@ -2029,6 +2054,21 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             exit_drain_tests::lifecycle_retention_tests::observe_lifecycle_idle_shutdown();
             // A newly requested idle exit must try the writer before waiting
             // for new socket activity.
+            continue;
+        }
+        let holders = if waiting_for_control {
+            &[]
+        } else {
+            lifecycle.waiting_holders()
+        };
+        if let Some(probe_at) = listener_retry_at.take()
+            && Instant::now() < probe_at
+        {
+            listener_retry_at = Some(probe_at);
+            let wake_at = deadline.map_or(probe_at, |deadline| deadline.min(probe_at));
+            if daemon::wait_for_wake_until(wake_at, holders).is_err() {
+                thread::sleep(Duration::from_secs(1));
+            }
             continue;
         }
         let fatal = match accept_client(
@@ -2042,14 +2082,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         ) {
             Ok(()) => None,
             // Nothing is pending. Park until a peer connects, a client thread
-            // exits, a holder exits, a signal arrives, or a real retention/development
-            // idle deadline expires. There is no periodic polling timer.
+            // exits, a holder exits, a signal arrives, or a scheduled deadline
+            // expires. There is no periodic polling timer.
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let holders = if waiting_for_control {
-                    &[]
-                } else {
-                    lifecycle.waiting_holders()
-                };
                 daemon::wait_for_activity_until(&listener, deadline, holders).err()
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
@@ -2066,7 +2101,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 // A restored owner may have no reaper epoch to wait for.
                 tracing::error!(%error, "recovery listener failed while original ownership remains retained");
                 runtime_error = Some(error);
-                thread::sleep(std::time::Duration::from_millis(100));
+                let delay = if ordinary_exit_drain.is_some() {
+                    OwnerCleanupRetries::COOLDOWN
+                } else {
+                    Duration::from_millis(100)
+                };
+                listener_retry_at = Some(Instant::now() + delay);
                 continue;
             }
             if let Some(drain) = &ordinary_exit_drain {
@@ -2126,6 +2166,65 @@ enum OrdinaryExit {
     Draining(crate::daemon::child_reaper::ExitDrain),
 }
 
+#[derive(Default)]
+struct OwnerCleanupRetries {
+    failed_attempts: u8,
+    retry_at: Option<Instant>,
+}
+
+impl OwnerCleanupRetries {
+    const BACKOFF: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(400)];
+    const MAX_FAILURES: u8 = Self::BACKOFF.len() as u8 + 1;
+    const COOLDOWN: Duration = Duration::from_secs(30);
+
+    fn prepare_attempt(&mut self, now: Instant, state: &mut HostState) -> bool {
+        if state.take_ordinary_exit_cleanup_retry() {
+            *self = Self::default();
+        }
+        if self.retry_at.is_some_and(|retry_at| now < retry_at) {
+            return false;
+        }
+        // A custody blocker may still prevent the retry. Its own wake will
+        // bring us back, so don't keep the expired deadline armed.
+        self.retry_at = None;
+        if state.ordinary_exit_cleanup_blocked() {
+            return false;
+        }
+        state.begin_ordinary_exit_cleanup_attempt();
+        true
+    }
+
+    fn record_failure(&mut self, host: &SharedHost, error: &io::Error) {
+        self.failed_attempts = (self.failed_attempts + 1).min(Self::MAX_FAILURES);
+        if let Some(delay) = Self::BACKOFF.get(usize::from(self.failed_attempts - 1)) {
+            tracing::error!(name: "shutdown_cleanup_retry", %error, failed_attempts = self.failed_attempts, "Ordinary owner cleanup attempt failed; scheduling retry");
+            self.retry_at = Some(Instant::now() + *delay);
+        } else {
+            self.retry_at = Some(Instant::now() + Self::COOLDOWN);
+            host.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .fail_ordinary_exit_cleanup(self.failed_attempts);
+            tracing::error!(name: "shutdown_cleanup_blocked", %error, failed_attempts = self.failed_attempts, "Ordinary owner cleanup failed; retaining daemon and lease and switching to slow retries");
+        }
+    }
+}
+
+fn spawn_owner_cleanup(work: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    #[cfg(all(test, target_os = "linux"))]
+    exit_drain_tests::owner_cleanup_tests::observe_owner_cleanup_spawn()?;
+    thread::Builder::new()
+        .name("cagents-shutdown-owners".into())
+        .spawn(work)
+}
+
+struct WakeOnOwnerCleanupExit;
+
+impl Drop for WakeOnOwnerCleanupExit {
+    fn drop(&mut self) {
+        daemon::wake();
+    }
+}
+
 /// The shutdown latch and an upgrade's final admission share HostState.
 /// Keep inspection open while previously admitted operations still finish.
 fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryExit {
@@ -2165,7 +2264,7 @@ fn close_shutdown_deliveries(host: &SharedHost, deliveries: &[Arc<delivery::Deli
     }
 }
 
-/// Ordinary cleanup runs exactly once before waiting for original tickets.
+/// Ordinary cleanup checks current custody before waiting for original tickets.
 /// Successor cleanup preserves the original notification-before-terminal order.
 fn finish_shutdown_owners(
     host: &SharedHost,
@@ -2200,11 +2299,11 @@ fn finish_shutdown_owners(
 fn finish_terminal_shutdown(
     handles: &[crate::terminal::TerminalHandle],
 ) -> Vec<Result<(), crate::terminal::TerminalSendError>> {
-    finish_terminal_shutdown_at(
-        handles,
-        std::time::Instant::now(),
-        crate::terminal::TerminalHandle::shutdown_until,
-    )
+    finish_terminal_shutdown_at(handles, std::time::Instant::now(), |handle, deadline| {
+        #[cfg(all(test, target_os = "linux"))]
+        exit_drain_tests::owner_cleanup_tests::unwind_after_terminal_shutdown_requested(handle);
+        handle.shutdown_until(deadline)
+    })
 }
 
 fn finish_terminal_shutdown_at(
@@ -2235,13 +2334,19 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state
                 .chats
                 .values()
-                .map(|record| (record.session.clone(), record.handle.clone()))
+                .map(|record| {
+                    (
+                        record.session.clone(),
+                        record.handle.clone(),
+                        record.execution_instance,
+                    )
+                })
                 .collect::<Vec<_>>(),
             state.has_committed_upgrade(),
         )
     };
     let mut result = state::finish_upgrade(host);
-    for (session, chat) in chats {
+    for (session, chat, instance) in chats {
         #[cfg(target_os = "linux")]
         let mut workspace_commit_deferred = false;
         #[cfg(not(target_os = "linux"))]
@@ -2253,29 +2358,28 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             chat.preserve_for_restart()
         } else {
             chat.decide_detached_work(agent_execution::detached_work_on_close(host, session.id));
-            chat.close().and_then(|()| {
-                if !upgrading {
-                    // Closing the provider leaves its retained helper alive
-                    // until final outcomes are durably committed and ACKed.
-                    // Preserve that ownership on failure, before retiring the
-                    // delegated session record below. A paired CLI view closes
-                    // first, with the proof its resume requires.
-                    chat::retained_actor::close_paired_view(host, session.id)?;
-                    #[cfg(target_os = "linux")]
-                    {
-                        workspace_commit_deferred =
-                            chat::retained_actor::defer_proved_shutdown(host, &chat, &session)?;
-                    }
-                    if workspace_commit_deferred {
-                        Ok(())
-                    } else {
-                        chat::retained_actor::finish_close(host, &chat, &session)
-                    }
-                } else {
-                    Ok(())
-                }
-            })
-        };
+            chat.close()
+        }
+        .and_then(|()| {
+            agent_execution::flush_observations(host, session.id, instance)?;
+            if upgrading {
+                return Ok(());
+            }
+            // Closing the provider leaves its retained helper alive until
+            // final outcomes are durably committed and ACKed. A paired CLI
+            // view closes first, with the proof its resume requires.
+            chat::retained_actor::close_paired_view(host, session.id)?;
+            #[cfg(target_os = "linux")]
+            {
+                workspace_commit_deferred =
+                    chat::retained_actor::defer_proved_shutdown(host, &chat, &session)?;
+            }
+            if workspace_commit_deferred {
+                Ok(())
+            } else {
+                chat::retained_actor::finish_close(host, &chat, &session)
+            }
+        });
         match closed {
             Ok(()) if !upgrading => {
                 {

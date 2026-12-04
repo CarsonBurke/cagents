@@ -1,6 +1,6 @@
 use super::{Adapter, EmbeddedFrame, ProcessSpec, Step};
 use crate::agent_execution::{CompactionOutcome, MAX_DIAGNOSTIC_BYTES};
-use crate::chat::activity::{ActivityStamp, ParentActivity};
+use crate::chat::activity::{ActivityStamp, ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::{
     self, Answer, ChangeKind, Choice, Command, CommandAction, Event, Field, FileChange, Item,
     ItemContent, Launch, Model, Phase, PromptMode, Request, Role, ToolStatus,
@@ -8,7 +8,7 @@ use crate::chat::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::Read,
 };
@@ -20,6 +20,9 @@ const MAX_IMAGE: u64 =
 /// The same bound the Codex adapter puts on the items it keeps live, so the two
 /// adapters retain a comparable amount of a session's tool history.
 const MAX_CALLS: usize = 128;
+const MAX_CHILDREN: usize = 32;
+const MAX_ROSTER_FINISHED: usize = 256;
+const MAX_DETACHED_FAILURES: usize = 16;
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let mut spec = ProcessSpec::from(&launch.recipe);
@@ -138,6 +141,10 @@ fn embedded_protocol_frame(line: &[u8]) -> EmbeddedFrame {
 #[derive(Default)]
 struct Omp {
     sequence: u64,
+    /// Last local request sequence from before the current conversation.
+    previous_session_sequence: u64,
+    /// Requests already retired on a session switch can still report a failure.
+    detached_failures: VecDeque<DetachedFailure>,
     ready: bool,
     /// Whether the conversation has ever been ready. A conversation that
     /// changed sessions is not ready again until the new one loads, but it
@@ -146,11 +153,16 @@ struct Omp {
     activity: ParentActivity,
     turn_outcome: Option<crate::notifications::Kind>,
     turn_error: TurnError,
+    // An exact prompt failure survives later model loops in this parent turn.
+    failed_prompt: Option<String>,
+    confirm_session_settled: bool,
     expected_session: Option<String>,
     session_id: Option<String>,
     state_request: Option<StateRequest>,
     legacy_continuation: Option<LegacyContinuation>,
     history_request: Option<String>,
+    history_messages: MessageOccurrences,
+    messages: MessageKeys,
     /// The failure that ended the latest exchange across history pages. A live
     /// turn invalidates the outer option so a late page cannot restore an older
     /// turn's error.
@@ -163,12 +175,13 @@ struct Omp {
     calls: HashMap<String, Call>,
     call_order: VecDeque<String>,
     usage: chat::Usage,
+    direct_prompt: Option<DirectPrompt>,
     execution: Option<Execution>,
     children: HashMap<String, Child>,
     child_requests: HashMap<String, String>,
     subscribed: bool,
     subscription_request: Option<String>,
-    children_request: Option<String>,
+    children_request: Option<ChildRosterRequest>,
     child_loaded: std::collections::HashSet<String>,
     /// Children a description has named. OMP's progress frames may carry
     /// only the agent's type, which must not rename one back to it.
@@ -189,6 +202,32 @@ struct StateRequest {
     activity: ActivityStamp,
 }
 
+struct DirectPrompt {
+    id: String,
+    session: Option<String>,
+    start: DirectStart,
+}
+
+enum DirectStart {
+    Submitted,
+    Accepted,
+    Observed,
+    EndedBeforeAcceptance,
+    AwaitingLegacyIdle,
+}
+
+enum DirectEvidence<'a> {
+    Started,
+    Resolved(&'a str),
+}
+
+struct ChildRosterRequest {
+    id: String,
+    /// Finished IDs can outlive their cache entries while the roster is in flight.
+    /// `None` means too many children finished to reconcile the reply safely.
+    finished: Option<HashSet<String>>,
+}
+
 /// Old OMP can stop between loops without emitting a terminal agent_end.
 /// Parent boundaries and session changes retire any pending stop proof.
 enum LegacyContinuation {
@@ -199,7 +238,7 @@ enum LegacyContinuation {
 
 #[derive(Default)]
 struct TurnError {
-    reply: Option<AssistantError>,
+    reply: Option<String>,
     reported: bool,
     stale: bool,
 }
@@ -216,7 +255,7 @@ impl TurnError {
         let message = (outcome == crate::notifications::Kind::Failed)
             .then_some(self.reply.as_ref())
             .flatten()
-            .map(|reply| reply.reason.as_str())
+            .map(String::as_str)
             .or(fallback);
         if let Some(message) = message {
             self.reported = true;
@@ -229,22 +268,238 @@ impl TurnError {
         false
     }
 }
+
 struct Execution {
     run: crate::model::RunId,
     request: String,
-    accepted: bool,
-    acknowledged_start: bool,
-    observing: bool,
-    settled: bool,
     usage_before: chat::Usage,
     session: Option<String>,
-    /// Older OMP builds emit a terminal agent_end but no correlated result.
-    /// Confirm its known outcome with the idle state requested after that end.
-    completion_probe: Option<(String, crate::notifications::Kind)>,
-    completion_outcome: Option<crate::notifications::Kind>,
-    /// Keep the settled turn's report record until its correlated result, even
-    /// if a newer autonomous turn starts before that result arrives.
-    turn_error: Option<TurnError>,
+    phase: ExecutionPhase,
+}
+
+struct DetachedFailure {
+    request: String,
+    assistant_reason: Option<String>,
+}
+
+enum ExecutionPhase {
+    Submitted,
+    Accepted,
+    Observing {
+        start: ObservedStart,
+        result: Option<ObservedResult>,
+    },
+    Settled {
+        captured: bool,
+        error: TurnError,
+        legacy: Option<LegacyOutcome>,
+        yielded: Option<PromptYield>,
+    },
+}
+
+enum ObservedStart {
+    Unacknowledged,
+    AcceptedDuringLoop,
+    Acknowledged,
+}
+
+struct ObservedResult {
+    outcome: crate::notifications::Kind,
+    reason: Option<String>,
+    session_settled: bool,
+}
+
+/// Older OMP builds can end agent work without a correlated result. A
+/// current idle sample in the same conversation releases an accepted
+/// request after its observed loop ends, even if the outcome is unknown.
+struct LegacyOutcome {
+    outcome: Option<crate::notifications::Kind>,
+    awaiting_idle: bool,
+}
+
+impl Execution {
+    fn accept(&mut self) {
+        match &mut self.phase {
+            ExecutionPhase::Submitted => self.phase = ExecutionPhase::Accepted,
+            ExecutionPhase::Observing {
+                start: start @ ObservedStart::Unacknowledged,
+                ..
+            } => *start = ObservedStart::AcceptedDuringLoop,
+            _ => {}
+        }
+    }
+
+    fn observe_start(&mut self) {
+        match &self.phase {
+            ExecutionPhase::Submitted | ExecutionPhase::Accepted => {
+                self.phase = ExecutionPhase::Observing {
+                    start: if matches!(self.phase, ExecutionPhase::Accepted) {
+                        ObservedStart::Acknowledged
+                    } else {
+                        ObservedStart::Unacknowledged
+                    },
+                    result: None,
+                };
+            }
+            // Another unscoped start cannot retroactively associate the same
+            // turn with a prompt whose acceptance arrived after it began.
+            ExecutionPhase::Observing { .. } => {}
+            ExecutionPhase::Settled { .. } => self.leave_turn(),
+        }
+    }
+
+    fn observe_resume(&mut self) {
+        match &mut self.phase {
+            ExecutionPhase::Observing {
+                start: start @ ObservedStart::AcceptedDuringLoop,
+                ..
+            } => *start = ObservedStart::Acknowledged,
+            ExecutionPhase::Settled {
+                error,
+                yielded: Some(PromptYield::ActiveParent),
+                ..
+            } => error.stale = true,
+            _ => {}
+        }
+    }
+
+    fn leave_turn(&mut self) {
+        if let ExecutionPhase::Settled {
+            error,
+            legacy,
+            yielded,
+            ..
+        } = &mut self.phase
+        {
+            error.stale = true;
+            if let Some(legacy) = legacy {
+                legacy.awaiting_idle = false;
+            }
+            *yielded = None;
+        }
+    }
+
+    fn observing(&self) -> bool {
+        matches!(self.phase, ExecutionPhase::Observing { .. })
+    }
+
+    fn settled(&self) -> bool {
+        matches!(self.phase, ExecutionPhase::Settled { .. })
+    }
+
+    fn capturing(&self) -> bool {
+        matches!(
+            self.phase,
+            ExecutionPhase::Observing {
+                start: ObservedStart::Acknowledged,
+                ..
+            }
+        )
+    }
+
+    fn observed_result(&self) -> Option<&ObservedResult> {
+        match &self.phase {
+            ExecutionPhase::Observing { result, .. } => result.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn defer_result(
+        &mut self,
+        outcome: crate::notifications::Kind,
+        reason: Option<&str>,
+        session_settled: bool,
+    ) -> bool {
+        if let ExecutionPhase::Observing {
+            start: ObservedStart::Acknowledged,
+            result,
+        } = &mut self.phase
+        {
+            // The result proves the outcome. The terminal frame may still
+            // supply usage and a more specific assistant diagnostic.
+            *result = Some(ObservedResult {
+                outcome,
+                reason: reason.map(|reason| {
+                    reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].to_owned()
+                }),
+                session_settled,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn observe_end(
+        &mut self,
+        turn_error: &mut TurnError,
+        outcome: Option<crate::notifications::Kind>,
+        step: &mut Step,
+    ) {
+        match &mut self.phase {
+            ExecutionPhase::Observing { start, result } => {
+                let captured = matches!(start, ObservedStart::Acknowledged);
+                let legacy = (!matches!(start, ObservedStart::Unacknowledged) && result.is_none())
+                    .then_some(LegacyOutcome {
+                        outcome: if captured { outcome } else { None },
+                        awaiting_idle: true,
+                    });
+                if !captured {
+                    step.execution_without_usage = Some(self.run);
+                }
+                self.phase = ExecutionPhase::Settled {
+                    captured,
+                    error: if captured {
+                        std::mem::take(turn_error)
+                    } else {
+                        TurnError::default()
+                    },
+                    legacy,
+                    yielded: None,
+                };
+                RunActivity::Settled.publish(self.run, &mut step.events);
+            }
+            ExecutionPhase::Settled {
+                legacy: Some(legacy),
+                ..
+            } => legacy.awaiting_idle = true,
+            _ => {}
+        }
+    }
+
+    fn legacy_outcome(&self, session: &str) -> Option<crate::notifications::Kind> {
+        let ExecutionPhase::Settled {
+            legacy: Some(legacy),
+            ..
+        } = &self.phase
+        else {
+            return None;
+        };
+        (legacy.awaiting_idle && self.session.as_deref() == Some(session)).then_some(
+            legacy
+                .outcome
+                .unwrap_or(crate::notifications::Kind::Interrupted),
+        )
+    }
+
+    fn finish(self, outcome: crate::notifications::Kind, parent: bool, events: &mut Vec<Event>) {
+        if !self.settled() {
+            RunActivity::Settled.publish(self.run, events);
+        }
+        RunActivity::Finished { outcome }.publish(self.run, events);
+        if parent {
+            TurnBoundary::Finished {
+                key: Some(format!("omp-request:{}", self.request)),
+                outcome,
+            }
+            .publish(events);
+        }
+    }
+}
+
+enum PromptYield {
+    ActiveParent,
+    EndedParent { failure_reported: bool },
 }
 /// What OMP classified a tool call as, together with the arguments it ran with.
 ///
@@ -293,15 +548,62 @@ impl Call {
     }
 }
 impl Omp {
-    fn reset_current_turn_error(&mut self) {
-        self.turn_error = TurnError::default();
-        if let Some(error) = self
-            .execution
-            .as_mut()
-            .and_then(|execution| execution.turn_error.as_mut())
-        {
-            error.stale = true;
+    fn accept_direct_prompt(&mut self, id: &str, step: &mut Step) {
+        let Some(prompt) = self.direct_prompt.as_mut().filter(|prompt| prompt.id == id) else {
+            return;
+        };
+        match prompt.start {
+            DirectStart::Submitted => prompt.start = DirectStart::Accepted,
+            DirectStart::Observed => self.release_direct_prompt(),
+            DirectStart::EndedBeforeAcceptance => {
+                // The ended turn itself lacks request identity. The exact ACK
+                // can now ask whether this legacy conversation is idle.
+                prompt.start = DirectStart::AwaitingLegacyIdle;
+                step.writes.push(self.request("get_state"));
+            }
+            DirectStart::Accepted | DirectStart::AwaitingLegacyIdle => {}
         }
+    }
+
+    fn observe_direct_prompt(&mut self, evidence: DirectEvidence<'_>) -> bool {
+        let Some(prompt) = &mut self.direct_prompt else {
+            return false;
+        };
+        let resolved = match evidence {
+            DirectEvidence::Started => {
+                let accepted = matches!(
+                    prompt.start,
+                    DirectStart::Accepted | DirectStart::AwaitingLegacyIdle
+                );
+                prompt.start = DirectStart::Observed;
+                accepted
+            }
+            DirectEvidence::Resolved(id) => id == prompt.id,
+        };
+        if resolved {
+            self.release_direct_prompt();
+        }
+        resolved
+    }
+
+    fn release_direct_prompt(&mut self) {
+        self.direct_prompt = None;
+        self.activity.set_reserved(false);
+    }
+
+    fn retire_parent_turn(&mut self) -> bool {
+        let finished = self.activity.end_turn();
+        if finished
+            && let Some(DirectPrompt {
+                start: start @ DirectStart::Observed,
+                ..
+            }) = &mut self.direct_prompt
+        {
+            // An unscoped turn ended before the exact acceptance.
+            // That observation cannot authorize an idle admission.
+            *start = DirectStart::EndedBeforeAcceptance;
+        }
+        finished
     }
 
     fn finish_oversized_child_history(&mut self, request: &str) -> Result<Step, String> {
@@ -310,7 +612,7 @@ impl Omp {
             return Ok(step);
         };
         self.child_loaded.insert(id.clone());
-        self.finish_child_history(&id, &[], None, &mut step)?;
+        self.finish_child_history(&id, Vec::new(), None, &mut step)?;
         step.events.push(Event::Subagent {
             model: None,
             waiting: None,
@@ -326,35 +628,249 @@ impl Omp {
         Ok(step)
     }
 
+    fn record_run_boundary_usage(&mut self, messages: &Value, step: &mut Step) {
+        if let Some(execution) = self.execution.as_ref().filter(|run| run.capturing())
+            && let Some(usage) = run_boundary_usage(&execution.usage_before, messages)
+        {
+            self.usage.input_tokens = usage.input_tokens;
+            self.usage.output_tokens = usage.output_tokens;
+            self.usage.cost_microusd = usage.cost_microusd;
+            step.events.push(Event::Usage(self.usage.clone()));
+        }
+    }
+
+    fn end_parent_turn(&mut self, messages: Option<&Value>, step: &mut Step) {
+        use crate::notifications::Kind;
+        self.legacy_continuation = None;
+        self.confirm_session_settled = false;
+        if !self.retire_parent_turn() {
+            return;
+        }
+        let failed_prompt = self.failed_prompt.take();
+        let loop_outcome = self.turn_outcome.take();
+        // A failed assistant reply may be retried within a loop. Show the
+        // current loop's reason only once its final outcome is known.
+        let exact = self.execution.as_ref().and_then(Execution::observed_result);
+        let exact_outcome = exact.map(|result| result.outcome);
+        let outcome = if failed_prompt.is_some() {
+            Some(Kind::Failed)
+        } else {
+            exact_outcome.or(loop_outcome)
+        };
+        if let Some(outcome) = outcome.filter(|kind| *kind == Kind::Failed || exact.is_some()) {
+            self.turn_error.report(
+                outcome,
+                exact
+                    .and_then(|result| result.reason.as_deref())
+                    .or(failed_prompt.as_deref()),
+                step,
+            );
+        }
+        if let Some(messages) = messages {
+            self.record_run_boundary_usage(messages, step);
+        }
+        let report_parent = match &mut self.execution {
+            Some(Execution {
+                phase:
+                    ExecutionPhase::Settled {
+                        error,
+                        yielded: yielded @ Some(PromptYield::ActiveParent),
+                        ..
+                    },
+                ..
+            }) => {
+                // A background loop can fail before the original prompt's
+                // exact outcome. Announce the failure once at this boundary.
+                let failure_reported = loop_outcome == Some(Kind::Failed) && error.stale;
+                *yielded = Some(PromptYield::EndedParent { failure_reported });
+                failure_reported
+            }
+            Some(execution) => !execution.observing(),
+            None => true,
+        };
+        TurnBoundary::Settled.publish(&mut step.events);
+        if report_parent && let Some(outcome) = outcome {
+            TurnBoundary::Finished { key: None, outcome }.publish(&mut step.events);
+        }
+        if let Some(execution) = &mut self.execution {
+            execution.observe_end(&mut self.turn_error, outcome, step);
+        }
+        if let Some(outcome) = exact_outcome
+            && let Some(execution) = self.execution.take()
+        {
+            execution.finish(outcome, true, &mut step.events);
+        }
+    }
+
     fn finish_execution(
         &mut self,
         request: &str,
         outcome: crate::notifications::Kind,
+        receipt_reason: Option<&str>,
         step: &mut Step,
     ) {
-        if self
+        if let Some(execution) = self
             .execution
-            .as_ref()
-            .is_none_or(|execution| execution.request != request)
+            .take_if(|execution| execution.request == request)
+        {
+            self.finish_known_execution(execution, outcome, receipt_reason, step);
+        }
+    }
+
+    fn finish_known_execution(
+        &mut self,
+        execution: Execution,
+        outcome: crate::notifications::Kind,
+        receipt_reason: Option<&str>,
+        step: &mut Step,
+    ) {
+        use crate::notifications::Kind;
+        let parent = match &execution.phase {
+            ExecutionPhase::Settled {
+                error,
+                yielded: Some(PromptYield::ActiveParent),
+                ..
+            } => {
+                if outcome == Kind::Failed {
+                    let reason = prompt_failure_reason(receipt_reason, error.reply.as_deref());
+                    self.failed_prompt =
+                        Some(reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].into());
+                }
+                if !error.stale {
+                    self.turn_outcome = Some(outcome);
+                }
+                false
+            }
+            ExecutionPhase::Settled {
+                yielded:
+                    Some(PromptYield::EndedParent {
+                        failure_reported: true,
+                    }),
+                ..
+            } => false,
+            ExecutionPhase::Settled {
+                captured,
+                error,
+                yielded: None,
+                ..
+            } if error.stale || self.activity.turn_started() => {
+                // Keep an older failure visible without replacing the newer
+                // parent's outcome or attributing its output to the old run.
+                step.suppress_current_notification = true;
+                if *captured && outcome == Kind::Failed {
+                    let reason = prompt_failure_reason(receipt_reason, error.reply.as_deref());
+                    publish_detached_failure(&execution.request, reason, step);
+                }
+                false
+            }
+            ExecutionPhase::Settled { .. } => !self.activity.turn_started(),
+            _ => !execution.observing(),
+        };
+        execution.finish(outcome, parent, &mut step.events);
+    }
+
+    fn freeze_yielded_execution(&mut self, messages: &Value, step: &mut Step) {
+        self.record_run_boundary_usage(messages, step);
+        let Some(execution) = &mut self.execution else {
+            return;
+        };
+        let ExecutionPhase::Observing {
+            start: ObservedStart::Acknowledged,
+            result,
+        } = &mut execution.phase
+        else {
+            return;
+        };
+        let exact = result.take();
+        if let Some(receipt) = &exact {
+            self.turn_error
+                .report(receipt.outcome, receipt.reason.as_deref(), step);
+        }
+        execution.phase = ExecutionPhase::Settled {
+            captured: true,
+            error: std::mem::take(&mut self.turn_error),
+            legacy: None,
+            yielded: Some(PromptYield::ActiveParent),
+        };
+        RunActivity::Settled.publish(execution.run, &mut step.events);
+        if let Some(receipt) = exact
+            && let Some(execution) = self.execution.take()
+        {
+            self.finish_known_execution(
+                execution,
+                receipt.outcome,
+                receipt.reason.as_deref(),
+                step,
+            );
+            if receipt.session_settled {
+                self.check_session_settlement(step);
+            }
+        }
+    }
+
+    fn check_session_settlement(&mut self, step: &mut Step) {
+        // A transition can close a paused run without another agent_end.
+        // Confirm in the current conversation before retiring the parent.
+        self.confirm_session_settled = true;
+        step.writes.push(self.request("get_state"));
+    }
+
+    fn previous_session_request(&self, id: &str) -> bool {
+        id.strip_prefix("cagents-")
+            .and_then(|sequence| sequence.parse::<u64>().ok())
+            .is_some_and(|sequence| sequence <= self.previous_session_sequence)
+    }
+
+    fn interrupt_switched_run(&mut self, step: &mut Step) {
+        let Some(execution) = self.execution.take() else {
+            return;
+        };
+        let assistant_reason = match execution.phase {
+            ExecutionPhase::Settled { error, .. } => error.reply,
+            ExecutionPhase::Observing {
+                start: ObservedStart::Acknowledged,
+                ..
+            } => self.turn_error.reply.take(),
+            _ => None,
+        };
+        if self.detached_failures.len() == MAX_DETACHED_FAILURES {
+            self.detached_failures.pop_front();
+        }
+        self.detached_failures.push_back(DetachedFailure {
+            request: execution.request,
+            assistant_reason: assistant_reason.map(|reason| {
+                if reason.len() <= MAX_DIAGNOSTIC_BYTES {
+                    reason
+                } else {
+                    reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].into()
+                }
+            }),
+        });
+        RunActivity::Interrupted.publish(execution.run, &mut step.events);
+    }
+
+    fn observe_detached_receipt(&mut self, request: &str, frame: &Value, step: &mut Step) {
+        let status = frame["status"].as_str();
+        if !matches!(status, Some("completed" | "aborted" | "error"))
+            && !(status.is_none() && frame["agentInvoked"] == false)
         {
             return;
         }
-        let execution = self.execution.take().unwrap();
-        use crate::agent_execution::ProviderEvent;
-        if !execution.settled {
-            step.events.push(Event::Execution {
-                run: execution.run,
-                event: ProviderEvent::Settled,
-            });
+        let Some(index) = self
+            .detached_failures
+            .iter()
+            .position(|pending| pending.request == request)
+        else {
+            return;
+        };
+        let pending = self.detached_failures.remove(index).unwrap();
+        if status == Some("error") {
+            let reason = prompt_failure_reason(
+                frame["error"]["message"].as_str(),
+                pending.assistant_reason.as_deref(),
+            );
+            publish_detached_failure(request, reason, step);
         }
-        step.events.push(Event::Execution {
-            run: execution.run,
-            event: ProviderEvent::Finished { outcome },
-        });
-        step.events.push(Event::TurnFinished {
-            key: Some(format!("omp-request:{request}")),
-            outcome,
-        });
     }
 
     fn request(&mut self, kind: &str) -> Value {
@@ -365,13 +881,6 @@ impl Omp {
                 id: id.clone(),
                 activity: self.activity.stamp(),
             });
-            if let Some((probe, _)) = self
-                .execution
-                .as_mut()
-                .and_then(|execution| execution.completion_probe.as_mut())
-            {
-                *probe = id.clone();
-            }
         }
         if kind == "get_branch_messages" {
             self.branch_request = Some(id.clone());
@@ -391,10 +900,7 @@ impl Omp {
         } else {
             "Ready"
         };
-        Event::Status {
-            busy,
-            detail: detail.into(),
-        }
+        self.activity.status(detail)
     }
 
     fn refresh(&mut self) -> Step {
@@ -413,16 +919,25 @@ impl Omp {
         ] {
             step.writes.push(self.request(kind));
         }
-        if self.children_request.is_none() {
-            let request = self.request("get_subagents");
-            self.children_request = Some(text(&request, "id").into());
-            step.writes.push(request);
-        }
+        self.request_child_roster(&mut step);
         step
     }
+    fn request_child_roster(&mut self, step: &mut Step) {
+        if self.children_request.is_none() {
+            let request = self.request("get_subagents");
+            self.children_request = Some(ChildRosterRequest {
+                id: text(&request, "id").into(),
+                finished: Some(self.child_finished.iter().cloned().collect()),
+            });
+            step.writes.push(request);
+        }
+    }
     fn child(&mut self, id: &str) -> Option<&mut Child> {
+        if !valid_child_id(id) {
+            return None;
+        }
         if !self.children.contains_key(id)
-            && self.children.len() >= 32
+            && self.children.len() >= MAX_CHILDREN
             && let Some(old) = self.child_finished.pop_front()
         {
             self.children.remove(&old);
@@ -431,10 +946,7 @@ impl Omp {
             self.child_buffer.remove(&old);
             self.child_requests.retain(|_, id| id != &old);
         }
-        if id.is_empty()
-            || id.len() > 256
-            || (!self.children.contains_key(id) && self.children.len() >= 32)
-        {
+        if !self.children.contains_key(id) && self.children.len() >= MAX_CHILDREN {
             return None;
         }
         Some(self.children.entry(id.into()).or_default())
@@ -450,12 +962,13 @@ impl Omp {
         self.child_buffer.insert(id.into(), ChildBuffer::default());
         step.writes.push(request);
     }
-    fn child_metadata(&mut self, payload: &Value, step: &mut Step) -> Result<(), String> {
-        let progress = if payload["progress"].is_object() {
-            &payload["progress"]
-        } else {
-            payload
-        };
+    fn child_metadata(
+        &mut self,
+        payload: &Value,
+        started: bool,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        let progress = child_progress(payload);
         let id = text(progress, "id");
         let status = match text(progress, "status") {
             "completed" => ToolStatus::Succeeded,
@@ -463,6 +976,19 @@ impl Omp {
             "aborted" => ToolStatus::Stopped,
             _ => ToolStatus::Running,
         };
+        if valid_child_id(id)
+            && let Some(request) = &mut self.children_request
+            && let Some(finished) = &mut request.finished
+        {
+            if started {
+                finished.remove(id);
+            } else if status != ToolStatus::Running {
+                finished.insert(id.into());
+                if finished.len() > MAX_ROSTER_FINISHED {
+                    request.finished = None;
+                }
+            }
+        }
         if self.child(id).is_none() {
             return Ok(());
         }
@@ -518,10 +1044,10 @@ impl Omp {
             // will be discarded rather than overwrite newer text.
             self.child_requests.retain(|_, child| child != id);
             self.child_loaded.insert(id.into());
-            self.finish_child_history(id, &[], Some(frame), step)?;
+            self.finish_child_history(id, Vec::new(), Some(frame), step)?;
         } else if let Some(child) = self.child(id) {
             match frame {
-                ChildFrame::Content(event) => child.receive(id, event, false, step)?,
+                ChildFrame::Content(event) => child.receive(id, event, None, false, step)?,
                 ChildFrame::Status(status) => child.settle(id, status, None, step),
             }
         }
@@ -530,49 +1056,69 @@ impl Omp {
     fn finish_child_history(
         &mut self,
         id: &str,
-        messages: &[Value],
+        mut messages: Vec<Value>,
         next: Option<ChildFrame>,
         step: &mut Step,
     ) -> Result<(), String> {
         let Some(child) = self.children.get_mut(id) else {
             return Ok(());
         };
-        let history_tail = child.history(id, messages, step);
-        let history_timestamp = history_tail.and_then(|message| message["timestamp"].as_u64());
+        let (history_tail, mut keys) = child.history(id, &messages, step);
+        let history_timestamp =
+            history_tail.and_then(|index| messages[index]["timestamp"].as_u64());
         let saved_error = history_tail
             .and(child.pending_error.as_ref())
             .map(|error| error.key.clone());
-        let buffered = self.child_buffer.remove(id).unwrap_or_default();
+        let mut buffered = self.child_buffer.remove(id).unwrap_or_default().frames;
+        buffered.extend(next);
+        let mut overlaps = child_history_overlaps(&messages, &buffered);
+        let pending = trailing_child_overlaps(&messages, &buffered, &mut overlaps);
         let mut live_timestamp = None;
+        let mut older_than_history = false;
         let mut latest_status = ToolStatus::Running;
-        for frame in buffered.frames.into_iter().chain(next) {
+        for (frame, overlap) in buffered.into_iter().zip(overlaps) {
             match frame {
                 ChildFrame::Content(event) => {
                     if let Some(message) = child_exchange(&event) {
-                        live_timestamp = message["timestamp"].as_u64();
+                        let timestamp = message["timestamp"].as_u64();
+                        // The snapshot may already include a successful retry.
+                        // An overlap identifies the exact saved occurrence, even
+                        // when both replies share the same timestamp.
+                        if let Some((live, history)) = overlap.zip(history_tail) {
+                            older_than_history = live < history;
+                        } else if text(&event, "type") == "message_end"
+                            || timestamp != live_timestamp
+                        {
+                            older_than_history = timestamp
+                                .zip(history_timestamp)
+                                .is_some_and(|(live, history)| live < history);
+                        }
+                        live_timestamp = timestamp;
                     }
-                    // The snapshot may already include a successful retry.
-                    // Replay content without restoring an older diagnostic.
-                    let older_than_history = live_timestamp
-                        .zip(history_timestamp)
-                        .is_some_and(|(live, history)| live < history);
-                    child.receive(id, event, older_than_history, step)?;
+                    let saved_key = overlap.map(|index| keys[index].as_str());
+                    child.receive(id, event, saved_key, older_than_history, step)?;
                 }
                 ChildFrame::Status(status) => {
                     latest_status = status;
                     // Settle a buffered run in stream order, so a restarted
                     // child can retain its earlier failure. Defer a snapshot
                     // reply if it could belong to the newer run instead.
-                    if history_timestamp.is_none()
-                        || live_timestamp
-                            .zip(history_timestamp)
-                            .is_some_and(|(live, history)| live >= history)
+                    if !older_than_history
+                        && (history_timestamp.is_none() || live_timestamp.is_some())
                     {
                         child.settle(id, status, saved_error.as_deref(), step);
                     }
                 }
             }
         }
+        child.pending_overlaps = pending
+            .into_iter()
+            .map(|index| PendingChildOverlap {
+                key: std::mem::take(&mut keys[index]),
+                message: std::mem::take(&mut messages[index]),
+                older_than_history: history_tail.is_some_and(|tail| index < tail),
+            })
+            .collect();
         child.settle(id, latest_status, saved_error.as_deref(), step);
         Ok(())
     }
@@ -580,6 +1126,7 @@ impl Omp {
         if cursor.is_none() {
             self.history_error = Some(None);
             self.history_opening = Some(None);
+            self.history_messages = MessageOccurrences::default();
         }
         let mut request = self.request("get_messages_page");
         request["limit"] = 100.into();
@@ -589,7 +1136,7 @@ impl Omp {
         self.history_request = request["id"].as_str().map(str::to_owned);
         request
     }
-    fn message_items(&mut self, message: &Value) -> Vec<Item> {
+    fn message_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
         let role_name = text(message, "role");
         let role = match role_name {
             "user" => Role::User,
@@ -618,7 +1165,6 @@ impl Omp {
                 at: None,
             }];
         }
-        let key = message_key(message);
         if let Some(content) = message["content"].as_str() {
             return vec![Item {
                 id: format!("{key}:0"),
@@ -976,29 +1522,17 @@ impl Adapter for Omp {
             .and_then(|frame| frame["id"].as_str())
             .ok_or("OMP did not create the prompt request")?
             .to_owned();
+        let key = format!("omp-request:{request}");
         self.turn_error = TurnError::default();
         self.execution = Some(Execution {
             run,
-            request: request.clone(),
-            accepted: false,
-            acknowledged_start: false,
-            observing: false,
-            settled: false,
+            phase: ExecutionPhase::Submitted,
             usage_before: self.usage.clone(),
             session: self.session_id.clone(),
-            completion_probe: None,
-            completion_outcome: None,
-            turn_error: None,
+            request,
         });
-        step.events.insert(
-            0,
-            Event::Execution {
-                run,
-                event: crate::agent_execution::ProviderEvent::Started {
-                    key: format!("omp-request:{request}"),
-                },
-            },
-        );
+        step.events
+            .insert(0, RunActivity::Started { key }.event(run));
         Ok(step)
     }
     fn initialize(&mut self) -> Result<Step, String> {
@@ -1072,6 +1606,15 @@ impl Adapter for Omp {
                 }
                 request["message"]=message.into(); if !images.is_empty(){request["images"]=images.into();}
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
+                if mode == PromptMode::Send {
+                    self.direct_prompt = Some(DirectPrompt {
+                        id: text(&request, "id").into(),
+                        session: self.session_id.clone(),
+                        start: DirectStart::Submitted,
+                    });
+                    self.activity.set_reserved(true);
+                    step.events.push(self.activity_status());
+                }
                 step.writes.push(request);
             }
             Command::Interrupt => {
@@ -1138,7 +1681,7 @@ impl Adapter for Omp {
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let pending_children = &self.child_requests;
-        let frame = match self.chunks.read(frame, |prefix| {
+        let mut frame = match self.chunks.read(frame, |prefix| {
             optional_child_history(prefix, pending_children)
         })? {
             chunks::Read::Pending => return Ok(Step::default()),
@@ -1151,7 +1694,7 @@ impl Adapter for Omp {
         let mut execution_scope = self
             .execution
             .as_ref()
-            .filter(|execution| execution.observing && !execution.settled)
+            .filter(|execution| execution.capturing())
             .map(|execution| execution.run);
         match text(&frame, "type") {
             "ready" => {
@@ -1166,12 +1709,16 @@ impl Adapter for Omp {
                     };
                     let messages = if frame["success"] == true {
                         self.child_loaded.insert(id.clone());
-                        frame["data"]["messages"]
-                            .as_array()
-                            .map(Vec::as_slice)
-                            .unwrap_or_default()
+                        match frame
+                            .get_mut("data")
+                            .and_then(|data| data.get_mut("messages"))
+                            .map(Value::take)
+                        {
+                            Some(Value::Array(messages)) => messages,
+                            _ => Vec::new(),
+                        }
                     } else {
-                        &[]
+                        Vec::new()
                     };
                     self.finish_child_history(&id, messages, None, &mut step)?;
                     return Ok(step);
@@ -1179,6 +1726,17 @@ impl Adapter for Omp {
                 // Replies may arrive after a local extension has switched sessions.
                 // Only the current state request and current page may mutate the view.
                 let command = text(&frame, "command");
+                if command == "prompt" {
+                    let id = text(&frame, "id");
+                    let exact_result = self.execution.as_ref().is_some_and(|execution| {
+                        execution.request == id && execution.observed_result().is_some()
+                    });
+                    if self.previous_session_request(id) || exact_result {
+                        // A reordered response cannot replace exact terminal
+                        // proof or report failure in a different conversation.
+                        return Ok(step);
+                    }
+                }
                 let state_request = if command == "get_state" {
                     let Some(request) = self
                         .state_request
@@ -1190,9 +1748,19 @@ impl Adapter for Omp {
                 } else {
                     None
                 };
+                let roster_finished = if command == "get_subagents" {
+                    let Some(request) = self
+                        .children_request
+                        .take_if(|request| frame["id"].as_str() == Some(request.id.as_str()))
+                    else {
+                        return Ok(step);
+                    };
+                    request.finished
+                } else {
+                    None
+                };
                 let pending = match command {
                     "get_messages_page" => Some(&mut self.history_request),
-                    "get_subagents" => Some(&mut self.children_request),
                     "set_subagent_subscription" => Some(&mut self.subscription_request),
                     "get_branch_messages" => Some(&mut self.branch_request),
                     "compact" => Some(&mut self.compact_request),
@@ -1240,20 +1808,18 @@ impl Adapter for Omp {
                         message: error.into(),
                         fatal,
                     });
-                    if command == "prompt" {
+                    if command == "prompt" && success == Some(false) {
                         // Only the exact refused prompt's error belongs to its
                         // run. A refusal can arrive before any stream scope.
                         let request = text(&frame, "id");
+                        self.observe_direct_prompt(DirectEvidence::Resolved(request));
                         if let Some(execution) = self
                             .execution
                             .as_ref()
                             .filter(|execution| execution.request == request)
                             && has_diagnostic(error)
                         {
-                            step.events.push(Event::Execution {
-                                run: execution.run,
-                                event: crate::agent_execution::ProviderEvent::Scope,
-                            });
+                            RunActivity::Scope.publish(execution.run, &mut step.events);
                         }
                         if !self.activity.is_busy() {
                             step.events.push(self.activity_status());
@@ -1261,18 +1827,22 @@ impl Adapter for Omp {
                         self.finish_execution(
                             request,
                             crate::notifications::Kind::Failed,
+                            Some(error),
                             &mut step,
                         );
                     }
                     return Ok(step);
                 }
                 let data = &frame["data"];
+                if command == "prompt" && data["agentInvoked"].as_bool() != Some(false) {
+                    self.accept_direct_prompt(text(&frame, "id"), &mut step);
+                }
                 if command == "prompt"
                     && let Some(execution) = self.execution.as_mut().filter(|execution| {
                         frame["id"].as_str() == Some(execution.request.as_str())
                     })
                 {
-                    execution.accepted = true;
+                    execution.accept();
                 }
                 match command {
                     "negotiate_protocol" => step = self.refresh(),
@@ -1308,14 +1878,21 @@ impl Adapter for Omp {
                             .as_deref()
                             .is_some_and(|previous| previous != id)
                         {
+                            self.interrupt_switched_run(&mut step);
+                            self.previous_session_sequence = self.sequence;
                             requested_at = self.activity.switch_conversation(request.activity);
+                            self.direct_prompt = None;
                             self.legacy_continuation = None;
                             self.ready = false;
                             self.history_request = None;
                             self.history_error = None;
                             self.history_opening = None;
+                            self.history_messages = MessageOccurrences::default();
+                            self.messages = MessageKeys::default();
                             self.turn_outcome = None;
-                            self.reset_current_turn_error();
+                            self.turn_error = TurnError::default();
+                            self.failed_prompt = None;
+                            self.confirm_session_settled = false;
                             self.requests.clear();
                             self.calls.clear();
                             self.call_order.clear();
@@ -1359,21 +1936,55 @@ impl Adapter for Omp {
                         let streaming = data["isStreaming"].as_bool();
                         let compacting = data["isCompacting"].as_bool();
                         let idle = streaming == Some(false) && compacting == Some(false);
+                        let current = requested_at == Some(self.activity.stamp());
                         if let Some(requested_at) = requested_at {
+                            let settled = current
+                                && self.confirm_session_settled
+                                && data["isSettled"] == true;
                             let stopped = idle
-                                && self.activity.stamp() == requested_at
+                                && current
                                 && matches!(
                                     self.legacy_continuation,
                                     Some(LegacyContinuation::AwaitingIdle)
                                 );
                             self.activity
                                 .observe_snapshot(requested_at, streaming, compacting);
-                            if stopped {
+                            if settled {
+                                self.end_parent_turn(None, &mut step);
+                            } else if stopped {
                                 self.legacy_continuation = None;
-                                if self.activity.end_turn() {
-                                    step.events.push(Event::TurnSettled);
+                                self.failed_prompt = None;
+                                self.confirm_session_settled = false;
+                                if let Some(Execution {
+                                    phase: ExecutionPhase::Settled { yielded, .. },
+                                    ..
+                                }) = &mut self.execution
+                                {
+                                    *yielded = None;
+                                }
+                                if self.retire_parent_turn() {
+                                    TurnBoundary::Settled.publish(&mut step.events);
                                 }
                             }
+                        }
+                        if current
+                            && idle
+                            && !self.activity.turn_is_busy()
+                            && data.get("isSettled").is_none()
+                            && let Some(prompt) = self.direct_prompt.as_ref().filter(|prompt| {
+                                prompt.session.as_deref() == Some(id)
+                                    && matches!(prompt.start, DirectStart::AwaitingLegacyIdle)
+                            })
+                        {
+                            // The exact prompt has an ACK and no remaining
+                            // activity. A legacy peer supplies no outcome for
+                            // the uncorrelated terminal frame.
+                            if let Some(execution) =
+                                self.execution.take_if(|run| run.request == prompt.id)
+                            {
+                                RunActivity::Interrupted.publish(execution.run, &mut step.events);
+                            }
+                            self.release_direct_prompt();
                         }
                         if self.activity.awaits_snapshot() {
                             step.writes.push(self.request("get_state"));
@@ -1435,17 +2046,25 @@ impl Adapter for Omp {
                         step.events.push(Event::Usage(self.usage.clone()));
                         // OMP added isSettled and prompt_result together. A modern
                         // idle snapshot can precede the exact prompt outcome.
-                        if idle
+                        if current
+                            && idle
+                            && !self.activity.is_busy()
                             && data.get("isSettled").is_none()
-                            && let Some((request, outcome)) =
-                                self.execution.as_ref().and_then(|execution| {
-                                    let (probe, outcome) = execution.completion_probe.as_ref()?;
-                                    (frame["id"].as_str() == Some(probe.as_str())
-                                        && execution.session.as_deref() == Some(id))
-                                    .then(|| (execution.request.clone(), *outcome))
-                                })
+                            && let Some(outcome) = self
+                                .execution
+                                .as_ref()
+                                .and_then(|execution| execution.legacy_outcome(id))
+                            && let Some(execution) = self.execution.take()
                         {
-                            self.finish_execution(&request, outcome, &mut step);
+                            if outcome == crate::notifications::Kind::Interrupted {
+                                RunActivity::Interrupted.publish(execution.run, &mut step.events);
+                            } else {
+                                let stale = matches!(
+                                    &execution.phase,
+                                    ExecutionPhase::Settled { error, .. } if error.stale
+                                );
+                                execution.finish(outcome, !stale, &mut step.events);
+                            }
                         }
                     }
                     "get_available_models" => {
@@ -1487,14 +2106,19 @@ impl Adapter for Omp {
                         });
                     }
                     "get_subagents" => {
+                        let Some(finished) = roster_finished else {
+                            self.request_child_roster(&mut step);
+                            return Ok(step);
+                        };
                         for agent in data["subagents"]
                             .as_array()
                             .or_else(|| data.as_array())
                             .into_iter()
                             .flatten()
-                            .take(32)
+                            .filter(|agent| !finished.contains(text(child_progress(agent), "id")))
+                            .take(MAX_CHILDREN)
                         {
-                            self.child_metadata(agent, &mut step)?;
+                            self.child_metadata(agent, false, &mut step)?;
                         }
                     }
                     "set_subagent_subscription" => {
@@ -1547,9 +2171,10 @@ impl Adapter for Omp {
                             if is_exchange_message(message)
                                 && let Some(error) = &mut self.history_error
                             {
-                                *error = assistant_error(message).map(|reply| reply.reason);
+                                *error = assistant_error_reason(message).map(str::to_owned);
                             }
-                            let items = self.message_items(message);
+                            let key = self.messages.saved(message, &mut self.history_messages);
+                            let items = self.message_items(message, &key);
                             if let Some(opening) = &mut self.history_opening {
                                 for item in &items {
                                     chat::OpeningTitle::observe(opening, item);
@@ -1560,6 +2185,7 @@ impl Adapter for Omp {
                         if let Some(cursor) = cursor.as_str() {
                             step.writes.push(self.history_page(Some(cursor)));
                         } else {
+                            self.history_messages = MessageOccurrences::default();
                             if let Some(opening) = self.history_opening.take() {
                                 if let Some(title) = opening {
                                     step.events.push(Event::OpeningTitle(title));
@@ -1599,10 +2225,16 @@ impl Adapter for Omp {
                         }
                     }
                     "prompt" if data["agentInvoked"].as_bool() == Some(false) => {
+                        let resolved = self
+                            .observe_direct_prompt(DirectEvidence::Resolved(text(&frame, "id")));
                         step = self.refresh();
+                        if resolved {
+                            step.events.push(self.activity_status());
+                        }
                         self.finish_execution(
                             text(&frame, "id"),
                             crate::notifications::Kind::Succeeded,
+                            None,
                             &mut step,
                         );
                     }
@@ -1612,17 +2244,13 @@ impl Adapter for Omp {
             "queue_update" => {
                 step.writes.push(self.request("get_state"));
             }
-            "message_start" | "message_end" => {
-                if text(&frame, "type") == "message_start"
-                    && text(&frame["message"], "role") == "user"
-                {
+            kind @ ("message_start" | "message_end") => {
+                if kind == "message_start" && text(&frame["message"], "role") == "user" {
                     step.writes.push(self.request("get_state"));
                 }
                 // Only an assistant stop reason describes the turn outcome;
                 // a failed tool can be recovered from in the same turn.
-                if text(&frame, "type") == "message_end"
-                    && text(&frame["message"], "role") == "assistant"
-                {
+                if kind == "message_end" && text(&frame["message"], "role") == "assistant" {
                     use crate::notifications::Kind;
                     self.turn_outcome = match text(&frame["message"], "stopReason") {
                         "error" => Some(Kind::Failed),
@@ -1630,10 +2258,13 @@ impl Adapter for Omp {
                         "stop" | "length" => Some(Kind::Succeeded),
                         _ => None,
                     };
-                    self.turn_error.reply = assistant_error(&frame["message"]);
+                    self.turn_error.reply =
+                        assistant_error_reason(&frame["message"]).map(str::to_owned);
                 }
+                let message = &frame["message"];
+                let key = self.messages.live(kind, message);
                 step.events.extend(
-                    self.message_items(&frame["message"])
+                    self.message_items(message, &key)
                         .into_iter()
                         .map(Event::Item),
                 );
@@ -1641,13 +2272,11 @@ impl Adapter for Omp {
             "message_update" => {
                 let event = &frame["assistantMessageEvent"];
                 let kind = text(event, "type");
+                let message = stream_message(&frame);
                 if matches!(kind, "text_delta" | "thinking_delta") {
+                    let key = self.messages.live("message_update", message);
                     step.events.push(Event::TextDelta {
-                        id: format!(
-                            "{}:{}",
-                            message_key(&frame["message"]),
-                            event["contentIndex"].as_u64().unwrap_or(0)
-                        ),
+                        id: format!("{key}:{}", event["contentIndex"].as_u64().unwrap_or(0)),
                         role: Role::Assistant,
                         thinking: kind == "thinking_delta",
                         delta: text(event, "delta").into(),
@@ -1715,7 +2344,10 @@ impl Adapter for Omp {
                 }));
             }
             "subagent_lifecycle" | "subagent_progress" => {
-                self.child_metadata(&frame["payload"], &mut step)?;
+                let payload = &frame["payload"];
+                let started =
+                    frame["type"] == "subagent_lifecycle" && payload["status"] == "started";
+                self.child_metadata(payload, started, &mut step)?;
             }
             "subagent_event" => {
                 self.child_frame(
@@ -1743,25 +2375,23 @@ impl Adapter for Omp {
             }
             "agent_start" => {
                 self.legacy_continuation = None;
-                step.events.push(Event::TurnStarted);
-                if self.activity.start_turn() {
-                    step.events.push(Event::TurnStartConfirmed);
+                let resumed = self.activity.paused();
+                let started = self.activity.start_turn();
+                if started || resumed {
+                    self.confirm_session_settled = false;
+                    self.turn_outcome = None;
+                    self.turn_error = TurnError::default();
+                    self.history_error = None;
                 }
-                self.turn_outcome = None;
-                self.reset_current_turn_error();
-                self.history_error = None;
-                if let Some(execution) = &mut self.execution {
-                    // An old idle reply cannot finish a run after a newer
-                    // autonomous/extension turn has begun.
-                    execution.completion_probe = None;
-                }
-                if let Some(execution) = self
-                    .execution
-                    .as_mut()
-                    .filter(|execution| !execution.settled)
-                {
-                    execution.observing = true;
-                    execution.acknowledged_start = execution.accepted;
+                if started {
+                    self.observe_direct_prompt(DirectEvidence::Started);
+                    TurnBoundary::Started.publish(&mut step.events);
+                    TurnBoundary::StartConfirmed.publish(&mut step.events);
+                    if let Some(execution) = &mut self.execution {
+                        execution.observe_start();
+                    }
+                } else if resumed && let Some(execution) = &mut self.execution {
+                    execution.observe_resume();
                 }
                 step.events.push(self.activity_status());
             }
@@ -1775,10 +2405,19 @@ impl Adapter for Omp {
                 step.events.push(self.activity_status());
             }
             "agent_end" if agent_continues(&frame) => {
-                // OMP can yield for maintenance or asynchronous delivery and
-                // resume the same run. Older runtimes omit this field, so only
-                // an explicit false excludes the terminal boundary below.
+                // A model yield fixes the prompt's output even while the
+                // conversation can resume. Maintenance pauses keep capturing.
                 self.activity.continue_turn();
+                if frame["yielded"] == true {
+                    self.freeze_yielded_execution(&frame["messages"], &mut step);
+                } else if self
+                    .execution
+                    .as_ref()
+                    .and_then(Execution::observed_result)
+                    .is_some_and(|result| result.session_settled)
+                {
+                    self.check_session_settlement(&mut step);
+                }
                 self.legacy_continuation = frame
                     .get("yielded")
                     .is_none()
@@ -1786,78 +2425,46 @@ impl Adapter for Omp {
                 step.events.push(self.activity_status());
             }
             "agent_end" => {
-                self.legacy_continuation = None;
-                let finished = self.activity.end_turn();
-                let outcome = finished.then(|| self.turn_outcome.take()).flatten();
-                step = self.refresh();
-                // A failed assistant reply may be retried within the turn.
-                // Show its reason only once the final outcome is known.
-                if finished && outcome == Some(crate::notifications::Kind::Failed) {
-                    self.turn_error
-                        .report(crate::notifications::Kind::Failed, None, &mut step);
-                }
-                if finished
-                    && let Some(execution) = self
-                        .execution
-                        .as_ref()
-                        .filter(|execution| !execution.settled)
-                    && let Some(usage) =
-                        terminal_run_usage(&execution.usage_before, &frame["messages"])
-                {
-                    self.usage.input_tokens = usage.input_tokens;
-                    self.usage.output_tokens = usage.output_tokens;
-                    self.usage.cost_microusd = usage.cost_microusd;
-                    step.events.push(Event::Usage(self.usage.clone()));
-                }
-                if finished {
-                    step.events.push(Event::TurnSettled);
-                }
-                if finished
-                    && self.execution.is_none()
-                    && let Some(outcome) = outcome
-                {
-                    step.events.push(Event::TurnFinished { key: None, outcome });
-                }
-                if finished
-                    && let Some(execution) = self
-                        .execution
-                        .as_mut()
-                        .filter(|execution| execution.observing && !execution.settled)
-                {
-                    execution.turn_error = Some(std::mem::take(&mut self.turn_error));
-                    execution.settled = true;
-                    execution.observing = false;
-                    if execution.acknowledged_start
-                        && let Some(outcome) = outcome
-                    {
-                        execution.completion_outcome = Some(outcome);
-                    }
-                    step.events.push(Event::Execution {
-                        run: execution.run,
-                        event: crate::agent_execution::ProviderEvent::Settled,
-                    });
-                }
-                if finished
-                    && let Some(execution) = self
-                        .execution
-                        .as_mut()
-                        .filter(|execution| execution.settled)
-                    && let Some(outcome) = execution.completion_outcome
-                    && let Some(probe) = &self.state_request
-                {
-                    execution.completion_probe = Some((probe.id.clone(), outcome));
-                }
+                self.end_parent_turn(Some(&frame["messages"]), &mut step);
+                step.writes = self.refresh().writes;
                 step.events.push(self.activity_status());
             }
             "extension_ui_request" => return self.extension(&frame),
             "available_commands_update" => step.events.extend(commands(&frame)),
+            "session_settled"
+                if self.activity.turn_started()
+                    && (self.activity.paused()
+                        || self.execution.as_ref().is_none_or(Execution::settled)) =>
+            {
+                self.check_session_settlement(&mut step);
+            }
             "prompt_result" => {
-                if let Some(execution) = self
+                let request = text(&frame, "id");
+                if self.previous_session_request(request) {
+                    self.observe_detached_receipt(request, &frame, &mut step);
+                    return Ok(step);
+                }
+                if !self
                     .execution
-                    .as_mut()
-                    .filter(|execution| frame["id"].as_str() == Some(execution.request.as_str()))
+                    .as_ref()
+                    .is_some_and(|run| run.request == request)
                 {
-                    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+                    execution_scope = None;
+                }
+                let invoked = frame["agentInvoked"].as_bool() != Some(false);
+                if (matches!(
+                    frame["status"].as_str(),
+                    Some("completed" | "aborted" | "error")
+                ) || (!invoked && frame["status"].is_null()))
+                    && self.observe_direct_prompt(DirectEvidence::Resolved(request))
+                {
+                    step.events.push(self.activity_status());
+                }
+                if let Some(execution) = self.execution.as_mut().filter(|execution| {
+                    frame["id"].as_str() == Some(execution.request.as_str())
+                        && execution.observed_result().is_none()
+                }) {
+                    use crate::notifications::Kind;
                     let outcome = match frame["status"].as_str() {
                         Some("completed") => Kind::Succeeded,
                         Some("aborted") => Kind::Cancelled,
@@ -1870,34 +2477,47 @@ impl Adapter for Omp {
                         }
                     };
                     let reason = frame["error"]["message"].as_str();
-                    if let Some(error) = &mut execution.turn_error {
-                        step.suppress_current_notification = error.stale;
-                        let receipt_reason = error.reply.is_none() && reason.is_some();
-                        if error.report(outcome, reason, &mut step)
-                            && outcome == Kind::Failed
-                            && receipt_reason
-                        {
-                            // This frame's sole error is the reason from the
-                            // exact result receipt for an already settled run.
-                            step.events.push(Event::Execution {
-                                run: execution.run,
-                                event: ProviderEvent::Scope,
-                            });
-                        }
-                    } else if outcome == Kind::Failed && !execution.observing {
-                        // Before any observed start, the exact receipt supplies
-                        // the reason for this run rather than the live turn error.
-                        if let Some(message) = reason {
-                            execution_scope = has_diagnostic(message).then_some(execution.run);
-                            step.events.push(Event::Error {
-                                message: message.into(),
-                                fatal: false,
-                            });
+                    let session_settled = frame["sessionSettled"] == true;
+                    if invoked && execution.defer_result(outcome, reason, session_settled) {
+                        if session_settled && self.activity.paused() {
+                            self.check_session_settlement(&mut step);
                         }
                     } else {
-                        self.turn_error.report(outcome, reason, &mut step);
+                        let mut check_settlement = false;
+                        if let ExecutionPhase::Settled { error, yielded, .. } = &mut execution.phase
+                        {
+                            step.suppress_current_notification = error.stale
+                                && !matches!(
+                                    yielded,
+                                    Some(PromptYield::EndedParent {
+                                        failure_reported: false,
+                                    })
+                                );
+                            if error.report(outcome, reason, &mut step) && outcome == Kind::Failed {
+                                // This exact result owns its fallback diagnostic
+                                // and the assistant reason saved with the capture.
+                                RunActivity::Scope.publish(execution.run, &mut step.events);
+                            }
+                            check_settlement = session_settled
+                                && matches!(yielded, Some(PromptYield::ActiveParent));
+                        } else if outcome == Kind::Failed && !execution.capturing() {
+                            // Before an acknowledged start, the exact receipt supplies
+                            // the reason for this run rather than the live turn error.
+                            if let Some(message) = reason {
+                                execution_scope = has_diagnostic(message).then_some(execution.run);
+                                step.events.push(Event::Error {
+                                    message: message.into(),
+                                    fatal: false,
+                                });
+                            }
+                        } else {
+                            self.turn_error.report(outcome, reason, &mut step);
+                        }
+                        self.finish_execution(request, outcome, reason, &mut step);
+                        if check_settlement {
+                            self.check_session_settlement(&mut step);
+                        }
                     }
-                    self.finish_execution(text(&frame, "id"), outcome, &mut step);
                 }
                 if frame["agentInvoked"].as_bool() == Some(false) {
                     let refresh = self.refresh();
@@ -1913,10 +2533,7 @@ impl Adapter for Omp {
                 "message_start" | "message_update" | "message_end" | "agent_end" | "prompt_result"
             )
         {
-            step.events.push(Event::Execution {
-                run,
-                event: crate::agent_execution::ProviderEvent::Scope,
-            });
+            RunActivity::Scope.publish(run, &mut step.events);
         }
         Ok(step)
     }
@@ -1928,7 +2545,30 @@ fn has_diagnostic(reason: &str) -> bool {
         .is_empty()
 }
 
-fn terminal_run_usage(before: &chat::Usage, messages: &Value) -> Option<chat::Usage> {
+fn prompt_failure_reason<'a>(
+    receipt_reason: Option<&'a str>,
+    assistant_reason: Option<&'a str>,
+) -> &'a str {
+    receipt_reason
+        .filter(|reason| has_diagnostic(reason))
+        .or(assistant_reason)
+        .unwrap_or("Oh My Pi did not report why the prompt failed.")
+}
+
+fn publish_detached_failure(request: &str, reason: &str, step: &mut Step) {
+    step.suppress_current_notification = true;
+    step.detached_turn_content = Some(crate::notifications::Content {
+        preview: crate::notifications::presentation::preview(reason),
+        ..Default::default()
+    });
+    TurnBoundary::Finished {
+        key: Some(format!("omp-request:{request}")),
+        outcome: crate::notifications::Kind::Failed,
+    }
+    .publish(&mut step.events);
+}
+
+fn run_boundary_usage(before: &chat::Usage, messages: &Value) -> Option<chat::Usage> {
     let mut usage = before.clone();
     let mut observed = false;
     for message in messages
@@ -1948,6 +2588,17 @@ fn terminal_run_usage(before: &chat::Usage, messages: &Value) -> Option<chat::Us
         });
     }
     observed.then_some(usage)
+}
+
+fn valid_child_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256
+}
+
+fn child_progress(payload: &Value) -> &Value {
+    payload
+        .get("progress")
+        .filter(|progress| progress.is_object())
+        .unwrap_or(payload)
 }
 
 fn optional_child_history(prefix: &[u8], pending: &HashMap<String, String>) -> Option<String> {
@@ -2051,10 +2702,257 @@ enum ChildFrame {
     Status(ToolStatus),
 }
 
+// A child can finish messages while its disk snapshot is in flight. Match
+// buffered message lifecycles backwards to the saved occurrences so their
+// partials cannot add rows or replace the completed snapshot.
+fn child_history_overlaps(messages: &[Value], frames: &[ChildFrame]) -> Vec<Option<usize>> {
+    let mut matches = vec![None; frames.len()];
+    if messages.is_empty() {
+        return matches;
+    }
+    let mut active = HashMap::new();
+    let mut before = messages.len();
+    for (index, (frame, found)) in frames.iter().zip(&mut matches).enumerate().rev() {
+        let ChildFrame::Content(frame) = frame else {
+            continue;
+        };
+        let kind = text(frame, "type");
+        if kind == "agent_end" {
+            if let Some(message) = child_exchange(frame) {
+                // The summary can repeat a completion earlier in the buffer.
+                // Match it without consuming another saved occurrence.
+                *found = messages[..before]
+                    .iter()
+                    .rposition(|saved| child_history_message_matches(saved, message));
+            }
+            continue;
+        }
+        if !matches!(kind, "message_start" | "message_update" | "message_end") {
+            continue;
+        }
+        let message = stream_message(frame);
+        let role = text(message, "role");
+        if role.is_empty() || role == "toolResult" {
+            continue;
+        }
+        if kind == "message_end" {
+            active.remove(role);
+        }
+        let matched = active.entry(role).or_insert_with(|| {
+            if kind == "message_end" {
+                return messages[..before]
+                    .iter()
+                    .rposition(|saved| child_history_message_matches(saved, message));
+            }
+            if kind == "message_update" && !buffered_message_started(&frames[..index], role) {
+                return messages[..before]
+                    .iter()
+                    .rposition(|saved| child_history_content_matches(saved, message));
+            }
+            None
+        });
+        *found = *matched;
+        if matches!(kind, "message_start" | "message_end")
+            && let Some(index) = *matched
+        {
+            before = before.min(index);
+        }
+        if kind == "message_start" {
+            active.remove(role);
+        }
+    }
+    matches
+}
+
+fn child_history_message_matches(saved: &Value, live: &Value) -> bool {
+    child_history_content_matches(saved, live)
+        && saved["stopReason"] == live["stopReason"]
+        && saved["errorMessage"] == live["errorMessage"]
+        && compatible_response_ids(text(saved, "responseId"), text(live, "responseId"))
+        && !matches!((saved["completedAt"].as_u64(), live["completedAt"].as_u64()),
+            (Some(saved), Some(live)) if saved != live)
+}
+
+fn child_history_content_matches(saved: &Value, live: &Value) -> bool {
+    text(saved, "role") == text(live, "role")
+        && saved["timestamp"] == live["timestamp"]
+        && live.get("content").is_some()
+        && saved["content"] == live["content"]
+}
+
+fn compatible_response_ids(first: &str, second: &str) -> bool {
+    first.is_empty() || second.is_empty() || first == second
+}
+
+fn buffered_message_started(frames: &[ChildFrame], role: &str) -> bool {
+    frames
+        .iter()
+        .rev()
+        .filter_map(|frame| match frame {
+            ChildFrame::Content(frame) => Some(frame),
+            ChildFrame::Status(_) => None,
+        })
+        .map(|frame| (text(frame, "type"), text(&frame["message"], "role")))
+        .find(|(kind, frame_role)| {
+            matches!(*kind, "message_start" | "message_end") && *frame_role == role
+        })
+        .is_some_and(|(kind, _)| kind == "message_start")
+}
+
+// An OMP worker can write its reply before the RPC thread receives the end
+// event. Completed frames have first claim on saved occurrences. A trailing
+// stream can tentatively reuse a later saved row until we see its actual end.
+fn trailing_child_overlaps(
+    messages: &[Value],
+    frames: &[ChildFrame],
+    overlaps: &mut [Option<usize>],
+) -> Vec<usize> {
+    let mut start = frames.len();
+    let mut partial = None;
+    for (index, frame) in frames.iter().enumerate().rev() {
+        let ChildFrame::Content(frame) = frame else {
+            continue;
+        };
+        let kind = text(frame, "type");
+        if matches!(kind, "agent_start" | "agent_end") {
+            break;
+        }
+        let message = stream_message(frame);
+        if text(message, "role") != "assistant" {
+            continue;
+        }
+        match kind {
+            "message_start" | "message_update" => {
+                start = index;
+                if message.get("content").is_some() {
+                    partial.get_or_insert(message);
+                }
+                if kind == "message_start" {
+                    break;
+                }
+            }
+            "message_end" => break,
+            _ => {}
+        }
+    }
+    let Some(partial) = partial.filter(|message| match &message["content"] {
+        Value::String(text) => !text.is_empty(),
+        Value::Array(blocks) => !blocks.is_empty(),
+        _ => false,
+    }) else {
+        return Vec::new();
+    };
+    let after = overlaps[..start]
+        .iter()
+        .flatten()
+        .max()
+        .map_or(0, |index| index + 1);
+    let candidates: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .skip(after)
+        .filter_map(|(index, saved)| child_history_prefix_matches(saved, partial).then_some(index))
+        .collect();
+    if let Some(&saved) = candidates.first() {
+        // These frames only need to know a saved row already owns their prefix.
+        // Leave the exact choice to the later completion.
+        for (frame, overlap) in frames[start..].iter().zip(&mut overlaps[start..]) {
+            if matches!(frame, ChildFrame::Content(frame) if
+                matches!(text(frame, "type"), "message_start" | "message_update")
+                && text(stream_message(frame), "role") == "assistant")
+            {
+                *overlap = Some(saved);
+            }
+        }
+    }
+    candidates
+}
+
+fn child_history_prefix_matches(saved: &Value, partial: &Value) -> bool {
+    if text(saved, "role") != text(partial, "role")
+        || saved["timestamp"].as_u64().is_none()
+        || saved["timestamp"] != partial["timestamp"]
+        || !compatible_response_ids(text(saved, "responseId"), text(partial, "responseId"))
+    {
+        return false;
+    }
+    if let (Some(saved), Some(partial)) = (saved["content"].as_str(), partial["content"].as_str()) {
+        return saved.starts_with(partial);
+    }
+    let (Some(saved), Some(partial)) = (saved["content"].as_array(), partial["content"].as_array())
+    else {
+        return false;
+    };
+    saved.len() >= partial.len()
+        && saved
+            .iter()
+            .zip(partial)
+            .enumerate()
+            .all(|(index, (saved, partial_block))| {
+                let kind = text(partial_block, "type");
+                match kind {
+                    "text" | "thinking" if text(saved, "type") == kind => {
+                        match (saved[kind].as_str(), partial_block[kind].as_str()) {
+                            (Some(saved), Some(prefix)) if index + 1 == partial.len() => {
+                                saved.starts_with(prefix)
+                            }
+                            (saved, partial) => saved == partial,
+                        }
+                    }
+                    _ => saved == partial_block,
+                }
+            })
+}
+
+struct PendingChildOverlap {
+    key: String,
+    message: Value,
+    older_than_history: bool,
+}
+
 #[derive(Default)]
 struct Child {
     adapter: Omp,
+    pending_overlaps: Vec<PendingChildOverlap>,
+    // A terminal summary can follow a late end for a run that the journal
+    // already shows was superseded.
+    superseded_end: Option<ExchangeIdentity>,
     pending_error: Option<AssistantError>,
+    // A terminal summary can repeat the last message after we reported its
+    // error. Keep its identity without keeping the diagnostic body around.
+    last_exchange: Option<ExchangeIdentity>,
+}
+
+struct ExchangeIdentity {
+    role: Role,
+    timestamp: Option<u64>,
+    completed_at: Option<u64>,
+    failed: bool,
+    response_id: String,
+}
+
+impl ExchangeIdentity {
+    fn new(message: &Value) -> Self {
+        Self {
+            role: if text(message, "role") == "user" {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            timestamp: message["timestamp"].as_u64(),
+            completed_at: message["completedAt"].as_u64(),
+            failed: assistant_error_reason(message).is_some(),
+            response_id: text(message, "responseId").into(),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.role == other.role
+            && self.timestamp == other.timestamp
+            && !matches!((self.completed_at, other.completed_at), (Some(a), Some(b)) if a != b)
+            && self.failed == other.failed
+            && compatible_response_ids(&self.response_id, &other.response_id)
+    }
 }
 
 impl Child {
@@ -2062,75 +2960,169 @@ impl Child {
         &mut self,
         id: &str,
         frame: Value,
+        saved_key: Option<&str>,
         older_than_history: bool,
         step: &mut Step,
     ) -> Result<(), String> {
-        if !older_than_history {
-            if let Some(message) = child_exchange(&frame) {
-                self.pending_error = assistant_error(message);
-            }
-            if text(&frame, "type") == "agent_end" && !agent_continues(&frame) {
-                self.report_error(id, step);
+        let partial = &frame["assistantMessageEvent"]["partial"];
+        let kind = text(&frame, "type");
+        // A candidate belongs to the open assistant message alone. If its
+        // stream diverges, let the next authoritative partial render normally.
+        let mut completed_overlap = None;
+        if matches!(kind, "agent_start" | "agent_end") {
+            self.pending_overlaps.clear();
+        } else if !self.pending_overlaps.is_empty()
+            && saved_key.is_none()
+            && text(stream_message(&frame), "role") == "assistant"
+        {
+            match kind {
+                "message_update" => {
+                    self.pending_overlaps.retain(|overlap| {
+                        child_history_prefix_matches(&overlap.message, stream_message(&frame))
+                    });
+                    if !self.pending_overlaps.is_empty() {
+                        return Ok(());
+                    }
+                }
+                "message_start" => self.pending_overlaps.clear(),
+                "message_end" => {
+                    completed_overlap = self.pending_overlaps.drain(..).find(|overlap| {
+                        child_history_message_matches(&overlap.message, &frame["message"])
+                    });
+                }
+                _ => {}
             }
         }
-        let partial = &frame["assistantMessageEvent"]["partial"];
-        let message = match text(&frame, "type") {
+        let saved_key = saved_key.or(completed_overlap
+            .as_ref()
+            .map(|overlap| overlap.key.as_str()));
+        let late_superseded = completed_overlap
+            .as_ref()
+            .is_some_and(|overlap| overlap.older_than_history);
+        let older_than_history = older_than_history || late_superseded;
+        let message = match kind {
             "message_end" => &frame["message"],
             // Replace the item with the authoritative partial. The snapshot
             // may already include the delta this frame describes.
             "message_update" if partial.is_object() => partial,
             // The child transcript uses these boundaries to settle errors.
             // Parent turn status and refresh requests have no child equivalent.
-            "agent_start" | "agent_end" => return Ok(()),
+            "agent_end" => {
+                let superseded = self
+                    .superseded_end
+                    .take()
+                    .zip(child_exchange(&frame))
+                    .is_some_and(|(end, summary)| end.matches(&ExchangeIdentity::new(summary)));
+                if !older_than_history && !superseded && !agent_continues(&frame) {
+                    if let Some(message) = child_exchange(&frame) {
+                        let exchange = ExchangeIdentity::new(message);
+                        let active = self.adapter.messages.close(message, saved_key);
+                        if active.is_some()
+                            || !self
+                                .last_exchange
+                                .as_ref()
+                                .is_some_and(|last| last.matches(&exchange))
+                        {
+                            // A summary only publishes a row when it supplies
+                            // a failure notice. Reuse a saved or active key.
+                            self.pending_error =
+                                assistant_error_reason(message).map(|reason| AssistantError {
+                                    key: saved_key.map(str::to_owned).or(active).unwrap_or_else(
+                                        || self.adapter.messages.live("message_end", message),
+                                    ),
+                                    reason: reason.into(),
+                                });
+                            self.last_exchange = Some(exchange);
+                        }
+                    }
+                    self.report_error(id, step);
+                }
+                return Ok(());
+            }
+            "agent_start" => {
+                self.superseded_end = None;
+                return Ok(());
+            }
+            _ if saved_key.is_some() => return Ok(()),
             _ => {
                 let content = self.adapter.receive(frame)?;
                 step.events.extend(chat::child_events(id, content.events));
                 return Ok(());
             }
         };
-        self.append_message(id, message, step);
+        let key = match saved_key {
+            Some(key) => {
+                if kind == "message_end" {
+                    let _ = self.adapter.messages.close(message, Some(key));
+                }
+                key.to_owned()
+            }
+            None => self.adapter.messages.live(kind, message),
+        };
+        if kind == "message_end" && is_exchange_message(message) {
+            self.superseded_end = late_superseded.then(|| ExchangeIdentity::new(message));
+            if !older_than_history {
+                self.pending_error = AssistantError::new(message, &key);
+                self.last_exchange = Some(ExchangeIdentity::new(message));
+            }
+        }
+        if saved_key.is_none() {
+            self.append_message(id, message, &key, step);
+        }
         Ok(())
     }
 
-    fn history<'a>(
+    fn history(
         &mut self,
         id: &str,
-        messages: &'a [Value],
+        messages: &[Value],
         step: &mut Step,
-    ) -> Option<&'a Value> {
+    ) -> (Option<usize>, Vec<String>) {
         let mut last_exchange = None;
-        for message in messages {
-            if text(message, "role") == "user" {
-                let error = last_exchange.and_then(assistant_error);
-                step.events.extend(error.map(|error| Event::SubagentItem {
+        let mut last_error = None;
+        let mut history = MessageOccurrences::default();
+        let mut keys = Vec::with_capacity(messages.len());
+        for (index, message) in messages.iter().enumerate() {
+            if text(message, "role") == "user"
+                && let Some(error) = last_error.take()
+            {
+                step.events.push(Event::SubagentItem {
                     id: id.into(),
-                    item: error.into_item(),
-                }));
+                    item: AssistantError::into_item(error),
+                });
             }
+            let key = self.adapter.messages.saved(message, &mut history);
             if is_exchange_message(message) {
-                last_exchange = Some(message);
+                last_exchange = Some(index);
+                last_error = AssistantError::new(message, &key);
             }
-            self.append_message(id, message, step);
+            self.append_message(id, message, &key, step);
+            keys.push(key);
         }
-        let last_exchange = last_exchange?;
-        self.pending_error = assistant_error(last_exchange);
-        Some(last_exchange)
+        if let Some(index) = last_exchange {
+            self.pending_error = last_error;
+            self.last_exchange = Some(ExchangeIdentity::new(&messages[index]));
+        }
+        (last_exchange, keys)
     }
 
-    fn append_message(&mut self, id: &str, message: &Value, step: &mut Step) {
-        step.events
-            .extend(self.adapter.message_items(message).into_iter().map(|item| {
-                Event::SubagentItem {
+    fn append_message(&mut self, id: &str, message: &Value, key: &str, step: &mut Step) {
+        step.events.extend(
+            self.adapter
+                .message_items(message, key)
+                .into_iter()
+                .map(|item| Event::SubagentItem {
                     id: id.into(),
                     item,
-                }
-            }));
+                }),
+        );
     }
 
     fn settle(&mut self, id: &str, status: ToolStatus, saved_error: Option<&str>, step: &mut Step) {
         if status == ToolStatus::Running {
             return;
         }
+        self.pending_overlaps.clear();
         // Finished histories already rendered provider failures, including
         // replies saved before a child was stopped.
         if status == ToolStatus::Failed
@@ -2173,6 +3165,13 @@ struct AssistantError {
 }
 
 impl AssistantError {
+    fn new(message: &Value, key: &str) -> Option<Self> {
+        assistant_error_reason(message).map(|reason| Self {
+            key: key.into(),
+            reason: reason.into(),
+        })
+    }
+
     fn into_item(self) -> Item {
         let mut item = Item {
             // Buffered live frames can repeat an assistant reply from history.
@@ -2191,28 +3190,132 @@ impl AssistantError {
     }
 }
 
-fn assistant_error(message: &Value) -> Option<AssistantError> {
+fn assistant_error_reason(message: &Value) -> Option<&str> {
     if text(message, "role") != "assistant" || text(message, "stopReason") != "error" {
         return None;
     }
     message["errorMessage"]
         .as_str()
         .filter(|message| !message.trim().is_empty())
-        .map(|reason| AssistantError {
-            key: message_key(message),
-            reason: reason.into(),
-        })
 }
 
-fn message_key(value: &Value) -> String {
-    format!(
-        "{}:{}",
-        text(value, "role"),
-        value
-            .get("timestamp")
-            .map(Value::to_string)
-            .unwrap_or_else(|| "missing".into())
-    )
+fn stream_message(frame: &Value) -> &Value {
+    let partial = &frame["assistantMessageEvent"]["partial"];
+    if partial.is_object() {
+        return partial;
+    }
+    &frame["message"]
+}
+
+#[derive(Default)]
+struct MessageOccurrences(HashMap<String, HashMap<Option<u64>, usize>>);
+
+impl MessageOccurrences {
+    fn count(&mut self, role: &str, timestamp: Option<u64>) -> &mut usize {
+        self.0
+            .entry(role.into())
+            .or_default()
+            .entry(timestamp)
+            .or_default()
+    }
+
+    fn advance(&mut self, role: &str, timestamp: Option<u64>) -> usize {
+        let occurrence = self.count(role, timestamp);
+        *occurrence += 1;
+        *occurrence
+    }
+
+    fn key(role: &str, timestamp: Option<u64>, occurrence: usize) -> String {
+        let timestamp = timestamp.map_or_else(|| "missing".into(), |value| value.to_string());
+        if occurrence == 1 {
+            format!("{role}:{timestamp}")
+        } else {
+            format!("{role}:{timestamp}:occurrence:{occurrence}")
+        }
+    }
+}
+
+#[derive(Default)]
+struct MessageKeys {
+    occurrences: MessageOccurrences,
+    active: HashMap<String, ActiveMessage>,
+}
+
+struct ActiveMessage {
+    key: String,
+    timestamp: Option<u64>,
+}
+
+impl ActiveMessage {
+    fn matches_timestamp(&self, timestamp: Option<u64>) -> bool {
+        !matches!((self.timestamp, timestamp), (Some(a), Some(b)) if a != b)
+    }
+}
+
+impl MessageKeys {
+    fn saved(&mut self, message: &Value, history: &mut MessageOccurrences) -> String {
+        let role = text(message, "role");
+        if role == "toolResult" {
+            return String::new();
+        }
+        let timestamp = message["timestamp"].as_u64();
+        let count = history.advance(role, timestamp);
+        // Count from the beginning of the snapshot on every replay, and
+        // reserve its occurrences before live messages can follow this page.
+        let live = self.occurrences.count(role, timestamp);
+        *live = (*live).max(count);
+        MessageOccurrences::key(role, timestamp, count)
+    }
+
+    fn close(&mut self, message: &Value, expected_key: Option<&str>) -> Option<String> {
+        let role = text(message, "role");
+        let timestamp = message["timestamp"].as_u64();
+        if self.active.get(role).is_some_and(|active| {
+            active.matches_timestamp(timestamp) && expected_key.is_none_or(|key| active.key == key)
+        }) {
+            return self.active.remove(role).map(|active| active.key);
+        }
+        None
+    }
+
+    fn live(&mut self, kind: &str, message: &Value) -> String {
+        let role = text(message, "role");
+        if role == "toolResult" {
+            return String::new();
+        }
+        let timestamp = message["timestamp"].as_u64();
+        if kind == "message_end"
+            && let Some(key) = self.close(message, None)
+        {
+            return key;
+        }
+        if kind == "message_update"
+            && let Some(active) = self.active.get_mut(role)
+            && active.matches_timestamp(timestamp)
+        {
+            active.timestamp = timestamp.or(active.timestamp);
+            return active.key.clone();
+        }
+        let occurrence = self.occurrences.advance(role, timestamp);
+        // RPC message IDs are only on live envelopes. Use the same identity
+        // for live frames and saved messages even when responseId arrives late.
+        let key = MessageOccurrences::key(role, timestamp, occurrence);
+        if kind != "message_end" {
+            let replaced = self.active.insert(
+                role.into(),
+                ActiveMessage {
+                    key: key.clone(),
+                    timestamp,
+                },
+            );
+            if kind == "message_start" && replaced.is_some() {
+                // Raw child events carry no ID to pair interleaved starts and
+                // ends. A provider may also omit the end on an interrupted run.
+                tracing::warn!(%role, ?timestamp, "Oh My Pi started a message before ending the previous one");
+            }
+        }
+        key
+    }
 }
 fn content_text(value: &Value) -> String {
     if let Some(text) = value.as_str() {
@@ -2587,7 +3690,7 @@ mod tests {
             let mut content = vec![json!({"type":"text","text":request["message"]})];
             content.extend(images.iter().cloned());
             let mut history = json!({"role":"user","id":"omp-images","content":content});
-            let restored = adapter.message_items(&history);
+            let restored = adapter.message_items(&history, "user");
             assert!(
                 matches!(&restored[0].content, ItemContent::Text { text: restored, .. } if restored == &text)
             );
@@ -2619,7 +3722,7 @@ mod tests {
                 ])
                 .unwrap()
             ));
-            let legacy = adapter.message_items(&legacy);
+            let legacy = adapter.message_items(&legacy, "user");
             assert!(
                 matches!(&legacy[0].content, ItemContent::Text { text: restored, .. } if restored == &text)
             );
@@ -2635,13 +3738,16 @@ mod tests {
                 json!(message.replace(&a, "\0").replace(&b, &a).replace('\0', &b));
             assert_ne!(swapped["content"][0]["text"], json!(message));
             assert!(
-                adapter.message_items(&swapped).iter().all(|item| !matches!(
-                    &item.content,
-                    ItemContent::Image {
-                        reference: Some(_),
-                        ..
-                    }
-                )),
+                adapter
+                    .message_items(&swapped, "user")
+                    .iter()
+                    .all(|item| !matches!(
+                        &item.content,
+                        ItemContent::Image {
+                            reference: Some(_),
+                            ..
+                        }
+                    )),
                 "a label must name the pixels at its own position"
             );
             // The user's own text may contain the heading; only the last
@@ -2649,7 +3755,7 @@ mod tests {
             let mut quoting = history.clone();
             let quoted = format!("Quote:\nImage inputs (in order):\n[Image 1]: /x.png\n{text}");
             quoting["content"][0]["text"] = json!(format!("{quoted}{}", &message[text.len()..]));
-            let quoting = adapter.message_items(&quoting);
+            let quoting = adapter.message_items(&quoting, "user");
             assert!(
                 matches!(&quoting[0].content, ItemContent::Text { text: restored, .. } if restored == &quoted)
             );
@@ -2667,7 +3773,7 @@ mod tests {
                 2
             );
             history["content"][1]["data"] = json!(STANDARD.encode(b"different image"));
-            let untrusted = adapter.message_items(&history);
+            let untrusted = adapter.message_items(&history, "user");
             assert!(
                 matches!(&untrusted[0].content, ItemContent::Text { text: visible, .. } if visible.ends_with(&message[text.len()..]))
             );
@@ -2679,7 +3785,7 @@ mod tests {
                 }
             )));
             history["content"] = json!(request["message"]);
-            let unavailable = adapter.message_items(&history);
+            let unavailable = adapter.message_items(&history, "user");
             assert_eq!(
                 unavailable.len(),
                 1,
@@ -2780,6 +3886,211 @@ mod tests {
         );
         let aborted = adapter.receive(json!({"type":"subagent_progress","payload":{"progress":{"id":"child","status":"aborted"}}})).unwrap();
         assert!(aborted.events.iter().any(|event| matches!(event, Event::Subagent { id, status: Some(ToolStatus::Stopped), .. } if id == "child")));
+    }
+
+    fn subagent_lifecycle(adapter: &mut Omp, id: &str, status: &str) -> Step {
+        adapter
+            .receive(json!({"type":"subagent_lifecycle","payload":{
+                "id":id,"status":status,"detached":true
+            }}))
+            .unwrap()
+    }
+
+    fn request_subagent_roster(adapter: &mut Omp) -> Value {
+        adapter
+            .command(Command::Refresh)
+            .unwrap()
+            .writes
+            .into_iter()
+            .find(|request| request["type"] == "get_subagents")
+            .expect("refresh requests the subagent roster")
+    }
+
+    fn subagent_roster(adapter: &mut Omp, request: Value, rows: Value) -> Step {
+        adapter
+            .receive(
+                json!({"type":"response","id":request["id"],"command":"get_subagents",
+                    "success":true,"data":{"subagents":rows}
+                }),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn subagent_roster_preserves_live_completion_and_still_discovers_other_children() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        let started = subagent_lifecycle(&mut adapter, "child", "started");
+        child_history_response(&mut adapter, &started, &[], true);
+        let request = request_subagent_roster(&mut adapter);
+        let completed = subagent_lifecycle(&mut adapter, "child", "completed");
+        assert!(completed.events.iter().any(|event| matches!(event,
+            Event::Subagent { id, status: Some(ToolStatus::Succeeded), background: Some(true), .. }
+                if id == "child"
+        )));
+
+        let roster = subagent_roster(
+            &mut adapter,
+            request,
+            json!([
+                {"id":"child","status":"running","description":"Old name","detached":false,
+                 "progress":{"id":"child","status":"running"}},
+                {"id":"child-other","status":"running","description":"Other child"}
+            ]),
+        );
+        assert!(matches!(roster.events.as_slice(),
+            [Event::Subagent { id, status: Some(ToolStatus::Running), .. }] if id == "child-other"
+        ));
+        assert_eq!(roster.writes.len(), 1);
+        assert_eq!(roster.writes[0]["subagentId"], "child-other");
+        assert_eq!(adapter.child_finished, ["child"]);
+
+        let restarted = subagent_lifecycle(&mut adapter, "child", "started");
+        assert!(restarted.events.iter().any(|event| matches!(event,
+            Event::Subagent { id, status: Some(ToolStatus::Running), .. } if id == "child"
+        )));
+        assert!(adapter.child_finished.is_empty());
+    }
+
+    #[test]
+    fn subagent_roster_classifies_finished_children_before_admitting_rows_at_capacity() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        subagent_lifecycle(&mut adapter, "child", "started");
+        let request = request_subagent_roster(&mut adapter);
+        subagent_lifecycle(&mut adapter, "child", "completed");
+        subagent_lifecycle(&mut adapter, "next-finished", "aborted");
+        for index in 0..MAX_CHILDREN - 2 {
+            subagent_lifecycle(&mut adapter, &format!("running-{index}"), "started");
+        }
+        assert_eq!(adapter.children.len(), MAX_CHILDREN);
+
+        let roster = subagent_roster(
+            &mut adapter,
+            request,
+            json!([
+                {"id":"new","status":"running"},
+                {"id":"child","status":"running"}
+            ]),
+        );
+        assert!(matches!(roster.events.as_slice(),
+            [Event::Subagent { id, status: Some(ToolStatus::Running), .. }] if id == "new"
+        ));
+        assert_eq!(roster.writes.len(), 1);
+        assert_eq!(roster.writes[0]["subagentId"], "new");
+        assert_eq!(adapter.child_finished, ["next-finished"]);
+        assert_eq!(adapter.children.len(), MAX_CHILDREN);
+    }
+
+    #[test]
+    fn subagent_roster_keeps_completion_after_a_live_start_evicts_the_child() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        subagent_lifecycle(&mut adapter, "child", "started");
+        for index in 0..MAX_CHILDREN - 1 {
+            subagent_lifecycle(&mut adapter, &format!("running-{index}"), "started");
+        }
+        let request = request_subagent_roster(&mut adapter);
+        subagent_lifecycle(&mut adapter, "child", "completed");
+        subagent_lifecycle(&mut adapter, "new", "started");
+        assert!(!adapter.children.contains_key("child"));
+        assert_eq!(adapter.children.len(), MAX_CHILDREN);
+        // This child can now be evicted to admit the stale row.
+        subagent_lifecycle(&mut adapter, "running-0", "completed");
+
+        let rows = json!([{"id":"child","status":"running"}]);
+        let late = subagent_roster(&mut adapter, json!({"id":"previous"}), rows.clone());
+        assert!(late.events.is_empty());
+        let roster = subagent_roster(&mut adapter, request, rows.clone());
+        assert!(roster.events.is_empty());
+        assert!(roster.writes.is_empty());
+        assert_eq!(adapter.child_finished, ["running-0"]);
+
+        let request = request_subagent_roster(&mut adapter);
+        let current = subagent_roster(&mut adapter, request, rows);
+        assert!(matches!(current.events.as_slice(),
+            [Event::Subagent { id, status: Some(ToolStatus::Running), .. }] if id == "child"
+        ));
+    }
+
+    #[test]
+    fn subagent_roster_filters_finished_children_before_limiting_discovery() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        let mut rows = Vec::new();
+        for index in 0..MAX_CHILDREN {
+            let id = format!("finished-{index}");
+            subagent_lifecycle(&mut adapter, &id, "completed");
+            rows.push(json!({"id":id,"status":"running"}));
+        }
+        rows.push(json!({"id":"new","status":"running"}));
+
+        let request = request_subagent_roster(&mut adapter);
+        let roster = subagent_roster(&mut adapter, request, Value::Array(rows));
+        assert!(matches!(roster.events.as_slice(),
+            [Event::Subagent { id, status: Some(ToolStatus::Running), .. }] if id == "new"
+        ));
+        assert_eq!(roster.writes.len(), 1);
+        assert_eq!(roster.writes[0]["subagentId"], "new");
+    }
+
+    #[test]
+    fn subagent_roster_accepts_a_live_restart_before_the_reply() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        subagent_lifecycle(&mut adapter, "child", "started");
+        let request = request_subagent_roster(&mut adapter);
+        subagent_lifecycle(&mut adapter, "child", "completed");
+        subagent_lifecycle(&mut adapter, "child", "started");
+
+        let roster = subagent_roster(
+            &mut adapter,
+            request,
+            json!([{"id":"child","status":"running"}]),
+        );
+        assert!(matches!(roster.events.as_slice(),
+            [Event::Subagent { id, status: Some(ToolStatus::Running), .. }] if id == "child"
+        ));
+    }
+
+    #[test]
+    fn subagent_roster_refreshes_when_too_many_children_finish_in_flight() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        let request = request_subagent_roster(&mut adapter);
+        for index in 0..=MAX_ROSTER_FINISHED {
+            subagent_lifecycle(&mut adapter, &format!("finished-{index}"), "completed");
+        }
+
+        let roster = subagent_roster(
+            &mut adapter,
+            request,
+            json!([{"id":"finished-0","status":"running"}]),
+        );
+        assert!(roster.events.is_empty());
+        assert_eq!(roster.writes.len(), 1);
+        let retry = &roster.writes[0];
+        assert_eq!(retry["type"], "get_subagents");
+        let current = subagent_roster(
+            &mut adapter,
+            retry.clone(),
+            json!([{"id":"new","status":"running"}]),
+        );
+        assert!(matches!(current.events.as_slice(),
+            [Event::Subagent { id, status: Some(ToolStatus::Running), .. }] if id == "new"
+        ));
     }
 
     /// Agents of one type are told apart by their short description; the
@@ -2929,7 +4240,17 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::SubagentTextDelta { .. }))
         );
-        assert!(hydrated.events.iter().any(|event| matches!(event, Event::SubagentItem { item: Item { content:ItemContent::Text { text, .. }, .. }, .. } if text == "hello world")));
+        let items: Vec<_> = hydrated
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentItem { item, .. } => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(items.as_slice(), [Item { content: ItemContent::Text { text, .. }, .. }] if text == "hello world")
+        );
         let thinking = adapter
             .receive(
                 json!({"type":"thinking_level_changed","thinkingLevel":"low","configured":"auto"}),
@@ -3125,6 +4446,313 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn buffered_child_failure_at_the_saved_reply_timestamp_stays_superseded() {
+        for saw_message_end in [false, true] {
+            let mut adapter = Omp::default();
+            let requested = child_progress(&mut adapter, "running");
+            let failed = child_reply(3, "error", "Recovered failure");
+            let mut succeeded = child_reply(3, "stop", "");
+            succeeded["content"] = json!([{"type":"text","text":"Recovered reply"}]);
+            if saw_message_end {
+                child_frame(&mut adapter, json!({"type":"message_end","message":failed}));
+            }
+            child_frame(
+                &mut adapter,
+                json!({"type":"agent_end","messages":[failed]}),
+            );
+            child_failed(&mut adapter);
+            let hydrated =
+                child_history_response(&mut adapter, &requested, &[failed, succeeded], true);
+            assert!(child_failure_notices(&hydrated).is_empty());
+            assert!(hydrated.events.iter().any(|event| matches!(event,
+                Event::SubagentItem { item: Item { content: ItemContent::Text { text, .. }, .. }, .. }
+                    if text == "Recovered reply"
+            )));
+        }
+    }
+
+    #[test]
+    fn child_history_overlap_leaves_an_identical_unfinished_message_live() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        let message = json!({"role":"assistant","timestamp":123,"content":[{"type":"text","text":"Same reply"}]});
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_end","message":message}),
+        );
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_start","message":{"role":"assistant","timestamp":123}}),
+        );
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta",
+                "contentIndex":0,"delta":"Same reply","partial":message}}),
+        );
+        let hydrated = child_history_response(
+            &mut adapter,
+            &requested,
+            std::slice::from_ref(&message),
+            true,
+        );
+        let end = child_frame(
+            &mut adapter,
+            json!({"type":"message_end","message":message}),
+        );
+        let ids: Vec<_> = hydrated
+            .events
+            .iter()
+            .chain(&end.events)
+            .filter_map(|event| match event {
+                Event::SubagentItem { item, .. } => Some(item.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "assistant:123:0",
+                "assistant:123:occurrence:2:0",
+                "assistant:123:occurrence:2:0"
+            ]
+        );
+    }
+
+    #[test]
+    fn late_child_end_reuses_saved_reply_without_hiding_a_distinct_completion() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        for with_start in [false, true] {
+            for same_completion in [false, true] {
+                let mut adapter = Omp::default();
+                let mut transcript = HistoryHarness::default();
+                let requested = child_progress(&mut adapter, "running");
+                transcript.apply(requested.events.clone());
+                let saved = json!({"role":"assistant","timestamp":123,"completedAt":124,
+                    "stopReason":"stop","content":[{"type":"thinking","thinking":"Check the file"},
+                        {"type":"text","text":"The records match."}]});
+                let mut earlier = saved.clone();
+                earlier["completedAt"] = 123.into();
+                earlier["content"][1]["text"] = "The records match the copy.".into();
+                if with_start {
+                    let start = child_frame(
+                        &mut adapter,
+                        json!({"type":"message_start","message":{
+                            "role":"assistant","timestamp":123,"content":[]
+                        }}),
+                    );
+                    assert!(start.events.is_empty());
+                }
+                let update = |adapter: &mut Omp, prefix: &str| {
+                    child_frame(
+                        adapter,
+                        json!({"type":"message_update","assistantMessageEvent":{
+                            "partial":{"role":"assistant","timestamp":123,
+                                "content":[{"type":"thinking","thinking":"Check the file"},
+                                    {"type":"text","text":prefix}]}
+                        }}),
+                    )
+                };
+                assert!(update(&mut adapter, "The records").events.is_empty());
+                transcript.apply_step(child_history_response(
+                    &mut adapter,
+                    &requested,
+                    &[earlier, saved.clone()],
+                    true,
+                ));
+                assert!(matches!(
+                    &transcript.snapshot.subagents[0].items[3].content,
+                    ItemContent::Text { text, .. } if text == "The records match."
+                ));
+                assert!(update(&mut adapter, "The records match").events.is_empty());
+                let mut end = saved;
+                if !same_completion {
+                    end["completedAt"] = 125.into();
+                }
+                transcript.apply_step(child_frame(
+                    &mut adapter,
+                    json!({"type":"message_end","message":end}),
+                ));
+                let rows: Vec<_> = transcript.snapshot.subagents[0]
+                    .items
+                    .iter()
+                    .map(|item| item.id.as_str())
+                    .collect();
+                let mut expected = vec![
+                    "assistant:123:0",
+                    "assistant:123:1",
+                    "assistant:123:occurrence:2:0",
+                    "assistant:123:occurrence:2:1",
+                ];
+                if !same_completion {
+                    expected.extend([
+                        "assistant:123:occurrence:3:0",
+                        "assistant:123:occurrence:3:1",
+                    ]);
+                }
+                assert_eq!(rows, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn late_child_end_and_summary_do_not_restore_an_old_failure() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        let mut failed = child_reply(123, "error", "Earlier request failed");
+        failed["content"] = json!([{"type":"text","text":"Reading records"}]);
+        let succeeded = json!({"role":"assistant","timestamp":124,"stopReason":"stop",
+            "content":[{"type":"text","text":"Read the records successfully."}]});
+        let partial = json!({"role":"assistant","timestamp":123,
+            "content":[{"type":"text","text":"Reading"}]});
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_update","assistantMessageEvent":{"partial":partial}}),
+        );
+        let hydrated =
+            child_history_response(&mut adapter, &requested, &[failed.clone(), succeeded], true);
+        assert!(child_failure_notices(&hydrated).is_empty());
+        let end = child_frame(&mut adapter, json!({"type":"message_end","message":failed}));
+        assert!(end.events.is_empty());
+        let summary = child_frame(
+            &mut adapter,
+            json!({"type":"agent_end","messages":[failed]}),
+        );
+        assert!(summary.events.is_empty());
+    }
+
+    #[test]
+    fn child_history_reuses_keys_for_content_seen_before_metadata() {
+        let mut adapter = Omp::default();
+        let mut message = child_reply(123, "error", "API quota exhausted");
+        message["provider"] = "anthropic".into();
+        message["responseId"] = "msg_early".into();
+        message["content"] = json!([{"type":"text","text":"Early reply"}]);
+        let start = json!({"role":"assistant","timestamp":123,"provider":"anthropic","content":[]});
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_start","message":start}),
+        );
+        let mut partial = start;
+        partial["content"] = message["content"].clone();
+        let update = child_frame(
+            &mut adapter,
+            json!({"type":"message_update","assistantMessageEvent":{"partial":partial}}),
+        );
+        let live = child_frame(
+            &mut adapter,
+            json!({"type":"message_end","message":message}),
+        );
+        assert_eq!(update.events, live.events);
+        let terminal = child_frame(
+            &mut adapter,
+            json!({"type":"agent_end","messages":[message]}),
+        );
+        assert_eq!(
+            child_failure_notices(&terminal),
+            [("assistant:123:provider-error", "API quota exhausted")]
+        );
+        let requested = child_progress(&mut adapter, "failed");
+        let saved = child_history_response(&mut adapter, &requested, &[message], true);
+        assert_eq!([live.events, terminal.events].concat(), saved.events);
+    }
+
+    #[test]
+    fn child_history_overlap_keeps_a_distinct_completed_response_with_equal_text() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        let saved = json!({"role":"assistant","timestamp":123,"responseId":"msg_saved",
+            "content":[{"type":"text","text":"Same reply"}],"stopReason":"stop"});
+        let mut live = saved.clone();
+        live["responseId"] = "msg_live".into();
+        child_frame(&mut adapter, json!({"type":"message_end","message":live}));
+        let hydrated = child_history_response(&mut adapter, &requested, &[saved], true);
+        let ids: Vec<_> = hydrated
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentItem { item, .. } => Some(item.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["assistant:123:0", "assistant:123:occurrence:2:0"]);
+    }
+
+    #[test]
+    fn replayed_child_end_closes_a_message_started_before_metadata() {
+        let mut adapter = Omp::default();
+        let start = json!({"role":"assistant","timestamp":123,"content":[]});
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_start","message":start}),
+        );
+        let requested = child_progress(&mut adapter, "running");
+        let first = json!({"role":"assistant","timestamp":123,"stopReason":"stop",
+            "content":[{"type":"text","text":"First reply"}]});
+        child_frame(&mut adapter, json!({"type":"message_end","message":first}));
+        child_history_response(&mut adapter, &requested, &[first], true);
+
+        let next = child_frame(
+            &mut adapter,
+            json!({"type":"message_end","message":{"role":"assistant","timestamp":123,
+                "content":[{"type":"text","text":"Second reply"}]}}),
+        );
+        assert!(
+            matches!(next.events.as_slice(), [Event::SubagentItem { item, .. }]
+            if item.id == "assistant:123:occurrence:2:0")
+        );
+    }
+
+    #[test]
+    fn child_summary_without_a_row_leaves_the_next_occurrence_available() {
+        let mut adapter = Omp::default();
+        let summary = child_frame(
+            &mut adapter,
+            json!({"type":"agent_end","messages":[child_reply(123, "stop", "")]}),
+        );
+        assert!(summary.events.is_empty());
+
+        let mut failed = child_reply(123, "error", "API quota exhausted");
+        failed["content"] = json!([{"type":"text","text":"Failed reply"}]);
+        let live = child_frame(&mut adapter, json!({"type":"message_end","message":failed}));
+        let terminal = child_frame(
+            &mut adapter,
+            json!({"type":"agent_end","messages":[failed]}),
+        );
+        assert_eq!(
+            child_failure_notices(&terminal),
+            [("assistant:123:provider-error", "API quota exhausted")]
+        );
+        let requested = child_progress(&mut adapter, "failed");
+        let saved = child_history_response(&mut adapter, &requested, &[failed], true);
+        assert_eq!([live.events, terminal.events].concat(), saved.events);
+    }
+
+    #[test]
+    fn summary_only_child_failures_reuse_active_keys_and_distinguish_completed_responses() {
+        let mut adapter = Omp::default();
+        let start = json!({"role":"assistant","timestamp":123,"content":[]});
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_start","message":start}),
+        );
+        for (response_id, expected) in [
+            ("msg_first", "assistant:123:provider-error"),
+            ("msg_second", "assistant:123:occurrence:2:provider-error"),
+        ] {
+            let mut failed = child_reply(123, "error", "API quota exhausted");
+            failed["responseId"] = response_id.into();
+            let terminal = json!({"type":"agent_end","messages":[failed]});
+            let step = child_frame(&mut adapter, terminal.clone());
+            assert_eq!(
+                child_failure_notices(&step),
+                [(expected, "API quota exhausted")]
+            );
+            assert!(child_frame(&mut adapter, terminal).events.is_empty());
+        }
+    }
+
     fn child_retry_cannot_start(adapter: &mut Omp, failed: &Value) {
         for event in [
             json!({"type":"agent_start"}),
@@ -3300,9 +4928,13 @@ mod tests {
         assert!(step.events.iter().any(|event| matches!(event,
             Event::Item(Item { content: ItemContent::Text { text, thinking:false, .. }, .. })
                 if text == "smoke test complete")));
-        assert!(step.events.iter().any(|event| matches!(event,
-            Event::Execution { run:actual, event:crate::agent_execution::ProviderEvent::Scope }
-                if *actual == run)));
+        assert_eq!(
+            step.events.contains(&Event::Execution {
+                run,
+                event: crate::agent_execution::ProviderEvent::Scope,
+            }),
+            acknowledge
+        );
         (adapter, run, message)
     }
 
@@ -3506,42 +5138,109 @@ mod tests {
     }
 
     #[test]
-    fn legacy_terminal_probe_requires_acknowledged_start_and_known_outcome() {
-        use crate::agent_execution::ProviderEvent;
-        for (acknowledge, stop_reason) in [(false, "stop"), (true, "toolUse"), (true, "")] {
-            let (mut adapter, _, message) = captured_legacy_run(acknowledge, stop_reason);
-            if !acknowledge {
-                // Even a later successful ACK cannot associate a turn that
-                // began before this request was accepted.
-                let request = adapter.execution.as_ref().unwrap().request.clone();
-                adapter
-                    .receive(
-                        json!({"type":"response","id":request,"command":"prompt","success":true}),
-                    )
-                    .unwrap();
+    fn legacy_extension_work_without_a_result_releases_on_exact_idle() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+
+        for (acknowledge_before_start, stop_reason, expected) in [
+            (true, "stop", Kind::Succeeded),
+            (false, "stop", Kind::Interrupted),
+            (true, "toolUse", Kind::Interrupted),
+            (true, "", Kind::Interrupted),
+        ] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                session_id: Some("session".into()),
+                ..Omp::default()
+            };
+            let prompt = || Command::Prompt {
+                text: "/run-extension".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
+            };
+            let run = RunId::new();
+            let send = adapter.command_for_run(run, prompt()).unwrap();
+            let ack = json!({"type":"response","id":send.writes[0]["id"],
+                "command":"prompt","success":true});
+            if acknowledge_before_start {
+                adapter.receive(ack.clone()).unwrap();
             }
-            let end = adapter
-                .receive(json!({"type":"agent_end","isTerminal":true,"messages":[message]}))
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            if !acknowledge_before_start {
+                adapter.receive(ack).unwrap();
+                adapter.receive(json!({"type":"agent_start"})).unwrap();
+            }
+            let answer = adapter
+                .receive(json!({"type":"message_end","message":{
+                    "role":"assistant","timestamp":1,"stopReason":stop_reason,"content":[]
+                }}))
                 .unwrap();
-            let probe = end
+            assert_eq!(
+                answer.events.contains(&Event::Execution {
+                    run,
+                    event: ProviderEvent::Scope,
+                }),
+                acknowledge_before_start
+            );
+            let ended = adapter.receive(json!({"type":"agent_end"})).unwrap();
+            assert!(ended.events.contains(&Event::TurnSettled));
+            let ended_probe = ended
                 .writes
                 .iter()
                 .find(|frame| frame["type"] == "get_state")
                 .unwrap();
-            let state = adapter
-                .receive(
-                    json!({"type":"response","id":probe["id"],"command":"get_state","success":true,
-                "data":{"sessionId":adapter.session_id,"isStreaming":false,"isCompacting":false}}),
-                )
+
+            // v18.2.x supplies a status-less receipt only for the later
+            // local-only command. The receipt cannot finish this run.
+            let local = adapter
+                .command(Command::Slash {
+                    command: "/local-extension".into(),
+                })
                 .unwrap();
-            assert!(!state.events.iter().any(|event| matches!(
+            let local_id = &local.writes[0]["id"];
+            adapter
+                .receive(json!({"type":"response","id":local_id,
+                    "command":"prompt","success":true}))
+                .unwrap();
+            let consumed = adapter
+                .receive(json!({"type":"prompt_result","id":local_id,"agentInvoked":false}))
+                .unwrap();
+            assert!(!consumed.events.iter().any(|event| matches!(
                 event,
-                Event::Execution {
-                    event: ProviderEvent::Finished { .. },
-                    ..
-                }
+                Event::Execution { .. } | Event::TurnFinished { .. }
             )));
-            assert!(adapter.execution.is_some());
+            let current_probe = consumed
+                .writes
+                .iter()
+                .find(|frame| frame["type"] == "get_state")
+                .unwrap();
+            assert!(
+                adapter
+                    .receive(state_reply(ended_probe, "session"))
+                    .unwrap()
+                    .events
+                    .is_empty()
+            );
+            assert!(adapter.command_for_run(RunId::new(), prompt()).is_err());
+
+            let mut modern = state_reply(current_probe, "session");
+            modern["data"]["isSettled"] = true.into();
+            adapter.receive(modern).unwrap();
+            assert!(adapter.command_for_run(RunId::new(), prompt()).is_err());
+
+            let probe = adapter.request("get_state");
+            let idle = adapter.receive(state_reply(&probe, "session")).unwrap();
+            assert!(idle.events.contains(&Event::Execution {
+                run,
+                event: ProviderEvent::Finished { outcome: expected },
+            }));
+            assert_eq!(
+                idle.events
+                    .iter()
+                    .any(|event| matches!(event, Event::TurnFinished { .. })),
+                expected == Kind::Succeeded
+            );
+            assert!(adapter.command_for_run(RunId::new(), prompt()).is_ok());
         }
     }
 
@@ -3561,16 +5260,9 @@ mod tests {
                     ..
                 }
             )));
-            assert!(adapter.execution.as_ref().unwrap().observing);
-            assert!(
-                adapter
-                    .execution
-                    .as_ref()
-                    .unwrap()
-                    .completion_probe
-                    .is_none()
-            );
+            assert!(adapter.execution.as_ref().unwrap().observing());
             let resumed = adapter.receive(json!({"type":"agent_start"})).unwrap();
+            assert!(!resumed.events.contains(&Event::TurnStarted));
             assert!(!resumed.events.contains(&Event::TurnStartConfirmed));
         }
         let (mut adapter, _, message) = captured_legacy_run(true, "stop");
@@ -3626,7 +5318,7 @@ mod tests {
 
     #[test]
     fn legacy_probe_requires_explicit_idle_in_the_original_conversation() {
-        use crate::agent_execution::ProviderEvent;
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
         for state in [
             json!({"isStreaming":false}),
             json!({"isCompacting":false}),
@@ -3647,15 +5339,58 @@ mod tests {
             if state.get("sessionId").is_none() {
                 state["sessionId"] = adapter.session_id.clone().into();
             }
+            let switched = state["sessionId"] == "other";
             let reply = adapter.receive(json!({"type":"response","id":probe["id"],"command":"get_state","success":true,"data":state})).unwrap();
-            assert!(!reply.events.iter().any(|event| matches!(
-                event,
+            let outcome = reply.events.iter().find_map(|event| match event {
                 Event::Execution {
-                    event: ProviderEvent::Finished { .. },
+                    event: ProviderEvent::Finished { outcome },
                     ..
-                }
-            )));
+                } => Some(*outcome),
+                _ => None,
+            });
+            assert_eq!(outcome, switched.then_some(Kind::Interrupted));
         }
+    }
+
+    #[test]
+    fn legacy_probe_ignores_idle_sample_from_before_maintenance() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        let (mut adapter, run, message) = captured_legacy_run(true, "stop");
+        let end = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true,"messages":[message]}))
+            .unwrap();
+        let probe = end
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        let session = adapter.session_id.clone().unwrap();
+        adapter
+            .receive(json!({"type":"auto_compaction_start"}))
+            .unwrap();
+        let stale = adapter.receive(state_reply(probe, &session)).unwrap();
+        assert!(adapter.activity.is_busy() && adapter.execution.is_some());
+        assert!(!stale.events.iter().any(|event| matches!(
+            event,
+            Event::Execution {
+                event: ProviderEvent::Finished { .. },
+                ..
+            } | Event::Status { busy: false, .. }
+        )));
+
+        let compacted = adapter
+            .receive(json!({"type":"auto_compaction_end"}))
+            .unwrap();
+        let probe = compacted
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        let idle = adapter.receive(state_reply(probe, &session)).unwrap();
+        assert!(idle.events.iter().any(|event| matches!(event,
+            Event::Execution { run: actual, event: ProviderEvent::Finished { outcome: Kind::Succeeded } }
+                if *actual == run)));
+        assert!(adapter.execution.is_none());
     }
 
     #[test]
@@ -3719,17 +5454,23 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::Execution { .. }))
         );
-        adapter.receive(json!({"type":"agent_start"})).unwrap();
-        let intermediate = adapter
-            .receive(json!({"type":"agent_end","isTerminal":false}))
+        adapter
+            .receive(json!({"type":"response","command":"prompt","id":request,"success":true}))
             .unwrap();
-        assert!(!intermediate.events.iter().any(|event| matches!(
-            event,
-            Event::Execution {
-                event: ProviderEvent::Settled | ProviderEvent::Finished { .. },
-                ..
-            }
-        )));
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        for pause in [
+            json!({"type":"agent_end","isTerminal":false}),
+            json!({"type":"agent_end","isTerminal":false,"yielded":false}),
+        ] {
+            let intermediate = adapter.receive(pause).unwrap();
+            assert!(!intermediate.events.iter().any(|event| matches!(
+                event,
+                Event::Execution {
+                    event: ProviderEvent::Settled | ProviderEvent::Finished { .. },
+                    ..
+                }
+            )));
+        }
         let end = adapter
             .receive(json!({"type":"agent_end","isTerminal":true}))
             .unwrap();
@@ -3789,7 +5530,439 @@ mod tests {
                 .any(|event| matches!(event, Event::Execution { .. } | Event::TurnFinished { .. }))
         );
         assert_eq!(adapter.execution.as_ref().unwrap().run, next);
-        assert!(!adapter.execution.as_ref().unwrap().settled);
+        assert!(!adapter.execution.as_ref().unwrap().settled());
+    }
+
+    #[test]
+    fn exact_result_and_terminal_boundary_publish_one_outcome_in_either_order() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        for result_first in [false, true] {
+            let (mut adapter, run, mut message) = captured_legacy_run(true, "stop");
+            let request = adapter.execution.as_ref().unwrap().request.clone();
+            let result = json!({"type":"prompt_result","id":request,"agentInvoked":true,
+                "status":"error","error":{"message":"Cost cap reached"}});
+            let different_result = json!({"type":"prompt_result","id":request,"agentInvoked":true,
+                "status":"aborted","error":{"message":"Different result"}});
+            message["stopReason"] = "error".into();
+            message["errorMessage"] = "The next model call exceeded its cost cap".into();
+            let assistant = json!({"type":"message_end","message":message});
+            let end = json!({"type":"agent_end","isTerminal":true,"messages":[message]});
+            let frames = if result_first {
+                let reply = json!({"type":"response","command":"prompt","id":request,
+                    "success":false,"error":"Different reply"});
+                vec![
+                    result.clone(),
+                    result,
+                    different_result,
+                    reply,
+                    json!({"type":"agent_start"}),
+                    assistant,
+                    end.clone(),
+                    end,
+                ]
+            } else {
+                vec![
+                    assistant,
+                    end.clone(),
+                    end,
+                    result.clone(),
+                    result,
+                    different_result,
+                ]
+            };
+            let key = format!("omp-request:{request}");
+            let mut events = Vec::new();
+            for frame in frames {
+                let before_end = result_first && frame["type"] != "agent_end";
+                let step = adapter.receive(frame).unwrap();
+                if before_end {
+                    assert!(adapter.activity.is_busy());
+                    assert!(!step.events.iter().any(|event| matches!(
+                        event,
+                        Event::TurnStarted
+                            | Event::TurnStartConfirmed
+                            | Event::TurnSettled
+                            | Event::TurnFinished { .. }
+                            | Event::Error { .. }
+                            | Event::Execution {
+                                event: ProviderEvent::Settled | ProviderEvent::Finished { .. },
+                                ..
+                            }
+                    )));
+                }
+                events.extend(step.events);
+            }
+            assert_eq!(
+                events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::Execution {
+                            run,
+                            event: ProviderEvent::Finished { outcome },
+                        } => Some((*run, *outcome)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                [(run, Kind::Failed)]
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::TurnFinished { key, outcome } => Some((key.as_deref(), *outcome)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                [(Some(key.as_str()), Kind::Failed)]
+            );
+            let usage = events.iter().position(|event| matches!(
+                event,
+                Event::Usage(usage) if usage.input_tokens == 22426 && usage.output_tokens == 25
+            )).expect("the terminal frame supplies the run's usage");
+            let settled = events.iter().position(|event| matches!(
+                event,
+                Event::Execution { run: actual, event: ProviderEvent::Settled } if *actual == run
+            )).expect("the result summary is frozen once");
+            assert!(usage < settled);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::Error { message, .. } => Some(message.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                ["The next model call exceeded its cost cap"]
+            );
+            assert!(!adapter.activity.is_busy());
+        }
+    }
+
+    #[test]
+    fn a_direct_prompt_reserves_admission_until_its_exact_disposition() {
+        for terminal in ["refusal", "consumed", "result"] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                session_id: Some("session".into()),
+                ..Omp::default()
+            };
+            let prompt = || Command::Prompt {
+                text: "One message".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
+            };
+            let sent = adapter.command(prompt()).unwrap();
+            assert!(sent.events.contains(&Event::Status {
+                busy: true,
+                detail: "Working".into(),
+            }));
+            let id = &sent.writes[0]["id"];
+            let probe = adapter.request("get_state");
+            for frame in [
+                state_reply(&probe, "session"),
+                json!({"type":"response","command":"prompt","id":"older","success":false}),
+                json!({"type":"response","command":"prompt","id":id}),
+                abort_reply(&adapter.command(Command::Interrupt).unwrap().writes[0]),
+            ] {
+                let step = adapter.receive(frame).unwrap();
+                assert!(
+                    !step
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, Event::Status { busy: false, .. }))
+                );
+                assert!(adapter.command(prompt()).is_err());
+            }
+            let frame = match terminal {
+                "refusal" => json!({"type":"response","command":"prompt","id":id,"success":false}),
+                "consumed" => json!({"type":"response","command":"prompt","id":id,"success":true,
+                    "data":{"agentInvoked":false}}),
+                _ => json!({"type":"prompt_result","id":id,"status":"completed"}),
+            };
+            let finished = adapter.receive(frame).unwrap();
+            assert!(finished.events.contains(&Event::Status {
+                busy: false,
+                detail: "Ready".into(),
+            }));
+            assert!(adapter.command(prompt()).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_direct_prompt_hands_admission_to_the_started_parent_in_either_order() {
+        for ack_first in [false, true] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                ..Omp::default()
+            };
+            let prompt = || Command::Prompt {
+                text: "One message".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
+            };
+            let sent = adapter.command(prompt()).unwrap();
+            let ack = json!({"type":"response","command":"prompt","id":sent.writes[0]["id"],
+                "success":true});
+            let start = json!({"type":"agent_start"});
+            let sequence = if ack_first {
+                [ack, start]
+            } else {
+                [start, ack]
+            };
+            for frame in sequence {
+                adapter.receive(frame).unwrap();
+                assert!(adapter.command(prompt()).is_err());
+            }
+            assert!(adapter.direct_prompt.is_none());
+            adapter.receive(json!({"type":"agent_end"})).unwrap();
+            assert!(adapter.command(prompt()).is_ok());
+        }
+    }
+
+    #[test]
+    fn exact_acceptance_cannot_reuse_an_unscoped_start_that_has_already_ended() {
+        let prompt = || Command::Prompt {
+            text: "One message".into(),
+            attachments: vec![],
+            mode: PromptMode::Send,
+        };
+        for legacy_stop in [false, true] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                session_id: Some("session".into()),
+                ..Omp::default()
+            };
+            let sent = adapter.command(prompt()).unwrap();
+            let ack = json!({"type":"response","command":"prompt","id":sent.writes[0]["id"],
+                "success":true});
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            let terminal = if legacy_stop {
+                adapter
+                    .receive(json!({"type":"agent_end","isTerminal":false}))
+                    .unwrap();
+                let stop = adapter.command(Command::Interrupt).unwrap();
+                let probe = adapter.receive(abort_reply(&stop.writes[0])).unwrap();
+                state_reply(&probe.writes[0], "session")
+            } else {
+                json!({"type":"agent_end"})
+            };
+            let retired = adapter.receive(terminal).unwrap();
+            assert!(retired.events.contains(&Event::TurnSettled));
+            let accepted = adapter.receive(ack).unwrap();
+            for step in [retired, accepted] {
+                assert!(
+                    !step
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, Event::Status { busy: false, .. }))
+                );
+            }
+            assert!(adapter.command(prompt()).is_err());
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            adapter.receive(json!({"type":"agent_end"})).unwrap();
+            assert!(adapter.command(prompt()).is_ok());
+        }
+    }
+
+    #[test]
+    fn legacy_direct_prompt_recovers_after_an_exact_post_ack_idle_sample() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+
+        for managed in [false, true] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                session_id: Some("session".into()),
+                ..Omp::default()
+            };
+            let prompt = || Command::Prompt {
+                text: "One message".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
+            };
+            let run = managed.then(RunId::new);
+            let sent = if let Some(run) = run {
+                adapter.command_for_run(run, prompt()).unwrap()
+            } else {
+                adapter.command(prompt()).unwrap()
+            };
+            let id = &sent.writes[0]["id"];
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            adapter
+                .receive(json!({"type":"message_end","message":{
+                    "role":"assistant","timestamp":1,"stopReason":"stop","content":[]
+                }}))
+                .unwrap();
+            let ended = adapter.receive(json!({"type":"agent_end"})).unwrap();
+            let pre_ack = ended
+                .writes
+                .iter()
+                .find(|request| request["type"] == "get_state")
+                .unwrap();
+            let ack = json!({"type":"response","command":"prompt","id":id,"success":true});
+            let accepted = adapter.receive(ack.clone()).unwrap();
+            let [post_ack] = accepted.writes.as_slice() else {
+                panic!("expected the exact acknowledgment to request one idle sample");
+            };
+            assert_eq!(post_ack["type"], "get_state");
+            assert!(adapter.receive(ack).unwrap().writes.is_empty());
+            assert!(adapter.command(prompt()).is_err());
+            assert!(
+                adapter
+                    .receive(state_reply(pre_ack, "session"))
+                    .unwrap()
+                    .events
+                    .is_empty()
+            );
+
+            let mut modern = state_reply(post_ack, "session");
+            modern["data"]["isSettled"] = true.into();
+            adapter.receive(modern).unwrap();
+            assert!(adapter.command(prompt()).is_err());
+
+            let sample = adapter.request("get_state");
+            let ready = adapter.receive(state_reply(&sample, "session")).unwrap();
+            assert!(ready.events.contains(&Event::Status {
+                busy: false,
+                detail: "Ready".into(),
+            }));
+            assert!(
+                !ready
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+            );
+            assert_eq!(
+                ready.events.iter().find_map(|event| match event {
+                    Event::Execution {
+                        run,
+                        event: ProviderEvent::Finished { outcome },
+                    } => Some((*run, *outcome)),
+                    _ => None,
+                }),
+                run.map(|run| (run, Kind::Interrupted))
+            );
+            if managed {
+                assert!(adapter.command_for_run(RunId::new(), prompt()).is_ok());
+            } else {
+                assert!(adapter.command(prompt()).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn switching_conversations_interrupts_only_the_old_managed_run() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+
+        for frozen in [false, true] {
+            let (mut adapter, run, message) = captured_legacy_run(true, "stop");
+            let request = adapter.execution.as_ref().unwrap().request.clone();
+            let result = json!({"type":"prompt_result","id":request,"status":"completed"});
+            if frozen {
+                adapter
+                    .receive(json!({"type":"agent_end","isTerminal":true,"messages":[message]}))
+                    .unwrap();
+            } else {
+                adapter.receive(result.clone()).unwrap();
+            }
+
+            let state = adapter.request("get_state");
+            let switched = adapter
+                .receive(state_reply(&state, "different-conversation"))
+                .unwrap();
+            assert!(matches!(
+                &switched.events[..2],
+                [
+                    Event::Execution {
+                        run: actual,
+                        event: ProviderEvent::Finished {
+                            outcome: Kind::Interrupted
+                        }
+                    },
+                    Event::Reset { .. }
+                ] if *actual == run
+            ));
+            assert!(
+                !switched
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { .. } | Event::TurnFinished { .. }))
+            );
+            assert_eq!(
+                adapter.session_id.as_deref(),
+                Some("different-conversation")
+            );
+            let page = switched
+                .writes
+                .iter()
+                .find(|frame| frame["type"] == "get_messages_page")
+                .unwrap();
+            adapter
+                .receive(page_reply(page, "New history", None))
+                .unwrap();
+            let next = crate::model::RunId::new();
+            adapter
+                .command_for_run(
+                    next,
+                    Command::Prompt {
+                        text: "Continue in the new conversation".into(),
+                        attachments: vec![],
+                        mode: PromptMode::Send,
+                    },
+                )
+                .unwrap();
+            let late = adapter.receive(result).unwrap();
+            assert!(
+                !late
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Execution { .. }))
+            );
+            let refused = adapter
+                .receive(json!({"type":"response","id":request,"command":"prompt",
+                    "success":false,"error":"A refusal from the old conversation"}))
+                .unwrap();
+            assert!(refused.events.is_empty());
+            assert!(refused.writes.is_empty());
+            assert_eq!(adapter.execution.as_ref().unwrap().run, next);
+        }
+    }
+
+    #[test]
+    fn newer_interactive_turn_finishes_while_older_managed_result_is_pending() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        let (mut adapter, run, message) = captured_legacy_run(true, "stop");
+        let request = adapter.execution.as_ref().unwrap().request.clone();
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":true,"messages":[message]}))
+            .unwrap();
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        adapter
+            .receive(json!({"type":"message_end","message":{
+                "role":"assistant","timestamp":2,"stopReason":"stop",
+                "content":[{"type":"text","text":"New conversation reply"}]
+            }}))
+            .unwrap();
+        let newer = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true}))
+            .unwrap();
+        assert!(newer.events.contains(&Event::TurnFinished {
+            key: None,
+            outcome: Kind::Succeeded,
+        }));
+        assert!(adapter.execution.as_ref().is_some_and(|old| old.run == run));
+
+        let older = adapter
+            .receive(json!({"type":"prompt_result","id":request,
+                "status":"aborted","agentInvoked":true}))
+            .unwrap();
+        assert!(older.suppress_current_notification);
+        assert!(older.events.iter().any(|event| matches!(event,
+            Event::Execution { run: actual, event: ProviderEvent::Finished { outcome: Kind::Cancelled } }
+                if *actual == run)));
     }
 
     #[test]
@@ -4071,11 +6244,34 @@ mod tests {
         }
     }
 
+    type Notice = (
+        crate::notifications::Evidence,
+        crate::notifications::Content,
+    );
+
+    struct ManagedReplay {
+        snapshot: chat::Snapshot,
+        runs: Vec<(RunId, State, ResultSummary)>,
+        notices: Vec<Notice>,
+    }
+
     fn replay_managed_frames(
         adapter: &mut Omp,
         prompt: Step,
         frames: impl IntoIterator<Item = Value>,
-    ) -> (chat::Snapshot, Vec<(RunId, State, ResultSummary)>) {
+    ) -> ManagedReplay {
+        replay_managed_steps(
+            prompt,
+            frames
+                .into_iter()
+                .map(|frame| adapter.receive(frame).unwrap()),
+        )
+    }
+
+    fn replay_managed_steps(
+        prompt: Step,
+        decoded: impl IntoIterator<Item = Step>,
+    ) -> ManagedReplay {
         use crate::{
             agent_execution::Update as RunUpdate,
             chat::runtime::{Handle, Update, preflight},
@@ -4111,11 +6307,7 @@ mod tests {
         }
 
         let mut steps = VecDeque::from([prompt]);
-        steps.extend(
-            frames
-                .into_iter()
-                .map(|frame| adapter.receive(frame).unwrap()),
-        );
+        steps.extend(decoded);
         steps.iter_mut().for_each(|step| step.writes.clear());
         let count = steps.len();
 
@@ -4131,20 +6323,27 @@ mod tests {
         let mut initial = replay.initialize().unwrap();
         let store = preflight(&spec, &mut initial).unwrap();
         let (send, receive) = crossbeam_channel::unbounded();
+        let (send_notice, receive_notices) = crossbeam_channel::unbounded();
         let handle = Handle::start(
             spec,
             Box::new(replay),
             initial,
             store,
             None,
-            move |update| {
-                if let Update::Execution {
+            move |update| match update {
+                Update::Execution {
                     run,
                     update: RunUpdate::Finished { state, result },
-                } = update
-                {
+                } => {
                     let _ = send.send((run, state, result));
                 }
+                Update::AttentionContext {
+                    evidence,
+                    content: Some(content),
+                } => {
+                    let _ = send_notice.send((evidence, content));
+                }
+                _ => {}
             },
         )
         .unwrap();
@@ -4155,11 +6354,760 @@ mod tests {
         let snapshot = handle.snapshot(None).unwrap();
         handle.close().unwrap();
 
-        (snapshot, receive.try_iter().collect())
+        ManagedReplay {
+            snapshot,
+            runs: receive.try_iter().collect(),
+            notices: receive_notices.try_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn yielded_prompt_freezes_its_receipt_while_the_conversation_keeps_working() {
+        for (result_before_yield, result_after_next_loop) in
+            [(false, true), (false, false), (true, false)]
+        {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                ..Omp::default()
+            };
+            let run = crate::model::RunId::new();
+            let prompt = adapter
+                .command_for_run(
+                    run,
+                    Command::Prompt {
+                        text: "Check the original work".into(),
+                        attachments: vec![],
+                        mode: PromptMode::Send,
+                    },
+                )
+                .unwrap();
+            let request = prompt.writes[0]["id"].clone();
+            let answer = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
+                "content":[{"type":"text","text":"Original answer."}],"usage":{"input":11,"output":3}});
+            let background = json!({"role":"assistant","timestamp":2,"stopReason":"stop",
+                "content":[{"type":"text","text":"Background answer."}],"usage":{"input":97,"output":61}});
+            let receipt = json!({"type":"prompt_result","id":request,"status":"completed",
+                "agentInvoked":true,"sessionSettled":false});
+            let mut frames = vec![
+                json!({"type":"response","id":request,"command":"prompt","success":true}),
+                json!({"type":"agent_start"}),
+                json!({"type":"message_end","message":answer}),
+            ];
+            if result_before_yield {
+                frames.push(receipt.clone());
+            }
+            frames.push(json!({"type":"agent_end","isTerminal":false,"yielded":true,
+                "awaitingAsyncWork":true,"messages":[answer]}));
+            if result_after_next_loop {
+                frames.extend([
+                    json!({"type":"agent_start"}),
+                    json!({"type":"message_end","message":background}),
+                ]);
+            }
+            if !result_before_yield {
+                frames.push(receipt);
+            }
+
+            let ManagedReplay {
+                snapshot,
+                runs: updates,
+                ..
+            } = replay_managed_frames(&mut adapter, prompt, frames);
+            let [(finished_run, state, result)] = updates.as_slice() else {
+                panic!("expected one finished run, got {updates:?}");
+            };
+            assert_eq!(*finished_run, run);
+            assert_eq!(*state, State::Succeeded);
+            assert_eq!(result.text, "Original answer.");
+            assert_eq!(result.usage.input_tokens, 11);
+            assert_eq!(result.usage.output_tokens, 3);
+            assert!(snapshot.busy && snapshot.parent_turn_active);
+            let replies: Vec<_> = snapshot
+                .items
+                .iter()
+                .filter_map(|item| match &item.content {
+                    ItemContent::Text { text, .. } if item.role == Role::Assistant => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let expected = if result_after_next_loop {
+                &["Original answer.", "Background answer."][..]
+            } else {
+                &["Original answer."][..]
+            };
+            assert_eq!(replies, expected);
+        }
+    }
+
+    #[test]
+    fn an_exact_result_after_yield_sets_the_outcome_of_the_later_terminal_boundary() {
+        assert_failed_prompt_outcome_at_terminal(false);
+    }
+
+    #[test]
+    fn failed_prompt_outcome_survives_a_successful_background_loop() {
+        assert_failed_prompt_outcome_at_terminal(true);
+    }
+
+    fn assert_failed_prompt_outcome_at_terminal(background_loop: bool) {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        let (mut adapter, run, message) = captured_legacy_run(true, "stop");
+        let request = adapter.execution.as_ref().unwrap().request.clone();
+        let paused = adapter
+            .receive(
+                json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}),
+            )
+            .unwrap();
+        assert!(paused.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Settled,
+        }));
+        assert!(!paused.events.iter().any(|event| matches!(
+            event,
+            Event::Execution {
+                event: ProviderEvent::Finished { .. },
+                ..
+            } | Event::TurnSettled
+                | Event::TurnFinished { .. }
+        )));
+        if background_loop {
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+        }
+        let exact = adapter
+            .receive(
+                json!({"type":"prompt_result","id":request,"status":"error","agentInvoked":true,
+                "sessionSettled":false,"error":{"message":"The request reached its cost cap."}}),
+            )
+            .unwrap();
+        assert!(exact.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished {
+                outcome: Kind::Failed
+            },
+        }));
+        assert!(
+            !exact
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+        );
+        assert!(adapter.activity.is_busy());
+        let last_message = if background_loop {
+            let background = json!({"role":"assistant","timestamp":2,"stopReason":"stop",
+                "content":[{"type":"text","text":"Background work completed."}]});
+            adapter
+                .receive(json!({"type":"message_end","message":background}))
+                .unwrap();
+            background
+        } else {
+            message
+        };
+        let ended = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true,"messages":[last_message]}))
+            .unwrap();
+        assert!(ended.events.contains(&Event::TurnSettled));
+        assert!(ended.events.contains(&Event::TurnFinished {
+            key: None,
+            outcome: Kind::Failed,
+        }));
+        assert!(!adapter.activity.is_busy());
+
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        adapter
+            .receive(json!({"type":"message_end","message":last_message}))
+            .unwrap();
+        let next = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true}))
+            .unwrap();
+        assert!(next.events.contains(&Event::TurnFinished {
+            key: None,
+            outcome: Kind::Succeeded,
+        }));
+    }
+
+    #[test]
+    fn failed_receipt_arriving_after_the_background_loop_finishes_announces_once() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        for (newer_parent, background_failed) in [(false, false), (true, false), (false, true)] {
+            let (mut adapter, run, message) = captured_legacy_run(true, "stop");
+            let request = adapter.execution.as_ref().unwrap().request.clone();
+            for frame in [
+                json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}),
+                json!({"type":"agent_start"}),
+                json!({"type":"message_end","message":{"role":"assistant","timestamp":2,
+                    "stopReason":if background_failed { "error" } else { "stop" },
+                    "errorMessage":"Background request failed.","content":[]}}),
+            ] {
+                let step = adapter.receive(frame).unwrap();
+                assert!(
+                    !step
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, Event::TurnFinished { .. }))
+                );
+            }
+            let ended = adapter
+                .receive(json!({"type":"agent_end","isTerminal":true}))
+                .unwrap();
+            assert_eq!(
+                ended.events.contains(&Event::TurnFinished {
+                    key: None,
+                    outcome: Kind::Failed
+                }),
+                background_failed
+            );
+            assert_eq!(
+                ended.events.contains(&Event::Error {
+                    message: "Background request failed.".into(),
+                    fatal: false
+                }),
+                background_failed
+            );
+            if newer_parent {
+                adapter.receive(json!({"type":"agent_start"})).unwrap();
+            }
+            let receipt = json!({"type":"prompt_result","id":request,"status":"error",
+                "agentInvoked":true,"sessionSettled":!newer_parent,"error":{"message":"Cost cap reached."}});
+            let exact = adapter.receive(receipt.clone()).unwrap();
+            assert!(exact.events.contains(&Event::Execution {
+                run,
+                event: ProviderEvent::Finished {
+                    outcome: Kind::Failed
+                },
+            }));
+            assert_eq!(
+                exact.suppress_current_notification,
+                newer_parent || background_failed
+            );
+            assert_eq!(adapter.activity.is_busy(), newer_parent);
+            assert_eq!(
+                exact.events.contains(&Event::TurnFinished {
+                    key: Some(format!("omp-request:{request}")),
+                    outcome: Kind::Failed,
+                }),
+                !background_failed
+            );
+            assert_eq!(exact.detached_turn_content.is_some(), newer_parent);
+            assert!(adapter.receive(receipt).unwrap().events.is_empty());
+            if newer_parent {
+                adapter
+                    .receive(json!({"type":"message_end","message":{"role":"assistant",
+                        "timestamp":3,"stopReason":"stop","content":[]}}))
+                    .unwrap();
+                let terminal = adapter
+                    .receive(json!({"type":"agent_end","isTerminal":true}))
+                    .unwrap();
+                assert!(terminal.events.contains(&Event::TurnFinished {
+                    key: None,
+                    outcome: Kind::Succeeded,
+                }));
+            }
+        }
+    }
+
+    fn managed_test_prompt() -> (Omp, RunId, Step) {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            session_id: Some("original".into()),
+            ..Omp::default()
+        };
+        let run = RunId::new();
+        let prompt = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Review the original work".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        (adapter, run, prompt)
+    }
+
+    #[test]
+    fn interrupted_yielded_receipt_cannot_change_the_new_conversations_success() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        let (mut adapter, run, message) = captured_legacy_run(true, "stop");
+        let request = adapter.execution.as_ref().unwrap().request.clone();
+        adapter
+            .receive(
+                json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}),
+            )
+            .unwrap();
+        let state = adapter.request("get_state");
+        let switched = adapter.receive(state_reply(&state, "new")).unwrap();
+        assert!(switched.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished {
+                outcome: Kind::Interrupted,
+            },
+        }));
+        let page = switched
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_messages_page")
+            .unwrap();
+        adapter
+            .receive(page_reply(page, "New history", None))
+            .unwrap();
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+
+        let failure = json!({"type":"prompt_result","id":request,"status":"error",
+            "error":{"message":"Cost cap reached."}});
+        let late = adapter.receive(failure.clone()).unwrap();
+        assert!(late.suppress_current_notification);
+        assert_eq!(
+            late.detached_turn_content.map(|content| content.preview),
+            Some("Cost cap reached.".into())
+        );
+        assert_eq!(
+            late.events,
+            [Event::TurnFinished {
+                key: Some(format!("omp-request:{request}")),
+                outcome: Kind::Failed,
+            }]
+        );
+        for old_result in [
+            failure,
+            json!({"type":"prompt_result","id":request,"status":"completed","agentInvoked":false}),
+        ] {
+            let exact = adapter.receive(old_result).unwrap();
+            assert!(exact.events.is_empty());
+            assert!(exact.writes.is_empty());
+            assert!(adapter.activity.is_busy());
+        }
+
+        adapter
+            .receive(
+                json!({"type":"message_end","message":{"role":"assistant","timestamp":2,
+                "stopReason":"stop","content":[]}}),
+            )
+            .unwrap();
+        let terminal = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true}))
+            .unwrap();
+        assert!(terminal.events.contains(&Event::TurnFinished {
+            key: None,
+            outcome: Kind::Succeeded,
+        }));
+    }
+
+    #[test]
+    fn late_failed_receipt_notifies_without_finishing_the_new_conversation() {
+        use crate::notifications::Kind;
+        for (start_before_receipt, finish_before_receipt, finish_after_receipt) in [
+            (false, false, true),
+            (true, false, true),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let (mut adapter, run, prompt) = managed_test_prompt();
+            let request = prompt.writes[0]["id"].as_str().unwrap();
+            let terminal = json!({"type":"agent_end","isTerminal":true});
+            let mut steps: Vec<_> = [
+                json!({"type":"response","id":request,"command":"prompt","success":true}),
+                json!({"type":"agent_start"}),
+                json!({"type":"agent_end","isTerminal":false,"yielded":true}),
+                terminal.clone(),
+            ]
+            .into_iter()
+            .map(|frame| adapter.receive(frame).unwrap())
+            .collect();
+            let state = steps
+                .last()
+                .unwrap()
+                .writes
+                .iter()
+                .find(|frame| frame["type"] == "get_state")
+                .unwrap();
+            let mut switched = state_reply(state, "new");
+            switched["data"]["sessionName"] = "New conversation".into();
+            steps.push(adapter.receive(switched).unwrap());
+            if start_before_receipt {
+                steps.push(adapter.receive(json!({"type":"agent_start"})).unwrap());
+            }
+            let new_answer = json!({"type":"message_end","message":{"role":"assistant",
+                "timestamp":2,"stopReason":"stop","content":[{"type":"text","text":"New answer."}]}});
+            if finish_before_receipt {
+                steps.push(adapter.receive(new_answer.clone()).unwrap());
+                steps.push(adapter.receive(terminal.clone()).unwrap());
+            }
+
+            let failed = json!({"type":"prompt_result","id":request,"status":"error",
+                "error":{"message":"Cost cap reached."}});
+            let exact = adapter.receive(failed.clone()).unwrap();
+            let key = format!("omp-request:{request}");
+            assert!(exact.events.contains(&Event::TurnFinished {
+                key: Some(key.clone()),
+                outcome: Kind::Failed,
+            }));
+            assert!(!exact.events.contains(&Event::TurnSettled));
+            steps.push(exact);
+            steps.push(adapter.receive(failed).unwrap());
+
+            if !start_before_receipt {
+                steps.push(adapter.receive(json!({"type":"agent_start"})).unwrap());
+            }
+            if finish_after_receipt {
+                steps.push(adapter.receive(new_answer).unwrap());
+                steps.push(adapter.receive(terminal).unwrap());
+            }
+            let replay = replay_managed_steps(prompt, steps);
+            let finish_new_turn = finish_before_receipt || finish_after_receipt;
+            assert_eq!(replay.runs.len(), 1);
+            assert_eq!(
+                (replay.runs[0].0, replay.runs[0].1),
+                (run, State::Interrupted)
+            );
+            assert_eq!(replay.notices.len(), 1 + usize::from(finish_new_turn));
+            let (evidence, content) = &replay.notices[usize::from(finish_before_receipt)];
+            assert_eq!((&evidence.key, evidence.kind), (&key, Kind::Failed));
+            assert_eq!(content.preview, "Cost cap reached.");
+            assert!(content.conversation.is_empty());
+            assert_eq!(replay.snapshot.session_id.as_deref(), Some("new"));
+            assert_eq!(replay.snapshot.error, None);
+            assert_eq!(replay.snapshot.parent_turn_active, !finish_new_turn);
+            if finish_new_turn {
+                let (evidence, content) = &replay.notices[usize::from(finish_after_receipt)];
+                assert_eq!(evidence.kind, Kind::Succeeded);
+                assert_eq!(content.preview, "New answer.");
+            }
+        }
+    }
+
+    #[test]
+    fn carried_prompt_failure_notifies_with_its_reason_after_a_successful_loop() {
+        use crate::notifications::Kind;
+        let (mut adapter, _, prompt) = managed_test_prompt();
+        let request = &prompt.writes[0]["id"];
+        let terminal = json!({"type":"agent_end","isTerminal":true});
+        let frames = [
+            json!({"type":"response","id":request,"command":"prompt","success":true}),
+            json!({"type":"agent_start"}),
+            json!({"type":"agent_end","isTerminal":false,"yielded":true}),
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":{"role":"assistant","timestamp":2,
+                "stopReason":"stop","content":[{"type":"text","text":"New answer."}]}}),
+            json!({"type":"prompt_result","id":request,"status":"error",
+                "error":{"message":"Cost cap reached."}}),
+            terminal.clone(),
+            terminal,
+        ];
+        let replay = replay_managed_frames(&mut adapter, prompt, frames);
+        let [(evidence, content)] = replay.notices.as_slice() else {
+            panic!("expected one failure notice, got {:?}", replay.notices);
+        };
+        assert_eq!(evidence.kind, Kind::Failed);
+        assert_eq!(content.preview, "Cost cap reached.");
+        assert!(adapter.failed_prompt.is_none());
+        assert!(adapter.turn_outcome.is_none());
+    }
+
+    #[test]
+    fn terminal_without_an_observed_start_retires_legacy_continuation() {
+        use crate::notifications::Kind;
+        let mut adapter = Omp::default();
+        adapter
+            .receive(json!({"type":"message_end","message":{"role":"assistant",
+            "timestamp":1,"stopReason":"stop","content":[]}}))
+            .unwrap();
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":false}))
+            .unwrap();
+        assert!(matches!(
+            adapter.legacy_continuation,
+            Some(LegacyContinuation::Paused)
+        ));
+        let end = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true}))
+            .unwrap();
+        assert!(adapter.legacy_continuation.is_none());
+        assert_eq!(adapter.turn_outcome, Some(Kind::Succeeded));
+        assert!(!adapter.activity.is_busy());
+        assert!(
+            !end.events
+                .iter()
+                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+        );
+    }
+
+    #[test]
+    fn a_late_prompt_refusal_leaves_the_newer_turns_error_unchanged_until_it_ends() {
+        let (mut adapter, run, prompt) = managed_test_prompt();
+        let request = &prompt.writes[0]["id"];
+        let frames = [
+            json!({"type":"agent_start"}),
+            json!({"type":"agent_end","isTerminal":true}),
+            json!({"type":"agent_start"}),
+            json!({"type":"response","command":"prompt","id":request,"success":false,
+                "error":"The request was refused."}),
+        ];
+        let replay = replay_managed_frames(&mut adapter, prompt, frames);
+        let [(finished, State::Failed, result)] = replay.runs.as_slice() else {
+            panic!("expected one failed run, got {:?}", replay.runs);
+        };
+        assert_eq!(*finished, run);
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some("The request was refused.")
+        );
+        assert!(replay.snapshot.busy && replay.snapshot.parent_turn_active);
+        assert_eq!(replay.snapshot.error, None);
+        assert!(replay.notices.is_empty());
+    }
+
+    #[test]
+    fn terminal_before_capture_prevents_a_late_ack_from_claiming_background_output() {
+        for ack_before_terminal in [false, true] {
+            let (mut adapter, run, prompt) = managed_test_prompt();
+            let request = &prompt.writes[0]["id"];
+            let mut frames = vec![json!({"type":"agent_start"})];
+            let ack = json!({"type":"response","id":request,"command":"prompt","success":true});
+            let terminal = json!({"type":"agent_end","isTerminal":true});
+            if ack_before_terminal {
+                frames.extend([ack, terminal]);
+            } else {
+                frames.extend([terminal, ack]);
+            }
+            frames.extend([
+                json!({"type":"agent_start"}),
+                json!({"type":"message_end","message":{"role":"assistant","timestamp":2,
+                    "stopReason":"stop","content":[{"type":"text","text":"Background reply."}]}}),
+                json!({"type":"response","command":"get_session_stats","success":true,
+                    "data":{"tokens":{"input":97,"output":61}}}),
+                json!({"type":"prompt_result","id":request,"status":"completed"}),
+            ]);
+            let replay = replay_managed_frames(&mut adapter, prompt, frames);
+            let [(finished, state, result)] = replay.runs.as_slice() else {
+                panic!("expected one run, got {:?}", replay.runs);
+            };
+            assert_eq!((*finished, *state), (run, State::Succeeded));
+            assert!(result.text.is_empty());
+            assert_eq!(result.usage, chat::Usage::default());
+            assert_eq!(replay.snapshot.usage.output_tokens, 61);
+            assert!(replay.snapshot.busy && replay.snapshot.parent_turn_active);
+            assert!(
+                replay
+                    .snapshot
+                    .items
+                    .iter()
+                    .any(|item| matches!(&item.content,
+                ItemContent::Text { text, .. } if text == "Background reply."))
+            );
+            assert!(replay.notices.is_empty());
+        }
+    }
+
+    #[test]
+    fn settled_prompt_receipt_checks_current_session_activity_without_a_terminal_frame() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        for (receipt_settled, newer_loop, provider_settled) in [
+            (true, false, true),
+            (true, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let (mut adapter, run, message) = captured_legacy_run(true, "stop");
+            let request = adapter.execution.as_ref().unwrap().request.clone();
+            adapter
+                .receive(json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}))
+                .unwrap();
+            let exact = adapter
+                .receive(
+                    json!({"type":"prompt_result","id":request,"status":"completed",
+                    "agentInvoked":true,"sessionSettled":receipt_settled}),
+                )
+                .unwrap();
+            assert!(exact.events.contains(&Event::Execution {
+                run,
+                event: ProviderEvent::Finished {
+                    outcome: Kind::Succeeded
+                },
+            }));
+            assert!(adapter.activity.is_busy());
+            let probe_step = if receipt_settled {
+                exact
+            } else {
+                assert!(exact.writes.is_empty());
+                adapter.receive(json!({"type":"session_settled"})).unwrap()
+            };
+            let probe = probe_step
+                .writes
+                .iter()
+                .find(|frame| frame["type"] == "get_state")
+                .unwrap();
+            let mut reply = state_reply(probe, adapter.session_id.as_deref().unwrap());
+            reply["data"]["isSettled"] = provider_settled.into();
+            if newer_loop {
+                adapter.receive(json!({"type":"agent_start"})).unwrap();
+            }
+            let state = adapter.receive(reply).unwrap();
+            let settled = provider_settled && !newer_loop;
+            assert_eq!(adapter.activity.is_busy(), !settled);
+            assert!(state.events.contains(&Event::Status {
+                busy: !settled,
+                detail: if settled { "Ready" } else { "Working" }.into(),
+            }));
+            assert_eq!(state.events.contains(&Event::TurnSettled), settled);
+            assert_eq!(
+                state.events.contains(&Event::TurnFinished {
+                    key: None,
+                    outcome: Kind::Succeeded,
+                }),
+                settled
+            );
+            if settled {
+                let late = adapter
+                    .receive(json!({"type":"agent_end","isTerminal":true}))
+                    .unwrap();
+                assert!(
+                    !late.events.iter().any(|event| matches!(
+                        event,
+                        Event::TurnSettled | Event::TurnFinished { .. }
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn maintenance_pause_can_settle_without_a_second_agent_end() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        for (receipt_first, receipt_settled, resume) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (true, false, true),
+        ] {
+            let (mut adapter, run, message) = captured_legacy_run(true, "stop");
+            let request = adapter.execution.as_ref().unwrap().request.clone();
+            let receipt = json!({"type":"prompt_result","id":request,"status":"completed",
+                "agentInvoked":true,"sessionSettled":receipt_settled});
+            let pause = json!({"type":"agent_end","isTerminal":false,"yielded":false,
+                "messages":[message]});
+            let (first, second) = if receipt_first {
+                (receipt.clone(), pause)
+            } else if receipt_settled {
+                (pause, receipt.clone())
+            } else {
+                (pause, json!({"type":"session_settled"}))
+            };
+            let first = adapter.receive(first).unwrap();
+            assert!(first.writes.is_empty());
+            let second = adapter.receive(second).unwrap();
+            let probe = if receipt_first && !receipt_settled {
+                assert!(second.writes.is_empty());
+                adapter.receive(json!({"type":"session_settled"})).unwrap()
+            } else {
+                second
+            };
+            let only_capture_scope = |event: &Event| {
+                matches!(event, Event::Execution {
+                    run: scoped,
+                    event: ProviderEvent::Scope,
+                } if *scoped == run)
+            };
+            assert!(probe.events.iter().all(|event| {
+                only_capture_scope(event) || matches!(event, Event::Status { busy: true, .. })
+            }));
+            assert!(adapter.activity.is_busy());
+            let [state_request] = probe.writes.as_slice() else {
+                panic!("expected one exact state probe, got {:?}", probe.writes);
+            };
+            assert_eq!(state_request["type"], "get_state");
+            let mut reply = state_reply(state_request, adapter.session_id.as_deref().unwrap());
+            reply["data"]["isSettled"] = true.into();
+            if resume {
+                adapter.receive(json!({"type":"agent_start"})).unwrap();
+            }
+            let state = adapter.receive(reply).unwrap();
+            assert_eq!(adapter.activity.is_busy(), resume);
+            assert_eq!(state.events.contains(&Event::TurnSettled), !resume);
+            let finished = Event::Execution {
+                run,
+                event: ProviderEvent::Finished {
+                    outcome: Kind::Succeeded,
+                },
+            };
+            let deferred = receipt_first || receipt_settled;
+            assert_eq!(state.events.contains(&finished), deferred && !resume);
+            if !deferred {
+                let result = adapter.receive(receipt.clone()).unwrap();
+                assert!(result.events.contains(&finished));
+            }
+            let duplicate = adapter.receive(receipt).unwrap();
+            assert!(duplicate.writes.is_empty());
+            assert!(duplicate.events.iter().all(only_capture_scope));
+        }
+    }
+
+    #[test]
+    fn a_loop_started_before_the_prompt_ack_does_not_own_the_receipt() {
+        use crate::agent_execution::State;
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            ..Omp::default()
+        };
+        let run = crate::model::RunId::new();
+        let prompt = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Check the requested work".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let request = &prompt.writes[0]["id"];
+        let background = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
+            "content":[{"type":"text","text":"Earlier background work."}],"usage":{"input":97,"output":61}});
+        let answer = json!({"role":"assistant","timestamp":2,"stopReason":"stop",
+            "content":[{"type":"text","text":"Requested answer."}],"usage":{"input":11,"output":3}});
+        let frames = [
+            json!({"type":"agent_start"}),
+            json!({"type":"response","id":request,"command":"prompt","success":true}),
+            json!({"type":"message_end","message":background}),
+            json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[background]}),
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":answer}),
+            json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[answer]}),
+            json!({"type":"prompt_result","id":request,"status":"completed","agentInvoked":true,"sessionSettled":false}),
+        ];
+        let ManagedReplay {
+            snapshot,
+            runs: updates,
+            ..
+        } = replay_managed_frames(&mut adapter, prompt, frames);
+        let [(finished_run, state, result)] = updates.as_slice() else {
+            panic!("expected one finished run, got {updates:?}");
+        };
+        assert_eq!((*finished_run, *state), (run, State::Succeeded));
+        assert_eq!(result.text, "Requested answer.");
+        assert_eq!(result.usage.input_tokens, 11);
+        assert_eq!(result.usage.output_tokens, 3);
+        assert!(snapshot.busy && snapshot.parent_turn_active);
+        assert!(snapshot.items.iter().any(|item| matches!(&item.content,
+            ItemContent::Text { text, .. } if text == "Earlier background work.")));
     }
 
     #[test]
     fn late_prompt_failure_reaches_the_frozen_run_without_changing_the_newer_turn() {
+        assert_late_prompt_failure(true, None);
+    }
+
+    #[test]
+    fn a_yielded_failure_keeps_the_original_assistant_diagnostic() {
+        assert_late_prompt_failure(false, Some("The original model request failed."));
+    }
+
+    fn assert_late_prompt_failure(is_terminal: bool, assistant_error: Option<&str>) {
         let mut adapter = Omp {
             ready: true,
             started: true,
@@ -4177,8 +7125,12 @@ mod tests {
             )
             .unwrap();
         let request = prompt.writes[0]["id"].clone();
-        let old_message = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
+        let mut old_message = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
             "content":[{"type":"text","text":"Old answer."}],"usage":{"input":11,"output":3}});
+        if let Some(reason) = assistant_error {
+            old_message["stopReason"] = "error".into();
+            old_message["errorMessage"] = reason.into();
+        }
         let newer_message = json!({"role":"assistant","timestamp":2,"stopReason":"stop",
             "content":[{"type":"text","text":"Newer answer."}],"usage":{"input":97,"output":61}});
         let reason = format!(
@@ -4191,7 +7143,7 @@ mod tests {
             json!({"type":"response","id":request,"command":"prompt","success":true}),
             json!({"type":"agent_start"}),
             json!({"type":"message_end","message":old_message}),
-            json!({"type":"agent_end","isTerminal":true,"messages":[old_message]}),
+            json!({"type":"agent_end","isTerminal":is_terminal,"yielded":true,"messages":[old_message]}),
             json!({"type":"agent_start"}),
             json!({"type":"message_end","message":newer_message}),
             json!({"type":"prompt_result","id":"different","status":"error",
@@ -4199,7 +7151,11 @@ mod tests {
             receipt.clone(),
             receipt,
         ];
-        let (snapshot, updates) = replay_managed_frames(&mut adapter, prompt, frames);
+        let ManagedReplay {
+            snapshot,
+            runs: updates,
+            ..
+        } = replay_managed_frames(&mut adapter, prompt, frames);
         let [(finished_run, state, result)] = updates.as_slice() else {
             panic!("expected one finished run, got {updates:?}");
         };
@@ -4208,11 +7164,13 @@ mod tests {
         assert_eq!(result.text, "Old answer.");
         assert_eq!(result.usage.input_tokens, 11);
         assert_eq!(result.usage.output_tokens, 3);
-        let diagnostic = result.diagnostic.as_deref().unwrap();
-        assert!(diagnostic.starts_with("Cost cap reached at the next model request."));
-        assert!(reason.starts_with(diagnostic));
-        assert!(diagnostic.len() <= crate::agent_execution::MAX_DIAGNOSTIC_BYTES);
-        assert!(crate::agent_execution::MAX_DIAGNOSTIC_BYTES - diagnostic.len() < '雪'.len_utf8());
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some(
+                assistant_error
+                    .unwrap_or(&reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)])
+            )
+        );
         assert!(snapshot.busy && snapshot.parent_turn_active);
         assert_eq!(snapshot.error, None);
         assert!(snapshot.items.iter().any(|item| matches!(&item.content,
@@ -4257,7 +7215,11 @@ mod tests {
                 json!({"type":"response","id":request,"command":"prompt","success":false,"error":reason})
             };
             frames.extend([failure.clone(), failure]);
-            let (snapshot, updates) = replay_managed_frames(&mut adapter, prompt, frames);
+            let ManagedReplay {
+                snapshot,
+                runs: updates,
+                ..
+            } = replay_managed_frames(&mut adapter, prompt, frames);
             let [(finished_run, state, result)] = updates.as_slice() else {
                 panic!("expected one finished run, got {updates:?}");
             };
@@ -4731,9 +7693,7 @@ mod tests {
             adapter
                 .execution
                 .as_ref()
-                .is_some_and(|execution| execution.run == run
-                    && execution.observing
-                    && !execution.settled)
+                .is_some_and(|execution| execution.run == run && execution.observing())
         );
     }
 
@@ -4879,6 +7839,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_omp_resume_requires_a_new_reply_to_prove_the_parent_outcome() {
+        for yielded in [None, Some(true)] {
+            let mut adapter = Omp::default();
+            let start = json!({"type":"agent_start"});
+            adapter.receive(start.clone()).unwrap();
+            adapter
+                .receive(json!({"type":"message_end","message":{
+                    "role":"assistant","stopReason":"stop","content":[]
+                }}))
+                .unwrap();
+            let mut pause = json!({"type":"agent_end","isTerminal":false});
+            if let Some(yielded) = yielded {
+                pause["yielded"] = yielded.into();
+            }
+            adapter.receive(pause).unwrap();
+            let resumed = adapter.receive(start).unwrap();
+            assert!(adapter.activity.is_busy());
+            assert!(!resumed.events.contains(&Event::TurnStarted));
+            assert!(!resumed.events.contains(&Event::TurnStartConfirmed));
+            let terminal = adapter.receive(json!({"type":"agent_end"})).unwrap();
+            assert!(terminal.events.contains(&Event::TurnSettled));
+            assert!(
+                !terminal
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::TurnFinished { .. }))
+            );
+        }
+    }
+
     /// oh-my-pi lists a skill as the command `skill:name`, which it runs from
     /// anywhere in a message, and loads only the first a message names.
     #[test]
@@ -5006,6 +7997,23 @@ mod tests {
                 "the compacted session's {expected} is never asked for: {kinds:?}"
             );
         }
+        let state = step
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        let refreshed = adapter
+            .receive(json!({
+                "type":"response","id":state["id"],"command":"get_state","success":true,
+                "data":{"sessionId":"session","isStreaming":false,"isCompacting":false}
+            }))
+            .unwrap();
+        assert!(
+            refreshed
+                .writes
+                .iter()
+                .all(|frame| frame["type"] != "get_messages_page")
+        );
     }
 
     #[test]
@@ -5249,6 +8257,163 @@ mod tests {
             text, thinking: false, phase: Phase::Final,
         } if text == "Hello")
         );
+    }
+
+    #[test]
+    fn same_timestamp_messages_survive_live_and_paged_reopen() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        let first = json!({"role":"user","timestamp":123,"content":"First queued prompt"});
+        let second = json!({"role":"user","timestamp":123,"content":"Second queued prompt"});
+        let third = json!({"role":"user","timestamp":123,"content":"Second queued prompt"});
+        let intervening = json!({"role":"assistant","timestamp":124,"content":"Intervening reply"});
+        let mut live_adapter = Omp::default();
+        let mut live = HistoryHarness::default();
+        for message in [&first, &intervening, &second, &third] {
+            for kind in ["message_start", "message_end"] {
+                live.apply_step(
+                    live_adapter
+                        .receive(json!({"type":kind,"message":message}))
+                        .unwrap(),
+                );
+            }
+        }
+        let items = live.items();
+        let prompts: Vec<_> = items
+            .iter()
+            .filter_map(|item| match &item.content {
+                ItemContent::Text { text, .. } if item.role == Role::User => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            prompts,
+            [
+                "First queued prompt",
+                "Second queued prompt",
+                "Second queued prompt"
+            ]
+        );
+
+        let mut reopened = Omp::default();
+        let mut saved = HistoryHarness::default();
+        let first_page = reopened.history_page(None);
+        let page = |request: &Value, messages: Value, cursor: Option<&str>| {
+            json!({"type":"response","id":request["id"],"command":"get_messages_page",
+                "success":true,"data":{"messages":messages,"nextCursor":cursor,"totalMessages":4}})
+        };
+        let step = reopened
+            .receive(page(&first_page, json!([first, intervening]), Some("next")))
+            .unwrap();
+        let next = step.writes[0].clone();
+        saved.apply_step(step);
+        saved.apply_step(
+            reopened
+                .receive(page(&next, json!([second, third]), None))
+                .unwrap(),
+        );
+        live.assert_matches(&mut saved);
+
+        // A resumed turn can emit another message at that same timestamp.
+        saved.apply_step(
+            reopened
+                .receive(json!({"type":"message_end","message":{
+                    "role":"user","timestamp":123,"content":"Queued after reopening"
+                }}))
+                .unwrap(),
+        );
+        assert_eq!(saved.items().len(), 5);
+    }
+
+    #[test]
+    fn same_timestamp_assistant_messages_stream_in_their_own_rows() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        let mut adapter = Omp::default();
+        let mut live = HistoryHarness::default();
+        for (index, prefix) in ["First", "Second"].into_iter().enumerate() {
+            let message = json!({"role":"assistant","timestamp":123});
+            let apply = |adapter: &mut Omp, live: &mut HistoryHarness, frame: Value| {
+                live.apply_step(adapter.receive(frame).unwrap());
+            };
+            apply(
+                &mut adapter,
+                &mut live,
+                json!({"type":"message_start","message":message}),
+            );
+            for delta in [prefix, " reply"] {
+                apply(
+                    &mut adapter,
+                    &mut live,
+                    json!({
+                        "type":"message_update","message":message,
+                        "assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":delta}
+                    }),
+                );
+            }
+            let partial = live.items();
+            assert_eq!(partial.len(), index + 1);
+            let text = format!("{prefix} reply");
+            assert!(
+                matches!(&partial[index].content, ItemContent::Text { text: body, .. } if body == &text)
+            );
+            apply(
+                &mut adapter,
+                &mut live,
+                json!({"type":"message_end","message":{
+                    "role":"assistant","timestamp":123,"content":[{"type":"text","text":text}]
+                }}),
+            );
+            let completed = live.items();
+            assert_eq!(completed.len(), index + 1);
+            assert_eq!(completed[index].id, partial[index].id);
+            assert!(
+                matches!(&completed[index].content, ItemContent::Text { text: body, .. } if body == &text)
+            );
+        }
+    }
+
+    #[test]
+    fn late_response_ids_and_live_rpc_ids_share_saved_occurrence_keys() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        let mut adapter = Omp::default();
+        let mut live = HistoryHarness::default();
+        let first = json!({"role":"assistant","timestamp":123,"provider":"anthropic",
+            "responseId":"reply-one","content":[{"type":"text","text":"First reply"}]});
+        let second = json!({"role":"assistant","timestamp":123,
+            "content":[{"type":"text","text":"Second reply"}]});
+        for frame in [
+            json!({"type":"message_start","message":{"role":"assistant","timestamp":123,
+                "provider":"anthropic","content":[]}}),
+            json!({"type":"message_update","message":{"role":"assistant","timestamp":123},
+                "assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"First reply"}}),
+            json!({"type":"message_end","message":first}),
+            json!({"type":"message_start","messageId":"reply-two","message":{"role":"assistant","timestamp":123}}),
+            json!({"type":"message_end","messageId":"reply-two","message":second}),
+        ] {
+            live.apply_step(adapter.receive(frame).unwrap());
+        }
+        let live_items = live.items();
+        assert_eq!(
+            live_items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["assistant:123:0", "assistant:123:occurrence:2:0"]
+        );
+
+        let mut reopened = Omp::default();
+        let request = reopened.history_page(None);
+        let mut saved = HistoryHarness::default();
+        saved.apply_step(
+            reopened
+                .receive(json!({"type":"response","id":request["id"],
+            "command":"get_messages_page","success":true,
+            "data":{"messages":[first,second],"nextCursor":null}}))
+                .unwrap(),
+        );
+        live.assert_matches(&mut saved);
     }
 
     #[test]

@@ -582,6 +582,15 @@ async fn probe_cli(
 /// could not say.
 static SHELL_PATH: tokio::sync::OnceCell<Option<OsString>> = tokio::sync::OnceCell::const_new();
 
+/// Supplies the discovered path in an isolated test process.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn set_fixture_search_path(path: OsString) {
+    SHELL_PATH
+        .set(Some(path))
+        .expect("unused fixture path cache");
+}
+
 /// Refreshes share one read when they overlap. Every reader receives an owned
 /// path, so a later installation cannot invalidate a command already prepared.
 struct ShellPathRefresh {

@@ -48,14 +48,14 @@ mod execution_deltas;
 #[cfg(any(debug_assertions, feature = "development"))]
 pub(crate) mod fixture_seed;
 pub(super) mod floor;
-pub(super) use execution::{AuthorityError, ResidentRelease, Retained};
+pub(super) use execution::{AuthorityError, ExecutionError, ResidentRelease, Retained};
 mod lineage;
 mod mailbox;
 pub(super) use execution::{
     AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(crate) use mailbox::DeliveredFrames;
-pub(super) use mailbox::{MESSAGE_RUN_KEY, MessageHandoff};
+pub(super) use mailbox::{ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 mod native_actor;
 mod native_actor_retirement;
 mod pane_chat_starts;
@@ -79,7 +79,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 42;
+const SCHEMA_VERSION: u32 = 43;
 const BROWSER_OWNERS_SCHEMA: u32 = 39;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -1595,6 +1595,11 @@ fn migrate_through(
     if version < 42 && target >= 42 {
         pane_chat_starts::migrate_local_drafts(tx)?;
         schema::migration_checkpoint(42)?;
+    }
+    if version < 43 && target >= 43 {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN delivery_claim BLOB;")
+            .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(43)?;
     }
     Ok(())
 }

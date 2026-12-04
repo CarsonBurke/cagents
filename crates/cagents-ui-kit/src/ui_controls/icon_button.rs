@@ -354,6 +354,18 @@ pub fn pressed_fill(theme: &cosmic::Theme) -> iced::Color {
     design::ink_tint(theme, design::PRESSED_TINT)
 }
 
+/// How far a [`focus_ring`] reaches outside its control's bounds: the
+/// control's border and then the outline past it. A widget that clips what
+/// it draws to a control's bounds clips this much further out, or the ring
+/// loses its edges.
+pub const FOCUS_RING_REACH: f32 = design::BORDER_WIDTH * 2.0;
+
+/// The layer to clip `bounds` to when a focused control in it may sit at
+/// its edge: out as far as the control's ring reaches, within `viewport`.
+pub fn ring_clip(bounds: iced::Rectangle, viewport: &iced::Rectangle) -> Option<iced::Rectangle> {
+    bounds.expand(FOCUS_RING_REACH).intersection(viewport)
+}
+
 /// `style` with the shell's keyboard focus ring: an accent outline outside
 /// the control, the same on a selected surface as on a quiet one. Focus is
 /// never drawn as a fill, which would make the focused control read as the
@@ -384,6 +396,33 @@ fn disabled_icon_color(theme: &cosmic::Theme) -> iced::Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A control that fills what clips it, such as a pinned header's
+    /// project row, keeps its whole ring: the outline drawn outside its
+    /// bounds is inside the clip, until the viewport itself ends.
+    #[test]
+    fn a_ring_clip_holds_the_whole_ring_of_a_control_that_fills_it() {
+        let bounds =
+            iced::Rectangle::new(iced::Point::new(10.0, 40.0), iced::Size::new(200.0, 28.0));
+        let viewport = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(400.0, 400.0));
+        let ring = bounds.expand(design::BORDER_WIDTH * 2.0);
+        assert_eq!(
+            ring_clip(bounds, &viewport).and_then(|clip| clip.intersection(&ring)),
+            Some(ring)
+        );
+        let short = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(400.0, 50.0));
+        assert_eq!(
+            ring_clip(bounds, &short),
+            bounds.expand(FOCUS_RING_REACH).intersection(&short)
+        );
+        assert!(
+            ring_clip(
+                bounds,
+                &iced::Rectangle::new(iced::Point::new(0.0, 100.0), iced::Size::new(10.0, 10.0))
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn focus_shows_on_a_selected_control_as_well_as_a_resting_one() {

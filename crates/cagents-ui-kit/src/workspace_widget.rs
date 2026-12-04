@@ -1,4 +1,11 @@
-use std::{cell::Cell, collections::HashMap, mem, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    mem,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use cosmic::iced::advanced::Renderer as _;
 use cosmic::iced::advanced::{
@@ -148,6 +155,22 @@ impl ShortcutScope {
                     | FocusedPane::Browser { inspector: false }
             ),
         }
+    }
+
+    /// Whether the actions can run with the same pane focused.
+    pub fn overlaps(self, other: Self) -> bool {
+        [
+            FocusedPane::Terminal,
+            FocusedPane::Review,
+            FocusedPane::Chat,
+            FocusedPane::NoInspector,
+            FocusedPane::Browser { inspector: false },
+            FocusedPane::Browser { inspector: true },
+            FocusedPane::Other,
+            FocusedPane::None,
+        ]
+        .into_iter()
+        .any(|focused| self.applies_to(focused) && other.applies_to(focused))
     }
 }
 
@@ -929,9 +952,8 @@ where
     focus_handoff(handoff, toolbar_focus_id, card_focus).chain(Task::done(after_focus))
 }
 
-/// The action a key press triggers while `focused` has focus. A chord whose
-/// action does not apply there triggers nothing, since
-/// the workspace left it to the card.
+/// The action a key press triggers among shortcuts whose scope applies to the
+/// focused pane.
 pub fn global_shortcut(
     event: &keyboard::Event,
     shortcuts: &KeyboardShortcuts,
@@ -940,14 +962,14 @@ pub fn global_shortcut(
     let keyboard::Event::KeyPressed { repeat, .. } = event else {
         return None;
     };
-    let descriptor = global_shortcut_event_descriptor(event, shortcuts)?;
-    (descriptor.scope.applies_to(focused) && (!*repeat || descriptor.repeatable))
-        .then_some(descriptor.action)
+    let descriptor = global_shortcut_event_descriptor(event, shortcuts, focused)?;
+    (!*repeat || descriptor.repeatable).then_some(descriptor.action)
 }
 
 fn global_shortcut_event_descriptor(
     event: &keyboard::Event,
     shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
 ) -> Option<&'static ShortcutDescriptor> {
     let keyboard::Event::KeyPressed {
         key,
@@ -959,16 +981,19 @@ fn global_shortcut_event_descriptor(
     else {
         return None;
     };
-    // Preserve the existing action precedence across the whole registry before
-    // considering the symbol produced by Shift (for example 1 versus !).
-    global_shortcut_descriptor(key, *physical_key, *modifiers, shortcuts).or_else(|| {
-        (modified_key != key)
-            .then(|| global_shortcut_descriptor(modified_key, *physical_key, *modifiers, shortcuts))
-            .flatten()
+    // Try every eligible base-key binding before considering the symbol
+    // produced by Shift (for example 1 versus !).
+    global_shortcut_descriptor(key, *physical_key, *modifiers, shortcuts, focused).or_else(|| {
+        if modified_key == key {
+            return None;
+        }
+        global_shortcut_descriptor(modified_key, *physical_key, *modifiers, shortcuts, focused)
     })
 }
 
-fn is_global_shortcut_press(
+/// Whether a press matches a workspace chord in the focused pane, including
+/// repeats of chords whose commands run only on the initial press.
+pub fn is_global_shortcut_press(
     event: &keyboard::Event,
     shortcuts: &KeyboardShortcuts,
     focused: FocusedPane,
@@ -977,24 +1002,7 @@ fn is_global_shortcut_press(
         return false;
     };
     crate::tab_history::is_chord(key, *modifiers)
-        || global_shortcut_event_descriptor(event, shortcuts)
-            .is_some_and(|descriptor| descriptor.scope.applies_to(focused))
-}
-
-/// Whether a chord is withheld from the process inside a card: whether it is
-/// bound to an action whose scope applies to the `focused` pane. So a terminal
-/// never loses an arrow chord to a review pane that is not there, nor its
-/// forward-char to project search.
-pub(crate) fn is_global_shortcut_chord(
-    key: &keyboard::Key,
-    physical_key: keyboard::key::Physical,
-    modifiers: keyboard::Modifiers,
-    shortcuts: &KeyboardShortcuts,
-    focused: FocusedPane,
-) -> bool {
-    crate::tab_history::is_chord(key, modifiers)
-        || global_shortcut_descriptor(key, physical_key, modifiers, shortcuts)
-            .is_some_and(|descriptor| descriptor.scope.applies_to(focused))
+        || global_shortcut_event_descriptor(event, shortcuts, focused).is_some()
 }
 
 fn global_shortcut_descriptor(
@@ -1002,14 +1010,17 @@ fn global_shortcut_descriptor(
     physical_key: keyboard::key::Physical,
     modifiers: keyboard::Modifiers,
     shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
 ) -> Option<&'static ShortcutDescriptor> {
     GLOBAL_SHORTCUT_DESCRIPTORS.iter().find(|descriptor| {
-        shortcut_keys(descriptor.action, shortcuts)
-            .iter()
-            .any(|chord| {
-                parse_shortcut(chord)
-                    .is_ok_and(|binding| shortcut_matches(binding, key, physical_key, modifiers))
-            })
+        descriptor.scope.applies_to(focused)
+            && shortcut_keys(descriptor.action, shortcuts)
+                .iter()
+                .any(|chord| {
+                    parse_shortcut(chord).is_ok_and(|binding| {
+                        shortcut_matches(binding, key, physical_key, modifiers)
+                    })
+                })
     })
 }
 
@@ -2270,7 +2281,7 @@ impl<'a, Message: 'a> From<VirtualStrip<'a, Message>> for Element<'a, Message> {
 struct WorkspaceSurface<'a, Message> {
     content: Element<'a, Message>,
     shortcuts: &'a KeyboardShortcuts,
-    /// The kind of the focused card; see [`is_global_shortcut_chord`].
+    /// The focused card determines which shortcut scopes apply.
     focused_pane: FocusedPane,
     /// The strip viewport width the owner already holds, which is what the
     /// enclosing `view` laid this surface's content out against.
@@ -2287,6 +2298,7 @@ struct WorkspaceSurface<'a, Message> {
 #[derive(Default)]
 struct WorkspaceSurfaceState {
     initialized_scroll: Option<widget::Id>,
+    reserved_keys: HashSet<keyboard::key::Physical>,
 }
 
 impl<'a, Message> WorkspaceSurface<'a, Message> {
@@ -2415,42 +2427,46 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
     ) {
         let content_layout = Self::child_layout(layout);
 
-        match event {
+        let state = tree.state.downcast_mut::<WorkspaceSurfaceState>();
+        let reserved = match event {
             Event::Keyboard(
                 press @ keyboard::Event::KeyPressed {
                     key,
                     physical_key,
                     modifiers,
+                    repeat,
                     ..
                 },
-            ) if is_global_shortcut_press(press, self.shortcuts, self.focused_pane)
-                && !defers_to_focused_editor(key, *physical_key, *modifiers, self.focused_pane) =>
-            {
-                shell.capture_event();
-                return;
+            ) => {
+                let reserved = is_global_shortcut_press(press, self.shortcuts, self.focused_pane)
+                    && !defers_to_focused_editor(key, *physical_key, *modifiers, self.focused_pane);
+                if *repeat {
+                    reserved || state.reserved_keys.contains(physical_key)
+                } else {
+                    // A release belongs to the press that was actually withheld.
+                    // Shift, the logical symbol and pane focus can all change in between.
+                    use keyboard::key::{NativeCode, Physical};
+                    if reserved && *physical_key != Physical::Unidentified(NativeCode::Unidentified)
+                    {
+                        state.reserved_keys.insert(*physical_key);
+                    } else {
+                        state.reserved_keys.remove(physical_key);
+                    }
+                    reserved
+                }
             }
-            Event::Keyboard(keyboard::Event::KeyReleased {
-                key,
-                physical_key,
-                modifiers,
-                ..
-            }) if is_global_shortcut_chord(
-                key,
-                *physical_key,
-                *modifiers,
-                self.shortcuts,
-                self.focused_pane,
-            ) && !defers_to_focused_editor(
-                key,
-                *physical_key,
-                *modifiers,
-                self.focused_pane,
-            ) =>
-            {
-                shell.capture_event();
-                return;
+            Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
+                state.reserved_keys.remove(physical_key)
             }
-            _ => {}
+            Event::Window(window::Event::Unfocused) => {
+                state.reserved_keys.clear();
+                false
+            }
+            _ => false,
+        };
+        if reserved {
+            shell.capture_event();
+            return;
         }
         if !should_forward_to_raw_children(shell.is_event_captured()) {
             return;

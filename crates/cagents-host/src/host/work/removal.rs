@@ -157,7 +157,8 @@ impl Handle {
     ) -> Result<Vec<SavedSnapshot>, String> {
         use crate::process::ProcessExecutor;
         let mut snapshots = Vec::new();
-        for (repository, name) in self.resolve(host, scope)? {
+        for project in self.resolve(host, scope)? {
+            let (repository, name) = (project.repository, project.name);
             let command = branch::git_command(&repository)
                 .args([
                     "for-each-ref",

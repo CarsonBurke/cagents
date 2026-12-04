@@ -784,7 +784,7 @@ impl Cagents {
         // The pane says why as the conversation's error.
         if self.deleting_card_reason(target.card).is_some() {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
-                runtime.disconnected = true;
+                runtime.set_disconnected(true);
                 runtime.error = Some("Restart cancelled: the worktree was being deleted.".into());
             }
             self.observe_agent_activity_for_card(target.card, None);

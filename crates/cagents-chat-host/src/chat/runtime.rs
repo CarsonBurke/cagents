@@ -12,7 +12,7 @@ use crate::daemon::owned_children::DetachedWork;
 #[cfg(any(test, feature = "test-support"))]
 pub use std::sync::atomic::AtomicUsize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     io::{Read, Write},
     os::{
         fd::AsRawFd,
@@ -185,7 +185,6 @@ enum ActorCommand {
         command: Command,
         decline_only: bool,
         effects: Arc<AtomicU8>,
-        mailbox: Option<crate::agent_execution::mailbox::FrameEvidence>,
     },
     /// Boxed: rare, and several times the size of every other command.
     UpdateSource(Box<SourceUpdate>),
@@ -199,7 +198,6 @@ enum ActorCommand {
     CourierPrompt {
         text: String,
         entry: CourierEntry,
-        mailbox: Option<crate::agent_execution::mailbox::FrameEvidence>,
         /// Told once a steer is written and its answer is left to the
         /// provider, so the courier need not wait for that answer.
         written: Option<crossbeam_channel::Sender<()>>,
@@ -552,15 +550,19 @@ pub enum TitleUnavailable {
 struct AgentAddresses(Arc<Mutex<BTreeMap<String, String>>>);
 
 impl AgentAddresses {
-    /// Records an address, and says whether it was news. An address keeps
-    /// the agent it first named.
-    fn learn(&self, address: AgentAddress) -> bool {
+    /// Records a step's addresses and says whether any were new. An address
+    /// keeps the agent it first named.
+    fn learn(&self, addresses: Vec<AgentAddress>) -> bool {
+        use std::collections::btree_map::Entry;
         let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if known.contains_key(&address.address) {
-            return false;
+        let mut changed = false;
+        for AgentAddress { address, subagent } in addresses {
+            if let Entry::Vacant(entry) = known.entry(address) {
+                entry.insert(subagent);
+                changed = true;
+            }
         }
-        known.insert(address.address, address.subagent);
-        true
+        changed
     }
 
     fn list(&self) -> Vec<AgentAddress> {
@@ -859,7 +861,7 @@ impl LocalHandle {
         mut spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
-        store: Store,
+        mut store: Store,
         session_id: Option<String>,
         ownership: Option<NativeOwnership>,
         launch_account_scope: Option<crate::account::scope::LaunchAccountScope>,
@@ -1007,6 +1009,8 @@ impl LocalHandle {
         let failure = Arc::new(Mutex::new(None));
         let stopped_antigravity_policy = Arc::new(Mutex::new(None));
         let cache_reader = store.reader();
+        let mut receipt_retries = ReceiptRetries::default();
+        receipt_retries.defer(std::mem::take(&mut store.startup_receipt_retries));
         let store = Arc::new(Mutex::new(store));
         let agent_addresses = AgentAddresses::default();
         let prompt_cache = PromptCache::default();
@@ -1105,6 +1109,8 @@ impl LocalHandle {
                     courier_steerable,
                     compaction_receipts,
                     tracked_compaction: None,
+                    messages: spec.messages.clone(),
+                    receipt_retries,
                     store,
                     visible,
                     observe_next,
@@ -1429,6 +1435,8 @@ impl LocalHandle {
                     });
                     let _ = reply.send(outcome);
                 }
+                // A provider can exit before the normal retry deadline.
+                actor.retry_receipts_now();
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
                 });
@@ -1576,7 +1584,6 @@ impl LocalHandle {
         let reply = self.enqueue_actor_command(ActorCommand::CourierPrompt {
             text,
             entry,
-            mailbox: None,
             written: Some(written),
         })?;
         // An answer is sent before the command, and with it `written`, is
@@ -2647,9 +2654,13 @@ impl LocalHandle {
         self.close_inner(false)
     }
 
-    fn close_inner(&self, preserving: bool) -> Result<(), String> {
+    fn request_stop(&self) {
         self.0.stop.store(true, Ordering::Release);
         self.wake();
+    }
+
+    fn close_inner(&self, preserving: bool) -> Result<(), String> {
+        self.request_stop();
         // Serialize explicit closes through the join. A protocol failure is
         // still useful diagnostic history, but it must not prevent retiring an
         // actor whose process teardown has subsequently completed.
@@ -2805,9 +2816,8 @@ fn preflight_inner(
         store.follow();
     }
     store.file_cwd = Some(spec.working_directory.clone());
-    store.recognize_messages(spec.messages.clone());
     let mut metadata = Vec::new();
-    for event in initial.events.drain(..) {
+    for mut event in initial.events.drain(..) {
         if let Event::Error {
             message,
             fatal: true,
@@ -2815,11 +2825,20 @@ fn preflight_inner(
         {
             return Err(SetupError::Invalid(message.clone()));
         }
+        let retry = recognize_event(spec.messages.as_deref(), &mut event);
+        store.startup_receipt_retries.extend(retry);
         metadata.extend(store.apply_for_start(event)?);
     }
     let mut count = ByteCounter(0);
-    serde_json::to_writer(&mut count, &metadata)
-        .map_err(|error| SetupError::Invalid(error.to_string()))?;
+    // Addresses are delivered independently of the presentation and cover
+    // the entire history, including pages the reader has not loaded yet.
+    serde::Serializer::collect_seq(
+        &mut serde_json::Serializer::new(&mut count),
+        metadata
+            .iter()
+            .filter(|event| !matches!(event, Event::AgentAddress(_))),
+    )
+    .map_err(|error| SetupError::Invalid(error.to_string()))?;
     // Child transcripts are bounded presentation items, not long-lived
     // request/model metadata. The actor checks that metadata alone stays
     // under STATE_LIMIT after applying this initial batch.
@@ -2857,8 +2876,7 @@ impl super::protocol::LaunchCleanup for LocalHandle {
         if self.0.detached_work.get() == Some(DetachedWork::Spare) {
             return Err("Launch cleanup requires an exact detached-work stop".into());
         }
-        self.0.stop.store(true, Ordering::Release);
-        self.wake();
+        self.request_stop();
         let deadline = Instant::now() + IO_TIMEOUT + super::TERMINATE_GRACE;
         while !self.is_completed()
             && !self.0.worker.try_lock().is_ok_and(|worker| {
@@ -3346,6 +3364,7 @@ struct QueuedWrite {
     bytes: Vec<u8>,
     /// See [`Adapter::expendable_write`].
     expendable: bool,
+    queued_turn_prompt: bool,
 }
 
 /// How long a closed provider's output is read for after it exits, for
@@ -3360,6 +3379,23 @@ fn nonblocking(fd: &impl AsRawFd) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Once the provider exits, drain only what is already buffered. A descendant
+/// can keep the pipe open or continue writing after the provider is gone.
+fn limit_to_buffered_pipe_bytes(
+    pipe: &mut std::io::Take<impl Read + AsRawFd>,
+) -> std::io::Result<()> {
+    if pipe.limit() != 0 {
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: FIONREAD writes the readable byte count into this int.
+        if unsafe { libc::ioctl(pipe.get_ref().as_raw_fd(), libc::FIONREAD, &raw mut bytes) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        pipe.set_limit(bytes as u64);
+    }
+    Ok(())
+}
+
 struct Actor {
     launch_account_scope: Option<crate::account::scope::LaunchAccountScope>,
     launch_context: Option<Arc<super::protocol::ExecutionContext>>,
@@ -3385,6 +3421,8 @@ struct Actor {
     courier_steerable: Arc<AtomicBool>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     tracked_compaction: Option<uuid::Uuid>,
+    messages: Option<Arc<MailboxRecognizer>>,
+    receipt_retries: ReceiptRetries,
     store: Arc<Mutex<Store>>,
     visible: Arc<AtomicBool>,
     observe_next: Arc<AtomicBool>,
@@ -3617,12 +3655,14 @@ impl Default for TurnAttention {
 }
 
 impl TurnAttention {
+    fn start(&mut self) {
+        *self = Self::default();
+        self.started = true;
+    }
+
     fn apply(&mut self, event: &Event) -> Option<crate::notifications::Evidence> {
         match event {
-            Event::TurnStarted => {
-                *self = Self::default();
-                self.started = true;
-            }
+            Event::TurnStarted => self.start(),
             Event::Reset { .. } => *self = Self::default(),
             Event::TurnSettled => self.settled = true,
             Event::TurnFinished { key, outcome } => {
@@ -3718,7 +3758,125 @@ fn accepts_courier_steer(state: &Snapshot) -> bool {
         && state.capabilities.steer
 }
 
+type MailboxRecognizer = crate::agent_execution::mailbox::Recognizer;
+
+fn recognize_prompts<'a>(
+    messages: Option<&MailboxRecognizer>,
+    items: impl Iterator<Item = &'a mut super::Item>,
+) -> Vec<String> {
+    let items =
+        items.filter_map(|item| (!crate::chat::recognize_internal_prompt(item)).then_some(item));
+    if let Some(messages) = messages {
+        messages.recognize_history(items)
+    } else {
+        items.for_each(drop);
+        Vec::new()
+    }
+}
+
+fn recognize_event(messages: Option<&MailboxRecognizer>, event: &mut Event) -> Vec<String> {
+    match event {
+        Event::Item(item) => recognize_prompts(messages, std::iter::once(item)),
+        Event::History { items, .. } | Event::LatestHistory { items, .. } => {
+            recognize_prompts(messages, items.iter_mut())
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Default)]
+struct ReceiptRetries {
+    pending: HashSet<String>,
+    at: Option<Instant>,
+}
+
+impl ReceiptRetries {
+    const INTERVAL: Duration = Duration::from_secs(1);
+
+    fn defer(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.pending.extend(ids);
+        if !self.pending.is_empty() {
+            self.at
+                .get_or_insert_with(|| Instant::now() + Self::INTERVAL);
+        }
+    }
+}
+
 impl Actor {
+    fn poll_timeout_at(timeout: i32, deadline: Option<Instant>) -> i32 {
+        let Some(at) = deadline else { return timeout };
+        let delay = at.saturating_duration_since(Instant::now());
+        let millis = delay.as_nanos().div_ceil(1_000_000);
+        let retry = i32::try_from(millis).unwrap_or(i32::MAX);
+        if timeout < 0 {
+            retry
+        } else {
+            timeout.min(retry)
+        }
+    }
+
+    fn retry_receipts(&mut self) {
+        if self
+            .receipt_retries
+            .at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.retry_receipts_now();
+        }
+    }
+
+    fn retry_receipts_now(&mut self) {
+        if self.receipt_retries.pending.is_empty() {
+            return;
+        }
+        self.receipt_retries.at = None;
+        if let Err(error) = self.retry_receipts_inner() {
+            tracing::debug!(%error, "could not update courier prompts in the transcript cache");
+        }
+        self.receipt_retries.defer(std::iter::empty());
+    }
+
+    fn retry_receipts_inner(&mut self) -> Result<(), String> {
+        let Some(messages) = &self.messages else {
+            return Ok(());
+        };
+        let reader = self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reader();
+        let mut checked = Vec::new();
+        let mut items = reader.receipt_candidates(&self.receipt_retries.pending, &mut checked)?;
+        let retry = messages.recognize_history(&mut items);
+        // Only the actor commits provider items. The transcript may move
+        // while receipts are checked, but the cached rows keep their IDs.
+        let store = self.store.clone();
+        let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut changed = false;
+        let result = items
+            .into_iter()
+            .filter(|item| matches!(item.content, ItemContent::Delivery { .. }))
+            .try_for_each(|item| {
+                store.replace_recognized_receipt(item)?;
+                changed = true;
+                Ok::<_, String>(())
+            });
+        if changed {
+            // The replacement must enter the window at its new generation.
+            self.touch();
+        }
+        drop(store);
+        if changed {
+            self.publish_activity();
+        }
+        result?;
+        for id in checked {
+            self.receipt_retries.pending.remove(&id);
+        }
+        self.receipt_retries.defer(retry);
+        Ok(())
+    }
+
     fn metadata_poll(&self, timeout: i32) -> ([libc::pollfd; 2], i32) {
         let wake = self.adapter.metadata_wake().unwrap_or_default();
         let watches = wake.watches.map(|watch| libc::pollfd {
@@ -3726,18 +3884,8 @@ impl Actor {
             events: libc::POLLIN,
             revents: 0,
         });
-        let mut timeout = timeout;
-        if let Some(at) = wake.retry_at {
-            let delay = at.saturating_duration_since(Instant::now());
-            let millis = delay.as_nanos().div_ceil(1_000_000);
-            let retry = i32::try_from(millis).unwrap_or(i32::MAX);
-            timeout = if timeout < 0 {
-                retry
-            } else {
-                timeout.min(retry)
-            };
-        }
-        (watches, timeout)
+        let timeout = Self::poll_timeout_at(timeout, self.receipt_retries.at);
+        (watches, Self::poll_timeout_at(timeout, wake.retry_at))
     }
 
     fn refresh_metadata(&mut self, changed: bool) -> Result<(), String> {
@@ -3765,6 +3913,7 @@ impl Actor {
             if !self.pending.is_empty() {
                 return Err("History reader attempted a provider write".into());
             }
+            self.retry_receipts();
             if self.dirty && self.visible.load(Ordering::Acquire) {
                 self.dirty = false;
                 (self.notify)(Update::Presentation);
@@ -3797,26 +3946,19 @@ impl Actor {
         Ok(())
     }
     fn run(&mut self, initial: Step) -> Result<(), String> {
-        let mut stdin = self
-            .child
-            .as_mut()
-            .ok_or("Provider process unavailable")?
+        let child = self.child.as_mut().ok_or("Provider process unavailable")?;
+        let exit_fd = child.identity.exit_readiness().as_raw_fd();
+        let mut stdin = child
             .child
             .stdin
             .take()
             .ok_or("Provider stdin unavailable")?;
-        let mut stdout = self
-            .child
-            .as_mut()
-            .ok_or("Provider process unavailable")?
+        let stdout = child
             .child
             .stdout
             .take()
             .ok_or("Provider stdout unavailable")?;
-        let mut stderr = self
-            .child
-            .as_mut()
-            .ok_or("Provider process unavailable")?
+        let stderr = child
             .child
             .stderr
             .take()
@@ -3832,9 +3974,10 @@ impl Actor {
             .try_clone_to_owned()
             .ok()
             .map(std::fs::File::from);
+        let mut stdout = stdout.take(u64::MAX);
+        let mut stderr = stderr.take(u64::MAX);
         self.step(initial)?;
-        let mut stdout_eof = false;
-        let mut stderr_eof = false;
+        let mut provider_exited = false;
         // A provider that exits closes its stdin before its exit is observable.
         // Keep the write error only as a fallback: the exit explains the failure.
         let mut stdin_closed: Option<String> = None;
@@ -3849,7 +3992,7 @@ impl Actor {
         let mut startup_progress = self.started;
         let mut metadata_changed = false;
         loop {
-            if self.stop.load(Ordering::Acquire) {
+            if !provider_exited && self.stop.load(Ordering::Acquire) {
                 if closing.is_none() {
                     closing = Some(Instant::now());
                 }
@@ -3872,9 +4015,8 @@ impl Actor {
                         Err(error) => interrupt_error = error,
                     }
                 }
-                // A result that arrives before the interrupt's acknowledgement
-                // settles the turn, but only that acknowledgement says whether
-                // it was cancelled. Returning before it drops the outcome.
+                // Keep draining while a settled turn's outcome is pending,
+                // so a matching reply still has a chance to confirm Stop.
                 let settled = self.pending.is_empty()
                     && (courier_only || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy);
                 if settled && !self.adapter.outcome_pending() {
@@ -3903,7 +4045,7 @@ impl Actor {
                     ));
                 }
             }
-            self.drain_commands(closing.is_some())?;
+            self.drain_commands(provider_exited || closing.is_some())?;
             // Parse every frame that already arrived. Gating this on an empty stdin
             // queue froze streaming for a whole turn against any provider that reads
             // stdin only between turns, then killed the session by blaming its
@@ -3995,8 +4137,17 @@ impl Actor {
             if self.output.len() > FRAME_LIMIT {
                 return Err("Provider stdout frame exceeds 32 MiB".into());
             }
+            // A complete reply already in the buffer can still settle its
+            // outcome, even if it takes another pass to reach it.
+            if !frames_ready {
+                let now = Instant::now();
+                while let Some(step) = self.adapter.expire_outcome(now) {
+                    self.provider_step(step)?;
+                }
+            }
             if !frames_ready
-                && !stdout_eof
+                && !provider_exited
+                && stdout.limit() != 0
                 && closing.is_none()
                 && let Some(event) = self
                     .login_probe
@@ -4011,7 +4162,7 @@ impl Actor {
                 self.refresh_metadata(std::mem::take(&mut metadata_changed))?;
             }
             // Only a genuinely incomplete line is on the framing deadline.
-            if frames_ready || self.output.is_empty() {
+            if provider_exited || frames_ready || self.output.is_empty() {
                 partial_started = None;
             } else {
                 let since = partial_started.get_or_insert_with(Instant::now);
@@ -4022,17 +4173,24 @@ impl Actor {
                     ));
                 }
             }
-            // A parsing budget can leave complete lines queued even after
-            // the pipe closes. Keep fair poll passes until those drain. Input
-            // the provider stopped reading no longer holds the actor open.
-            if stdout_eof && (self.pending.is_empty() || stdin_closed.is_some()) && !frames_ready {
+            // Apply complete frames before settling. If only stdout closed,
+            // preserve the grace period for a provider that is still exiting.
+            let output_ended = if provider_exited {
+                stdout.limit() == 0 && stderr.limit() == 0
+            } else {
+                stdout.limit() == 0 && (self.pending.is_empty() || stdin_closed.is_some())
+            };
+            if output_ended && !frames_ready {
                 if !self.output.is_empty() {
                     return Err(with_ignored_output(
                         "Provider ended with an incomplete JSON line",
                         &last_ignored,
                     ));
                 }
-                self.output_read = true;
+                // A courier can retry only with physical EOF. Exhausting the
+                // snapshot alone does not prove every writer closed.
+                self.output_read =
+                    !provider_exited || matches!(stdout.get_mut().read(&mut [0]), Ok(0));
                 if let Some(status) = self
                     .child
                     .as_mut()
@@ -4041,7 +4199,10 @@ impl Actor {
                     .map_err(|error| error.to_string())?
                 {
                     if status.success() {
-                        if closing.is_none() && self.adapter.initialization_pending() {
+                        if closing.is_none()
+                            && !self.stop.load(Ordering::Acquire)
+                            && self.adapter.initialization_pending()
+                        {
                             return Err(with_ignored_output(
                                 "Provider exited before completing initialization",
                                 &last_ignored,
@@ -4050,12 +4211,12 @@ impl Actor {
                         // A clean exit still lost any input it never read,
                         // unless all it left unread was the adapter's own
                         // requests for display data.
-                        return match stdin_closed {
-                            Some(error) if self.pending.iter().any(|write| !write.expendable) => {
-                                Err(error)
-                            }
-                            _ => Ok(()),
-                        };
+                        if self.pending.iter().any(|write| !write.expendable) {
+                            return Err(stdin_closed.unwrap_or_else(|| {
+                                "Provider exited before accepting queued input".into()
+                            }));
+                        }
+                        return Ok(());
                     }
                     let report = exit_report(
                         self.child.as_ref().ok_or("Provider process unavailable")?,
@@ -4068,7 +4229,8 @@ impl Actor {
                     &last_ignored,
                 ));
             }
-            if (!self.first_frame || self.adapter.initialization_pending())
+            if !provider_exited
+                && (!self.first_frame || self.adapter.initialization_pending())
                 && self
                     .startup
                     .expired(self.started, startup_progress, Instant::now())
@@ -4082,17 +4244,19 @@ impl Actor {
                     &last_ignored,
                 ));
             }
-            if self
-                .write_started
-                .is_some_and(|at| at.elapsed() > IO_TIMEOUT)
+            if !provider_exited
+                && self
+                    .write_started
+                    .is_some_and(|at| at.elapsed() > IO_TIMEOUT)
             {
                 return Err(
                     stdin_closed.unwrap_or_else(|| "Provider stdin stalled for 30 seconds".into())
                 );
             }
             if !self.stop.load(Ordering::Acquire)
+                && !provider_exited
                 && stdin_closed.is_none()
-                && !stdout_eof
+                && stdout.limit() != 0
                 && !frames_ready
                 && self.pending.is_empty()
                 && self.visible.load(Ordering::Acquire)
@@ -4105,6 +4269,7 @@ impl Actor {
             {
                 self.step(step)?;
             }
+            self.retry_receipts();
             if self.dirty
                 && self.visible.load(Ordering::Acquire)
                 && self.last_present.elapsed() >= PRESENT_INTERVAL
@@ -4114,7 +4279,8 @@ impl Actor {
                 (self.notify)(Update::Presentation);
             }
             self.publish_resident_metadata();
-            let timeout = if frames_ready
+            let timeout = if provider_exited
+                || frames_ready
                 || (self.queued <= QUEUE_BACKPRESSURE && !self.incoming.is_empty())
             {
                 0
@@ -4131,6 +4297,7 @@ impl Actor {
                 -1
             };
             let ([first, second], poll_timeout) = self.metadata_poll(timeout);
+            let poll_timeout = Self::poll_timeout_at(poll_timeout, self.adapter.outcome_deadline());
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
@@ -4138,21 +4305,25 @@ impl Actor {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: if stdout_eof || self.output.len() > FRAME_LIMIT {
+                    fd: if frames_ready || provider_exited || stdout.limit() == 0 {
                         -1
                     } else {
-                        stdout.as_raw_fd()
+                        stdout.get_ref().as_raw_fd()
                     },
                     events: libc::POLLIN,
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: if stderr_eof { -1 } else { stderr.as_raw_fd() },
+                    fd: if provider_exited || stderr.limit() == 0 {
+                        -1
+                    } else {
+                        stderr.get_ref().as_raw_fd()
+                    },
                     events: libc::POLLIN,
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: if self.pending.is_empty() || stdin_closed.is_some() {
+                    fd: if provider_exited || self.pending.is_empty() || stdin_closed.is_some() {
                         -1
                     } else {
                         stdin.as_raw_fd()
@@ -4162,6 +4333,11 @@ impl Actor {
                 },
                 first,
                 second,
+                libc::pollfd {
+                    fd: if provider_exited { -1 } else { exit_fd },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
                 #[cfg(target_os = "macos")]
                 libc::pollfd {
                     fd: self
@@ -4187,7 +4363,7 @@ impl Actor {
             }
             let mut buffer = [0u8; 8192];
             #[cfg(target_os = "macos")]
-            if fds[6].revents != 0
+            if fds[7].revents != 0
                 && let Some(tracker) = self
                     .child
                     .as_mut()
@@ -4197,14 +4373,26 @@ impl Actor {
                 // transport can continue, with teardown proof unavailable.
                 let _ = tracker.observe();
             }
+            if fds[6].revents != 0 {
+                provider_exited = true;
+                // The bounded drain replaces the late read used for a
+                // provider we close ourselves. An inherited writer can stay
+                // open without providing the EOF proof that read looks for.
+                self.stdout_reserve = None;
+                limit_to_buffered_pipe_bytes(&mut stdout)
+                    .map_err(|error| format!("Provider stdout: {error}"))?;
+                limit_to_buffered_pipe_bytes(&mut stderr)
+                    .map_err(|error| format!("Provider stderr: {error}"))?;
+            }
             if fds[0].revents != 0 {
                 while self.wake.read(&mut buffer).is_ok_and(|n| n != 0) {}
             }
             self.report_command_stops();
-            if fds[3].revents != 0
-                && let Some(QueuedWrite { bytes: line, .. }) = self.pending.front()
+            if !provider_exited
+                && fds[3].revents != 0
+                && let Some(write) = self.pending.front()
             {
-                match stdin.write(&line[self.offset..]) {
+                match stdin.write(&write.bytes[self.offset..]) {
                     Ok(0) => return Err("Provider closed stdin".into()),
                     Ok(n) => {
                         // Input can start a command before any output,
@@ -4212,7 +4400,10 @@ impl Actor {
                         self.poke_scope();
                         self.offset += n;
                         self.queued -= n;
-                        if self.offset == line.len() {
+                        if self.offset == write.bytes.len() {
+                            if write.queued_turn_prompt {
+                                self.adapter.queued_turn_written();
+                            }
                             self.pending.pop_front();
                             self.offset = 0;
                             self.write_started = if self.pending.is_empty() {
@@ -4224,8 +4415,8 @@ impl Actor {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     // The provider closed its input, ordinarily by exiting.
-                    // Drain its output to EOF so its exit status, and any
-                    // final frames, explain the failure instead of EPIPE.
+                    // Its exit status and any final frames explain the
+                    // failure instead of EPIPE.
                     // Nobody waits on the adapter's own requests for display
                     // data, so they no longer hold the actor busy either.
                     Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
@@ -4235,23 +4426,26 @@ impl Actor {
                     Err(e) => return Err(format!("Provider stdin: {e}")),
                 }
             }
-            if fds[1].revents != 0 {
+            // Drain the current batch before appending more stdout. A
+            // continuous stream of short frames could otherwise keep an
+            // outcome waiting indefinitely.
+            if !frames_ready && (fds[1].revents != 0 || (provider_exited && stdout.limit() != 0)) {
                 let available = buffer.len().min(FRAME_LIMIT + 1 - self.output.len());
                 match stdout.read(&mut buffer[..available]) {
-                    Ok(0) => stdout_eof = true,
+                    Ok(0) => stdout.set_limit(0),
                     Ok(n) => {
                         reserve_frame(&mut self.output, n)?;
                         self.output.extend_from_slice(&buffer[..n]);
                         // Output often announces a command: move it soon.
                         self.poke_scope();
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) if !provider_exited && e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(format!("Provider stdout: {e}")),
                 }
             }
-            if fds[2].revents != 0 {
+            if fds[2].revents != 0 || (provider_exited && stderr.limit() != 0) {
                 match stderr.read(&mut buffer) {
-                    Ok(0) => stderr_eof = true,
+                    Ok(0) => stderr.set_limit(0),
                     Ok(n) => {
                         self.poke_scope();
                         for byte in &buffer[..n] {
@@ -4261,7 +4455,7 @@ impl Actor {
                             self.stderr.push_back(*byte);
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) if !provider_exited && e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(format!("Provider stderr: {e}")),
                 }
             }
@@ -4331,13 +4525,12 @@ impl Actor {
             let Ok((command, reply)) = self.incoming.try_recv() else {
                 break;
             };
-            let (command, effects, mut mailbox) = match command {
+            let (command, effects) = match command {
                 ActorCommand::RetainedProvider {
                     run,
                     command,
                     decline_only,
                     effects,
-                    mailbox,
                 } => (
                     ActorCommand::Provider {
                         run,
@@ -4345,9 +4538,8 @@ impl Actor {
                         decline_only,
                     },
                     Some(effects),
-                    mailbox,
                 ),
-                command => (command, None, None),
+                command => (command, None),
             };
             let effects = InputEffects(effects);
             let refuse = |error| reply.send(Err(Rejection::Refused(error)));
@@ -4371,6 +4563,10 @@ impl Actor {
                 _ => None,
             };
             let scoped_interrupt = matches!(command, ActorCommand::InterruptTurn { .. });
+            let interrupted_run = match &command {
+                ActorCommand::Interrupt { run, .. } => *run,
+                _ => None,
+            };
             // A steer the agent refuses, such as one that reaches a turn
             // before the provider has named it, is the courier's to retry,
             // not the conversation's error.
@@ -4450,7 +4646,6 @@ impl Actor {
                 ActorCommand::CourierPrompt {
                     text,
                     entry,
-                    mailbox: evidence,
                     written: courier_written,
                 } => {
                     written = courier_written;
@@ -4469,7 +4664,6 @@ impl Actor {
                         let _ = refuse(refusal.into());
                         continue;
                     }
-                    mailbox = evidence;
                     (None, handle::courier_command(text, entry))
                 }
                 ActorCommand::IdleCompact(_) => {
@@ -4712,6 +4906,8 @@ impl Actor {
             let was_selecting_first_model = self.adapter.first_model_pending();
             let prepared = if scoped_interrupt {
                 self.adapter.interrupt_interactive_turn()
+            } else if let Some(run) = interrupted_run {
+                self.adapter.interrupt_run(run)
             } else if tracked_compaction.is_some() {
                 self.adapter.tracked_compaction()
             } else if courier_steer {
@@ -4738,12 +4934,6 @@ impl Actor {
                             let _ = refuse(error);
                             continue;
                         }
-                    }
-                    if let Some(evidence) = mailbox {
-                        self.store
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .record_mailbox(evidence);
                     }
                     effects.possible();
                     if login_recovery.is_some() {
@@ -5065,29 +5255,105 @@ impl Actor {
     }
 
     fn stage_queued_turn(&mut self) -> Result<(), String> {
-        if let Some(scope) = &self.launch_account_scope {
+        if let Some(scope) = &self.launch_account_scope
+            && !self.stop.load(Ordering::Acquire)
+        {
             scope.revalidate()?;
         }
-        let mut next = self.adapter.prepare_queued_turn()?;
+        // Admission follows the predecessor's settlement. A close that
+        // wins here leaves the queue held. An admitted turn continues
+        // through normal writes and interruption, including partial frames.
+        if self.stop.load(Ordering::Acquire) {
+            self.adapter.defer_queued_turn();
+            self.apply(Event::Status {
+                busy: false,
+                detail: "Ready".into(),
+            });
+            self.publish_activity();
+            return Ok(());
+        }
+        let step = self.adapter.prepare_queued_turn()?;
+        self.project_queued_turn(step)
+    }
+
+    fn project_queued_turn(&mut self, step: Step) -> Result<(), String> {
+        let Step {
+            writes,
+            events,
+            notification_preview: None,
+            released_reservation: None,
+            history_append: None,
+            compaction: None,
+            suppress_current_notification: false,
+            detached_turn_content: None,
+            execution_without_usage: None,
+        } = step
+        else {
+            return Err("Unexpected provider effects in an ACP queued turn".into());
+        };
+        let mut prompts = writes
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame["method"] == "session/prompt");
+        let Some((prompt, _)) = prompts.next() else {
+            return Err("Missing prompt write for the ACP queued turn".into());
+        };
+        if prompts.next().is_some() {
+            return Err("Multiple prompt writes for the ACP queued turn".into());
+        }
         let pending_len = self.pending.len();
         let queued = self.queued;
         let write_started = self.write_started;
-        let writes = std::mem::take(&mut next.writes);
         let applied = self
             .stage_writes(writes)
-            .and_then(|()| self.apply_step(next, None));
+            .and_then(|()| self.publish_queued_turn(events));
         if let Err(error) = applied {
             // The actor has not reached the transport. Drop the entire
-            // successor suffix and retain its exact input for recovery, even
-            // if the store already projected some of the successor events.
+            // successor suffix and retain its exact input for recovery.
             self.pending.truncate(pending_len);
             self.queued = queued;
             self.write_started = write_started;
             return Err(error);
         }
-        // Later recovery needs a receipt for the exact queued write. From
-        // here the adapter can no longer offer this input for replay.
-        self.adapter.queued_turn_staged();
+        // The prompt can be between older control writes and optional title
+        // requests. Only its final byte discharges the recovery receipt.
+        let write = &mut self.pending[pending_len + prompt];
+        debug_assert!(!write.expendable);
+        write.queued_turn_prompt = true;
+        Ok(())
+    }
+
+    fn publish_queued_turn(&mut self, mut events: Vec<Event>) -> Result<(), String> {
+        self.recognize_live_items(&mut events);
+        let store = self.store.clone();
+        let state = self.state.clone();
+        let mut preview = state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notification_preview
+            .as_ref()
+            .clone();
+        let (name_changed, error_changed) = {
+            let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+            let (queue, events) =
+                store.apply_queued_turn(events, |event| preview.observe(event))?;
+            // Readers acquire Store before state. Publish the queue and the
+            // successor's turn boundary with the committed transcript.
+            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+            state.queued_messages = queue;
+            state.notification_preview = Arc::new(preview);
+            let mut name_changed = false;
+            for event in events {
+                if matches!(event, Event::TurnStarted) {
+                    self.attention.start();
+                }
+                name_changed |= self.project_resident_event(&mut state, event, true);
+            }
+            self.resident_dirty |= self.retained_observer.is_some();
+            (name_changed, self.account_projection(&mut state))
+        };
+        self.notify_projection(name_changed, error_changed);
+        self.publish_activity();
         Ok(())
     }
 
@@ -5126,12 +5392,25 @@ impl Actor {
                 return Err("Provider stdin queue exceeds 64 MiB; no frames discarded".into());
             }
             self.queued += bytes.len();
-            self.pending.push_back(QueuedWrite { bytes, expendable });
+            self.pending.push_back(QueuedWrite {
+                bytes,
+                expendable,
+                queued_turn_prompt: false,
+            });
             if self.write_started.is_none() {
                 self.write_started = Some(Instant::now());
             }
         }
         Ok(())
+    }
+
+    fn recognize_live_items(&mut self, events: &mut [Event]) {
+        let items = events.iter_mut().filter_map(|event| match event {
+            Event::Item(item) if item.role == super::Role::User => Some(item),
+            _ => None,
+        });
+        self.receipt_retries
+            .defer(recognize_prompts(self.messages.as_deref(), items));
     }
 
     /// Applies one frame. `confirmed` is the conversation identity the
@@ -5145,16 +5424,7 @@ impl Actor {
         // preview to the notifications this frame sends, reads it as the
         // transcript shows it: a prompt cagents or another agent sent is
         // theirs, never the person's words.
-        let mut user_items = step.events.iter_mut().filter_map(|event| match event {
-            Event::Item(item) if item.role == super::Role::User => Some(item),
-            _ => None,
-        });
-        if let Some(first) = user_items.next() {
-            let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-            std::iter::once(first)
-                .chain(user_items)
-                .for_each(|item| store.recognize(item));
-        }
+        self.recognize_live_items(&mut step.events);
         if let Some(outcome) = step.compaction {
             self.settle_compaction(outcome);
         }
@@ -5162,10 +5432,11 @@ impl Actor {
         if !suppress_current_notification && let Some(preview) = &step.notification_preview {
             let mut preview = preview.clone();
             preview.open_frames(|item| {
-                self.store
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .recognize(item)
+                if !crate::chat::recognize_internal_prompt(item)
+                    && let Some(messages) = &self.messages
+                {
+                    messages.recognize(item);
+                }
             });
             self.state
                 .lock()
@@ -5181,6 +5452,7 @@ impl Actor {
             _ => None,
         });
         let mut execution_events = Vec::new();
+        let mut addresses = Vec::new();
         let mut frame_contents = if !suppress_current_notification
             && step
                 .events
@@ -5199,7 +5471,11 @@ impl Actor {
         // Stop further Store writes, then report the original error after
         // this bounded frame's semantic proof has been published.
         let mut frame_error = None;
-        if let Some(append) = step.history_append {
+        if let Some(mut append) = step.history_append {
+            self.receipt_retries.defer(recognize_prompts(
+                self.messages.as_deref(),
+                append.items.iter_mut(),
+            ));
             let result = self
                 .store
                 .lock()
@@ -5217,7 +5493,23 @@ impl Actor {
                 Err(error) => frame_error = Some(error),
             }
         }
-        for event in step.events {
+        for mut event in step.events {
+            if suppress_current_notification
+                && let Event::TurnFinished {
+                    key: Some(key),
+                    outcome,
+                } = &event
+                && let Some(content) = step.detached_turn_content.take()
+            {
+                (self.notify)(Update::AttentionContext {
+                    evidence: crate::notifications::Evidence {
+                        key: key.clone(),
+                        kind: *outcome,
+                    },
+                    content: Some(content),
+                });
+                continue;
+            }
             if matches!(event, Event::TurnStartConfirmed) {
                 if !suppress_current_notification {
                     self.resident_dirty = true;
@@ -5231,11 +5523,28 @@ impl Actor {
                 continue;
             }
             if let Event::Execution { run, event } = event {
-                if let crate::agent_execution::ProviderEvent::Started { key } = event {
-                    let update = self.execution.start(run, key)?;
-                    (self.notify)(Update::Execution { run, update });
-                } else {
-                    execution_events.push((run, event));
+                use crate::{agent_execution::ProviderEvent, notifications::Kind};
+                match event {
+                    ProviderEvent::Started { key } => {
+                        let update = self.execution.start(run, key)?;
+                        (self.notify)(Update::Execution { run, update });
+                    }
+                    ProviderEvent::Finished {
+                        outcome: Kind::Interrupted,
+                    } => {
+                        // Capture the old conversation's usage before a
+                        // following Reset or Session can replace it.
+                        let usage = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .usage
+                            .clone();
+                        self.execution.settle(run, usage)?;
+                        let update = self.execution.finish(run, Kind::Interrupted)?;
+                        (self.notify)(Update::Execution { run, update });
+                    }
+                    event => execution_events.push((run, event)),
                 }
                 continue;
             }
@@ -5282,9 +5591,7 @@ impl Actor {
                 continue;
             }
             if let Event::AgentAddress(address) = event {
-                if self.agent_addresses.learn(address) {
-                    (self.notify)(Update::AgentAddresses(self.agent_addresses.list()));
-                }
+                addresses.push(address);
                 continue;
             }
             let fatal = match &event {
@@ -5323,6 +5630,10 @@ impl Actor {
             let events = if frame_error.is_some() {
                 None
             } else {
+                if matches!(event, Event::History { .. } | Event::LatestHistory { .. }) {
+                    self.receipt_retries
+                        .defer(recognize_event(self.messages.as_deref(), &mut event));
+                }
                 match self
                     .store
                     .lock()
@@ -5384,6 +5695,16 @@ impl Actor {
                 frame_error.get_or_insert(message);
             }
         }
+        if let Some(detail) = step.released_reservation {
+            self.apply(Event::Waiting(false));
+            self.apply(Event::Status {
+                busy: false,
+                detail,
+            });
+        }
+        if !addresses.is_empty() && self.agent_addresses.learn(addresses) {
+            (self.notify)(Update::AgentAddresses(self.agent_addresses.list()));
+        }
         // An outcome is acted on as soon as it is published, and its reader
         // asks which conversation produced it. Answer before announcing.
         if let Some(confirmed) = confirmed {
@@ -5398,12 +5719,15 @@ impl Actor {
         for (run, event) in execution_events {
             match event {
                 crate::agent_execution::ProviderEvent::Settled => {
-                    let usage = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .usage
-                        .clone();
+                    let usage = if step.execution_without_usage == Some(run) {
+                        Default::default()
+                    } else {
+                        self.state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .usage
+                            .clone()
+                    };
                     self.execution.settle(run, usage)?;
                 }
                 crate::agent_execution::ProviderEvent::Finished { outcome } => {
@@ -5524,9 +5848,41 @@ impl Actor {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
         }
-        let mut diagnostic_store =
-            child_changed.then(|| self.store.lock().unwrap_or_else(|p| p.into_inner()));
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let diagnostic_store = child_changed.then(|| self.store.clone());
+        let mut diagnostic_store = diagnostic_store
+            .as_ref()
+            .map(|store| store.lock().unwrap_or_else(|p| p.into_inner()));
+        let shared_state = self.state.clone();
+        let mut state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
+        let name_changed = self.project_resident_event(&mut state, event, preview_observed);
+        if let Some(store) = &mut diagnostic_store {
+            if reset {
+                // The Store resets before resident state. Invalidate again
+                // after projecting this event so hydration between those
+                // steps cannot retain pre-reset child rows.
+                store.invalidate_presentations();
+            }
+            let owners = store.diagnostics.owners(&state);
+            drop(state);
+            // Keep the store lock across projection and source publication so
+            // no snapshot caches this generation without its final authority.
+            // Disk pruning itself never holds the resident-state lock.
+            store.diagnostics.retain(&owners);
+            state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
+            store.diagnostics.publish(&mut state);
+        }
+        let error_changed = self.account_projection(&mut state);
+        drop(state);
+        drop(diagnostic_store);
+        self.notify_projection(name_changed, error_changed);
+    }
+
+    fn project_resident_event(
+        &mut self,
+        state: &mut Snapshot,
+        event: Event,
+        preview_observed: bool,
+    ) -> bool {
         recover_login_error(&mut state.error, &mut self.login_recovery, &event);
         if self.login_recovery.is_none()
             && let Some(probe) = self.login_probe.as_mut()
@@ -5548,23 +5904,11 @@ impl Actor {
             Event::Reset { .. } => state.session_id.is_some() || state.opening_title.is_some(),
             _ => false,
         };
-        apply_projected_event(&mut state, &mut self.indices, event, preview_observed);
-        if let Some(store) = &mut diagnostic_store {
-            if reset {
-                // The Store resets before resident state. Invalidate again
-                // after projecting this event so hydration between those
-                // steps cannot retain pre-reset child rows.
-                store.invalidate_presentations();
-            }
-            let owners = store.diagnostics.owners(&state);
-            drop(state);
-            // Keep the store lock across projection and source publication so
-            // no snapshot caches this generation without its final authority.
-            // Disk pruning itself never holds the resident-state lock.
-            store.diagnostics.retain(&owners);
-            state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            store.diagnostics.publish(&mut state);
-        }
+        apply_projected_event(state, &mut self.indices, event, preview_observed);
+        name_changed
+    }
+
+    fn account_projection(&mut self, state: &mut Snapshot) -> bool {
         // Only metadata is resident independently of the disk-backed window.
         let items = std::mem::take(&mut state.items);
         let child_items: Vec<_> = state
@@ -5576,7 +5920,7 @@ impl Actor {
         // count toward the provider's request/model identity budget.
         let file_changes = std::mem::take(&mut state.file_changes);
         let mut counter = ByteCounter(0);
-        let _ = serde_json::to_writer(&mut counter, &*state);
+        let _ = serde_json::to_writer(&mut counter, state);
         state.file_changes = file_changes;
         state.items = items;
         for (agent, items) in state.subagents.iter_mut().zip(child_items) {
@@ -5589,7 +5933,10 @@ impl Actor {
         self.retained = counter.0;
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
-        drop(state);
+        error_changed
+    }
+
+    fn notify_projection(&self, name_changed: bool, error_changed: bool) {
         if name_changed {
             (self.notify)(Update::ConversationNameChanged);
         }

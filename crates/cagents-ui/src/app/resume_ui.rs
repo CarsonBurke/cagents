@@ -107,7 +107,8 @@ pub(super) struct State {
     queue_queries: HashMap<CardId, u64>,
     pub(super) error: Option<String>,
     limit: usize,
-    selected: usize,
+    /// The row the reader chose. With no choice, highlight the best match.
+    selected: Option<usize>,
     /// What earlier openings read, so reopening reads only what changed.
     cache: Arc<catalog::Cache>,
     indexer: Option<iced::task::Handle>,
@@ -117,6 +118,44 @@ pub(super) struct State {
     /// The reader's Tab traversal setting while the picker owns Tab, which
     /// chooses where to look and must leave the keyboard in the search.
     restore_keyboard_nav: Option<bool>,
+}
+
+struct Selection {
+    card: CardId,
+    listed_identity: Option<Identity>,
+}
+
+impl State {
+    fn row_at(&self, index: usize) -> Option<&Row> {
+        self.visible
+            .get(index)
+            .and_then(|&index| self.rows.get(index))
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected.unwrap_or_default()
+    }
+
+    fn selected_row(&self) -> Option<&Row> {
+        self.row_at(self.selected_index())
+    }
+
+    /// Capture the choice before changing the rows that `visible` indexes.
+    fn selection_to_keep(&self) -> Option<Selection> {
+        let row = self.row_at(self.selected?)?;
+        // A listed row can be folded into a saved row with a different card.
+        let listed_identity = match &row.source {
+            Source::Listed { seed, id } => self
+                .seed_homes
+                .get(*seed)
+                .map(|(_, home)| (row.provider, Some(id.clone()), home.clone())),
+            _ => None,
+        };
+        Some(Selection {
+            card: row.card,
+            listed_identity,
+        })
+    }
 }
 
 /// The conversations an agent listed, and which of them something holds.
@@ -980,11 +1019,12 @@ impl Cagents {
             return None;
         }
         let state = &mut self.resume_ui;
+        let selected = state.selected_index();
         let target = match key {
-            Named::ArrowDown => state.selected + 1,
-            Named::ArrowUp => state.selected.saturating_sub(1),
-            Named::PageDown => state.selected + PAGE_STEP,
-            Named::PageUp => state.selected.saturating_sub(PAGE_STEP),
+            Named::ArrowDown => selected + 1,
+            Named::ArrowUp => selected.saturating_sub(1),
+            Named::PageDown => selected + PAGE_STEP,
+            Named::PageUp => selected.saturating_sub(PAGE_STEP),
             _ => return None,
         };
         // Moving past the last row listed lists more, as "Show more" does,
@@ -992,7 +1032,12 @@ impl Cagents {
         if target >= state.limit {
             state.limit = (target + 1).next_multiple_of(PAGE);
         }
-        state.selected = target.min(state.visible.len().min(state.limit).saturating_sub(1));
+        state.selected = state
+            .visible
+            .len()
+            .min(state.limit)
+            .checked_sub(1)
+            .map(|last| target.min(last));
         Some(self.reveal_resume_selection())
     }
 
@@ -1016,7 +1061,7 @@ impl Cagents {
 
     fn reveal_resume_selection(&self) -> Task<Message> {
         iced::advanced::widget::operate(RevealSelection {
-            selected: self.resume_ui.selected,
+            selected: self.resume_ui.selected_index(),
         })
         .map(cosmic::Action::App)
     }
@@ -1192,7 +1237,7 @@ impl Cagents {
         state.error = None;
         state.indexing = Some((0, 0));
         state.limit = PAGE;
-        state.selected = 0;
+        state.selected = None;
         let generation = state.generation;
         let cache = state.cache.clone();
         state.cancel = Arc::default();
@@ -1366,12 +1411,8 @@ impl Cagents {
             Action::Point(index, card) => {
                 // Only the row drawn there: the matches may have changed since.
                 let state = &mut self.resume_ui;
-                if state
-                    .visible
-                    .get(index)
-                    .is_some_and(|&row| state.rows[row].card == card)
-                {
-                    state.selected = index;
+                if state.row_at(index).is_some_and(|row| row.card == card) {
+                    state.selected = Some(index);
                 }
                 Task::none()
             }
@@ -1400,11 +1441,7 @@ impl Cagents {
                 self.resume_saved_conversation(entry)
             }
             Action::Submit => {
-                let card = self
-                    .resume_ui
-                    .visible
-                    .get(self.resume_ui.selected)
-                    .map(|&index| self.resume_ui.rows[index].card);
+                let card = self.resume_ui.selected_row().map(|row| row.card);
                 card.map_or_else(Task::none, |card| self.update_resume(Action::Resume(card)))
             }
             Action::QueuedDraftChecked(attempt, entry, returned) => {
@@ -1530,8 +1567,9 @@ impl Cagents {
             }
         }
         if std::mem::take(&mut self.resume_ui.ask_agents_when_writable) && self.resume_ui.open {
+            let selected = self.resume_ui.selection_to_keep();
             tasks.push(self.ask_agents());
-            self.resume_rows_changed();
+            self.resume_rows_changed(selected);
         }
         Task::batch(tasks)
     }
@@ -1561,6 +1599,7 @@ impl Cagents {
     }
 
     fn resume_indexed(&mut self, progress: Progress) -> Task<Message> {
+        let selected = self.resume_ui.selection_to_keep();
         let mut asking = Task::none();
         match progress {
             Progress::Saved {
@@ -1655,7 +1694,7 @@ impl Cagents {
                     .filter(|(read, total)| read < total);
             }
         }
-        self.resume_rows_changed();
+        self.resume_rows_changed(selected);
         asking
     }
 
@@ -1792,8 +1831,9 @@ impl Cagents {
             return Task::none();
         };
         state.asking.retain(|asking| *asking != seed);
+        let selected = state.selection_to_keep();
         self.apply_listing(seed, &listing);
-        self.resume_rows_changed();
+        self.resume_rows_changed(selected);
         Task::none()
     }
 
@@ -1861,17 +1901,9 @@ impl Cagents {
         state.rows.extend(rows);
     }
 
-    /// Orders and filters the rows again once some have changed.
-    fn resume_rows_changed(&mut self) {
+    /// Orders and filters the rows again, restoring a choice made before the change.
+    fn resume_rows_changed(&mut self, selected: Option<Selection>) {
         let state = &mut self.resume_ui;
-        // A row the reader moved to stays selected wherever more rows land;
-        // otherwise the best match stays first.
-        let selected = state
-            .visible
-            .get(state.selected)
-            .filter(|_| state.selected > 0)
-            .and_then(|&index| state.rows.get(index))
-            .map(|row| row.card);
         // Stable, so rows already listed keep their order among equals.
         state
             .rows
@@ -1879,16 +1911,19 @@ impl Cagents {
         let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
         state.visible = visible;
         state.counts = counts;
-        state.selected = selected
-            .and_then(|card| {
-                state
-                    .visible
-                    .iter()
-                    .position(|&index| state.rows[index].card == card)
-            })
-            .unwrap_or(0);
+        state.selected = selected.and_then(|selection| {
+            let visible_rows = || state.visible.iter().map(|&index| &state.rows[index]);
+            visible_rows()
+                .position(|row| row.card == selection.card)
+                .or_else(|| {
+                    let identity = selection.listed_identity.as_ref()?;
+                    visible_rows().position(|row| row.identity.as_ref() == Some(identity))
+                })
+        });
         // Newer rows landing above it never page the selection out of view.
-        state.limit = state.limit.max((state.selected + 1).next_multiple_of(PAGE));
+        state.limit = state
+            .limit
+            .max((state.selected_index() + 1).next_multiple_of(PAGE));
     }
 
     /// The agents being asked for their conversations, named for the header.
@@ -1932,7 +1967,7 @@ impl Cagents {
     fn refilter_resume(&mut self) {
         let state = &mut self.resume_ui;
         state.limit = PAGE;
-        state.selected = 0;
+        state.selected = None;
         let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
         state.visible = visible;
         state.counts = counts;
@@ -2403,20 +2438,36 @@ impl Cagents {
     /// Asks the service to prepare the conversation the pane `card` is
     /// reopening, for its current attempt.
     fn prepare_reopening(&mut self, card: CardId) -> Task<Message> {
-        self.prepare_reopening_at(card, || {
-            let socket = crate::terminal::ipc::daemon_socket_path()?;
-            let local = (!crate::device::is_remote())
-                .then(crate::daemon::RuntimePaths::discover)
-                .and_then(Result::ok)
-                .filter(|paths| paths.socket == socket);
-            Ok((socket, local))
-        })
+        self.prepare_reopening_at(
+            card,
+            || {
+                let socket = crate::terminal::ipc::daemon_socket_path()?;
+                let local = (!crate::device::is_remote())
+                    .then(crate::daemon::RuntimePaths::discover)
+                    .and_then(Result::ok)
+                    .filter(|paths| paths.socket == socket);
+                Ok((socket, local))
+            },
+            |socket| {
+                let ready = crate::terminal::connect_ready_daemon_for_explicit_action()
+                    .map_err(|error| error.to_string())?;
+                if ready.socket.as_path() != socket {
+                    return Err(
+                        "The selected service changed while reopening this conversation".into(),
+                    );
+                }
+                Ok(ready.client)
+            },
+        )
     }
 
     fn prepare_reopening_at(
         &mut self,
         card: CardId,
         locate: impl FnOnce() -> std::io::Result<(PathBuf, Option<crate::daemon::RuntimePaths>)>
+        + Send
+        + 'static,
+        connect_local: impl FnOnce(&Path) -> Result<crate::control::ControlClient, String>
         + Send
         + 'static,
     ) -> Task<Message> {
@@ -2449,24 +2500,40 @@ impl Cagents {
                             && !crate::daemon::HostLease::is_held(paths)
                                 .map_err(|error| error.to_string())?
                         {
-                            // With no listening socket or inventory owner,
-                            // this daemon's anonymous archive is already
-                            // gone. The ordinary successor may start it.
-                            return Ok((None, Ok(None)));
+                            let boot = crate::daemon::read_boot_id()
+                                .map_err(|error| error.to_string())?;
+                            if source.proof.as_ref().is_some_and(|proof| proof.boot_id == boot) {
+                                // Ask the successor for the old receipt before
+                                // starting another provider execution.
+                                connect_local(&socket)?
+                            } else {
+                                return Ok((None, Ok(None)));
+                            }
+                        } else {
+                            return Err(crate::control::ControlError::Connect(error).to_string());
                         }
-                        return Err(crate::control::ControlError::Connect(error).to_string());
                     }
                     Err(error) => return Err(error.to_string()),
                 };
                 let source_id = source.id;
                 let completed = if !source.native_continuity.retains_provider()
-                    && source.proof.as_ref() == Some(client.proof())
+                    && source.proof.as_ref().is_some_and(|proof| {
+                        proof.is_complete() && proof.boot_id == client.proof().boot_id
+                    })
                 {
                     // A failed read from the owner is not evidence of an
                     // empty queue. Leave this history row available to Retry.
-                    client
-                        .read_exited_chat_queue(source.clone())
-                        .map_err(|error| error.to_string())?
+                    match client.read_exited_chat_queue(source.clone()) {
+                        Ok(queue) => queue,
+                        // A predecessor's proof may be refused when its exact
+                        // receipt is absent or the daemon predates archive recovery.
+                        Err(crate::control::ControlError::Remote {
+                            code: crate::terminal::ipc::ProtocolErrorCode::ProofMismatch,
+                            retryable: false,
+                            ..
+                        }) if source.proof.as_ref() != Some(client.proof()) => None,
+                        Err(error) => return Err(error.to_string()),
+                    }
                 } else {
                     None
                 };
@@ -3050,6 +3117,7 @@ impl Cagents {
         // reopening needs.
         state.rows = Vec::new();
         state.visible = Vec::new();
+        state.selected = None;
         state.seeds = Arc::from([]);
         state.seed_accounts = Vec::new();
     }
@@ -3095,10 +3163,7 @@ impl Cagents {
     /// when there is room, the chosen one's preview beside them.
     fn resume_body(&self, wide: bool) -> Element<'_, Message> {
         let state = &self.resume_ui;
-        let chosen = state
-            .visible
-            .get(state.selected)
-            .map(|&index| &state.rows[index]);
+        let chosen = state.selected_row();
         let now = chat::now_ms().map_or(0, |now| now as i64);
         let progress = match (state.indexing, self.resume_asking()) {
             (Some((_, 0)), _) => "Looking for conversations…".to_owned(),
@@ -3255,7 +3320,7 @@ impl Cagents {
                 .width(Length::Fill)
                 .height(Length::Fixed(ROW_HEIGHT))
                 .class(cosmic::theme::Button::ListItem([8.0; 4]))
-                .selected(index == state.selected)
+                .selected(index == state.selected_index())
                 .on_press_maybe(
                     self.resume_row_admitted(row)
                         .then_some(Message::ResumeConversation(Action::Resume(row.card))),
@@ -5209,9 +5274,11 @@ mod tests {
             let (card, _) = reopening(&app);
             assert!(app.resume_ui.reopening[&card].direct_history);
 
-            let task = app.prepare_reopening_at(card, move || {
-                Ok((paths.socket.clone(), local.then_some(paths)))
-            });
+            let task = app.prepare_reopening_at(
+                card,
+                move || Ok((paths.socket.clone(), local.then_some(paths))),
+                |_| panic!("a different boot cannot have a local receipt"),
+            );
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -5242,6 +5309,136 @@ mod tests {
                 assert!(app.reopen_failed(card), "{case}");
                 assert!(!app.chat_start_began(card), "{case}");
             }
+        }
+    }
+
+    #[test]
+    fn direct_history_reads_the_exact_receipt_from_a_same_boot_successor() {
+        use crate::terminal::ipc::{
+            ClientEnvelope, ClientRequest, ExitedQueuePage, PROTOCOL_VERSION, ProtocolError,
+            ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse, read_frame,
+            write_frame,
+        };
+        use std::os::unix::net::UnixStream;
+
+        for legacy in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let paths = crate::daemon::RuntimePaths {
+                directory: directory.path().into(),
+                socket: directory.path().join("daemon.sock"),
+                lock: directory.path().join("cagentsd.lock"),
+            };
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let mut entry = saved(directory.path());
+            let boot = crate::daemon::read_boot_id().unwrap();
+            entry.session.proof.as_mut().unwrap().boot_id = boot.clone();
+            let source = entry.session.clone();
+            let (writer, _) =
+                SessionRuntime::open(directory.path().join("history.sqlite3"), boot.clone())
+                    .unwrap();
+            app.session = Some(writer);
+            drop(app.resume_saved_conversation(entry));
+            let (card, _) = reopening(&app);
+
+            let (window, mut daemon) = UnixStream::pair().unwrap();
+            daemon
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let queue = exited_queue([chat::QueuedMessage::new(
+                "held".into(),
+                "Unsent text".into(),
+            )]);
+            let bytes = postcard::to_stdvec(&*queue).unwrap();
+            let peer = std::thread::spawn(move || {
+                let proof = crate::model::HostSessionProof {
+                    host_session_id: "successor".into(),
+                    boot_id: boot,
+                    host_incarnation: "new-incarnation".into(),
+                };
+                let response = |id, message| ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(id),
+                    proof: proof.clone(),
+                    message,
+                };
+                let hello: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+                assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+                write_frame(
+                    &mut daemon,
+                    &response(
+                        hello.request_id,
+                        ServerMessage::Response {
+                            response: ServerResponse::Connected {
+                                proof: proof.clone(),
+                                resumed: vec![],
+                            },
+                        },
+                    ),
+                )
+                .unwrap();
+                let request: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+                assert_eq!(request.proof.as_ref(), Some(&proof));
+                assert_eq!(
+                    request.request,
+                    ClientRequest::ChatReadExitedQueue {
+                        source: source.clone(),
+                        execution: None,
+                    }
+                );
+                let reply = if legacy {
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::ProofMismatch,
+                        "old owner's proof",
+                        false,
+                    ))
+                } else {
+                    ServerMessage::Response {
+                        response: ServerResponse::ChatExitedQueue {
+                            source: source.id,
+                            queued: Some(ExitedQueuePage {
+                                receipt: uuid::Uuid::new_v4(),
+                                total: bytes.len() as u32,
+                                offset: 0,
+                                bytes,
+                            }),
+                        },
+                    }
+                };
+                write_frame(&mut daemon, &response(request.request_id, reply)).unwrap();
+            });
+            let socket = paths.socket.clone();
+            let task = app.prepare_reopening_at(
+                card,
+                move || Ok((paths.socket.clone(), Some(paths))),
+                move |expected_socket| {
+                    assert_eq!(expected_socket, socket.as_path());
+                    crate::control::ControlClient::from_stream(window).map_err(|e| e.to_string())
+                },
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut output = iced::runtime::task::into_stream(task).unwrap();
+            let message = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), output.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+            let iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(
+                Action::Prepared(preparing, _, result, recovered),
+            ))) = message
+            else {
+                panic!("expected History preparation");
+            };
+            assert_eq!(preparing, card);
+            assert!(result.unwrap().is_some());
+            assert_eq!(
+                recovered.map(|receipt| receipt.receipt().clone()),
+                (!legacy).then_some((*queue).clone())
+            );
+            peer.join().unwrap();
         }
     }
 
@@ -5537,10 +5734,7 @@ mod tests {
                 },
             ));
         };
-        let selected = |app: &Cagents| {
-            let state = &app.resume_ui;
-            state.rows[state.visible[state.selected]].card
-        };
+        let selected = |app: &Cagents| app.resume_ui.selected_row().unwrap().card;
         arrive(&mut app, 2);
         assert_ne!(selected(&app), older.card, "the newest is first");
         let _ = app.resume_key_event(&keyboard::Event::KeyPressed {
@@ -5568,7 +5762,7 @@ mod tests {
         ));
         assert_eq!(selected(&app), older.card);
         assert!(
-            app.resume_ui.selected >= PAGE && app.resume_ui.selected < app.resume_ui.limit,
+            (PAGE..app.resume_ui.limit).contains(&app.resume_ui.selected_index()),
             "a page of newer rows leaves it listed"
         );
     }
@@ -5607,19 +5801,27 @@ mod tests {
         for _ in 0..PAGE / PAGE_STEP {
             press(&mut app, Named::PageDown);
         }
-        assert_eq!(app.resume_ui.selected, PAGE / PAGE_STEP * PAGE_STEP);
-        while app.resume_ui.selected < PAGE - 1 {
+        assert_eq!(app.resume_ui.selected_index(), PAGE / PAGE_STEP * PAGE_STEP);
+        while app.resume_ui.selected_index() < PAGE - 1 {
             press(&mut app, Named::ArrowDown);
         }
         press(&mut app, Named::ArrowDown);
-        assert_eq!(app.resume_ui.selected, PAGE, "the next page is listed");
+        assert_eq!(
+            app.resume_ui.selected_index(),
+            PAGE,
+            "the next page is listed"
+        );
         assert!(app.resume_ui.limit > PAGE);
         for _ in 0..10 {
             press(&mut app, Named::PageDown);
         }
-        assert_eq!(app.resume_ui.selected, PAGE + 19, "and stops at the last");
+        assert_eq!(
+            app.resume_ui.selected_index(),
+            PAGE + 19,
+            "and stops at the last"
+        );
         press(&mut app, Named::PageUp);
-        assert_eq!(app.resume_ui.selected, PAGE + 19 - PAGE_STEP);
+        assert_eq!(app.resume_ui.selected_index(), PAGE + 19 - PAGE_STEP);
     }
 
     /// `/resume` lists conversations to go to, so the one it was typed in,
@@ -5985,6 +6187,7 @@ mod tests {
         state.generation += 1;
         state.rows.clear();
         state.visible.clear();
+        state.selected = None;
         state.asking.clear();
         state.seed_homes.clear();
         state.hidden = None;
@@ -5998,6 +6201,150 @@ mod tests {
             .iter()
             .map(|&index| (state.rows[index].title.as_str(), state.rows[index].held))
             .collect()
+    }
+
+    fn picker_with_stale_listing(directory: &Path) -> (Cagents, Vec<Listed>, SavedConversation) {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let seed = antigravity_seed(directory);
+        let generation = reopen(&mut app);
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::saved(Vec::new(), vec![seed.clone()]),
+        ));
+        let listing = vec![
+            conversation(OUTSIDE, directory, "Newest", 40),
+            conversation(ANOTHER, directory, "Earlier", 20),
+            conversation(KEPT, directory, "Oldest", 10),
+        ];
+        listened(&mut app, Some(listing.clone()), &[]);
+        let account = Account::system(Provider::Antigravity).id();
+        app.resume_ui.listings.get_mut(&account).unwrap().at =
+            Some(std::time::Instant::now() - LISTING_FRESH);
+
+        let other = SavedConversation {
+            title: "Claude conversation".into(),
+            updated_at_unix_ms: 30,
+            ..saved(directory)
+        };
+        let generation = reopen(&mut app);
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::saved(vec![other.clone()], vec![seed]),
+        ));
+        assert_eq!(app.resume_ui.asking, [0]);
+        assert_eq!(
+            listed_titles(&app),
+            [
+                ("Newest", false),
+                ("Claude conversation", false),
+                ("Earlier", false),
+                ("Oldest", false),
+            ]
+        );
+        (app, listing, other)
+    }
+
+    #[test]
+    fn refresh_keeps_the_selected_conversation_as_the_submit_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, listing, other) = picker_with_stale_listing(directory.path());
+        press(&mut app, keyboard::key::Named::ArrowDown);
+        let selected = |app: &Cagents| app.resume_ui.selected_row().unwrap().card;
+        assert_eq!(selected(&app), other.card);
+
+        listened(&mut app, Some(listing), &[]);
+
+        assert_eq!(selected(&app), other.card);
+        let _ = app.update_resume(Action::Submit);
+        assert!(!app.resume_ui.open);
+        let opened = app.card_state(app.workspace.focused().unwrap()).unwrap();
+        let CardKind::Chat(session) = &opened.kind else {
+            panic!("submitting opens a conversation");
+        };
+        assert_eq!(session.launch.provider, Provider::Claude);
+        assert_eq!(session.launch.session_id, other.session.launch.session_id);
+    }
+
+    #[test]
+    fn refresh_keeps_the_first_conversation_chosen_with_the_keyboard() {
+        use keyboard::key::Named::{ArrowDown, ArrowUp};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut listing, other) = picker_with_stale_listing(directory.path());
+        let newer = listing.remove(0);
+        listened(&mut app, Some(listing.clone()), &[]);
+        assert_eq!(app.resume_ui.row_at(0).unwrap().card, other.card);
+        press(&mut app, ArrowDown);
+        press(&mut app, ArrowUp);
+
+        listing.push(newer);
+        listened(&mut app, Some(listing), &[]);
+
+        assert_eq!(app.resume_ui.row_at(0).unwrap().title, "Newest");
+        assert_eq!(app.resume_ui.selected_row().unwrap().card, other.card);
+        let _ = app.update_resume(Action::Submit);
+        assert!(!app.resume_ui.open);
+        let opened = app.card_state(app.workspace.focused().unwrap()).unwrap();
+        let CardKind::Chat(session) = &opened.kind else {
+            panic!("submitting opens a conversation");
+        };
+        assert_eq!(session.launch.session_id, other.session.launch.session_id);
+    }
+
+    #[test]
+    fn refresh_keeps_the_pointed_conversation_when_it_is_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut listing, _) = picker_with_stale_listing(directory.path());
+        let listed_card = app.resume_ui.row_at(0).unwrap().card;
+        let _ = app.update_resume(Action::Point(0, listed_card));
+
+        listing.push(conversation(LATER, directory.path(), "Later", 50));
+        listened(&mut app, Some(listing), &[]);
+
+        assert_eq!(app.resume_ui.row_at(0).unwrap().title, "Later");
+        assert_eq!(app.resume_ui.selected_row().unwrap().card, listed_card);
+
+        let seed = app.resume_ui.seeds[0].clone();
+        let mut session = seed.clone();
+        session.launch.session_id = Some(OUTSIDE.into());
+        let entry = SavedConversation {
+            card: CardId::new(),
+            title: "Saved conversation".into(),
+            session,
+            open: false,
+            updated_at_unix_ms: 40,
+        };
+        let generation = app.resume_ui.generation;
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::saved(vec![entry.clone()], vec![seed]),
+        ));
+
+        assert!(app.resume_ui.rows.iter().all(|row| row.card != listed_card));
+        assert_eq!(app.resume_ui.row_at(0).unwrap().title, "Later");
+        assert_eq!(app.resume_ui.selected_row().unwrap().card, entry.card);
+    }
+
+    #[test]
+    fn refresh_selects_the_best_match_when_the_selected_conversation_disappears() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut listing, _) = picker_with_stale_listing(directory.path());
+        press(&mut app, keyboard::key::Named::ArrowDown);
+        press(&mut app, keyboard::key::Named::ArrowDown);
+        assert_eq!(app.resume_ui.selected_row().unwrap().title, "Earlier");
+
+        listing.retain(|conversation| conversation.id != ANOTHER);
+        listened(&mut app, Some(listing), &[]);
+
+        assert_eq!(
+            listed_titles(&app),
+            [
+                ("Newest", false),
+                ("Claude conversation", false),
+                ("Oldest", false)
+            ]
+        );
+        assert_eq!(app.resume_ui.selected_row().unwrap().title, "Newest");
     }
 
     /// Antigravity's conversations are listed as it lists them, those
@@ -6287,11 +6634,7 @@ mod tests {
                 ((rect.y0 + rect.y1) / 2.0) as f32,
             )
         };
-        let selected = |app: &Cagents| {
-            app.resume_ui.rows[app.resume_ui.visible[app.resume_ui.selected]]
-                .title
-                .clone()
-        };
+        let selected = |app: &Cagents| app.resume_ui.selected_row().unwrap().title.clone();
         // The pointer crossing rows reaches only the picker, so no update
         // it makes rebuilds the workspace's projection.
         let projections = crate::app::terminal_output_tests::projections();

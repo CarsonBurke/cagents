@@ -17,7 +17,7 @@ use std::{
     panic::Location,
     sync::{
         Arc, LockResult, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
-        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, Thread},
     time::{Duration, Instant},
@@ -39,13 +39,16 @@ fn current_thread() -> u64 {
 
 pub(crate) struct HostMutex<T> {
     inner: Mutex<T>,
-    /// The holder's [`current_thread`], or zero while unlocked.
+    /// The holder's [`current_thread`], or zero outside the published hold.
     owner: AtomicU64,
     /// Counts acquisitions, so a watcher can tell one long hold from many
     /// short ones.
     acquisitions: AtomicU64,
     /// Where the newest acquisition was requested, for the stall report.
     site: AtomicPtr<Location<'static>>,
+    /// Contended callers that have yet to acquire the mutex. The watcher
+    /// parks indefinitely at zero and is woken by the first registration.
+    waiters: AtomicUsize,
     watcher: OnceLock<Thread>,
 }
 
@@ -56,6 +59,7 @@ impl<T> HostMutex<T> {
             owner: AtomicU64::new(0),
             acquisitions: AtomicU64::new(0),
             site: AtomicPtr::new(std::ptr::null_mut()),
+            waiters: AtomicUsize::new(0),
             watcher: OnceLock::new(),
         }
     }
@@ -81,26 +85,47 @@ impl<T> HostMutex<T> {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => {
-                // Only a waiter can be stalled, so only a waiter costs the
-                // watcher a wakeup; an uncontended daemon never runs it.
-                if let Some(watcher) = self.watcher.get() {
-                    watcher.unpark();
-                }
+                let _waiting = self.register_waiter();
                 self.inner
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
             }
         };
+        Ok(self.acquired(guard, thread))
+    }
+
+    /// Try to read host state while holding a lock that host work may need.
+    #[track_caller]
+    pub(crate) fn try_lock(&self) -> Option<HostGuard<'_, T>> {
+        let guard = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(self.acquired(guard, current_thread()))
+    }
+
+    #[track_caller]
+    fn acquired<'a>(&'a self, guard: MutexGuard<'a, T>, thread: u64) -> HostGuard<'a, T> {
         self.site.store(
             std::ptr::from_ref(Location::caller()).cast_mut(),
             Ordering::Relaxed,
         );
         self.acquisitions.fetch_add(1, Ordering::Relaxed);
         self.owner.store(thread, Ordering::Relaxed);
-        Ok(HostGuard {
+        HostGuard {
             guard,
             owner: &self.owner,
-        })
+        }
+    }
+
+    fn register_waiter(&self) -> Waiting<'_> {
+        if self.waiters.fetch_add(1, Ordering::AcqRel) == 0
+            && let Some(watcher) = self.watcher.get()
+        {
+            watcher.unpark();
+        }
+        Waiting(&self.waiters)
     }
 
     /// The acquisition currently holding the lock, if any.
@@ -124,9 +149,7 @@ impl<T: Send + 'static> HostMutex<T> {
     /// Aborts the process when one hold keeps a waiter blocked for `limit`.
     ///
     /// The watcher sleeps until a thread first has to wait for the lock and
-    /// goes back to sleep once it finds the lock free or moving, so it adds no
-    /// periodic wakeup to an idle or healthy daemon. Dropping the returned
-    /// guard stops it.
+    /// samples only while there are waiters. Dropping the returned guard stops it.
     pub(crate) fn watch(self: &Arc<Self>, limit: Duration) -> std::io::Result<StallWatch> {
         self.watch_with(limit, || std::process::abort())
     }
@@ -142,7 +165,11 @@ impl<T: Send + 'static> HostMutex<T> {
         let watcher = thread::Builder::new()
             .name("cagentsd-stall-watch".into())
             .spawn(move || {
-                if let Some(holder) = watch_for_stall(&host, limit, &stop) {
+                let park = |timeout| match timeout {
+                    Some(interval) => thread::park_timeout(interval),
+                    None => thread::park(),
+                };
+                if let Some(holder) = watch_for_stall(&host, limit, &stop, park) {
                     tracing::error!(
                         limit_seconds = limit.as_secs(),
                         %holder,
@@ -153,6 +180,11 @@ impl<T: Send + 'static> HostMutex<T> {
                 }
             })?;
         let _ = self.watcher.set(watcher.thread().clone());
+        // Pair this read-modify-write with registration. Earlier waiters are
+        // counted here, and later waiters see the published watcher.
+        if self.waiters.fetch_add(0, Ordering::AcqRel) != 0 {
+            watcher.thread().unpark();
+        }
         Ok(StallWatch {
             stopped,
             watcher: watcher.thread().clone(),
@@ -169,6 +201,7 @@ fn watch_for_stall<T>(
     host: &Weak<HostMutex<T>>,
     limit: Duration,
     stopped: &AtomicBool,
+    mut park: impl FnMut(Option<Duration>),
 ) -> Option<String> {
     let interval = (limit / STALL_SAMPLES).max(Duration::from_millis(1));
     // The suspected acquisition, when it was first seen, and how often since.
@@ -178,7 +211,8 @@ fn watch_for_stall<T>(
             return None;
         }
         let mutex = host.upgrade()?;
-        let held = mutex.held();
+        let waiting = mutex.waiters.load(Ordering::Acquire) != 0;
+        let held = if waiting { mutex.held() } else { None };
         match (held, &mut suspect) {
             (Some(acquisition), Some((suspected, since, samples))) if acquisition == *suspected => {
                 *samples += 1;
@@ -196,12 +230,17 @@ fn watch_for_stall<T>(
             (None, _) => suspect = None,
         }
         drop(mutex);
-        if suspect.is_some() {
-            thread::park_timeout(interval);
-        } else {
-            // Nothing is held: wait for the next thread that has to wait.
-            thread::park();
-        }
+        // Ownership is published after locking and cleared before unlocking.
+        // A waiter can still be blocked when there is no owner to sample.
+        park(waiting.then_some(interval));
+    }
+}
+
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -282,8 +321,77 @@ mod tests {
             thread::spawn(move || drop(host.lock()))
         };
         reported.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(host.waiters.load(Ordering::Relaxed), 1);
         drop(held);
         waiter.join().unwrap();
+        assert_eq!(host.waiters.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_waiter_registered_before_the_watcher_starts_is_reported() {
+        let host = Arc::new(HostMutex::new(()));
+        let _held = host.lock().unwrap();
+        let _waiting = host.register_waiter();
+        let (stalled, reported) = mpsc::channel();
+        let _watch = host
+            .watch_with(Duration::from_millis(80), move || {
+                let _ = stalled.send(());
+            })
+            .unwrap();
+
+        reported.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_waiter_keeps_the_watcher_sampling_across_owner_publication() {
+        let host = Arc::new(HostMutex::new(()));
+        // Hold the real mutex at the boundary before its owner is published.
+        let _held = host.inner.lock().unwrap();
+        let _waiting = host.register_waiter();
+        let mut samples = 0;
+
+        let report = watch_for_stall(
+            &Arc::downgrade(&host),
+            Duration::ZERO,
+            &AtomicBool::new(false),
+            |timeout| {
+                assert!(timeout.is_some(), "an existing waiter needs another sample");
+                if samples == 0 {
+                    host.acquisitions.fetch_add(1, Ordering::Relaxed);
+                    host.owner.store(current_thread(), Ordering::Relaxed);
+                }
+                samples += 1;
+                assert!(samples <= STALL_SAMPLES + 1, "the hold should be reported");
+            },
+        );
+
+        assert_eq!(samples, STALL_SAMPLES + 1);
+        assert!(report.is_some());
+    }
+
+    #[test]
+    fn the_watcher_parks_indefinitely_when_the_last_waiter_leaves() {
+        let host = Arc::new(HostMutex::new(()));
+        let _held = host.lock().unwrap();
+        let mut waiting = Some(host.register_waiter());
+        let stopped = AtomicBool::new(false);
+
+        let report = watch_for_stall(
+            &Arc::downgrade(&host),
+            Duration::ZERO,
+            &stopped,
+            |timeout| {
+                if let Some(waiting) = waiting.take() {
+                    assert!(timeout.is_some());
+                    drop(waiting);
+                } else {
+                    assert!(timeout.is_none());
+                    stopped.store(true, Ordering::Release);
+                }
+            },
+        );
+
+        assert_eq!(report, None);
     }
 
     #[test]

@@ -31,6 +31,7 @@ impl EditorProjectionInputs {
         matches!(
             action,
             RepositoryAction::EditorAction { .. }
+                | RepositoryAction::ClipboardPasteRead { .. }
                 | RepositoryAction::DiffViewport { .. }
                 | RepositoryAction::PreviewViewport { .. }
         )

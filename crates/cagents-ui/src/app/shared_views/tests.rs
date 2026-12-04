@@ -1783,23 +1783,33 @@ fn channel_move_rejects_other_projects_and_reports_host_refusal_without_rehoming
         .unwrap()
         .repository = PathBuf::from("/repo/.git");
     drop(app.move_pane_to_channel(pane.id, destination));
-    let ModelEdit::ChangeView { operation, .. } = rx.try_recv().unwrap() else {
+    let ModelEdit::ChangeView {
+        scope, operation, ..
+    } = rx.try_recv().unwrap()
+    else {
         panic!("transfer");
     };
+    let reason = "Timed out waiting for the daemon response";
     drop(app.apply_workspace_model_update(
-        super::super::workspace_model_sync::ModelUpdate::PaneTransferFailed {
+        super::super::workspace_model_sync::ModelUpdate::ViewRefused {
+            scope,
             operation,
-            error: "destination no longer exists".into(),
+            error: reason.into(),
         },
     ));
     assert!(app.shared_views.requested_transfers.is_empty());
-    assert!(
-        app.status
-            .as_ref()
-            .unwrap()
-            .message
-            .contains("destination no longer exists")
+    let notice = app.notices.recent().next().unwrap().notice.clone();
+    app.notices.clear();
+    app.report_notice_under(
+        notice,
+        &crate::daemon_health::State::Unresponsive {
+            since: std::time::SystemTime::UNIX_EPOCH,
+            timeout: std::time::Duration::from_secs(30),
+        },
     );
+    let notice = &app.notices.recent().next().unwrap().notice;
+    assert_eq!(notice.message, "Could not move pane");
+    assert_eq!(notice.details.as_deref(), Some(reason));
     assert!(
         app.durable
             .channels
@@ -4426,14 +4436,15 @@ fn presentation_scoped_chrome_matches_full_and_initializes_missing_caches() {
 
 #[test]
 fn presentation_missing_terminal_ordinal_uses_the_global_counter() {
-    let (mut app, _, _, pane) = channel_move_fixture_with_kind(Some(moving_terminal_kind()));
+    let (mut app, _, _, pane) = channel_move_fixture_with_kind(None);
     let mut history = app.card_state(pane.id).unwrap().clone();
     history.id = CardId::new();
+    history.kind = moving_terminal_kind();
     history.existence = super::super::project_ui::removed_existence("history");
     Arc::make_mut(&mut app.durable).cards.push(history.clone());
     drop(app.sync_chrome());
     let existing = app.chrome_ui.terminal_ordinals[&history.id];
-    app.chrome_ui.terminal_ordinals.remove(&pane.id);
+    app.card_state_mut(pane.id).unwrap().kind = moving_terminal_kind();
     app.shared_views.chrome_cards_visited.set(0);
     drop(app.sync_scoped_chrome(&[pane.id]));
     assert_eq!(

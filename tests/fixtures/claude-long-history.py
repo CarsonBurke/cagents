@@ -48,6 +48,13 @@ parser.add_argument("--working", type=int, default=0, metavar="N",
                     help="run N commands per exchange, each with its hook records")
 parser.add_argument("--final-bytes", type=int, default=0, metavar="N",
                     help="make the last answer N bytes of numbered lines")
+parser.add_argument("--final-code", action="store_true",
+                    help="interleave numbered report lines with fenced code in the last answer")
+parser.add_argument("--bare-fences", action="store_true",
+                    help="interleave bare-fenced code and report tables in the last answer")
+parser.add_argument("--tag", help="give this fixture a distinct session ID in the same project")
+parser.add_argument("--title", default="History paging checkpoints",
+                    help="name the saved conversation")
 args = parser.parse_args()
 home = require_fixture_home("HOME")
 config = require_fixture_home("CLAUDE_CONFIG_DIR", home / ".claude")
@@ -149,7 +156,10 @@ def working(turn, count):
 
 
 project = os.path.realpath(args.project)
-session = str(uuid.uuid5(uuid.NAMESPACE_URL, f"claude-long-history:{project}"))
+identity = f"claude-long-history:{project}"
+if args.tag is not None:
+    identity = json.dumps([identity, args.tag])
+session = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
 directory = config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", project)
 path = require_fixture_home("CLAUDE_CONFIG_DIR", directory / f"{session}.jsonl")
 path.parent.mkdir(parents=True, exist_ok=True)
@@ -202,7 +212,27 @@ with path.open("w") as transcript:
             lines = []
             size = 0
             while size < args.final_bytes:
-                lines.append(f"Final report line {line:06d}: every check passed.\n\n")
+                paragraph = f"Final report line {line:06d}: every check passed.\n\n"
+                if args.bare_fences:
+                    code_lines = "\n".join(
+                        f"# Checkpoint {line:06d}, code comment {row:03d}"
+                        for row in range(144)
+                    )
+                    table_rows = "\n".join(
+                        f"  | {line:06d}.{row:03d} | Validation passed |"
+                        for row in range(96)
+                    )
+                    paragraph += (f"```\n{code_lines}\n```\n\n"
+                                  f"Checkpoint {line:06d} results follow.\n\n"
+                                  f"- Recorded validations\n\n"
+                                  f"  | Checkpoint | Result |\n  |---|---|\n{table_rows}\n\n")
+                elif args.final_code:
+                    code_lines = "\n".join(
+                        f"    let result_{row} = validate_checkpoint({line}, {row})?;"
+                        for row in range(144)
+                    )
+                    paragraph += f"```rust\n{code_lines}\n```\n\n"
+                lines.append(paragraph)
                 size += len(lines[-1])
                 line += 1
             answer += "".join(lines)
@@ -229,5 +259,5 @@ with path.open("w") as transcript:
             parent = uid
     if not args.untitled:
         transcript.write(json.dumps({"type": "custom-title", "sessionId": session,
-                                     "customTitle": "History paging checkpoints"}) + "\n")
+                                     "customTitle": args.title}) + "\n")
 print(session)

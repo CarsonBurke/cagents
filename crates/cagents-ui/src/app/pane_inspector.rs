@@ -973,10 +973,8 @@ impl Cagents {
         let card_indices = &self.card_indices;
         self.pane_inspectors.set_open_by_default(open, |card| {
             card_indices
-                .get(&card)
-                .and_then(|index| durable.cards.get(*index))
-                .filter(|state| state.id == card)
-                .or_else(|| durable.cards.iter().find(|state| state.id == card))
+                .position(&durable.cards, card)
+                .and_then(|index| durable.cards.get(index))
                 .map_or(Availability::Never, |state| {
                     kind_availability(&state.kind, browsers_available)
                 })
@@ -1011,15 +1009,7 @@ impl Cagents {
                     .visibility(card)
                     .is_some_and(crate::workspace::VisibilityClass::is_mounted)
             },
-            |card| {
-                // The index is rebuilt as the projection begins; a stale
-                // entry falls back to a scan, as `card_index` does.
-                card_indices
-                    .get(&card)
-                    .copied()
-                    .filter(|index| durable.cards.get(*index).is_some_and(|c| c.id == card))
-                    .or_else(|| durable.cards.iter().position(|c| c.id == card))
-            },
+            |card| card_indices.position(&durable.cards, card),
         );
     }
 

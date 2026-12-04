@@ -137,6 +137,19 @@ fn an_expired_exclusive_request_refuses_and_lets_ordinary_requests_continue() {
 }
 
 #[test]
+fn an_expired_queued_exclusive_request_cannot_enter_an_empty_gate() {
+    let gate = ControlGate::default();
+    assert_eq!(
+        gate.exclusive_until_while_connected(Instant::now(), || false)
+            .unwrap_err(),
+        WaitFailure::Busy,
+    );
+    assert_eq!(gate.counts().queued, 0);
+    assert!(gate.try_shared().is_some());
+    assert!(gate.try_exclusive().is_some());
+}
+
+#[test]
 fn an_exclusive_request_is_admitted_under_overlapping_reader_traffic() {
     let gate = Arc::new(ControlGate::default());
     let running = Arc::new(AtomicBool::new(true));
@@ -272,6 +285,14 @@ fn an_unqueued_exclusive_request_refuses_at_its_deadline() {
     );
     assert_eq!(gate.counts().unqueued, 0);
     assert!(gate.try_shared().is_some());
+}
+
+#[test]
+fn an_expired_unqueued_exclusive_request_cannot_enter_an_empty_gate() {
+    let gate = ControlGate::default();
+    assert!(gate.exclusive_when_free_until(Instant::now()).is_none());
+    assert_eq!(gate.counts().unqueued, 0);
+    assert!(gate.try_exclusive().is_some());
 }
 
 /// A writer that records how many writers are inside at once. It reports
@@ -454,11 +475,15 @@ fn queued_and_unqueued_writers_competing_are_each_admitted_alone() {
 #[test]
 fn an_abandoned_request_cannot_enter_an_empty_gate() {
     let gate = ControlGate::default();
-    assert_eq!(
-        gate.exclusive_until_while_connected(Instant::now() + Duration::from_secs(30), || true)
-            .unwrap_err(),
-        WaitFailure::Abandoned,
-    );
+    let now = Instant::now();
+    for deadline in [now, now + Duration::from_secs(30)] {
+        assert_eq!(
+            gate.exclusive_until_while_connected(deadline, || true)
+                .unwrap_err(),
+            WaitFailure::Abandoned,
+        );
+    }
+    assert_eq!(gate.counts().queued, 0);
     assert!(gate.try_shared().is_some());
     assert!(gate.try_exclusive().is_some());
 }

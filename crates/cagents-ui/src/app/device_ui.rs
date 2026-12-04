@@ -281,9 +281,80 @@ pub enum Action {
     OpenDeviceWindow(usize),
     DeviceOpened {
         device: String,
-        result: Result<(), OpenFailure>,
+        result: Result<Option<OpenedSwitch>, OpenFailure>,
         replace: bool,
+        source_token: Option<String>,
     },
+    FinishSwitch,
+    KeepBothWindows,
+    SwitchDestinationChecked {
+        slot: String,
+        result: Result<bool, String>,
+        source_token: Option<String>,
+    },
+}
+
+/// The exact window the opener found ready, including for a slotless source.
+#[derive(Debug, Clone)]
+pub struct OpenedSwitch {
+    device: String,
+    slot: String,
+    origin: Option<String>,
+}
+
+impl OpenedSwitch {
+    fn target(device: &str, origin: Option<String>) -> (String, Self) {
+        // A switch from an independently opened device window has no saved
+        // placement. Still give its destination a name so Finish can reach
+        // that exact window without running the launcher again.
+        let name = origin.clone().unwrap_or_else(|| {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            format!("switch-{}", &id[..20])
+        });
+        let slot = if device == "local" {
+            name.clone()
+        } else {
+            crate::device::scoped_window_slot(device, &name)
+        };
+        (
+            name,
+            Self {
+                device: device.to_owned(),
+                slot,
+                origin,
+            },
+        )
+    }
+
+    fn placement(self) -> Option<SwitchPlacement> {
+        self.origin.map(|origin| SwitchPlacement {
+            origin,
+            device: self.device,
+        })
+    }
+}
+
+/// The local slot whose saved device changes if the source commits to closing.
+#[derive(Debug, Clone)]
+pub struct SwitchPlacement {
+    origin: String,
+    device: String,
+}
+
+impl SwitchPlacement {
+    pub(super) async fn record(self) {
+        let result = tokio::task::spawn_blocking(move || {
+            crate::device::placement::record(&self.origin, Some(&self.device))
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not record which device this window shows")
+            }
+            Err(error) => tracing::warn!(%error, "window placement writer failed"),
+        }
+    }
 }
 
 /// Where the installer links the CLI on a device, read by the device's own
@@ -341,13 +412,16 @@ pub(super) struct State {
     worktree_branch: String,
     worktree_source: Option<WorktreeSource>,
     commit_message: String,
+    commit_message_edited: bool,
     busy: bool,
     /// The device this window is switching to, until the switch settles.
     switching: Option<String>,
+    ready_switch: Option<OpenedSwitch>,
     /// How loaded this window's device is, for the status bar.
     pub load: super::device_load_ui::DeviceLoad,
     generation: u64,
     pending: Option<Operation>,
+    directory_read: Option<DirectoryRead>,
     image: Option<ImageRequest>,
     /// A Changes row's diff, shown in place of the dialog's tools.
     diff: Option<diff::Diff>,
@@ -361,6 +435,8 @@ pub(super) struct State {
     /// A chosen project's key and folder, entered once its checkouts load.
     entering: Option<ProjectEntry>,
     held_project_discovery: Option<HeldProjectDiscovery>,
+    /// Repositories whose initial device read has been scheduled.
+    pub(super) repositories_read: HashSet<PathBuf>,
     /// Projects whose last read lost the connection to the device. Unlike a
     /// checkout that cannot be read, these are read again by `probe`, so
     /// they come back by themselves within seconds of the connection.
@@ -504,10 +580,17 @@ impl LostProbe {
         self.at
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectEntryKind {
+    Choose,
+    Browse,
+    CreatedWorktree,
+}
+
 struct ProjectEntry {
     repository: PathBuf,
     path: PathBuf,
-    exact_checkout: bool,
+    kind: ProjectEntryKind,
     held_registry: Option<uuid::Uuid>,
 }
 
@@ -515,6 +598,13 @@ struct HeldProjectDiscovery {
     registry: uuid::Uuid,
     generation: u64,
     reply: Reply,
+}
+
+#[derive(Default)]
+struct DirectoryRead {
+    path_edited: bool,
+    pathspec_edited: bool,
+    queued_browse: Option<String>,
 }
 
 struct WorktreeSource {
@@ -568,11 +658,14 @@ impl Default for State {
             worktree_branch: String::new(),
             worktree_source: None,
             commit_message: String::new(),
+            commit_message_edited: false,
             busy: false,
             switching: None,
+            ready_switch: None,
             load: Default::default(),
             generation: 0,
             pending: None,
+            directory_read: None,
             image: None,
             diff: None,
             linked_file: None,
@@ -588,6 +681,7 @@ impl Default for State {
             choosing: false,
             entering: None,
             held_project_discovery: None,
+            repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
         }
@@ -607,28 +701,100 @@ pub(super) const LOST_READ_RETRY_BUDGET: Duration = Duration::from_secs(8);
 async fn read_device_project(
     repository: PathBuf,
     kind: ProjectKind,
+    checkout_hint: Option<PathBuf>,
+    saved_checkouts: Vec<PathBuf>,
     budget: Duration,
     cancellation: &CancellationToken,
 ) -> Result<crate::device_service::Navigation, ReadFailure> {
     read_with_retry(cancellation, LOST_READ_FIRST_RETRY, budget, || {
-        let operation = Operation::ProjectNavigation {
-            repository: repository.clone(),
-            kind,
-        };
-        async move {
-            tokio::task::spawn_blocking(move || crate::device_service::request_read(operation))
+        read_device_checkouts(
+            &repository,
+            checkout_hint.as_deref(),
+            &saved_checkouts,
+            |directory| async move {
+                let operation = Operation::ProjectNavigation {
+                    repository: directory,
+                    kind,
+                };
+                match tokio::task::spawn_blocking(move || {
+                    crate::device_service::request_read(operation)
+                })
                 .await
-                .map_err(|error| ReadFailure::Failed(error.to_string()))
-                .and_then(|result| result)
-                .and_then(|reply| match reply {
+                .map_err(|error| ReadFailure::Failed(error.to_string()))??
+                {
                     Reply::ProjectNavigation(navigation) => Ok(navigation),
                     _ => Err(ReadFailure::Failed(
                         "Unexpected project navigation reply".into(),
                     )),
-                })
-        }
+                }
+            },
+        )
     })
     .await
+}
+
+async fn read_device_checkouts<
+    F: std::future::Future<Output = Result<crate::device_service::Navigation, ReadFailure>>,
+>(
+    repository: &Path,
+    checkout_hint: Option<&Path>,
+    saved_checkouts: &[PathBuf],
+    read: impl Fn(PathBuf) -> F,
+) -> Result<crate::device_service::Navigation, ReadFailure> {
+    let navigation = if let Some(hint) = checkout_hint {
+        match read(hint.to_owned()).await {
+            Ok(navigation) if navigation.repository == repository => navigation,
+            Err(failure @ ReadFailure::Disconnected { .. }) => return Err(failure),
+            // Older daemons echo the invocation directory as the key. A
+            // cached hint may also have moved, or now name a different repo.
+            _ => read(repository.to_owned()).await?,
+        }
+    } else {
+        read(repository.to_owned()).await?
+    };
+    let mut rows = navigation.worktrees.iter();
+    let primary_confirmed = rows.next().is_some_and(|primary| {
+        primary.bare
+            || (primary.path != repository
+                && checkout_hint.is_some_and(|hint| {
+                    hint.starts_with(&primary.path)
+                        && !rows.any(|linked| {
+                            linked.path.starts_with(&primary.path) && hint.starts_with(&linked.path)
+                        })
+                }))
+    });
+    if navigation.repository == repository && !saved_checkouts.is_empty() && !primary_confirmed {
+        // Saved rows have no Git order. A single checkout absent from the
+        // device's listing can be the primary that Git listed as metadata.
+        // Let the daemon verify it before replacing the keyed listing.
+        let listed: HashSet<_> = navigation
+            .worktrees
+            .iter()
+            .map(|row| row.path.as_path())
+            .collect();
+        let mut candidates = saved_checkouts
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| *path != repository && !listed.contains(path));
+        if let (Some(candidate), None) = (candidates.next(), candidates.next())
+            && Some(candidate) != checkout_hint
+        {
+            match read(candidate.to_owned()).await {
+                Ok(verified)
+                    if verified.repository == repository
+                        && verified
+                            .worktrees
+                            .first()
+                            .is_some_and(|row| !row.bare && row.path == candidate) =>
+                {
+                    return Ok(verified);
+                }
+                Err(failure @ ReadFailure::Disconnected { .. }) => return Err(failure),
+                _ => {}
+            }
+        }
+    }
+    Ok(navigation)
 }
 
 async fn read_with_retry<T, F: std::future::Future<Output = Result<T, ReadFailure>>>(
@@ -733,7 +899,7 @@ impl Cagents {
         kind: Option<ProjectKind>,
         retry_budget: Duration,
     ) -> Task<Message> {
-        self.workspace_model_opens.insert(repository.clone());
+        self.device_ui.repositories_read.insert(repository.clone());
         self.refresh_ui.schedule_remote_started(project_id);
         self.device_ui.probe.reading(project_id, Instant::now());
         let cancellation = CancellationToken::new();
@@ -745,15 +911,45 @@ impl Cagents {
         {
             previous.cancel();
         }
+        let project = self.sidebar_model.project(project_id);
         let kind = kind
-            .or_else(|| {
-                self.sidebar_model
-                    .project(project_id)
-                    .map(|project| project.kind)
+            .or_else(|| project.map(|project| project.kind))
+            .unwrap_or_default();
+        let checkout_hint = self
+            .device_ui
+            .entering
+            .as_ref()
+            .filter(|entry| {
+                entry.repository == repository && entry.kind != ProjectEntryKind::CreatedWorktree
+            })
+            .map(|entry| &entry.path)
+            .or_else(|| project.and_then(|project| project.device_primary.as_ref()))
+            .filter(|path| kind == ProjectKind::Git && **path != repository)
+            .cloned();
+        let saved_checkouts = project
+            .filter(|_| kind == ProjectKind::Git)
+            .map(|project| {
+                if let Some(path) = &project.device_primary {
+                    vec![path.clone()]
+                } else {
+                    project
+                        .worktrees
+                        .iter()
+                        .map(|row| row.path.clone())
+                        .collect()
+                }
             })
             .unwrap_or_default();
         cosmic::task::future(async move {
-            let result = read_device_project(repository, kind, retry_budget, &cancellation).await;
+            let result = read_device_project(
+                repository,
+                kind,
+                checkout_hint,
+                saved_checkouts,
+                retry_budget,
+                &cancellation,
+            )
+            .await;
             Message::DeviceProjectLoaded {
                 project_id,
                 generation,
@@ -793,15 +989,16 @@ impl Cagents {
             }
             return Task::none();
         }
-        let navigation = match result {
-            Ok(navigation) if navigation.repository == project.repository => navigation,
-            Ok(_) => {
-                self.device_ui.probe.forget(project_id);
-                self.status = Some(TransientNotice::warning(
-                    "The device returned a different project identity",
-                ));
-                return Task::none();
+        let navigation = match result.and_then(|navigation| {
+            if navigation.repository == project.repository {
+                Ok(navigation)
+            } else {
+                Err(ReadFailure::Failed(
+                    "The device returned a different project identity".into(),
+                ))
             }
+        }) {
+            Ok(navigation) => navigation,
             Err(failure) => {
                 if self
                     .device_ui
@@ -858,9 +1055,16 @@ impl Cagents {
                 return Task::none();
             }
         };
+        project.device_primary = navigation.worktrees.first().map(|row| row.path.clone());
         let records = navigation
             .worktrees
             .into_iter()
+            // A non-bare main row still naming the common directory means
+            // Git had no checkout location to report. Keep its place in
+            // device_primary so a linked row cannot take over as main.
+            .filter(|row| {
+                project.kind == ProjectKind::Folder || row.bare || row.path != project.repository
+            })
             .map(|record| WorktreeRecord {
                 id: crate::repository::stable_worktree_id(&record.path),
                 path: record.path,
@@ -934,21 +1138,31 @@ impl Cagents {
         let Some(project) = self.sidebar_model.projects.iter().find(|project| {
             project.repository == entry.repository
                 && !project.reloading
-                && (entry.exact_checkout || !project.worktrees.is_empty())
+                && (entry.kind == ProjectEntryKind::CreatedWorktree
+                    || project.device_primary.is_some())
         }) else {
             return Task::none();
         };
-        let exact_available = !entry.exact_checkout
-            || project
-                .worktrees
-                .iter()
-                .any(|worktree| worktree.path == entry.path);
+        let checkout_available = project.worktrees.iter().any(|worktree| {
+            if entry.kind == ProjectEntryKind::CreatedWorktree {
+                worktree.path == entry.path
+            } else {
+                entry.path.starts_with(&worktree.path)
+            }
+        });
         let Some(entry) = self.device_ui.entering.take() else {
             return Task::none();
         };
-        if !exact_available {
+        if entry.kind == ProjectEntryKind::Browse {
+            return Task::none();
+        }
+        if !checkout_available {
             self.status = Some(TransientNotice::warning(
-                "The device created the worktree but it is no longer in the checkout list.",
+                if entry.kind == ProjectEntryKind::CreatedWorktree {
+                    "The device created the worktree but it is no longer in the checkout list."
+                } else {
+                    "The device could not find a checkout for the selected folder."
+                },
             ));
             return Task::none();
         }
@@ -1101,6 +1315,95 @@ impl Cagents {
         }
     }
 
+    fn device_switch_blocker(&self) -> Option<&'static str> {
+        self.window_close_transient_blocker().or_else(|| {
+            self.cards
+                .values()
+                .any(|runtime| {
+                    matches!(runtime, CardRuntime::Repository(editor) if editor.blocks_navigation())
+                })
+                .then_some("Finish saving or resolve your editor changes.")
+        })
+    }
+
+    fn switch_activation_token(window: Option<window::Id>) -> iced::Task<Option<String>> {
+        #[cfg(target_os = "linux")]
+        if cosmic::app::cosmic::windowing_system()
+            == Some(cosmic::app::cosmic::WindowingSystem::Wayland)
+            && window.is_some()
+        {
+            use iced::runtime::{Action as RuntimeAction, platform_specific};
+            use platform_specific::wayland::{Action as WaylandAction, activation};
+
+            return iced::runtime::task::oneshot(move |channel| {
+                RuntimeAction::PlatformSpecific(platform_specific::Action::Wayland(
+                    WaylandAction::Activation(activation::Action::RequestToken {
+                        app_id: Some(crate::instance::APPLICATION_ID.to_owned()),
+                        window,
+                        channel,
+                    }),
+                ))
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = window;
+        iced::Task::done(None)
+    }
+
+    fn return_to_switch_source(&self, token: Option<String>) -> Task<Message> {
+        let Some(window) = self.core.main_window_id() else {
+            return Task::none();
+        };
+        Task::batch([
+            self.activate_main_window(token),
+            iced::window::request_user_attention(
+                window,
+                Some(window::UserAttention::Informational),
+            ),
+        ])
+    }
+
+    fn finish_device_switch(&mut self) -> Task<Message> {
+        let Some(opened) = &self.device_ui.ready_switch else {
+            return Task::none();
+        };
+        if let Some(reason) = self.device_switch_blocker() {
+            self.status = Some(
+                TransientNotice::warning("This window can't switch devices yet")
+                    .with_details(reason),
+            );
+            self.report_status_notice();
+            return self.open_chrome_popup(chrome_ui::Popup::Notices);
+        }
+        let slot = opened.slot.clone();
+        let window = self.core.main_window_id();
+        self.device_ui.busy = true;
+        Self::switch_activation_token(window).then(move |source_token| {
+            let slot = slot.clone();
+            // The destination consumes its own token. Keep the source token
+            // for a veto caused by work that changes during the local check.
+            Self::switch_activation_token(window).then(move |token| {
+                let slot = slot.clone();
+                let source_token = source_token.clone();
+                cosmic::task::future(async move {
+                    // This local acknowledgement comes from the existing window.
+                    let destination = slot.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        crate::instance::activate_window_with_token(&destination, token.as_deref())
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()));
+                    Message::Device(Action::SwitchDestinationChecked {
+                        slot,
+                        result,
+                        source_token,
+                    })
+                })
+            })
+        })
+    }
+
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
         if matches!(action, Action::OpenProject) && self.refuse_workspace_write() {
             return Task::none();
@@ -1121,17 +1424,35 @@ impl Cagents {
         }
         self.chrome_ui.close_popup(chrome_ui::Popup::Device);
         if self.device_ui.busy
+            && matches!(
+                action,
+                Action::Device(_) | Action::OpenDeviceWindow(_) | Action::FinishSwitch
+            )
+        {
+            let reason = "Wait for the current device operation to finish, then try again.";
+            if self.device_ui.open {
+                self.device_ui.notice = Some(reason.into());
+            }
+            self.status = Some(TransientNotice::warning(reason));
+            return Task::none();
+        }
+        if self.device_ui.busy
             && !matches!(
                 &action,
                 Action::Loaded { .. }
                     | Action::ImageLoaded { .. }
                     | Action::Diff(_)
-                    | Action::Device(_)
-                    | Action::OpenDeviceWindow(_)
+                    | Action::Path(_)
+                    | Action::Pathspec(_)
+                    | Action::CommitMessage(_)
+                    | Action::WorktreeName(_)
+                    | Action::WorktreeBranch(_)
                     | Action::DeviceOpened { .. }
+                    | Action::SwitchDestinationChecked { .. }
                     | Action::ConfigSaved(_)
             )
             && !(matches!(&action, Action::Close) && self.device_ui.can_close())
+            && !(matches!(&action, Action::Browse) && self.device_ui.can_browse())
         {
             return Task::none();
         }
@@ -1170,6 +1491,53 @@ impl Cagents {
         }
         let operation = match action {
             Action::Menu(_) => unreachable!("device menu handled above"),
+            Action::FinishSwitch => return self.finish_device_switch(),
+            Action::KeepBothWindows => {
+                self.device_ui.ready_switch = None;
+                return Task::none();
+            }
+            Action::SwitchDestinationChecked {
+                slot,
+                result,
+                source_token,
+            } => {
+                let Some(opened) = self
+                    .device_ui
+                    .ready_switch
+                    .take_if(|opened| opened.slot == slot)
+                else {
+                    return Task::none();
+                };
+                self.device_ui.busy = false;
+                match result {
+                    Ok(true) => {
+                        if let Some(reason) = self.device_switch_blocker() {
+                            self.device_ui.ready_switch = Some(opened);
+                            self.status = Some(
+                                TransientNotice::warning("This window is still open")
+                                    .with_details(reason),
+                            );
+                            return self.return_to_switch_source(source_token);
+                        }
+                        return self.commit_application_exit(opened.placement());
+                    }
+                    Ok(false) => {
+                        self.status = Some(TransientNotice::warning(format!(
+                            "The window on {} closed. Choose the device to start a new switch.",
+                            device_label(&opened.device),
+                        )));
+                    }
+                    Err(error) => {
+                        self.device_ui.ready_switch = Some(opened);
+                        self.status = Some(
+                            TransientNotice::warning("Could not reach the open device window")
+                                .with_details(error),
+                        );
+                    }
+                }
+                self.report_status_notice();
+                return self.open_chrome_popup(chrome_ui::Popup::Notices);
+            }
             Action::Diff(action) => return self.update_device_diff(action),
             Action::Configure => {
                 self.device_ui.open = true;
@@ -1247,24 +1615,29 @@ impl Cagents {
                 device,
                 result,
                 replace,
+                source_token,
             } => {
                 self.device_ui.busy = false;
-                // A completed switch keeps saying so while this window
-                // closes for the device's own.
-                if !(replace && result.is_ok()) {
-                    self.device_ui.switching = None;
+                self.device_ui.switching = None;
+                if result.is_ok() {
+                    self.device_window_opened(&device);
                 }
                 match result {
-                    Ok(()) if replace => {
-                        let exit = self.exit_after_language_servers();
-                        // A window that may not close yet stays on this
-                        // device, and says so.
-                        if self.exit.is_none() {
-                            self.device_ui.switching = None;
+                    Ok(Some(opened)) => {
+                        if let Some(reason) = self.device_switch_blocker() {
+                            self.device_ui.ready_switch = Some(opened);
+                            self.status = Some(
+                                TransientNotice::warning(format!(
+                                    "Opened {} in a separate window",
+                                    device_label(&device)
+                                ))
+                                .with_details(reason),
+                            );
+                            return self.return_to_switch_source(source_token);
                         }
-                        return exit;
+                        return self.commit_application_exit(opened.placement());
                     }
-                    Ok(()) => {}
+                    Ok(None) => {}
                     Err(OpenFailure::Needs { need, blocked }) => {
                         return self.update_device_update(device_update_ui::Action::Offer {
                             device,
@@ -1292,8 +1665,20 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                if replace && (self.device_ui.dirty() || self.cards.values().any(|runtime| matches!(runtime, CardRuntime::Repository(editor) if editor.is_dirty() || editor.is_saving()))) {
-                    self.status = Some(TransientNotice::warning("Save or discard your editor changes before switching devices."));
+                if replace && let Some(opened) = &self.device_ui.ready_switch {
+                    if opened.device == name {
+                        return self.finish_device_switch();
+                    }
+                    self.status = Some(TransientNotice::warning(
+                        "Finish switching or keep both windows before choosing another device.",
+                    ));
+                    return Task::none();
+                }
+                if replace && let Some(reason) = self.device_switch_blocker() {
+                    self.status = Some(
+                        TransientNotice::warning("This window can't switch devices yet")
+                            .with_details(reason),
+                    );
                     return Task::none();
                 }
                 let source = (name
@@ -1301,19 +1686,22 @@ impl Cagents {
                         .map(|device| device.name.as_str())
                         .unwrap_or("local"))
                 .then(|| crate::instance::window_slot().to_owned());
-                if replace && let Some(message) = self.device_switch_chat_blocker() {
-                    self.status = Some(TransientNotice::warning(message));
-                    return Task::none();
-                }
                 self.persist();
                 self.device_ui.busy = true;
                 if replace {
                     self.device_ui.switching = Some(name.clone());
                 }
-                let device = name.clone();
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
+                let token = if replace {
+                    Self::switch_activation_token(self.core.main_window_id())
+                } else {
+                    iced::Task::done(None)
+                };
+                return token.then(move |source_token| {
+                    let device = name.clone();
+                    let name = name.clone();
+                    let source = source.clone();
+                    cosmic::task::future(async move {
+                        let result = tokio::task::spawn_blocking(move || {
                             let target = if replace {
                                 Target::Switch(window_origin())
                             } else {
@@ -1322,16 +1710,15 @@ impl Cagents {
                             open_device_window(&name, target)
                         })
                         .await
-                        .unwrap_or_else(|error| Err(OpenFailure::Other(error.to_string())))
-                    },
-                    move |result| {
-                        cosmic::Action::App(Message::Device(Action::DeviceOpened {
-                            device: device.clone(),
+                        .unwrap_or_else(|error| Err(OpenFailure::Other(error.to_string())));
+                        Message::Device(Action::DeviceOpened {
+                            device,
                             result,
                             replace,
-                        }))
-                    },
-                );
+                            source_token,
+                        })
+                    })
+                });
             }
             Action::OpenFile { path, fragment } => {
                 let Some((directory, file)) = path.parent().zip(path.file_name()) else {
@@ -1371,6 +1758,7 @@ impl Cagents {
             Action::ChooseProject => {
                 self.device_ui.panel = Panel::Files;
                 self.device_ui.file = None;
+                self.device_ui.entries.clear();
                 // Start at home, not inside whatever was browsed or opened last.
                 self.device_ui.path.clear();
                 self.device_ui.entering = None;
@@ -1439,6 +1827,7 @@ impl Cagents {
                     // A late answer to an abandoned read changes nothing.
                     self.device_ui.generation = self.device_ui.generation.wrapping_add(1);
                     self.device_ui.pending = None;
+                    self.device_ui.directory_read = None;
                     self.device_ui.busy = false;
                     self.device_ui.held_project_discovery = None;
                     // Nor does the file a link was opening.
@@ -1456,6 +1845,9 @@ impl Cagents {
             }
             Action::Path(path) => {
                 self.device_ui.path = path;
+                if let Some(read) = &mut self.device_ui.directory_read {
+                    read.path_edited = true;
+                }
                 return Task::none();
             }
             Action::WorktreeName(value) => {
@@ -1477,10 +1869,14 @@ impl Cagents {
             Action::Pathspec(value) => {
                 self.device_ui.pathspec_auto = false;
                 self.device_ui.pathspec = value;
+                if let Some(read) = &mut self.device_ui.directory_read {
+                    read.pathspec_edited = true;
+                }
                 return Task::none();
             }
             Action::CommitMessage(value) => {
                 self.device_ui.commit_message = value;
+                self.device_ui.commit_message_edited = true;
                 return Task::none();
             }
             Action::Edit(action) => {
@@ -1489,9 +1885,21 @@ impl Cagents {
                 }
                 return Task::none();
             }
-            Action::Browse => Some(Operation::List {
-                path: self.device_ui.path.clone().into(),
-            }),
+            Action::Browse => {
+                let path = self.device_ui.path.clone();
+                if self.device_ui.choosing && path.is_empty() {
+                    return Task::none();
+                }
+                if let Some(read) = &mut self.device_ui.directory_read {
+                    // Remember the submitted folder and leave the field editable while it waits.
+                    let already_loading = matches!(&self.device_ui.pending,
+                        Some(Operation::List { path: loading }) if loading.as_os_str() == path.as_str());
+                    read.path_edited = false;
+                    read.queued_browse = (!already_loading).then_some(path);
+                    return Task::none();
+                }
+                Some(Operation::List { path: path.into() })
+            }
             Action::Visit(path) => Some(Operation::List { path }),
             Action::Read(path) => {
                 if crate::chat::is_image_path(&path) {
@@ -1596,6 +2004,20 @@ impl Cagents {
                 };
                 self.device_ui.busy = false;
                 let pending = self.device_ui.pending.take();
+                let mut read = self.device_ui.directory_read.take().unwrap_or_default();
+                let queued_browse = read.queued_browse.take();
+                if !matches!(result, Ok(Reply::Project { .. }))
+                    && let Some(path) = queued_browse
+                {
+                    // A file link belongs to the directory read this browse supersedes.
+                    self.device_ui.linked_file = None;
+                    self.device_ui.linked_fragment = None;
+                    let task = self.start_device_list(path.into(), read);
+                    if let (Some(Operation::Discover { .. }), Err(error)) = (pending, result) {
+                        self.device_ui.notice = Some(error);
+                    }
+                    return task;
+                }
                 match result {
                     Err(error) => {
                         self.device_ui.linked_file = None;
@@ -1617,8 +2039,10 @@ impl Cagents {
                         }
                     }
                     Ok(Reply::Directory { path, entries }) => {
-                        self.device_ui.path = path.display().to_string();
-                        if self.device_ui.directory != path {
+                        if !read.path_edited {
+                            self.device_ui.path = path.display().to_string();
+                        }
+                        if self.device_ui.directory != path && !read.pathspec_edited {
                             self.device_ui.pathspec.clear();
                             self.device_ui.pathspec_auto = true;
                         }
@@ -1682,7 +2106,7 @@ impl Cagents {
                             self.device_ui.entering = Some(ProjectEntry {
                                 repository: source.repository.clone(),
                                 path,
-                                exact_checkout: true,
+                                kind: ProjectEntryKind::CreatedWorktree,
                                 held_registry: self
                                     .workspace_write_held()
                                     .then_some(self.workspace_model.identity),
@@ -1695,6 +2119,16 @@ impl Cagents {
                         }
                     }
                     Ok(Reply::Text(text)) => {
+                        if matches!(
+                            pending,
+                            Some(Operation::Git {
+                                operation: GitOperation::Commit { .. },
+                                ..
+                            })
+                        ) && !self.device_ui.commit_message_edited
+                        {
+                            self.device_ui.commit_message.clear();
+                        }
                         if matches!(
                             pending,
                             Some(Operation::Git {
@@ -1721,12 +2155,14 @@ impl Cagents {
                     Ok(Reply::Project { path, key, kind }) => {
                         let chose = std::mem::take(&mut self.device_ui.choosing);
                         let name = project_name(&key, &path, kind);
-                        self.device_ui.path = path.display().to_string();
-                        self.device_ui.notice =
-                            Some(format!("Project opened on device: {}", path.display()));
+                        if !read.path_edited && queued_browse.is_none() {
+                            self.device_ui.path = path.display().to_string();
+                        }
                         self.device_ui.directory = path.clone();
-                        self.device_ui.pathspec.clear();
-                        self.device_ui.pathspec_auto = true;
+                        if !read.pathspec_edited {
+                            self.device_ui.pathspec.clear();
+                            self.device_ui.pathspec_auto = true;
+                        }
                         if !chose {
                             // A chosen project's checkout becomes active as it is entered.
                             self.active_workspace = Some(path.clone());
@@ -1742,20 +2178,43 @@ impl Cagents {
                             kind,
                         };
                         self.publish_model_edit(edit);
+                        let reload = self
+                            .sidebar_model
+                            .projects
+                            .iter_mut()
+                            .find(|project| {
+                                project.repository == key
+                                    && kind == ProjectKind::Git
+                                    && (project.device_primary.is_none()
+                                        || !project.worktrees.iter().any(|row| row.path == path))
+                            })
+                            .map(|project| {
+                                project.reloading = true;
+                                project.id
+                            });
+                        self.device_ui.entering = Some(ProjectEntry {
+                            repository: key.clone(),
+                            path,
+                            kind: if chose {
+                                ProjectEntryKind::Choose
+                            } else {
+                                ProjectEntryKind::Browse
+                            },
+                            held_registry: None,
+                        });
+                        let loaded = if let Some(project) = reload {
+                            self.repository_load_task(key, Some(project), false)
+                        } else {
+                            self.enter_chosen_device_project()
+                        };
                         if chose {
-                            // Done, as a local folder chooser is: the dialog
-                            // closes and the window enters the project.
                             self.device_ui.open = false;
                             self.device_ui.notice = None;
-                            self.device_ui.entering = Some(ProjectEntry {
-                                repository: key,
-                                path,
-                                exact_checkout: false,
-                                held_registry: None,
-                            });
-                            return self.enter_chosen_device_project();
+                            return loaded;
                         }
-                        return self.update_device(Action::Browse);
+                        let browse_path = queued_browse
+                            .map_or_else(|| self.device_ui.directory.clone(), PathBuf::from);
+                        return Task::batch([loaded, self.start_device_list(browse_path, read)]);
                     }
                     Ok(_) => self.device_ui.notice = Some("Unexpected device response".into()),
                 }
@@ -1790,7 +2249,26 @@ impl Cagents {
         if self.device_ui.busy {
             return Task::none();
         }
+        match operation {
+            Operation::List { path } => self.start_device_list(path, DirectoryRead::default()),
+            Operation::Discover { .. } if !self.device_ui.choosing => {
+                self.device_ui.directory_read = Some(DirectoryRead::default());
+                self.start_device_operation(operation)
+            }
+            operation => self.start_device_operation(operation),
+        }
+    }
+
+    fn start_device_list(&mut self, path: PathBuf, read: DirectoryRead) -> Task<Message> {
+        self.device_ui.directory_read = Some(read);
+        self.start_device_operation(Operation::List { path })
+    }
+
+    fn start_device_operation(&mut self, operation: Operation) -> Task<Message> {
         if let Operation::Git { operation, .. } = &operation {
+            if matches!(operation, GitOperation::Commit { .. }) {
+                self.device_ui.commit_message_edited = false;
+            }
             self.device_ui.panel = match operation {
                 GitOperation::Worktrees
                 | GitOperation::CreateWorktree { .. }
@@ -1915,6 +2393,46 @@ impl Cagents {
         self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Device)
     }
 
+    pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
+        let Some(opened) = &self.device_ui.ready_switch else {
+            return iced::widget::Space::new().height(Length::Shrink).into();
+        };
+        let enabled = !self.device_ui.busy && !self.modal_is_open();
+        let description = widget::column::with_children(vec![
+            design::heading(format!(
+                "{} is open in another window",
+                device_label(&opened.device)
+            ))
+            .into(),
+            design::body(
+                "Save or resolve your work here, then finish switching to close this window.",
+            )
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
+        ])
+        .spacing(space::XXS)
+        .width(Length::Fill);
+        let controls = widget::row::with_children(vec![
+            crate::ui_controls::button::secondary("Keep both windows")
+                .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
+                .into(),
+            crate::ui_controls::button::primary("Finish switching")
+                .on_press_maybe(enabled.then_some(Message::Device(Action::FinishSwitch)))
+                .into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center);
+        widget::container(
+            widget::row::with_children(vec![description.into(), controls.into()])
+                .spacing(space::M)
+                .align_y(Alignment::Center),
+        )
+        .padding(space::M)
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::Dialog(false))
+        .into()
+    }
+
     /// The device chooser: every saved device as a row that switches this
     /// window to it, with the open one checked, and the device actions
     /// beneath the list.
@@ -1980,6 +2498,18 @@ impl Cagents {
             widget::container(design::heading("Devices"))
                 .padding(Padding::from([space::XXS, design::list::INSET]))
                 .into(),
+        ];
+        if !enabled {
+            rows.push(
+                widget::container(
+                    design::caption("Wait for the current device operation to finish.")
+                        .wrapping(iced::widget::text::Wrapping::Word),
+                )
+                .padding(Padding::from([0.0, design::list::INSET]))
+                .into(),
+            );
+        }
+        rows.extend([
             widget::container(crate::interaction::overflow_fade_y(
                 widget::scrollable(
                     widget::column::with_children(choices)
@@ -2000,7 +2530,7 @@ impl Cagents {
                 .dense()
                 .on_press_maybe(enabled.then_some(Message::Device(Action::Configure)))
                 .into(),
-        ];
+        ]);
         if crate::device::is_remote() {
             rows.push(
                 crate::ui_controls::list_row(Some(Icon::Folder), "Browse device files…")
@@ -2150,10 +2680,16 @@ impl Cagents {
                 ),
                 crate::ui_controls::field::text("Directory", &state.path)
                     .on_input(|value| Message::Device(Action::Path(value)))
-                    .on_submit(|_| Message::Device(Action::Browse))
+                    .on_submit_maybe(
+                        state
+                            .can_browse()
+                            .then_some(|_| Message::Device(Action::Browse)),
+                    )
                     .width(Length::Fill)
                     .into(),
-                icon(Icon::Refresh, "Browse directory", Action::Browse, true),
+                crate::ui_controls::icon_button(Icon::Refresh, "Browse directory")
+                    .on_press_maybe(state.can_browse().then_some(action(Action::Browse)))
+                    .into(),
                 icon(
                     Icon::OpenFolder,
                     self.workspace_write_hold_reason()
@@ -2188,7 +2724,9 @@ impl Cagents {
         if let Some(notice) = &state.notice {
             rows.push(design::caption(notice).into());
         }
-        if state.busy {
+        if let Some(path) = state.queued_browse() {
+            rows.push(design::caption(format!("Waiting to go to {path}…")).into());
+        } else if state.busy {
             rows.push(design::caption("Connecting…").into());
         }
         rows.push(design::horizontal_rule());
@@ -2528,6 +3066,7 @@ impl Cagents {
             .map(|device| device.name.as_str())
             .unwrap_or("this device");
         let enabled = !state.busy;
+        let browse = state.can_browse();
         let visit = |path: PathBuf| enabled.then_some(Message::Device(Action::Visit(path)));
         let mut rows: Vec<Element<'_, Message>> = vec![
             widget::row::with_children(vec![
@@ -2557,11 +3096,14 @@ impl Cagents {
                 crate::ui_controls::field::text("Folder", &state.path)
                     .id(widget::Id::new(CHOOSER_FOLDER_ID))
                     .on_input(|value| Message::Device(Action::Path(value)))
-                    .on_submit(|_| Message::Device(Action::Browse))
+                    .on_submit_maybe(browse.then_some(|_| Message::Device(Action::Browse)))
                     .width(Length::Fill)
                     .into(),
                 crate::ui_controls::icon_button(Icon::Refresh, "Go to folder")
-                    .on_press_maybe(enabled.then_some(Message::Device(Action::Browse)))
+                    .on_press_maybe(
+                        (browse && !state.path.is_empty())
+                            .then_some(Message::Device(Action::Browse)),
+                    )
                     .into(),
             ])
             .align_y(Alignment::Center)
@@ -2610,7 +3152,9 @@ impl Cagents {
         if let Some(notice) = &state.notice {
             rows.push(design::caption(notice).into());
         }
-        if state.busy {
+        if let Some(path) = state.queued_browse() {
+            rows.push(design::caption(format!("Waiting to go to {path}…")).into());
+        } else if state.busy {
             rows.push(design::caption("Loading…").into());
         }
         // Only folders can be projects; files would only be noise here.
@@ -2737,6 +3281,14 @@ impl State {
     pub(super) fn busy(&self) -> bool {
         self.busy
     }
+
+    fn can_browse(&self) -> bool {
+        !self.busy || self.directory_read.is_some()
+    }
+
+    fn queued_browse(&self) -> Option<&str> {
+        self.directory_read.as_ref()?.queued_browse.as_deref()
+    }
     /// A read can be abandoned; a write or Git change must be seen through.
     pub(super) fn can_close(&self) -> bool {
         !self.busy
@@ -2748,10 +3300,6 @@ impl State {
     }
 }
 
-/// Opens a window on `name` through the CLI. The new window leaves a startup
-/// failure to this one, which says what went wrong: when the reason is one the
-/// person can fix from here, another cagents version on the device or none,
-/// the offer to fix it, and otherwise what the new window reported.
 /// Which window a device window opens as.
 enum Target {
     /// Another window, copying navigation from `source` on the same device.
@@ -2774,33 +3322,32 @@ fn window_origin() -> Option<String> {
         .flatten()
 }
 
-fn open_device_window(name: &str, target: Target) -> Result<(), OpenFailure> {
+/// Opens the destination through the CLI. The source decides whether it can
+/// close and commit the replacement's placement once the destination is ready.
+fn open_device_window(name: &str, target: Target) -> Result<Option<OpenedSwitch>, OpenFailure> {
     let mut open = vec![
         "--device",
         name,
         "ui",
         crate::instance::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT,
     ];
-    match &target {
-        Target::Switch(Some(origin)) => open.extend(["--window", origin]),
-        Target::Switch(None) => open.push("--new-window"),
+    let (result, opened_switch) = match target {
+        Target::Switch(origin) => {
+            let (window, opened) = OpenedSwitch::target(name, origin);
+            open.extend(["--window", &window]);
+            (cli_json(&open), Some(opened))
+        }
         Target::NewWindow { source } => {
             open.push("--new-window");
-            if let Some(source) = source {
+            if let Some(source) = source.as_deref() {
                 open.extend(["--source", source]);
             }
+            (cli_json(&open), None)
         }
-    }
-    let (opened, output) =
-        cli_json(&open).map_err(|error| OpenFailure::Other(error.to_string()))?;
+    };
+    let (opened, output) = result.map_err(|error| OpenFailure::Other(error.to_string()))?;
     if opened {
-        if let Target::Switch(Some(origin)) = &target
-            && let Err(error) = crate::device::placement::record(origin, Some(name))
-        {
-            // The switch happened; only where the window reopens is lost.
-            tracing::warn!(%error, "could not record which device this window shows");
-        }
-        return Ok(());
+        return Ok(opened_switch);
     }
     Err(diagnose(
         name,
@@ -2914,6 +3461,166 @@ fn sentence(reason: &str) -> String {
 mod tests {
     use super::*;
     use crate::agent::Provider;
+
+    #[test]
+    fn an_unsaved_automation_blocks_switching_but_can_open_another_window() {
+        use crate::automation_ui::{Action as AutomationAction, Field};
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.devices = vec!["fixture-device".into()];
+        app.automation_ui.update(AutomationAction::New);
+        app.automation_ui.update(AutomationAction::Field(
+            Field::Name,
+            "Unsaved automation".into(),
+        ));
+
+        // Keep the task lazy. These tests replay the destination response
+        // without launching a device or touching this user's placement file.
+        drop(app.update(Message::Device(Action::Device(0))));
+        assert!(app.automation_ui.draft_dirty());
+        assert!(!app.device_ui.busy());
+        assert!(app.device_ui.switching.is_none());
+        assert!(app.notices.recent().any(|entry| {
+            entry
+                .notice
+                .details
+                .as_deref()
+                .is_some_and(|detail| detail.contains("automation has unsaved changes"))
+        }));
+
+        drop(app.update(Message::Device(Action::OpenDeviceWindow(0))));
+        assert!(app.device_ui.busy());
+        drop(app.update(Message::Device(Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Ok(None),
+            replace: false,
+            source_token: None,
+        })));
+        assert!(app.automation_ui.draft_dirty());
+        assert!(app.exit.is_none());
+    }
+
+    #[test]
+    fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window() {
+        use super::super::tests::{editing_repository_app, repository_runtime};
+
+        let (mut app, card) = editing_repository_app();
+        let (mut editor, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "");
+        editor.set_auto_save(false);
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(editor)));
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        app.device_ui.devices = vec!["fixture-device".into()];
+        let (window_name, opened) = OpenedSwitch::target("fixture-device", None);
+        let slot = opened.slot.clone();
+        assert_eq!(
+            slot,
+            crate::device::scoped_window_slot("fixture-device", &window_name)
+        );
+        assert!(opened.origin.is_none());
+        let ready = Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Ok(Some(opened)),
+            replace: true,
+            source_token: None,
+        };
+
+        drop(app.update(Message::Device(Action::Device(0))));
+        assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+        assert!(app.device_ui.busy());
+        drop(
+            app.update(Message::Repository(RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+            })),
+        );
+
+        drop(app.update(Message::Device(ready)));
+        assert!(app.exit.is_none());
+        assert_eq!(app.core.main_window_id(), Some(window));
+        assert_eq!(
+            repository_runtime(&app, card).editor_text().as_deref(),
+            Some("x")
+        );
+        assert!(repository_runtime(&app, card).is_dirty());
+        assert!(app.device_ui.switching.is_none());
+        assert!(!app.device_ui.busy());
+        assert_eq!(app.device_ui.ready_switch.as_ref().unwrap().slot, slot);
+        assert!(
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message == "Opened fixture-device in a separate window")
+        );
+
+        // Selecting the same device again consults the retained switch.
+        drop(app.update(Message::Device(Action::Device(0))));
+        assert!(!app.device_ui.busy());
+        assert!(app.exit.is_none());
+        app.chrome_ui.close_popup(chrome_ui::Popup::Notices);
+
+        drop(app.update(Message::Repository(RepositoryAction::DiscardEdits { card })));
+        drop(app.update(Message::Device(Action::Device(0))));
+        assert!(app.device_ui.busy());
+        assert!(app.device_ui.switching.is_none(), "no second device launch");
+        assert_eq!(app.device_ui.ready_switch.as_ref().unwrap().slot, slot);
+        drop(
+            app.update(Message::Repository(RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Edit(text_editor::Edit::Insert('y')),
+            })),
+        );
+        drop(
+            app.update(Message::Device(Action::SwitchDestinationChecked {
+                slot: slot.clone(),
+                result: Ok(true),
+                source_token: None,
+            })),
+        );
+        assert!(app.exit.is_none());
+        assert!(repository_runtime(&app, card).is_dirty());
+
+        drop(app.update(Message::Repository(RepositoryAction::DiscardEdits { card })));
+        drop(app.update(Message::Device(Action::FinishSwitch)));
+        drop(
+            app.update(Message::Device(Action::SwitchDestinationChecked {
+                slot,
+                result: Ok(true),
+                source_token: None,
+            })),
+        );
+        assert!(app.exit.is_some());
+        assert!(app.core.main_window_id().is_none());
+    }
+
+    #[test]
+    fn finishing_with_a_closed_destination_preserves_the_source() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        let (_, opened) = OpenedSwitch::target("fixture-device", Some("primary".into()));
+        let slot = opened.slot.clone();
+        app.device_ui.ready_switch = Some(opened);
+
+        drop(app.update(Message::Device(Action::FinishSwitch)));
+        drop(
+            app.update(Message::Device(Action::SwitchDestinationChecked {
+                slot,
+                result: Ok(false),
+                source_token: None,
+            })),
+        );
+
+        assert_eq!(app.core.main_window_id(), Some(window));
+        assert!(app.device_ui.ready_switch.is_none());
+        assert!(!app.device_ui.busy());
+        assert!(app.notices.recent().any(|entry| {
+            entry
+                .notice
+                .message
+                .contains("window on fixture-device closed")
+        }));
+    }
 
     #[test]
     fn refused_branch_worktree_creation_refocuses_the_preserved_draft() {
@@ -3150,8 +3857,11 @@ mod tests {
         std::fs::create_dir(&local_target).unwrap();
         let path = root.path().join("daemon-path");
         std::os::unix::fs::symlink(&local_target, &path).unwrap();
+        let linked = root.path().join("daemon-linked");
+        std::os::unix::fs::symlink(&local_target, &linked).unwrap();
         let project_id = ProjectId::new();
-        let repository = path.join(".git");
+        // Even a metadata directory named .git need not be in the checkout.
+        let repository = root.path().join("daemon-metadata/.git");
         *app.sidebar_model.projects = vec![SidebarProject::new(
             project_id,
             RepositoryId(project_id.as_uuid()),
@@ -3160,15 +3870,38 @@ mod tests {
             Vec::new(),
             Vec::new(),
         )];
-        app.repository_generations.insert(project_id, 2);
         let navigation = crate::device_service::Navigation {
             repository: repository.clone(),
-            worktrees: vec![crate::device_service::NavigationWorktree {
-                path: path.clone(),
-                branch: Some("refs/heads/main".into()),
-                ..Default::default()
-            }],
+            worktrees: vec![
+                crate::device_service::NavigationWorktree {
+                    path: path.clone(),
+                    branch: Some("refs/heads/main".into()),
+                    ..Default::default()
+                },
+                crate::device_service::NavigationWorktree {
+                    path: linked.clone(),
+                    branch: Some("refs/heads/topic".into()),
+                    ..Default::default()
+                },
+            ],
         };
+        let cached = crate::repository::stable_worktree_id(&path);
+        app.sidebar_model.projects[0].worktrees = vec![SidebarWorktree::from_durable(
+            cached,
+            path.clone(),
+            Some("main".into()),
+        )];
+        drop(app.update(Message::Sidebar(SidebarAction::OpenWorktree {
+            project_id,
+            worktree_id: cached,
+            path: path.clone(),
+        })));
+        assert!(app.durable.channels.is_empty());
+        assert!(app.durable.active_channel.is_none());
+        app.sidebar_model.projects[0].worktrees.clear();
+        app.status = None;
+
+        app.repository_generations.insert(project_id, 2);
         drop(app.device_project_loaded(project_id, 1, Ok(navigation.clone())));
         assert!(
             app.sidebar_model
@@ -3177,8 +3910,29 @@ mod tests {
                 .worktrees
                 .is_empty()
         );
-        drop(app.device_project_loaded(project_id, 2, Ok(navigation)));
-        let worktree = app.sidebar_model.project(project_id).unwrap().worktrees[0].id;
+        let mut unlocated = navigation.clone();
+        unlocated.worktrees[0].path = repository.clone();
+        drop(app.device_project_loaded(project_id, 2, Ok(unlocated)));
+        let project = app.sidebar_model.project(project_id).unwrap();
+        assert_eq!(project.worktrees.len(), 1);
+        assert!(!project.is_primary_worktree(&linked));
+
+        app.repository_generations.insert(project_id, 3);
+        drop(app.device_project_loaded(project_id, 3, Ok(navigation)));
+        let project = app.sidebar_model.project(project_id).unwrap();
+        assert_eq!(project.folder(), path);
+        assert!(project.is_primary_worktree(&path));
+        assert!(!project.is_primary_worktree(&linked));
+        let worktree = project.worktrees[0].id;
+        let linked_id = project.worktrees[1].id;
+        let main_channel = app
+            .create_channel(
+                project_id,
+                "Existing main channel".into(),
+                crate::model::ChannelTitleSource::Manual,
+                None,
+            )
+            .unwrap();
         drop(app.update(Message::Sidebar(SidebarAction::SelectRows {
             row: sidebar::SelectionRow::Worktree(project_id, worktree),
             intent: sidebar::SelectionIntent::Navigate,
@@ -3199,8 +3953,33 @@ mod tests {
                 .map(|source| &source.key.canonical_path),
             Some(&path)
         );
-        assert_eq!(app.active_workspace, Some(path));
+        assert_eq!(app.active_workspace.as_deref(), Some(path.as_path()));
         assert_ne!(app.active_workspace.as_ref(), Some(&local_target));
+        assert_eq!(app.durable.active_channel, Some(main_channel));
+        assert_eq!(app.durable.channels.len(), 1);
+        for _ in 0..2 {
+            drop(app.update(Message::Sidebar(SidebarAction::OpenWorktree {
+                project_id,
+                worktree_id: linked_id,
+                path: linked.clone(),
+            })));
+            assert_eq!(app.active_workspace.as_deref(), Some(linked.as_path()));
+            let channel = app
+                .durable
+                .channels
+                .iter()
+                .find(|channel| Some(channel.id) == app.durable.active_channel)
+                .unwrap();
+            assert_eq!(channel.checkout.as_deref(), Some(linked.as_path()));
+            assert_eq!(app.durable.channels.len(), 2);
+        }
+        drop(app.update(Message::Sidebar(SidebarAction::OpenWorktree {
+            project_id,
+            worktree_id: worktree,
+            path,
+        })));
+        assert_eq!(app.durable.active_channel, Some(main_channel));
+        assert_eq!(app.durable.channels.len(), 2);
         drop(app.update(Message::Sidebar(SidebarAction::ClearRowSelection)));
         assert!(!app.device_ui.open);
         // A closed project's late RPC cannot leave a global in-flight fence
@@ -3273,6 +4052,76 @@ mod tests {
     }
 
     #[test]
+    fn device_checkout_reads_verify_saved_paths_and_fall_back_to_the_key() {
+        use crate::device_service::{Navigation, NavigationWorktree};
+        let metadata = Path::new("/device/metadata");
+        let main = Path::new("/device/checkout");
+        let linked = Path::new("/device/linked");
+        let navigation = |key: &Path, primary: &Path| Navigation {
+            repository: key.to_owned(),
+            worktrees: [primary, linked]
+                .map(|path| NavigationWorktree {
+                    path: path.to_owned(),
+                    ..Default::default()
+                })
+                .into(),
+        };
+        let saved = [linked.to_owned(), main.to_owned()];
+        let read_paths = std::cell::RefCell::new(Vec::new());
+        let restored = run(read_device_checkouts(metadata, None, &saved, |path| {
+            let result = navigation(metadata, &path);
+            read_paths.borrow_mut().push(path);
+            std::future::ready(Ok(result))
+        }))
+        .unwrap();
+        assert_eq!(restored, navigation(metadata, main));
+        assert_eq!(*read_paths.borrow(), [metadata, main]);
+
+        read_paths.borrow_mut().clear();
+        let legacy = run(read_device_checkouts(metadata, Some(main), &[], |path| {
+            let result = navigation(&path, metadata);
+            read_paths.borrow_mut().push(path);
+            std::future::ready(Ok(result))
+        }))
+        .unwrap();
+        assert_eq!(legacy, navigation(metadata, metadata));
+        assert_eq!(*read_paths.borrow(), [main, metadata]);
+    }
+
+    #[test]
+    fn picking_a_linked_checkout_does_not_replace_a_known_device_primary() {
+        use crate::device_service::{Navigation, NavigationWorktree};
+        let external = Path::new("/device/external");
+        let metadata = external.join(".git");
+        let linked = external.join("linked");
+        let main = Path::new("/device/checkout");
+        let navigation = |primary: &Path| Navigation {
+            repository: metadata.clone(),
+            worktrees: [primary, linked.as_path()]
+                .map(|path| NavigationWorktree {
+                    path: path.to_owned(),
+                    ..Default::default()
+                })
+                .into(),
+        };
+        let read_paths = std::cell::RefCell::new(Vec::new());
+        let result = run(read_device_checkouts(
+            &metadata,
+            Some(&linked),
+            &[main.to_owned()],
+            |path| {
+                let primary = if path == linked { external } else { &path };
+                let result = navigation(primary);
+                read_paths.borrow_mut().push(path);
+                std::future::ready(Ok(result))
+            },
+        ))
+        .unwrap();
+        assert_eq!(result, navigation(main));
+        assert_eq!(*read_paths.borrow(), [linked.as_path(), main]);
+    }
+
+    #[test]
     fn opening_a_project_replaces_the_previous_directory_listing_even_on_failure() {
         for succeeds in [true, false] {
             let mut app = loaded_file();
@@ -3285,6 +4134,7 @@ mod tests {
             app.device_ui.output = "old Git output".into();
             drop(app.update_device(Action::Path("/remote/other".into())));
             drop(app.update_device(Action::OpenProject));
+            drop(app.update_device(Action::Path("/remote/draft".into())));
             drop(app.update_device(Action::Loaded {
                 generation: app.device_ui.generation,
                 result: Ok(Reply::Project {
@@ -3294,6 +4144,7 @@ mod tests {
                 }),
             }));
             assert_eq!(app.device_ui.directory, Path::new("/remote/other"));
+            assert_eq!(app.device_ui.path, "/remote/draft");
             assert!(app.device_ui.file.is_none());
             assert!(app.device_ui.entries.is_empty());
             assert!(app.device_ui.output.is_empty());
@@ -3317,6 +4168,7 @@ mod tests {
                 generation: app.device_ui.generation,
                 result,
             }));
+            assert_eq!(app.device_ui.path, "/remote/draft");
             if succeeds {
                 assert_eq!(app.device_ui.entries[0].name, "new-file");
             } else {
@@ -3329,6 +4181,57 @@ mod tests {
                         .contains("Cannot list")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn browsing_while_opening_a_project_runs_after_discovery() {
+        for succeeds in [true, false] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            app.device_ui.open = true;
+            drop(app.update_device(Action::Path("/remote/project".into())));
+            drop(app.update_device(Action::OpenProject));
+            let generation = app.device_ui.generation;
+            assert!(app.device_ui.can_browse());
+            drop(app.update_device(Action::Path("/remote/queued".into())));
+            drop(app.update_device(Action::Browse));
+            assert_eq!(app.device_ui.generation, generation);
+
+            let result = if succeeds {
+                Ok(Reply::Project {
+                    path: "/remote/project".into(),
+                    key: "/remote/project/.git".into(),
+                    kind: ProjectKind::Git,
+                })
+            } else {
+                Err("Not a project folder".into())
+            };
+            drop(app.update_device(Action::Loaded { generation, result }));
+            if succeeds {
+                assert_eq!(
+                    app.active_workspace.as_deref(),
+                    Some(Path::new("/remote/project"))
+                );
+            } else {
+                assert_eq!(
+                    app.device_ui.notice.as_deref(),
+                    Some("Not a project folder")
+                );
+            }
+            assert!(
+                matches!(&app.device_ui.pending, Some(Operation::List { path })
+                if path == Path::new("/remote/queued"))
+            );
+            assert_eq!(app.device_ui.path, "/remote/queued");
+            drop(app.update_device(Action::Loaded {
+                generation: app.device_ui.generation,
+                result: Ok(Reply::Directory {
+                    path: "/remote/queued".into(),
+                    entries: Vec::new(),
+                }),
+            }));
+            assert_eq!(app.device_ui.directory, Path::new("/remote/queued"));
+            assert!(!app.device_ui.busy);
         }
     }
 
@@ -3387,6 +4290,30 @@ mod tests {
         assert!(app.device_ui.linked_file.is_none());
         assert!(app.device_ui.linked_fragment.is_none());
         assert!(!app.device_ui.dirty());
+    }
+
+    #[test]
+    fn browsing_away_while_a_link_loads_drops_the_linked_file_read() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::OpenFile {
+            path: "/remote/project/src/main.rs".into(),
+            fragment: Some("L2:3".into()),
+        }));
+        drop(app.update_device(Action::Path("/remote/other".into())));
+        drop(app.update_device(Action::Browse));
+        for path in ["/remote/project/src", "/remote/other"] {
+            drop(app.update_device(Action::Loaded {
+                generation: app.device_ui.generation,
+                result: Ok(Reply::Directory {
+                    path: path.into(),
+                    entries: Vec::new(),
+                }),
+            }));
+        }
+        assert_eq!(app.device_ui.directory, Path::new("/remote/other"));
+        assert!(!app.device_ui.busy);
+        assert!(app.device_ui.linked_file.is_none());
+        assert!(app.device_ui.linked_fragment.is_none());
     }
 
     #[test]
@@ -4250,6 +5177,91 @@ mod tests {
     }
 
     #[test]
+    fn changes_keeps_drafts_typed_while_loading_the_root_and_git_status() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::OpenIn {
+            path: Some("/remote/project".into()),
+            panel: Panel::Changes,
+        }));
+        drop(app.update_device(Action::Pathspec("src/lib.rs".into())));
+        drop(app.update_device(Action::CommitMessage("Fix startup".into())));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/project".into(),
+                entries: Vec::new(),
+            }),
+        }));
+        assert_eq!(app.device_ui.pathspec, "src/lib.rs");
+        assert!(!app.device_ui.pathspec_auto);
+        assert_eq!(app.device_ui.commit_message, "Fix startup");
+
+        let generation = app.device_ui.generation;
+        drop(app.update_device(Action::CommitMessage("Fix startup ordering".into())));
+        drop(app.update_device(Action::Git(GitOperation::Commit {
+            message: app.device_ui.commit_message.clone(),
+        })));
+        assert_eq!(app.device_ui.generation, generation);
+        drop(app.update_device(Action::Loaded {
+            generation,
+            result: Ok(Reply::Text("Git status".into())),
+        }));
+        assert_eq!(app.device_ui.output, "Git status");
+        assert_eq!(app.device_ui.commit_message, "Fix startup ordering");
+    }
+
+    #[test]
+    fn committing_clears_only_an_unedited_message_on_success() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.directory = "/remote/project".into();
+        drop(app.update_device(Action::CommitMessage("Fix startup".into())));
+        for (edit, result, expected) in [
+            (None, Err("Commit rejected".into()), "Fix startup"),
+            (
+                Some("Next change"),
+                Ok(Reply::Text("Committed".into())),
+                "Next change",
+            ),
+            (None, Ok(Reply::Text("Committed again".into())), ""),
+        ] {
+            drop(app.update_device(Action::Git(GitOperation::Commit {
+                message: app.device_ui.commit_message.clone(),
+            })));
+            if let Some(edit) = edit {
+                drop(app.update_device(Action::CommitMessage(edit.into())));
+            }
+            drop(app.update_device(Action::Loaded {
+                generation: app.device_ui.generation,
+                result,
+            }));
+            assert_eq!(app.device_ui.commit_message, expected);
+            assert!(!app.device_ui.busy);
+        }
+    }
+
+    #[test]
+    fn worktrees_keeps_drafts_typed_while_listing_worktrees() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.directory = "/remote/project".into();
+        drop(app.update_device(Action::Panel(Panel::Worktrees)));
+        let generation = app.device_ui.generation;
+        drop(app.update_device(Action::WorktreeName("fix-startup".into())));
+        drop(app.update_device(Action::WorktreeBranch("fix/startup".into())));
+        drop(app.update_device(Action::Git(GitOperation::CreateWorktree {
+            name: app.device_ui.worktree_name.clone(),
+            branch: app.device_ui.worktree_branch.clone(),
+        })));
+        assert_eq!(app.device_ui.generation, generation);
+        drop(app.update_device(Action::Loaded {
+            generation,
+            result: Ok(Reply::Text("Existing worktrees".into())),
+        }));
+        assert_eq!(app.device_ui.worktree_output, "Existing worktrees");
+        assert_eq!(app.device_ui.worktree_name, "fix-startup");
+        assert_eq!(app.device_ui.worktree_branch, "fix/startup");
+    }
+
+    #[test]
     fn tool_modes_request_their_context_without_losing_an_unsaved_editor() {
         let mut app = loaded_file();
         app.device_ui.output = "Old output".into();
@@ -4421,6 +5433,11 @@ mod tests {
         drop(app.update_device(Action::Read("first".into())));
         let generation = app.device_ui.generation;
         drop(app.update_device(Action::Read("second".into())));
+        drop(app.update_device(Action::Path("/remote/other".into())));
+        assert!(!app.device_ui.can_browse());
+        drop(app.update_device(Action::Browse));
+        assert_eq!(app.device_ui.generation, generation);
+        assert!(app.device_ui.queued_browse().is_none());
         assert!(app.device_ui.file.is_none());
         drop(app.update_device(Action::Loaded {
             generation: generation.wrapping_add(1),
@@ -4433,6 +5450,8 @@ mod tests {
         }));
         assert_eq!(app.device_ui.file, Some("first".into()));
         assert_eq!(app.device_ui.original, "first content");
+        assert!(!app.device_ui.busy);
+        assert_eq!(app.device_ui.path, "/remote/other");
         drop(app.update_device(Action::Read("second".into())));
         let generation = app.device_ui.generation;
         drop(app.update_device(Action::Loaded {
@@ -4557,6 +5576,154 @@ mod tests {
             drop(app.resume_device_workspace_open());
             assert!(queued.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn chooser_keeps_folder_edits_when_the_home_listing_arrives() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::ChooseProject));
+        assert!(app.device_ui.choosing && app.device_ui.busy);
+        drop(app.update_device(Action::Path("/remote/my project/".into())));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/home".into(),
+                entries: vec![crate::device_service::Entry {
+                    name: "projects".into(),
+                    directory: true,
+                    symlink: false,
+                }],
+            }),
+        }));
+        assert_eq!(app.device_ui.directory, Path::new("/remote/home"));
+        assert_eq!(app.device_ui.entries[0].name, "projects");
+        assert_eq!(app.device_ui.path, "/remote/my project/");
+        assert!(!app.device_ui.busy);
+    }
+
+    #[test]
+    fn chooser_and_files_browse_the_latest_submitted_folder_after_a_directory_read() {
+        for (open, first_result) in [
+            (Action::ChooseProject, Err("Home unavailable".into())),
+            (
+                Action::Open,
+                Ok(Reply::Directory {
+                    path: "/remote/home".into(),
+                    entries: Vec::new(),
+                }),
+            ),
+        ] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            drop(app.update_device(open));
+            assert!(app.device_ui.can_browse());
+            let home_generation = app.device_ui.generation;
+            for path in ["/remote/first", "/remote/second/"] {
+                drop(app.update_device(Action::Path(path.into())));
+                drop(app.update_device(Action::Browse));
+                assert_eq!(app.device_ui.generation, home_generation);
+            }
+            drop(app.update_device(Action::Path("/remote/third".into())));
+            drop(app.update_device(Action::Loaded {
+                generation: home_generation,
+                result: first_result,
+            }));
+            let browse_generation = app.device_ui.generation;
+            assert_ne!(browse_generation, home_generation);
+            assert!(
+                matches!(&app.device_ui.pending, Some(Operation::List { path })
+                if path.as_os_str() == "/remote/second/")
+            );
+            assert!(app.device_ui.notice.is_none());
+            assert_eq!(app.device_ui.path, "/remote/third");
+
+            drop(app.update_device(Action::Loaded {
+                generation: browse_generation,
+                result: Ok(Reply::Directory {
+                    path: "/remote/second".into(),
+                    entries: Vec::new(),
+                }),
+            }));
+            assert_eq!(app.device_ui.directory, Path::new("/remote/second"));
+            assert_eq!(app.device_ui.path, "/remote/third");
+            assert!(!app.device_ui.busy);
+        }
+    }
+
+    #[test]
+    fn reopening_the_chooser_clears_old_folders_during_home_and_queued_reads() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::ChooseProject));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/old".into(),
+                entries: vec![crate::device_service::Entry {
+                    name: "old-folder".into(),
+                    directory: true,
+                    symlink: false,
+                }],
+            }),
+        }));
+        drop(app.update_device(Action::Close));
+        drop(app.update_device(Action::ChooseProject));
+        assert!(app.device_ui.entries.is_empty());
+        drop(app.update_device(Action::Path("/remote/new".into())));
+        drop(app.update_device(Action::Browse));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/home".into(),
+                entries: vec![crate::device_service::Entry {
+                    name: "home-folder".into(),
+                    directory: true,
+                    symlink: false,
+                }],
+            }),
+        }));
+        assert!(app.device_ui.busy);
+        assert!(app.device_ui.entries.is_empty());
+    }
+
+    #[test]
+    fn submitting_the_folder_already_loading_drops_the_queued_browse() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::ChooseProject));
+        let generation = app.device_ui.generation;
+        let loading = app.device_ui.path.clone();
+        drop(app.update_device(Action::Path("/remote/queued".into())));
+        drop(app.update_device(Action::Browse));
+        assert_eq!(app.device_ui.queued_browse(), Some("/remote/queued"));
+        drop(app.update_device(Action::Path(loading)));
+        drop(app.update_device(Action::Browse));
+        drop(app.update_device(Action::Loaded {
+            generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/loading".into(),
+                entries: Vec::new(),
+            }),
+        }));
+        assert_eq!(app.device_ui.generation, generation);
+        assert_eq!(app.device_ui.path, "/remote/loading");
+        assert!(!app.device_ui.busy);
+    }
+
+    #[test]
+    fn cancelling_the_chooser_abandons_its_queued_browse() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::ChooseProject));
+        let home_generation = app.device_ui.generation;
+        drop(app.update_device(Action::Path("/remote/queued".into())));
+        drop(app.update_device(Action::Browse));
+        drop(app.update_device(Action::Close));
+        drop(app.update_device(Action::Loaded {
+            generation: home_generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/home".into(),
+                entries: Vec::new(),
+            }),
+        }));
+        assert!(!app.device_ui.open && !app.device_ui.busy);
+        assert!(app.device_ui.pending.is_none() && app.device_ui.directory_read.is_none());
     }
 
     #[test]

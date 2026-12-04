@@ -104,25 +104,21 @@ pub fn mapped(cursor: Cursor, change: &TextChange) -> Option<Cursor> {
     })
 }
 
-/// A permit covers clipboard/chooser callbacks AND queued worker ownership.
-/// Resetting a draft cancels its lease, but does not release the worker's slot.
+/// Clipboard and chooser tickets keep admission while an owned callback can
+/// still hold a buffer. Drop tickets only carry cancellation state.
 #[derive(Clone, Debug)]
 pub struct Ticket {
     pub id: uuid::Uuid,
-    state: std::sync::Arc<Job>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
-#[derive(Debug)]
-struct Job {
-    cancelled: std::sync::atomic::AtomicBool,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-pub struct Lease(std::sync::Arc<Job>);
+pub struct Lease(Ticket);
 impl Lease {
     #[cfg(any(test, feature = "test-support"))]
     pub fn ticket(&self, id: uuid::Uuid) -> Ticket {
         Ticket {
             id,
-            state: self.0.clone(),
+            ..self.0.clone()
         }
     }
 }
@@ -135,10 +131,7 @@ impl Drop for Lease {
 }
 impl Ticket {
     pub fn active(&self) -> bool {
-        !self
-            .state
-            .cancelled
-            .load(std::sync::atomic::Ordering::Acquire)
+        !self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn check(&self) -> Result<(), String> {
         if self.active() {
@@ -148,17 +141,12 @@ impl Ticket {
         }
     }
     fn acquire(pool: std::sync::Arc<tokio::sync::Semaphore>) -> Option<(Self, Lease)> {
-        let state = std::sync::Arc::new(Job {
-            cancelled: std::sync::atomic::AtomicBool::new(false),
-            _permit: pool.try_acquire_owned().ok()?,
-        });
-        Some((
-            Self {
-                id: uuid::Uuid::new_v4(),
-                state: state.clone(),
-            },
-            Lease(state),
-        ))
+        let ticket = Self {
+            id: uuid::Uuid::new_v4(),
+            cancelled: Default::default(),
+            permit: Some(std::sync::Arc::new(pool.try_acquire_owned().ok()?)),
+        };
+        Some((ticket.clone(), Lease(ticket)))
     }
 }
 pub fn admit() -> Option<(Ticket, Lease)> {
@@ -166,6 +154,14 @@ pub fn admit() -> Option<(Ticket, Lease)> {
     #[cfg(any(test, feature = "test-support"))]
     let pool = TEST_POOL.with(|slot| slot.borrow().clone()).unwrap_or(pool);
     Ticket::acquire(pool)
+}
+
+/// Dropped paths have a separate limit for blocking filesystem work. Return
+/// the composer's permit as soon as the draft settles or cancels the drop.
+pub fn admit_drop() -> Option<(Ticket, Lease)> {
+    let (mut ticket, lease) = admit()?;
+    drop(ticket.permit.take());
+    Some((ticket, lease))
 }
 
 /// The application's two image-loading permits. A test thread, here or in the

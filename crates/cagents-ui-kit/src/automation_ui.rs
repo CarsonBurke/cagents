@@ -847,11 +847,9 @@ impl State {
     }
     pub fn draft_close_blocker(&self) -> Option<&'static str> {
         if self.draft.is_some() && matches!(self.pending, Some((_, Pending::Save))) {
-            Some("Wait for the automation save to finish before closing the window.")
+            Some("Wait for the automation save to finish.")
         } else if self.draft_dirty() {
-            Some(
-                "The automation has unsaved changes. Keep editing or discard the draft before closing the window.",
-            )
+            Some("The automation has unsaved changes. Save your changes or discard the draft.")
         } else {
             None
         }
@@ -6106,15 +6104,16 @@ mod tests {
             },
             timezone: "America/New_York".into(),
         };
-        let raw = "2026-12-01T08:30";
-        let due: jiff::Timestamp = "2026-12-01T13:30:00Z".parse().unwrap();
+        // Use a date before Vancouver's 2026 switch to year-round UTC-7.
+        let raw = "2025-12-02T08:30";
+        let due: jiff::Timestamp = "2025-12-02T13:30:00Z".parse().unwrap();
         selected.next = Some(crate::automations::Occurrence {
             due_ms: due.as_millisecond() as u64,
             local: raw.into(),
         });
         selected.enabled = true;
         // Late on Monday evening in Vancouver, already Tuesday in New York.
-        let now = "2026-12-01T07:40:00Z".parse().unwrap();
+        let now = "2025-12-02T07:40:00Z".parse().unwrap();
         let read_in = |zone: &str| State {
             calendar: Some(Calendar::new(now, jiff::tz::db().get(zone).unwrap())),
             rows: vec![selected.summary(None)],

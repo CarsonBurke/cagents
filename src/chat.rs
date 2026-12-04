@@ -1630,27 +1630,26 @@ impl AttachmentRules {
         }
     }
 
-    /// Whether the provider would take the file at `path` as an attachment,
-    /// as far as its name and metadata tell.
-    pub fn accepts(&self, path: &std::path::Path) -> bool {
+    /// The size of a file the provider would take as an attachment, as far
+    /// as its name and metadata tell. Reads the local filesystem.
+    pub fn accepted_size(&self, path: &std::path::Path) -> Option<u64> {
         // Every driver passes or prints the path as text somewhere.
-        if path.to_str().is_none() {
-            return false;
+        path.to_str()?;
+        let image = is_image_path(path);
+        if self.images_only && !image {
+            return None;
         }
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return false;
-        };
+        let metadata = std::fs::metadata(path).ok()?;
         if !metadata.is_file() {
-            return false;
+            return None;
         }
-        if is_image_path(path) {
-            metadata.len() <= self.max_image_bytes
+        let size = metadata.len();
+        let fits = if image {
+            size <= self.max_image_bytes
         } else {
-            !self.images_only
-                && self
-                    .max_file_bytes
-                    .is_none_or(|limit| metadata.len() <= limit)
-        }
+            self.max_file_bytes.is_none_or(|limit| size <= limit)
+        };
+        fits.then_some(size)
     }
 }
 
@@ -6396,25 +6395,28 @@ mod tests {
         let large_document = file("dump.bin", 21 * MIB);
 
         let codex = AttachmentRules::for_provider(Provider::Codex);
-        assert!(codex.accepts(&image));
-        assert!(codex.accepts(&large_image));
-        assert!(!codex.accepts(&document));
+        assert_eq!(codex.accepted_size(&image), Some(1024));
+        assert_eq!(codex.accepted_size(&large_image), Some(6 * MIB));
+        assert_eq!(codex.accepted_size(&document), None);
 
         let claude = AttachmentRules::for_provider(Provider::Claude);
-        assert!(claude.accepts(&image));
-        assert!(!claude.accepts(&large_image));
-        assert!(claude.accepts(&document));
-        assert!(!claude.accepts(&large_document));
+        assert_eq!(claude.accepted_size(&image), Some(1024));
+        assert_eq!(claude.accepted_size(&large_image), None);
+        assert_eq!(claude.accepted_size(&document), Some(1024));
+        assert_eq!(claude.accepted_size(&large_document), None);
         assert_eq!(claude.max_count, Some(8));
 
         let omp = AttachmentRules::for_provider(Provider::Omp);
-        assert!(omp.accepts(&large_image));
-        assert!(omp.accepts(&large_document));
+        assert_eq!(omp.accepted_size(&large_image), Some(6 * MIB));
+        assert_eq!(omp.accepted_size(&large_document), Some(21 * MIB));
 
         // A folder, or a path that is not there, is no provider's attachment.
         for rules in [codex, claude, omp] {
-            assert!(!rules.accepts(directory.path()));
-            assert!(!rules.accepts(&directory.path().join("missing.png")));
+            assert_eq!(rules.accepted_size(directory.path()), None);
+            assert_eq!(
+                rules.accepted_size(&directory.path().join("missing.png")),
+                None
+            );
         }
     }
 

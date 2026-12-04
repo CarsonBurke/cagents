@@ -551,7 +551,7 @@ fn a_paste_holds_the_draft_until_it_ends_and_then_attaches() {
 
     drop(
         peer.app
-            .handle_chat_ui(Action::PastedText(ticket, Some("pasted".to_string()))),
+            .handle_chat_ui(Action::PastedText(ticket, Ok(Some("pasted".to_string())))),
     );
 
     assert!(peer.app.chat_start_matches(peer.card, &accepted));

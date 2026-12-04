@@ -7182,6 +7182,25 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
                     && (f64::from(paint.height) - (header.y1 - header.y0)).abs() < 0.01),
             "actual painted header must match accessibility: {painted:?} {header:?}"
         );
+        // The header's layer reaches past it as far as a focused row's
+        // ring does: a clip at the header's own bounds cut the ring's top
+        // and bottom edges.
+        let clips = row_interaction::capture_headers(row_interaction::HeaderPass::Clip, || {
+            ui.draw(
+                &mut renderer,
+                &cosmic::Theme::default(),
+                &cosmic::iced::advanced::renderer::Style::default(),
+                cosmic::iced::mouse::Cursor::Unavailable,
+            );
+        });
+        let reach = f64::from(crate::ui_controls::FOCUS_RING_REACH);
+        assert!(
+            clips.iter().any(|clip| {
+                f64::from(clip.y) <= header.y0 - reach + 0.01
+                    && f64::from(clip.y + clip.height) >= header.y1 + reach - 0.01
+            }),
+            "the header's layer holds a focused row's whole ring: {clips:?} {header:?}"
+        );
         let dragged = row_interaction::capture_headers(row_interaction::HeaderPass::Drag, || {
             drop(ui.dnd_rectangles(0, &renderer));
         });

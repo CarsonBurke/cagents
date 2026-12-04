@@ -153,6 +153,7 @@ enum ItemOrigin {
     Live,
     History,
     RecoveredTail { settles_tools: bool },
+    RecognizedReceipt,
 }
 
 /// A page request that slides the window: it keeps the half the reader is in
@@ -194,6 +195,14 @@ enum LatestBoundary {
 /// rows at a time, so moving the boundary only counts the rows it crosses.
 #[derive(Default)]
 struct HistoryRank(Option<(i64, u64)>);
+
+struct ItemWrite {
+    id: String,
+    ordinal: i64,
+    inserted: bool,
+    copy_invalidated: bool,
+    index_error: Option<StoreError>,
+}
 
 impl HistoryRank {
     fn before(&mut self, db: &Connection, ordinal: i64) -> rusqlite::Result<u64> {
@@ -319,8 +328,9 @@ pub struct Store {
     opening_title: Option<crate::chat::OpeningTitle>,
     opening_history_complete: bool,
     history_opening: Option<crate::chat::OpeningTitle>,
-    /// Recognizes delivered messages as they enter the transcript.
-    messages: Option<std::sync::Arc<crate::agent_execution::mailbox::Recognizer>>,
+    /// Items whose receipts were busy during preflight. The actor takes
+    /// these when it starts.
+    pub(super) startup_receipt_retries: HashSet<String>,
     #[cfg(test)]
     after_history_item_commit: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -357,6 +367,49 @@ impl CacheReader {
                 .map_err(|error| error.to_string())?;
             let cache = uuid::Uuid::from_slice(&cache).map_err(|error| error.to_string())?;
             text_copy::text_copy(db, cache, source, offset)
+        })
+    }
+
+    pub(super) fn receipt_candidates(
+        &self,
+        pending: &HashSet<String>,
+        checked: &mut Vec<String>,
+    ) -> Result<Vec<Item>, String> {
+        self.read(|db| {
+            let mut query = db
+                .prepare_cached("SELECT metadata,len0 FROM items WHERE id=?1")
+                .map_err(StoreError::from)?;
+            let mut items = Vec::new();
+            let mut bytes = 0;
+            for id in pending.iter().take(WINDOW_ITEMS) {
+                let row: Option<(Vec<u8>, usize)> = query
+                    .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()
+                    .map_err(StoreError::from)?;
+                if let Some((metadata, length)) = row {
+                    let mut item: Item =
+                        postcard::from_bytes(&metadata).map_err(StoreError::from)?;
+                    if item.role == Role::User
+                        && let ItemContent::Text {
+                            text,
+                            thinking: false,
+                            ..
+                        } = &mut item.content
+                    {
+                        // A prompt can span multiple displayed rows. Read it
+                        // whole, while bounding the size of a retry batch.
+                        if bytes != 0 && bytes + length > WINDOW_BYTES {
+                            break;
+                        }
+                        *text = String::from_utf8(read_field(db, id, 0, 0, length)?)
+                            .map_err(|error| error.to_string())?;
+                        bytes += length;
+                        items.push(item);
+                    }
+                }
+                checked.push(id.clone());
+            }
+            Ok(items)
         })
     }
 
@@ -437,6 +490,10 @@ impl Store {
         self.db
             .pragma_update(None, "query_only", true)
             .map_err(|error| error.to_string())
+    }
+    #[cfg(test)]
+    pub(super) fn defer_text_warning_for_test(&mut self, warning: &str) {
+        self.pending_text_warning = Some(warning.into());
     }
     /// Decode once at ingestion. Snapshots carry a small path, never megabytes
     /// of base64, and identical payloads share the same private file.
@@ -683,7 +740,7 @@ impl Store {
                 fill: Fill::Idle,
                 latest_boundary: None,
                 opening_history_end: None,
-                messages: None,
+                startup_receipt_retries: HashSet::new(),
                 dirty: true,
                 changed: Some(Default::default()),
                 following: Default::default(),
@@ -743,10 +800,36 @@ impl Store {
     }
     fn put_at(
         &mut self,
-        mut item: Item,
+        item: Item,
         origin: ItemOrigin,
         assigned: Option<i64>,
     ) -> Result<Option<String>, StoreError> {
+        let (warning, written) = self.write_item_at(item, origin, assigned)?;
+        if let Some(write) = written {
+            self.account_item_write(&write);
+            if let Some(error) = write.index_error {
+                return Err(error);
+            }
+            self.changed(&write.id);
+            self.dirty = true;
+            #[cfg(test)]
+            if origin != ItemOrigin::Live
+                && let Some(observe) = self.after_history_item_commit.take()
+            {
+                observe();
+            }
+        }
+        Ok(warning)
+    }
+
+    /// Writes the row, body and indexes. The caller publishes the resident
+    /// changes after its transaction commits.
+    fn write_item_at(
+        &mut self,
+        mut item: Item,
+        origin: ItemOrigin,
+        assigned: Option<i64>,
+    ) -> Result<(Option<String>, Option<ItemWrite>), StoreError> {
         let older = origin != ItemOrigin::Live;
         let previous: Option<(i64, Vec<u8>, i64)> = self
             .db
@@ -756,6 +839,9 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
+        if origin == ItemOrigin::RecognizedReceipt && previous.is_none() {
+            return Ok((None, None));
+        }
         if older && let Some((_, metadata, input_bytes)) = &previous {
             let cached: Item = postcard::from_bytes(metadata)?;
             // Completing the pending saved record supplies an outcome for a
@@ -785,11 +871,20 @@ impl Store {
             };
             let classifies_fallback =
                 unclassified && classified && cached.content.status() == item.content.status();
+            let recognizes_receipt = origin == ItemOrigin::RecognizedReceipt
+                && matches!(
+                    cached.content,
+                    ItemContent::Text {
+                        thinking: false,
+                        ..
+                    }
+                )
+                && matches!(item.content, ItemContent::Delivery { .. });
             if cached.id != item.id
                 || cached.role != item.role
-                || !(settles_tail || classifies_fallback)
+                || !(settles_tail || classifies_fallback || recognizes_receipt)
             {
-                return Ok(None);
+                return Ok((None, None));
             }
         }
         // An adapter cannot know wall-clock time, so a live observation is
@@ -906,10 +1001,13 @@ impl Store {
                     store.files_removed(std::slice::from_ref(&item.id))
                 })?;
             }
-            return Ok(Some(format!(
-                "Provider item {} exceeds the 64 KiB identity budget and was not cached",
-                brief(&item.id)
-            )));
+            return Ok((
+                Some(format!(
+                    "Provider item {} exceeds the 64 KiB identity budget and was not cached",
+                    brief(&item.id)
+                )),
+                None,
+            ));
         }
         let len0 = if preserve_input {
             previous.as_ref().map_or(0, |(_, _, length)| *length)
@@ -964,22 +1062,25 @@ impl Store {
             }
             Ok((copy_invalidated, indexed))
         })?;
-        if copy_invalidated {
+        let write = ItemWrite {
+            id: item.id,
+            ordinal,
+            inserted: previous.is_none(),
+            copy_invalidated,
+            index_error: indexed.err(),
+        };
+        Ok((warning, Some(write)))
+    }
+
+    fn account_item_write(&mut self, write: &ItemWrite) {
+        if write.copy_invalidated {
             self.copy_revision = self.copy_revision.wrapping_add(1);
         }
-        if previous.is_none() {
+        if write.inserted {
             self.item_count += 1;
-            self.window_rank.inserted(ordinal);
-            self.provider_rank.inserted(ordinal);
+            self.window_rank.inserted(write.ordinal);
+            self.provider_rank.inserted(write.ordinal);
         }
-        indexed?;
-        self.changed(&item.id);
-        self.dirty = true;
-        #[cfg(test)]
-        if older && let Some(observe) = self.after_history_item_commit.take() {
-            observe();
-        }
-        Ok(warning)
     }
 
     fn ordinal(&self, id: &str) -> Result<Option<i64>, StoreError> {
@@ -1261,7 +1362,7 @@ impl Store {
     ) -> Result<Vec<String>, String> {
         self.flush_text()?;
         for item in &mut append.items {
-            self.recognize(item);
+            crate::chat::recognize_internal_prompt(item);
         }
         let after = if let Some(id) = append.after {
             if self.ordinal(&id)?.is_some() {
@@ -1396,28 +1497,13 @@ impl Store {
         Ok(())
     }
 
-    /// Shows the prompts `seal` sealed as the messages they deliver, from the
-    /// next event on.
-    pub(crate) fn recognize_messages(
-        &mut self,
-        seal: Option<std::sync::Arc<crate::agent_execution::mailbox::Recognizer>>,
-    ) {
-        self.messages = seal;
-    }
-    /// What the daemon or the courier sent in the user's slot, as the
-    /// delivery that reads as theirs rather than the person's message.
-    /// Recognizing an item twice changes nothing.
-    pub(super) fn recognize(&self, item: &mut crate::chat::Item) {
-        if !crate::chat::recognize_internal_prompt(item)
-            && let Some(seal) = &self.messages
-        {
-            seal.recognize(item);
-        }
-    }
-    pub(super) fn record_mailbox(&self, evidence: crate::agent_execution::mailbox::FrameEvidence) {
-        if let Some(recognizer) = &self.messages {
-            recognizer.record_retained([evidence]);
-        }
+    /// Rewrite only rows still present after a receipt retry, preserving their
+    /// position and timestamps. Publish the replacement through the normal
+    /// transcript and copy-source invalidation paths.
+    pub(super) fn replace_recognized_receipt(&mut self, item: Item) -> Result<(), String> {
+        self.put_at(item, ItemOrigin::RecognizedReceipt, None)?;
+        self.trim_wal();
+        Ok(())
     }
 
     /// Returns the events the store does not own, plus any non-fatal warning raised
@@ -1426,6 +1512,79 @@ impl Store {
     pub fn apply(&mut self, event: Event) -> Result<Vec<Event>, String> {
         self.apply_inner(event).map_err(String::from)
     }
+
+    /// Cagents is about to send one ACP prompt for these queued drafts. Never
+    /// make a prefix visible or count it as delivered when a later item fails.
+    pub(super) fn apply_queued_turn(
+        &mut self,
+        events: Vec<Event>,
+        mut observe: impl FnMut(&Event),
+    ) -> Result<(Vec<crate::chat::QueuedMessage>, Vec<Event>), String> {
+        let mut events = events.into_iter();
+        let Some(Event::QueueChanged(queue)) = events.next() else {
+            return Err("Missing queue update for the ACP queued turn".into());
+        };
+        self.flush_text()?;
+        let count = events
+            .as_slice()
+            .iter()
+            .filter(|event| matches!(event, Event::Item(_)))
+            .count();
+        // Rebalancing has its own transaction and cursor updates.
+        let mut ordinals = self.edge_ordinals(false, count)?.into_iter();
+        let opening_title = self.opening_title.clone();
+        let history_opening = self.history_opening.clone();
+        let result = self.with_file_index(|store| {
+            let mut writes = Vec::with_capacity(count);
+            let mut projected = Vec::new();
+            for mut event in events {
+                if let Event::Item(item) = &mut event {
+                    crate::chat::recognize_internal_prompt(item);
+                    store.observe_opening(&event, &mut projected);
+                }
+                observe(&event);
+                match event {
+                    Event::Item(item) => {
+                        let (warning, written) =
+                            store.write_item_at(item, ItemOrigin::Live, ordinals.next())?;
+                        if let Some(mut write) = written {
+                            if let Some(error) = write.index_error.take() {
+                                return Err(error);
+                            }
+                            writes.push(write);
+                        }
+                        if let Some(warning) = warning {
+                            projected.push(nonfatal(warning));
+                        }
+                    }
+                    Event::TurnStarted | Event::Status { .. } => {
+                        projected.push(event);
+                    }
+                    _ => return Err("Unexpected event while projecting an ACP queued turn".into()),
+                }
+            }
+            Ok((writes, projected))
+        });
+        let (writes, mut projected) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.opening_title = opening_title;
+                self.history_opening = history_opening;
+                return Err(error.into());
+            }
+        };
+        for write in writes {
+            self.account_item_write(&write);
+            self.changed(&write.id);
+            self.dirty = true;
+        }
+        if let Some(warning) = self.pending_text_warning.take() {
+            projected.insert(0, nonfatal(warning));
+        }
+        self.trim_wal();
+        Ok((queue, projected))
+    }
+
     /// Startup preserves whether a private-cache failure can be repaired
     /// without changing the provider event or launch identity.
     pub(super) fn apply_for_start(
@@ -1528,11 +1687,16 @@ impl Store {
 
     fn apply_event(&mut self, mut event: Event) -> Result<Vec<Event>, StoreError> {
         self.diagnostics.observe(&mut event);
-        let recognize = |item: &mut crate::chat::Item| self.recognize(item);
+        // Built-in notes are recognized from their text alone. Any
+        // lookup for a courier receipt must happen before entering Store.
         match &mut event {
-            Event::Item(item) => recognize(item),
+            Event::Item(item) => {
+                crate::chat::recognize_internal_prompt(item);
+            }
             Event::History { items, .. } | Event::LatestHistory { items, .. } => {
-                items.iter_mut().for_each(recognize);
+                for item in items {
+                    crate::chat::recognize_internal_prompt(item);
+                }
             }
             _ => {}
         }

@@ -146,6 +146,20 @@ pub(super) fn pause_before_publication(chat: TerminalId) {
     }
 }
 
+thread_local! {
+    static REPLY_ADMISSION_GATE: std::cell::Cell<Option<(
+        crossbeam_channel::Sender<()>,
+        crossbeam_channel::Receiver<()>,
+    )>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn pause_before_reply_admission() {
+    if let Some((paused, resume)) = REPLY_ADMISSION_GATE.with(|gate| gate.take()) {
+        paused.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+}
+
 #[test]
 fn admission_capacity_is_typed_and_keeps_daemon_detail() {
     for (code, recovery) in [
@@ -6405,9 +6419,8 @@ fn text_copy_pages_require_exact_identity_contiguous_bytes_and_completion() {
         text: "猫".into(),
         done: false,
     };
-    let mut text = String::new();
-    append_text_copy_page(&source, &mut text, first.clone()).unwrap();
-    assert_eq!(text, "猫");
+    let offset = text_copy_page_end(&source, 0, &first).unwrap();
+    assert_eq!(offset, 3);
     let last = super::super::TextCopyPage {
         source: source.clone(),
         offset: 3,
@@ -6447,18 +6460,16 @@ fn text_copy_pages_require_exact_identity_contiguous_bytes_and_completion() {
     changed.text = "x".into();
     bad_pages.push(changed);
     for page in bad_pages {
-        assert!(append_text_copy_page(&source, &mut text, page).is_err());
-        assert_eq!(text, "猫", "invalid pages must not publish partial data");
+        assert!(text_copy_page_end(&source, offset, &page).is_err());
     }
-    append_text_copy_page(&source, &mut text, last).unwrap();
-    assert_eq!(text, "猫犬");
+    assert_eq!(text_copy_page_end(&source, offset, &last).unwrap(), 6);
 
     let large = text_copy_source(2, (super::super::TEXT_COPY_PAGE_BYTES + 1) as u64);
     assert!(
-        append_text_copy_page(
+        text_copy_page_end(
             &large,
-            &mut String::new(),
-            super::super::TextCopyPage {
+            0,
+            &super::super::TextCopyPage {
                 source: large.clone(),
                 offset: 0,
                 text: "x".repeat(super::super::TEXT_COPY_PAGE_BYTES + 1),
@@ -6468,10 +6479,10 @@ fn text_copy_pages_require_exact_identity_contiguous_bytes_and_completion() {
         .is_err()
     );
     let empty = text_copy_source(3, 0);
-    append_text_copy_page(
+    text_copy_page_end(
         &empty,
-        &mut String::new(),
-        super::super::TextCopyPage {
+        0,
+        &super::super::TextCopyPage {
             source: empty.clone(),
             offset: 0,
             text: String::new(),
@@ -6479,21 +6490,101 @@ fn text_copy_pages_require_exact_identity_contiguous_bytes_and_completion() {
         },
     )
     .unwrap();
-    let over_limit = text_copy_source(4, super::super::TEXT_COPY_LIMIT_BYTES as u64 + 1);
-    assert!(
-        append_text_copy_page(
-            &over_limit,
-            &mut String::new(),
-            super::super::TextCopyPage {
-                source: over_limit.clone(),
-                offset: 0,
-                text: String::new(),
-                done: false,
-            }
-        )
-        .is_err()
-    );
     assert!(text_copy_remaining(Instant::now()).is_err());
+}
+
+#[test]
+fn a_conversation_prefix_can_visit_pages_over_the_clipboard_limit_and_cancel() {
+    use super::super::{TEXT_COPY_LIMIT_BYTES, TextCopyPage, TextCopyScope};
+
+    let source = super::super::TextCopySource {
+        scope: TextCopyScope::Conversation,
+        ..text_copy_source(1, TEXT_COPY_LIMIT_BYTES as u64 + 1)
+    };
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let (finished, finish) = crossbeam_channel::bounded(1);
+    let expected = source.clone();
+    let worker = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        handoff_handshake(&mut server, &mut codec);
+        let start: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatStart { session, .. } = start.request else {
+            panic!("start expected");
+        };
+        let chat_id = session.id;
+        handoff_reply(
+            &mut server,
+            &mut codec,
+            Some(start.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::ChatAttached {
+                    session,
+                    snapshot: Snapshot::default(),
+                },
+            },
+        );
+        for (start, text) in [(0, "猫"), (3, "犬")] {
+            let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            let ClientRequest::ChatCommand {
+                chat_id: requested_chat,
+                command: Command::ReadTextCopy { source, offset },
+            } = request.request
+            else {
+                panic!("prefix page expected");
+            };
+            assert_eq!(requested_chat, chat_id);
+            assert_eq!(source, expected);
+            assert_eq!(offset, start);
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                Some(request.request_id),
+                &handoff_proof(),
+                ServerMessage::Response {
+                    response: ServerResponse::ChatTextCopy {
+                        chat_id,
+                        page: TextCopyPage {
+                            source,
+                            offset,
+                            text: text.into(),
+                            done: false,
+                        },
+                    },
+                },
+            );
+        }
+        finish.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let client = ClientHandle::connect_on(
+        client,
+        omp_card(None, None),
+        Intent::Start,
+        None,
+        false,
+        None,
+        None,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert!(
+        client
+            .copy_text(source.clone())
+            .unwrap_err()
+            .contains("limit")
+    );
+    let mut visited = String::new();
+    let result = client.visit_conversation_text_pages(source, |page| {
+        visited.push_str(page);
+        visited.len() < 6
+    });
+    assert_eq!(result, Err("Text copy read cancelled".into()));
+    assert_eq!(visited, "猫犬");
+    assert!(client.inner.text_copy_pending.lock().unwrap().is_empty());
+    assert_eq!(client.inner.text_copies.load(Ordering::Acquire), 0);
+    finished.send(()).unwrap();
+    worker.join().unwrap();
 }
 
 #[test]
@@ -6521,6 +6612,115 @@ fn text_copy_replies_refuse_other_chat_and_other_response_types() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        handoff_handshake(&mut server, &mut codec);
+        let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatStart { session, .. } = request.request else {
+            panic!("expected chat attachment");
+        };
+        handoff_reply(
+            &mut server,
+            &mut codec,
+            Some(request.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::ChatAttached {
+                    session,
+                    snapshot: Snapshot::default(),
+                },
+            },
+        );
+        server
+    });
+    let (drained, disconnect) = crossbeam_channel::bounded(1);
+    let client = ClientHandle::connect_on(
+        client,
+        omp_card(None, None),
+        Intent::Start,
+        None,
+        false,
+        None,
+        None,
+        None,
+        move |wake| {
+            if matches!(wake, Wake::Disconnected(_)) {
+                drained.send(()).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    let server = peer.join().unwrap();
+
+    let requests = [
+        (
+            (|client: &ClientHandle| client.send(Command::Interrupt))
+                as fn(&ClientHandle) -> Result<(), String>,
+            "Chat is disconnected; exact reattachment is required",
+        ),
+        (
+            |client| {
+                client
+                    .file_changes(Command::LoadFileChanges {
+                        request_id: 1,
+                        after: None,
+                    })
+                    .map(|_| ())
+            },
+            "Chat is disconnected; retained file pages remain readable",
+        ),
+        (
+            |client| client.copy_text(text_copy_source(1, 100)).map(|_| ()),
+            "Chat is disconnected; text copy is unavailable",
+        ),
+    ];
+    let timeout = Duration::from_secs(5);
+    let (paused, parked) = crossbeam_channel::bounded(requests.len());
+    let (resume, ready) = crossbeam_channel::bounded(requests.len());
+    let callers = requests.map(|(request, expected)| {
+        let client = client.clone();
+        let (paused, ready) = (paused.clone(), ready.clone());
+        let (finished, result) = crossbeam_channel::bounded(1);
+        let caller = thread::spawn(move || {
+            REPLY_ADMISSION_GATE.with(|gate| gate.set(Some((paused, ready))));
+            let _ = finished.send(request(&client));
+        });
+        (caller, result, expected)
+    });
+    for _ in &callers {
+        parked
+            .recv_timeout(timeout)
+            .expect("caller reached admission");
+    }
+    // EOF ends the reader while the socket could still accept request writes.
+    server.shutdown(Shutdown::Write).unwrap();
+    disconnect
+        .recv_timeout(timeout)
+        .expect("reader drained replies");
+
+    // Hold the writer to prove callers return at admission, before attempting IO.
+    let writer = client.inner.wire.lock().unwrap();
+    for _ in &callers {
+        resume.send(()).unwrap();
+    }
+    let deadline = Instant::now() + timeout;
+    let results = callers
+        .map(|(caller, result, expected)| (caller, result.recv_deadline(deadline), expected));
+    // Release any caller that regresses into writing so the test can join it.
+    server.shutdown(Shutdown::Read).unwrap();
+    drop(writer);
+    for (caller, result, expected) in results {
+        caller.join().unwrap();
+        assert_eq!(result.expect(expected), Err(expected.to_string()));
+    }
+    assert!(client.inner.pending.lock().unwrap().is_empty());
+    assert!(client.inner.file_pending.lock().unwrap().is_empty());
+    assert!(client.inner.text_copy_pending.lock().unwrap().is_empty());
 }
 
 #[test]

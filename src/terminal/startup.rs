@@ -5,6 +5,7 @@ use std::{
     os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -37,6 +38,8 @@ pub enum HostedTerminalStartError {
     HostBinaryMissing(PathBuf),
     #[error(transparent)]
     EditorInstallation(io::Error),
+    #[error("could not start a thread to supervise cagentsd: {0}")]
+    ReaperThread(#[source] io::Error),
     #[error("could not launch cagentsd at {path}: {source}")]
     LaunchHost {
         path: PathBuf,
@@ -390,7 +393,14 @@ fn start_and_verify_daemon_at(
 ) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
     let started = Instant::now();
     let deadline = started + timeout;
-    let connection = start_daemon_at(socket, timeout, daemon_binary, scoped, launch);
+    let connection = start_daemon_at(
+        socket,
+        timeout,
+        daemon_binary,
+        scoped,
+        reserve_daemon_reaper,
+        launch,
+    );
     #[cfg(target_os = "macos")]
     if matches!(
         &connection,
@@ -520,18 +530,50 @@ fn verify_daemon_protocol(
     })
 }
 
+fn reserve_daemon_reaper() -> io::Result<mpsc::SyncSender<Child>> {
+    let (sender, receiver) = mpsc::sync_channel::<Child>(1);
+    thread::Builder::new()
+        .name("cagentsd-reaper".into())
+        .spawn(move || {
+            if let Ok(mut child) = receiver.recv() {
+                let _ = child.wait();
+            }
+        })?;
+    Ok(sender)
+}
+
+struct DaemonStartupChild {
+    child: Option<Child>,
+    reaper: mpsc::SyncSender<Child>,
+}
+
+impl Drop for DaemonStartupChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take()
+            && let Err(mpsc::SendError(mut child)) = self.reaper.send(child)
+        {
+            // The reserved waiter stays in recv until this one handoff. If that
+            // invariant breaks, reap here rather than losing the child during unwinding.
+            let _ = child.wait();
+        }
+    }
+}
+
 fn start_daemon_at(
     socket: &Path,
     timeout: Duration,
     daemon_binary: &Path,
     mut scoped: bool,
+    reserve_reaper: impl FnOnce() -> io::Result<mpsc::SyncSender<Child>>,
     mut launch: impl FnMut(bool) -> io::Result<Child>,
 ) -> Result<UnixStream, HostedTerminalStartError> {
     let launch_error = |source| HostedTerminalStartError::LaunchHost {
         path: daemon_binary.to_owned(),
         source,
     };
-    let mut child = match launch(scoped) {
+    // Child does not reap on drop. Secure a waiter before either launch path.
+    let reaper = reserve_reaper().map_err(HostedTerminalStartError::ReaperThread)?;
+    let child = match launch(scoped) {
         Ok(child) => child,
         Err(source) if scoped => {
             tracing::warn!(target: "cagents::terminal::hosted",%source, "could not launch daemon user scope; using process-group fallback");
@@ -540,14 +582,21 @@ fn start_daemon_at(
         }
         Err(source) => return Err(launch_error(source)),
     };
+    // Hand off the last successfully launched child on every exit, including unwinding.
+    let mut startup_child = DaemonStartupChild {
+        child: Some(child),
+        reaper,
+    };
     let started = Instant::now();
-    let result = loop {
-        let status = match child.try_wait() {
-            Ok(status) => status,
-            Err(error) => break Err(HostedTerminalStartError::HostStartup(error.to_string())),
-        };
+    loop {
+        let status = startup_child
+            .child
+            .as_mut()
+            .expect("startup owns its child until reaper handoff")
+            .try_wait()
+            .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?;
         match daemon_startup_ready(socket, timeout, started.elapsed(), status) {
-            Ok(Some(stream)) => break Ok(stream),
+            Ok(Some(stream)) => return Ok(stream),
             Ok(None) => thread::sleep(
                 DAEMON_READY_POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())),
             ),
@@ -560,21 +609,12 @@ fn start_daemon_at(
             {
                 tracing::warn!(target: "cagents::terminal::hosted",%status, "daemon user scope exited before readiness; using process-group fallback");
                 scoped = false;
-                let _ = child.wait();
-                child = match launch(false) {
-                    Ok(child) => child,
-                    Err(source) => break Err(launch_error(source)),
-                };
+                // try_wait already reaped the scope launcher.
+                startup_child.child = Some(launch(false).map_err(launch_error)?);
             }
-            Err(error) => break Err(error),
+            Err(error) => return Err(error),
         }
-    };
-    let _ = thread::Builder::new()
-        .name("cagentsd-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    result
+    }
 }
 
 fn systemd_user_manager_available() -> bool {

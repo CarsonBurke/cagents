@@ -18,6 +18,7 @@ use super::*;
 enum FakeWrite {
     Succeed,
     Fail,
+    Busy,
     /// A failure no rebase can address.
     FailDiskFull,
     /// A base generation storage rejected.
@@ -78,6 +79,10 @@ impl FakeStore {
             FakeWrite::Fail => Err(StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "TOKEN=secret terminal output must never reach health",
+            ))),
+            FakeWrite::Busy => Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
             ))),
             FakeWrite::FailDiskFull => Err(StoreError::Io(std::io::Error::from_raw_os_error(
                 libc::ENOSPC,
@@ -2423,9 +2428,13 @@ fn empty_writes() -> PendingWrites {
 }
 
 #[test]
-fn chat_recovery_io_failure_is_acknowledged_without_a_later_retry() {
-    for kind in [ChatRecoveryKind::Account, ChatRecoveryKind::Upgrade] {
-        let store = FakeStore::new([FakeWrite::FailDiskFull, FakeWrite::Succeed]);
+fn chat_recovery_reports_busy_and_permanent_failures_without_a_later_retry() {
+    for (kind, failure) in [
+        (ChatRecoveryKind::Account, FakeWrite::FailDiskFull),
+        (ChatRecoveryKind::Upgrade, FakeWrite::FailDiskFull),
+        (ChatRecoveryKind::Upgrade, FakeWrite::Busy),
+    ] {
+        let store = FakeStore::new([failure, FakeWrite::Succeed]);
         let source = crate::chat::Session {
             id: TerminalId::new(),
             proof: None,
@@ -2469,7 +2478,11 @@ fn chat_recovery_io_failure_is_acknowledged_without_a_later_retry() {
             writes.flush(&store).is_empty(),
             "failure belongs to the explicit request"
         );
-        assert!(receipt.recv().unwrap().is_err());
+        assert!(matches!(
+            (failure, receipt.recv().unwrap()),
+            (FakeWrite::Busy, Err(ChatRebindError::Busy(_)))
+                | (FakeWrite::FailDiskFull, Err(ChatRebindError::Failed(_)))
+        ));
         assert!(writes.is_settled());
         writes.rearm_quarantine();
         assert!(writes.flush(&store).is_empty());

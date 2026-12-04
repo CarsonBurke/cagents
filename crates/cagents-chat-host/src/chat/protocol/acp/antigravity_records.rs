@@ -18,7 +18,7 @@ struct QuestionRecord {
 }
 
 impl saved::Fact for QuestionRecord {
-    const KIND: &'static str = "antigravity-question-records";
+    const KIND: &'static str = saved::QUESTIONS;
     const LABEL: &'static str = "Antigravity question record";
     // A transcript output is at most 1 MiB plus its truncation note.
     // JSON escaping can expand one byte to six.
@@ -63,9 +63,15 @@ fn validate_scope(scope: &str) -> Result<(), String> {
 pub(super) struct Records {
     root: PathBuf,
     home: PathBuf,
-    fingerprint: OnceCell<Sha256>,
+    fingerprint: OnceCell<FingerprintedHome>,
     #[cfg(test)]
     pub(super) fail_permission_writes: std::cell::Cell<u8>,
+}
+
+struct FingerprintedHome {
+    directory: PathBuf,
+    inode: u64,
+    digest: Sha256,
 }
 
 impl Records {
@@ -90,7 +96,7 @@ impl Records {
         })
     }
 
-    fn fingerprint(home: &Path) -> io::Result<Option<Sha256>> {
+    fn fingerprint(home: &Path) -> io::Result<Option<FingerprintedHome>> {
         let home = match home.canonicalize() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result?,
@@ -106,10 +112,14 @@ impl Records {
         // A mount can get a new device number without changing its directory.
         scope.update(metadata.ino().to_be_bytes());
         scope.update(home.as_os_str().as_bytes());
-        Ok(Some(scope))
+        Ok(Some(FingerprintedHome {
+            directory: home,
+            inode: metadata.ino(),
+            digest: scope,
+        }))
     }
 
-    fn scope(&self, session: &str) -> Option<String> {
+    pub(super) fn scope(&self, session: &str) -> Option<String> {
         self.permission_scope(session).ok().flatten()
     }
 
@@ -156,7 +166,7 @@ impl Records {
             let _ = self.fingerprint.set(fingerprint);
         }
         Ok(self.fingerprint.get().map(|fingerprint| {
-            let mut scope = fingerprint.clone();
+            let mut scope = fingerprint.digest.clone();
             scope.update([0]);
             scope.update(session.as_bytes());
             format!("{:x}", scope.finalize())
@@ -167,6 +177,15 @@ impl Records {
         let Some(scope) = self.scope(session) else {
             return;
         };
+        let source = uuid::Uuid::try_parse(session)
+            .ok()
+            .filter(|id| id.to_string() == session)
+            .zip(self.fingerprint.get())
+            .map(|(session, home)| saved::Source::Antigravity {
+                home: home.directory.clone(),
+                inode: home.inode,
+                session,
+            });
         if let Err(error) = saved::save(
             &self.root,
             &scope,
@@ -174,6 +193,7 @@ impl Records {
                 call: call_key(call),
                 output: output.to_owned(),
             },
+            source.as_ref(),
         ) {
             tracing::warn!(%error, "Cannot save Antigravity question record");
         }

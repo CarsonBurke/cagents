@@ -340,7 +340,12 @@ trait FloorSource {
         daemon: &impact::DaemonImpact,
         chat: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, UpdateError>;
-    fn retain_closed_queue(&mut self, _chat: &crate::chat::Session) {}
+    fn retain_closed_queue(
+        &mut self,
+        _chat: &crate::chat::Session,
+        _record: crate::upgrade::floor::Record,
+    ) {
+    }
     fn final_queue_census(&self) -> Option<&super::resume_census::Capture> {
         None
     }
@@ -671,17 +676,45 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         if let Some(point) = update_resume_point(&chat.launch, &snapshot) {
             self.survivors.resume_points.insert(chat.id, point);
         }
-        if chat.launch.session_id.is_some() && self.resume_census.contains(chat.id) {
+        if !chat.native_continuity.retains_provider()
+            || chat.launch.session_id.is_some() && self.resume_census.contains(chat.id)
+        {
             self.closed_queue_client = Some((chat, client));
         }
         Ok(snapshot)
     }
-    fn retain_closed_queue(&mut self, chat: &crate::chat::Session) {
-        if let Some((closed, mut client)) = self.closed_queue_client.take()
-            && &closed == chat
-            && let Ok(Some(queue)) = client.read_exited_chat_queue(closed.clone())
+    fn retain_closed_queue(
+        &mut self,
+        chat: &crate::chat::Session,
+        mut record: crate::upgrade::floor::Record,
+    ) {
+        let Some((closed, mut client)) = self
+            .closed_queue_client
+            .take()
+            .filter(|(closed, _)| closed == chat)
+        else {
+            return;
+        };
+        let Ok(Some(queue)) = client.read_exited_chat_queue(closed.clone()) else {
+            return;
+        };
+        self.resume_census.confirm_exit(&closed, &queue);
+        if closed.native_continuity.retains_provider() {
+            return;
+        }
+        let ids = queue
+            .messages
+            .iter()
+            .map(|message| message.id.clone())
+            .collect();
+        // The optional update census only keeps a preview and is replaced by
+        // the next job. Acknowledge only after the exact queue is durable in
+        // the stopped pane record, where History can still recover it.
+        if record.retain_exited_queue(&closed, queue)
+            && let Err(error) = retain_floor(self.guard, record)
+                .and_then(|()| client.commit_exited_chat_queue(closed, ids))
         {
-            self.resume_census.confirm_exit(&closed, &queue);
+            tracing::warn!(%error, "could not transfer the closed queue to stopped pane recovery");
         }
     }
     fn final_queue_census(&self) -> Option<&super::resume_census::Capture> {
@@ -1435,7 +1468,7 @@ fn quiesce_inner(
             let retained = ended
                 .acknowledge_snapshot(&chat, snapshot)
                 .map_err(invalid)
-                .and_then(|()| source.retain(daemon, ended));
+                .and_then(|()| source.retain(daemon, ended.clone()));
             if let Err(error) = retained {
                 for item in completed.iter_mut().filter(|item| item.id == chat.id) {
                     recovery_not_confirmed(item);
@@ -1443,7 +1476,7 @@ fn quiesce_inner(
                 source.ended(completed, false, *background_tasks);
                 return Err(error);
             }
-            source.retain_closed_queue(&chat);
+            source.retain_closed_queue(&chat, ended);
         }
         let current = source.observe()?;
         let daemon = current

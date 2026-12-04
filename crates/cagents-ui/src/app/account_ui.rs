@@ -1381,6 +1381,12 @@ pub struct Restored {
     entry: Option<Entry>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum RegistrySaveOrigin {
+    Requested,
+    Background,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     RemoteHomeReady(
@@ -1459,7 +1465,10 @@ pub enum Action {
     /// The registry was read again, as another window may have changed it.
     RegistryLoaded(Result<Registry, String>),
     /// A change this window made to the registry was written, or was not.
-    Saved(Result<Registry, RequestError>),
+    Saved {
+        origin: RegistrySaveOrigin,
+        result: Result<Registry, RequestError>,
+    },
     /// Starts adding an account; `device` asks Codex for a device code
     /// rather than a browser hand-off.
     Add {
@@ -3303,6 +3312,7 @@ impl Cagents {
     /// result as [`Action::Saved`].
     fn save_registry(
         &mut self,
+        origin: RegistrySaveOrigin,
         change: impl FnOnce(&mut Registry) + Send + 'static,
     ) -> Task<Message> {
         if crate::device::is_remote() {
@@ -3331,7 +3341,7 @@ impl Cagents {
                 .await
                 .map_err(|error| RequestError::Failed(error.to_string()))
                 .and_then(|result| result);
-                Message::AccountUi(Action::Saved(result))
+                Message::AccountUi(Action::Saved { origin, result })
             });
         }
         let Some(store) = self.account_ui.store.clone() else {
@@ -3352,7 +3362,7 @@ impl Cagents {
                         .map_err(|error| error.to_string())
                 })
                 .map_err(RequestError::Failed);
-            Message::AccountUi(Action::Saved(result))
+            Message::AccountUi(Action::Saved { origin, result })
         })
     }
 
@@ -4143,7 +4153,7 @@ impl Cagents {
                     Task::none()
                 }
                 Err(RequestError::Failed(error)) => {
-                    self.status = Some(TransientNotice::error(error));
+                    self.status = Some(TransientNotice::error(error).answering_request());
                     Task::none()
                 }
             },
@@ -4201,7 +4211,7 @@ impl Cagents {
                 let recipe = match result {
                     Ok(recipe) => recipe,
                     Err(error) => {
-                        self.status = Some(TransientNotice::error(error));
+                        self.status = Some(TransientNotice::error(error).answering_request());
                         return Task::none();
                     }
                 };
@@ -4245,9 +4255,12 @@ impl Cagents {
                             .map(|project| (project.id, project.repository.clone()))
                             .collect::<Vec<_>>();
                         if registry.migrate_project_ids(&projects) {
-                            migration = self.save_registry(move |registry| {
-                                registry.migrate_project_ids(&projects);
-                            });
+                            migration = self.save_registry(
+                                RegistrySaveOrigin::Background,
+                                move |registry| {
+                                    registry.migrate_project_ids(&projects);
+                                },
+                            );
                         }
                         self.account_ui.set_registry(registry);
                         self.recover_logins();
@@ -4472,7 +4485,9 @@ impl Cagents {
                     // Omp chooses its own account for new conversations.
                     Task::none()
                 } else {
-                    self.save_registry(move |registry| registry.set_default(&account))
+                    self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
+                        registry.set_default(&account)
+                    })
                 };
                 Task::batch([probe, save])
             }
@@ -4499,7 +4514,7 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                self.save_registry(move |registry| {
+                self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
                     adopt_reported_login(registry, &expected, &identity)
                 })
             }
@@ -4554,7 +4569,7 @@ impl Cagents {
                         Task::none()
                     };
                     let save = if migrate {
-                        self.save_registry(move |registry| {
+                        self.save_registry(RegistrySaveOrigin::Background, move |registry| {
                             registry.migrate_project_ids(&projects);
                         })
                     } else {
@@ -4568,7 +4583,7 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::Saved(result) => {
+            Action::Saved { origin, result } => {
                 match result {
                     Ok(registry) => self.account_ui.set_registry(registry),
                     // Refused before anything was saved: the accounts still
@@ -4581,9 +4596,13 @@ impl Cagents {
                         )));
                     }
                     Err(RequestError::Failed(error)) => {
-                        self.status = Some(TransientNotice::error(format!(
+                        let notice = TransientNotice::error(format!(
                             "The change to your accounts could not be saved: {error}"
-                        )));
+                        ));
+                        self.status = Some(match origin {
+                            RegistrySaveOrigin::Requested => notice.answering_request(),
+                            RegistrySaveOrigin::Background => notice,
+                        });
                     }
                 }
                 Task::none()
@@ -4672,7 +4691,8 @@ impl Cagents {
                         self.status = Some(
                             TransientNotice::error("Could not use that account home.")
                                 .with_details(self.account_ui.address_display.text(&error))
-                                .with_key(NoticeKey::AccountLink),
+                                .with_key(NoticeKey::AccountLink)
+                                .answering_request(),
                         );
                         Task::none()
                     }
@@ -4814,9 +4834,10 @@ impl Cagents {
                     None => self.check_logins(),
                 }
             }
-            Action::SetAutomatic(provider) => {
-                self.save_registry(move |registry| registry.set_automatic(provider))
-            }
+            Action::SetAutomatic(provider) => self
+                .save_registry(RegistrySaveOrigin::Requested, move |registry| {
+                    registry.set_automatic(provider)
+                }),
             Action::SetDefault(id) => {
                 self.account_ui.table.close_popups();
                 let Some(account) = self
@@ -4827,7 +4848,9 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                self.save_registry(move |registry| registry.set_default(&account))
+                self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
+                    registry.set_default(&account)
+                })
             }
             Action::SetProjectDefault(project, id) => {
                 self.account_ui.table.close_popups();
@@ -4846,7 +4869,7 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                self.save_registry(move |registry| {
+                self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
                     registry.set_project_default(&repository, &account)
                 })
             }
@@ -4859,7 +4882,7 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                self.save_registry(move |registry| {
+                self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
                     registry.clear_project_default(&repository, provider)
                 })
             }
@@ -4905,7 +4928,9 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                self.save_registry(move |registry| registry.set_label(&account, Some(draft)))
+                self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
+                    registry.set_label(&account, Some(draft))
+                })
             }
             Action::RenameCancel => {
                 self.account_ui.table.rename = None;
@@ -4947,7 +4972,7 @@ impl Cagents {
                     .registry_key()
                     .and_then(|key| self.account_ui.registry.find(key))
                     .cloned();
-                self.save_registry(move |registry| {
+                self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
                     if registry.find(key) == expected.as_ref()
                         && retained.registry_key().and_then(|key| registry.find(key))
                             == expected_retained.as_ref()
@@ -4990,7 +5015,7 @@ impl Cagents {
                     ))),
                 };
                 match notice {
-                    Some(notice) => self.status = Some(notice.with_key(key)),
+                    Some(notice) => self.status = Some(notice.with_key(key).answering_request()),
                     None => self.resolve_notice(key),
                 }
                 Task::none()
@@ -5106,7 +5131,7 @@ impl Cagents {
         if !learns {
             return Task::none();
         }
-        self.save_registry(move |registry| {
+        self.save_registry(RegistrySaveOrigin::Background, move |registry| {
             registry.observe_identity(key, &identity);
         })
     }
@@ -5745,11 +5770,14 @@ impl Cagents {
         let (key, home, program, search_path) = match result {
             Ok(ready) => ready,
             Err(error) => {
-                self.status = Some(TransientNotice::error(format!(
-                    "{} {} account could not be added: {error}",
-                    article(provider, true),
-                    provider.label()
-                )));
+                self.status = Some(
+                    TransientNotice::error(format!(
+                        "{} {} account could not be added: {error}",
+                        article(provider, true),
+                        provider.label()
+                    ))
+                    .answering_request(),
+                );
                 return Task::none();
             }
         };
@@ -15207,6 +15235,7 @@ mod app_tests {
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
             return;
         };
+        probe::set_fixture_search_path(root.clone().into_os_string());
         let home = root.join("existing");
         std::fs::create_dir(&home).unwrap();
         let home = home.canonicalize().unwrap();
@@ -15352,9 +15381,10 @@ mod app_tests {
         // accounts as the device has them.
         let mut app = context_inspector_test_app(false);
         let registry = app.account_ui.registry.clone();
-        let _ = app.update(Message::AccountUi(Action::Saved(refused(
-            ListHeld::Registry,
-        ))));
+        let _ = app.update(Message::AccountUi(Action::Saved {
+            origin: RegistrySaveOrigin::Requested,
+            result: refused(ListHeld::Registry),
+        }));
         assert_eq!(app.account_ui.registry, registry);
         let entries = app.notices.recent().collect::<Vec<_>>();
         assert!(
@@ -15363,6 +15393,32 @@ mod app_tests {
             "{:?}",
             notice_messages(&app)
         );
+    }
+
+    #[test]
+    fn only_requested_account_save_failures_survive_the_daemon_health_banner() {
+        let health = crate::daemon_health::State::Unreachable {
+            since: std::time::SystemTime::UNIX_EPOCH,
+        };
+        let mut app = context_inspector_test_app(false);
+        let reason = "the daemon closed the connection before responding";
+        for (origin, expected) in [
+            (RegistrySaveOrigin::Background, false),
+            (RegistrySaveOrigin::Requested, true),
+        ] {
+            drop(app.update_account_ui(Action::Saved {
+                origin,
+                result: Err(RequestError::Failed(reason.into())),
+            }));
+            let notice = app.status.take().expect("the save outcome is reported");
+            app.report_notice_under(notice, &health);
+            assert_eq!(
+                app.notices
+                    .recent()
+                    .any(|entry| entry.notice.message.contains(reason)),
+                expected
+            );
+        }
     }
 
     /// A sign-in recovered from an earlier run is taken up quietly, but once

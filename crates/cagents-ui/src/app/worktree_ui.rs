@@ -1879,9 +1879,7 @@ impl Cagents {
                 .worktrees
                 .iter()
                 .filter(|worktree| available(&worktree.path))
-                .min_by_key(|worktree| {
-                    !sidebar::is_primary_worktree(&project.repository, &worktree.path)
-                })
+                .min_by_key(|worktree| !project.is_primary_worktree(&worktree.path))
                 .map(|worktree| worktree.path.clone())
                 .or_else(|| {
                     (project.kind == ProjectKind::Folder && available(&project.repository))
@@ -4381,7 +4379,7 @@ mod tests {
         let entry = &app.sidebar_model.projects[0];
         assert_eq!(
             sidebar::worktrees_in_display_order(
-                &entry.repository,
+                entry,
                 crate::settings::WorktreeSort::Newest,
                 entry.worktrees.iter(),
             )

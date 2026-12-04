@@ -22,7 +22,10 @@ use crate::{
 use super::{
     control_gate::{self, ControlGate, Exclusive, Shared, WaitFailure},
     delivery::DeliveryQueue,
-    state::{ClientId, HostState, SharedHost, send_error, spawn_terminal},
+    state::{
+        ClientId, DescriptorProjection, HostState, SharedHost, resolve_current_transcript,
+        send_error, spawn_terminal,
+    },
 };
 
 pub(super) mod older_clients;
@@ -220,6 +223,7 @@ fn may_release_retention(request: &ClientRequest) -> bool {
             | ClientRequest::ReadMobileBridges { .. }
             | ClientRequest::WatchDeviceStats
             | ClientRequest::ProviderStatus
+            | ClientRequest::DaemonStatus
     )
 }
 
@@ -501,37 +505,40 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
         let hold = matches!(request, ClientRequest::Attach { .. }).then(|| delivery.replay_hold());
         // Register even before ordinary exit starts: its writer can enter
         // after process_request releases control, before this reply is queued.
+        // Retrying shutdown can also let the worker finish before the stop reply.
         // The final HostMutex seal closes acquisition before any handler effect.
-        let _custody_reply = if matches!(
-            &request,
-            ClientRequest::ChatStart { .. }
-                | ClientRequest::ChatStartInPane { .. }
-                | ClientRequest::ChatStartSelected { .. }
-                | ClientRequest::ChatResumeDirect { .. }
-                | ClientRequest::CloseTerminalChecked { .. }
-                | ClientRequest::CloseTerminalSource { .. }
-                | ClientRequest::ReleaseCompletedTerminal { .. }
-                | ClientRequest::ShutdownTerminal { .. }
-                | ClientRequest::ChatClose { .. }
-                | ClientRequest::ChatCloseRetained { .. }
-                | ClientRequest::DeviceOperation {
-                    operation: crate::device_service::Operation::CloseSessions(_)
-                        | crate::device_service::Operation::CloseTerminalRetained(_)
-                        | crate::device_service::Operation::Git {
-                            operation:
-                                crate::device_service::GitOperation::CloseAndRemoveWorktree { .. },
-                            ..
-                        },
-                }
-                | ClientRequest::Agent {
-                    operation: crate::agent_execution::Operation::Close(_)
-                        | crate::agent_execution::Operation::CloseInterrupted { .. },
-                    ..
-                }
-        ) || matches!(
-            &request,
-            ClientRequest::ChatLostProcesses { end, .. } if !end.is_empty()
-        ) {
+        let _custody_reply = if exit_retry_request(&request)
+            || matches!(
+                &request,
+                ClientRequest::ChatStart { .. }
+                    | ClientRequest::ChatStartInPane { .. }
+                    | ClientRequest::ChatStartSelected { .. }
+                    | ClientRequest::ChatResumeDirect { .. }
+                    | ClientRequest::CloseTerminalChecked { .. }
+                    | ClientRequest::CloseTerminalSource { .. }
+                    | ClientRequest::ReleaseCompletedTerminal { .. }
+                    | ClientRequest::ShutdownTerminal { .. }
+                    | ClientRequest::ChatClose { .. }
+                    | ClientRequest::ChatCloseRetained { .. }
+                    | ClientRequest::DeviceOperation {
+                        operation: crate::device_service::Operation::CloseSessions(_)
+                            | crate::device_service::Operation::CloseTerminalRetained(_)
+                            | crate::device_service::Operation::Git {
+                                operation:
+                                    crate::device_service::GitOperation::CloseAndRemoveWorktree { .. },
+                                ..
+                            },
+                    }
+                    | ClientRequest::Agent {
+                        operation: crate::agent_execution::Operation::Close(_)
+                            | crate::agent_execution::Operation::CloseInterrupted { .. },
+                        ..
+                    }
+            )
+            || matches!(
+                &request,
+                ClientRequest::ChatLostProcesses { end, .. } if !end.is_empty()
+            ) {
             match CustodyReply::new(&host, client_id) {
                 Ok(reply) => Some(reply),
                 Err(error) => {
@@ -649,11 +656,23 @@ fn exit_inspection_request(request: &ClientRequest) -> bool {
         request,
         ClientRequest::BuildInfo
             | ClientRequest::StartupState
+            | ClientRequest::DaemonStatus
             | ClientRequest::List
             | ClientRequest::ListPage { .. }
             | ClientRequest::ReadTerminalLineage { .. }
             | ClientRequest::ListResidentTerminals
             | ClientRequest::Authenticate { .. }
+    )
+}
+
+fn exit_retry_request(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::Shutdown
+            | ClientRequest::ShutdownV1 {
+                version: SHUTDOWN_VERSION,
+                operation: ShutdownOperation::Stop { .. },
+            }
     )
 }
 
@@ -696,9 +715,11 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
             | ClientRequest::TerminalAcknowledge { .. }
             | ClientRequest::AcknowledgeRedraw { .. }
             | ClientRequest::WatchTerminals
+            | ClientRequest::ShutdownTerminal { .. }
             | ClientRequest::CloseTerminalChecked { .. }
             | ClientRequest::CloseTerminalSource { .. }
-    ) {
+    ) || (state.ordinary_exit_cleanup_failed() && exit_retry_request(request))
+    {
         return Ok(());
     }
     if let ClientRequest::ShutdownV1 { version, .. } = request
@@ -1627,7 +1648,7 @@ fn process_wire_request(
     }
     // Inventory decisions and commit must wait for all previously admitted
     // effects, including provider closes that finish outside HostState.
-    let (_exclusive, _shared) = match exclusive_patience(&request) {
+    let (_exclusive, shared) = match exclusive_patience(&request) {
         Some(patience) => {
             let deadline = Instant::now() + patience;
             let exclusive = if let Some(stream) = stream {
@@ -1687,9 +1708,16 @@ fn process_wire_request(
     // publishing a preflight capability or requesting termination. This only
     // observes custody already published now; quarantine can publish later.
     // A malformed wire revision keeps its existing UnsupportedVersion result.
-    let shutdown_admission = matches!(&request, ClientRequest::Shutdown)
+    let shutdown_request = matches!(&request, ClientRequest::Shutdown)
         || matches!(&request, ClientRequest::ShutdownV1 { version, .. }
             if *version == SHUTDOWN_VERSION);
+    // Retrying an already committed stop only schedules another custody check.
+    let shutdown_admission = shutdown_request
+        && !(exit_retry_request(&request)
+            && host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ordinary_exit_cleanup_failed());
     // An update's review refuses too: preparing the update it confirms
     // would, after the update interrupted every running turn.
     if (shutdown_admission || matches!(&request, ClientRequest::UpgradeImpact { .. }))
@@ -1764,12 +1792,12 @@ fn process_wire_request(
         after_generation,
     } = request
     {
-        return super::chat::read_presentation(host, client_id, chat_id, after_generation)
+        return super::chat::read_presentation(host, client_id, chat_id, after_generation, shared)
             .map(|response| (response, Vec::new(), false))
             .map_err(WireFailure::from);
     }
     let (response, extras, shutdown) =
-        process_admitted_request(host, client_id, request, _shared, false, stream)?;
+        process_admitted_request(host, client_id, request, shared, false, stream)?;
     Ok((response.into(), extras, shutdown))
 }
 
@@ -1843,7 +1871,7 @@ fn process_admitted_request(
     host: &SharedHost,
     client_id: ClientId,
     request: ClientRequest,
-    _shared: Option<Shared<'_>>,
+    mut _shared: Option<Shared<'_>>,
     inventory_close: bool,
     stream: Option<&UnixStream>,
 ) -> Result<RequestOutcome, ProtocolError> {
@@ -2466,6 +2494,15 @@ fn process_admitted_request(
             Vec::new(),
             false,
         )),
+        ClientRequest::DaemonStatus => {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let status = crate::terminal_ipc::DaemonStatus {
+                version: crate::version().into(),
+                startup: state.startup_state(),
+                shutdown: Some(state.shutdown_state()),
+            };
+            Ok((ServerResponse::DaemonStatus(status), Vec::new(), false))
+        }
         ClientRequest::PrepareUpgrade {
             capability,
             relaunch_agents,
@@ -2645,7 +2682,7 @@ fn process_admitted_request(
         | ClientRequest::ChatCapacitySet { .. }
         | ClientRequest::ChatReleaseInspect { .. }
         | ClientRequest::ChatRelease { .. }) => {
-            let response = super::chat::process(host, client_id, request)?;
+            let response = super::chat::process_admitted(host, client_id, request, &mut _shared)?;
             let mut extras = Vec::new();
             if let ServerResponse::ChatAttached { session, .. } = &response {
                 // The courier tells a new subscriber the conversation's usage limit.
@@ -2664,10 +2701,7 @@ fn process_admitted_request(
             false,
         )),
         ClientRequest::List => {
-            let terminals = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .list(client_id);
+            let terminals = super::state::inventory::list(host, client_id);
             Ok((
                 listed_in_one_reply(terminals, LIST_REPLY_LIMIT)?,
                 Vec::new(),
@@ -2675,10 +2709,8 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::ListPage { after } => {
-            let (terminals, complete) = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .next_terminal_page(client_id, after, LIST_PAGE_BYTES)?;
+            let (terminals, complete) =
+                super::state::inventory::next_page(host, client_id, after, LIST_PAGE_BYTES)?;
             Ok((
                 ServerResponse::ListedPage {
                     terminals,
@@ -2870,13 +2902,7 @@ fn process_admitted_request(
             } else {
                 spawn_terminal(host, client_id, session, options)?
             };
-            {
-                let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Every other observer learns that this terminal exists here,
-                // and only here: a spawn is the one inventory edge that no
-                // redraw, event or snapshot broadcast implies.
-                state.announce_created(client_id, terminal.session.id);
-            };
+            HostState::announce_created(host, client_id, terminal.session.id);
             let snapshot = super::state::client_snapshot(host, client_id, terminal.session.id, 0)?;
             let mut extras = snapshot
                 .map(|snapshot| ServerMessage::Snapshot {
@@ -2905,13 +2931,7 @@ fn process_admitted_request(
             tracing::debug!(target: "cagents::pane_open", stage = "spawn_received", terminal = %terminal_id);
             let terminal =
                 super::state::spawn_pending_terminal(host, client_id, pane, terminal_id, options)?;
-            {
-                let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Every other observer learns that this terminal exists here,
-                // and only here: a spawn is the one inventory edge that no
-                // redraw, event or snapshot broadcast implies.
-                state.announce_created(client_id, terminal.session.id);
-            };
+            HostState::announce_created(host, client_id, terminal.session.id);
             let snapshot = super::state::client_snapshot(host, client_id, terminal.session.id, 0)?;
             let mut extras = snapshot
                 .map(|snapshot| ServerMessage::Snapshot {
@@ -2935,6 +2955,8 @@ fn process_admitted_request(
             let (terminal, events, worker) = {
                 let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
+                let terminal =
+                    DescriptorProjection::new(terminal, &state.terminals[&terminal_id].handle);
                 state.resume_presentation(client_id, terminal_id, after_generation);
                 let events = state.replay_events(terminal_id, after_event_sequence)?;
                 let worker = state.worker_marker(terminal_id)?;
@@ -2942,6 +2964,7 @@ fn process_admitted_request(
             };
             let snapshot =
                 super::state::client_snapshot(host, client_id, terminal_id, after_generation)?;
+            let terminal = terminal.resolve_transcript();
             let mut extras = replay_messages(
                 terminal_id,
                 events,
@@ -3084,6 +3107,10 @@ fn process_admitted_request(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .history_handle(client_id, terminal_id)?;
+            #[cfg(feature = "development")]
+            if reply_fixture::refuse_clear_scrollback() {
+                return Err(send_error(crate::terminal::TerminalSendError::Full));
+            }
             handle.clear_scrollback().map_err(send_error)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
@@ -3598,10 +3625,23 @@ fn prepare_resume(
             continue;
         }
         let (terminal, events, worker) = {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let Ok(terminal) = attach_for_replay(&mut state, client_id, cursor.terminal_id) else {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state
+                .ensure_retention_available(&[cursor.terminal_id])
+                .is_err()
+            {
+                continue;
+            }
+            let Some((mut state, transcript)) =
+                resolve_current_transcript(host, state, cursor.terminal_id)
+            else {
                 continue;
             };
+            let Ok(mut terminal) = attach_for_replay(&mut state, client_id, cursor.terminal_id)
+            else {
+                continue;
+            };
+            terminal.transcript = transcript;
             let size = crate::terminal_ipc::encoding_for(version, || {
                 postcard::experimental::serialized_size(&terminal)
             })

@@ -1,6 +1,8 @@
 //! The top of a chat's or terminal's inspector: what its agent is doing and
-//! where it works. A chat's subagents are not summed up here: the strip of
-//! agent tabs above its composer lists each one and opens its chooser.
+//! where it works. A chat's subagents are not listed here: the strip of
+//! agent tabs above its composer lists each one and opens its chooser. While
+//! they alone are at work, the block says so rather than Ready, as the chat's
+//! tab, sidebar row and Work card still spin.
 //!
 //! The block has the same rows whatever its pane reports, so a status that
 //! arrives, changes or has nothing to say yet never moves the sections

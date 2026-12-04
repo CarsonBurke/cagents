@@ -363,6 +363,7 @@ def forwarded_environment(environment):
         if name.startswith(("RUST_", "CARGO_TERM_", "CARGO_PROFILE_")) or name in (
             "RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_INCREMENTAL", "CARGO_ENCODED_RUSTFLAGS",
             "CARGO_ENCODED_RUSTDOCFLAGS", "NEXTEST_PROFILE", "GHOSTTY_VT_OPTIMIZE",
+            "CAGENTS_BUILD_IDLE", "CAGENTS_BUILD_YIELD",
         ):
             kept[name] = value
         elif name.startswith("CAGENTS_") and not name.startswith("CAGENTS_BUILD_") \
@@ -646,7 +647,7 @@ def real_cargo(environment):
 TOOLS = ("build-host", "memory-capped", "cargo-gate-rustc-guard", "cargo-incremental-retry.py",
          "cargo_lease_timing.py")
 OPTIONAL_TOOLS = ("cargo-host-test-helper.py", "cargo_artifacts.py")
-TIMED_LEASE = "test:2:run"
+TIMED_COMMANDS = ("build", "check", "clippy", "test")
 
 
 LEASE_PROOF = r'''
@@ -916,7 +917,7 @@ timing = types.ModuleType("cargo_lease_timing")
 sys.modules[timing.__name__] = timing
 exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
-TIMED_LEASE = {TIMED_LEASE!r}
+TIMED_COMMANDS = {TIMED_COMMANDS!r}
 ''' + r'''
 import base64, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
@@ -2219,7 +2220,7 @@ if command == "lease":
                 if build and claimed(index).get("build") == build
                 and claimed(index).get("key") == key and leased(os.path.join(base, f"slot-{index}"))]
         if same:
-            return same, "same"
+            return same, set(), True
         indices = existing[:]
         # The first slot is always made; the disk floor below governs it. A
         # further one needs room for its build output beyond what the slots
@@ -2233,16 +2234,40 @@ if command == "lease":
         pending = SLOT_DISK * sum(1 for index in existing if growing(index))
         if not existing or len(existing) < slots and free() - floor - pending >= SLOT_DISK:
             indices.append(max(existing, default=-1) + 1)
+        owners = {index: owner(index) for index in indices}
+        built_indices = {index for index in existing if built(index)}
+        distances = {index: distance(index) for index in built_indices}
+        released = {index: time.time() - released_at(index) for index in built_indices}
+        # Leave a genuinely warm own slot first. Moving to a foreign slot
+        # is worth it for an exact match or a saving at least as large as
+        # rebuilding the command, after charging for breaking its affinity.
+        own_distances = [distances.get(index, UNBUILT) for index in existing if owners[index] == key]
+        own_distance = (min(own_distances, default=float("inf"))
+                        if None not in own_distances else None)
+        preferred = set()
+        if own_distance is not None and own_distance >= 100:
+            for index, cost in distances.items():
+                if owners[index] == key or cost is None:
+                    continue
+                penalty = ACTIVE_COST if released[index] < ACTIVE_SECONDS else 0
+                worth_moving = cost == 0 or (own_distances and cost < UNBUILT
+                                             and cost + penalty + UNBUILT <= own_distance)
+                if worth_moving and not leased(os.path.join(base, f"slot-{index}")):
+                    preferred.add(index)
+
         def order(index):
-            own, made = owner(index) == key, built(index)
+            own, made = owners[index] == key, index in built_indices
             # This checkout's own slots, the one it used last first; another
             # checkout's, by distance band and then the one leased least
             # lately first; empty ones, and then a new one, in turn.
             recency = -leased_at(index) if own else leased_at(index) if made else 0
-            band = distance_band(distance(index), time.time() - released_at(index)) \
+            band = distance_band(distances[index], released[index]) \
                 if made and not own else 0
-            return (not own, not made, band, recency, index)
-        return sorted(indices, key=order), None
+            # Rank several preferred alternatives by their effective costs.
+            cost = distances[index] + (ACTIVE_COST if released[index] < ACTIVE_SECONDS else 0) \
+                if index in preferred else 0
+            return (index not in preferred, cost, not own, not made, band, recency, index)
+        return sorted(indices, key=order), preferred, False
     # Whether this lease waits for its checkout's own slot, held by
     # another of its commands, rather than take another checkout's: since
     # when, and until when the record of leases says it is worth it.
@@ -2275,26 +2300,30 @@ if command == "lease":
             return False
         return True
     while True:
-        order, why = candidates()
-        if own_wait is not None and not waiting_for_own(order):
+        order, preferred, same = candidates()
+        if own_wait is not None and (preferred or not waiting_for_own(order)):
             # Given up: back in line, then on to another slot.
+            if own_wait is not None:
+                own_waited = time.time() - own_wait[0]
+                own_wait = None
             queue = join_queue()
-            order, why = candidates()
-        if why != "same" and queue.closed and own_wait is None:
+            order, preferred, same = candidates()
+        if not same and queue.closed and own_wait is None:
             # The build it waited for has ended: back in line, behind the
             # builds that went on meanwhile.
             queue = join_queue()
-            order, why = candidates()
+            order, preferred, same = candidates()
         # A slot is taken only from the head of the queue: one that waited
         # for the same build, once it ends, gets back in line first. One
         # waiting for its own, out of the queue, takes no other.
         taken = False
-        for index in order if why != "same" else ():
+        for index in order if not same else ():
             slot = os.path.join(base, f"slot-{index}")
             if owner(index) != key and (own_wait is not None or (
                     # With nowhere else to go, it stays in line, its own
                     # slots first.
-                    not (os.path.isdir(slot) and leased(slot)) and waiting_for_own(order))):
+                    index not in preferred and not (os.path.isdir(slot) and leased(slot))
+                    and waiting_for_own(order))):
                 break
             if not os.path.isdir(slot):
                 os.makedirs(os.path.join(slot, "src"), exist_ok=True)
@@ -2310,10 +2339,10 @@ if command == "lease":
             taken = True
             break
         if not taken:
-            if why == "same" or own_wait is not None:
+            if same or own_wait is not None:
                 # Out of the queue meanwhile, which other builds go on through.
                 queue.close()
-                reason = "same" if why == "same" else "own"
+                reason = "same" if same else "own"
                 if waiting_for != reason:
                     say("wait " + reason)
                     announced = True
@@ -2333,10 +2362,16 @@ if command == "lease":
         own_waited = time.time() - own_wait[0]
     granted = {"time": time.time(), "slot": index, "key": key, "own": own,
                "kind": kind, "queue_ms": queue_ms}
+    warm_route = not own and near == 0
+    if warm_route:
+        granted["warm_route"] = True
+    if index in preferred:
+        granted["preferred_route"] = True
     record_line(os.path.join(base, "leases.log"),
                 {"time": round(granted["time"]), "slot": index, "own": own,
                  "previous": owner(index), "key": key, "waited": round(own_waited or 0, 1),
-                 "distance": near, "queue_ms": granted["queue_ms"]})
+                 "distance": near, "queue_ms": granted["queue_ms"],
+                 "kind": kind, "warm_route": warm_route, "preferred_route": index in preferred})
     # What this build is, at once, so that a request for the same build
     # waits for it rather than build it again elsewhere.
     with open(os.path.join(slot, "claim.new"), "w") as file:
@@ -2472,7 +2507,7 @@ if command == "lease":
     # drops its flock, even if it leaves the file behind.
     with proof_gate:
         generation = os.urandom(16).hex()
-        if kind == TIMED_LEASE:
+        if kind.partition(":")[0] in TIMED_COMMANDS:
             phase_log = timing.open_lease(slot, generation)
         proof_path = os.path.join(slot, "lease-live")
         lease_proof = open(proof_path + ".new", "w")
@@ -3444,7 +3479,8 @@ class Offload:
         a command that only builds there, without what only its tests take or
         what only changes how Cargo reports; empty for one that also runs
         tests there, which a request for the same build should not wait out."""
-        if self.plan.subcommand in ("test", "bench") and not self.plan.no_run:
+        if (self.environment.get("CAGENTS_BUILD_YIELD") == "1"
+                or self.plan.subcommand in ("test", "bench") and not self.plan.no_run):
             return ""
         return self.compile_identity(directory)
 
@@ -3723,7 +3759,7 @@ class Offload:
                    "outputs": sorted({remote_target, *(remote for remote, _ in directories.values())}),
                    "tools": self.tools, "shares": self.shares,
                    "compiles": self.compile_identity(os.path.relpath(os.path.realpath(os.getcwd()), top))}
-        if self.lease_kind() == TIMED_LEASE and self.held_operation is None:
+        if self.plan.subcommand in TIMED_COMMANDS and self.held_operation is None:
             request["phase_sync_ms"] = sync_ms
         command, status = self.start_command(slot, os.path.relpath(cwd, top), arguments, request)
         if command is None:

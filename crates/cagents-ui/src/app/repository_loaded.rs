@@ -97,6 +97,27 @@ impl Cagents {
             result => result,
         };
         self.refresh_ui.projects.remove(&project_id);
+        if let Some(repository) = self.shared_repository_loads.remove(&project_id) {
+            self.shared_repositories_in_flight.remove(&repository);
+            let closed = self.project_ui.closed.contains(&repository)
+                || result.as_ref().is_ok_and(|loaded| {
+                    self.project_ui.closed.contains(&loaded.project.repository)
+                });
+            if closed || result.is_err() {
+                if !closed {
+                    self.shared_repository_retries.insert(repository);
+                }
+                self.repository_generations.remove(&project_id);
+                if let Some(cancel) = self.repository_pr_cancellations.remove(&project_id) {
+                    cancel.cancel();
+                }
+                self.github_availability.remove(&project_id);
+                self.refresh_ui.forget_project(project_id);
+                // A background adoption has no sidebar row or user intent
+                // to report a failure against. The shared entry can be retried.
+                return ControlFlow::Break(Task::none());
+            }
+        }
         self.refresh_ui.finished(
             project_id,
             result
@@ -308,6 +329,11 @@ impl Cagents {
                 );
                 self.github_availability
                     .insert(project_id, loaded.github.clone());
+                let avatar = self.project_ui.project_avatar_task(
+                    &mut sidebar_project,
+                    &loaded.github,
+                    loaded.review_binding.as_ref(),
+                );
                 if let Some(existing) = self
                     .sidebar_model
                     .projects
@@ -403,7 +429,7 @@ impl Cagents {
                     task,
                     pending,
                     pr_enrichment,
-                    self.project_avatar_task(project_id),
+                    avatar,
                     if open_cards {
                         self.reconcile_workspace_model_for_repository(&loaded.project.repository)
                     } else {

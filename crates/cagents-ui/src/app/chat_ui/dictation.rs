@@ -276,7 +276,6 @@ impl Runtime {
             return;
         };
         self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
-        self.scan_for_file_mentions = true;
         self.refresh_reference_counts();
         let undo_change = change.clone();
         if let Some(Pane::Session(session)) = &mut self.dictation {

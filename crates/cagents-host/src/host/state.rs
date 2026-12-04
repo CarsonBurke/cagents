@@ -1,3 +1,4 @@
+pub(super) mod inventory;
 #[cfg(all(test, target_os = "linux"))]
 mod paired_upgrade_tests;
 mod presentation;
@@ -6,11 +7,13 @@ mod retention;
 pub(super) use retention::Retirement;
 mod setup_restore;
 mod subscriptions;
+mod transcript;
 pub(super) use presentation::snapshot as client_snapshot;
+#[cfg(test)]
+use std::fs;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
-    fs,
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -20,13 +23,15 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subscriptions::Subscriptions;
+#[cfg(test)]
+pub(super) use transcript::before_metadata_read;
+pub(super) use transcript::{DescriptorProjection, resolve_current_transcript};
 
 #[cfg(test)]
 use crate::workspace_model::WorkspaceModel;
 use crate::{
     model::{
         CardId, HostSessionProof, TerminalContinuity, TerminalExit, TerminalId, TerminalSession,
-        TranscriptMetadata,
     },
     terminal::{RenderSnapshot, TerminalConfig, TerminalEvent, TerminalHandle, TerminalSendError},
     terminal_ipc::{
@@ -83,12 +88,6 @@ pub(crate) type SharedHost = Arc<HostLock>;
 thread_local! {
     pub(super) static AFTER_SPAWN_RESERVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
-}
-
-struct TerminalListCursor {
-    after: TerminalId,
-    generation: u64,
-    completed: Vec<TerminalId>,
 }
 
 pub(crate) struct TerminalRecord {
@@ -398,6 +397,8 @@ pub(crate) struct HostState {
     /// preexisting tickets. This is independent of terminal/model inventory.
     ordinary_exit_control_pending: bool,
     ordinary_exit_cleanup_pending: bool,
+    ordinary_exit_cleanup_failure: Option<u8>,
+    ordinary_exit_cleanup_retry: bool,
     /// Registration and the final delivery snapshot share this HostState lock.
     /// A client thread accepted before the seal may register only as closed.
     ordinary_exit_registration_closed: bool,
@@ -405,7 +406,7 @@ pub(crate) struct HostState {
     /// Its terminal may be the final startup owner blocking ordinary exit.
     custody_replies: BTreeSet<ClientId>,
     pub(super) inventory_generation: u64,
-    terminal_list_cursors: BTreeMap<ClientId, TerminalListCursor>,
+    terminal_list_cursors: BTreeMap<ClientId, inventory::Cursor>,
 
     pub(super) tally_updates: Arc<tokio::sync::Notify>,
     published_terminal_workers: removal::PublishedWorkers,
@@ -434,6 +435,7 @@ pub(crate) struct HostState {
     pub(super) chat_bindings: BTreeMap<TerminalId, super::chat::PendingBinding>,
     pub(super) native_closing: BTreeMap<TerminalId, super::chat::NativeClose>,
     pub(super) native_actor_outcomes: Option<super::chat::retained_actor::Broker>,
+    pub(super) native_execution_observations: super::agent_execution::observations::Pending,
     pub(super) native_actor_startups: BTreeMap<TerminalId, super::chat::retained_actor::Startup>,
     pub(super) native_adoption_failures: super::chat::AdoptionFailures,
     pub(crate) agent_observer: Arc<crate::agent::observe::Observer>,
@@ -640,6 +642,8 @@ impl HostState {
             shutdown_requested: false,
             ordinary_exit_control_pending: false,
             ordinary_exit_cleanup_pending: false,
+            ordinary_exit_cleanup_failure: None,
+            ordinary_exit_cleanup_retry: false,
             ordinary_exit_registration_closed: false,
             custody_replies: BTreeSet::new(),
             inventory_generation: 0,
@@ -663,6 +667,7 @@ impl HostState {
             chat_bindings: BTreeMap::new(),
             native_closing: BTreeMap::new(),
             native_actor_outcomes: None,
+            native_execution_observations: Default::default(),
             native_actor_startups: BTreeMap::new(),
             native_adoption_failures: Default::default(),
             agent_observer: Arc::new(crate::agent::observe::Observer::new()),
@@ -1420,17 +1425,25 @@ impl HostState {
     /// recognise and discard its own work. One descriptor serves the whole
     /// fan-out: a recipient cannot be attached to a terminal that was created
     /// by someone else a moment ago.
-    pub(crate) fn announce_created(&self, creator: ClientId, terminal_id: TerminalId) {
-        let Ok(terminal) = self.descriptor_as(false, terminal_id) else {
+    pub(super) fn announce_created(host: &SharedHost, creator: ClientId, terminal_id: TerminalId) {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.watchers.iter().all(|&watcher| watcher == creator) {
+            return;
+        }
+        let Some((state, transcript)) = resolve_current_transcript(host, state, terminal_id) else {
             return;
         };
-        for client_id in &self.watchers {
+        let Ok(mut terminal) = state.descriptor_as(false, terminal_id) else {
+            return;
+        };
+        terminal.transcript = transcript;
+        for client_id in &state.watchers {
             if *client_id == creator {
                 continue;
             }
-            if let Some(delivery) = self.clients.get(client_id) {
+            if let Some(delivery) = state.clients.get(client_id) {
                 let _ = delivery.push(Outbound::broadcast(
-                    &self.proof,
+                    &state.proof,
                     ServerMessage::TerminalCreated {
                         terminal: terminal.clone(),
                     },
@@ -1797,97 +1810,8 @@ impl HostState {
         )
     }
 
-    /// One ownership-consistent list per connection. Keep only the last ID
-    /// and the worker completion observations, independent of recipe sizes.
-    pub(super) fn next_terminal_page(
-        &mut self,
-        client: ClientId,
-        after: Option<TerminalId>,
-        budget: usize,
-    ) -> Result<(Vec<TerminalDescriptor>, bool), ProtocolError> {
-        let previous = self.terminal_list_cursors.remove(&client);
-        let completed = self.completed_terminal_ids();
-        let generation = self.inventory_generation;
-        let changed = || {
-            ProtocolError::new(
-                ProtocolErrorCode::NotAdmitted,
-                crate::terminal_ipc::TERMINAL_INVENTORY_CHANGED,
-                true,
-            )
-        };
-        if let Some(after) = after
-            && !previous.is_some_and(|previous| {
-                previous.after == after
-                    && previous.generation == generation
-                    && previous.completed == completed
-            })
-        {
-            return Err(changed());
-        }
-
-        let (page, complete) = self.list_page(client, after, budget, &completed);
-        // Workers release process ownership without taking HostState. Check
-        // both around projection and against the preceding page.
-        if completed != self.completed_terminal_ids() {
-            return Err(changed());
-        }
-        if !complete {
-            self.terminal_list_cursors.insert(
-                client,
-                TerminalListCursor {
-                    after: page.last().expect("a partial page is nonempty").session.id,
-                    generation,
-                    completed,
-                },
-            );
-        }
-        Ok((page, complete))
-    }
-
-    fn completed_terminal_ids(&self) -> Vec<TerminalId> {
-        self.terminals
-            .iter()
-            .filter(|(_, terminal)| terminal.handle.is_completed())
-            .map(|(&id, _)| id)
-            .collect()
-    }
-
-    /// The descriptors after `after`, in identity order, until their encoding
-    /// would pass `budget` bytes, and whether the page ends the inventory. A
-    /// page always holds at least one descriptor when any follows `after`.
-    fn list_page(
-        &self,
-        client_id: ClientId,
-        after: Option<TerminalId>,
-        budget: usize,
-        completed: &[TerminalId],
-    ) -> (Vec<TerminalDescriptor>, bool) {
-        let following = match after {
-            Some(after) => self
-                .terminals
-                .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded)),
-            None => self.terminals.range(..),
-        };
-        let mut page = Vec::new();
-        let mut used = 0;
-        for (&terminal_id, record) in following {
-            let descriptor = self.project_terminal(
-                record,
-                self.subscriptions.attached(client_id, terminal_id),
-                completed.binary_search(&terminal_id).is_ok(),
-            );
-            // A descriptor that cannot be measured cannot be encoded either;
-            // charging it the whole budget gives it a page of its own.
-            let size = postcard::experimental::serialized_size(&descriptor).unwrap_or(budget);
-            if !page.is_empty() && used + size > budget {
-                return (page, false);
-            }
-            used += size;
-            page.push(descriptor);
-        }
-        (page, true)
-    }
-
+    /// In-memory descriptor for ownership and continuity checks. Wire replies
+    /// resolve transcript file metadata separately.
     pub(crate) fn descriptor(
         &self,
         client_id: ClientId,
@@ -2000,6 +1924,18 @@ impl HostState {
         Ok(self.project_terminal(record, attached, record.handle.is_completed()))
     }
 
+    fn capture_terminal(
+        &self,
+        record: &TerminalRecord,
+        attached: bool,
+        completed: bool,
+    ) -> DescriptorProjection {
+        DescriptorProjection::new(
+            self.project_terminal(record, attached, completed),
+            &record.handle,
+        )
+    }
+
     fn project_terminal(
         &self,
         record: &TerminalRecord,
@@ -2042,10 +1978,7 @@ impl HostState {
                 .map(|(sequence, _)| *sequence)
                 .unwrap_or_else(|| record.event_sequence.saturating_add(1)),
             attached,
-            transcript: transcript_metadata(
-                record.session.transcript_path.as_deref(),
-                record.handle.transcript_location(),
-            ),
+            transcript: None,
             upgrade_sources: Vec::new(),
             upgrade_relaunches: Vec::new(),
             lineage: record.lineage,
@@ -2413,7 +2346,7 @@ impl HostState {
     ) -> Result<TerminalDescriptor, ProtocolError> {
         let id = session.id;
         let instance = handle.execution_instance();
-        let descriptor = self.install_startup_parent(
+        self.install_startup_parent(
             Some(client_id),
             session,
             handle,
@@ -2421,6 +2354,7 @@ impl HostState {
             execution_recipe,
             execution_environment,
         )?;
+        let descriptor = self.descriptor(client_id, id)?;
         self.published_terminal_workers.observe(id, instance);
         self.rearm_output(client_id, id);
         self.publish_worker(client_id, id);
@@ -2437,7 +2371,7 @@ impl HostState {
         initially_visible: bool,
         execution_recipe: Option<crate::model::LaunchRecipe>,
         execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
-    ) -> Result<TerminalDescriptor, ProtocolError> {
+    ) -> Result<(), ProtocolError> {
         let terminal_id = session.id;
         self.cancel_spawn(terminal_id);
         if self.shutting_down {
@@ -2482,7 +2416,7 @@ impl HostState {
             courier.wake();
         }
         let Some(client_id) = subscriber else {
-            return self.descriptor_as(false, terminal_id);
+            return Ok(());
         };
         let visibility = if initially_visible {
             TerminalVisibility::Visible
@@ -2491,7 +2425,7 @@ impl HostState {
         };
         self.subscriptions
             .attach(client_id, terminal_id, visibility);
-        self.descriptor(client_id, terminal_id)
+        Ok(())
     }
 
     fn attached_terminal(
@@ -2881,7 +2815,10 @@ impl HostState {
         now: Instant,
     ) -> ShutdownOutcome {
         let count = self.inventory_count();
+        let retry = self.ordinary_exit_cleanup_failed()
+            && matches!(operation, ShutdownOperation::Stop { .. });
         if let ShutdownOperation::Stop { require_empty, .. } = operation
+            && !retry
             && (!self.chat_spawning.is_empty()
                 || self
                     .chats
@@ -2937,8 +2874,7 @@ impl HostState {
             }
             ShutdownOperation::Preflight => return ShutdownOutcome::InvalidCapability,
         };
-        // A duplicate of an accepted request cannot request termination twice.
-        if self.shutting_down {
+        if self.shutting_down && !retry {
             return ShutdownOutcome::AlreadyShuttingDown;
         }
         if expected_generation.is_some_and(|generation| generation != self.inventory_generation) {
@@ -2950,6 +2886,9 @@ impl HostState {
             return ShutdownOutcome::EmptyRequired {
                 current_count: count,
             };
+        }
+        if retry {
+            self.retry_failed_ordinary_exit_cleanup();
         }
         self.shutting_down = true;
         ShutdownOutcome::Accepted {
@@ -2977,6 +2916,39 @@ impl HostState {
 
     pub(super) fn ordinary_exit_cleanup_pending(&self) -> bool {
         self.ordinary_exit_cleanup_pending
+    }
+
+    pub(super) fn fail_ordinary_exit_cleanup(&mut self, failed_attempts: u8) {
+        self.ordinary_exit_cleanup_failure = Some(failed_attempts);
+    }
+
+    pub(super) fn ordinary_exit_cleanup_failed(&self) -> bool {
+        self.ordinary_exit_cleanup_failure.is_some()
+    }
+
+    pub(super) fn retry_failed_ordinary_exit_cleanup(&mut self) {
+        if self.ordinary_exit_cleanup_failed() && !self.ordinary_exit_cleanup_retry {
+            self.ordinary_exit_cleanup_retry = true;
+            crate::daemon::wake();
+        }
+    }
+
+    pub(super) fn take_ordinary_exit_cleanup_retry(&mut self) -> bool {
+        std::mem::take(&mut self.ordinary_exit_cleanup_retry)
+    }
+
+    pub(super) fn begin_ordinary_exit_cleanup_attempt(&mut self) {
+        self.ordinary_exit_cleanup_failure = None;
+    }
+
+    pub(super) fn shutdown_state(&self) -> crate::terminal_ipc::ShutdownState {
+        use crate::terminal_ipc::ShutdownState;
+
+        match self.ordinary_exit_cleanup_failure {
+            Some(failed_attempts) => ShutdownState::CleanupFailed { failed_attempts },
+            None if self.shutting_down => ShutdownState::Draining,
+            None => ShutdownState::Running,
+        }
     }
 
     pub(super) fn terminal_close_admission_open(&self) -> bool {
@@ -4005,14 +3977,14 @@ pub(super) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
                     state
                         .chats
                         .get(&chat.source.id)
-                        .map(|record| record.handle.clone())
+                        .map(|record| (record.handle.clone(), record.execution_instance))
                         .ok_or_else(|| {
                             "Checkpoint native provider disappeared during shutdown".to_string()
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
-        for (chat, handle) in checkpoint.chats.iter_mut().zip(chats) {
+        for (chat, (handle, instance)) in checkpoint.chats.iter_mut().zip(chats) {
             let durable = handle.native_continuity().retains_provider();
             if durable {
                 handle.preserve_for_restart()?;
@@ -4024,6 +3996,7 @@ pub(super) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
                     "Native provider shutdown remains unconfirmed; checkpoint retained".into(),
                 );
             }
+            super::agent_execution::flush_observations(host, chat.source.id, instance)?;
             if durable {
                 // The retained server and every issued alias refer to this exact
                 // launch. A terminal resume recipe describes a new server, not
@@ -6519,7 +6492,8 @@ fn start_terminal_view_owned_reserved(
         };
         if let Some(handle) = repair {
             let descriptor =
-                publish_installed_terminal(shared, subscriber, session.id, &handle, &options)?;
+                publish_installed_terminal(shared, subscriber, session.id, &handle, &options)?
+                    .resolve_transcript();
             return Ok((descriptor, handle));
         }
     }
@@ -6719,7 +6693,8 @@ fn start_terminal_view_owned_reserved(
             drop(retry_admission);
             drop(registry);
             let descriptor =
-                publish_installed_terminal(shared, subscriber, terminal_id, &handle, &options)?;
+                publish_installed_terminal(shared, subscriber, terminal_id, &handle, &options)?
+                    .resolve_transcript();
             return Ok((descriptor, handle));
         }
         if let Some(reservation) = &reservation {
@@ -6735,7 +6710,11 @@ fn start_terminal_view_owned_reserved(
                 }
                 let descriptor = state.attach(client_id, terminal_id)?;
                 let handle = state.terminals[&terminal_id].handle.clone();
-                return Ok((descriptor, handle));
+                let descriptor = DescriptorProjection::new(descriptor, &handle);
+                drop(state);
+                drop(retry_admission);
+                drop(registry);
+                return Ok((descriptor.resolve_transcript(), handle));
             }
             if !reservation.accepts(&session) {
                 return Err(ProtocolError::new(
@@ -7179,7 +7158,10 @@ fn start_terminal_view_owned_reserved(
                 .as_mut()
                 .expect("the installed update owns this terminal reservation");
             update.promotions.insert(terminal_id, promotion);
-            return Ok((state.descriptor(0, terminal_id)?, redraw_handle));
+            let descriptor =
+                DescriptorProjection::new(state.descriptor(0, terminal_id)?, &redraw_handle);
+            drop(state);
+            return Ok((descriptor.resolve_transcript(), redraw_handle));
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -7194,7 +7176,10 @@ fn start_terminal_view_owned_reserved(
         // The exact holder committed adoption. SQL is only needed to publish
         // its new binding; it cannot grant or revoke this worker's custody.
         state.settle_startup_custody(&terminal_id);
-        return Ok((state.descriptor(0, terminal_id)?, redraw_handle));
+        let descriptor =
+            DescriptorProjection::new(state.descriptor(0, terminal_id)?, &redraw_handle);
+        drop(state);
+        return Ok((descriptor.resolve_transcript(), redraw_handle));
     }
 
     let descriptor = match publish_installed_terminal(
@@ -7204,7 +7189,7 @@ fn start_terminal_view_owned_reserved(
         &handle,
         &options,
     ) {
-        Ok(descriptor) => descriptor,
+        Ok(descriptor) => descriptor.resolve_transcript(),
         Err(error) => {
             // Starting has effects even when SQL refuses publication. Keep this
             // exact parent for inspect/explicit Close and an idempotent repair.
@@ -7221,7 +7206,7 @@ fn publish_installed_terminal(
     id: TerminalId,
     expected: &TerminalHandle,
     options: &TerminalSpawnOptions,
-) -> Result<TerminalDescriptor, ProtocolError> {
+) -> Result<DescriptorProjection, ProtocolError> {
     let writer = super::workspace::writer(shared);
     #[cfg(test)]
     let writer = writer.ok();
@@ -7332,7 +7317,8 @@ fn publish_installed_terminal(
         state.rearm_output(client, id);
         state.publish_worker(client, id);
     }
-    let descriptor = state.descriptor(client.unwrap_or(0), id)?;
+    let descriptor =
+        DescriptorProjection::new(state.descriptor(client.unwrap_or(0), id)?, expected);
     for (edit, receipt) in edges {
         state.announce_model_edit(0, receipt.sequence, &edit, &receipt.effects);
     }
@@ -8041,33 +8027,6 @@ fn record_event_from(
             event: wire_event,
         }
     });
-}
-
-fn transcript_metadata(
-    path: Option<&std::path::Path>,
-    location: Option<crate::model::TranscriptLocationReceipt>,
-) -> Option<TranscriptMetadata> {
-    let path = path?;
-    let metadata = fs::metadata(path).ok()?;
-    let updated_at_unix_ms = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default();
-    Some(TranscriptMetadata {
-        path: path.to_owned(),
-        byte_len: metadata.len(),
-        // The existing worker flushes on orderly close but does not fsync each
-        // output batch. Zero is the only crash-durability claim the host can
-        // make without changing that worker's persistence contract.
-        durable_offset: 0,
-        updated_at_unix_ms,
-        // Original writer identity evidence, not pathname availability. The
-        // UI validates it against freshly opened descriptors when probing and
-        // activating; listing terminals never mints a replacement receipt.
-        location,
-    })
 }
 
 fn unix_time_ms() -> i64 {

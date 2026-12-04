@@ -12,13 +12,18 @@
 ))]
 mod x11;
 
+#[cfg(wayland_platform)]
+mod wayland;
+
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{any::Any, borrow::Cow};
 
 use crate::Control;
 
-use crate::core::clipboard::Kind;
 use crate::core::clipboard::{DndSource, DynIconSurface};
+use crate::core::clipboard::{Kind, ReadError, ReadResult};
+use crate::core::window;
 use log::trace;
 use std::sync::Arc;
 use winit::dpi::LogicalSize;
@@ -34,6 +39,8 @@ use window_clipboard::{
 /// applications.
 pub struct Clipboard {
     state: State,
+    read_window: Option<window::Id>,
+    native_reads: Arc<AtomicUsize>,
     pub(crate) requested_logical_size: Arc<Mutex<Option<LogicalSize<f32>>>>,
 }
 
@@ -47,7 +54,7 @@ pub(crate) struct StartDnd {
 
 enum State {
     Connected {
-        clipboard: window_clipboard::Clipboard,
+        clipboard: Backend,
         sender: ControlSender,
         // Held until drop to satisfy the safety invariants of
         // `window_clipboard::Clipboard`.
@@ -69,6 +76,125 @@ enum State {
         x11_reader: Option<x11::Reader>,
     },
     Unavailable,
+}
+
+enum Backend {
+    Native(window_clipboard::Clipboard),
+    #[cfg(wayland_platform)]
+    Wayland(wayland::Clipboard),
+}
+
+impl Backend {
+    fn connect(window: &dyn Window, _sender: &ControlSender) -> Option<Self> {
+        #[cfg(wayland_platform)]
+        if let Some(clipboard) = wayland::Clipboard::connect(window, _sender) {
+            return Some(Self::Wayland(clipboard));
+        }
+        // The owning Clipboard drops this connection before its Arc<Window>.
+        #[allow(unsafe_code)]
+        unsafe { window_clipboard::Clipboard::connect(window) }
+            .ok()
+            .map(Self::Native)
+    }
+
+    fn write(
+        &mut self,
+        kind: Kind,
+        contents: String,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        match self {
+            Self::Native(clipboard) => match kind {
+                Kind::Standard => clipboard.write(contents),
+                Kind::Primary => {
+                    clipboard.write_primary(contents).unwrap_or(Ok(()))
+                }
+            },
+            #[cfg(wayland_platform)]
+            Self::Wayland(clipboard) => {
+                clipboard.write(kind, contents);
+                Ok(())
+            }
+        }
+    }
+
+    fn write_data<D: mime::AsMimeTypes + Send + Sync + 'static>(
+        &mut self,
+        kind: Kind,
+        contents: ClipboardStoreData<D>,
+    ) {
+        match self {
+            Self::Native(clipboard) => {
+                let _ = match kind {
+                    Kind::Standard => clipboard.write_data(contents),
+                    Kind::Primary => clipboard.write_primary_data(contents),
+                };
+            }
+            #[cfg(wayland_platform)]
+            Self::Wayland(clipboard) => clipboard.write_data(kind, contents),
+        }
+    }
+
+    fn start_dnd<D: mime::AsMimeTypes + Send + 'static>(
+        &self,
+        internal: bool,
+        source: DndSurface,
+        icon: Option<Icon>,
+        contents: D,
+        actions: DndAction,
+    ) {
+        match self {
+            Self::Native(clipboard) => {
+                clipboard.start_dnd(internal, source, icon, contents, actions)
+            }
+            #[cfg(wayland_platform)]
+            Self::Wayland(clipboard) => {
+                clipboard.start_dnd(internal, source, icon, contents, actions)
+            }
+        }
+    }
+
+    fn end_dnd(&self) {
+        match self {
+            Self::Native(clipboard) => clipboard.end_dnd(),
+            #[cfg(wayland_platform)]
+            Self::Wayland(clipboard) => clipboard.end_dnd(),
+        }
+    }
+
+    fn register_dnd_destination(
+        &self,
+        surface: DndSurface,
+        rectangles: Vec<DndDestinationRectangle>,
+    ) {
+        match self {
+            Self::Native(clipboard) => {
+                clipboard.register_dnd_destination(surface, rectangles)
+            }
+            #[cfg(wayland_platform)]
+            Self::Wayland(clipboard) => {
+                clipboard.register_dnd_destination(surface, rectangles)
+            }
+        }
+    }
+
+    fn set_action(&self, action: DndAction) {
+        match self {
+            Self::Native(clipboard) => clipboard.set_action(action),
+            #[cfg(wayland_platform)]
+            Self::Wayland(clipboard) => clipboard.set_action(action),
+        }
+    }
+
+    fn peek_offer(
+        &self,
+        mime: Cow<'static, str>,
+    ) -> std::io::Result<ClipboardData> {
+        match self {
+            Self::Native(clipboard) => clipboard.peek_offer(Some(mime)),
+            #[cfg(wayland_platform)]
+            Self::Wayland(clipboard) => clipboard.peek_offer(mime),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +223,105 @@ impl dnd::Sender<DndSurface> for ControlSender {
     }
 }
 
+fn report_error<T>(
+    result: Result<Option<T>, impl std::fmt::Display>,
+) -> ReadResult<T> {
+    result.map_err(|error| {
+        log::warn!("Could not read the clipboard: {error}");
+        ReadError
+    })
+}
+
+fn read_reply<T>(
+    sender: ControlSender,
+    window: Option<window::Id>,
+    reply: impl FnOnce(ReadResult<T>) + Send + 'static,
+) -> impl FnOnce(ReadResult<T>) + Send + 'static {
+    move |result| {
+        let failed = result.is_err();
+        reply(result);
+
+        if window.is_some() || failed {
+            let _ =
+                sender
+                    .sender
+                    .unbounded_send(Control::ClipboardReadCompleted {
+                        window,
+                        failed,
+                    });
+            sender.proxy.wake_up();
+        }
+    }
+}
+
+// Wayland uses its existing clipboard worker. For the synchronous backends,
+// cap the number of short-lived worker threads. Each owns its read connection.
+const MAX_NATIVE_READS: usize = 4;
+
+fn spawn_read<T: Send + 'static>(
+    active: &Arc<AtomicUsize>,
+    reply: impl FnOnce(ReadResult<T>) + Send + 'static,
+    read: impl FnOnce() -> ReadResult<T> + Send + 'static,
+) {
+    if active
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            (count < MAX_NATIVE_READS).then_some(count + 1)
+        })
+        .is_err()
+    {
+        reply(Err(ReadError));
+        return;
+    }
+
+    struct Read<T, Reply: FnOnce(ReadResult<T>)> {
+        active: Arc<AtomicUsize>,
+        reply: Option<Reply>,
+        result: ReadResult<T>,
+    }
+
+    impl<T, Reply: FnOnce(ReadResult<T>)> Drop for Read<T, Reply> {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            if let Some(reply) = self.reply.take() {
+                reply(std::mem::replace(&mut self.result, Err(ReadError)));
+            }
+        }
+    }
+
+    let mut request = Read {
+        active: Arc::clone(active),
+        reply: Some(reply),
+        result: Err(ReadError),
+    };
+    // Dropping the request also replies if thread creation or the read fails.
+    if let Err(error) = std::thread::Builder::new()
+        .name("iced-clipboard".into())
+        .spawn(move || {
+            request.result = read();
+            drop(request);
+        })
+    {
+        log::warn!("Could not start the clipboard reader: {error}");
+    }
+}
+
+fn with_native_clipboard<T>(
+    window: &dyn Window,
+    read: impl FnOnce(&window_clipboard::Clipboard) -> Option<T>,
+) -> ReadResult<T> {
+    let connect_and_read = || {
+        // The read's worker owns the window until after the clipboard drops.
+        #[allow(unsafe_code)]
+        let clipboard = unsafe { window_clipboard::Clipboard::connect(window) };
+        report_error(clipboard.map(|clipboard| read(&clipboard)))
+    };
+
+    #[cfg(target_os = "macos")]
+    return objc::rc::autoreleasepool(connect_and_read);
+    #[cfg(not(target_os = "macos"))]
+    connect_and_read()
+}
+
 impl Clipboard {
     /// Creates a new [`Clipboard`] for the given window.
     pub(crate) fn connect(
@@ -115,36 +340,30 @@ impl Clipboard {
         ))]
         let x11_reader = x11::Reader::for_window(window.as_ref());
 
-        #[allow(unsafe_code)]
-        let state =
-            unsafe { window_clipboard::Clipboard::connect(window.as_ref()) }
-                .ok()
-                .map(|c| State::Connected {
-                    clipboard: c,
-                    sender: sender.clone(),
-                    window,
-                    queued_events: Vec::new(),
-                    #[cfg(all(
-                        feature = "x11",
-                        unix,
-                        not(any(
-                            target_family = "wasm",
-                            target_os = "redox",
-                            target_os = "android",
-                            target_vendor = "apple"
-                        ))
-                    ))]
-                    x11_reader,
-                })
-                .unwrap_or(State::Unavailable);
-
-        #[cfg(wayland_platform)]
-        if let State::Connected { clipboard, .. } = &state {
-            clipboard.init_dnd(Box::new(sender));
-        }
+        let state = Backend::connect(window.as_ref(), &sender)
+            .map(|clipboard| State::Connected {
+                clipboard,
+                sender,
+                window,
+                queued_events: Vec::new(),
+                #[cfg(all(
+                    feature = "x11",
+                    unix,
+                    not(any(
+                        target_family = "wasm",
+                        target_os = "redox",
+                        target_os = "android",
+                        target_vendor = "apple"
+                    ))
+                ))]
+                x11_reader,
+            })
+            .unwrap_or(State::Unavailable);
 
         Clipboard {
             state,
+            read_window: None,
+            native_reads: Arc::default(),
             requested_logical_size: Arc::new(Mutex::new(None)),
         }
     }
@@ -166,6 +385,8 @@ impl Clipboard {
     pub fn unconnected() -> Clipboard {
         Clipboard {
             state: State::Unavailable,
+            read_window: None,
+            native_reads: Arc::default(),
             requested_logical_size: Arc::new(Mutex::new(None)),
         }
     }
@@ -182,8 +403,37 @@ impl Clipboard {
         }
     }
 
-    /// Reads the current content of the [`Clipboard`] as text.
-    pub fn read(&self, kind: Kind) -> Option<String> {
+    pub(crate) fn set_read_window(&mut self, id: window::Id) {
+        self.read_window = Some(id);
+    }
+
+    /// Requests clipboard text without waiting for a selection owner.
+    pub(crate) fn read_text(
+        &self,
+        kind: Kind,
+        window: Option<window::Id>,
+        reply: impl FnOnce(ReadResult<String>) + Send + 'static,
+    ) {
+        let State::Connected {
+            clipboard,
+            sender,
+            window: owner,
+            ..
+        } = &self.state
+        else {
+            reply(Ok(None));
+            return;
+        };
+        let reply = read_reply(sender.clone(), window, reply);
+
+        #[cfg(wayland_platform)]
+        if let Backend::Wayland(clipboard) = clipboard {
+            clipboard.read_text(kind, reply);
+            return;
+        }
+        #[cfg(not(wayland_platform))]
+        let _ = clipboard;
+
         #[cfg(all(
             feature = "x11",
             unix,
@@ -199,33 +449,27 @@ impl Clipboard {
             ..
         } = &self.state
         {
-            return match reader.read_text(kind) {
-                Ok(text) => text,
-                Err(error) => {
-                    log::warn!("Could not read X11 clipboard text: {error}");
-                    None
-                }
-            };
+            let reader = reader.clone();
+            spawn_read(&self.native_reads, reply, move || {
+                report_error(reader.read_text(kind))
+            });
+            return;
         }
-        match &self.state {
-            State::Connected { clipboard, .. } => match kind {
+
+        let owner = Arc::clone(owner);
+        spawn_read(&self.native_reads, reply, move || {
+            with_native_clipboard(owner.as_ref(), |clipboard| match kind {
                 Kind::Standard => clipboard.read().ok(),
                 Kind::Primary => clipboard.read_primary().and_then(Result::ok),
-            },
-            State::Unavailable => None,
-        }
+            })
+        });
     }
 
     /// Writes the given text contents to the [`Clipboard`].
     pub fn write(&mut self, kind: Kind, contents: String) {
         match &mut self.state {
             State::Connected { clipboard, .. } => {
-                let result = match kind {
-                    Kind::Standard => clipboard.write(contents),
-                    Kind::Primary => {
-                        clipboard.write_primary(contents).unwrap_or(Ok(()))
-                    }
-                };
+                let result = clipboard.write(kind, contents);
 
                 match result {
                     Ok(()) => {}
@@ -246,21 +490,32 @@ impl Clipboard {
         }
     }
 
-    pub fn read_data(
+    pub(crate) fn read_data(
         &self,
         kind: Kind,
         mimes: Vec<String>,
-    ) -> Option<(Vec<u8>, String)> {
-        let State::Connected { clipboard, .. } = &self.state else {
-            return None;
+        reply: impl FnOnce(ReadResult<(Vec<u8>, String)>) + Send + 'static,
+    ) {
+        let State::Connected {
+            clipboard,
+            sender,
+            window,
+            ..
+        } = &self.state
+        else {
+            reply(Ok(None));
+            return;
         };
-        let native = match kind {
-            Kind::Standard => clipboard.read_raw(mimes.clone()),
-            Kind::Primary => clipboard.read_primary_raw(mimes.clone()),
-        };
-        if let Some(result) = native {
-            return result.ok();
+        let reply = read_reply(sender.clone(), None, reply);
+
+        #[cfg(wayland_platform)]
+        if let Backend::Wayland(clipboard) = clipboard {
+            clipboard.read_data(kind, mimes, reply);
+            return;
         }
+        #[cfg(not(wayland_platform))]
+        let _ = clipboard;
+
         // The pinned window_clipboard backend has no raw X11 reader.
         #[cfg(all(
             feature = "x11",
@@ -277,14 +532,24 @@ impl Clipboard {
             ..
         } = &self.state
         {
-            match reader.read(kind, &mimes) {
-                Ok(data) => return data,
-                Err(error) => {
-                    log::warn!("error reading X11 clipboard MIME data: {error}")
-                }
-            }
+            let reader = reader.clone();
+            spawn_read(&self.native_reads, reply, move || {
+                report_error(reader.read(kind, &mimes))
+            });
+            return;
         }
-        None
+
+        let window = Arc::clone(window);
+        spawn_read(&self.native_reads, reply, move || {
+            with_native_clipboard(window.as_ref(), |clipboard| match kind {
+                Kind::Standard => {
+                    clipboard.read_raw(mimes).and_then(Result::ok)
+                }
+                Kind::Primary => {
+                    clipboard.read_primary_raw(mimes).and_then(Result::ok)
+                }
+            })
+        });
     }
 
     pub fn write_data(
@@ -294,14 +559,8 @@ impl Clipboard {
             Box<dyn Send + Sync + 'static + mime::AsMimeTypes>,
         >,
     ) {
-        match (&mut self.state, kind) {
-            (State::Connected { clipboard, .. }, Kind::Standard) => {
-                _ = clipboard.write_data(contents)
-            }
-            (State::Connected { clipboard, .. }, Kind::Primary) => {
-                _ = clipboard.write_primary_data(contents)
-            }
-            (State::Unavailable, _) => {}
+        if let State::Connected { clipboard, .. } = &mut self.state {
+            clipboard.write_data(kind, contents);
         }
     }
 
@@ -379,7 +638,7 @@ impl Clipboard {
     pub fn peek_dnd(&self, mime: String) -> Option<(Vec<u8>, String)> {
         match &self.state {
             State::Connected { clipboard, .. } => clipboard
-                .peek_offer::<ClipboardData>(Some(Cow::Owned(mime)))
+                .peek_offer(Cow::Owned(mime))
                 .ok()
                 .map(|res| (res.0, res.1)),
             State::Unavailable => None,
@@ -424,28 +683,18 @@ impl Clipboard {
 }
 
 impl crate::core::Clipboard for Clipboard {
-    fn read(&self, kind: Kind) -> Option<String> {
-        Clipboard::read(self, kind)
+    fn read_text(
+        &self,
+        kind: Kind,
+        reply: Box<dyn FnOnce(Option<String>) + Send>,
+    ) {
+        self.read_text(kind, self.read_window, move |result| {
+            reply(result.unwrap_or_default());
+        });
     }
 
     fn write(&mut self, kind: Kind, contents: String) {
-        match (&mut self.state, kind) {
-            (State::Connected { clipboard, .. }, Kind::Standard) => {
-                _ = clipboard.write(contents)
-            }
-            (State::Connected { clipboard, .. }, Kind::Primary) => {
-                _ = clipboard.write_primary(contents)
-            }
-            (State::Unavailable, _) => {}
-        }
-    }
-
-    fn read_data(
-        &self,
-        kind: Kind,
-        mimes: Vec<String>,
-    ) -> Option<(Vec<u8>, String)> {
-        Clipboard::read_data(self, kind, mimes)
+        Clipboard::write(self, kind, contents);
     }
 
     fn write_data(
@@ -455,15 +704,7 @@ impl crate::core::Clipboard for Clipboard {
             Box<dyn Send + Sync + 'static + mime::AsMimeTypes>,
         >,
     ) {
-        match (&mut self.state, kind) {
-            (State::Connected { clipboard, .. }, Kind::Standard) => {
-                _ = clipboard.write_data(contents)
-            }
-            (State::Connected { clipboard, .. }, Kind::Primary) => {
-                _ = clipboard.write_primary_data(contents)
-            }
-            (State::Unavailable, _) => {}
-        }
+        Clipboard::write_data(self, kind, contents);
     }
 
     fn start_dnd(
@@ -541,7 +782,7 @@ impl crate::core::Clipboard for Clipboard {
     fn peek_dnd(&self, mime: String) -> Option<(Vec<u8>, String)> {
         match &self.state {
             State::Connected { clipboard, .. } => clipboard
-                .peek_offer::<ClipboardData>(Some(Cow::Owned(mime)))
+                .peek_offer(Cow::Owned(mime))
                 .ok()
                 .map(|res| (res.0, res.1)),
             State::Unavailable => None,

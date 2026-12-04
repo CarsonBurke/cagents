@@ -411,6 +411,8 @@ enum Rhythm {
     Line,
     /// Something read as a whole: an answer, narration, an image.
     Block,
+    /// The next group of paragraphs in the same logical message.
+    Continuation(logical_prose::Seam),
     /// What sets itself apart: the message that opens an exchange, or a part
     /// of the transcript of its own, such as a failure or the closing line.
     Opening,
@@ -423,6 +425,10 @@ impl Rhythm {
         match (self, next) {
             (_, Rhythm::Opening) => step::GAP_L,
             (Rhythm::Line, Rhythm::Line) => step::GAP_XS,
+            (Rhythm::Block | Rhythm::Continuation(_), Rhythm::Continuation(seam)) => match seam {
+                logical_prose::Seam::Paragraph => space::S,
+                logical_prose::Seam::Forced => 0.0,
+            },
             _ => step::GAP_M,
         }
     }
@@ -1277,18 +1283,18 @@ fn unloaded_hint(unloaded: &[&str], reach: chat::SkillReach) -> Option<String> {
     ))
 }
 
-/// The completion list as the keyboard sees it: the highlighted row's text,
+/// The completion list as the keyboard sees it: the highlighted choice,
 /// and whether Enter chooses it.
 #[derive(Debug, Clone)]
 struct OpenList {
-    insertion: String,
+    choice: completion::Choice,
     enter_chooses: bool,
 }
 
 /// What `press` does while the completion list is open, or `None` when it
 /// goes on to sending, history and the editor. `send` is what the same press
 /// would send the message with; Enter does that, or breaks the line, if the
-/// row it chose is gone by the time it lands.
+/// original word is fully spelled by the time it lands.
 fn completion_action(
     target: Target,
     press: &text_editor::KeyPress,
@@ -1297,13 +1303,13 @@ fn completion_action(
 ) -> Option<Action> {
     Some(match completion_key(press)? {
         CompletionKey::Move(down) => Action::CompletionMove(target, down),
-        CompletionKey::Choose => Action::Complete(target, open.insertion.clone(), None),
+        CompletionKey::Choose => Action::Complete(target, open.choice.clone(), None),
         CompletionKey::Confirm if open.enter_chooses => {
             let otherwise = send.unwrap_or(Action::Composer(
                 target,
                 text_editor::Action::Edit(text_editor::Edit::Enter),
             ));
-            Action::Complete(target, open.insertion.clone(), Some(Box::new(otherwise)))
+            Action::Complete(target, open.choice.clone(), Some(Box::new(otherwise)))
         }
         CompletionKey::Confirm => return None,
         CompletionKey::Dismiss => Action::CompletionDismiss(target),
@@ -4651,10 +4657,10 @@ impl Runtime {
                                 earlier: snapshot.has_earlier,
                                 later: snapshot.has_later,
                             },
-                            // The store's `middle` cursor is the window's
-                            // item at `len / 2` too (`Store::window_reusing`).
+                            // A presented row may span several of the store's
+                            // parts. Prefetch around the row containing its pivot.
                             pivot: (!snapshot.items.is_empty()).then(|| scroll::Pivot {
-                                index: snapshot.items.len() / 2,
+                                index: self.prose_layout.middle.unwrap_or(snapshot.items.len() / 2),
                                 items: snapshot.items.len(),
                             }),
                             unloaded,
@@ -4886,21 +4892,36 @@ impl Runtime {
         // is changing hands, leaves the keys to the editor.
         let mut open = None;
         if let Some((token, rows)) = self.completion() {
+            let source = (!transitioning).then(|| {
+                Arc::new(completion::Source {
+                    revision: self.revision,
+                    token,
+                })
+            });
             let highlighted = self.completion.highlighted.min(rows.len() - 1);
             let row = &rows[highlighted];
-            open = (!transitioning).then(|| OpenList {
-                insertion: row.insertion.to_string(),
-                enter_chooses: self
-                    .completion
-                    .enter_chooses(&token, row, &self.snapshot.skills),
+            let choice = |source: &Arc<completion::Source>, row: &completion::Candidate<'_>| {
+                completion::Choice {
+                    source: Arc::clone(source),
+                    insertion: row.insertion.to_string(),
+                }
+            };
+            open = source.as_ref().map(|source| OpenList {
+                choice: choice(source, row),
+                enter_chooses: self.completion.enter_chooses(
+                    &source.token,
+                    row,
+                    &self.snapshot.skills,
+                ),
             });
             let (_, viewport, _) = completion_extent(rows.len());
             let rows = rows
                 .into_iter()
                 .enumerate()
                 .map(|(index, row)| {
-                    let message = (!transitioning)
-                        .then(|| action(Action::Complete(target, row.insertion.to_string(), None)));
+                    let message = source
+                        .as_ref()
+                        .map(|source| action(Action::Complete(target, choice(source, &row), None)));
                     completion_row(row, index == highlighted, message)
                 })
                 .collect::<Vec<_>>();
@@ -7255,7 +7276,14 @@ impl Runtime {
                 TurnPart::Gallery { .. } => Rhythm::Block,
                 TurnPart::Prose(prose) => {
                     let placed = &turn.prose[prose];
-                    Rhythm::of(&items[placed.index], placed.slot, false)
+                    self.prose_layout
+                        .continuations
+                        .get(&placed.index)
+                        .filter(|_| placed.slot != turn::Slot::Thinking)
+                        .map_or_else(
+                            || Rhythm::of(&items[placed.index], placed.slot, false),
+                            |seam| Rhythm::Continuation(*seam),
+                        )
                 }
             };
             let estimate = match (part, item) {
@@ -7628,6 +7656,8 @@ impl Runtime {
             TurnPart::Card(prose) | TurnPart::Prose(prose) => {
                 2u8.hash(&mut hasher);
                 let placed = &turn.prose[prose];
+                self.prose_continues(placed.index, placed.slot)
+                    .hash(&mut hasher);
                 self.hash_turn_item(placed.index, cached, Some(placed.slot), now, &mut hasher)
             }
             TurnPart::Gallery { .. } => {
@@ -7798,6 +7828,13 @@ impl Runtime {
         unfolded.sort_unstable();
         unfolded.hash(hasher);
         true
+    }
+
+    /// Whether the next row continues this message's displayed prose.
+    fn prose_continues(&self, index: usize, slot: turn::Slot) -> bool {
+        self.selected_subagent.is_none()
+            && slot != turn::Slot::Thinking
+            && self.prose_layout.continuations.contains_key(&(index + 1))
     }
 
     /// The room a prose row leaves under it for its hover actions. A
@@ -9213,15 +9250,33 @@ impl Runtime {
         #[cfg(test)]
         TEXT_VIEWS.with(|built| built.set(built.get() + 1));
         let target = self.target;
+        let prose_actions = |body| {
+            let (body, alignment) = if self.prose_continues(index, slot) {
+                // Keep the same text measure even when a short fragment or
+                // a copy status needs less or more room than its body.
+                (
+                    widget::container(body).width(Length::Fill).into(),
+                    Alignment::End,
+                )
+            } else {
+                (body, Alignment::Start)
+            };
+            message_actions(
+                body,
+                self.message_copy(item),
+                alignment,
+                self.row_copy_note_shown(item),
+            )
+        };
         if slot == turn::Slot::Commentary {
             // Notes written between steps recede, so the answer the turn
             // ends with is what stands out.
-            return widget::container(message_actions(
-                prose::view(cached, settings, self.target, self.find.as_deref()),
-                self.message_copy(item),
-                Alignment::Start,
-                self.row_copy_note_shown(item),
-            ))
+            return widget::container(prose_actions(prose::view(
+                cached,
+                settings,
+                self.target,
+                self.find.as_deref(),
+            )))
             .max_width(design::READABLE_MEASURE)
             .width(Length::Fill)
             .class(cosmic::theme::Container::custom(|theme| {
@@ -9333,12 +9388,12 @@ impl Runtime {
         // The answer is bare prose on the pane's own surface. Wrapping it in
         // a panel would put a frame around the one thing the reader came for,
         // and would make it look like just another block.
-        widget::container(message_actions(
-            prose::view(cached, settings, self.target, self.find.as_deref()),
-            self.message_copy(item),
-            Alignment::Start,
-            self.row_copy_note_shown(item),
-        ))
+        widget::container(prose_actions(prose::view(
+            cached,
+            settings,
+            self.target,
+            self.find.as_deref(),
+        )))
         .max_width(design::READABLE_MEASURE)
         .width(Length::Fill)
         .into()

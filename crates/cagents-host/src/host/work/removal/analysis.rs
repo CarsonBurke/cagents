@@ -1101,7 +1101,8 @@ fn analyze(
     // `--sparse` keeps absent skip-worktree entries and still adds untracked
     // files outside the sparse cone.
     let index_tree = git.line(["write-tree"])?;
-    git.read(["add", "-u", "--sparse", "--", ":/"])?;
+    // An explicit pathspec fails to match an empty index. `-u` already covers the whole tree.
+    git.read(["add", "-u", "--sparse"])?;
     let work_tree = git.line(["write-tree"])?;
     // Untracked nested repositories, the only directories this listing
     // shows, are reported apart; `add` would record them as gitlinks, or

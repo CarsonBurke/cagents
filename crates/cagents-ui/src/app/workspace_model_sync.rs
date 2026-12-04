@@ -133,8 +133,8 @@ impl From<ModelEdit> for ModelRequest {
     }
 }
 
-/// Issued for one synchronous update after checking the workspace hold.
-/// Receipts and tasks acquire their own admission when they return.
+/// Issued after checking the workspace hold for an edit or actor dispatch.
+/// A receipt acquires fresh admission before it schedules additional work.
 pub(super) struct WorkspaceWriteAdmission(());
 
 pub(super) struct ModelPublisher(async_channel::Sender<ModelRequest>);
@@ -1732,7 +1732,7 @@ impl Cagents {
         .map(|row| NavigationItem::Channel(row.id))
         .chain(
             crate::sidebar::worktrees_in_display_order(
-                &entity.repository,
+                entity,
                 self.settings.worktree_sort,
                 entity
                     .worktrees
@@ -2620,6 +2620,7 @@ impl Cagents {
                     self.sweep_empty_channels();
                     return reconciled;
                 }
+                self.arm_reopening_chat_deadline();
                 let channels = self.resume_workspace_channel_writes();
                 let projects = self.resume_workspace_project_writes();
                 let chats = self.resume_workspace_chat_transitions();
@@ -2646,7 +2647,7 @@ impl Cagents {
                     self.set_workspace_reopening(Some(
                         super::shared_views::WorkspaceReopening::Unverified,
                     ));
-                    self.validate_reopening_chat_attachments(&model, &closed, None);
+                    self.validate_reopening_chat_proof(None);
                     return Task::none();
                 }
                 self.set_workspace_reopening(Some(
@@ -2753,7 +2754,8 @@ impl Cagents {
                 tracing::warn!(%channel, %error, "the registry refused a change of a channel's name");
                 self.status = Some(
                     TransientNotice::warning("Could not change the channel's name")
-                        .with_details(error),
+                        .with_details(error)
+                        .answering_request(),
                 );
                 // A later change still unanswered brings its own row.
                 if self.note_channel_retitle_answered(channel) {
@@ -2883,18 +2885,19 @@ impl Cagents {
                 Task::none()
             }
             ModelUpdate::NavigationFailed(error) => {
-                self.status = Some(TransientNotice::warning(format!(
-                    "Could not reorder the sidebar: {error}"
-                )));
+                self.status = Some(
+                    TransientNotice::warning("Could not reorder the sidebar")
+                        .with_details(error)
+                        .answering_request(),
+                );
                 Task::none()
             }
             ModelUpdate::Unavailable(error) => {
+                self.validate_reopening_chat_proof(None);
                 if self.shared_views.reopening.is_some() {
                     self.set_workspace_reopening(Some(
                         super::shared_views::WorkspaceReopening::Unverified,
                     ));
-                    let model = self.workspace_model.clone();
-                    self.validate_reopening_chat_attachments(&model, &[], None);
                     return Task::none();
                 }
                 tracing::debug!(%error, "this daemon has no shared workspace model");
@@ -2925,9 +2928,11 @@ impl Cagents {
                 self.project_ui
                     .reopening
                     .retain(|_, path| path != &repository);
-                self.status = Some(crate::app::TransientNotice::error(format!(
-                    "Could not reopen project: {error}"
-                )));
+                self.status = Some(
+                    TransientNotice::error("Could not reopen project")
+                        .with_details(error)
+                        .answering_request(),
+                );
                 self.apply_closed_project_tombstones()
             }
             ModelUpdate::Changed { .. } => {
@@ -2942,7 +2947,9 @@ impl Cagents {
         closed: Vec<CardId>,
         proof: Option<&crate::model::HostSessionProof>,
     ) -> Task<Message> {
-        self.validate_reopening_chat_attachments(&model, &closed, proof);
+        self.validate_reopening_chat_proof(
+            proof.filter(|_| self.durable.workspace_model_identity == Some(model.identity)),
+        );
         self.shared_views.registry_unavailable = false;
         self.browser_agents.reconnected();
         let old_seed_refusals = self.join_workspace_model(model.identity);
@@ -3120,6 +3127,11 @@ impl Cagents {
             sequence > self.shared_views.snapshot_sequence,
         ) | (self.shared_views.closed.len() != closed)
             | settles_lifecycle;
+        if changed && self.observed_run.is_some() {
+            // A later edge in this run may restore the same descriptor after
+            // a transfer or replacement that revoked the original attachment.
+            self.validate_reopening_chat_panes();
+        }
         if sequence < self.shared_views.snapshot_sequence {
             // A later snapshot can show the absence without telling us that
             // another window explicitly deleted this channel. That proof
@@ -3589,6 +3601,7 @@ impl Cagents {
     /// emptiness is not a registry's emptiness. Publishing against it would be
     /// premature and retiring against it would be destruction.
     pub(super) fn reconcile_workspace_model(&mut self) -> Task<Message> {
+        self.shared_repository_retries.clear();
         self.reconcile_workspace_model_in(None, None)
     }
 
@@ -3656,7 +3669,7 @@ impl Cagents {
         self.reconcile_workspace_model_in(Some(&repositories), None)
     }
 
-    fn reconcile_workspace_model_in(
+    pub(super) fn reconcile_workspace_model_in(
         &mut self,
         repositories: Option<&[&Path]>,
         checkout_retry: Option<ChannelId>,
@@ -4406,7 +4419,10 @@ impl Cagents {
         }
         if let Some(project_id) = self.project_for_repository(&shared.repository) {
             if crate::device::is_remote()
-                && !self.workspace_model_opens.contains(&shared.repository)
+                && !self
+                    .device_ui
+                    .repositories_read
+                    .contains(&shared.repository)
             {
                 return Adoption::Opening(self.project_load_task(
                     shared.repository.clone(),
@@ -4624,21 +4640,19 @@ impl Cagents {
             // Wait for that metadata instead of probing a device path locally.
             return Adoption::Retained;
         }
-        // Once per path. `repository_load_task` mints a fresh `ProjectId` when
-        // given none, so asking twice for one repository would leave the window
-        // with two projects on one checkout.
-        if !self.workspace_model_opens.insert(repository.to_path_buf()) {
+        if self.project_ui.closed.contains(repository)
+            || self.shared_repository_retries.contains(repository)
+            || !self
+                .shared_repositories_in_flight
+                .insert(repository.to_path_buf())
+        {
             return Adoption::Retained;
         }
-        if !repository.is_dir() {
-            // Not a repository this window can read - it may live on a
-            // filesystem that is not mounted here. The row stays in the model
-            // and renders nothing, rather than becoming a project that cannot
-            // be loaded. The key is a Git directory, so the directory itself is
-            // what has to be there; testing `repository/.git` would test for a
-            // Git directory inside a Git directory and never find one.
-            return Adoption::Retained;
-        }
+        // The loader resolves and checks the path off the UI thread. Keep the
+        // model key so completion can release it even when discovery fails.
+        let project = ProjectId::new();
+        self.shared_repository_loads
+            .insert(project, repository.to_path_buf());
         // Without cards. `open_cards` asks the load to select the repository's
         // worktree and start a terminal in it, which is what a user opening a
         // project in this window asked for and is exactly what an adoption did
@@ -4648,7 +4662,12 @@ impl Cagents {
         // terminal they never started - in every window at once. The project
         // still reaches the sidebar, because that is the load's own result
         // rather than a card's.
-        Adoption::Opening(self.project_load_task(repository.to_path_buf(), None, false, kind))
+        Adoption::Opening(self.project_load_task(
+            repository.to_path_buf(),
+            Some(project),
+            false,
+            kind,
+        ))
     }
 
     /// The local project that is the face of `repository`.

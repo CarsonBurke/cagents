@@ -277,20 +277,20 @@ impl ControlGate {
             if abandoned.is_some_and(|abandoned| abandoned()) {
                 break WaitFailure::Abandoned;
             }
+            // A waiter can wake to a free gate after its deadline.
+            let remaining =
+                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if remaining == Some(Duration::ZERO) {
+                break WaitFailure::Busy;
+            }
             if counts.admits_exclusive() && (queue || counts.queued == 0) {
                 *counts.waiters(queue) -= 1;
                 counts.exclusive = true;
                 return Ok(Exclusive(self));
             }
-            counts = match deadline {
+            counts = match remaining {
                 None => self.wait(counts),
-                Some(deadline) => {
-                    let Some(remaining) = deadline
-                        .checked_duration_since(Instant::now())
-                        .filter(|remaining| !remaining.is_zero())
-                    else {
-                        break WaitFailure::Busy;
-                    };
+                Some(remaining) => {
                     let remaining = if abandoned.is_some() {
                         remaining.min(PEER_CHECK_INTERVAL)
                     } else {

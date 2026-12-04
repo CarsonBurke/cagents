@@ -7932,6 +7932,16 @@
               "Container": "cagents::close_proof::RetainedCloseRequest"
             }
           }
+        ],
+        [
+          "ImageAssetSizes",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::chat::ImageReference"
+              }
+            }
+          }
         ]
       ]
     },
@@ -8160,6 +8170,16 @@
         [
           "TerminalRetainedClosed",
           "Unit"
+        ],
+        [
+          "ImageAssetSizes",
+          {
+            "Newtype": {
+              "Seq": {
+                "Option": "U64"
+              }
+            }
+          }
         ]
       ]
     },
@@ -11465,6 +11485,32 @@
               ]
             ]
           }
+        ],
+        [
+          "DaemonStatus",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::DaemonStatus": {
+      "Struct": [
+        [
+          "version",
+          "Str"
+        ],
+        [
+          "startup",
+          {
+            "Container": "cagents::terminal::ipc::StartupState"
+          }
+        ],
+        [
+          "shutdown",
+          {
+            "Option": {
+              "Container": "cagents::terminal::ipc::ShutdownState"
+            }
+          }
         ]
       ]
     },
@@ -13199,6 +13245,14 @@
               "Container": "cagents::browser_agent::Reply"
             }
           }
+        ],
+        [
+          "daemon_status",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::ipc::DaemonStatus"
+            }
+          }
         ]
       ]
     },
@@ -13348,6 +13402,29 @@
           "capability",
           {
             "Container": "cagents::terminal::ipc::ShutdownCapability"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::ShutdownState": {
+      "Enum": [
+        [
+          "running",
+          "Unit"
+        ],
+        [
+          "draining",
+          "Unit"
+        ],
+        [
+          "cleanup_failed",
+          {
+            "Struct": [
+              [
+                "failed_attempts",
+                "U8"
+              ]
+            ]
           }
         ]
       ]

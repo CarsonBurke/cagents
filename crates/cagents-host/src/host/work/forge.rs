@@ -190,7 +190,7 @@ pub(super) struct Target {
 type OtherLookup = (Instant, String, Option<(PullRequest, Option<Read>)>);
 
 /// Facts a poll reuses from earlier ones.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct Memory {
     /// The repository `gh` resolved, from which remotes, and when.
     repository: Option<(GitHubRepoKey, Vec<RemoteRecord>, Instant)>,
@@ -198,6 +198,7 @@ pub(super) struct Memory {
     /// which head, and what was found.
     others: BTreeMap<String, OtherLookup>,
     listings: Listings,
+    listing: Option<ListingLease>,
 }
 
 impl Memory {
@@ -206,6 +207,7 @@ impl Memory {
             repository: None,
             others: BTreeMap::new(),
             listings,
+            listing: None,
         }
     }
 
@@ -226,11 +228,13 @@ impl Memory {
             .is_some_and(|(previous, _, _)| *previous != repository)
         {
             self.others.clear();
+            self.listing = None;
         }
         self.repository = Some((repository, remotes, Instant::now()));
     }
 }
 
+#[cfg(test)]
 impl Default for Memory {
     fn default() -> Self {
         Self::with_listings(Listings::default())
@@ -242,7 +246,32 @@ impl Default for Memory {
 /// project this cache, so clones and worktree descriptors sharing a remote
 /// make one GraphQL listing and one conditional REST probe per period.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Listings(Arc<Mutex<HashMap<ListingKey, CachedListing>>>);
+pub(super) struct Listings(Arc<Mutex<HashMap<ListingKey, ListingEntry>>>);
+
+#[derive(Debug, Default)]
+struct ListingEntry {
+    users: usize,
+    cached: Option<CachedListing>,
+}
+
+/// Keeps a listing and its validator available while a project uses this key.
+#[derive(Debug)]
+struct ListingLease {
+    listings: Listings,
+    key: ListingKey,
+}
+
+impl Drop for ListingLease {
+    fn drop(&mut self) {
+        let mut entries = self.listings.entries();
+        if let Some(entry) = entries.get_mut(&self.key) {
+            entry.users -= 1;
+            if entry.users == 0 {
+                entries.remove(&self.key);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum CachedListing {
@@ -257,28 +286,36 @@ struct ListingKey {
 }
 
 impl Listings {
-    fn get(&self, key: &ListingKey) -> Option<CachedListing> {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<ListingKey, ListingEntry>> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(key)
-            .cloned()
     }
 
-    fn put(&self, key: ListingKey, listing: CachedListing) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, listing);
+    fn lease(&self, key: ListingKey) -> ListingLease {
+        self.entries().entry(key.clone()).or_default().users += 1;
+        ListingLease {
+            listings: self.clone(),
+            key,
+        }
+    }
+
+    fn get(&self, key: &ListingKey) -> Option<CachedListing> {
+        self.entries().get(key)?.cached.clone()
+    }
+
+    fn put(&self, key: &ListingKey, listing: CachedListing) {
+        if let Some(entry) = self.entries().get_mut(key) {
+            entry.cached = Some(listing);
+        }
     }
 
     #[cfg(test)]
     fn listing_mut(&self, key: &ListingKey, change: impl FnOnce(&mut Listing)) {
         if let Some(CachedListing::Ready(listing)) = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries()
             .get_mut(key)
+            .and_then(|entry| entry.cached.as_mut())
         {
             change(listing);
         }
@@ -481,6 +518,9 @@ fn read(
         .remotes(&target.repository, cancellation)
         .map_err(|error| Failure::from(error.to_string()))?;
     if !gh.has_associated_remote(&remotes, cancellation)? {
+        memory.listing = None;
+        memory.others.clear();
+        memory.repository = None;
         return Ok(None);
     }
     let mut keys = Vec::<GitHubRepoKey>::new();
@@ -587,6 +627,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
     use crate::github_status::credential_fingerprint;
 
     let Ok(credential) = credential_fingerprint() else {
+        memory.listing = None;
         // Without a credential identity the response cannot be shared.
         return read_listing(gh, repository, Probe::Unknown, cancellation)
             .map(|listing| (listing.pull_requests, None));
@@ -595,6 +636,9 @@ fn listing<E: crate::repository::ProcessExecutor>(
         repository: repository.clone(),
         credential,
     };
+    if memory.listing.as_ref().is_none_or(|lease| lease.key != key) {
+        memory.listing = Some(memory.listings.lease(key.clone()));
+    }
     let mut previous = match memory.listings.get(&key) {
         Some(CachedListing::Ready(listing)) => listing,
         Some(CachedListing::InitialFailure { at, error })
@@ -614,7 +658,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
                         error: error.clone(),
                     },
                 };
-                memory.listings.put(key.clone(), cached);
+                memory.listings.put(&key, cached);
             }
             return result.map(|listing| {
                 let same = credential_fingerprint().is_ok_and(|current| current == key.credential);
@@ -653,7 +697,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
         previous.probe = probe.clone();
         let pull_requests = previous.pull_requests.clone();
         let read = previous.read(&key);
-        memory.listings.put(key, CachedListing::Ready(previous));
+        memory.listings.put(&key, CachedListing::Ready(previous));
         return Ok((pull_requests, Some(read)));
     }
     let (probe, recent) = match answer {
@@ -682,7 +726,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
             }
             let pull_requests = read.pull_requests.clone();
             let dated = read.read(&key);
-            memory.listings.put(key, CachedListing::Ready(read));
+            memory.listings.put(&key, CachedListing::Ready(read));
             Ok((pull_requests, Some(dated)))
         }
         Err(error) => {
@@ -693,7 +737,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
                 // relist returns, even if it ran longer than a poll interval.
                 previous.probed_at = Instant::now();
                 previous.failed = Some(error.clone());
-                memory.listings.put(key, CachedListing::Ready(previous));
+                memory.listings.put(&key, CachedListing::Ready(previous));
             }
             Err(error)
         }
@@ -1252,6 +1296,47 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_survives_only_while_a_project_uses_its_repository_and_credential() {
+        let forge = Forge::new();
+        let gh = GitHubService::new("gh", forge.clone());
+        let repository = key("me");
+        let cancellation = CancellationToken::new();
+        let listings = Listings::default();
+        let mut closing = Memory::with_listings(listings.clone());
+        let mut remaining = Memory::with_listings(listings.clone());
+        for project in [&mut closing, &mut remaining] {
+            project.remember_repository(repository.clone(), Vec::new());
+            listing(&gh, &repository, project, Freshness::Watched, &cancellation).unwrap();
+        }
+        assert_eq!(forge.take(), ["listing"]);
+        let listing_key = remaining.listing.as_ref().unwrap().key.clone();
+
+        drop(closing);
+        assert!(listings.get(&listing_key).is_some());
+
+        // Moving the open project to a new remote releases its old key.
+        let new_remote = key("org");
+        remaining.remember_repository(new_remote, Vec::new());
+        assert!(listings.entries().is_empty());
+
+        // Returning to the original remote reads a fresh listing.
+        remaining.remember_repository(repository.clone(), Vec::new());
+        listing(
+            &gh,
+            &repository,
+            &mut remaining,
+            Freshness::Watched,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(forge.take(), ["listing"]);
+        assert_eq!(listings.entries().len(), 1);
+
+        drop(remaining);
+        assert!(listings.entries().is_empty());
+    }
+
+    #[test]
     fn projects_with_the_same_remote_share_a_failed_initial_listing() {
         use std::sync::atomic::Ordering;
 
@@ -1294,7 +1379,7 @@ mod tests {
             (Instant::now(), Some(crate::github::polling::now())),
         ] {
             listings.put(
-                key.clone(),
+                &key,
                 CachedListing::InitialFailure {
                     at,
                     error: Failure {
@@ -1492,13 +1577,12 @@ mod tests {
         };
         let cached = memory.listings.get(&cache_key).unwrap();
         let other_account = Listings::default();
-        other_account.put(
-            ListingKey {
-                credential: "another account".into(),
-                ..cache_key
-            },
-            cached,
-        );
+        let other_key = ListingKey {
+            credential: "another account".into(),
+            ..cache_key
+        };
+        let _other_project = other_account.lease(other_key.clone());
+        other_account.put(&other_key, cached);
         let mut memory = Memory::with_listings(other_account);
         listing(
             &gh,

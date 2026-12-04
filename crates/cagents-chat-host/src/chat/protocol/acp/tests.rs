@@ -1596,7 +1596,7 @@ fn a_message_queued_during_a_turn_waits_in_the_adapter() {
 fn stage_queued_turn(acp: &mut Acp) -> Step {
     assert!(acp.queued_turn_pending());
     let step = acp.prepare_queued_turn().unwrap();
-    acp.queued_turn_staged();
+    acp.queued_turn_written();
     step
 }
 
@@ -1664,7 +1664,7 @@ fn recovery_keeps_full_held_input_until_the_adapter_delivers_it() {
             .find(|frame| frame["method"] == "session/prompt")
             .unwrap();
         assert_eq!(prompt_texts(next), [text.as_str()]);
-        acp.queued_turn_staged();
+        acp.queued_turn_written();
         // A removal racing behind staging cannot make the same input
         // recoverable again.
         let removal = acp
@@ -1704,6 +1704,12 @@ fn the_prompt_reply_settles_before_the_queued_successor_starts() {
     // The predecessor retains the previous busy projection until the
     // successor's Working event. Neither step announces idle.
     assert!(statuses(&ended).is_empty());
+    assert!(acp.accepts_turn().is_err());
+    assert!(
+        acp.command(send("don't overtake", PromptMode::Send))
+            .is_err()
+    );
+    assert!(acp.command(Command::SendQueuedNow).is_err());
     let step = stage_queued_turn(&mut acp);
     assert_eq!(statuses(&step), [(true, "Working")]);
     let next = step
@@ -2019,6 +2025,146 @@ fn a_steered_message_takes_the_turn_over_until_the_last_reply() {
 }
 
 #[test]
+fn a_steered_turn_finishes_from_the_newest_prompt_in_either_reply_order() {
+    for newest_first in [false, true] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let first = prompt(&mut acp, "Search the repository.");
+        let steered = acp
+            .command(send("Check the tests too.", PromptMode::Steer))
+            .unwrap();
+        let first_reply = reply(
+            &first,
+            json!({"stopReason": "end_turn", "usage": {"inputTokens": 7}}),
+        );
+        let latest_reply = reply(only_write(&steered), json!({"stopReason": "max_tokens"}));
+        if !newest_first {
+            let early = acp.receive(first_reply.clone()).unwrap();
+            assert_eq!(finished(&early), None);
+            assert!(acp.accepts_turn().is_err());
+        }
+
+        let completed = acp.receive(latest_reply.clone()).unwrap();
+        assert_eq!(finished(&completed), Some(Kind::Failed));
+        assert!(completed.events.contains(&Event::TurnSettled));
+        let successor = prompt(&mut acp, "Summarize what changed.");
+        if newest_first {
+            let late = acp.receive(first_reply.clone()).unwrap();
+            assert!(matches!(
+                late.events.as_slice(),
+                [Event::Usage(usage)] if usage.input_tokens == 7
+            ));
+        }
+        for stale in [first_reply, latest_reply] {
+            assert!(acp.receive(stale).unwrap().events.is_empty());
+        }
+        assert!(!acp.courier_steers());
+        let completed = acp
+            .receive(reply(&successor, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert_eq!(finished(&completed), Some(Kind::Succeeded));
+    }
+}
+
+#[test]
+fn a_steer_refusal_reports_its_error_without_changing_the_surviving_outcome() {
+    for newest_first in [false, true] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let first = prompt(&mut acp, "Search the repository.");
+        let steered = acp
+            .command(send("Check the tests too.", PromptMode::Steer))
+            .unwrap();
+        let first_reply = reply(&first, json!({"stopReason": "end_turn"}));
+        let latest_reply = refusal(only_write(&steered), -32603, "Could not steer");
+        let [early, late] = if newest_first {
+            [latest_reply, first_reply]
+        } else {
+            [first_reply, latest_reply]
+        };
+
+        let waiting = acp.receive(early.clone()).unwrap();
+        assert_eq!(finished(&waiting), None);
+        assert!(!waiting.events.contains(&Event::TurnSettled));
+        assert!(acp.accepts_turn().is_err());
+        assert!(acp.receive(early).unwrap().events.is_empty());
+        let completed = acp.receive(late).unwrap();
+        assert_eq!(finished(&completed), Some(Kind::Succeeded));
+        let refused_steer = |step: &Step| {
+            step.events.iter().any(
+                |event| matches!(event, Event::Error { message, .. } if message == "Could not steer"),
+            )
+        };
+        assert_eq!(refused_steer(&waiting), newest_first);
+        assert_eq!(refused_steer(&completed), !newest_first);
+        assert!(acp.accepts_turn().is_ok());
+    }
+}
+
+#[test]
+fn a_steer_auth_or_allowance_refusal_holds_the_queue_after_older_success() {
+    for (code, reason) in [
+        (rpc::AUTH_REQUIRED, "Authentication required"),
+        (-32603, "No subscription allowance"),
+    ] {
+        for refusal_first in [false, true] {
+            let mut acp = adapter(&[], None);
+            ready(&mut acp);
+            let first = prompt(&mut acp, "Start work");
+            let steer = acp.command(send("More work", PromptMode::Steer)).unwrap();
+            acp.command(send("one", PromptMode::Queue)).unwrap();
+            acp.command(send("two", PromptMode::Queue)).unwrap();
+            let work = reply(&first, json!({"stopReason": "end_turn"}));
+            let denied = refusal(only_write(&steer), code, reason);
+            let [early, late] = if refusal_first {
+                [denied, work]
+            } else {
+                [work, denied]
+            };
+            assert_eq!(finished(&acp.receive(early).unwrap()), None);
+            let settled = acp.receive(late).unwrap();
+            assert_eq!(finished(&settled), Some(Kind::Succeeded));
+            assert_eq!(statuses(&settled), [(false, "Ready")]);
+            assert!(!acp.queued_turn_pending());
+
+            let next = acp.command(send("Retry", PromptMode::Send)).unwrap();
+            assert_eq!(prompt_texts(only_write(&next)), ["one", "two", "Retry"]);
+        }
+    }
+}
+
+#[test]
+fn newer_work_can_release_the_queue_after_a_steer_refusal() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    prompt(&mut acp, "Start work");
+    let steer = acp.command(send("More work", PromptMode::Steer)).unwrap();
+    acp.command(send("one", PromptMode::Queue)).unwrap();
+    let denied = acp
+        .receive(refusal(
+            only_write(&steer),
+            rpc::AUTH_REQUIRED,
+            "Authentication required",
+        ))
+        .unwrap();
+    assert_eq!(finished(&denied), None);
+    assert!(!acp.queued_turn_pending());
+
+    let newer = acp.command(send("Retry", PromptMode::Steer)).unwrap();
+    let settled = acp
+        .receive(reply(only_write(&newer), json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert_eq!(finished(&settled), Some(Kind::Succeeded));
+    let next = stage_queued_turn(&mut acp);
+    let prompt = next
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "session/prompt")
+        .unwrap();
+    assert_eq!(prompt_texts(prompt), ["one"]);
+}
+
+#[test]
 fn send_now_steers_everything_queued_into_the_running_turn() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
@@ -2052,35 +2198,38 @@ fn send_now_steers_everything_queued_into_the_running_turn() {
     assert_eq!(finished(&step), Some(Kind::Succeeded));
 }
 
-/// An agent stopped with two prompts open may answer only one of them;
-/// the turn ends with the first that says it was cancelled.
+/// An agent stopped with two prompts open may answer only one of them.
 #[test]
 fn a_stopped_steered_turn_ends_with_its_first_cancelled_reply() {
     for newest_first in [false, true] {
         let mut acp = adapter(&[], None);
         ready(&mut acp);
         let first = prompt(&mut acp, "hold");
-        let step = acp.command(send("more", PromptMode::Steer)).unwrap();
-        let second = only_write(&step).clone();
+        let steered = acp.command(send("more", PromptMode::Steer)).unwrap();
+        let second = only_write(&steered);
         acp.command(Command::Interrupt).unwrap();
-        // Steering a turn being stopped is refused; queueing is not.
         assert!(acp.command(send("again", PromptMode::Steer)).is_err());
+
         let (answered, late) = if newest_first {
-            (&second, &first)
+            (second, &first)
         } else {
-            (&first, &second)
+            (&first, second)
         };
-        let step = acp
+        let ended = acp
             .receive(reply(answered, json!({"stopReason": "cancelled"})))
             .unwrap();
-        assert_eq!(finished(&step), Some(Kind::Cancelled), "{newest_first}");
-        assert_eq!(statuses(&step), [(false, chat::TURN_INTERRUPTED)]);
-        // The other's reply, if it ever comes, belongs to no turn.
-        let step = acp
+        assert_eq!(finished(&ended), Some(Kind::Cancelled));
+        assert_eq!(statuses(&ended), [(false, chat::TURN_INTERRUPTED)]);
+        assert!(!acp.outcome_pending());
+        let next = prompt(&mut acp, "next");
+        let late = acp
             .receive(refusal(late, rpc::REQUEST_CANCELLED, "Request cancelled"))
             .unwrap();
-        assert!(step.events.is_empty(), "{newest_first}: {:?}", step.events);
-        assert!(acp.command(send("next", PromptMode::Send)).is_ok());
+        assert!(late.events.is_empty(), "{newest_first}: {:?}", late.events);
+        let resumed = acp
+            .receive(reply(&next, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert_eq!(finished(&resumed), Some(Kind::Succeeded));
     }
 }
 
@@ -3247,6 +3396,14 @@ fn a_correlated_run_is_started_scoped_settled_and_finished() {
         matches!(&step.events[0], Event::Execution { run: started, event: ProviderEvent::Started { .. } } if *started == run)
     );
     let request = only_write(&step).clone();
+    let foreign = acp
+        .receive(update(
+            "another-session",
+            json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "foreign reply"}}),
+        ))
+        .unwrap();
+    assert!(foreign.events.is_empty());
     let step = acp
         .receive(update(
             &session,

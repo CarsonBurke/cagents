@@ -1,14 +1,21 @@
 use super::{ClientId, error, retryable_unavailable};
 use crate::{
-    chat::ExitedQueue,
-    model::TerminalId,
+    chat::{ExitedQueue, Session},
+    model::{BootId, TerminalId},
     terminal_ipc::{
         EXITED_QUEUE_PAGE_BYTES, ExitedQueuePage, MAX_EXITED_QUEUE_BYTES, ProtocolError,
+        read_frame, write_frame,
     },
 };
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{self, Read, Seek, Write},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 
@@ -289,7 +296,9 @@ mod tests {
         let (handle, launch) = direct_completion_actor("exec /bin/cat", root.path(), |_| {});
         let original = completion_wake_record(&host, id, replacement, handle.clone(), launch);
         let (source, archive) = {
-            let state = host.lock().unwrap();
+            let mut state = host.lock().unwrap();
+            state.exited_queue_archive =
+                Arc::new(Archive::new(root.path(), state.proof().boot_id.clone()));
             (
                 state.chats[&id].current_session(),
                 Arc::clone(&state.exited_queue_archive),
@@ -309,8 +318,7 @@ mod tests {
             confirmed_session: source.launch.session_id.clone(),
         };
         archive
-            .retain_in(
-                root.path(),
+            .retain(
                 original.clone(),
                 source.clone(),
                 execution,
@@ -421,7 +429,10 @@ mod tests {
         history
             .commit_exited_chat_queue(source.clone(), vec!["different-id".into()])
             .unwrap();
-        assert!(archive.read(&source, Some(execution)).unwrap().is_some());
+        assert!(matches!(
+            archive.read(&source, Some(execution)).unwrap(),
+            ReceiptLookup::Found(_)
+        ));
         history
             .commit_exited_chat_queue(source.clone(), vec![message.id])
             .unwrap();
@@ -486,12 +497,13 @@ mod tests {
             account_scope: None,
             confirmed_session: source.launch.session_id.clone(),
         };
-        let host = Arc::new(HostLock::new(HostState::new(proof.clone())));
-        let archive = Arc::clone(&host.lock().unwrap().exited_queue_archive);
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut state = HostState::new(proof.clone());
+        let archive = Arc::new(Archive::new(root.path(), proof.boot_id.clone()));
+        state.exited_queue_archive = Arc::clone(&archive);
+        let host = Arc::new(HostLock::new(state));
         archive
-            .retain_in(
-                root.path(),
+            .retain(
                 source.clone(),
                 source.clone(),
                 execution,
@@ -549,22 +561,27 @@ mod tests {
         // A delayed acknowledgement for a different set of input IDs
         // must neither reclaim quota nor mark this receipt returned.
         super::super::commit_completed_queue(&host, &source, vec!["older-id".into()]).unwrap();
-        assert!(archive.read(&source, Some(execution)).unwrap().is_some());
+        assert!(matches!(
+            archive.read(&source, Some(execution)).unwrap(),
+            ReceiptLookup::Found(_)
+        ));
         for _ in 0..2 {
             super::super::commit_completed_queue(&host, &source, vec!["held-before-exit".into()])
                 .unwrap();
         }
-        assert!(archive.read(&source, Some(execution)).unwrap().is_none());
+        assert_eq!(
+            archive.read(&source, Some(execution)).unwrap(),
+            ReceiptLookup::MissingSource
+        );
         assert_eq!(archive.state.lock().unwrap().bytes, 0);
         let mut newer = queue;
         newer.messages[0].id = "new-input".into();
         let newer_execution = Uuid::new_v4();
         let newer_identity = crate::chat::exited_queue_fingerprint(["new-input"]);
-        archive.commit(&source, newer_identity, Some(newer_execution));
+        archive.mark_returned(newer_execution);
         let retain_newer = || {
             archive
-                .retain_in(
-                    root.path(),
+                .retain(
                     source.clone(),
                     source.clone(),
                     newer_execution,
@@ -574,26 +591,32 @@ mod tests {
                 .unwrap();
         };
         retain_newer();
-        assert!(
-            archive
-                .read(&source, Some(newer_execution))
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            archive.read(&source, Some(newer_execution)).unwrap(),
+            ReceiptLookup::MissingSource
         );
         archive.forget_resident(newer_execution);
         retain_newer();
         super::super::commit_completed_queue(&host, &source, vec!["held-before-exit".into()])
             .unwrap();
-        assert!(
-            archive
-                .read(&source, Some(newer_execution))
-                .unwrap()
-                .is_some()
-        );
+        assert!(matches!(
+            archive.read(&source, Some(newer_execution)).unwrap(),
+            ReceiptLookup::Found(_)
+        ));
 
         mismatched = source;
         mismatched.proof = Some(HostSessionProof {
             host_incarnation: "foreign".into(),
+            ..proof.clone()
+        });
+        assert_eq!(
+            super::super::completed_queue_page(&host, 8, &mismatched, Some(newer_execution))
+                .unwrap_err()
+                .code,
+            ProtocolErrorCode::ProofMismatch
+        );
+        mismatched.proof = Some(HostSessionProof {
+            boot_id: "another-boot".into(),
             ..proof
         });
         assert_eq!(
@@ -602,6 +625,323 @@ mod tests {
                 .code,
             ProtocolErrorCode::ProofMismatch
         );
+    }
+
+    fn archived_source() -> Session {
+        use crate::{
+            agent::Provider,
+            chat::Launch,
+            model::{HostSessionProof, LaunchRecipe},
+        };
+        Session {
+            id: TerminalId::from_uuid(Uuid::from_u128(1)),
+            launch: Launch {
+                provider: Provider::Antigravity,
+                session_id: None,
+                recipe: LaunchRecipe {
+                    program: "p".into(),
+                    arguments: vec![],
+                    working_directory: "/".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                draft_model: None,
+            },
+            proof: Some(HostSessionProof {
+                host_session_id: "h".into(),
+                boot_id: "b".into(),
+                host_incarnation: "i".into(),
+            }),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        }
+    }
+
+    #[test]
+    fn archive_reloads_only_published_private_receipts_for_this_boot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let original = archived_source();
+        let boot = original.proof.as_ref().unwrap().boot_id.clone();
+        let mut current = original.clone();
+        current.launch.session_id = Some("confirmed-offline-thread".into());
+        let execution = Uuid::new_v4();
+        let bytes = b"opaque queue payload";
+        let archive = Archive::new(root.path(), boot.clone());
+        archive
+            .retain(original.clone(), current.clone(), execution, [1; 32], bytes)
+            .unwrap();
+        let directory = archive.storage.as_ref().unwrap().directory.clone();
+        let path = directory.join(format!("{execution}.receipt"));
+        assert_eq!(
+            directory.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let interrupted = directory.join(format!("{STAGING_PREFIX}interrupted"));
+        fs::write(&interrupted, b"partial").unwrap();
+        drop(archive);
+
+        let successor = Archive::new(root.path(), boot);
+        for source in [&original, &current] {
+            assert_eq!(
+                successor.read(source, Some(execution)).unwrap(),
+                ReceiptLookup::Found(bytes.to_vec())
+            );
+            assert_eq!(
+                successor.read(source, Some(Uuid::new_v4())).unwrap(),
+                ReceiptLookup::MissingExecution
+            );
+        }
+        assert!(!interrupted.exists());
+        drop(successor);
+
+        let rebooted = Archive::new(root.path(), BootId::new("different-boot"));
+        assert_eq!(
+            rebooted.read(&current, Some(execution)).unwrap(),
+            ReceiptLookup::MissingSource
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn archive_v1_receipt_golden_bytes() {
+        use std::fmt::Write as _;
+
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let source = archived_source();
+        let archive = Archive::new(root.path(), "b".into());
+        let execution = Uuid::from_u128(2);
+        let bytes = encode(&ExitedQueue {
+            messages: vec![crate::chat::QueuedMessage::new("q".into(), "x".into())],
+            account_scope: None,
+            confirmed_session: None,
+        })
+        .unwrap();
+        archive
+            .retain(source.clone(), source.clone(), execution, [3; 32], &bytes)
+            .unwrap();
+        let path = archive
+            .storage
+            .as_ref()
+            .unwrap()
+            .directory
+            .join(format!("{execution}.receipt"));
+        let mut actual = String::new();
+        for byte in fs::read(&path).unwrap() {
+            write!(actual, "{byte:02x}").unwrap();
+        }
+        assert_eq!(
+            actual,
+            concat!(
+                "4341475155455545010000007c10000000000000000000000000000000010301",
+                "7000012f00000000010168016201690000001000000000000000000000000000",
+                "00000103017000012f0000000001016801620169000000100000000000000000",
+                "0000000000000002030303030303030303030303030303030303030303030303",
+                "03030303030303030a010171017801010000006c2427def189e527",
+                "29b57c9005a356f232a3d73e2edf661ea54be28ad0e548ec",
+            )
+        );
+        let successor = Archive::new(root.path(), "b".into());
+        assert_eq!(
+            successor.read(&source, Some(execution)).unwrap(),
+            ReceiptLookup::Found(bytes)
+        );
+    }
+
+    #[test]
+    fn archive_quarantines_corrupt_receipts_and_restores_the_others() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let source = archived_source();
+        let archive = Archive::new(root.path(), "b".into());
+        let storage = archive.storage.as_ref().unwrap();
+        let good = Uuid::new_v4();
+        archive
+            .retain(source.clone(), source.clone(), good, [0; 32], b"good")
+            .unwrap();
+        let damaged: Vec<_> = [0, 1, 2, 3]
+            .into_iter()
+            .map(|case| {
+                let mut other = source.clone();
+                other.id = TerminalId::new();
+                let receipt = Receipt {
+                    original: other.clone(),
+                    current: other.clone(),
+                    execution: Uuid::new_v4(),
+                    queue_identity: [0; 32],
+                    size: if case == 3 { usize::MAX } else { 1 },
+                };
+                let (staged, offset) = storage.stage(&receipt, b"x").unwrap();
+                let path = storage
+                    .directory
+                    .join(format!("{}.receipt", receipt.execution));
+                let file = staged.persist(&path).unwrap();
+                match case {
+                    0 => file.write_all_at(&[2], RECEIPT_MAGIC.len() as u64).unwrap(),
+                    1 => file.write_all_at(b"y", offset).unwrap(),
+                    2 => file.set_len(2).unwrap(),
+                    _ => (),
+                }
+                (path, other)
+            })
+            .collect();
+        drop(archive);
+        let successor = Archive::new(root.path(), "b".into());
+        for (path, other) in damaged {
+            assert_eq!(
+                successor.read(&other, None).unwrap(),
+                ReceiptLookup::MissingSource
+            );
+            assert!(!path.exists());
+            assert!(path.with_extension("invalid").is_file());
+        }
+        assert_eq!(
+            successor.read(&source, Some(good)).unwrap(),
+            ReceiptLookup::Found(b"good".to_vec())
+        );
+        successor.commit(&source, [0; 32]).unwrap();
+        assert_eq!(
+            successor.read(&source, None).unwrap(),
+            ReceiptLookup::MissingSource
+        );
+    }
+
+    #[test]
+    fn archive_recreates_a_removed_directory_and_replaces_its_stale_index() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let source = archived_source();
+        let archive = Archive::new(root.path(), "b".into());
+        let retain =
+            |execution| archive.retain(source.clone(), source.clone(), execution, [0; 32], b"x");
+        retain(Uuid::new_v4()).unwrap();
+        fs::remove_dir_all(&archive.storage.as_ref().unwrap().directory).unwrap();
+        let execution = Uuid::new_v4();
+        retain(execution).unwrap();
+        let successor = Archive::new(root.path(), "b".into());
+        assert_eq!(
+            successor.read(&source, Some(execution)).unwrap(),
+            ReceiptLookup::Found(b"x".to_vec())
+        );
+    }
+
+    #[test]
+    fn archive_evicts_returned_receipts_then_its_oldest_at_capacity() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let archive = Archive::new(root.path(), "b".into());
+        let retain = |archive: &Archive, position| {
+            let mut source = archived_source();
+            source.id = TerminalId::from_uuid(Uuid::from_u128(position as u128 + 1));
+            let execution = Uuid::new_v4();
+            archive
+                .retain(source.clone(), source.clone(), execution, [0; 32], b"x")
+                .unwrap();
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(position as u64 + 1);
+            let state = archive.state.lock().unwrap();
+            let file = &state.entries.last().unwrap().file;
+            file.set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            (source, execution)
+        };
+        let initial: Vec<_> = (0..MAX_ARCHIVED_RECEIPTS)
+            .map(|i| retain(&archive, i))
+            .collect();
+        drop(archive);
+        let successor = Archive::new(root.path(), "b".into());
+        assert!(matches!(
+            successor.read(&initial[0].0, None).unwrap(),
+            ReceiptLookup::Found(_)
+        ));
+        successor.mark_returned(initial[1].1);
+        retain(&successor, MAX_ARCHIVED_RECEIPTS);
+        assert_eq!(
+            successor.read(&initial[1].0, None).unwrap(),
+            ReceiptLookup::MissingSource
+        );
+        assert!(matches!(
+            successor.read(&initial[0].0, None).unwrap(),
+            ReceiptLookup::Found(_)
+        ));
+        let (newest, _) = retain(&successor, MAX_ARCHIVED_RECEIPTS + 1);
+        assert_eq!(
+            successor.read(&initial[0].0, None).unwrap(),
+            ReceiptLookup::MissingSource
+        );
+        assert!(matches!(
+            successor.read(&newest, None).unwrap(),
+            ReceiptLookup::Found(_)
+        ));
+        let newest_bytes = successor
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .last()
+            .unwrap()
+            .disk_bytes();
+        {
+            let _writer = successor.writer.lock().unwrap();
+            successor
+                .make_room(MAX_PENDING_BYTES - newest_bytes)
+                .unwrap();
+        }
+        assert_eq!(successor.state.lock().unwrap().entries.len(), 1);
+        drop(successor);
+        let restarted = Archive::new(root.path(), "b".into());
+        assert_eq!(
+            restarted.read(&initial[0].0, None).unwrap(),
+            ReceiptLookup::MissingSource
+        );
+        assert!(matches!(
+            restarted.read(&newest, None).unwrap(),
+            ReceiptLookup::Found(_)
+        ));
+    }
+
+    #[test]
+    fn archive_acknowledgement_and_resident_return_race_publication() {
+        for mark_resident in [false, true] {
+            let root = tempfile::tempdir_in("/var/tmp").unwrap();
+            let archive = Archive::new(root.path(), "b".into());
+            let source = archived_source();
+            let execution = Uuid::new_v4();
+            let receipt = Receipt {
+                original: source.clone(),
+                current: source.clone(),
+                execution,
+                queue_identity: [0; 32],
+                size: 1,
+            };
+            let storage = archive.storage.as_ref().unwrap();
+            let path = storage.directory.join(format!("{execution}.receipt"));
+            let writer = archive.writer.lock().unwrap();
+            archive.load().unwrap();
+            let (staged, offset) = storage.stage(&receipt, b"x").unwrap();
+            std::thread::scope(|scope| {
+                let (started, ready) = std::sync::mpsc::channel();
+                let archive = &archive;
+                let source = &source;
+                scope.spawn(move || {
+                    if mark_resident {
+                        archive.mark_returned(execution);
+                    }
+                    assert!(archive.writer.try_lock().is_err());
+                    started.send(()).unwrap();
+                    archive.commit(source, [0; 32]).unwrap();
+                });
+                ready.recv().unwrap();
+                archive.publish(storage, staged, receipt, offset).unwrap();
+                assert_eq!(path.exists(), !mark_resident);
+                drop(writer);
+            });
+            assert!(!path.exists());
+            let successor = Archive::new(root.path(), "b".into());
+            assert_eq!(
+                successor.read(&source, None).unwrap(),
+                ReceiptLookup::MissingSource
+            );
+        }
     }
 
     #[test]
@@ -636,205 +976,511 @@ mod tests {
     }
 }
 
-/// A completed direct provider can lose its HOST record as soon as Close
-/// commits. Keep that exact receipt available even if the Close reply is lost.
-/// Anonymous files are private to this daemon and release their storage on exit.
+/// A completed direct provider can lose its host record before its window
+/// acknowledges the queue. Publish a private receipt before removing that record.
 #[derive(Default)]
 pub(in crate::host) struct Archive {
-    writer: std::sync::Mutex<()>,
-    state: std::sync::Mutex<ArchiveState>,
+    storage: Option<Storage>,
+    writer: Mutex<()>,
+    state: Mutex<ArchiveState>,
 }
+
+struct Storage {
+    directory: PathBuf,
+    boot: BootId,
+}
+
+const MAX_ARCHIVED_RECEIPTS: usize = 128;
+const STAGING_PREFIX: &str = ".pending-";
+const RECEIPT_MAGIC: [u8; 8] = *b"CAGQUEUE";
+const RECEIPT_V1: u8 = 1;
+const CHECKSUM_BYTES: usize = 32;
 
 #[derive(Default)]
 struct ArchiveState {
+    loaded: bool,
     entries: Vec<ArchivedTransfer>,
-    returned: std::collections::BTreeSet<Uuid>,
+    returned: BTreeSet<Uuid>,
     bytes: usize,
 }
 
-struct ArchivedTransfer {
-    original: crate::chat::Session,
-    current: crate::chat::Session,
+// The version covers both this postcard frame and the queue payload. Keep
+// the old reader when changing either layout so an upgrade can return it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Receipt {
+    original: Session,
+    current: Session,
     execution: Uuid,
     queue_identity: [u8; 32],
-    file: std::fs::File,
     size: usize,
 }
 
-impl ArchivedTransfer {
-    fn names(&self, source: &crate::chat::Session) -> bool {
+impl Receipt {
+    fn names(&self, source: &Session) -> bool {
         &self.original == source || &self.current == source
     }
 }
 
-impl Archive {
-    pub(super) fn retain(
-        &self,
-        original: crate::chat::Session,
-        current: crate::chat::Session,
-        execution: Uuid,
-        queue_identity: [u8; 32],
-        bytes: &[u8],
-    ) -> Result<(), ProtocolError> {
-        let paths = crate::daemon::RuntimePaths::discover()
-            .map_err(|failure| retryable_unavailable(failure.to_string()))?;
-        self.retain_in(
-            &paths.directory,
-            original,
-            current,
-            execution,
-            queue_identity,
-            bytes,
-        )
+struct ArchivedTransfer {
+    receipt: Receipt,
+    path: PathBuf,
+    file: File,
+    offset: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReceiptLookup {
+    MissingSource,
+    MissingExecution,
+    Found(Vec<u8>),
+}
+
+impl ArchivedTransfer {
+    fn disk_bytes(&self) -> usize {
+        self.offset as usize + self.receipt.size + CHECKSUM_BYTES
+    }
+}
+
+impl Storage {
+    fn load(&self) -> io::Result<Vec<ArchivedTransfer>> {
+        crate::secure_file::prepare_private_directory(&self.directory)?;
+        let mut candidates = Vec::new();
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(%error, "could not enumerate a completed queue receipt");
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let path = entry.path();
+            if name.starts_with(STAGING_PREFIX) {
+                // The runtime lease excludes another publisher. A daemon
+                // killed before rename can only have left an unpublished file.
+                if let Err(error) = unlink(&path) {
+                    tracing::warn!(%error, path = %path.display(), "could not clear an unpublished queue receipt");
+                }
+                continue;
+            }
+            let Some(id) = name.strip_suffix(".receipt") else {
+                continue;
+            };
+            let Ok(execution) = Uuid::parse_str(id) else {
+                Self::quarantine(
+                    &path,
+                    &invalid_receipt("invalid completed queue receipt name"),
+                );
+                continue;
+            };
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            candidates.push((modified, path, execution));
+        }
+        candidates.sort_unstable();
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        let mut full = false;
+        // Keep the newest suffix without opening every receipt at once.
+        for (_, path, execution) in candidates.into_iter().rev() {
+            let entry = match Self::open(&path, execution) {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    Self::quarantine(&path, &error);
+                    continue;
+                }
+            };
+            if entry
+                .receipt
+                .current
+                .proof
+                .as_ref()
+                .map(|proof| &proof.boot_id)
+                != Some(&self.boot)
+            {
+                Self::discard(&path);
+                continue;
+            }
+            full |= entries.len() == MAX_ARCHIVED_RECEIPTS
+                || bytes + entry.disk_bytes() > MAX_PENDING_BYTES;
+            if full {
+                Self::discard(&path);
+                continue;
+            }
+            bytes += entry.disk_bytes();
+            entries.push(entry);
+        }
+        entries.reverse();
+        Ok(entries)
     }
 
-    fn retain_in(
+    fn open(path: &Path, execution: Uuid) -> io::Result<ArchivedTransfer> {
+        let mut file = crate::secure_file::open_existing_private_file_readonly(path)?;
+        let mut magic = [0; RECEIPT_MAGIC.len()];
+        let mut version = [0];
+        file.read_exact(&mut magic)?;
+        file.read_exact(&mut version)?;
+        if magic != RECEIPT_MAGIC || version != [RECEIPT_V1] {
+            return Err(invalid_receipt("unknown completed queue receipt version"));
+        }
+        let receipt: Receipt = read_frame(&mut file)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| invalid_receipt("missing completed queue receipt header"))?;
+        let offset = file.stream_position()?;
+        if receipt.execution != execution
+            || receipt.original.id != receipt.current.id
+            || !(1..=MAX_EXITED_QUEUE_BYTES).contains(&receipt.size)
+        {
+            return Err(invalid_receipt("invalid completed queue receipt"));
+        }
+        let content_bytes = offset + receipt.size as u64;
+        if file.metadata()?.len() != content_bytes + CHECKSUM_BYTES as u64 {
+            return Err(invalid_receipt("invalid completed queue receipt length"));
+        }
+        file.rewind()?;
+        let mut checksum = Sha256::new();
+        io::copy(&mut (&mut file).take(content_bytes), &mut checksum)?;
+        let mut expected = [0; CHECKSUM_BYTES];
+        file.read_exact(&mut expected)?;
+        if <[u8; CHECKSUM_BYTES]>::from(checksum.finalize()) != expected {
+            return Err(invalid_receipt("completed queue receipt checksum mismatch"));
+        }
+        Ok(ArchivedTransfer {
+            receipt,
+            path: path.to_owned(),
+            file,
+            offset,
+        })
+    }
+
+    fn stage(&self, receipt: &Receipt, bytes: &[u8]) -> io::Result<(tempfile::NamedTempFile, u64)> {
+        let mut header = RECEIPT_MAGIC.to_vec();
+        header.push(RECEIPT_V1);
+        write_frame(&mut header, receipt).map_err(io::Error::other)?;
+        let mut checksum = Sha256::new();
+        checksum.update(&header);
+        checksum.update(bytes);
+        let mut staged = tempfile::Builder::new()
+            .prefix(STAGING_PREFIX)
+            .tempfile_in(&self.directory)?;
+        staged.write_all(&header)?;
+        staged.write_all(bytes)?;
+        staged.write_all(&checksum.finalize())?;
+        staged.as_file().sync_all()?;
+        Ok((staged, header.len() as u64))
+    }
+
+    fn quarantine(path: &Path, error: &io::Error) {
+        tracing::warn!(%error, path = %path.display(), "ignored unreadable completed queue receipt");
+        if let Err(error) = fs::rename(path, path.with_extension("invalid"))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, path = %path.display(), "could not quarantine completed queue receipt");
+        }
+    }
+
+    fn discard(path: &Path) {
+        if let Err(error) = unlink(path) {
+            tracing::warn!(%error, path = %path.display(), "could not evict completed queue receipt");
+        }
+    }
+}
+
+impl Archive {
+    pub(in crate::host) fn new(runtime: &Path, boot: BootId) -> Self {
+        Self {
+            storage: Some(Storage {
+                directory: runtime.join("chat-exited-queues-v1"),
+                boot,
+            }),
+            ..Self::default()
+        }
+    }
+
+    // The writer serializes restore, publication and acknowledgement. Keep
+    // filesystem operations outside the index lock, which HostState also uses.
+    fn load(&self) -> io::Result<()> {
+        let loaded = self.state.lock().unwrap_or_else(|e| e.into_inner()).loaded;
+        if let Some(storage) = &self.storage
+            && !loaded
+        {
+            self.restore(storage)?;
+        }
+        Ok(())
+    }
+
+    fn restore(&self, storage: &Storage) -> io::Result<()> {
+        let entries = storage.load()?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.bytes = entries.iter().map(ArchivedTransfer::disk_bytes).sum();
+        state.entries = entries;
+        state.loaded = true;
+        Ok(())
+    }
+
+    pub(super) fn retain(
         &self,
-        root: &std::path::Path,
-        original: crate::chat::Session,
-        current: crate::chat::Session,
+        original: Session,
+        current: Session,
         execution: Uuid,
         queue_identity: [u8; 32],
         bytes: &[u8],
     ) -> Result<(), ProtocolError> {
-        use std::io::Write;
-        let _writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let unavailable = |failure: io::Error| {
+            retryable_unavailable(format!("Could not retain ended provider input: {failure}"))
+        };
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let storage = self
+            .storage
+            .as_ref()
+            .ok_or_else(|| unavailable(io::Error::other("no daemon runtime directory")))?;
+        self.load().map_err(unavailable)?;
+        let directory = &storage.directory;
+        match crate::secure_file::reject_symlink_components(directory)
+            .and_then(|()| crate::secure_file::validate_owned_directory(directory))
         {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            Ok(()) => (),
+            // Runtime cleanup can remove the directory while the daemon
+            // still holds open receipts. Drop their stale index on recreation.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.restore(storage).map_err(unavailable)?;
+            }
+            Err(error) => return Err(unavailable(error)),
+        }
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.returned.contains(&execution)
                 || state.entries.iter().any(|entry| {
-                    entry.execution == execution
-                        && entry.original == original
-                        && entry.current == current
-                        && entry.queue_identity == queue_identity
+                    entry.receipt.execution == execution
+                        && entry.receipt.original == original
+                        && entry.receipt.current == current
+                        && entry.receipt.queue_identity == queue_identity
                 })
             {
                 return Ok(());
             }
-            if state
-                .entries
-                .iter()
-                .any(|entry| entry.names(&original) || entry.names(&current))
-            {
+            if state.entries.iter().any(|entry| {
+                entry.receipt.execution == execution
+                    || entry.receipt.names(&original)
+                    || entry.receipt.names(&current)
+            }) {
                 return Err(retryable_unavailable(
                     "Earlier queued input is still available for this exact conversation",
                 ));
             }
-            if state.entries.len() >= 128 || state.bytes + bytes.len() > MAX_PENDING_BYTES {
-                return Err(retryable_unavailable(
-                    "The ended provider could not be closed safely because its queued input archive is full",
-                ));
-            }
         }
-        let mut file = tempfile::tempfile_in(root).map_err(|failure| {
-            retryable_unavailable(format!("Could not retain ended provider input: {failure}"))
-        })?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|failure| {
-                retryable_unavailable(format!("Could not retain ended provider input: {failure}"))
-            })?;
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        // A saved checkpoint may arrive while the anonymous file is writing.
-        if state.returned.contains(&execution) {
-            return Ok(());
-        }
-        state.bytes += bytes.len();
-        state.entries.push(ArchivedTransfer {
+        let receipt = Receipt {
             original,
             current,
             execution,
             queue_identity,
             size: bytes.len(),
+        };
+        let (staged, offset) = match storage.stage(&receipt, bytes) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.restore(storage).map_err(unavailable)?;
+                storage.stage(&receipt, bytes)
+            }
+            result => result,
+        }
+        .map_err(unavailable)?;
+        self.publish(storage, staged, receipt, offset)
+            .map_err(unavailable)
+    }
+
+    // Called with the writer held. A resident acknowledgement can still mark
+    // the execution returned without waiting for disk I/O under HostState.
+    fn publish(
+        &self,
+        storage: &Storage,
+        staged: tempfile::NamedTempFile,
+        receipt: Receipt,
+        offset: u64,
+    ) -> io::Result<()> {
+        if self.returned(receipt.execution) {
+            return Ok(());
+        }
+        self.make_room(offset as usize + receipt.size + CHECKSUM_BYTES)?;
+        if self.returned(receipt.execution) {
+            return Ok(());
+        }
+        let path = storage
+            .directory
+            .join(format!("{}.receipt", receipt.execution));
+        let file = staged.persist(&path).map_err(|failure| failure.error)?;
+        let entry = ArchivedTransfer {
+            receipt,
+            path,
             file,
-        });
+            offset,
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.bytes += entry.disk_bytes();
+        state.entries.push(entry);
+        Ok(())
+    }
+
+    fn make_room(&self, bytes: usize) -> io::Result<()> {
+        if bytes > MAX_PENDING_BYTES {
+            return Err(invalid_receipt(
+                "completed queue receipt exceeds the archive limit",
+            ));
+        }
+        loop {
+            let (index, path) = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.entries.len() < MAX_ARCHIVED_RECEIPTS
+                    && state.bytes + bytes <= MAX_PENDING_BYTES
+                {
+                    return Ok(());
+                }
+                let index = state
+                    .entries
+                    .iter()
+                    .position(|entry| state.returned.contains(&entry.receipt.execution))
+                    .unwrap_or(0);
+                (index, state.entries[index].path.clone())
+            };
+            self.remove_entry(index, &path)?;
+        }
+    }
+
+    fn remove_entry(&self, index: usize, path: &Path) -> io::Result<()> {
+        unlink(path)?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = state.entries.remove(index);
+        state.bytes -= entry.disk_bytes();
         Ok(())
     }
 
     pub(super) fn returned(&self, execution: Uuid) -> bool {
         self.state
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(|e| e.into_inner())
             .returned
             .contains(&execution)
+    }
+
+    pub(super) fn mark_returned(&self, execution: Uuid) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .returned
+            .insert(execution);
     }
 
     pub(in crate::host) fn forget_resident(&self, execution: Uuid) {
         self.state
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(|e| e.into_inner())
             .returned
             .remove(&execution);
     }
 
     pub(super) fn commit(
         &self,
-        source: &crate::chat::Session,
+        source: &Session,
         queue_identity: [u8; 32],
-        resident: Option<Uuid>,
-    ) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let mut reclaimed = 0;
-        state.entries.retain(|entry| {
-            if entry.names(source) && entry.queue_identity == queue_identity {
-                reclaimed += entry.size;
-                return false;
-            }
-            true
-        });
-        state.bytes -= reclaimed;
-        if let Some(execution) = resident {
-            state.returned.insert(execution);
+    ) -> Result<(), ProtocolError> {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.load().map_err(restore_error)?;
+        let matched = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .entries
+                .iter()
+                .position(|entry| {
+                    entry.receipt.names(source) && entry.receipt.queue_identity == queue_identity
+                })
+                .map(|index| (index, state.entries[index].path.clone()))
+        };
+        if let Some((index, path)) = matched {
+            self.remove_entry(index, &path).map_err(|failure| {
+                retryable_unavailable(format!(
+                    "Could not release retained queued input: {failure}"
+                ))
+            })?;
         }
+        Ok(())
     }
 
     pub(super) fn read(
         &self,
-        source: &crate::chat::Session,
+        source: &Session,
         execution: Option<Uuid>,
-    ) -> Result<Option<Vec<u8>>, ProtocolError> {
-        use std::os::unix::fs::FileExt;
-        let (file, size) = {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let Some(entry) = state.entries.iter().find(|entry| {
-                entry.names(source)
-                    && execution.is_none_or(|execution| execution == entry.execution)
-            }) else {
-                return Ok(None);
+    ) -> Result<ReceiptLookup, ProtocolError> {
+        if !self.state.lock().unwrap_or_else(|e| e.into_inner()).loaded {
+            let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            self.load().map_err(restore_error)?;
+        }
+        let (file, offset, size) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = state
+                .entries
+                .iter()
+                .find(|entry| entry.receipt.names(source))
+            else {
+                return Ok(ReceiptLookup::MissingSource);
             };
+            if state.returned.contains(&entry.receipt.execution)
+                || execution.is_some_and(|execution| execution != entry.receipt.execution)
+            {
+                return Ok(ReceiptLookup::MissingExecution);
+            }
             let file = entry.file.try_clone().map_err(|failure| {
                 retryable_unavailable(format!("Could not open retained queued input: {failure}"))
             })?;
-            (file, entry.size)
+            (file, entry.offset, entry.receipt.size)
         };
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(size)
             .map_err(|_| retryable_unavailable("Could not allocate the retired input queue"))?;
         bytes.resize(size, 0);
-        file.read_exact_at(&mut bytes, 0).map_err(|failure| {
+        file.read_exact_at(&mut bytes, offset).map_err(|failure| {
             retryable_unavailable(format!("Could not read retained queued input: {failure}"))
         })?;
-        Ok(Some(bytes))
+        Ok(ReceiptLookup::Found(bytes))
     }
 
     pub(super) fn prior_execution(
         &self,
-        requested: &crate::chat::Session,
-        attached: &crate::chat::Session,
+        requested: &Session,
+        attached: &Session,
         resident: Uuid,
     ) -> Option<Uuid> {
         self.state
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(|e| e.into_inner())
             .entries
             .iter()
-            .find(|entry| {
-                entry.execution != resident && entry.names(requested) && entry.names(attached)
+            .map(|entry| &entry.receipt)
+            .find(|receipt| {
+                receipt.execution != resident && receipt.names(requested) && receipt.names(attached)
             })
-            .map(|entry| entry.execution)
+            .map(|receipt| receipt.execution)
     }
+}
+
+fn unlink(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn invalid_receipt(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn restore_error(failure: io::Error) -> ProtocolError {
+    retryable_unavailable(format!(
+        "Could not restore retained queued input: {failure}"
+    ))
 }

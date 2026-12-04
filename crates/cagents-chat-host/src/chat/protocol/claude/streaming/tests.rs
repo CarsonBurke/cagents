@@ -1,4 +1,101 @@
+use super::super::Adapter;
+use super::super::tests::{
+    assert_scoped_body, busy_activity, correlation_history, errors, scoped_call, scoped_item,
+    scoped_result, stream, stream_message,
+};
 use super::*;
+use crate::chat::runtime::history_test::HistoryHarness;
+use serde_json::json;
+
+#[test]
+#[ignore = "offline timing replay; run explicitly on fw16 with --ignored --nocapture"]
+fn measure_stream_event_replay() {
+    use std::time::Instant;
+
+    let mut frames = Vec::with_capacity(3_072);
+    for call in 0..512 {
+        let parent = (call % 2 == 1).then_some("child");
+        let input_delta = |fragment: &str| {
+            json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"input_json_delta","partial_json":fragment}})
+        };
+        let events = [
+            json!({"type":"message_start","message":{"id":format!("message-{call}")}}),
+            json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"tool_use","id":format!("tool-{call}"),"name":"Bash","input":{}}}),
+            input_delta(r#"{"command":"echo "#),
+            input_delta(r#"hello"}"#),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_stop"}),
+        ];
+        for (index, event) in events.into_iter().enumerate() {
+            frames.push(
+                json!({"type":"stream_event","uuid":format!("stream-{call}-{index}"),
+                "parent_tool_use_id":parent,"event":event}),
+            );
+        }
+    }
+    assert_eq!(frames.len(), 3_072);
+
+    let mut adapter = Claude::default();
+    let start = Instant::now();
+    let emitted: usize = frames
+        .into_iter()
+        .map(|frame| adapter.receive(frame).unwrap().events.len())
+        .sum();
+    let elapsed = start.elapsed();
+    assert_eq!(emitted, 2_307);
+    eprintln!("Claude stream replay: 3,072 notifications, {emitted} events, {elapsed:?}");
+}
+
+#[test]
+fn stream_event_replay_window_evicts_in_arrival_order_and_clears_on_reset() {
+    let mut adapter = Claude::default();
+    let start_text = |adapter: &mut Claude| {
+        adapter
+            .receive(stream(json!({"type":"message_start","message":{"id":"m"}})))
+            .unwrap();
+        adapter.receive(known_block_start(0, "text")).unwrap();
+    };
+    let delta = || {
+        let mut frame = stream(json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"text_delta","text":"token"}}));
+        frame["uuid"] = json!("delta");
+        frame
+    };
+    let ping = |id| {
+        let mut frame = stream(json!({"type":"ping"}));
+        frame["uuid"] = json!(format!("ping-{id}"));
+        frame
+    };
+    let publishes_delta = |step: Step| {
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::TextDelta { delta, .. } if delta == "token"))
+    };
+
+    start_text(&mut adapter);
+    assert!(publishes_delta(adapter.receive(delta()).unwrap()));
+    for id in 0..2047 {
+        adapter.receive(ping(id)).unwrap();
+    }
+    assert!(!publishes_delta(adapter.receive(delta()).unwrap()));
+    adapter.receive(ping(2047)).unwrap();
+    assert!(publishes_delta(adapter.receive(delta()).unwrap()));
+    assert!(!publishes_delta(adapter.receive(delta()).unwrap()));
+
+    adapter
+        .receive(json!({"type":"result","is_error":false}))
+        .unwrap();
+    start_text(&mut adapter);
+    assert!(!publishes_delta(adapter.receive(delta()).unwrap()));
+
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    start_text(&mut adapter);
+    assert!(publishes_delta(adapter.receive(delta()).unwrap()));
+}
 
 fn stream_block_counts(adapter: &Claude) -> (usize, usize) {
     let mut known = 0;
@@ -231,7 +328,7 @@ fn valid_stream_tools_still_overflow_the_block_budget_nonfatally() {
                         .count(),
                     MAX_TOOLS - count
                 );
-                assert!(adapter.busy && adapter.streams.by_parent[""].truncated);
+                assert!(adapter.activity.is_busy() && adapter.streams.by_parent[""].truncated);
             }
         }
     }
@@ -363,7 +460,7 @@ fn valid_stream_delta_overflow_keeps_unknown_indices_and_next_text_usable() {
 #[test]
 fn a_post_turn_summary_does_not_fail_the_turn() {
     let mut adapter = Claude {
-        busy: true,
+        activity: busy_activity(),
         ..Claude::default()
     };
     adapter.receive(json!({"type":"assistant","uuid":"00000000-0000-4000-8000-000000000002","message":{"id":"m","role":"assistant","content":[{"type":"text","text":"ready"}]}})).unwrap();
@@ -395,13 +492,13 @@ fn a_post_turn_summary_does_not_fail_the_turn() {
             ..
         }
     )));
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
 }
 
 #[test]
 fn unknown_frames_do_not_interrupt_a_streamed_turn() {
     let mut adapter = Claude {
-        busy: true,
+        activity: busy_activity(),
         ..Claude::default()
     };
     for frame in [
@@ -464,7 +561,7 @@ fn unknown_frames_do_not_interrupt_a_streamed_turn() {
             .iter()
             .any(|event| matches!(event, Event::Error { .. }))
     );
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
 
     let message = adapter.receive(json!({"type":"assistant","uuid":"unknown-body","message":{"role":"assistant","content":[{"type":"future_content","payload":"private protocol payload"}]}})).unwrap();
     assert!(
@@ -1022,7 +1119,7 @@ fn a_parent_result_preserves_background_child_streams() {
         .unwrap();
     assert!(adapter.streams.by_parent.is_empty());
     assert!(stream_block_counts(&adapter).0 == 0);
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
 }
 
 /// Claude Code closes a message it abandons mid-stream, but a message

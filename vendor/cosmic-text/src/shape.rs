@@ -965,6 +965,7 @@ impl PreviousWords {
         new_len: usize,
         range: &Range<usize>,
         blank: bool,
+        capacity_limit: usize,
         spare: &mut Vec<ShapeWord>,
     ) -> Option<ShapeWord> {
         let Some(original) = self.unchanged.original_range(new_len, range) else {
@@ -974,8 +975,7 @@ impl PreviousWords {
             let unchanged = self.unchanged;
             let consumed_suffix = range.end.saturating_sub(new_len - unchanged.suffix);
             let next_suffix = unchanged.old_len - unchanged.suffix + consumed_suffix;
-            // Allow the small initial glyph Vec capacity for short ASCII words.
-            spare.extend(self.take_before(next_suffix, range.len().max(4)));
+            spare.extend(self.take_before(next_suffix, capacity_limit));
             return None;
         };
         while let Some(word) = self.take_before(original.start, usize::MAX) {
@@ -1104,12 +1104,25 @@ impl ShapeSpan {
         };
 
         let mut build_word = |font_system: &mut FontSystem, range: Range<usize>, blank| {
-            if let Some(word) = previous.as_mut().and_then(|previous| {
-                previous.take_matching(line.len(), &range, blank, &mut cached_words)
-            }) {
-                return word;
-            }
-            let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
+            let spare = if let Some(previous) = &mut previous {
+                // Allow the small initial glyph Vec capacity for short ASCII words.
+                let capacity_limit = range.len().max(4);
+                if let Some(word) = previous.take_matching(
+                    line.len(),
+                    &range,
+                    blank,
+                    capacity_limit,
+                    &mut cached_words,
+                ) {
+                    return word;
+                }
+                // Seeking a suffix match can retire a word much larger than this range.
+                core::iter::from_fn(|| cached_words.pop())
+                    .find(|word| word.glyphs.capacity() <= capacity_limit)
+            } else {
+                cached_words.pop()
+            };
+            let mut word = spare.unwrap_or_else(ShapeWord::empty);
             word.build(font_system, line, attrs_list, range, level, blank, shaping);
             word
         };

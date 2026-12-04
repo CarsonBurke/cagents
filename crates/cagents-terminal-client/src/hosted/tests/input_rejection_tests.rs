@@ -298,6 +298,134 @@ fn correlated_input_queue_full_keeps_attachment_and_never_replays_input() {
 }
 
 #[test]
+fn clear_scrollback_refusals_and_acceptance_are_correlated_without_detaching() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    let mut sequence = 0;
+    for (error, refusal) in [
+        (
+            Some((ProtocolErrorCode::QueueFull, true)),
+            Some(TerminalCommandRefusal::Busy),
+        ),
+        (
+            Some((ProtocolErrorCode::TerminalInputWorkerClosed, true)),
+            Some(TerminalCommandRefusal::Stopped),
+        ),
+        (None, None),
+        (
+            Some((ProtocolErrorCode::TerminalOutputCompleted, false)),
+            Some(TerminalCommandRefusal::Stopped),
+        ),
+    ] {
+        mock.handle.clear_scrollback().unwrap();
+        let clear = mock.request();
+        assert!(
+            matches!(clear.request, ClientRequest::ClearTerminalScrollback { terminal_id } if terminal_id == mock.session.id)
+        );
+        let queued = mock.handle.take_scrollback_clear_updates();
+        assert!(!queued.accepted);
+        assert!(queued.refusal.is_none());
+        if let Some((code, retryable)) = error {
+            mock.refuse(Some(clear.request_id), code, retryable);
+        } else {
+            mock.response(clear.request_id, ServerResponse::Accepted);
+        }
+        // The real completion event can follow the refusal on the same socket.
+        let event = if matches!(error, Some((ProtocolErrorCode::TerminalOutputCompleted, _))) {
+            TerminalEvent::Completed {
+                exit_code: 0,
+                signal: None,
+                intentional: false,
+            }
+        } else {
+            TerminalEvent::Bell
+        };
+        sequence += 1;
+        mock.event(sequence, event.clone().into());
+        assert_eq!(
+            mock.handle
+                .events()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            event
+        );
+        let updates = mock.handle.take_scrollback_clear_updates();
+        assert_eq!(updates.accepted, refusal.is_none());
+        assert_eq!(updates.refusal, refusal);
+        assert_eq!(
+            mock.handle.current_attachment().unwrap(),
+            Some(mock.proof.clone())
+        );
+    }
+    mock.handle
+        .search(7, "retained history".into(), false)
+        .unwrap();
+    let search = mock.request();
+    assert!(
+        matches!(search.request, ClientRequest::SearchTerminal { request: 7, query, .. } if query == "retained history")
+    );
+    mock.response(search.request_id, ServerResponse::Accepted);
+    let result = TerminalEvent::SearchResults {
+        owner: None,
+        request: 7,
+        query: "retained history".into(),
+        matches: vec![cagents::terminal::SearchMatch {
+            start_row: 3,
+            start_column: 0,
+            end_row: 3,
+            end_column: 15,
+        }],
+        truncated: false,
+    };
+    mock.event(sequence + 1, result.clone().into());
+    assert_eq!(
+        mock.handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap(),
+        result,
+    );
+    assert_eq!(
+        mock.handle.current_attachment().unwrap(),
+        Some(mock.proof.clone())
+    );
+    mock.no_reconnect();
+    mock.stop();
+}
+
+#[test]
+fn clear_scrollback_keeps_proof_and_connection_failures_on_the_recovery_path() {
+    for code in [
+        ProtocolErrorCode::ProofMismatch,
+        ProtocolErrorCode::QueueFull,
+    ] {
+        let mut mock = MockHost::begin(false);
+        mock.attach();
+        mock.handle.clear_scrollback().unwrap();
+        let request_id = mock.request().request_id;
+        let proof_failure = code == ProtocolErrorCode::ProofMismatch;
+        mock.refuse(proof_failure.then_some(request_id), code, !proof_failure);
+        let operation = if proof_failure {
+            "clear terminal scrollback"
+        } else {
+            "cagents daemon connection"
+        };
+        assert!(
+            matches!(mock.handle.events().recv_timeout(Duration::from_secs(2)).unwrap(), TerminalEvent::Error { operation: actual, .. } if actual == operation)
+        );
+        let updates = mock.handle.take_scrollback_clear_updates();
+        assert!(!updates.accepted);
+        assert!(updates.refusal.is_none());
+        if proof_failure {
+            assert!(mock.handle.current_attachment().is_err());
+        } else {
+            drop(mock.reconnect());
+        }
+        mock.stop();
+    }
+}
+
+#[test]
 fn saturated_event_queue_retains_coalesced_rejection_without_blocking_shutdown_or_stop() {
     let mut mock = MockHost::begin(false);
     mock.attach();

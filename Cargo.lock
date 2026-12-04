@@ -5199,6 +5199,7 @@ name = "iced_winit"
 version = "0.14.0"
 dependencies = [
  "build_helpers",
+ "clipboard_wayland",
  "clipboard_x11",
  "cosmic-client-toolkit",
  "cursor-icon",
@@ -5210,9 +5211,11 @@ dependencies = [
  "iced_program",
  "iced_runtime",
  "log",
+ "objc",
  "raw-window-handle",
  "rustc-hash 2.1.3",
  "rustix 0.38.44",
+ "smithay-clipboard",
  "thiserror 2.0.20",
  "wasm-bindgen-futures",
  "wayland-backend",

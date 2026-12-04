@@ -950,9 +950,9 @@ impl Cagents {
                 }
             }
             Err(error) => {
-                self.status = Some(TransientNotice::error(format!(
+                self.report_notice(TransientNotice::error(format!(
                     "Could not release the completed terminal: {error}. The pane was kept. Try Close again."
-                )));
+                )).answering_request());
                 self.next_queued_card_close()
             }
         }
@@ -3388,9 +3388,26 @@ pub(in crate::app) mod tests {
         let next = queued_terminal(&mut app, first);
         let current = terminal_source(&app, first);
         app.queue_card_close(next, true);
-        drop(app.completed_terminal_closed(first, current, Err("daemon went away".into())));
+        let reason = "the daemon closed the connection before responding";
+        drop(app.completed_terminal_closed(first, current, Err(reason.into())));
         assert!(app.card_state(first).unwrap().existence.is_open());
-        assert!(app.status.is_some());
+        let notice = app.notices.recent().next().unwrap().notice.clone();
+        app.notices.clear();
+        app.report_notice_under(
+            notice,
+            &crate::daemon_health::State::Unreachable {
+                since: std::time::SystemTime::UNIX_EPOCH,
+            },
+        );
+        assert!(
+            app.notices
+                .recent()
+                .next()
+                .unwrap()
+                .notice
+                .message
+                .contains(reason)
+        );
         assert!(app.queued_card_closes.is_empty(), "the queue moved on");
         assert!(app.pane_close_owned(next));
     }

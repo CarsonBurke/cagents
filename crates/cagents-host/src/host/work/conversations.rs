@@ -122,6 +122,68 @@ struct State {
 }
 
 impl State {
+    /// Shared lookups and measurements can serve several inspectors.
+    /// Reconcile after I/O against live and recent watches.
+    fn prune_caches(&mut self) {
+        let has_lookups = !self.observed.is_empty() || !self.branches.is_empty();
+        if !has_lookups && self.measured.is_empty() {
+            return;
+        }
+        let mut pull_requests = BTreeSet::new();
+        let mut branches = BTreeSet::new();
+        let mut measured = BTreeSet::new();
+        let now = Instant::now();
+        for watched in self.watched.values() {
+            if watched.watchers.is_empty()
+                && watched.unwatched_until().is_none_or(|until| until <= now)
+            {
+                continue;
+            }
+            let Some(facts) = watched
+                .facts
+                .as_ref()
+                .and_then(|(_, facts)| facts.as_deref())
+            else {
+                continue;
+            };
+            let mut keep = |reference: &Reference| {
+                let result = resolve_using(reference, facts, |branch| {
+                    let found = self.branches.get(branch)?;
+                    branches.insert(branch.clone());
+                    Some(found)
+                });
+                if let Resolved::Key(key) = result
+                    && self.observed.contains_key(&key)
+                {
+                    pull_requests.insert(key);
+                }
+            };
+            if has_lookups {
+                for reference in watched.references.keys() {
+                    keep(reference);
+                }
+                keep(&Reference::CurrentBranch { directory: None });
+            }
+            if let Some(project) = &facts.project {
+                for (worktree, _) in edited(watched, project) {
+                    if self.measured.contains_key(&worktree.path) {
+                        measured.insert(worktree.path.as_path());
+                    }
+                    if has_lookups && let Some(branch) = &worktree.branch {
+                        keep(&Reference::Branch {
+                            repository: None,
+                            name: branch.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        self.observed.retain(|key, _| pull_requests.contains(key));
+        self.branches.retain(|key, _| branches.contains(key));
+        self.measured
+            .retain(|path, _| measured.contains(path.as_path()));
+    }
+
     fn lookup_retry(&self) -> Option<Instant> {
         self.failed
             .map(|failed| failed + backoff(self.failures))
@@ -420,6 +482,17 @@ struct Cursor {
 }
 
 impl Watched {
+    fn stop_watching(&mut self, now: Instant) {
+        if self.watchers.is_empty() {
+            self.sent = None;
+            self.unwatched_since.get_or_insert(now);
+        }
+    }
+
+    fn unwatched_until(&self) -> Option<Instant> {
+        self.unwatched_since.map(|since| since + KEPT_UNWATCHED)
+    }
+
     fn new() -> Self {
         Self {
             watchers: BTreeMap::new(),
@@ -916,8 +989,11 @@ impl Handle {
         let facts = self.facts(host, conversation, true).map(Arc::new);
         let mut state = self.conversations();
         // A connection watches one conversation at a time.
-        for watched in state.watched.values_mut() {
-            watched.watchers.remove(&client);
+        let now = Instant::now();
+        for (&id, watched) in &mut state.watched {
+            if id != conversation && watched.watchers.remove(&client).is_some() {
+                watched.stop_watching(now);
+            }
         }
         let State {
             watched,
@@ -931,14 +1007,14 @@ impl Handle {
         watched.watchers.insert(client, delivery);
         watched.unwatched_since = None;
         watched.pin_edits(facts.as_deref(), observed, branches);
-        let mut list = assemble(
+        let list = assemble(
             watched,
             facts.as_deref(),
             observed,
             branches,
             forge_error.clone(),
+            measured,
         );
-        with_measured(&mut list, measured);
         let mut comparable = list.clone();
         comparable.generated_at_unix_ms = 0;
         if watched.sent.as_ref() != Some(&comparable) {
@@ -957,6 +1033,7 @@ impl Handle {
         let mut state = self.conversations();
         for watched in state.watched.values_mut() {
             if watched.watchers.remove(&client).is_some() {
+                watched.stop_watching(Instant::now());
                 self.0.conversations.signal.notify();
                 break;
             }
@@ -1019,13 +1096,18 @@ impl Handle {
             .collect::<BTreeSet<_>>();
         let (conversations, read, was_watching) = {
             let mut state = self.conversations();
+            let now = Instant::now();
             state.watched.retain(|conversation, watched| {
                 watched
                     .watchers
                     .retain(|_, delivery| delivery.strong_count() > 0);
                 if watched.watchers.is_empty() {
-                    let since = *watched.unwatched_since.get_or_insert_with(Instant::now);
-                    followed.contains(conversation) || since.elapsed() < KEPT_UNWATCHED
+                    watched.stop_watching(now);
+                    let kept = watched.unwatched_until().is_some_and(|until| now < until);
+                    if !kept {
+                        watched.facts = None;
+                    }
+                    kept || followed.contains(conversation)
                 } else {
                     watched.unwatched_since = None;
                     true
@@ -1048,7 +1130,6 @@ impl Handle {
                 .conversations
                 .watching
                 .swap(!conversations.is_empty(), Ordering::AcqRel);
-            let now = Instant::now();
             let read = state
                 .watched
                 .iter_mut()
@@ -1214,6 +1295,7 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner()) = unlocated;
         let deadline = self.conversation_deadline(&followed);
         if conversations.is_empty() {
+            self.conversations().prune_caches();
             return NextPass {
                 deadline,
                 reset: None,
@@ -1237,13 +1319,22 @@ impl Handle {
             ..
         } = &mut *state;
         for conversation in conversations {
-            let Some(watched) = watched.get_mut(&conversation) else {
+            let Some(watched) = watched
+                .get_mut(&conversation)
+                .filter(|watched| !watched.watchers.is_empty())
+            else {
                 continue;
             };
             let facts = facts.get(&conversation).and_then(Option::as_deref);
             watched.pin_edits(facts, observed, branches);
-            let mut list = assemble(watched, facts, observed, branches, forge_error.clone());
-            with_measured(&mut list, measured);
+            let list = assemble(
+                watched,
+                facts,
+                observed,
+                branches,
+                forge_error.clone(),
+                measured,
+            );
             let mut comparable = list.clone();
             comparable.generated_at_unix_ms = 0;
             if watched.sent.as_ref() == Some(&comparable) {
@@ -1268,9 +1359,11 @@ impl Handle {
                     .is_ok()
             });
             if watched.watchers.is_empty() {
+                watched.stop_watching(Instant::now());
                 self.0.conversations.signal.notify();
             }
         }
+        state.prune_caches();
         if let Some(deadline) = deadline {
             sooner(&mut next.deadline, deadline);
         }
@@ -1285,15 +1378,15 @@ impl Handle {
             .watched
             .iter()
             .filter_map(|(id, watched)| {
-                if !followed.contains(id) && watched.watchers.is_empty() {
-                    watched.unwatched_since.map(|since| since + KEPT_UNWATCHED)
-                } else {
-                    watched
-                        .search_after
-                        .into_iter()
-                        .chain(watched.input.due)
-                        .min()
-                }
+                let reads = followed.contains(id) || !watched.watchers.is_empty();
+                let expires = (!reads || watched.facts.is_some())
+                    .then(|| watched.unwatched_until())
+                    .flatten();
+                expires
+                    .into_iter()
+                    .chain(watched.search_after.filter(|_| reads))
+                    .chain(watched.input.due.filter(|_| reads))
+                    .min()
             })
             .min()
     }
@@ -1312,7 +1405,12 @@ impl Handle {
             return facts.clone();
         }
         let facts = self.facts(host, conversation, true).map(Arc::new);
-        if let Some(watched) = self.conversations().watched.get_mut(&conversation) {
+        if let Some(watched) = self
+            .conversations()
+            .watched
+            .get_mut(&conversation)
+            .filter(|watched| !watched.watchers.is_empty())
+        {
             watched.facts = Some((projection, facts.clone()));
         }
         facts
@@ -1337,23 +1435,18 @@ impl Handle {
             .clone();
         let directory = std::fs::canonicalize(&directory).unwrap_or(directory);
         let scope = crate::work::Scope::Project(directory.clone());
-        let resolved = self.trackable_projects(|| self.resolve(host, &scope));
+        let resolved = self.trackable_projects(read, || self.resolve(host, &scope));
         let project = resolved.ok().and_then(|(selected, mut shared)| {
             let watching = shared.watching;
-            let (repository, name) = selected.into_iter().next()?;
-            if !read {
-                return shared.projects.get(&repository).map(ProjectFacts::of);
-            }
-            let new = !shared.projects.contains_key(&repository);
-            let tracked = shared.track(&repository, &name);
-            if tracked.read(watching) {
+            let project = selected.into_iter().next()?;
+            let tracked = shared
+                .projects
+                .get_mut(&project.repository)
+                .filter(|tracked| tracked.ordinal == project.ordinal)?;
+            if read && tracked.read(watching) {
                 self.0.forge.notify();
             }
-            let facts = ProjectFacts::of(tracked);
-            if new {
-                self.0.scanner.notify();
-            }
-            Some(facts)
+            Some(ProjectFacts::of(tracked))
         });
         Some(Facts { directory, project })
     }
@@ -1368,7 +1461,7 @@ impl Handle {
         facts: &BTreeMap<TerminalId, Option<Arc<Facts>>>,
     ) -> bool {
         let due = {
-            let mut state = self.conversations();
+            let state = self.conversations();
             let mut wanted = BTreeMap::new();
             for conversation in conversations {
                 let (Some(watched), Some(Some(facts))) =
@@ -1376,14 +1469,17 @@ impl Handle {
                 else {
                     continue;
                 };
-                let Some(project) = &facts.project else {
+                let Some(project) = facts
+                    .project
+                    .as_ref()
+                    .filter(|_| !watched.watchers.is_empty())
+                else {
                     continue;
                 };
                 for (worktree, _) in edited(watched, project) {
                     wanted.insert(worktree.path.clone(), Fingerprint::of(worktree));
                 }
             }
-            state.measured.retain(|path, _| wanted.contains_key(path));
             wanted
                 .into_iter()
                 .filter(|(path, fingerprint)| {
@@ -1664,9 +1760,17 @@ fn resolve(
     facts: &Facts,
     branches: &BTreeMap<(RepoKeyOrd, String), BranchLookup>,
 ) -> Resolved {
+    resolve_using(reference, facts, |branch| branches.get(branch))
+}
+
+fn resolve_using<'a>(
+    reference: &Reference,
+    facts: &Facts,
+    mut read_branch: impl FnMut(&(RepoKeyOrd, String)) -> Option<&'a BranchLookup>,
+) -> Resolved {
     let project = facts.project.as_ref();
     let repository = project.and_then(ProjectFacts::repository);
-    let branch_in = |head: Option<&GitHubRepoKey>, name: &str| -> Resolved {
+    let mut branch_in = |head: Option<&GitHubRepoKey>, name: &str| -> Resolved {
         let name = crate::work::branch_name(name);
         let Some(name) = name.to_str() else {
             return Resolved::Nothing;
@@ -1692,7 +1796,7 @@ fn resolve(
                 number: found.number,
             });
         }
-        match branches.get(&(base.into(), name.to_owned())) {
+        match read_branch(&(base.into(), name.to_owned())) {
             Some(BranchLookup {
                 number: Some(number),
                 ..
@@ -1822,6 +1926,7 @@ fn assemble(
     observed: &BTreeMap<PullRequestKeyOrd, Observed>,
     branches: &BTreeMap<(RepoKeyOrd, String), BranchLookup>,
     forge_error: Option<String>,
+    measured: &BTreeMap<PathBuf, Measured>,
 ) -> ConversationPullRequests {
     let project = facts.and_then(|facts| facts.project.as_ref());
     let repository = project.and_then(ProjectFacts::repository).cloned();
@@ -1993,7 +2098,7 @@ fn assemble(
         worktrees: facts
             .zip(project)
             .map_or_else(Vec::new, |(facts, project)| {
-                edited_worktrees(watched, project, |worktree| {
+                edited_worktrees(watched, project, measured, |worktree| {
                     let branch = worktree.branch.as_deref()?;
                     let Resolved::Key(key) = resolve(
                         &Reference::Branch {
@@ -2031,6 +2136,7 @@ fn assemble(
 fn edited_worktrees(
     watched: &Watched,
     project: &ProjectFacts,
+    measured: &BTreeMap<PathBuf, Measured>,
     listed: impl Fn(&super::scan::Worktree) -> Option<u64>,
 ) -> Vec<ConversationWorktree> {
     edited(watched, project)
@@ -2043,8 +2149,10 @@ fn edited_worktrees(
                 .map(|name| crate::work::branch_display(&crate::work::branch_name(name))),
             by_subagent: edit.by_subagent,
             changed_paths: worktree.dirty.as_ref().map(|dirty| dirty.paths),
-            // Filled in from what was measured, which the scan does not hold.
-            diff: None,
+            diff: measured
+                .get(&worktree.path)
+                .filter(|measured| measured.fingerprint.matches(worktree))
+                .and_then(|measured| measured.diff),
             pull_request: listed(worktree),
             last_activity_unix_ms: crate::work::last_activity(
                 worktree.head.as_ref(),
@@ -2087,6 +2195,7 @@ fn edited<'a>(
 /// measures it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fingerprint {
+    created_at_unix_ms: Option<u64>,
     head: Option<String>,
     dirty: Option<crate::work::Dirty>,
 }
@@ -2094,9 +2203,16 @@ struct Fingerprint {
 impl Fingerprint {
     fn of(worktree: &super::scan::Worktree) -> Self {
         Self {
+            created_at_unix_ms: worktree.created_at_unix_ms,
             head: worktree.head.as_ref().map(|head| head.oid.clone()),
             dirty: worktree.dirty.clone(),
         }
+    }
+
+    fn matches(&self, worktree: &super::scan::Worktree) -> bool {
+        self.created_at_unix_ms == worktree.created_at_unix_ms
+            && self.head.as_deref() == worktree.head.as_ref().map(|head| head.oid.as_str())
+            && self.dirty == worktree.dirty
     }
 }
 
@@ -2104,14 +2220,6 @@ impl Fingerprint {
 struct Measured {
     fingerprint: Fingerprint,
     diff: Option<DiffStat>,
-}
-
-fn with_measured(list: &mut ConversationPullRequests, measured: &BTreeMap<PathBuf, Measured>) {
-    for worktree in &mut list.worktrees {
-        worktree.diff = measured
-            .get(&worktree.path)
-            .and_then(|measured| measured.diff);
-    }
 }
 
 /// Where a conversation's provider keeps its transcript, once it has

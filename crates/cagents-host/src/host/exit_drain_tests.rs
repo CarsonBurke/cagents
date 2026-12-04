@@ -768,6 +768,17 @@ fn healthy_host_exit_joins_its_actual_terminal_without_reopening_reservations() 
 }
 
 #[test]
+fn owner_cleanup_unwind_retries_before_sealing_ordinary_exit() {
+    const NAME: &str =
+        "host::exit_drain_tests::owner_cleanup_unwind_retries_before_sealing_ordinary_exit";
+    let Some(root) = private_runtime(NAME) else {
+        return;
+    };
+    owner_cleanup_tests::EARLY_UNWINDS.store(1, Ordering::Relaxed);
+    owner_cleanup_tests::assert_exit_after_retry(&root);
+}
+
+#[test]
 fn pending_exit_keeps_actual_checked_close_and_fences_late_registration() {
     const NAME: &str = "host::exit_drain_tests::pending_exit_keeps_actual_checked_close_and_fences_late_registration";
     let Some(root) = private_runtime(NAME) else {
@@ -907,4 +918,5 @@ fn pending_exit_keeps_actual_checked_close_and_fences_late_registration() {
 
 pub(super) mod lifecycle_retention_tests;
 mod native_startup_shutdown_tests;
+pub(super) mod owner_cleanup_tests;
 mod startup_recovery_tests;

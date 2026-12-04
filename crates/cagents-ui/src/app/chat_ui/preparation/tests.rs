@@ -2471,6 +2471,7 @@ fn owned_parser_moves_across_thread_and_matches_whole_document() {
             &body,
             false,
             &Arc::default(),
+            None,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -2495,6 +2496,7 @@ fn cold_rich_paragraph_is_parsed_once_and_syntax_is_ready_before_install() {
         &body,
         false,
         &Arc::default(),
+        None,
         &AtomicBool::new(false),
     )
     .unwrap();
@@ -2547,6 +2549,40 @@ fn cold_rich_paragraph_is_parsed_once_and_syntax_is_ready_before_install() {
     assert!(light.ptr_eq(cached.block(Some("rust"), code).unwrap().highlight(false)));
     assert!(!cached.placeholder);
 }
+
+#[test]
+fn a_new_reference_from_a_later_row_reprepares_unchanged_text() {
+    let source = item("See [the guide][manual].");
+    let target = target();
+    let mut state = configured(target, &source);
+    let theme = crate::settings::EditorSyntaxTheme::Mocha;
+    state.stage(&source, true, theme, |_, _| false);
+    let (run, shared) = job(&state);
+    let output = execute(shared, permit()).unwrap();
+    let text = |parsed: &Parsed| match parsed.markdown.items() {
+        [markdown::Item::Paragraph(text)] => text.plain().to_string(),
+        _ => panic!("expected one paragraph"),
+    };
+    assert_eq!(text(&output.parsed), "See [the guide][manual].");
+    drop(
+        state
+            .accept(target, "message", run, ready(Ok(output)))
+            .unwrap(),
+    );
+
+    let definitions = item("[manual]: /guide");
+    let rows = super::logical_prose::ReferenceRows::reuse(vec![(definitions, None)], None);
+    assert!(state.stage_reusing(
+        (&source.id, &source, ProseStart::Markdown, rows),
+        true,
+        theme,
+        |_, _| true,
+        syntax_fences::WorkerFences::default,
+    ));
+    let (_, shared) = job(&state);
+    let output = execute(shared, permit()).unwrap();
+    assert_eq!(text(&output.parsed), "See the guide.");
+}
 #[test]
 fn a_regrown_final_answer_reuses_its_unchanged_fence_highlights() {
     let mut body = fences(20);
@@ -2575,7 +2611,7 @@ fn a_regrown_final_answer_reuses_its_unchanged_fence_highlights() {
     body.push_str("\n\nAnother final paragraph.");
     let next = item(&body);
     state.stage_reusing(
-        (&next.id, &next),
+        (&next.id, &next, ProseStart::Markdown, None),
         false,
         theme,
         |_, _| true,
@@ -2619,7 +2655,7 @@ fn a_regrown_final_answer_highlights_only_its_changed_fence() {
     body.push_str("\n\nAnother final paragraph.");
     let next = item(&body);
     state.stage_reusing(
-        (&next.id, &next),
+        (&next.id, &next, ProseStart::Markdown, None),
         false,
         theme,
         |_, _| false,
@@ -2649,7 +2685,7 @@ fn open_blocks_are_not_reused() {
     cached.extend(body, true, theme);
     assert!(!cached.fences.is_settled());
     state.stage_reusing(
-        (&source.id, &source),
+        (&source.id, &source, ProseStart::Markdown, None),
         false,
         theme,
         |_, _| false,
@@ -2678,7 +2714,7 @@ fn a_streamed_answer_turning_final_reuses_its_fences() {
             .unwrap(),
     );
     state.stage_reusing(
-        (&source.id, &source),
+        (&source.id, &source, ProseStart::Markdown, None),
         false,
         theme,
         |_, _| true,
@@ -2687,6 +2723,58 @@ fn a_streamed_answer_turning_final_reuses_its_fences() {
     let (_, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
     assert_eq!(output.syntax_work, (0, 0));
+}
+
+#[test]
+fn a_mid_line_fence_reuses_the_parser_until_its_synthetic_delimiter_changes() {
+    let context = super::super::logical_prose::FenceContext::after_prefix("```rust\nprevious ");
+    let mut body = format!("```\n{}", "let value = 1;\n".repeat(4_096));
+    let first = item(&body);
+    let target = target();
+    let mut state = configured(target, &first);
+    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let mut prepare = |source: &Arc<chat::Item>| {
+        state.stage_reusing(
+            (&source.id, source, ProseStart::Fence(context), None),
+            true,
+            theme,
+            |old, new| {
+                CachedItem::prose(&new.content)
+                    .unwrap()
+                    .starts_with(CachedItem::prose(&old.content).unwrap())
+            },
+            syntax_fences::WorkerFences::default,
+        );
+        let (run, shared) = job(&state);
+        let output = execute(shared, permit()).unwrap();
+        state
+            .accept(target, &source.id, run, ready(Ok(output)))
+            .unwrap()
+            .parsed
+    };
+    let first = prepare(&first);
+    let parsed_bytes = first.markdown.parsed_work_bytes();
+    assert!(parsed_bytes >= body.len());
+
+    body.push_str("let another = 2;\n");
+    let appended = prepare(&item(&body));
+    assert_eq!(appended.markdown.parsed_work_bytes(), parsed_bytes);
+    assert!(matches!(
+        appended.markdown.items(),
+        [markdown::Item::CodeBlock { code, .. }] if code.as_ref() == body
+    ));
+
+    // This tilde line is code. It forces the synthetic tilde delimiter to
+    // change, and the real backtick closer still ends the displayed block.
+    body.push_str("~~~\n");
+    let code = body.clone();
+    body.push_str("```\n\nAfter.\n");
+    let reparsed = prepare(&item(&body));
+    assert!(matches!(
+        reparsed.markdown.items(),
+        [markdown::Item::CodeBlock { code: rendered, .. }, markdown::Item::Paragraph(prose)]
+        if rendered.as_ref() == code && prose.plain().as_ref() == "After."
+    ));
 }
 
 #[test]
@@ -3717,6 +3805,7 @@ fn output_backpressure_and_hidden_eviction_release_actual_owners() {
             "must not parse",
             false,
             &Arc::default(),
+            None,
             &AtomicBool::new(true)
         )
         .is_err()

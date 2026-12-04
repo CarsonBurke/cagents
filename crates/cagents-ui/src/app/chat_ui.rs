@@ -122,6 +122,7 @@ mod diagnostic_chronology_tests;
 mod dictation;
 mod disclosure;
 mod failure;
+mod file_suggestions;
 mod find_navigation;
 mod flow_layout;
 #[cfg(test)]
@@ -318,17 +319,21 @@ impl Ready {
 
 /// Waits for the session writer's answer to a card rebind.
 async fn rebind_receipt(
-    receipt: Result<std::sync::mpsc::Receiver<Result<(), String>>, String>,
-) -> Result<(), String> {
+    receipt: crate::session::ChatRebindReceipt,
+) -> Result<(), crate::session::ChatRebindError> {
+    use crate::session::ChatRebindError;
+
     let receipt = receipt?;
     tokio::task::spawn_blocking(move || {
         receipt
             .recv()
-            .map_err(|error| format!("Session writer disconnected: {error}"))
+            .map_err(|error| {
+                ChatRebindError::Failed(format!("Session writer disconnected: {error}"))
+            })
             .and_then(|result| result)
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| ChatRebindError::Failed(error.to_string()))
     .and_then(|result| result)
 }
 
@@ -487,6 +492,8 @@ pub enum Action {
     ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
     AccountCommitted(Target, Ready, Result<(), String>),
     UpgradeCommitted(Target, Ready, Result<(), String>),
+    ReopeningCommitted(Target, Result<(), crate::session::ChatRebindError>),
+    ReopeningExpired(Instant),
     ResumeCommitted(Target, Ready, Result<(), String>),
     RetainedCopyCommitted(CardId, Result<(), String>),
     /// The result of giving up a conversation's daemon actor after its card
@@ -543,9 +550,21 @@ pub enum Action {
     Paste(Target),
     PastedImage(
         attachment_inserts::Work<draft_input::Clipboard>,
-        Option<clipboard_image::Image>,
+        iced::runtime::clipboard::ReadResult<clipboard_image::Image>,
     ),
-    PastedText(attachment_inserts::Work<draft_input::Text>, Option<String>),
+    PastedText(
+        attachment_inserts::Work<draft_input::Text>,
+        iced::runtime::clipboard::ReadResult<String>,
+    ),
+    PastedPlainText(
+        draft_input::Ticket<draft_input::Text>,
+        iced::runtime::clipboard::ReadResult<String>,
+    ),
+    CarriedPastePrepared(
+        attachment_inserts::Work<draft_input::Text>,
+        Arc<String>,
+        attachment_inserts::CarriedImages,
+    ),
     /// A clipboard image the chat cannot take, offered without any text to
     /// paste in its place.
     PasteRefused(attachment_inserts::Work<draft_input::Text>, &'static str),
@@ -555,6 +574,12 @@ pub enum Action {
     ),
     AttachmentsPrepared(
         attachment_inserts::Work<draft_input::Files>,
+        Result<Vec<Attachment>, clipboard_image::StagingError>,
+    ),
+    DropPrepared(
+        attachment_inserts::Work<draft_input::Files>,
+        Provider,
+        Arc<file_drop::Insertion>,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
     /// How much of an attachment being sent to a device window's device has
@@ -646,6 +671,11 @@ pub enum Action {
     ),
     /// A complete message read for a window that shows only part of it.
     LogicalProseRead(Target, chat::TextCopySource, Result<String, String>),
+    LogicalProsePrefix(
+        Target,
+        chat::TextCopySource,
+        Option<logical_prose::PrefixScan>,
+    ),
     MarkdownPrepared(Target, String, u64, preparation::Ready),
     LocalPromptPrepared(Target, u64, preparation::Ready),
     RetryMarkdown(Target),
@@ -767,7 +797,11 @@ pub enum Action {
         Arc<[patch_view::PatchModel]>,
         crate::settings::EditorSyntaxTheme,
     ),
-    Files(Target, PathBuf, Arc<Vec<String>>),
+    Files(
+        Target,
+        file_suggestions::Request,
+        Result<file_suggestions::ReadResult, String>,
+    ),
     Find(Target, String),
     FindNext(Target, bool),
     FindAvailable,
@@ -831,11 +865,9 @@ pub enum Action {
     PlanFeedback(Target, String, String, text_editor::Action),
     Choice(Target, String, String, String),
     Answer(Target, String, String),
-    /// Puts a completion row's text over the word being completed. When the
-    /// row is no longer offered, because the word changed under the key that
-    /// chose it, the key does what it does without the list: the action
-    /// given, if any.
-    Complete(Target, String, Option<Box<Action>>),
+    /// Chooses a drawn row for its draft and token. Enter can still do its
+    /// ordinary action if that same token has already been spelled out.
+    Complete(Target, completion::Choice, Option<Box<Action>>),
     AcceptSuggestion(Target, chat::PromptSuggestion),
     /// Moves the completion highlight down, or up when `false`.
     CompletionMove(Target, bool),
@@ -1061,6 +1093,7 @@ impl Action {
             | Self::FlowRequest(target, ..)
             | Self::FlowReady(target, ..)
             | Self::LogicalProseRead(target, ..)
+            | Self::LogicalProsePrefix(target, ..)
             | Self::MarkdownPrepared(target, ..)
             | Self::LocalPromptPrepared(target, ..)
             | Self::DraftPermissionResolved(target, ..)
@@ -1076,6 +1109,7 @@ impl Action {
             | Self::Composer(target, ..)
             | Self::ReadComposer(target, ..)
             | Self::ComposerCursor(target, ..)
+            | Self::Files(target, ..)
             | Self::Scrolled(target, ..)
             | Self::HistoryRetryViewportChanged(target)
             | Self::CompletionScrolled(target, ..)
@@ -1143,6 +1177,8 @@ impl Action {
             Self::ReadyAfterExitedQueue(..) => "ReadyAfterExitedQueue",
             Self::AccountCommitted(..) => "AccountCommitted",
             Self::UpgradeCommitted(..) => "UpgradeCommitted",
+            Self::ReopeningCommitted(..) => "ReopeningCommitted",
+            Self::ReopeningExpired(..) => "ReopeningExpired",
             Self::ResumeCommitted(..) => "ResumeCommitted",
             Self::RetainedCopyCommitted(..) => "RetainedCopyCommitted",
             Self::Retired(..) => "Retired",
@@ -1175,9 +1211,12 @@ impl Action {
             Self::Paste(..) => "Paste",
             Self::PastedImage(..) => "PastedImage",
             Self::PastedText(..) => "PastedText",
+            Self::PastedPlainText(..) => "PastedPlainText",
+            Self::CarriedPastePrepared(..) => "CarriedPastePrepared",
             Self::PasteRefused(..) => "PasteRefused",
             Self::ImageSaved(..) => "ImageSaved",
             Self::AttachmentsPrepared(..) => "AttachmentsPrepared",
+            Self::DropPrepared(..) => "DropPrepared",
             Self::AttachmentProgress(..) => "AttachmentProgress",
             Self::Submit(..) => "Submit",
             Self::SubmitControl(..) => "SubmitControl",
@@ -1218,6 +1257,7 @@ impl Action {
             Self::CopyStep(..) => "CopyStep",
             Self::MessageCopied(..) => "MessageCopied",
             Self::LogicalProseRead(..) => "LogicalProseRead",
+            Self::LogicalProsePrefix(..) => "LogicalProsePrefix",
             Self::MarkdownPrepared(..) => "MarkdownPrepared",
             Self::LocalPromptPrepared(..) => "LocalPromptPrepared",
             Self::RetryMarkdown(..) => "RetryMarkdown",
@@ -1364,6 +1404,8 @@ impl Action {
                 | Self::FlowReady(..)
                 | Self::AccountCommitted(..)
                 | Self::UpgradeCommitted(..)
+                | Self::ReopeningCommitted(..)
+                | Self::ReopeningExpired(..)
                 | Self::ResumeCommitted(..)
                 | Self::RetainedCopyCommitted(..)
                 | Self::Wake(..)
@@ -1382,15 +1424,19 @@ impl Action {
                 | Self::ChangedFileResolved(..)
                 | Self::MessageCopied(..)
                 | Self::LogicalProseRead(..)
+                | Self::LogicalProsePrefix(..)
                 | Self::Attached(..)
                 | Self::PastedImage(..)
                 | Self::PastedText(..)
+                | Self::PastedPlainText(..)
+                | Self::CarriedPastePrepared(..)
                 | Self::PasteRefused(..)
                 | Self::DictationUpdate(..)
                 | Self::DictationIdle(..)
                 | Self::DictationOverdue(..)
                 | Self::ImageSaved(..)
                 | Self::AttachmentsPrepared(..)
+                | Self::DropPrepared(..)
                 | Self::AttachmentProgress(..)
                 | Self::ImageLoaded(..)
                 | Self::LoadFigure(..)
@@ -1793,11 +1839,12 @@ pub(super) struct State {
     /// The image viewer as a dialog, for an image no conversation shows. A
     /// conversation's own images open in its pane: [`Runtime::image_viewer`].
     pub(super) image_dialog: Option<images::Gallery>,
-    files: HashMap<PathBuf, Arc<Vec<String>>>,
     sender: async_channel::Sender<(Target, Wake)>,
     receiver: async_channel::Receiver<(Target, Wake)>,
     generation: u64,
     phases: HashMap<CardId, Phase>,
+    reopening_checkpoints: HashMap<CardId, pending_admission::ReopeningCheckpoint>,
+    reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
     /// Cards whose first message waits for its scope's admission. Each one's
     /// `Queued::admission` holds the start; this only finds them.
@@ -1935,11 +1982,12 @@ impl Default for State {
             image_dialog: None,
             channel_names: HashMap::new(),
             opening_names: HashMap::new(),
-            files: HashMap::new(),
             sender,
             receiver,
             generation: 0,
             phases: HashMap::new(),
+            reopening_checkpoints: HashMap::new(),
+            reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
@@ -2639,6 +2687,8 @@ struct CachedItem {
     report_expanded: Option<bool>,
     /// The body as the Markdown parser is given it, resumed on each append.
     source: markdown_source::Source,
+    prose_start: logical_prose::ProseStart,
+    reference_rows: Option<std::sync::Weak<logical_prose::ReferenceRows>>,
     markdown: markdown::Content,
     reasoning: Option<reasoning::Preview>,
     document: Option<prose_document::Document>,
@@ -3133,6 +3183,8 @@ impl CachedItem {
             item,
             revision: Self::next_revision(),
             source: markdown_source::Source::default(),
+            prose_start: logical_prose::ProseStart::Markdown,
+            reference_rows: None,
             markdown: markdown::Content::new(),
             reasoning: reasoning::Preview::of(content),
             document: None,
@@ -3987,18 +4039,12 @@ impl RestoredWaiting {
 const CAPACITY_GUIDANCE: &str =
     "Close a chat you have finished with, then retry. Your message and conversation are kept.";
 
-struct FileCompletionMemo {
-    files: Arc<Vec<String>>,
-    query: String,
-    indices: Vec<usize>,
-}
-
 /// A plan waiting for the reader's answer: its Markdown, parsed once when it
 /// arrives rather than on every frame, with the text it was parsed from, and
 /// what the reader is writing should change.
 pub(super) struct PendingPlan {
     text: String,
-    pub(super) items: Vec<cosmic::widget::markdown::Item>,
+    pub(super) items: Arc<[cosmic::widget::markdown::Item]>,
     /// The plan's fences, highlighted when it was parsed.
     pub(super) fences: crate::code_fence::Fences,
     pub(super) feedback: text_editor::Content,
@@ -4036,12 +4082,12 @@ pub(super) struct Runtime {
     /// until it is pressed again or lapses.
     pub(super) interrupt_armed: Option<Instant>,
     drop_hover: bool,
-    files: Option<Arc<Vec<String>>>,
-    file_completion: std::cell::RefCell<Option<FileCompletionMemo>>,
+    file_suggestions: file_suggestions::State,
     pub(super) target: Target,
     pub(super) session: chat::Session,
     connection: Connection,
-    reopening: Option<(crate::workspace_model::views::Scope, chat::Session)>,
+    reopening: Option<pending_admission::ReopeningAttachment>,
+    reopening_queue_source: Option<chat::Session>,
     /// Set only by exact shared-view retirement, independently of transport failure.
     closed_elsewhere: bool,
     /// The usage limit stopping the conversation, as the daemon judges it.
@@ -4096,6 +4142,7 @@ pub(super) struct Runtime {
     fork_requested: bool,
     fork_seen: Option<String>,
     snapshot: Arc<Snapshot>,
+    prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,
     source_clock: Option<chat::client::SourceClock>,
     status: std::cell::RefCell<status::Memo>,
@@ -4182,8 +4229,6 @@ pub(super) struct Runtime {
     detached_attachments: Vec<draft_images::Detached>,
     /// Occurrences of inline image tokens in the current draft.
     reference_counts: Option<draft_images::ReferenceCounts>,
-    /// The next composer action checks for file mentions after a bulk edit.
-    scan_for_file_mentions: bool,
     /// Undo and redo for the composer's text, and with it the images its
     /// references hold and the tiles taken off the draft.
     composer_undo: draft_images::History,
@@ -4315,6 +4360,8 @@ pub(super) struct Runtime {
     /// rather than follow its newest items: by a seek, which holds it, and
     /// until a refresh, which follows them again.
     window_held: bool,
+    /// Whether the reader left the live end while the command lane was busy.
+    deferred_hold: bool,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,
@@ -4337,6 +4384,7 @@ pub(super) struct Runtime {
     model_picker: Option<ModelPicker>,
     /// The composer's completion list.
     completion: completion::State,
+    completion_typing: Option<completion::Typing>,
     suggestion_dismissed: Option<(Option<String>, u64)>,
 }
 impl Drop for Runtime {
@@ -4518,16 +4566,14 @@ fn known_append(
 }
 
 impl Runtime {
-    /// The word the caret is naming something with and the rows offered for
-    /// it, or `None` while there is nothing to offer.
-    fn completion(&self) -> Option<(completion::Token, Vec<completion::Candidate<'_>>)> {
+    fn completion_token(&self) -> Option<completion::Token> {
         let caret = self.composer.cursor();
         // A selection is text the reader is about to act on, not a word they
         // are still spelling.
         if caret.selection.is_some() {
             return None;
         }
-        let mut token = self.composer.with_line(caret.position.line, |line| {
+        let token = self.composer.with_line(caret.position.line, |line| {
             completion::Token::at(
                 &line.text,
                 caret.position,
@@ -4541,25 +4587,16 @@ impl Runtime {
                 },
             )
         })??;
-        if self.completion.dismissed == Some((token.line, token.start)) {
-            return None;
-        }
+        (self.completion.dismissed != Some((token.line, token.start))).then_some(token)
+    }
+
+    /// The word the caret is naming something with and the rows offered for
+    /// it, or `None` while there is nothing to offer.
+    fn completion(&self) -> Option<(completion::Token, Vec<completion::Candidate<'_>>)> {
+        let mut token = self.completion_token()?;
         let rows = if token.sigil == '@' {
-            if let Some(files) = &self.files {
-                let mut memo = self.file_completion.borrow_mut();
-                if !memo.as_ref().is_some_and(|memo| {
-                    Arc::ptr_eq(&memo.files, files) && memo.query == token.query
-                }) {
-                    *memo = Some(FileCompletionMemo {
-                        files: Arc::clone(files),
-                        query: token.query.clone(),
-                        indices: completion::file_matches(files, &token.query),
-                    });
-                }
-                completion::file_candidates(files, &memo.as_ref().unwrap().indices)
-            } else {
-                Vec::new()
-            }
+            self.file_suggestions
+                .candidates(&self.session.launch.recipe.working_directory, &token.query)
         } else {
             completion::candidates(&self.snapshot, &token)
         };
@@ -4567,28 +4604,50 @@ impl Runtime {
         (!rows.is_empty()).then_some((token, rows))
     }
 
-    /// Puts `insertion` over the word being completed when it is one of the
-    /// rows offered for that word, leaving the rest of the draft as it was.
-    ///
-    /// Enter chose the row by what the list showed when it was drawn, and
-    /// keys typed since may have spelled the word out: it only completes
-    /// while it still would choose that row.
-    fn complete(&mut self, insertion: &str, by_enter: bool) -> bool {
-        let Some(token) = self.completion().and_then(|(token, rows)| {
-            rows.iter()
-                .any(|row| {
-                    row.insertion == insertion
-                        && (!by_enter
-                            || self
-                                .completion
-                                .enter_chooses(&token, row, &self.snapshot.skills))
-                })
-                .then_some(token)
-        }) else {
-            return false;
+    /// A new listing can move the highlighted path while the reader browses.
+    fn finish_file_suggestions(
+        &mut self,
+        request: file_suggestions::Request,
+        result: Result<file_suggestions::ReadResult, String>,
+    ) -> Option<f32> {
+        let checkout = &self.session.launch.recipe.working_directory;
+        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(_))) {
+            self.completion_token().filter(|token| token.sigil == '@')
+        } else {
+            None
         };
-        self.apply_completion(&token, insertion);
-        true
+        let highlighted = token.as_ref().and_then(|token| {
+            let rows = self.file_suggestions.candidates(checkout, &token.query);
+            let index = self
+                .completion
+                .highlighted
+                .min(rows.len().saturating_sub(1));
+            rows.get(index).map(|row| row.name.to_owned())
+        });
+        if !self
+            .file_suggestions
+            .finish(checkout, request, result, Instant::now())
+        {
+            return None;
+        }
+
+        let token = token?;
+        let rows = self.file_suggestions.candidates(checkout, &token.query);
+        let Some(index) = highlighted.and_then(|path| rows.iter().position(|row| row.name == path))
+        else {
+            return self.completion.restart(false).then_some(0.0);
+        };
+        self.completion.highlighted = index;
+        let (row, viewport, inset) = view::completion_extent(rows.len());
+        let offset = crate::interaction::selection_offset(
+            inset + index as f32 * row,
+            row,
+            viewport,
+            rows.len() as f32 * row + 2.0 * inset,
+            self.completion.offset,
+        );
+        let previous = std::mem::replace(&mut self.completion.offset, offset);
+        (offset != previous).then_some(offset)
     }
 
     /// Puts `insertion` over `token` as one edit of the draft, which ends any
@@ -4658,11 +4717,14 @@ impl Runtime {
     /// Every edit is measured: the undo history records it, pending image
     /// insertions follow it, and the images whose references it touched
     /// follow the text.
-    fn composer_action(&mut self, action: text_editor::Action) -> bool {
+    fn composer_action(&mut self, action: text_editor::Action) {
         let scrolled = matches!(action, text_editor::Action::Scroll { .. });
-        let mut inserted_file_mention = false;
         match action {
             text_editor::Action::Edit(edit) => {
+                let revision_before = self.revision;
+                self.revision = self.revision.wrapping_add(1);
+                let previous_typing = self.completion_typing.take();
+                let typed = matches!(edit, text_editor::Edit::Insert(_));
                 self.end_history_walk();
                 // An edit takes an image's reference whole or not at all.
                 // Undo returns to the cursor as the edit found it once whole,
@@ -4680,10 +4742,17 @@ impl Runtime {
                     self.refresh_reference_counts();
                 }
                 if let Some(change) = attachment_draft::edit(&mut self.composer, edit) {
-                    inserted_file_mention = self.files.is_none() && change.inserted.contains('@');
                     self.reconcile_changed_references(&change);
                     self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
                     self.dictation_edited(&change);
+                    if typed {
+                        self.completion_typing = completion::Typing::extend(
+                            previous_typing,
+                            revision_before,
+                            self.revision,
+                            &change,
+                        );
+                    }
                     self.composer_undo.record(
                         change,
                         kind,
@@ -4724,20 +4793,6 @@ impl Runtime {
         if !scrolled {
             self.follow_caret_reference();
         }
-        inserted_file_mention
-    }
-
-    /// File suggestions load once. An edit can introduce a mention; after
-    /// replacing or replaying a draft, also check what was already there.
-    fn needs_file_completion(&mut self, inserted_mention: bool) -> bool {
-        self.files.is_none()
-            && (inserted_mention
-                || (std::mem::take(&mut self.scan_for_file_mentions)
-                    && (0..self.composer.line_count()).any(|index| {
-                        self.composer
-                            .with_line(index, |line| line.text.contains('@'))
-                            == Some(true)
-                    })))
     }
 
     /// The numbers of the draft's images, which the caret and selection keep
@@ -4761,28 +4816,19 @@ impl Runtime {
     /// Attaches the images a paste brought from another draft, whose
     /// references it put in this one; see [`draft_images::Copied`]. Those
     /// this chat can't take stay text, and the composer says why.
-    fn carry_images(&mut self, carried: &[Attachment]) {
+    fn carry_images(&mut self, carried: attachment_inserts::CarriedImages) {
         let holds = |attachments: &[Attachment], image: &Attachment| {
             attachments.iter().any(|held| {
                 held.reference.as_ref().map(|r| r.id) == image.reference.as_ref().map(|r| r.id)
             })
         };
-        let new: Vec<Attachment> = carried
-            .iter()
-            .filter(|image| !holds(&self.attachments, image))
-            .cloned()
-            .collect();
-        if new.is_empty() {
+        let rules = chat::AttachmentRules::for_provider(self.session.launch.provider);
+        let (fits, too_large) = carried.partition(rules.max_image_bytes, |image| {
+            !holds(&self.attachments, image)
+        });
+        if fits.is_empty() && too_large.is_empty() {
             return;
         }
-        let rules = chat::AttachmentRules::for_provider(self.session.launch.provider);
-        // A size this device can't read is left for the provider to check
-        // when the message is sent, as with any image of another device.
-        let (fits, too_large): (Vec<_>, Vec<_>) = new.into_iter().partition(|image| {
-            std::fs::metadata(&image.path)
-                .ok()
-                .is_none_or(|metadata| metadata.len() <= rules.max_image_bytes)
-        });
         let room = if self.accepts_draft_attachments() {
             rules.max_count.map_or(usize::MAX, |limit| {
                 limit.saturating_sub(self.attachments.len() + self.attachment_inserts.image_saves())
@@ -4872,7 +4918,6 @@ impl Runtime {
 
     /// Brings the attachments in line with the text after a bulk edit.
     fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>) {
-        self.scan_for_file_mentions = true;
         self.refresh_reference_counts();
         if let Some(inline) = inline {
             self.reconcile_named_references(&inline);
@@ -5734,9 +5779,12 @@ impl Runtime {
     /// retire old insert ownership before those callbacks become unreachable.
     fn retarget(&mut self, target: Target) {
         if self.target != target {
+            self.reopening_queue_source = None;
+            self.deferred_hold = false;
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
+            self.file_suggestions.clear();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
@@ -5755,7 +5803,6 @@ impl Runtime {
         // Its history and the images it set aside describe the old text.
         self.composer_undo.clear();
         self.detached_attachments.clear();
-        self.scan_for_file_mentions = true;
         self.refresh_reference_counts();
         self.caret_reference = None;
         self.completion = completion::State::default();
@@ -5792,6 +5839,7 @@ impl Runtime {
             finished_stamp: None,
             connection,
             reopening: None,
+            reopening_queue_source: None,
             closed_elsewhere: false,
             usage_limit: None,
             limit_refresh_pending: false,
@@ -5817,10 +5865,10 @@ impl Runtime {
             branch_picker: false,
             changes: changes::State::default(),
             logical_prose: logical_prose::State::default(),
+            prose_layout: Arc::default(),
             fork_requested: false,
             fork_seen: None,
-            files: None,
-            file_completion: Default::default(),
+            file_suggestions: Default::default(),
             find: None,
             find_matches: indexmap::IndexSet::new(),
             find_disclosure: find::Disclosure::default(),
@@ -5864,7 +5912,6 @@ impl Runtime {
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
             reference_counts: None,
-            scan_for_file_mentions: true,
             composer_undo: draft_images::History::new(),
             caret_reference: None,
             opening_attachment: None,
@@ -5925,6 +5972,7 @@ impl Runtime {
             history_estimate: Default::default(),
             sought: None,
             window_held: false,
+            deferred_hold: false,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
@@ -5934,6 +5982,7 @@ impl Runtime {
             later_asked: None,
             model_picker: None,
             completion: completion::State::default(),
+            completion_typing: None,
             suggestion_dismissed: None,
         };
         runtime.refresh();
@@ -5960,6 +6009,7 @@ impl Runtime {
         self.history_estimate.take();
         self.sought = None;
         self.window_held = false;
+        self.deferred_hold = false;
         self.observed_scroll.borrow_mut().clear();
         self.scroll_memory.clear();
         self.selection_document.get_mut().clear();
@@ -6671,7 +6721,7 @@ impl Runtime {
         self.syntax_theme = theme;
         self.preparation.clear();
         for plan in self.plans.values_mut() {
-            plan.fences.sync(theme, [&plan.items[..]]);
+            plan.fences.sync(theme, [&plan.items]);
         }
         for cached in self.cache.values_mut().chain(self.child_cache.values_mut()) {
             if cached.item.as_ref().is_some_and(|item| {
@@ -6705,6 +6755,22 @@ impl Runtime {
             .copied()
             .unwrap_or(self.scroll)
     }
+
+    fn live_window_end(&self) -> Option<u64> {
+        (self.window_items().count() as u64)
+            .checked_sub(1)
+            .map(|offset| self.snapshot.history.before + offset)
+    }
+
+    fn needs_latest_history(&self) -> bool {
+        self.snapshot.has_later
+            || self.window_held
+            || self.snapshot.history_loading
+            || self
+                .page_request
+                .is_some_and(|(page, _)| page == view::Page::Earlier)
+    }
+
     fn item_expanded(&self, id: &str) -> bool {
         match &self.selected_subagent {
             Some(child) => self
@@ -7067,6 +7133,27 @@ impl Runtime {
             let index = newest - position;
             let item = &items[index];
             let key = row_cache_key(aliases, item);
+            let prefix = context
+                .is_none()
+                .then(|| self.prose_layout.missing_prefix.get(&index).copied())
+                .flatten();
+            if prefix == Some(logical_prose::MissingPrefix::Reading) && handle.is_some() {
+                if !cache.get(key).is_some_and(|cached| {
+                    cached.placeholder
+                        && cached
+                            .item
+                            .as_ref()
+                            .is_some_and(|old| Arc::ptr_eq(old, item))
+                }) {
+                    self.preparation.forget(key);
+                    let mut cached = CachedItem::preparing(item, theme);
+                    cached.reader_memory = self.scroll_memory.clone();
+                    cached.figures = self.figures.shared(false);
+                    cache.insert(key.to_owned(), cached);
+                    presentation_changed = true;
+                }
+                continue;
+            }
             let report = matches!(
                 &item.content,
                 ItemContent::Delivery {
@@ -7144,6 +7231,27 @@ impl Runtime {
                 || reader_only
                 || coordinated
             {
+                use logical_prose::ProseStart;
+                let prose_start = if prefix.is_some() {
+                    ProseStart::Literal
+                } else if context.is_none()
+                    && let Some(&fence) = self.prose_layout.fences.get(&index)
+                {
+                    ProseStart::Fence(fence)
+                } else {
+                    ProseStart::Markdown
+                };
+                let references = context
+                    .is_none()
+                    .then(|| self.prose_layout.references.get(&index))
+                    .flatten();
+                let matching_context = |cached: &CachedItem| {
+                    cached.prose_start == prose_start
+                        && logical_prose::ReferenceRows::matches(
+                            cached.reference_rows.as_ref(),
+                            references,
+                        )
+                };
                 // Only validated append lineage with equal endpoint lengths
                 // proves unchanged text without scanning a large body on UI.
                 // Shape/role/context changes and unknown full replacements
@@ -7154,6 +7262,7 @@ impl Runtime {
                         !cached.placeholder
                             && cached.coordination.is_none()
                             && cached.reader_context == context
+                            && matching_context(cached)
                     })
                     .and_then(|cached| cached.item.as_ref())
                     .cloned();
@@ -7187,6 +7296,7 @@ impl Runtime {
                 }
                 let current = cache.get(key);
                 let exact = current
+                    .filter(|cached| !cached.placeholder && matching_context(cached))
                     .and_then(|cached| cached.item.as_ref())
                     .is_some_and(|previous| Arc::ptr_eq(previous, item));
                 let pending = current.is_some_and(|cached| cached.preparing)
@@ -7204,7 +7314,7 @@ impl Runtime {
                 // worker; the last proven prefix remains visible meanwhile.
                 if !metadata_reused && (pending || !exact || report_reveal) {
                     let replaced = self.preparation.stage_reusing(
-                        (key, item),
+                        (key, item, prose_start, references.cloned()),
                         growing && (!reader_only || coordinated),
                         theme,
                         |old, new| known_append(handle.as_ref(), &self.logical_prose, old, new),
@@ -7559,6 +7669,7 @@ impl Runtime {
             return;
         }
         let snapshot = self.logical_prose.project(snapshot);
+        self.prose_layout = self.logical_prose.layout();
         // A publication installed again projects to the one already shown,
         // whose work is already named.
         if !Arc::ptr_eq(&self.snapshot, &snapshot) {
@@ -7935,14 +8046,14 @@ impl Runtime {
                 .entry(request.id.clone())
                 .or_insert_with(|| PendingPlan {
                     text: String::new(),
-                    items: Vec::new(),
+                    items: Arc::default(),
                     fences: crate::code_fence::Fences::default(),
                     feedback: text_editor::Content::new(),
                 });
             if plan.text != request.description {
                 plan.text = request.description.clone();
-                plan.items = cosmic::widget::markdown::parse(&request.description).collect();
-                plan.fences.sync(self.syntax_theme, [&plan.items[..]]);
+                plan.items = crate::code_fence::parse(&request.description);
+                plan.fences.sync(self.syntax_theme, [&plan.items]);
             }
         }
         if snapshot.composer != self.snapshot.composer
@@ -8173,8 +8284,16 @@ impl Runtime {
         self.visible.load(Ordering::Relaxed)
     }
 
+    fn set_disconnected(&mut self, disconnected: bool) {
+        self.disconnected = disconnected;
+        if disconnected {
+            self.deferred_hold = false;
+        }
+    }
+
     pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
         if !visible {
+            self.file_suggestions.clear();
             // A strip that is no longer drawn hears no pointer leave it, so
             // the hold the pointer took on it ends here instead.
             self.child_strip_hold = None;
@@ -8351,6 +8470,7 @@ impl Runtime {
         self.release_transcript_caches();
         self.logical_prose.release();
         Arc::make_mut(&mut self.snapshot).evict_transcript();
+        self.prose_layout = Arc::default();
         self.history.release_if_idle();
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
             resident_bytes = 0usize, cache_entries = 0usize, evicted_bytes = bytes,
@@ -8374,6 +8494,23 @@ impl Runtime {
         // Dropping the old client's interest also drops its resident body
         // synchronously. A concurrent disconnect is handled by Resume itself.
         let _ = self.present();
+        if self
+            .prose_layout
+            .missing_prefix
+            .values()
+            .any(|status| *status == logical_prose::MissingPrefix::Reading)
+        {
+            for status in Arc::make_mut(&mut self.prose_layout)
+                .missing_prefix
+                .values_mut()
+            {
+                *status = logical_prose::MissingPrefix::Unavailable;
+            }
+            if self.visible.load(Ordering::Relaxed) {
+                let snapshot = self.snapshot.clone();
+                self.prepare_transcript_cache(&snapshot);
+            }
+        }
     }
 
     /// Tells the connection whether to keep the card's snapshot current.
@@ -9832,35 +9969,32 @@ impl Cagents {
         runtime.reveal_child_find_match(&key);
         self.begin_find_navigation(target, Some(key))
     }
-    fn load_chat_files(&mut self, target: Target, directory: PathBuf) -> Task<Message> {
+    fn refresh_file_suggestions(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if !runtime.is_visible()
+            || !runtime
+                .completion_token()
+                .is_some_and(|token| token.sigil == '@')
+        {
+            return Task::none();
+        }
         if crate::device::is_remote() {
-            return self.update_device(super::device_ui::Action::Open);
+            return if runtime.file_suggestions.show_device_notice() {
+                self.update_device(super::device_ui::Action::Open)
+            } else {
+                Task::none()
+            };
         }
-        if let Some(files) = self.chat_ui.files.get(&directory).cloned() {
-            return self.handle_chat_ui(Action::Files(target, directory, files));
-        }
+        let checkout = &runtime.session.launch.recipe.working_directory;
+        let Some(request) = runtime.file_suggestions.begin(checkout, Instant::now()) else {
+            return Task::none();
+        };
+        let previous = runtime.file_suggestions.paths(checkout);
         cosmic::task::future(async move {
-            let working = directory.clone();
-            let files = tokio::task::spawn_blocking(move || {
-                std::process::Command::new("git")
-                    .args(["ls-files", "-z", "--cached"])
-                    .current_dir(working)
-                    .output()
-                    .ok()
-                    .filter(|output| output.status.success())
-                    .map(|output| {
-                        output
-                            .stdout
-                            .split(|byte| *byte == 0)
-                            .filter(|path| !path.is_empty())
-                            .filter_map(|path| String::from_utf8(path.to_vec()).ok())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            Message::ChatUi(Action::Files(target, directory, Arc::new(files)))
+            let result = request.read(previous).await;
+            Message::ChatUi(Action::Files(target, request, result))
         })
     }
     /// Points a draft at `model` of `provider`, or at that provider's
@@ -10592,7 +10726,7 @@ impl Cagents {
         if let Some(handle) = runtime.handle().cloned() {
             runtime.refresh();
             if !handle.is_connected() {
-                runtime.disconnected = true;
+                runtime.set_disconnected(true);
             }
         }
         if let Some(failure) = refused
@@ -11341,6 +11475,9 @@ impl Cagents {
                 return Some(self.handle_chat_action(Action::Latest(target)));
             }
             Named::Home | Named::End => {
+                if *key == Named::End && runtime.selected_subagent.is_none() {
+                    runtime.deferred_hold = false;
+                }
                 let edge = if *key == Named::Home {
                     scroll::Edge::Start
                 } else {
@@ -11916,36 +12053,6 @@ impl Cagents {
         if agent_updates != self.durable.agent_updates {
             Arc::make_mut(&mut self.durable).agent_updates = agent_updates;
         }
-        let admission_sources = self
-            .chat_ui
-            .phases
-            .iter()
-            .filter_map(|(card, phase)| match phase {
-                Phase::Starting(attempt) if attempt.upgrade_admission.is_some() => {
-                    Some((*card, &attempt.session))
-                }
-                _ => None,
-            })
-            .collect::<HashMap<_, _>>();
-        let writer_identity = self
-            .session
-            .as_ref()
-            .map(|writer| Arc::downgrade(&writer.operation_store()));
-        let draft_starts = self
-            .chat_ui
-            .draft_checkpoints
-            .iter()
-            .filter(|(card, pending)| {
-                let same_writer = writer_identity
-                    .as_ref()
-                    .is_some_and(|writer| writer.ptr_eq(&pending.writer));
-                same_writer
-                    && self.card_state(**card).is_some_and(|state| {
-                        matches!(&state.kind, CardKind::Chat(source) if source == &pending.source)
-                    })
-            })
-            .map(|(card, pending)| (*card, &pending.candidate))
-            .collect::<HashMap<_, _>>();
         // Durable holds what was last saved of these too, as it does unread
         // state: a draft written once would otherwise differ from durable at
         // every later save, each of which then copied the whole workspace.
@@ -11977,6 +12084,58 @@ impl Cagents {
                 }
             }
         }
+        let mut admission_sources = self
+            .chat_ui
+            .phases
+            .iter()
+            .filter_map(|(card, phase)| match phase {
+                Phase::Starting(attempt) if attempt.upgrade_admission.is_some() => {
+                    Some((*card, (&attempt.session, true)))
+                }
+                _ => None,
+            })
+            .collect::<HashMap<_, _>>();
+        for (card, runtime) in self.reopening_chats() {
+            if let Some(source) = runtime.reopening_save_source()
+                && self.card_state(card).is_some_and(|state| {
+                    state.existence.is_open()
+                        && matches!(&state.kind, CardKind::Chat(projected) if projected == &runtime.session)
+                })
+            {
+                admission_sources.insert(
+                    card,
+                    (source, self.durable.pending_chat_admissions.get(&card) == Some(source)),
+                );
+            }
+        }
+        admission_sources.extend(self.reopening_write_sources().map(|(card, source)| {
+            (
+                card,
+                (
+                    source,
+                    self.durable.pending_chat_admissions.get(&card) == Some(source),
+                ),
+            )
+        }));
+        let writer_identity = self
+            .session
+            .as_ref()
+            .map(|writer| Arc::downgrade(&writer.operation_store()));
+        let draft_starts = self
+            .chat_ui
+            .draft_checkpoints
+            .iter()
+            .filter(|(card, pending)| {
+                let same_writer = writer_identity
+                    .as_ref()
+                    .is_some_and(|writer| writer.ptr_eq(&pending.writer));
+                same_writer
+                    && self.card_state(**card).is_some_and(|state| {
+                        matches!(&state.kind, CardKind::Chat(source) if source == &pending.source)
+                    })
+            })
+            .map(|(card, pending)| (*card, &pending.candidate))
+            .collect::<HashMap<_, _>>();
         if defaults.is_empty() && draft_starts.is_empty() && admission_sources.is_empty() {
             return Arc::clone(&self.durable);
         }
@@ -11987,13 +12146,15 @@ impl Cagents {
                 // must not race the explicit A -> B checkpoint back to A.
                 card.kind = CardKind::Chat((*pending).clone());
             }
-            if let Some(source) = admission_sources.get(&card.id) {
+            if let Some(&(source, pending)) = admission_sources.get(&card.id) {
                 // The canonical view permits an attachment, not a speculative
-                // snapshot rewrite of the saved conversation's ownership.
-                card.kind = CardKind::Chat((**source).clone());
-                saved
-                    .pending_chat_admissions
-                    .insert(card.id, (**source).clone());
+                // snapshot rewrite of ownership before the writer's receipt.
+                card.kind = CardKind::Chat(source.clone());
+                if pending {
+                    saved
+                        .pending_chat_admissions
+                        .insert(card.id, source.clone());
+                }
             }
         }
         if defaults.is_empty() {
@@ -12462,6 +12623,12 @@ impl Cagents {
         let wakes = Subscription::run_with(Source(self.chat_ui.receiver.clone()), stream)
             .map(|(target, wake)| Message::ChatUi(Action::Wake(target, wake)));
         let mut subscriptions = vec![wakes, self.dictation_subscription()];
+        if let Some(deadline) = self.chat_ui.reopening_deadline {
+            subscriptions.push(Subscription::run_with(
+                deadline,
+                pending_admission::reopening_expiry,
+            ));
+        }
         for card in self.cards.values() {
             if let CardRuntime::Chat(runtime) = card {
                 subscriptions.extend(images::subscriptions(runtime));
@@ -12904,29 +13071,15 @@ impl Cagents {
         // Dropping a phase also fences a late attachment result. Unlike
         // abandoned creator starts, it grants no authority to close an actor.
         self.chat_ui.phases.remove(&card);
+        self.forget_settled_reopening_checkpoint(card);
         self.release_draft_start_capture(card);
         self.chat_ui.parked.remove(&card);
         self.observe_agent_activity_for_card(card, None);
     }
 
-    pub(super) fn device_switch_chat_blocker(&self) -> Option<&'static str> {
-        self.cards
-            .values()
-            .filter_map(|card| match card {
-                CardRuntime::Chat(runtime) => runtime.transition_blocker(),
-                _ => None,
-            })
-            .chain(
-                self.chat_ui
-                    .parked
-                    .values()
-                    .filter_map(|runtime| runtime.transition_blocker()),
-            )
-            .next()
-    }
-
     pub(super) fn chat_forget(&mut self, card: CardId) {
         self.chat_ui.completed_queues.remove(&card);
+        self.forget_settled_reopening_checkpoint(card);
         self.dictation_forget(card);
         self.chat_ui.explicit_starts.remove(&card);
         self.chat_ui.capacity_offers.remove(&card);
@@ -13726,6 +13879,20 @@ impl Cagents {
         );
         cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
     }
+
+    fn report_switch_failed(&mut self, card: CardId, reason: impl Into<String>) -> Task<Message> {
+        self.chat_ui.fresh_offers.remove(&card);
+        let pane = self
+            .notice_pane_name(card)
+            .unwrap_or_else(|| "a terminal".to_owned());
+        self.report_notice(
+            TransientNotice::error(format!("Could not switch {pane} to native chat."))
+                .with_details(reason)
+                .with_key(NoticeKey::ChatAttach(card))
+                .answering_request(),
+        );
+        cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
+    }
     /// Whether this terminal is being switched to native chat.
     pub(super) fn terminal_switch_pending(&self, card: CardId) -> bool {
         matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(_)))
@@ -14301,9 +14468,9 @@ impl Cagents {
         upgrade_admission: Option<chat::Session>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
     ) -> Task<Message> {
-        if self.shared_views.reopening.is_some() {
+        let Some(admission) = self.workspace_write_admission() else {
             return Task::none();
-        }
+        };
         // A fenced pane's saved session is unconfirmed: reconnecting or
         // resuming it could act for an agent that is no longer this pane's.
         if self.shared_views.quarantined.contains(&card) {
@@ -14340,7 +14507,6 @@ impl Cagents {
                 runtime.freeze_resume_source();
             }
         }
-        let selection = None;
         let initially_visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
         self.chat_ui.completed_queues.remove(&card);
         let target = self.chat_ui.next_target(card);
@@ -14377,22 +14543,16 @@ impl Cagents {
                                 let _ = sender.try_send((target, wake));
                             }
                         };
-                        match upgrade_admission {
-                            Some(canonical) => ClientHandle::connect_upgrade_with_intent(
-                                session, canonical, intent, wake,
-                            ),
-                            None => match pane_start {
-                                Some(pane) => ClientHandle::connect_in_pane(pane, session, wake),
-                                None => ClientHandle::connect(
-                                    session,
-                                    intent,
-                                    source,
-                                    terminate_source,
-                                    selection,
-                                    wake,
-                                ),
-                            },
-                        }
+                        Self::connect_chat_actor(
+                            admission,
+                            session,
+                            intent,
+                            source,
+                            terminate_source,
+                            upgrade_admission,
+                            pane_start,
+                            wake,
+                        )
                         .map(|handle| {
                             // Background restorations must not queue full bodies
                             // in Ready messages while the UI processes other panes.
@@ -14418,6 +14578,26 @@ impl Cagents {
             })
         })
     }
+
+    fn connect_chat_actor(
+        _admission: super::workspace_model_sync::WorkspaceWriteAdmission,
+        session: chat::Session,
+        intent: chat::Intent,
+        source: Option<HostSessionProof>,
+        terminate_source: bool,
+        upgrade_admission: Option<chat::Session>,
+        pane_start: Option<crate::terminal_ipc::PaneChatStart>,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<ClientHandle, chat::StartFailure> {
+        if let Some(canonical) = upgrade_admission {
+            ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
+        } else if let Some(pane) = pane_start {
+            ClientHandle::connect_in_pane(pane, session, wake)
+        } else {
+            ClientHandle::connect(session, intent, source, terminate_source, None, wake)
+        }
+    }
+
     pub(super) fn acknowledge_chat_updates(&mut self, card: CardId) -> Task<Message> {
         self.acknowledge_chat_updates_inner(card, true)
     }
@@ -15935,7 +16115,7 @@ impl Cagents {
         let unsent = runtime.commands.abandon();
         runtime.commands.forget_unconfirmed();
         runtime.restore_outgoing(unsent);
-        runtime.disconnected = false;
+        runtime.set_disconnected(false);
         runtime.error = error;
         runtime.refresh();
         self.replace_chat_conversation(target.card, draft.clone());
@@ -16001,6 +16181,26 @@ impl Cagents {
         {
             return Task::none();
         }
+        if runtime.deferred_hold {
+            // A hidden pane with follow-ups still receives updates. Otherwise
+            // wait for the visibility wake and, if needed, a fresh body.
+            if (!runtime.is_visible() && runtime.followups.is_empty())
+                || runtime.presentation_evicted
+            {
+                return Task::none();
+            }
+            runtime.deferred_hold = false;
+            if matches!(
+                runtime.deferred_page,
+                None | Some(HistoryNavigation::EarlierEdge)
+            ) && !runtime.window_held
+                && !runtime.snapshot.has_later
+                && !runtime.parent_scroll().at_bottom()
+                && let Some(index) = runtime.live_window_end()
+            {
+                return self.chat_send(target, Command::Seek { index }, false);
+            }
+        }
         let page = match runtime.deferred_page.take() {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
@@ -16038,22 +16238,13 @@ impl Cagents {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
-            HistoryNavigation::Latest
-                if runtime.snapshot.has_later
-                    || runtime.window_held
-                    || runtime.snapshot.history_loading
-                    || runtime
-                        .page_request
-                        .is_some_and(|(page, _)| page == view::Page::Earlier) =>
-            {
-                self.chat_send_step(
-                    target,
-                    Command::Refresh,
-                    Carrying::Nothing,
-                    None,
-                    LatestReader::Preserve,
-                )
-            }
+            HistoryNavigation::Latest if runtime.needs_latest_history() => self.chat_send_step(
+                target,
+                Command::Refresh,
+                Carrying::Nothing,
+                None,
+                LatestReader::Preserve,
+            ),
             // Home since: the reader waits at the start instead.
             HistoryNavigation::Latest
                 if runtime.scroll_memory.edge(None) != Some(scroll::Edge::Start) =>
@@ -16102,6 +16293,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.deferred_hold = false;
         match sought {
             view::Sought::Cached { index, at } => self.seek_history(target, index, Some(at)),
             // The provider hands history over a page at a time, back from
@@ -16288,6 +16480,9 @@ impl Cagents {
             Command::Refresh => runtime.window_held = false,
             _ => {}
         }
+        if pending.page.is_some() || pending.seeks() {
+            runtime.deferred_hold = false;
+        }
         if let Some(page) = pending.page {
             if page == view::Page::Latest {
                 match latest_reader {
@@ -16397,7 +16592,11 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get(&target.card),
         }
-        .is_some_and(|runtime| runtime.target == target && receipt.matches(&runtime.session))
+        .is_some_and(|runtime| {
+            runtime.target == target
+                && runtime.reopening.is_none()
+                && receipt.matches(&runtime.session)
+        })
     }
 
     fn take_completed_chat_queues(
@@ -16643,9 +16842,14 @@ impl Cagents {
         };
         let insertion_before = match &action {
             Action::PastedImage(job, ..) => Some(job.target()),
-            Action::PastedText(job, ..) | Action::PasteRefused(job, ..) => Some(job.target()),
+            Action::PastedText(job, ..)
+            | Action::CarriedPastePrepared(job, ..)
+            | Action::PasteRefused(job, ..) => Some(job.target()),
+            Action::PastedPlainText(input, ..) => Some(input.id().target().into()),
             Action::ImageSaved(job, ..) => Some(job.target()),
-            Action::AttachmentsPrepared(job, ..) => Some(job.target()),
+            Action::AttachmentsPrepared(job, ..) | Action::DropPrepared(job, ..) => {
+                Some(job.target())
+            }
             Action::HistoryOlder(target) | Action::HistoryNewer(target) => Some(*target),
             _ => action.mutation_target(),
         }
@@ -16653,6 +16857,21 @@ impl Cagents {
             self.chat_runtime_mut(*target)
                 .is_some_and(|runtime| runtime.attachment_inserts.count() != 0)
         });
+        let file_suggestions = match &action {
+            Action::Composer(target, event)
+                if !matches!(event, text_editor::Action::Scroll { .. }) =>
+            {
+                Some(*target)
+            }
+            Action::ComposerCursor(target, _)
+            | Action::ComposerUp(target)
+            | Action::ComposerUndo(target, _)
+            | Action::HistoryOlder(target)
+            | Action::HistoryNewer(target)
+            | Action::AppendProviderDraft(target)
+            | Action::AcceptSuggestion(target, _) => Some(*target),
+            _ => None,
+        };
         let failed_start_cleanup = match &action {
             Action::Ready(target, ready)
                 if self.chat_ui.completed_queues.contains_key(&target.card)
@@ -16699,6 +16918,10 @@ impl Cagents {
                 Task::batch([task, self.adopt_stored_draft_session(target.card)])
             }
             _ => task,
+        };
+        let task = match file_suggestions {
+            Some(target) => Task::batch([task, self.refresh_file_suggestions(target)]),
+            None => task,
         };
         self.reconcile_chat_failure_presentations();
         // A refusal said in this update answers the draft as it left it.
@@ -17302,6 +17525,12 @@ impl Cagents {
                 }
                 return self.dispatch(Message::ChatUi(Action::Ready(target, ready)));
             }
+            Action::ReopeningCommitted(target, result) => {
+                return self.finish_reopening_chat_checkpoint(target, result);
+            }
+            Action::ReopeningExpired(deadline) => {
+                return self.expire_reopening_chats(deadline);
+            }
             Action::ResumeCommitted(target, ready, result) => {
                 match result {
                     Ok(()) => {
@@ -17484,23 +17713,41 @@ impl Cagents {
                         self.persist();
                         return retained.0;
                     }
-                    // The conversation started, but this card can no longer
+                    let launch_changed = self.card_state(target.card).is_some_and(|card| {
+                        card.existence.is_open()
+                            && matches!(&card.kind, CardKind::Terminal(current)
+                                if attempt.session.terminal.as_ref().is_some_and(|source|
+                                    source.id == current.id && source.launch != current.launch))
+                    });
+                    // The conversation may have started, but this card can no longer
                     // hold it. Leaving it alone left a daemon writer and its
                     // provider process running with nothing on screen able to
                     // reach them, so the start is undone here.
-                    if let Ok(handle) = result {
-                        if self.shared_views.attached.contains(&target.card) {
+                    let cleanup = match result {
+                        Ok(handle) if self.shared_views.attached.contains(&target.card) => {
                             // This was an attachment to a daemon-owned shared actor.
                             // A peer removing its pane only detaches this client.
                             drop(handle);
-                            return Task::none();
+                            Task::none()
                         }
-                        return self.retire_chat(target.card, Some(handle), None);
+                        Ok(handle) => self.retire_chat(target.card, Some(handle), None),
+                        Err(_) => {
+                            // A winning peer may have gained proof while this start was
+                            // pending. Finish the attachment its model edge deferred.
+                            self.adopt_stored_draft_session(target.card)
+                        }
+                    };
+                    if launch_changed {
+                        return Task::batch([
+                            cleanup,
+                            self.drain_terminal(target.card, 0),
+                            self.report_switch_failed(
+                                target.card,
+                                "The terminal changed while connecting. Try switching again.",
+                            ),
+                        ]);
                     }
-                    // A winning peer may have gained proof while this start
-                    // was pending. Its model edge deferred attachment until
-                    // the losing start answered; finish that catch-up now.
-                    return self.adopt_stored_draft_session(target.card);
+                    return cleanup;
                 }
                 self.startup_gate.initial_panes.settled(
                     target.card,
@@ -17584,7 +17831,11 @@ impl Cagents {
                                 let receipt = self
                                     .session
                                     .as_ref()
-                                    .ok_or_else(|| "Session storage is unavailable".to_owned())
+                                    .ok_or_else(|| {
+                                        crate::session::ChatRebindError::Failed(
+                                            "Session storage is unavailable".into(),
+                                        )
+                                    })
                                     .and_then(|writer| {
                                         writer.rebind_authenticated_chat_upgrade(
                                             target.card,
@@ -17596,7 +17847,9 @@ impl Cagents {
                                     .insert(target.card, Phase::Starting(attempt));
                                 let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                                 return cosmic::task::future(async move {
-                                    let result = rebind_receipt(receipt).await;
+                                    let result = rebind_receipt(receipt)
+                                        .await
+                                        .map_err(|error| error.to_string());
                                     Message::ChatUi(Action::UpgradeCommitted(target, ready, result))
                                 });
                             }
@@ -17622,7 +17875,11 @@ impl Cagents {
                                 let receipt = self
                                     .session
                                     .as_ref()
-                                    .ok_or_else(|| "Session storage is unavailable".to_owned())
+                                    .ok_or_else(|| {
+                                        crate::session::ChatRebindError::Failed(
+                                            "Session storage is unavailable".into(),
+                                        )
+                                    })
                                     .and_then(|writer| {
                                         writer.rebind_chat_resume(
                                             target.card,
@@ -17635,7 +17892,9 @@ impl Cagents {
                                     .insert(target.card, Phase::Starting(attempt));
                                 let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                                 return cosmic::task::future(async move {
-                                    let result = rebind_receipt(receipt).await;
+                                    let result = rebind_receipt(receipt)
+                                        .await
+                                        .map_err(|error| error.to_string());
                                     Message::ChatUi(Action::ResumeCommitted(target, ready, result))
                                 });
                             }
@@ -17662,7 +17921,11 @@ impl Cagents {
                                 let receipt = self
                                     .session
                                     .as_ref()
-                                    .ok_or_else(|| "Session storage is unavailable".to_owned())
+                                    .ok_or_else(|| {
+                                        crate::session::ChatRebindError::Failed(
+                                            "Session storage is unavailable".into(),
+                                        )
+                                    })
                                     .and_then(|writer| {
                                         writer.rebind_chat_account(
                                             target.card,
@@ -17672,7 +17935,9 @@ impl Cagents {
                                     });
                                 let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                                 return cosmic::task::future(async move {
-                                    let result = rebind_receipt(receipt).await;
+                                    let result = rebind_receipt(receipt)
+                                        .await
+                                        .map_err(|error| error.to_string());
                                     Message::ChatUi(Action::AccountCommitted(target, ready, result))
                                 });
                             }
@@ -17761,7 +18026,7 @@ impl Cagents {
                             runtime.complete_exit_queue = false;
                             let previous_session =
                                 std::mem::replace(&mut runtime.session, session.clone());
-                            runtime.disconnected = false;
+                            runtime.set_disconnected(false);
                             // Whatever the old handle was still sending may
                             // or may not have arrived. It comes back to the
                             // composer, which lets go of it if the
@@ -18232,10 +18497,6 @@ impl Cagents {
                         } else {
                             self.chat_ui.blocked_starts.remove(&target.card);
                         }
-                        let terminal_switch = matches!(
-                            self.card_state(target.card).map(|state| &state.kind),
-                            Some(CardKind::Terminal(_))
-                        );
                         let account_removed =
                             matches!(failure.recovery, chat::Recovery::Account(_))
                                 || account_source.is_some();
@@ -18264,7 +18525,9 @@ impl Cagents {
                         } else {
                             self.chat_ui.fresh_offers.remove(&target.card);
                         }
-                        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                        let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
+                            self.cards.get_mut(&target.card)
+                        {
                             runtime.capacity_refusal = (failure.recovery
                                 == chat::Recovery::Capacity)
                                 .then(|| failure.message.clone());
@@ -18276,8 +18539,9 @@ impl Cagents {
                             // the actor the resume may already have ended.
                             runtime.resume_failed = attempt.intent == chat::Intent::Resume
                                 && runtime.resumes_in_place();
-                            runtime.disconnected = !runtime.resume_failed;
+                            runtime.set_disconnected(!runtime.resume_failed);
                             self.observe_agent_activity_for_card(target.card, None);
+                            Task::none()
                         } else if matches!(
                             self.card_state(target.card).map(|state| &state.kind),
                             Some(CardKind::Chat(_))
@@ -18320,22 +18584,12 @@ impl Cagents {
                                         .with_key(NoticeKey::ChatAttach(target.card)),
                                 );
                             }
+                            Task::none()
                         } else {
                             // Failed recognition/attachment must never replace or
                             // tear down the user's still-running terminal.
-                            self.chat_ui.fresh_offers.remove(&target.card);
-                            let pane = self
-                                .notice_pane_name(target.card)
-                                .unwrap_or_else(|| "a terminal".to_owned());
-                            self.status = Some(
-                                TransientNotice::error(format!(
-                                    "Could not switch {pane} to native chat."
-                                ))
-                                .with_details(failure.message)
-                                .with_key(NoticeKey::ChatAttach(target.card))
-                                .answering_request(),
-                            );
-                        }
+                            self.report_switch_failed(target.card, failure.message)
+                        };
                         let cleanup = if account_source.is_some() {
                             self.retire_chat(target.card, None, Some(attempt.session))
                         } else {
@@ -18350,13 +18604,7 @@ impl Cagents {
                             } else {
                                 Task::none()
                             },
-                            if terminal_switch {
-                                cosmic::task::message(Message::ChromeUi(
-                                    chrome_ui::Action::ShowNoticesFor(target.card),
-                                ))
-                            } else {
-                                Task::none()
-                            },
+                            switch_notice,
                             if account_removed {
                                 self.reload_registry()
                             } else {
@@ -18525,7 +18773,9 @@ impl Cagents {
                         else {
                             return Task::none();
                         };
-                        if self.current_completed_queue_target(target, &receipt) {
+                        if self.current_completed_queue_target(target, &receipt)
+                            || self.reopening_completed_queue_target(target, &receipt)
+                        {
                             return self.restore_completed_chat_queues(
                                 target.card,
                                 vec![receipt],
@@ -18533,7 +18783,8 @@ impl Cagents {
                             );
                         }
                         if matches!(self.chat_ui.phases.get(&target.card),
-                            Some(Phase::Starting(attempt)) if attempt.target == target)
+                            Some(Phase::Starting(attempt)) if attempt.target == target
+                                && attempt.reopening_admission.is_none())
                         {
                             self.chat_ui
                                 .completed_queues
@@ -18601,7 +18852,7 @@ impl Cagents {
                         }
                     }
                     if let Wake::Disconnected(error) = wake {
-                        runtime.disconnected = true;
+                        runtime.set_disconnected(true);
                         runtime.error = Some(error);
                         runtime.side_question_lost();
                     }
@@ -18633,8 +18884,7 @@ impl Cagents {
                         || handle.session() != runtime.session)
                 {
                     // Losing an attach-only reader cannot authorize a new actor.
-                    runtime.end_reopening_attachment();
-                    return Task::none();
+                    return self.reopening_chat_disconnected(target.card);
                 }
                 runtime.refresh_session();
                 let lost = matches!(wake, Wake::Disconnected(_));
@@ -18795,7 +19045,7 @@ impl Cagents {
                         if runtime.queued.is_some() && !handle.has_accepted_user_input() {
                             return self.revert_chat_draft(target, Some(error));
                         }
-                        runtime.disconnected = true;
+                        runtime.set_disconnected(true);
                         runtime.error = Some(error);
                         runtime.side_question_lost();
                     }
@@ -19014,52 +19264,45 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                let mut files = None;
                 // The editor's own menu pastes here rather than through
                 // `Action::Paste`.
-                let carried = match (&action, &self.chat_ui.copied_images) {
-                    (text_editor::Action::Edit(text_editor::Edit::Paste(text)), Some(copied)) => {
-                        copied.carried(text).to_vec()
+                if let (text_editor::Action::Edit(text_editor::Edit::Paste(text)), Some(copied)) =
+                    (&action, &self.chat_ui.copied_images)
+                {
+                    let carried = copied.carried(text);
+                    if !carried.is_empty() {
+                        let carried = carried.to_vec();
+                        return Task::batch([
+                            stop,
+                            self.paste_editor_images(target, text.clone(), carried),
+                        ]);
                     }
-                    _ => Vec::new(),
-                };
+                }
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     if action.is_edit() {
                         runtime.dismiss_suggestion();
-                        runtime.revision = runtime.revision.wrapping_add(1);
                     }
                     // The completion rows follow the word at the caret, so
                     // anything that can change that word starts them afresh.
                     let rescroll = !matches!(action, text_editor::Action::Scroll { .. })
                         && runtime.completion.restart(action.is_edit());
-                    let inserted_file_mention = runtime.composer_action(action);
-                    runtime.carry_images(&carried);
-                    if runtime.needs_file_completion(inserted_file_mention) {
-                        runtime.files = Some(Arc::new(Vec::new()));
-                        files = Some(runtime.session.launch.recipe.working_directory.clone());
-                    }
+                    runtime.composer_action(action);
                     if rescroll {
-                        return Task::batch([
-                            stop,
-                            view::completion_scroll(target, 0.0),
-                            files.map_or_else(Task::none, |directory| {
-                                self.load_chat_files(target, directory)
-                            }),
-                        ]);
+                        return Task::batch([stop, view::completion_scroll(target, 0.0)]);
                     }
-                }
-                if let Some(directory) = files {
-                    return Task::batch([stop, self.load_chat_files(target, directory)]);
                 }
                 return stop;
             }
             action @ (Action::Paste(..)
             | Action::PastedImage(..)
             | Action::PastedText(..)
+            | Action::PastedPlainText(..)
+            | Action::CarriedPastePrepared(..)
             | Action::PasteRefused(..)
             | Action::ImageSaved(..)
             | Action::AttachmentProgress(..)
-            | Action::AttachmentsPrepared(..)) => return self.handle_attachment_action(action),
+            | Action::AttachmentsPrepared(..)
+            | Action::DropPrepared(..)) => return self.handle_attachment_action(action),
             Action::AppendProviderDraft(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(provided) = &runtime.snapshot.composer
@@ -19599,12 +19842,11 @@ impl Cagents {
                     false,
                 );
             }
-            Action::Files(target, directory, files) => {
-                self.chat_ui.files.insert(directory.clone(), files.clone());
+            Action::Files(target, request, result) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && runtime.session.launch.recipe.working_directory == directory
+                    && let Some(offset) = runtime.finish_file_suggestions(request, result)
                 {
-                    runtime.files = Some(files);
+                    return view::completion_scroll(target, offset);
                 }
             }
             Action::Find(target, query) => {
@@ -19716,6 +19958,7 @@ impl Cagents {
                     if runtime.selected_subagent.is_some() {
                         return Task::none();
                     }
+                    runtime.deferred_hold = false;
                     if runtime
                         .commands
                         .iter()
@@ -20105,6 +20348,7 @@ impl Cagents {
                     return Task::batch([
                         self.queued_step_finished(target, step, pending.first_prompt, result),
                         self.next_chat_command(target),
+                        self.resume_history_navigation(target),
                     ]);
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -20364,7 +20608,11 @@ impl Cagents {
                 }
                 // A conversation still working reports again when it stops,
                 // and its report settles the message then.
-                return Task::batch([self.next_chat_command(target), self.dispatch_queued(target)]);
+                return Task::batch([
+                    self.next_chat_command(target),
+                    self.dispatch_queued(target),
+                    self.resume_history_navigation(target),
+                ]);
             }
             Action::Toggle(target, row) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -20650,6 +20898,7 @@ impl Cagents {
                     runtime.find_navigation.cancel_all();
                     runtime.child_picker = None;
                     if selected != runtime.selected_subagent {
+                        runtime.deferred_hold = false;
                         runtime.restore_find_disclosures();
                         runtime.find_matches.clear();
                         runtime.find_index = 0;
@@ -20702,6 +20951,15 @@ impl Cagents {
                 {
                     let clock = runtime.source_clock;
                     runtime.install_snapshot(raw, clock);
+                }
+            }
+            Action::LogicalProsePrefix(target, source, checkpoint) => {
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && runtime.logical_prose.complete_prefix(source, checkpoint)
+                    && runtime.visible.load(Ordering::Relaxed)
+                    && let Some(raw) = runtime.logical_prose.raw()
+                {
+                    runtime.install_snapshot(raw, runtime.source_clock);
                 }
             }
             Action::Copy(target, row, part) => {
@@ -20989,6 +21247,7 @@ impl Cagents {
                 };
                 runtime.find_navigation.cancel();
                 if runtime.selected_subagent.is_none() {
+                    runtime.deferred_hold = false;
                     runtime.scroll_memory.cancel_landing();
                     runtime.sought = None;
                     runtime.deferred_page = None;
@@ -21016,13 +21275,7 @@ impl Cagents {
                             .scroll_memory
                             .request_edge(None, scroll::Edge::Latest);
                     }
-                    if runtime.snapshot.has_later
-                        || runtime.window_held
-                        || runtime.snapshot.history_loading
-                        || runtime
-                            .page_request
-                            .is_some_and(|(page, _)| page == view::Page::Earlier)
-                    {
+                    if runtime.needs_latest_history() {
                         return self.chat_send(target, Command::Refresh, false);
                     }
                     runtime.unseen_activity = false;
@@ -21380,18 +21633,18 @@ impl Cagents {
                 }
                 return Task::none();
             }
-            Action::Complete(target, insertion, otherwise) => {
+            Action::Complete(target, choice, otherwise) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                if !runtime.complete(&insertion, otherwise.is_some()) {
-                    // Enter pressed while the list still showed a row the
-                    // word has since moved past sends or breaks the line, as
-                    // it would have without the list, rather than doing
-                    // nothing at all.
-                    return otherwise.map_or_else(Task::none, |otherwise| {
-                        self.handle_chat_ui_inner(*otherwise)
-                    });
+                match runtime.complete(&choice, otherwise.is_some()) {
+                    completion::ChoiceResult::Stale => return Task::none(),
+                    completion::ChoiceResult::AlreadySpelled => {
+                        return otherwise.map_or_else(Task::none, |otherwise| {
+                            self.handle_chat_ui_inner(*otherwise)
+                        });
+                    }
+                    completion::ChoiceResult::Applied => {}
                 }
                 // A row chosen with the pointer took the keyboard from the
                 // draft, and the reader is mid-sentence.
@@ -21516,6 +21769,7 @@ impl Cagents {
                 if preserve
                     && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card)
                 {
+                    runtime.deferred_hold = false;
                     runtime.show(false);
                     runtime.parked_queue = snapshot
                         .queued_messages
@@ -21646,8 +21900,11 @@ impl Cagents {
                     return Task::none();
                 }
                 runtime.scroll = scroll;
-                if scroll.at_bottom() && !runtime.snapshot.has_later {
-                    runtime.unseen_activity = false;
+                if scroll.at_bottom() {
+                    runtime.deferred_hold = false;
+                    if !runtime.snapshot.has_later {
+                        runtime.unseen_activity = false;
+                    }
                 }
                 let sought = runtime.history_index(scroll);
                 if sought.is_none() {
@@ -21685,17 +21942,25 @@ impl Cagents {
                 }
                 let mut hold = Task::none();
                 if !runtime.window_held
+                    && runtime.visible.load(Ordering::Relaxed)
                     && direction.is_some()
                     && !scroll.at_bottom()
                     && !runtime.snapshot.has_later
-                    && runtime.commands.is_idle()
-                    && runtime.queued.is_none()
                     && !runtime.disconnected
-                    && let Some(index) = (runtime.snapshot.history.before
-                        + runtime.window_items().count() as u64)
-                        .checked_sub(1)
                 {
-                    hold = self.chat_send(target, Command::Seek { index }, false);
+                    // The live window already has what Latest would fetch.
+                    // This gesture supersedes its deferred snap to the end.
+                    if runtime.deferred_page == Some(HistoryNavigation::Latest)
+                        && !runtime.needs_latest_history()
+                    {
+                        runtime.deferred_page = None;
+                    }
+                    runtime.deferred_hold = !runtime.commands.is_idle() || runtime.queued.is_some();
+                    if !runtime.deferred_hold
+                        && let Some(index) = runtime.live_window_end()
+                    {
+                        hold = self.chat_send(target, Command::Seek { index }, false);
+                    }
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return hold;

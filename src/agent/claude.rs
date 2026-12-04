@@ -158,6 +158,11 @@ impl TranscriptLookup {
     fn hashed(&self) -> bool {
         self.project.len() > PROJECT_KEY_LIMIT
     }
+
+    fn hashed_prefix(&self) -> String {
+        format!("{}-", &self.project[..PROJECT_KEY_LIMIT])
+    }
+
     fn projects(
         &self,
         root: &Path,
@@ -165,7 +170,7 @@ impl TranscriptLookup {
         if !self.hashed() {
             return Ok(Box::new(std::iter::once(Ok(root.join(&self.project)))));
         }
-        let prefix = format!("{}-", &self.project[..PROJECT_KEY_LIMIT]);
+        let prefix = self.hashed_prefix();
         Ok(Box::new(std::fs::read_dir(root)?.filter_map(
             move |entry| match entry {
                 Ok(entry) if entry.file_name().to_string_lossy().starts_with(&prefix) => {
@@ -176,6 +181,78 @@ impl TranscriptLookup {
             },
         )))
     }
+}
+
+/// Evidence available without following links into provider data.
+#[cfg(feature = "host")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscriptPresence {
+    Present,
+    Missing,
+    Unknown,
+}
+
+#[cfg(feature = "host")]
+impl TranscriptLookup {
+    fn presence(&self, root: &crate::fs_safety::Root, projects: &Path) -> TranscriptPresence {
+        use crate::fs_safety;
+        use TranscriptPresence::{Missing, Present, Unknown};
+
+        let projects = match fs_safety::open_directory_beneath(root, projects) {
+            Ok(projects) => projects,
+            Err(error) if error.is_not_found() => return Missing,
+            Err(_) => return Unknown,
+        };
+        let inspect = |project: &std::ffi::OsStr| {
+            let path = Path::new(project).join(&self.filename);
+            match fs_safety::metadata_beneath(&projects, &path) {
+                Ok(metadata) if metadata.is_file() => Present,
+                Err(error) if error.is_not_found() => Missing,
+                _ => Unknown,
+            }
+        };
+        if !self.hashed() {
+            return inspect(self.project.as_ref());
+        }
+
+        // A present transcript wins over ambiguous siblings. Bound discovery
+        // because a large provider directory may contain many hashed projects.
+        let prefix = self.hashed_prefix();
+        let mut scanned = 0;
+        let mut presence = Missing;
+        let entries = fs_safety::any_entry_within(&projects, |project| {
+            scanned += 1;
+            if scanned > 4096 {
+                presence = Unknown;
+                return true;
+            }
+            if project.as_encoded_bytes().starts_with(prefix.as_bytes()) {
+                match inspect(project) {
+                    Present => {
+                        presence = Present;
+                        return true;
+                    }
+                    Unknown => presence = Unknown,
+                    Missing => {}
+                }
+            }
+            false
+        });
+        if entries.is_ok() { presence } else { Unknown }
+    }
+}
+
+/// Look for a session under the exact pinned account directory. An unavailable
+/// account directory or an unsafe path is not evidence that a session was deleted.
+#[cfg(feature = "host")]
+pub fn transcript_presence(
+    config: &crate::fs_safety::Root,
+    cwd: &Path,
+    id: &str,
+) -> TranscriptPresence {
+    TranscriptLookup::new(cwd, id).map_or(TranscriptPresence::Unknown, |lookup| {
+        lookup.presence(config, Path::new("projects"))
+    })
 }
 
 /// Whether Claude Code has a transcript for `id` in `cwd`, even one that
@@ -195,28 +272,25 @@ pub fn transcript_exists(config: &Path, cwd: &Path, id: &str) -> bool {
         })
 }
 
-/// Confirm absence only at a single exact, unsymlinked path below a
-/// canonical configuration root. A missing parent is also absence. An
-/// opaque path, directory error or dangling leaf is not an empty history.
+/// Find the expected path of a new transcript at a single exact, unsymlinked
+/// location. A fresh launch may not have written its account directory yet.
 #[cfg(feature = "host")]
 pub(super) fn absent_transcript_path(config: &Path, cwd: &Path, id: &str) -> Option<PathBuf> {
+    use crate::fs_safety;
+
     let lookup = TranscriptLookup::new(cwd, id).ok()?;
     if lookup.hashed() {
         return None;
     }
-    let projects = config.join("projects");
-    let project = projects.join(lookup.project);
-    let expected = project.join(lookup.filename);
-    for directory in [&projects, &project] {
-        match std::fs::symlink_metadata(directory) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(expected),
-            _ => return None,
-        }
-    }
-    std::fs::symlink_metadata(&expected)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        .then_some(expected)
+    let system = fs_safety::Root::open(Path::new("/")).ok()?;
+    let relative = crate::secure_file::sealed_system_path(config);
+    let projects = relative.strip_prefix("/").ok()?.join("projects");
+    (lookup.presence(&system, &projects) == TranscriptPresence::Missing).then(|| {
+        config
+            .join("projects")
+            .join(lookup.project)
+            .join(lookup.filename)
+    })
 }
 
 /// The transcript of conversation `id` that Claude Code keeps under `config`

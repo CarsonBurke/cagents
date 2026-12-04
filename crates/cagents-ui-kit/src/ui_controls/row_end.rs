@@ -36,10 +36,6 @@ const ACTIONS: usize = 2;
 /// room, so the two ends read alike.
 const LEAD: f32 = crate::interaction::OVERFLOW_FADE;
 
-/// How far a focused action's ring is drawn outside its bounds: its border
-/// and then the outline past it.
-const RING_REACH: f32 = crate::design::BORDER_WIDTH * 2.0;
-
 /// What a row is drawn on, for actions laid over its end to paint the same
 /// colour the row shows there.
 #[derive(Clone, Copy)]
@@ -180,7 +176,7 @@ impl<Message> RowEndWidget<'_, Message> {
     /// around it as far as a focused action's ring reaches past its bounds,
     /// within what is visible.
     fn layer(&self, layout: Layout<'_>, viewport: &Rectangle) -> Option<Rectangle> {
-        self.cover(layout).expand(RING_REACH).intersection(viewport)
+        super::ring_clip(self.cover(layout), viewport)
     }
 
     /// The cursor the title and the marks see: none over what the shown

@@ -29,19 +29,14 @@ fn respond(stream: &mut UnixStream, request_id: u64, message: ServerMessage) {
     .unwrap();
 }
 
-/// Answer the handshake, serve the expected requests and require EOF.
-fn serve(
-    mut server: UnixStream,
-    mut reply: impl FnMut(ClientRequest) -> ServerMessage,
-    requests: usize,
-) {
+fn accept_handshake(server: &mut UnixStream) {
     server
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let connect: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+    let connect: ClientEnvelope = read_frame(server).unwrap().unwrap();
     assert!(matches!(connect.request, ClientRequest::Connect { .. }));
     respond(
-        &mut server,
+        server,
         connect.request_id,
         ServerMessage::Response {
             response: ServerResponse::Connected {
@@ -50,6 +45,15 @@ fn serve(
             },
         },
     );
+}
+
+/// Answer the handshake, serve the expected requests and require EOF.
+fn serve(
+    mut server: UnixStream,
+    mut reply: impl FnMut(ClientRequest) -> ServerMessage,
+    requests: usize,
+) {
+    accept_handshake(&mut server);
     for _ in 0..requests {
         let request: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
         let message = reply(request.request);
@@ -162,6 +166,62 @@ fn a_proved_connection_proves_itself_again_before_any_request_once_due() {
 }
 
 #[test]
+fn terminal_events_can_interleave_with_both_replies_to_a_bounded_renewal() {
+    let terminal_id = TerminalId::new();
+    let (stream, server) = UnixStream::pair().unwrap();
+    let mut events = server.try_clone().unwrap();
+    let served = thread::spawn(move || {
+        let mut sequence = 0;
+        let mut reply = challenge_then_capability("peer-renewed");
+        serve(
+            server,
+            |request| {
+                sequence += 1;
+                write_frame(
+                    &mut events,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: None,
+                        proof: proof(),
+                        message: ServerMessage::Event {
+                            terminal_id,
+                            sequence,
+                            event: crate::terminal::ipc::WireTerminalEvent::Bell,
+                        },
+                    },
+                )
+                .unwrap();
+                reply(request)
+            },
+            2,
+        );
+    });
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    client.terminal_streams.insert(terminal_id);
+    proved(&mut client, CAPABILITY_RENEWAL);
+    let request = ClientRequest::Snapshot {
+        terminal_id,
+        after_generation: 0,
+    };
+    assert_eq!(
+        client
+            .for_device_with(
+                request.clone(),
+                vouches,
+                Some(Instant::now() + Duration::from_secs(2)),
+            )
+            .unwrap(),
+        request
+    );
+    assert_eq!(
+        client.device_peer.as_ref().unwrap().capability,
+        Authority::session("peer-renewed".into())
+    );
+    drop(client);
+    served.join().unwrap();
+}
+
+#[test]
 fn a_refused_renewal_ends_the_connections_use_of_the_device() {
     let (mut client, served) = device(challenge_then_capability("unused"), 1);
     proved(&mut client, CAPABILITY_RENEWAL);
@@ -212,8 +272,25 @@ const LOCAL_TOKEN: &str = "synthetic-local-session";
 
 #[test]
 fn translates_session_authority_over_framed_connections() {
+    in_private_device_fixture(exercise_framed_translation);
+}
+
+#[test]
+fn a_progressing_device_snapshot_uses_the_current_attach_replay() {
+    in_private_device_fixture(exercise_progressing_snapshot);
+}
+
+fn in_private_device_fixture(exercise: fn()) {
     if std::env::var_os(PRIVATE_CHILD).is_some() {
-        exercise_framed_translation();
+        let config = crate::device::configuration_path().unwrap();
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            config,
+            br#"{"devices":[{"name":"devx","host":"peer-fixture.invalid"}]}"#,
+        )
+        .unwrap();
+        crate::device::select(Some("devx")).unwrap();
+        exercise();
         return;
     }
 
@@ -243,15 +320,6 @@ fn translates_session_authority_over_framed_connections() {
 
 fn exercise_framed_translation() {
     use std::{fs, os::unix::fs::DirBuilderExt};
-
-    let config = crate::device::configuration_path().unwrap();
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(
-        config,
-        br#"{"devices":[{"name":"devx","host":"peer-fixture.invalid"}]}"#,
-    )
-    .unwrap();
-    crate::device::select(Some("devx")).unwrap();
 
     let socket = local_daemon_socket_path().unwrap();
     fs::DirBuilder::new()
@@ -362,6 +430,156 @@ fn exercise_framed_translation() {
     drop(client);
     served.join().unwrap();
     signer.join().unwrap();
+}
+
+fn exercise_progressing_snapshot() {
+    use crate::{
+        model::LaunchRecipe,
+        terminal::{CellSnapshot, CellText, RowSnapshot},
+    };
+    use std::{io::Write as _, sync::Arc};
+
+    const TEXT: &str = "snapshot from the device replay";
+    let terminal_id = TerminalId::new();
+    let (stream, mut server) = UnixStream::pair().unwrap();
+    let served = thread::spawn(move || {
+        accept_handshake(&mut server);
+        let expect = |server: &mut UnixStream, expected| {
+            let envelope: ClientEnvelope = read_frame(server).unwrap().unwrap();
+            assert_eq!(envelope.request, expected);
+            envelope.request_id
+        };
+        let reply = |server: &mut UnixStream, id, response| {
+            respond(server, id, ServerMessage::Response { response });
+        };
+        let event = |message| ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            proof: proof(),
+            request_id: None,
+            message,
+        };
+        let attach = expect(
+            &mut server,
+            ClientRequest::Attach {
+                terminal_id,
+                after_generation: SUPPRESS_GRID_REPLAY,
+                after_event_sequence: u64::MAX,
+            },
+        );
+        let mut terminal = TerminalDescriptor::relaunchable(
+            terminal_id,
+            LaunchRecipe {
+                program: "/bin/sh".into(),
+                arguments: Vec::new(),
+                working_directory: "/".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            None,
+        );
+        terminal.generation = 9;
+        reply(
+            &mut server,
+            attach,
+            ServerResponse::Attached {
+                terminal: terminal.clone(),
+            },
+        );
+        let synchronized = || {
+            event(ServerMessage::Synchronized {
+                terminal_id,
+                generation: 9,
+                event_sequence: 0,
+            })
+        };
+        write_frame(&mut server, &synchronized()).unwrap();
+        let visible = expect(
+            &mut server,
+            ClientRequest::SetVisibility {
+                terminal_id,
+                visibility: TerminalVisibility::Visible,
+            },
+        );
+        write_frame(
+            &mut server,
+            &event(ServerMessage::Redraw {
+                terminal_id,
+                generation: 9,
+            }),
+        )
+        .unwrap();
+        reply(&mut server, visible, ServerResponse::Accepted);
+        let capture = expect(
+            &mut server,
+            ClientRequest::Attach {
+                terminal_id,
+                after_generation: 0,
+                after_event_sequence: u64::MAX,
+            },
+        );
+        reply(&mut server, capture, ServerResponse::Attached { terminal });
+
+        let columns = 120;
+        let rows = 60;
+        let mut cells: Vec<_> = TEXT
+            .chars()
+            .map(|ch| CellSnapshot {
+                text: CellText::new(ch.encode_utf8(&mut [0; 4])),
+                ..CellSnapshot::default()
+            })
+            .collect();
+        cells.resize_with(usize::from(columns), CellSnapshot::default);
+        let row = Arc::new(RowSnapshot {
+            cells,
+            ..RowSnapshot::default()
+        });
+        let render = crate::terminal::RenderSnapshot {
+            generation: 11,
+            columns,
+            rows,
+            lines: vec![row; usize::from(rows)].into(),
+            ..crate::terminal::RenderSnapshot::empty()
+        };
+        let mut frame = Vec::new();
+        write_frame(
+            &mut frame,
+            &event(ServerMessage::Snapshot {
+                terminal_id,
+                snapshot: TerminalSnapshot::full(&render),
+            }),
+        )
+        .unwrap();
+        for (index, chunk) in frame.chunks(frame.len().div_ceil(4)).enumerate() {
+            if index > 0 {
+                // The full frame takes longer than the local test budget,
+                // even though bytes keep arriving on the device stream.
+                thread::sleep(Duration::from_millis(450));
+            }
+            server.write_all(chunk).unwrap();
+        }
+        write_frame(&mut server, &synchronized()).unwrap();
+
+        let ack = expect(
+            &mut server,
+            ClientRequest::AcknowledgeRedraw {
+                terminal_id,
+                generation: 11,
+            },
+        );
+        reply(&mut server, ack, ServerResponse::Accepted);
+        let detach = expect(&mut server, ClientRequest::Detach { terminal_id });
+        reply(&mut server, detach, ServerResponse::Detached);
+        assert!(read_frame::<ClientEnvelope>(&mut server).unwrap().is_none());
+    });
+    let _budget = ordinary_budget::quick();
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let snapshot = client.snapshot(terminal_id).unwrap();
+    assert_eq!(snapshot.terminal_id, terminal_id);
+    assert_eq!(snapshot.generation, 11);
+    assert_eq!(snapshot.lines.first().map(String::as_str), Some(TEXT));
+    assert_eq!(snapshot.lines.len(), 60);
+    drop(client);
+    served.join().unwrap();
 }
 
 fn framed_device<const N: usize>(

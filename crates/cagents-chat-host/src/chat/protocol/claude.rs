@@ -8,6 +8,7 @@ use crate::agent::Provider;
 use crate::agent::claude::attribution::{launch_attribution_argument, managed_attribution};
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
+use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary, TurnStart};
 use crate::chat::{
     AgentAddress, Answer, Attachment, AttachmentRules, Capabilities, Choice, Command,
     CommandAction, DeliveryKind, Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode,
@@ -25,7 +26,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use stop_markers::Receipt as StopReceipt;
-use streamed_input::StreamedInput;
+use streaming::{ActiveMessages, StreamEventIds};
 use tool_bodies::{Bodies, Body, Kind as ToolKind, Tool};
 
 /// The first Claude Code release whose async input contract (`next` and
@@ -57,6 +58,7 @@ const MAX_IMAGE: u64 = ATTACHMENTS.max_image_bytes;
 const MAX_DOCUMENT: u64 = ATTACHMENTS.max_file_bytes.unwrap();
 const MAX_PAYLOAD: usize = 30 * 1024 * 1024;
 const HISTORY_PAGE: u64 = 4 * 1024 * 1024;
+const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How much of each recorded background task's summary a restored history
@@ -232,6 +234,17 @@ fn create_inner(
         .map(|id| History::locate(launch, id).map(|place| (place, id)))
         .transpose()?;
     let saved_root = saved::root();
+    let session_id = prepared
+        .map(|identity| identity.session_id)
+        .or_else(|| launch.session_id.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let saved_source = saved_root.as_ref().and_then(|_| {
+        let (config, cwd) = match &transcript {
+            Some(((config, cwd), _)) => (config.clone(), cwd.clone()),
+            None => History::locate(launch, &session_id).ok()?,
+        };
+        Some(saved::Source::claude(config, cwd))
+    });
     let (history, history_error) = match transcript
         .map(|((config, cwd), id)| History::open(&config, &cwd, id, saved_root.as_deref()))
         .transpose()
@@ -248,10 +261,6 @@ fn create_inner(
     if history_only {
         spec.transport = super::TransportSpec::History;
     }
-    let session_id = prepared
-        .map(|identity| identity.session_id)
-        .or_else(|| launch.session_id.clone())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if launch.session_id.is_none() {
         spec.arguments.push(format!("--session-id={session_id}"));
     }
@@ -272,6 +281,7 @@ fn create_inner(
             history,
             history_error,
             saved_root,
+            saved_source,
             titles: super::claude_titles::ClaudeTitles::new(launch),
             selected: launch_model(&launch.recipe.arguments),
             plans: config_dir(launch, &launch.recipe.working_directory)
@@ -716,6 +726,33 @@ enum ReportTask {
     Workflow,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskNotificationSource {
+    System,
+    Replay,
+}
+
+struct DeliveredTaskEnding {
+    task: String,
+    status: ToolStatus,
+    run: String,
+    tool: String,
+    source: TaskNotificationSource,
+    current: bool,
+}
+
+impl DeliveredTaskEnding {
+    fn same_run(&self, run: &str, tool: &str) -> bool {
+        if !self.run.is_empty() && !run.is_empty() {
+            self.run == run
+        } else if !self.tool.is_empty() && !tool.is_empty() {
+            self.tool == tool
+        } else {
+            self.current
+        }
+    }
+}
+
 /// How a background task ended, as its notification reported it.
 #[derive(Clone, Debug, PartialEq)]
 struct TaskOutcome {
@@ -777,154 +814,13 @@ impl TaskOutcome {
     }
 }
 
-/// A content block of a message still streaming: the item it is, and for a
-/// tool call, what its input says so far.
-struct Block {
-    item: Item,
-    input: StreamedInput,
-}
-
-/// One API message per parent scope. A future block owns its index without
-/// a renderable body. Known blocks stay available after their block_stop
-/// for the assistant carriers that upsert them.
-struct ActiveMessage {
-    id: String,
-    blocks: HashMap<u64, Option<Block>>,
-    /// Whether this message has reported exhausting the shared block budget.
-    truncated: bool,
-}
-
-impl ActiveMessage {
-    fn new(id: &str) -> Self {
-        Self {
-            id: id.into(),
-            blocks: HashMap::new(),
-            truncated: false,
-        }
-    }
-
-    fn shrink_sparse_blocks(&mut self) {
-        // Open streams share the block limit. A stream that has released most
-        // indices should also release its table before other streams grow.
-        self.blocks.shrink_to((self.blocks.len() * 2).max(16));
-    }
-}
-
-enum BlockStart<'a> {
-    Stored(Option<&'a Block>),
-    Truncated { warn: bool },
-}
-
-#[derive(Default)]
-struct ActiveMessages {
-    by_parent: HashMap<String, ActiveMessage>,
-    block_count: usize,
-}
-
-impl ActiveMessages {
-    fn start<'a>(&mut self, parent: &str, id: Result<&'a str, String>) -> Result<&'a str, String> {
-        if self.by_parent.len() >= MAX_PENDING && !self.by_parent.contains_key(parent) {
-            return Err("Too many simultaneous Claude streams".into());
-        }
-        let id = id?;
-        if let Some(message) = self.by_parent.get_mut(parent) {
-            // A duplicate start leaves its existing indices intact.
-            if message.id != id {
-                self.block_count -= message.blocks.len();
-                *message = ActiveMessage::new(id);
-            }
-        } else {
-            self.by_parent.insert(parent.into(), ActiveMessage::new(id));
-        }
-        Ok(id)
-    }
-
-    fn start_block(
-        &mut self,
-        parent: &str,
-        index: Option<u64>,
-        build: impl FnOnce(&str, u64) -> Option<Block>,
-    ) -> Result<BlockStart<'_>, &'static str> {
-        use std::collections::hash_map::Entry;
-
-        let message = self
-            .by_parent
-            .get_mut(parent)
-            .ok_or("Claude block arrived before message_start")?;
-        let index = index.ok_or("Claude block has no index")?;
-        let slot = match message.blocks.entry(index) {
-            // A replacement already owns one unit of the budget.
-            Entry::Occupied(mut entry) => {
-                entry.insert(build(&message.id, index));
-                entry.into_mut()
-            }
-            Entry::Vacant(entry) if self.block_count < MAX_TOOLS => {
-                self.block_count += 1;
-                entry.insert(build(&message.id, index))
-            }
-            Entry::Vacant(_) => {
-                let warn = !std::mem::replace(&mut message.truncated, true);
-                return Ok(BlockStart::Truncated { warn });
-            }
-        };
-        Ok(BlockStart::Stored(slot.as_ref()))
-    }
-
-    fn stop_block(
-        &mut self,
-        parent: &str,
-        index: Option<u64>,
-    ) -> Result<Option<&Block>, &'static str> {
-        let message = self
-            .by_parent
-            .get_mut(parent)
-            .ok_or("Claude block stop arrived before message_start")?;
-        let index = index.ok_or("Claude block stop has no index")?;
-        if message.blocks.get(&index).is_some_and(Option::is_none) {
-            message.blocks.remove(&index);
-            self.block_count -= 1;
-            message.shrink_sparse_blocks();
-            return Ok(None);
-        }
-        Ok(message.blocks.get(&index).and_then(Option::as_ref))
-    }
-
-    fn stop(&mut self, parent: &str) {
-        if let Some(message) = self.by_parent.remove(parent) {
-            self.block_count -= message.blocks.len();
-        }
-    }
-
-    fn remove_items(&mut self, parent: &str, ids: &[String]) {
-        if !ids.is_empty()
-            && let Some(message) = self.by_parent.get_mut(parent)
-        {
-            let before = message.blocks.len();
-            message.blocks.retain(|_, block| {
-                block
-                    .as_ref()
-                    .is_none_or(|block| !ids.contains(&block.item.id))
-            });
-            let removed = before - message.blocks.len();
-            if removed != 0 {
-                self.block_count -= removed;
-                message.shrink_sparse_blocks();
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.by_parent.clear();
-        self.block_count = 0;
-    }
-}
-
 struct ManualCompaction {
     prompt: String,
     boundary: bool,
 }
 
 struct DeferredAttention {
+    deadline: Instant,
     key: Option<String>,
     outcome: crate::notifications::Kind,
     execution: Option<crate::model::RunId>,
@@ -1181,7 +1077,7 @@ struct Claude {
     resumed: bool,
     cwd: PathBuf,
     ready: bool,
-    busy: bool,
+    activity: ParentActivity,
     /// Only advertised for a CLI whose async input contract we have verified.
     async_input: bool,
     /// The CLI answers `side_question`; see [`SIDE_QUESTIONS_SINCE`].
@@ -1210,9 +1106,11 @@ struct Claude {
     /// no further one, which the courier delivers after it instead.
     courier_refused_turn: Option<u64>,
     interruption: Option<bool>,
-    /// Recent Stops sent while a peer message was waiting for its next turn,
-    /// including controls already retired by the other attempt's answer.
-    courier_gap_stops: VecDeque<CourierGapStop>,
+    /// Unanswered Stops, including recent controls already retired by a
+    /// result or the other attempt's answer.
+    stop_requests: VecDeque<StopRequest>,
+    /// A Stop in the gap shares its generation with the turn about to start.
+    courier_gap_stop_generation: Option<u64>,
     /// What Claude Code last reported of the turn. The status shows it
     /// unless the turn is being stopped or compacting the conversation, and
     /// goes back to it should Claude Code refuse the Stop or the compaction
@@ -1238,13 +1136,14 @@ struct Claude {
     refused_calls: Vec<ScopedId>,
     attention_generation: u64,
     suggestion_turn: Option<(u64, String)>,
-    /// Which result-delimited turn has already published its start. Busy may
+    /// The published start of the current result-delimited turn. Busy may
     /// stay true between turns while background permission decisions remain.
-    started_generation: Option<u64>,
-    confirmed_start_generation: Option<u64>,
+    turn_start: TurnStart,
     root_message_starts: VecDeque<[u8; 32]>,
+    root_results: VecDeque<[u8; 32]>,
     deferred_attention: HashMap<u64, DeferredAttention>,
     saved_root: Option<PathBuf>,
+    saved_source: Option<saved::Source>,
     turn_carriers: stop_markers::Carriers,
     execution: Option<crate::model::RunId>,
     pending: HashMap<String, Value>,
@@ -1252,7 +1151,7 @@ struct Claude {
     controls: HashMap<String, Value>,
     unknown_frames: HashSet<String>,
     streams: ActiveMessages,
-    stream_events: VecDeque<String>,
+    stream_events: StreamEventIds,
     carrier_offsets: HashMap<String, usize>,
     message_offsets: HashMap<ScopedId, usize>,
     message_order: VecDeque<ScopedId>,
@@ -1341,6 +1240,9 @@ struct Claude {
     /// Exact successful child failure/result and task-notification receipts,
     /// not bodies or running work. Changed payloads remain observable.
     failure_receipts: VecDeque<[u8; 32]>,
+    /// Recent live deliveries in arrival order, with separate limits for
+    /// pending pauses and final reports.
+    delivered_task_endings: VecDeque<DeliveredTaskEnding>,
     /// Agents whose report was handed back as a peer message, newest last,
     /// so the notification that follows it does not show it again.
     handed_back: VecDeque<String>,
@@ -1457,10 +1359,6 @@ struct Claude {
     /// is the summary standing in for the turns before it.
     compaction_summary_due: bool,
     tracked_compaction: Option<ManualCompaction>,
-    /// Claude Code reported that it is compacting the conversation, by
-    /// itself or for `/compact`, and has not yet said that it is done. The
-    /// status says so meanwhile, whatever else the turn reports.
-    compacting: bool,
     /// The compaction Claude Code last reported failed, which the status
     /// says until the turn reports something else.
     compaction_failed: bool,
@@ -1793,20 +1691,15 @@ impl Claude {
         let outcome = crate::notifications::Kind::Succeeded;
         let execution = self.execution.take();
         if let Some(run) = execution {
-            step.events.push(Event::Execution {
-                run,
-                event: crate::agent_execution::ProviderEvent::Settled,
-            });
+            RunActivity::Settled.publish(run, &mut step.events);
         }
-        step.events.push(Event::TurnFinished {
+        TurnBoundary::Finished {
             key: Some(key),
             outcome,
-        });
+        }
+        .publish(&mut step.events);
         if let Some(run) = execution {
-            step.events.push(Event::Execution {
-                run,
-                event: crate::agent_execution::ProviderEvent::Finished { outcome },
-            });
+            RunActivity::Finished { outcome }.publish(run, &mut step.events);
         }
         // A courier message held meanwhile starts the next turn instead.
         self.awaiting_courier = self.courier_held();
@@ -1823,6 +1716,50 @@ impl Claude {
             step,
         );
     }
+    fn finish_rejected_prompt(&mut self, id: &str, state: &str, frame: &Value, step: &mut Step) {
+        use crate::notifications::Kind;
+
+        let outcome = if state == "cancelled" {
+            Kind::Cancelled
+        } else {
+            Kind::Failed
+        };
+        let run = self.execution.take();
+        if let Some(run) = run {
+            RunActivity::Scope.publish(run, &mut step.events);
+        }
+        if outcome == Kind::Failed {
+            let error = &frame["error"];
+            let message = error
+                .as_str()
+                .or_else(|| error["message"].as_str())
+                .filter(|message| !message.trim().is_empty())
+                .map_or_else(
+                    || format!("Claude {state} the message before it started"),
+                    str::to_owned,
+                );
+            step.events.push(Event::Error {
+                message,
+                fatal: false,
+            });
+        }
+        TurnBoundary::Settled.publish(&mut step.events);
+        if let Some(run) = run {
+            RunActivity::Settled.publish(run, &mut step.events);
+        }
+        publish_turn_outcome(Some(format!("claude:{id}")), outcome, run, step);
+        self.clear_between_turn_interrupts();
+        self.advance_attention_generation();
+        self.turn_carriers = Default::default();
+        self.activity.set_compacting(false);
+        self.awaiting_courier = self.courier_held();
+        self.status(
+            !self.pending.is_empty() || self.awaiting_courier,
+            format!("Claude command {state}"),
+            step,
+        );
+    }
+
     /// Whether a main-turn result is how the turn made way for the person's
     /// Send now rather than an ending of its own: Claude Code stopped it, or
     /// cut it short to start the messages as a new turn. A Stop the person
@@ -1852,7 +1789,7 @@ impl Claude {
             return;
         }
         let reset = admitted && state == "cleared";
-        if !reset && self.confirmed_start_generation == Some(self.attention_generation) {
+        if !reset && self.turn_start.is_confirmed() {
             // Steering the same turn again would only be dropped again, taken
             // in or not.
             self.courier_refused_turn = Some(self.attention_generation);
@@ -1880,7 +1817,7 @@ impl Claude {
             return;
         }
         self.awaiting_courier = false;
-        if self.pending.is_empty() && self.started_generation != Some(self.attention_generation) {
+        if self.pending.is_empty() && !self.turn_start.is_started() {
             let detail = if self.ended_interrupted {
                 chat::TURN_INTERRUPTED
             } else {
@@ -1889,16 +1826,21 @@ impl Claude {
             self.status(false, detail, step);
         }
     }
-    /// Whether a stop Claude Code records now waits on its answer to the
-    /// person's Stop to say if the stopped turn took a courier message in.
-    fn stop_awaits_courier_answer(&self) -> bool {
-        self.controls
-            .values()
-            .any(|request| interrupt_generation(request) == Some(self.attention_generation))
-            && self
-                .submissions
-                .values()
-                .any(|submission| submission.courier && submission.admitted && !submission.released)
+    /// The admitted peer whose Stop answer can place it before the marker
+    /// Claude Code is recording now.
+    fn peer_awaiting_stop_answer(&self) -> Option<&str> {
+        self.stop_requests.iter().find_map(|stop| {
+            if stop.generation != self.attention_generation
+                || !self.controls.contains_key(&stop.request_id)
+            {
+                return None;
+            }
+            let id = stop.held_message.as_deref()?;
+            self.submissions
+                .get(id)
+                .filter(|submission| submission.admitted && !submission.released)
+                .map(|_| id)
+        })
     }
     /// Shows a held stop's marker without waiting longer for the answer, as
     /// the turn goes idle or the wait runs out. It stays held, so a message
@@ -1934,33 +1876,24 @@ impl Claude {
     /// the turn or being folded into it), so it is not coming later: the
     /// courier counts it delivered rather than wait on a start that may not
     /// be reported, and never gives it again.
-    fn release_courier_steers(
-        &mut self,
-        still_queued: &Value,
-        only: Option<&str>,
-        step: &mut Step,
-    ) {
-        let Some(held) = still_queued.as_array() else {
-            return;
-        };
-        for (id, submission) in &mut self.submissions {
-            if only.is_none_or(|wanted| wanted == id.as_str())
-                && submission.courier
-                && submission.admitted
-                && !submission.released
-                && !held.iter().any(|uuid| uuid.as_str() == Some(id))
-            {
-                submission.released = true;
-                // The turn took it in, so the conversation shows it, and it
-                // no longer counts toward what Claude Code holds.
-                if let Some(items) = submission.deferred.take() {
-                    step.events.extend(items.into_iter().map(Event::Item));
-                }
-                submission.deferred_bytes = 0;
-                self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Unacknowledged(
-                    "Claude Code took the message into the turn that was stopped".into(),
-                )));
+    fn release_courier_steer(&mut self, id: &str, still_queued: &Value, step: &mut Step) {
+        if let Some(submission) = self.submissions.get_mut(id)
+            && submission.courier
+            && submission.admitted
+            && !submission.released
+            && let Some(held) = still_queued.as_array()
+            && !held.iter().any(|uuid| uuid.as_str() == Some(id))
+        {
+            submission.released = true;
+            // The turn took it in, so the conversation shows it, and it
+            // no longer counts toward what Claude Code holds.
+            if let Some(items) = submission.deferred.take() {
+                step.events.extend(items.into_iter().map(Event::Item));
             }
+            submission.deferred_bytes = 0;
+            self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Unacknowledged(
+                "Claude Code took the message into the turn that was stopped".into(),
+            )));
         }
     }
     fn accept_user_prompt(&mut self, id: &str, step: &mut Step) {
@@ -1984,12 +1917,8 @@ impl Claude {
 
     fn start_turn(&mut self, step: &mut Step) {
         self.ended_interrupted = false;
-        if self.started_generation != Some(self.attention_generation) {
-            if self
-                .courier_gap_stops
-                .iter()
-                .any(|stop| stop.generation == self.attention_generation)
-            {
+        if self.turn_start.begin() {
+            if self.courier_gap_stop_generation.take() == Some(self.attention_generation) {
                 // The previous turn had ended and Claude was holding a peer
                 // message. A Stop sent in that gap belongs to neither turn.
                 self.clear_between_turn_interrupts();
@@ -1999,18 +1928,41 @@ impl Claude {
             self.publish_held_stop_notice(step, false);
             self.suggestion_turn = None;
             step.events.push(Event::PromptSuggestionCleared);
-            self.started_generation = Some(self.attention_generation);
             self.stop_marked = false;
-            step.events.push(Event::TurnStarted);
+            TurnBoundary::Started.publish(&mut step.events);
         }
     }
     fn confirm_turn_start(&mut self, step: &mut Step) {
         self.start_turn(step);
-        if self.confirmed_start_generation != Some(self.attention_generation) {
-            self.confirmed_start_generation = Some(self.attention_generation);
-            step.events.push(Event::TurnStartConfirmed);
+        if self.turn_start.confirm() {
+            self.activity.start_turn();
+            TurnBoundary::StartConfirmed.publish(&mut step.events);
         }
     }
+
+    fn advance_attention_generation(&mut self) {
+        self.attention_generation = self.attention_generation.wrapping_add(1);
+        self.turn_start.reset();
+    }
+
+    /// Recognize a repeated terminal carrier before it can settle a newer turn.
+    fn new_root_result(&mut self, uuid: Option<&str>) -> bool {
+        use sha2::{Digest, Sha256};
+
+        let Some(uuid) = uuid.filter(|id| !id.is_empty()) else {
+            return true;
+        };
+        let id: [u8; 32] = Sha256::digest(uuid.as_bytes()).into();
+        if self.root_results.contains(&id) {
+            return false;
+        }
+        self.root_results.push_back(id);
+        if self.root_results.len() > 2048 {
+            self.root_results.pop_front();
+        }
+        true
+    }
+
     fn confirm_root_message(&mut self, frame: &Value, id: &str, step: &mut Step) {
         use sha2::{Digest, Sha256};
 
@@ -2028,11 +1980,11 @@ impl Claude {
         self.confirm_turn_start(step);
     }
     fn status(&mut self, busy: bool, detail: impl Into<String>, step: &mut Step) {
-        self.busy = busy;
+        self.activity.set_reserved(busy);
         if !busy {
             // Claude Code compacts only within a turn, so one that has
             // ended has stopped compacting, whatever it last said.
-            self.compacting = false;
+            self.activity.set_compacting(false);
             step.events.push(Event::Waiting(false));
             // A Stop pressed while no turn ran stops nothing that is left,
             // and must not stop the next turn.
@@ -2044,11 +1996,9 @@ impl Claude {
     /// Whether the turn is being stopped: Claude Code accepted a Stop, or
     /// the person pressed one while the turn ran, and the turn has not ended.
     fn stopping(&self) -> bool {
-        self.busy
+        self.activity.is_busy()
             && match self.interruption {
-                Some(accepted) => {
-                    accepted || self.started_generation == Some(self.attention_generation)
-                }
+                Some(accepted) => accepted || self.turn_start.is_started(),
                 None => false,
             }
     }
@@ -2065,7 +2015,7 @@ impl Claude {
     fn turn_status(&self) -> Event {
         let detail = if self.stopping() {
             chat::TURN_STOPPING
-        } else if self.compacting {
+        } else if self.activity.is_compacting() {
             COMPACTING
         } else if self.compaction_failed {
             COMPACTION_FAILED
@@ -2075,10 +2025,7 @@ impl Claude {
         } else {
             &self.reported
         };
-        Event::Status {
-            busy: self.busy,
-            detail: detail.into(),
-        }
+        self.activity.status(detail)
     }
     /// Claude Code's `system/status`: what the running turn is doing, or,
     /// as `null`, that what it last named is over. A frame that only
@@ -2093,7 +2040,7 @@ impl Claude {
         }
         match frame["status"].as_str() {
             Some("compacting") => {
-                if self.compacting {
+                if self.activity.is_compacting() {
                     // Claude Code repeats it while the compaction runs.
                     return;
                 }
@@ -2104,13 +2051,14 @@ impl Claude {
                 // request, which waits for the compaction: until then the
                 // conversation would read as idle or as the turn before it,
                 // and a Stop as stopping nothing.
-                if self.started_generation != Some(self.attention_generation) || !self.busy {
+                let was_busy = self.activity.is_busy();
+                if !self.turn_start.is_started() || !was_busy {
                     self.confirm_turn_start(step);
                 }
-                if !self.busy {
+                if !was_busy {
                     self.status(true, WORKING, step);
                 }
-                self.compacting = true;
+                self.activity.set_compacting(true);
                 step.events.push(self.turn_status());
             }
             // Claude Code 2.1.325 names `requesting` too, which starts each
@@ -2118,7 +2066,7 @@ impl Claude {
             // not words, so the turn reads as at work, which any such status
             // is. Between turns there is nothing to report: the turn's own
             // start says it is at work.
-            Some(_) if self.busy => {
+            Some(_) if self.activity.is_busy() => {
                 let event = self.progress(WORKING);
                 step.events.push(event);
             }
@@ -2144,9 +2092,10 @@ impl Claude {
     /// what the turn was doing, or says that it failed until the turn goes
     /// on to something else.
     fn end_compaction(&mut self, failed: bool, step: &mut Step) {
-        if !std::mem::take(&mut self.compacting) {
+        if !self.activity.is_compacting() {
             return;
         }
+        self.activity.set_compacting(false);
         self.compaction_failed = failed;
         step.events.push(self.turn_status());
     }
@@ -2157,7 +2106,7 @@ impl Claude {
         // so the adapter may already be idle when it is answered. Once no
         // request or active turn remains, forget between-turn interruption:
         // this idle generation also identifies the next prompt.
-        if self.pending.is_empty() && self.started_generation != Some(self.attention_generation) {
+        if self.pending.is_empty() && !self.turn_start.is_started() {
             self.clear_between_turn_interrupts();
             // A courier message Claude Code holds for its next turn still
             // keeps the conversation at work.
@@ -2183,7 +2132,7 @@ impl Claude {
     }
     fn save_stop(&self, session: Option<&str>, stop: &StopReceipt) {
         if let (Some(root), Some(session)) = (&self.saved_root, session)
-            && let Err(error) = stop_markers::save(root, session, stop)
+            && let Err(error) = stop_markers::save(root, session, stop, self.saved_source.as_ref())
         {
             tracing::warn!(%error, "Cannot save Claude stop marker");
         }
@@ -2207,7 +2156,7 @@ impl Claude {
         step: &mut Step,
     ) {
         let latest = generation.wrapping_add(1) == self.attention_generation
-            && self.started_generation != Some(self.attention_generation)
+            && !self.turn_start.is_started()
             && self.session_id == ended.session;
         // Run outcomes retain their own identity even after a newer turn
         // owns the conversation and its notification preview.
@@ -2237,7 +2186,12 @@ impl Claude {
             }
             crate::notifications::Kind::Cancelled
         } else {
-            if latest && let Some(message) = ended.abort_diagnostic {
+            if let Some(message) = ended.abort_diagnostic
+                && (latest || ended.execution.is_some())
+            {
+                if let Some(run) = ended.execution {
+                    RunActivity::Scope.publish(run, &mut step.events);
+                }
                 step.events.push(Event::Error {
                     message,
                     fatal: false,
@@ -2465,7 +2419,7 @@ impl Claude {
         if !self.ready {
             return Err("Claude is still initializing".into());
         }
-        if self.busy && mode == PromptMode::Send {
+        if self.activity.is_busy() && mode == PromptMode::Send {
             return Err("Claude is busy; interrupt or wait before sending another prompt".into());
         }
         if mode != PromptMode::Send && !self.async_input {
@@ -2608,9 +2562,10 @@ impl Claude {
                 "Claude accepted a steer before compaction could be confirmed".into(),
             ));
         }
-        if !self.busy && mode == PromptMode::Send {
+        if !self.activity.is_busy() && mode == PromptMode::Send {
             self.start_turn(&mut step);
             self.turn_carriers.observe(&id);
+            self.turn_start.submit(id);
             self.status(true, WORKING, &mut step);
         }
         Ok(step)
@@ -3221,9 +3176,14 @@ impl Claude {
             if track_refusals {
                 self.settle_stopped_calls(child, step);
             }
-            if child.is_none() && !history && self.stop_awaits_courier_answer() {
+            if child.is_none()
+                && !history
+                && let Some(peer) = self.peer_awaiting_stop_answer()
+            {
                 self.held_stop_notice = Some(HeldStopNotice {
                     marker,
+                    generation: self.attention_generation,
+                    peer: peer.to_owned(),
                     since: Instant::now(),
                     shown: false,
                 });
@@ -3313,18 +3273,42 @@ impl Claude {
             && fresh_assistant_output
             && frame["isSynthetic"] != true
             && let Some(id) = frame["message"]["id"].as_str().filter(|id| !id.is_empty())
+            // The saved transcript already identified this root message
+            // before the live connection saw the completed carrier.
+            && self.pending_tail_base(id).is_none()
         {
             // A provider may deliver a complete answer without partial events.
+            let was_busy = self.activity.is_busy();
             self.confirm_root_message(frame, id, step);
+            if !was_busy && self.activity.is_busy() {
+                self.status(true, WORKING, step);
+            }
         }
+        let notification = matches!(
+            content,
+            MessageContent::Visible {
+                content: VisibleContent::Deliveries(_),
+                ..
+            }
+        )
+        .then(|| recorded_notification(frame))
+        .flatten();
+        let heads = notification
+            .as_deref()
+            .map(notification_heads)
+            .unwrap_or_default();
         if let MessageContent::Visible {
             content: VisibleContent::Deliveries(delivered),
             ..
         } = &mut content
         {
-            self.enrich_deliveries(frame, delivered);
-            for delivery in delivered {
-                self.deduplicate(delivery);
+            for (delivery, head) in delivered.iter_mut().zip(&heads) {
+                self.command_delivery(
+                    delivery,
+                    &notification_field(head, "tool-use-id").unwrap_or_default(),
+                    &notification_field(head, "status").unwrap_or_default(),
+                    &notification_field(head, "summary").unwrap_or_default(),
+                );
             }
         }
         if fresh_live_carrier && role == Role::User && child.is_none() && !model_only(frame) {
@@ -3364,9 +3348,42 @@ impl Claude {
         let message = &frame["message"];
         let id = message["id"].as_str().unwrap_or(carrier);
         if let VisibleContent::Deliveries(delivered) = content {
-            for (index, content) in delivered.into_iter().enumerate() {
+            let replay = !history
+                && child.is_none()
+                && frame["isReplay"] == true
+                && string(&frame["origin"], "kind") == "task-notification";
+            for (index, mut content) in delivered.into_iter().enumerate() {
+                let item_id = format!("{id}:{index}");
+                if replay
+                    && let Some(head) = heads.get(index)
+                    && let ItemContent::Delivery { sender, .. } = &content
+                    && !sender.is_empty()
+                    && matches!(notification_tasks(head).as_slice(), [task] if task == sender)
+                    && let Some(status) = task_notice(head).and_then(TaskNotice::report_status)
+                {
+                    let show = if status == ToolStatus::Waiting && !fresh_live_carrier {
+                        // A paired-off replay must stay hidden if Claude
+                        // sends its carrier again.
+                        self.carrier_items
+                            .get(carrier)
+                            .is_none_or(|items| items.contains(&item_id))
+                    } else {
+                        self.show_task_ending(
+                            sender,
+                            status,
+                            string(&frame["origin"], "runId"),
+                            &notification_field(head, "tool-use-id").unwrap_or_default(),
+                            TaskNotificationSource::Replay,
+                            fresh_live_carrier,
+                        )
+                    };
+                    if !show {
+                        continue;
+                    }
+                }
+                self.deduplicate(&mut content);
                 step.events.push(Event::Item(Item {
-                    id: format!("{id}:{index}"),
+                    id: item_id,
                     role,
                     content,
                     started_at: None,
@@ -3475,12 +3492,7 @@ impl Claude {
                 let position = index;
                 let index = self
                     .streams
-                    .by_parent
-                    .get(child.unwrap_or(""))
-                    .filter(|message| message.id == id)
-                    .into_iter()
-                    .flat_map(|message| &message.blocks)
-                    .filter_map(|(&index, block)| block.as_ref().map(|block| (index, &block.item)))
+                    .items(child.unwrap_or(""), id)
                     .filter(|(index, item)| {
                         *index >= base as u64
                             && match (&item.content, string(block, "type")) {
@@ -4190,19 +4202,6 @@ impl Claude {
         {
             *summary = heading;
             *body = detail;
-        }
-    }
-
-    fn enrich_deliveries(&self, frame: &Value, delivered: &mut [ItemContent]) {
-        if let Some(content) = recorded_notification(frame) {
-            for (delivery, head) in delivered.iter_mut().zip(notification_heads(&content)) {
-                self.command_delivery(
-                    delivery,
-                    &notification_field(head, "tool-use-id").unwrap_or_default(),
-                    &notification_field(head, "status").unwrap_or_default(),
-                    &notification_field(head, "summary").unwrap_or_default(),
-                );
-            }
         }
     }
 
@@ -5117,6 +5116,82 @@ impl Claude {
         }
         Ok(())
     }
+    /// Claude can stream a task's ending again when it attaches the queued
+    /// notification to the turn. Keep the first delivery across the two
+    /// sources, while each frame still runs its own lifecycle updates.
+    fn show_task_ending(
+        &mut self,
+        task: &str,
+        status: ToolStatus,
+        run: &str,
+        tool: &str,
+        source: TaskNotificationSource,
+        fresh: bool,
+    ) -> bool {
+        let matches = |ending: &DeliveredTaskEnding| {
+            ending.task == task && ending.status == status && ending.same_run(run, tool)
+        };
+        let pause = status == ToolStatus::Waiting;
+        if pause {
+            // A run can pause more than once. Pair the two sources for each
+            // pause so the next one can arrive from either source.
+            if let Some(index) = self
+                .delivered_task_endings
+                .iter()
+                .position(|ending| matches(ending) && ending.source != source)
+            {
+                self.delivered_task_endings.remove(index);
+                return false;
+            }
+        } else if let Some(index) = self.delivered_task_endings.iter().rposition(matches) {
+            let first = &self.delivered_task_endings[index];
+            if first.source == source {
+                return true;
+            }
+            let run = if run.is_empty() { &first.run } else { run }.to_owned();
+            let tool = if tool.is_empty() { &first.tool } else { tool }.to_owned();
+            // Once both copies of the final report have arrived, retire
+            // older unmatched pauses for its run. Leave newer receipts in
+            // place in case the task has already resumed.
+            let mut before_final = index;
+            self.delivered_task_endings.retain(|ending| {
+                let earlier = before_final > 0;
+                before_final = before_final.saturating_sub(1);
+                !(earlier
+                    && ending.task == task
+                    && ending.status == ToolStatus::Waiting
+                    && ending.same_run(&run, &tool))
+            });
+            return false;
+        }
+        if fresh {
+            let current = !self.notice_predates_restart(tool, task);
+            self.delivered_task_endings.push_back(DeliveredTaskEnding {
+                task: task.into(),
+                status,
+                run: run.into(),
+                tool: tool.into(),
+                source,
+                current,
+            });
+            if self.delivered_task_endings.len() > MAX_TOOLS {
+                // Keep the order for final-pair cleanup, but let a pause
+                // evict only another pause and a final only another final.
+                let mut same_kind = self
+                    .delivered_task_endings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ending)| (ending.status == ToolStatus::Waiting) == pause);
+                if let Some((oldest, _)) = same_kind.next()
+                    && same_kind.count() >= MAX_TOOLS
+                {
+                    self.delivered_task_endings.remove(oldest);
+                }
+            }
+        }
+        true
+    }
+
     /// Records a hand-back's sender, and reduces the notification of an agent
     /// that already handed its report back to a notice, so the report is
     /// shown once. A hand-back is the one report without a summary; a
@@ -5176,7 +5251,7 @@ impl Adapter for Claude {
         command: Command,
     ) -> Result<Step, String> {
         if self.execution.is_some()
-            || self.busy
+            || self.activity.is_busy()
             || !matches!(
                 &command,
                 Command::Prompt {
@@ -5201,12 +5276,10 @@ impl Adapter for Claude {
         self.execution = Some(run);
         step.events.insert(
             0,
-            Event::Execution {
-                run,
-                event: crate::agent_execution::ProviderEvent::Started {
-                    key: format!("claude:{key}"),
-                },
-            },
+            RunActivity::Started {
+                key: format!("claude:{key}"),
+            }
+            .event(run),
         );
         Ok(step)
     }
@@ -5215,6 +5288,35 @@ impl Adapter for Claude {
     }
     fn outcome_pending(&self) -> bool {
         !self.deferred_attention.is_empty()
+    }
+    fn outcome_deadline(&self) -> Option<Instant> {
+        self.deferred_attention
+            .values()
+            .map(|ended| ended.deadline)
+            .min()
+    }
+    fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
+        let (&generation, _) = self
+            .deferred_attention
+            .iter()
+            .filter(|(_, ended)| ended.deadline <= now)
+            .min_by_key(|(_, ended)| ended.deadline)?;
+        let mut ended = self.deferred_attention.remove(&generation)?;
+        // A reply can still settle its original peer, while the expired
+        // outcome is final once its controls are retired.
+        self.controls
+            .retain(|_, request| interrupt_generation(request) != Some(generation));
+        // A named abort can arrive in a success envelope. The turn ended
+        // early, but only the matching reply can attribute that to Stop.
+        ended.outcome = crate::notifications::Kind::Failed;
+        let reason = "Claude ended the turn before confirming Stop";
+        ended.abort_diagnostic = Some(match ended.abort_diagnostic.take() {
+            Some(detail) => format!("{reason}. {detail}"),
+            None => reason.into(),
+        });
+        let mut step = Step::default();
+        self.finish_deferred(generation, ended, false, &mut step);
+        Some(step)
     }
 
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
@@ -5241,7 +5343,7 @@ impl Adapter for Claude {
     }
     fn refresh_visible_context(&mut self, observed: &dyn Fn() -> bool) -> Option<Step> {
         if !self.ready
-            || self.busy
+            || self.activity.is_busy()
             || !self.context_usage_stale
             || self
                 .controls
@@ -5274,7 +5376,7 @@ impl Adapter for Claude {
         }
         // Result frames account for ordinary writes during a turn. While
         // idle a title can change without any provider frame to wake us.
-        if self.busy {
+        if self.activity.is_busy() {
             return None;
         }
         let mut title = self
@@ -5306,7 +5408,7 @@ impl Adapter for Claude {
             self.show_held_stop_notice(&mut step);
             return Some(step);
         }
-        if self.busy {
+        if self.activity.is_busy() {
             return None;
         }
         // Re-arm the watches before reading any bytes that could race them.
@@ -5634,22 +5736,32 @@ impl Adapter for Claude {
                 }
                 let mut step =
                     self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
-                if self.awaiting_courier && self.started_generation != Some(generation) {
-                    let held_message = self
-                        .submissions
-                        .iter()
-                        .find(|(_, submission)| submission.courier && !submission.released)
-                        .map(|(id, _)| id.clone());
-                    self.courier_gap_stops.push_back(CourierGapStop {
-                        request_id: string(&step.writes[0], "request_id").to_owned(),
-                        generation,
-                        held_message,
-                    });
-                    if self.courier_gap_stops.len() > MAX_PENDING {
-                        self.courier_gap_stops.pop_front();
-                    }
+                let in_courier_gap = self.awaiting_courier && !self.turn_start.is_started();
+                if in_courier_gap {
+                    self.courier_gap_stop_generation = Some(generation);
                 }
-                self.interruption = self.busy.then_some(false);
+                let held_message = self
+                    .submissions
+                    .iter()
+                    .find(|(_, submission)| submission.courier && !submission.released)
+                    .map(|(id, _)| id.clone());
+                self.stop_requests.push_back(StopRequest {
+                    request_id: string(&step.writes[0], "request_id").to_owned(),
+                    generation,
+                    in_courier_gap,
+                    held_message,
+                });
+                // Make room for MAX_PENDING recent retired Stops even when
+                // every control slot is occupied. Pending Stops keep their scope.
+                if self.stop_requests.len() > 2 * MAX_PENDING
+                    && let Some(oldest_retired) = self
+                        .stop_requests
+                        .iter()
+                        .position(|stop| !self.controls.contains_key(&stop.request_id))
+                {
+                    self.stop_requests.remove(oldest_retired);
+                }
+                self.interruption = self.activity.is_busy().then_some(false);
                 // Until the turn ends it takes nothing more: what is written
                 // meanwhile waits rather than steer into a turn being stopped.
                 // What the turn last reported is over: should Claude Code
@@ -5849,8 +5961,8 @@ impl Adapter for Claude {
     fn courier_steers(&self) -> bool {
         self.ready
             && self.async_input
-            && self.busy
-            && self.confirmed_start_generation == Some(self.attention_generation)
+            && self.activity.is_busy()
+            && self.turn_start.is_confirmed()
             && self.execution.is_none()
             && self.interruption.is_none()
             && self.send_now.is_none()
@@ -5896,9 +6008,7 @@ impl Adapter for Claude {
     fn busy_only_for_courier(&self) -> bool {
         // A turn Claude Code started since, of its own or for something
         // ahead of the message, is one to stop.
-        self.awaiting_courier
-            && self.pending.is_empty()
-            && self.started_generation != Some(self.attention_generation)
+        self.awaiting_courier && self.pending.is_empty() && !self.turn_start.is_started()
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
@@ -5978,10 +6088,11 @@ impl Claude {
 
     fn receive_frame(&mut self, frame: Value) -> Result<Step, String> {
         let mut step = Step::default();
+        let kind = string(&frame, "type");
         let parent = frame["parent_tool_use_id"]
             .as_str()
             .filter(|parent| !parent.is_empty());
-        if parent.is_some() || string(&frame, "type") == "system" {
+        if parent.is_some() || kind == "system" {
             self.observe_nested(&frame);
         }
         if parent.is_some_and(|parent| {
@@ -6001,7 +6112,7 @@ impl Claude {
         let child = frame["parent_tool_use_id"]
             .as_str()
             .is_some_and(|id| !id.is_empty());
-        let guarded = match string(&frame, "type") {
+        let guarded = match kind {
             "result" => child,
             "stream_event" => child && string(&frame["event"], "type") == "error",
             "system" => string(&frame, "subtype") == "task_notification",
@@ -6018,26 +6129,11 @@ impl Claude {
         {
             return Ok(step);
         }
-        if frame["parent_tool_use_id"].is_null() {
-            self.fast_mode_metadata(&frame, &mut step);
-        }
-        if let Some(run) = self.execution
-            && matches!(
-                string(&frame, "type"),
-                "assistant" | "stream_event" | "result"
-            )
-            && frame["parent_tool_use_id"].is_null()
-        {
-            step.events.push(Event::Execution {
-                run,
-                event: crate::agent_execution::ProviderEvent::Scope,
-            });
-        }
-        // Optional predictions cannot announce or replace the conversation's
-        // identity. Ignore wrong-session metadata without disrupting the chat.
-        if string(&frame, "type") != "prompt_suggestion"
-            && let Some(id) = frame["session_id"].as_str().filter(|id| !id.is_empty())
-        {
+        // Optional predictions cannot announce or replace the conversation.
+        let session = (kind != "prompt_suggestion")
+            .then(|| frame["session_id"].as_str().filter(|id| !id.is_empty()))
+            .flatten();
+        if let Some(id) = session {
             validate_id(id)?;
             if self
                 .session_id
@@ -6046,6 +6142,20 @@ impl Claude {
             {
                 return Err("Claude emitted a different session ID; refusing to join a different conversation".into());
             }
+        }
+        if kind == "result" && !child && !self.new_root_result(frame["uuid"].as_str()) {
+            return Ok(step);
+        }
+        if frame["parent_tool_use_id"].is_null() {
+            self.fast_mode_metadata(&frame, &mut step);
+        }
+        if let Some(run) = self.execution
+            && matches!(kind, "assistant" | "stream_event" | "result")
+            && frame["parent_tool_use_id"].is_null()
+        {
+            RunActivity::Scope.publish(run, &mut step.events);
+        }
+        if let Some(id) = session {
             if self.session_id.is_none() {
                 self.session_id = Some(id.into());
             }
@@ -6066,9 +6176,18 @@ impl Claude {
                 self.retire(required(&frame, "request_id")?.into(), &mut step);
             }
             "conversation_reset" => {
-                self.started_generation = None;
-                self.confirmed_start_generation = None;
+                // The current Stop cannot follow the reset into the next
+                // conversation. Older turns with deferred results can still
+                // receive their own acknowledgements.
+                let generation = self.attention_generation;
+                self.clear_between_turn_interrupts();
+                self.stop_requests
+                    .retain(|stop| stop.generation != generation);
+                self.courier_gap_stop_generation = None;
+                self.advance_attention_generation();
+                self.activity.end_turn();
                 self.root_message_starts.clear();
+                self.root_results.clear();
                 self.turn_carriers = Default::default();
                 self.session_id = None;
                 self.history = None;
@@ -6105,6 +6224,7 @@ impl Claude {
                 self.evicted_launches.clear();
                 self.tool_bodies = Bodies::default();
                 self.failure_receipts.clear();
+                self.delivered_task_endings.clear();
                 self.agent_task_calls.clear();
                 self.ended_agents.clear();
                 self.superseded_agents.clear();
@@ -6126,7 +6246,7 @@ impl Claude {
                 self.send_now = None;
                 self.send_now_request = None;
                 self.hand_over = None;
-                self.compacting = false;
+                self.activity.set_compacting(false);
                 self.stream_events.clear();
                 self.carrier_items.clear();
                 self.carrier_order.clear();
@@ -6152,64 +6272,58 @@ impl Claude {
             "control_response" => {
                 let response = &frame["response"];
                 let id = required(response, "request_id")?;
-                if let Some(stop) = self.courier_gap_stops.iter().find(|stop| {
-                    stop.request_id == id
-                        && (stop.generation != self.attention_generation
-                            || self.started_generation == Some(stop.generation))
-                }) {
-                    // The late answer can settle the message held when Stop
-                    // was pressed. The current turn's Stop has its own answer.
-                    if string(response, "subtype") == "success"
-                        && let Some(held) = stop.held_message.clone()
-                    {
-                        self.release_courier_steers(
-                            &response["response"]["still_queued"],
-                            Some(&held),
-                            &mut step,
-                        );
-                        self.settle_awaiting_courier(&mut step);
-                    }
-                    self.controls.remove(id);
-                    return Ok(step);
-                }
-                let Some(request) = self.controls.remove(id) else {
-                    // The turn's end can settle a Stop and forget its
-                    // requests first; the answer still says what Claude Code
-                    // holds.
-                    let still_queued = &response["response"]["still_queued"];
-                    let shown = step.events.len();
-                    if self.awaiting_courier {
-                        self.release_courier_steers(still_queued, None, &mut step);
-                    }
-                    // Only a Stop's answer says what Claude Code holds; a
-                    // late answer to any other request leaves the notice held.
-                    if !still_queued.is_null() {
-                        let moved = step.events.len() > shown;
-                        self.publish_held_stop_notice(&mut step, moved);
-                    }
-                    self.settle_awaiting_courier(&mut step);
-                    return Ok(step);
-                };
-                if let Some(generation) = interrupt_generation(&request) {
+                let request = self.controls.remove(id);
+                if let Some(index) = self
+                    .stop_requests
+                    .iter()
+                    .position(|stop| stop.request_id == id)
+                    && let Some(stop) = self.stop_requests.remove(index)
+                {
+                    let generation = stop.generation;
+                    // A gap Stop can settle its peer after the next turn
+                    // starts, but that turn owns its own outcome and marker.
+                    let pending = request.is_some()
+                        && !(stop.in_courier_gap
+                            && (generation != self.attention_generation
+                                || self.turn_start.is_started()));
+                    let owns_notice = (pending || !stop.in_courier_gap)
+                        && self.held_stop_notice.as_ref().is_some_and(|notice| {
+                            notice.generation == generation
+                                && (stop.held_message.as_ref() == Some(&notice.peer)
+                                    || pending
+                                        && self
+                                            .submissions
+                                            .get(&notice.peer)
+                                            .is_none_or(|submission| submission.released))
+                        });
                     match string(response, "subtype") {
                         "success" => {
-                            self.controls
-                                .retain(|_, other| interrupt_generation(other) != Some(generation));
                             // What the stopped turn took in shows ahead of
                             // the notice that it stopped, whichever of the
                             // answer and the turn's end came first.
                             let shown = step.events.len();
-                            self.release_courier_steers(
-                                &response["response"]["still_queued"],
-                                None,
-                                &mut step,
-                            );
-                            let moved = step.events.len() > shown;
-                            self.publish_held_stop_notice(&mut step, moved);
-                            self.interrupt_accepted(generation, &mut step);
+                            let still_queued = &response["response"]["still_queued"];
+                            if let Some(id) = stop.held_message.as_deref() {
+                                self.release_courier_steer(id, still_queued, &mut step);
+                            }
+                            if owns_notice && (pending || still_queued.is_array()) {
+                                let moved = step.events.len() > shown;
+                                self.publish_held_stop_notice(&mut step, moved);
+                            }
+                            if pending && stop.in_courier_gap {
+                                // This Stop answered for the held peer; the
+                                // next parent start retains its own authority.
+                                self.clear_between_turn_interrupts();
+                            } else if pending {
+                                self.controls.retain(|_, other| {
+                                    interrupt_generation(other) != Some(generation)
+                                });
+                                self.interrupt_accepted(generation, &mut step);
+                            }
                             self.settle_awaiting_courier(&mut step);
                             return Ok(step);
                         }
+                        _ if !pending => return Ok(step),
                         "error" => {
                             // Either attempt can establish that Stop took. A
                             // refused retry cannot overrule an outstanding one.
@@ -6223,7 +6337,9 @@ impl Claude {
                             // Every Stop was refused, which says nothing of the
                             // message: the stop Claude Code recorded is drawn
                             // where it is.
-                            self.publish_held_stop_notice(&mut step, false);
+                            if owns_notice {
+                                self.publish_held_stop_notice(&mut step, false);
+                            }
                             if let Some(ended) = self.deferred_attention.remove(&generation) {
                                 self.finish_deferred(generation, ended, false, &mut step);
                                 if step.suppress_current_notification {
@@ -6244,6 +6360,9 @@ impl Claude {
                         _ => return Err("Unsupported Claude control response subtype".into()),
                     }
                 }
+                let Some(request) = request else {
+                    return Ok(step);
+                };
                 let send_now = self
                     .send_now_request
                     .as_ref()
@@ -6335,7 +6454,7 @@ impl Claude {
                             {
                                 self.permission_mode(mode, &mut step);
                             }
-                            self.status(self.busy, "Claude connected", &mut step);
+                            self.status(self.activity.is_busy(), "Claude connected", &mut step);
                             self.context_usage_stale = true;
                             for key in [
                                 "pending_permission_requests",
@@ -6352,7 +6471,7 @@ impl Claude {
                         }
                         "set_model" => {
                             self.selected = request["model"].as_str().map(str::to_owned);
-                            if !self.busy {
+                            if !self.activity.is_busy() {
                                 if let Some(model) = request["model"].as_str() {
                                     self.observe_context_model(model, &mut step);
                                 }
@@ -6414,7 +6533,7 @@ impl Claude {
                             self.reasoning = request["settings"]["effortLevel"]
                                 .as_str()
                                 .map(str::to_owned);
-                            if !self.busy {
+                            if !self.activity.is_busy() {
                                 self.running_reasoning = self.reasoning.clone();
                             }
                             self.metadata(&Value::Null, &mut step);
@@ -6496,14 +6615,11 @@ impl Claude {
                 }
             }
             "stream_event" => {
-                if !guarded && let Some(id) = frame["uuid"].as_str() {
-                    if self.stream_events.iter().any(|seen| seen == id) {
-                        return Ok(step);
-                    }
-                    self.stream_events.push_back(id.into());
-                    if self.stream_events.len() > 2048 {
-                        self.stream_events.pop_front();
-                    }
+                if !guarded
+                    && let Some(id) = frame["uuid"].as_str()
+                    && !self.stream_events.record(id)
+                {
+                    return Ok(step);
                 }
                 let event_start = step.events.len();
                 self.stream(&frame, &mut step)?;
@@ -6642,8 +6758,8 @@ impl Claude {
                     && frame["subtype"] == "success"
                     && self.interruption.is_none()
                     && !self.stop_marked
-                    && self.started_generation == Some(self.attention_generation);
-                let had_turn = self.busy;
+                    && self.turn_start.is_started();
+                let had_turn = self.activity.is_busy();
                 let interruption = self.interruption.take();
                 let native_stop = std::mem::take(&mut self.stop_marked);
                 // An acknowledgement can race natural completion. Older
@@ -6714,7 +6830,7 @@ impl Claude {
                     }
                 }
                 if had_turn || frame["uuid"].as_str().is_some() {
-                    step.events.push(Event::TurnSettled);
+                    TurnBoundary::Settled.publish(&mut step.events);
                 }
                 if handing_over {
                     self.hand_over = Some(format!("claude:{result_id}"));
@@ -6730,10 +6846,7 @@ impl Claude {
                     };
                     let execution = self.execution.take();
                     if let Some(run) = execution {
-                        step.events.push(Event::Execution {
-                            run,
-                            event: crate::agent_execution::ProviderEvent::Settled,
-                        });
+                        RunActivity::Settled.publish(run, &mut step.events);
                     }
                     // A late acknowledgement can only change the outcome
                     // of an abort-shaped error or a named abort.
@@ -6745,6 +6858,7 @@ impl Claude {
                         self.deferred_attention.insert(
                             self.attention_generation,
                             DeferredAttention {
+                                deadline: Instant::now() + STOP_REPLY_GRACE,
                                 key,
                                 outcome,
                                 execution,
@@ -6763,7 +6877,8 @@ impl Claude {
                         publish_turn_outcome(key, outcome, execution, &mut step);
                     }
                 }
-                self.attention_generation = self.attention_generation.wrapping_add(1);
+                self.advance_attention_generation();
+                self.activity.end_turn();
                 self.suggestion_turn = (can_suggest && self.pending.is_empty()).then(|| {
                     (
                         self.attention_generation,
@@ -6781,7 +6896,7 @@ impl Claude {
                 self.ended_interrupted = stopped;
                 // A compaction is over with its turn, even one that hands
                 // over to the queued messages.
-                self.compacting = false;
+                self.activity.set_compacting(false);
                 // The turn is over: its stop shows now, whatever the answer
                 // to the Stop says later.
                 self.show_held_stop_notice(&mut step);
@@ -6938,6 +7053,9 @@ impl Claude {
                         if self.queued.is_empty() {
                             self.finish_hand_over(&mut step);
                         }
+                        if dropped && self.turn_start.is_submitted(id) {
+                            self.finish_rejected_prompt(id, state, &frame, &mut step);
+                        }
                         if let Some(submission) = self.submissions.remove(id)
                             && let Some(items) = submission.deferred
                         {
@@ -7001,7 +7119,7 @@ impl Claude {
                 // Claude's SDK emits at most one suggestion after each result,
                 // with session identity but no turn ID. Accept only the current
                 // result-delimited idle generation; new input invalidates it.
-                if !self.busy
+                if !self.activity.is_busy()
                     && frame["session_id"].as_str() == self.session_id.as_deref()
                     && self.session_id.is_some()
                     && let Some((generation, source)) = self.suggestion_turn.take()
@@ -8141,6 +8259,16 @@ enum TaskNotice {
     Running,
 }
 
+impl TaskNotice {
+    fn report_status(self) -> Option<ToolStatus> {
+        match self {
+            Self::Ended(status) => Some(status),
+            Self::Waiting => Some(ToolStatus::Waiting),
+            Self::Elsewhere | Self::Running => None,
+        }
+    }
+}
+
 const WAITING_ON_BACKGROUND: &str =
     "Waiting on its own background work; the result so far may be interim";
 const ENDED_UNREPORTED: &str = "Stopped running without reporting how it went";
@@ -8252,6 +8380,22 @@ fn notification_failure_detail(element: &str) -> String {
     bounded_failure_detail([summary.as_str(), result.as_str()])
 }
 
+fn task_notice(head: &str) -> Option<TaskNotice> {
+    let status = notification_field(head, "status").unwrap_or_default();
+    let fields = notice_fields(head);
+    if interim_notice(&status, &fields) {
+        Some(TaskNotice::Waiting)
+    } else if let Some(ended) = task_status(&status, false) {
+        Some(TaskNotice::Ended(ended))
+    } else if !status.is_empty() {
+        None
+    } else if string(&fields, "summary").contains(ELSEWHERE_SUMMARY) {
+        Some(TaskNotice::Elsewhere)
+    } else {
+        Some(TaskNotice::Running)
+    }
+}
+
 /// What the tasks in a live notification are doing, as tool-use ID, task ID and
 /// notice. Only the head of the element says so: Claude Code also sends
 /// statusless check-ins for work that is still running, and a Monitor's
@@ -8259,18 +8403,8 @@ fn notification_failure_detail(element: &str) -> String {
 fn live_notifications(content: &str) -> Vec<(String, String, TaskNotice)> {
     let mut outcomes = Vec::new();
     for head in notification_heads(content) {
-        let status = notification_field(head, "status").unwrap_or_default();
-        let fields = notice_fields(head);
-        let notice = if interim_notice(&status, &fields) {
-            TaskNotice::Waiting
-        } else if let Some(ended) = task_status(&status, false) {
-            TaskNotice::Ended(ended)
-        } else if !status.is_empty() {
+        let Some(notice) = task_notice(head) else {
             continue;
-        } else if string(&fields, "summary").contains(ELSEWHERE_SUMMARY) {
-            TaskNotice::Elsewhere
-        } else {
-            TaskNotice::Running
         };
         let tool = notification_field(head, "tool-use-id").unwrap_or_default();
         for task in notification_tasks(head) {
@@ -8741,53 +8875,6 @@ fn tool_content(name: &str, input: &Value, cwd: &Path) -> ItemContent {
         },
     }
 }
-/// A streaming tool call as the view is shown it while its input arrives.
-///
-/// How a call is presented depends on its whole input, which only exists once
-/// its block stops. A row that read "Called Bash" while a command streamed and
-/// "Ran cargo test" once it stopped would change what it says it did, so a call
-/// whose name settles its verb takes that form from its first fragment, filled
-/// with whatever of its input has arrived. An edit's verb depends on what it
-/// replaces, so it is an edit not yet described; any other call is shown as
-/// the tool call it stays.
-fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
-    let ItemContent::Tool { name, .. } = &item.content else {
-        return item.clone();
-    };
-    // Only the presentation is new: the call's raw input, which a command
-    // row does not carry, is not copied for every fragment.
-    let shown = |content| Item {
-        started_at: item.started_at,
-        id: item.id.clone(),
-        role: item.role,
-        content,
-        at: item.at,
-    };
-    let action = match name.as_str() {
-        "Bash" => CommandAction::Run,
-        "Read" => CommandAction::Read,
-        "Grep" => CommandAction::Search,
-        "Glob" => CommandAction::List,
-        "Edit" | "MultiEdit" | "Write" => {
-            return shown(ItemContent::Changes {
-                changes: Vec::new(),
-                status: ToolStatus::Running,
-            });
-        }
-        _ => return item.clone(),
-    };
-    let content = match tool_content(name, input.value(), cwd) {
-        content @ ItemContent::Command { .. } => content,
-        _ => command_content(
-            String::new(),
-            String::new(),
-            cwd.to_string_lossy().into_owned(),
-            action,
-        ),
-    };
-    shown(content)
-}
-
 fn command_content(
     label: String,
     command: String,
@@ -9078,15 +9165,18 @@ const HELD_STOP_NOTICE_WAIT: Duration = Duration::from_millis(1500);
 #[derive(Debug)]
 struct HeldStopNotice {
     marker: Item,
+    generation: u64,
+    peer: String,
     since: Instant,
     /// Shown already, as the turn went idle or the wait ran out: a message
     /// the answer says the stopped turn took in then moves it below that.
     shown: bool,
 }
 
-struct CourierGapStop {
+struct StopRequest {
     request_id: String,
     generation: u64,
+    in_courier_gap: bool,
     held_message: Option<String>,
 }
 
@@ -9104,12 +9194,9 @@ fn publish_turn_outcome(
     execution: Option<crate::model::RunId>,
     step: &mut Step,
 ) {
-    step.events.push(Event::TurnFinished { key, outcome });
+    TurnBoundary::Finished { key, outcome }.publish(&mut step.events);
     if let Some(run) = execution {
-        step.events.push(Event::Execution {
-            run,
-            event: crate::agent_execution::ProviderEvent::Finished { outcome },
-        });
+        RunActivity::Finished { outcome }.publish(run, &mut step.events);
     }
 }
 
@@ -9423,271 +9510,6 @@ fn encoded_len(value: &impl serde::Serialize) -> Result<usize, String> {
 }
 
 impl Claude {
-    fn stream(&mut self, frame: &Value, step: &mut Step) -> Result<(), String> {
-        let event = &frame["event"];
-        let parent = string(frame, "parent_tool_use_id");
-        match required(event, "type")? {
-            "message_start" => {
-                let id = self
-                    .streams
-                    .start(parent, required(&event["message"], "id"))?;
-                if parent.is_empty() {
-                    self.confirm_root_message(frame, id, step);
-                    self.update_usage(&event["message"]["usage"], step);
-                    self.observe_request(&event["message"]["usage"], step);
-                    self.status(true, WORKING, step);
-                } else {
-                    // Only actual new child API activity clears a retryable
-                    // child failure; an unrelated background notice cannot.
-                    step.events.push(Event::Subagent {
-                        id: parent.into(),
-                        kind: String::new(),
-                        description: String::new(),
-                        status: self
-                            .unconfirmed_agents
-                            .remove(parent)
-                            .then_some(ToolStatus::Running),
-                        background: None,
-                        model: None,
-                        waiting: Some(false),
-                        detail: Some(String::new()),
-                    });
-                }
-            }
-            "content_block_start" => {
-                let block = &event["content_block"];
-                let block_type = required(block, "type")?;
-                // Overflow still requires valid known protocol fields.
-                if matches!(block_type, "tool_use" | "server_tool_use") {
-                    required(block, "id")?;
-                    required(block, "name")?;
-                }
-                let index = event["index"].as_u64();
-                match self.streams.start_block(parent, index, |message, index| {
-                    let item = match block_type {
-                        "text" => text_item(
-                            format!("{message}:{index}"),
-                            Role::Assistant,
-                            string(block, "text").into(),
-                            false,
-                        ),
-                        "thinking" => text_item(
-                            format!("{message}:{index}"),
-                            Role::Assistant,
-                            string(block, "thinking").into(),
-                            true,
-                        ),
-                        "redacted_thinking" => text_item(
-                            format!("{message}:{index}"),
-                            Role::Assistant,
-                            "[Redacted thinking]".into(),
-                            true,
-                        ),
-                        "tool_use" | "server_tool_use" => Item {
-                            id: string(block, "id").into(),
-                            role: Role::Assistant,
-                            content: ItemContent::Tool {
-                                name: string(block, "name").into(),
-                                input: String::new(),
-                                output: String::new(),
-                                status: ToolStatus::Running,
-                            },
-                            started_at: None,
-                            at: None,
-                        },
-                        _ => return None,
-                    };
-                    Some(Block {
-                        item,
-                        input: StreamedInput::default(),
-                    })
-                })? {
-                    BlockStart::Truncated { warn } => {
-                        if warn {
-                            step.events.push(Event::Error {
-                                message: "Claude message has too many streaming blocks; its remaining blocks appear as each completes".into(),
-                                fatal: false,
-                            });
-                        }
-                    }
-                    BlockStart::Stored(None) => {
-                        self.warn_unknown("stream content", block_type);
-                        if parent.is_empty() {
-                            self.turn_unsupported_content = true;
-                        }
-                    }
-                    BlockStart::Stored(Some(block)) => {
-                        if parent.is_empty() {
-                            self.turn_visible_content = true;
-                        }
-                        if !matches!(&block.item.content, ItemContent::Tool { .. })
-                            || !Self::completed_tool(&self.tools, Some(parent), &block.item.id)
-                        {
-                            step.events.push(Event::Item(streamed(
-                                &block.item,
-                                &block.input,
-                                &self.cwd,
-                            )));
-                        }
-                    }
-                }
-            }
-            "content_block_delta" => {
-                let stream = self
-                    .streams
-                    .by_parent
-                    .get_mut(parent)
-                    .ok_or("Claude delta arrived before message_start")?;
-                let index = event["index"].as_u64().ok_or("Claude delta has no index")?;
-                let delta = &event["delta"];
-                let delta_type = required(delta, "type")?;
-                let block = stream.blocks.get_mut(&index);
-                if matches!(block, Some(None)) {
-                    return Ok(());
-                }
-                if matches!(delta_type, "signature_delta" | "citations_delta") {
-                    return Ok(());
-                }
-                let payload_field = match delta_type {
-                    "text_delta" => "text",
-                    "thinking_delta" => "thinking",
-                    "input_json_delta" => "partial_json",
-                    other => {
-                        self.warn_unknown("stream delta", other);
-                        return Ok(());
-                    }
-                };
-                // A discarded known block still requires a well-formed known
-                // delta. Only an explicitly ignored future block bypasses its
-                // payload, above; budget truncation must not hide corruption.
-                if !delta[payload_field].is_string() {
-                    return Err(if delta_type == "input_json_delta" {
-                        "Claude tool input delta has no string payload"
-                    } else {
-                        "Claude text delta has no string payload"
-                    }
-                    .into());
-                }
-                let Some(Some(Block {
-                    item,
-                    input: streamed_input,
-                })) = block
-                else {
-                    if stream.truncated {
-                        return Ok(());
-                    }
-                    return Err("Claude delta arrived without its content block".into());
-                };
-                if matches!(&item.content, ItemContent::Tool { .. })
-                    && Self::completed_tool(&self.tools, Some(parent), &item.id)
-                {
-                    return Ok(());
-                }
-                match (&mut item.content, delta_type) {
-                    (ItemContent::Text { text, thinking, .. }, "text_delta" | "thinking_delta") => {
-                        let value = delta[if *thinking { "thinking" } else { "text" }]
-                            .as_str()
-                            .ok_or("Claude text delta has no string payload")?;
-                        if text.len().saturating_add(value.len()) > MAX_PAYLOAD {
-                            return Err("Claude streamed text exceeds the 30 MiB item limit".into());
-                        }
-                        text.push_str(value);
-                        step.events.push(Event::TextDelta {
-                            id: item.id.clone(),
-                            role: Role::Assistant,
-                            thinking: *thinking,
-                            delta: value.into(),
-                        });
-                    }
-                    (ItemContent::Tool { input, .. }, "input_json_delta") => {
-                        let value = string(delta, "partial_json");
-                        if input.len().saturating_add(value.len()) > MAX_PAYLOAD {
-                            return Err(
-                                "Claude streamed tool input exceeds the 30 MiB item limit".into()
-                            );
-                        }
-                        input.push_str(value);
-                        streamed_input.push(value);
-                        step.events
-                            .push(Event::Item(streamed(item, streamed_input, &self.cwd)));
-                    }
-                    (_, other) => step.events.push(Event::Error {
-                        message: format!("Unsupported Claude stream delta {other}"),
-                        fatal: false,
-                    }),
-                }
-            }
-            "content_block_stop" => {
-                let Some(block) = self.streams.stop_block(parent, event["index"].as_u64())? else {
-                    return Ok(());
-                };
-                let mut item = block.item.clone();
-                if Self::completed_tool(&self.tools, Some(parent), &item.id) {
-                    return Ok(());
-                }
-                if let ItemContent::Tool { name, input, .. } = &item.content {
-                    let parsed = if input.is_empty() {
-                        Value::Null
-                    } else if let Ok(parsed) = serde_json::from_str::<Value>(input) {
-                        parsed
-                    } else {
-                        // Claude Code closes a block cut off by a retried
-                        // request with a synthetic stop. Its call was
-                        // discarded, never run, so it leaves the transcript.
-                        let key = ScopedId::new(Some(parent), &item.id);
-                        self.forget_tool(&key);
-                        step.events.push(Event::ItemsRemoved {
-                            ids: vec![item.id.clone()],
-                        });
-                        return Ok(());
-                    };
-                    // Classification needs the whole input, so the fragments
-                    // had accumulated as a plain tool call. Compare with the
-                    // projection the view last saw while the call streamed.
-                    let content = tool_content(name, &parsed, &self.cwd);
-                    let shown = streamed(&block.item, &block.input, &self.cwd).content;
-                    if cacheable_tool_input(&parsed)? {
-                        self.remember_tool_input(Some(parent), &item.id, &parsed);
-                    }
-                    if matches!(content, ItemContent::Changes { .. }) {
-                        self.edit_tools
-                            .insert(ScopedId::new(Some(parent), &item.id), name.clone());
-                    }
-                    item.content = content;
-                    if shown != item.content {
-                        step.events.push(Event::Item(item.clone()));
-                    }
-                    self.tool(Some(parent), &item);
-                }
-            }
-            "message_delta" => {
-                if parent.is_empty() {
-                    self.update_usage(&event["usage"], step);
-                }
-            }
-            "message_stop" => self.streams.stop(parent),
-            "ping" => {}
-            "error" => {
-                let message = content_text(&event["error"]);
-                if !parent.is_empty() {
-                    // Transient child detail is cleared by terminal task
-                    // notifications. Keep explicit API failures in that child's
-                    // transcript as well, with the same exact original cause.
-                    step.events.push(Event::Item(child_failure_item(
-                        frame,
-                        "stream-error",
-                        message.clone(),
-                    )));
-                }
-                step.events.push(Event::Error {
-                    message,
-                    fatal: false,
-                });
-            }
-            other => self.warn_unknown("stream event", other),
-        }
-        Ok(())
-    }
     fn permission_denied(
         &mut self,
         parent: Option<&str>,
@@ -9720,7 +9542,8 @@ impl Claude {
             // The transcript keeps only the result, which may be just the
             // reason, so the conversation read back later needs this too.
             if let (Some(root), Some(session)) = (&self.saved_root, &self.session_id)
-                && let Err(error) = blocked_calls::save(root, session, call)
+                && let Err(error) =
+                    blocked_calls::save(root, session, call, self.saved_source.as_ref())
             {
                 tracing::warn!(%error, "Cannot save a Claude blocked call");
             }
@@ -9817,6 +9640,20 @@ impl Claude {
             }
             "session_state_changed" => {
                 let state = string(frame, "state");
+                if frame["parent_tool_use_id"]
+                    .as_str()
+                    .is_some_and(|parent| !parent.is_empty())
+                    || (state == "idle"
+                        && (self.turn_start.needs_result()
+                            || self.execution.is_some()
+                            || self.awaiting_courier
+                            || self.hand_over.is_some()
+                            || !self.pending.is_empty()))
+                {
+                    // A child has its own work. An idle observation cannot
+                    // retire the parent's input, result or decision custody.
+                    return Ok(());
+                }
                 step.events.push(Event::Waiting(state == "requires_action"));
                 match state {
                     "idle" => {
@@ -9888,6 +9725,19 @@ impl Claude {
                         .flatten()
                 });
                 if started {
+                    let run = string(frame, "run_id");
+                    let tool = string(frame, "tool_use_id");
+                    self.delivered_task_endings.retain_mut(|ending| {
+                        if ending.task != task {
+                            return true;
+                        }
+                        // A queued pause can replay after the same tool starts
+                        // again, even when Claude omitted the earlier run ID.
+                        ending.current = !run.is_empty() && ending.run == run;
+                        !ending.run.is_empty()
+                            || (!ending.tool.is_empty()
+                                && (ending.tool != tool || ending.status == ToolStatus::Waiting))
+                    });
                     let remember = |tasks: &mut VecDeque<String>, kept: bool| {
                         tasks.retain(|known| known != task);
                         if kept {
@@ -10191,13 +10041,30 @@ impl Claude {
                         }
                     }
                 }
-                // Headless Claude Code tells the model a task finished in a turn
-                // it never streams, then acts on it; without the notice the reply
-                // would answer nothing on screen. The transcript records that turn,
-                // and history shows it the same way. A notification the harness
-                // keeps out of the transcript, or out of the model's way, is not
-                // one the model acts on, and history never shows it.
+                // Show the notice the model acts on, even when the system
+                // frame is the only copy Claude streams.
                 if notification && !subagent && !foreground {
+                    let recorded = ["skip_transcript", "ambient"]
+                        .iter()
+                        .all(|key| frame.get(key).and_then(Value::as_bool) != Some(true));
+                    let outcome = ended.filter(|_| {
+                        string(frame, "parent_tool_use_id").is_empty()
+                            && task_status(string(patch, "status"), false).is_some()
+                    });
+                    if !recorded
+                        || outcome.is_some_and(|status| {
+                            !self.show_task_ending(
+                                task,
+                                status,
+                                string(frame, "run_id"),
+                                string(frame, "tool_use_id"),
+                                TaskNotificationSource::System,
+                                true,
+                            )
+                        })
+                    {
+                        return Ok(());
+                    }
                     let report = self
                         .report_tasks
                         .iter()
@@ -10216,26 +10083,21 @@ impl Claude {
                             },
                         ),
                     };
-                    let recorded = ["skip_transcript", "ambient"]
-                        .iter()
-                        .all(|key| frame.get(key).and_then(Value::as_bool) != Some(true));
-                    if recorded {
-                        let mut content = live_notification(frame, &description, kind);
-                        self.command_delivery(
-                            &mut content,
-                            string(frame, "tool_use_id"),
-                            string(frame, "status"),
-                            string(frame, "summary"),
-                        );
-                        self.deduplicate(&mut content);
-                        step.events.push(Event::Item(Item {
-                            id: format!("claude-notification:{task}:{}", string(frame, "uuid")),
-                            role: Role::User,
-                            content,
-                            started_at: None,
-                            at: None,
-                        }));
-                    }
+                    let mut content = live_notification(frame, &description, kind);
+                    self.command_delivery(
+                        &mut content,
+                        string(frame, "tool_use_id"),
+                        string(frame, "status"),
+                        string(frame, "summary"),
+                    );
+                    self.deduplicate(&mut content);
+                    step.events.push(Event::Item(Item {
+                        id: format!("claude-notification:{task}:{}", string(frame, "uuid")),
+                        role: Role::User,
+                        content,
+                        started_at: None,
+                        at: None,
+                    }));
                 }
             }
             // The summary that follows marks the boundary in the transcript.
@@ -10999,6 +10861,13 @@ impl History {
             .into_iter()
             .flatten()
             .collect();
+        if let Some(root) = saved_root {
+            saved::remember_claude(
+                root,
+                id,
+                &saved::Source::claude(config.to_owned(), cwd.to_owned()),
+            );
+        }
         Ok(history)
     }
     #[cfg(test)]
@@ -11141,7 +11010,8 @@ impl History {
             let main = value["isSidechain"].as_bool() != Some(true)
                 && value["teamName"].as_str().is_none_or(str::is_empty);
             let top_level = main && string(&value, "parent_tool_use_id").is_empty();
-            let task_notice = recorded_notification(&value).is_some()
+            let recorded_notice = recorded_notification(&value).is_some();
+            let task_notice = recorded_notice
                 || (string(&value, "type") == "system"
                     && matches!(
                         string(&value, "subtype"),
@@ -11211,10 +11081,12 @@ impl History {
                 parents.insert(parent.clone());
             }
             // A manual compaction's output repeats the summary shown above it.
-            let visible = message
-                && (!model_only(&value) || saved_context_shown(&value))
-                && main
-                && value["repeatsCompactSummary"].as_bool() != Some(true);
+            let queued_notice = top_level && recorded_notice && value["type"] == "attachment";
+            let visible = queued_notice
+                || (message
+                    && (!model_only(&value) || saved_context_shown(&value))
+                    && main
+                    && value["repeatsCompactSummary"].as_bool() != Some(true));
             // A rewritten record keeps what it first said: where it was, the
             // parent it had, and the boundary it was.
             let previous = nodes.get_mut(uuid);
@@ -12137,8 +12009,19 @@ impl History {
             let record = match self.chain[index] {
                 Link::Record(offset, len, base) => {
                     positions.insert(offset, result.len());
+                    let mut frame = self.read_record_for_start(offset, len, base)?;
+                    if frame["type"] == "attachment"
+                        && let Some(prompt) = recorded_notification(&frame)
+                    {
+                        // An attached queued command reached the model as a
+                        // user-role notice. Enqueues never enter this page.
+                        frame["type"] = json!("user");
+                        frame["isMeta"] = Value::Null;
+                        frame["origin"] = json!({"kind":"task-notification"});
+                        frame["message"] = json!({"role":"user","content":prompt});
+                    }
                     HistoryRecord {
-                        frame: self.read_record_for_start(offset, len, base)?,
+                        frame,
                         stop_markers: self.stop_markers.get(&offset).cloned().unwrap_or_default(),
                         stopped_tools: self
                             .stopped_tools
@@ -12325,7 +12208,7 @@ impl Claude {
     fn refresh_history_tail(&mut self) -> Step {
         let mut step = Step::default();
         let Some(history) = self.history.as_mut().filter(|history| {
-            !self.busy
+            !self.activity.is_busy()
                 && self
                     .session_id
                     .as_ref()
@@ -12520,6 +12403,7 @@ mod plan;
 use super::saved;
 mod stop_markers;
 mod streamed_input;
+mod streaming;
 mod tool_bodies;
 
 #[cfg(test)]

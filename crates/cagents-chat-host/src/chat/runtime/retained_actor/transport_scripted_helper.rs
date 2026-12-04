@@ -1,9 +1,11 @@
-//! A scripted retained helper for daemon tests. It answers the semantic
-//! outcome methods (`state`, source recognition, the outbox and loss
-//! acknowledgements) from a script the test edits, through the real proxy and
-//! socket exchange, without a provider or a helper process.
+//! A scripted retained helper for daemon tests. It serves semantic outcomes
+//! and cached reads through the real proxy and socket exchange, without a
+//! provider or a helper process. A held reply leaves other connections free.
 use super::*;
-use std::sync::atomic::AtomicBool;
+use crate::terminal_ipc::ServerResponse;
+use std::sync::{atomic::AtomicBool, mpsc};
+
+type PendingReply<T> = mpsc::Sender<mpsc::Sender<T>>;
 
 /// What the scripted helper reports and what the daemon asked of it.
 #[derive(Default)]
@@ -16,6 +18,9 @@ pub struct Script {
     pub outbox_ack: u64,
     /// Every method the daemon called, in order.
     pub calls: Vec<String>,
+    changed: u64,
+    pending_presentation: Option<PendingReply<ServerResponse>>,
+    pending_json: BTreeMap<&'static str, PendingReply<Value>>,
 }
 
 impl Script {
@@ -43,25 +48,25 @@ impl ScriptedHelper {
         let listener = crate::descriptor::bind(&socket).unwrap();
         let actor = RemoteActor::scripted_fixture(socket.clone(), source.clone(), scope);
         let template = actor.state().as_ref().clone();
-        let script = Arc::new(Mutex::new(Script::default()));
+        let script = Arc::new(Mutex::new(Script {
+            changed: template.changed,
+            ..Script::default()
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let server = thread::spawn({
             let script = script.clone();
             let stop = stop.clone();
             move || {
-                let mut changed = template.changed;
-                for stream in listener.incoming() {
-                    if stop.load(Ordering::Acquire) {
-                        return;
+                thread::scope(|scope| {
+                    for stream in listener.incoming() {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Ok(stream) = stream else { continue };
+                        let (template, script) = (&template, &script);
+                        scope.spawn(move || serve_connection(stream, template, script));
                     }
-                    let Ok(stream) = stream else { continue };
-                    let Ok(request) = receive::<Invocation>(&stream, TIMEOUT) else {
-                        continue;
-                    };
-                    changed += 1;
-                    let reply = answer(&template, changed, &mut script.lock().unwrap(), request);
-                    let _ = send(&stream, &reply, TIMEOUT);
-                }
+                });
             }
         });
         (
@@ -75,19 +80,80 @@ impl ScriptedHelper {
             },
         )
     }
+
+    /// Hand the test a reply sender once the helper receives the next read.
+    pub fn hold_next_presentation(&self) -> mpsc::Receiver<mpsc::Sender<ServerResponse>> {
+        let (received, pending) = mpsc::channel();
+        assert!(
+            self.script
+                .lock()
+                .unwrap()
+                .pending_presentation
+                .replace(received)
+                .is_none(),
+            "a presentation is already scripted"
+        );
+        pending
+    }
+
+    /// Hand the test a JSON reply sender when the named method next arrives.
+    pub fn hold_next_json(&self, method: &'static str) -> mpsc::Receiver<mpsc::Sender<Value>> {
+        let (received, pending) = mpsc::channel();
+        assert!(
+            self.script
+                .lock()
+                .unwrap()
+                .pending_json
+                .insert(method, received)
+                .is_none(),
+            "a reply for {method} is already scripted"
+        );
+        pending
+    }
 }
 
-fn answer(
-    template: &Resident,
-    changed: u64,
-    script: &mut Script,
-    request: Invocation,
-) -> Result<Value, String> {
+fn serve_connection(stream: UnixStream, template: &Resident, script: &Mutex<Script>) {
+    let Ok(request) = receive::<Invocation>(&stream, TIMEOUT) else {
+        return;
+    };
+    let mut script = script.lock().unwrap();
+    script.changed += 1;
     script.calls.push(request.method.clone());
+    if request.method == "presentation_binary" {
+        let pending = script.pending_presentation.take();
+        drop(script);
+        let reply = pending
+            .ok_or_else(|| "The scripted helper has no presentation reply".to_string())
+            .and_then(held_reply)
+            .map(Box::new);
+        let _ = deadline_io::send_binary_until(&stream, &reply, Instant::now() + TIMEOUT);
+    } else {
+        let reply = if let Some(pending) = script.pending_json.remove(request.method.as_str()) {
+            drop(script);
+            held_reply(pending)
+        } else {
+            let reply = answer(template, &mut script, request);
+            drop(script);
+            reply
+        };
+        let _ = send(&stream, &reply, TIMEOUT);
+    }
+}
+
+fn held_reply<T>(pending: PendingReply<T>) -> Result<T, String> {
+    let (reply, response) = mpsc::channel();
+    pending.send(reply).map_err(|error| error.to_string())?;
+    response
+        .recv_timeout(TIMEOUT)
+        .map_err(|error| error.to_string())
+}
+
+fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Result<Value, String> {
     match request.method.as_str() {
+        "presentation_codec" => Ok(json!(true)),
         "state" => {
             let mut resident = template.clone();
-            resident.changed = changed;
+            resident.changed = script.changed;
             resident.confirmed_session = script.confirmed_session.clone();
             resident.continuity_loss = script.continuity_loss.clone();
             resident.retained_runs = script.retained_runs.clone();

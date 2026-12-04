@@ -7,6 +7,7 @@ mod settled_publication;
 mod settlement;
 mod view_index;
 
+use super::reconciliation_timing::{Pass, Stage, measure};
 use super::*;
 use crate::revision::Revisioned;
 use crate::workspace_model::{
@@ -34,10 +35,11 @@ struct LocalViews {
 /// card and what is layered over it, so a pane that matches its baseline is
 /// never copied.
 enum LocalPane<'a> {
-    /// A terminal whose start has not saved, held as its view lists it.
+    /// A pane held as its view lists it while its saved descriptor settles.
     Held(&'a Pane),
     Card {
         card: &'a CardState,
+        kind: &'a CardKind,
         title: &'a str,
         user_title: Option<&'a String>,
         pending_terminal_start: bool,
@@ -51,6 +53,7 @@ impl<'p> LocalPane<'p> {
             Self::Held(pane) => pane.clone(),
             Self::Card {
                 card,
+                kind,
                 title,
                 user_title,
                 pending_terminal_start,
@@ -61,7 +64,7 @@ impl<'p> LocalPane<'p> {
                 user_title: user_title.cloned(),
                 pending_terminal_start,
                 width_fraction: card.width_fraction,
-                kind: views::shared_kind(&card.kind),
+                kind: views::shared_kind(kind),
                 scope: scope.map(Path::to_owned),
             },
         }
@@ -85,6 +88,7 @@ impl<'p> LocalPane<'p> {
             Self::Held(held) => held == pane,
             Self::Card {
                 card,
+                kind,
                 title,
                 user_title,
                 pending_terminal_start,
@@ -105,7 +109,7 @@ impl<'p> LocalPane<'p> {
                     && *shared_pending == pending_terminal_start
                     && *shared_width == card.width_fraction
                     && shared_scope.as_deref() == scope
-                    && views::is_shared_kind(&card.kind, shared_kind)
+                    && views::is_shared_kind(kind, shared_kind)
             }
         }
     }
@@ -1981,6 +1985,7 @@ impl Cagents {
         }
         Some(LocalPane::Card {
             card,
+            kind: self.held_reopening_kind(scope, id).unwrap_or(&card.kind),
             title: self
                 .held_reported_title(scope, id)
                 .unwrap_or(card.title.as_str()),
@@ -2610,10 +2615,15 @@ impl Cagents {
     }
 
     pub(super) fn reject_pane_transfer(&mut self, operation: uuid::Uuid, error: String) {
+        if !self.shared_views.is_requested_transfer(operation) {
+            return;
+        }
         self.shared_views.refused(operation);
-        self.status = Some(TransientNotice::warning(format!(
-            "Could not move pane: {error}"
-        )));
+        self.report_notice(
+            TransientNotice::warning("Could not move pane")
+                .with_details(error)
+                .answering_request(),
+        );
     }
 
     pub(super) fn publish_new_managed_pane(&mut self, scope: Scope, card: CardId) {
@@ -3841,6 +3851,11 @@ impl Cagents {
     }
 
     pub(super) fn reconcile_shared_views(&mut self) -> Task<Message> {
+        let _timing = Pass::start(
+            "all",
+            self.durable.cards.len(),
+            self.workspace_model.views.len(),
+        );
         let projected = self.reconcile_shared_views_in(None);
         // Acknowledging a move releases the blocker before projecting its
         // destination. Cleanup must use membership after that projection.
@@ -3861,6 +3876,11 @@ impl Cagents {
         {
             return self.reconcile_shared_views();
         }
+        let _timing = Pass::start(
+            "presentation",
+            self.durable.cards.len(),
+            self.workspace_model.views.len(),
+        );
         self.reconcile_shared_views_with(ViewProjection::Selected(scopes), None)
     }
 
@@ -3880,6 +3900,11 @@ impl Cagents {
         repositories: &[&Path],
         adopted: &HashSet<Scope>,
     ) -> Task<Message> {
+        let _timing = Pass::start(
+            "structural",
+            self.durable.cards.len(),
+            self.workspace_model.views.len(),
+        );
         self.reconcile_shared_views_in(Some((repositories, adopted)))
     }
 
@@ -4093,6 +4118,7 @@ impl Cagents {
         projection: ViewProjection<'_>,
         topology: Option<&ViewScopeTopology<'_>>,
     ) -> Task<Message> {
+        self.validate_reopening_chat_panes();
         // Capture before alias or canonical removal can detach a pane. All
         // views in this snapshot share one final camera/visibility projection.
         let viewport = self.workspace.capture_viewport_anchor();
@@ -4113,8 +4139,11 @@ impl Cagents {
             if presentation { selected } else { structural }
         };
         if !presentation {
-            self.shared_views.prune_restoration_requests(&self.durable);
-            self.admit_existing_views_with_topology(selected, topology);
+            {
+                let _admission = measure(Stage::Admission);
+                self.shared_views.prune_restoration_requests(&self.durable);
+                self.admit_existing_views_with_topology(selected, topology);
+            }
             phase.mark("shared_admit");
             // A delayed tombstone must not borrow a newer local actor's identity.
             // Record only raw authoritative panes, never the pending overlay below.
@@ -4348,6 +4377,7 @@ impl Cagents {
             }
         }
         phase.mark(stage("selected_prepare", "shared_worktrees"));
+        let projection_timing = measure(Stage::Projection);
         // Whether the registry lists a pane, read once for every pane this
         // pass projects rather than by a walk of every view for each.
         let listed = self.registry_listed_panes();
@@ -4432,6 +4462,7 @@ impl Cagents {
         if let Some(facts) = facts {
             self.shared_views.projection_view_facts = facts;
         }
+        drop(projection_timing);
         if !presentation {
             phase.mark("shared_project");
         }
@@ -4443,6 +4474,7 @@ impl Cagents {
         // and local/default intentions still use the ordinary publisher.
         // Held reported titles stay held: publishing them on every view
         // acknowledgment would publish each title again as its own echo.
+        let save_timing = measure(Stage::Save);
         self.save_projected_workspace(presentation, |app| {
             let revision =
                 matches!(projection, ViewProjection::All).then(|| app.view_topology_revision());
@@ -4468,6 +4500,7 @@ impl Cagents {
                 .then(|| settled_publication::Inputs::capture(app, revision).reconciled());
             }
         });
+        drop(save_timing);
         phase.mark(stage("selected_save", "shared_save"));
         tasks.push(self.run_deferred_default_pane());
         // A closed pane a view brought back after its conversation stopped
@@ -5166,12 +5199,22 @@ impl Cagents {
                 tasks.push(pending);
                 current.extend(saved_copy);
             }
-            self.return_to_shared_chat_admission(pane.id);
-            self.prepare_shared_chat_upgrade(pane);
-            if self.chat_awaiting_admission(pane.id) {
-                let (task, saved_copy) = self.admit_shared_chat(pane);
-                tasks.push(task);
-                current.extend(saved_copy);
+            let reopening = self.project_reopening_chat(view, pane);
+            let deferred = if reopening.is_none() {
+                self.defer_reopening_admission(pane)
+            } else {
+                None
+            };
+            let keeps_reopening = reopening.is_some() || deferred.is_some();
+            if let Some(checkpoint) = reopening {
+                tasks.push(checkpoint);
+            } else if deferred.is_none() {
+                self.prepare_shared_chat_upgrade(pane);
+                if self.chat_awaiting_admission(pane.id) {
+                    let (task, saved_copy) = self.admit_shared_chat(pane);
+                    tasks.push(task);
+                    current.extend(saved_copy);
+                }
             }
             let keep_live = self.observe_terminal_save(pane);
             if !keep_live {
@@ -5282,8 +5325,9 @@ impl Cagents {
                             (CardKind::Chat(a), CardKind::Chat(b)) => a.id == b.id,
                             (a, b) => a == b,
                         };
-                        if let (CardKind::Chat(saved), CardKind::Chat(canonical)) =
-                            (&*saved, &pane.kind)
+                        if !keeps_reopening
+                            && let (CardKind::Chat(saved), CardKind::Chat(canonical)) =
+                                (&*saved, &pane.kind)
                         {
                             self.adopt_shared_chat_identity(pane.id, saved, canonical);
                         }
@@ -5326,7 +5370,7 @@ impl Cagents {
                             self.sidebar_state.forget_card_attention(pane.id);
                         }
                     }
-                    let mut kind = if keep_live {
+                    let mut kind = if keep_live || deferred == Some(true) {
                         saved
                     } else {
                         Cow::Borrowed(&pane.kind)
@@ -5393,12 +5437,12 @@ impl Cagents {
                         existence: Existence::Open,
                         kind: pane.kind.clone(),
                     };
-                    let durable = Arc::make_mut(&mut self.durable);
-                    if let Some(existing) = durable.cards.iter_mut().find(|card| card.id == pane.id)
-                    {
-                        *existing = card.into();
+                    let position = self.card_index(pane.id);
+                    let cards = &mut Arc::make_mut(&mut self.durable).cards;
+                    if let Some(position) = position {
+                        cards.replace(position, card);
                     } else {
-                        durable.cards.push(card);
+                        cards.push(card);
                     }
                     // A pane arriving from another window starts here unseen
                     // and unstarted, whatever this window last held for it.
@@ -5691,6 +5735,7 @@ impl Cagents {
     /// Reads `card_indices`, so a caller first brings them up to date.
     fn closed_here(&self, id: CardId) -> bool {
         self.card_indices
+            .positions
             .get(&id)
             .and_then(|index| self.durable.cards.get(*index))
             .is_some_and(|card| {

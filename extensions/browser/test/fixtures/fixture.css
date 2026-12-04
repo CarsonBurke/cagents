@@ -1,0 +1,117 @@
+:root {
+  color-scheme: light;
+  --bgColor-default: #fff;
+  --bgColor-muted: #f6f8fa;
+  --fgColor-default: #1f2328;
+  --fgColor-muted: #59636e;
+  --fgColor-accent: #0969da;
+  --borderColor-default: #d1d9e0;
+  --button-default-bgColor-rest: #f6f8fa;
+  --button-default-bgColor-hover: #eff2f5;
+  --button-default-borderColor-rest: #d1d9e0;
+  --button-default-borderColor-hover: #c1c8d0;
+  --overlay-bgColor: #fff;
+}
+
+:root[data-color-mode="dark"] {
+  color-scheme: dark;
+  --bgColor-default: #0d1117;
+  --bgColor-muted: #151b23;
+  --fgColor-default: #f0f6fc;
+  --fgColor-muted: #9198a1;
+  --fgColor-accent: #4493f8;
+  --borderColor-default: #3d444d;
+  --button-default-bgColor-rest: #212830;
+  --button-default-bgColor-hover: #2a313c;
+  --button-default-borderColor-rest: #3d444d;
+  --button-default-borderColor-hover: #505963;
+  --overlay-bgColor: #151b23;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+
+a { color: inherit; text-decoration: none; }
+a:hover { color: var(--fgColor-accent); text-decoration: underline; }
+h1, h3, p { margin: 0; }
+
+.fixture-global, .fixture-tabs {
+  display: flex;
+  align-items: center;
+  padding-inline: 28px;
+  gap: 24px;
+  min-height: 56px;
+  background: var(--bgColor-muted);
+}
+
+.fixture-global strong { font-size: 19px; }
+.fixture-tabs {
+  min-height: 46px;
+  border-bottom: 1px solid var(--borderColor-default);
+}
+
+.fixture-tabs a, .fixture-detail-tabs a { padding: 12px 0; }
+.fixture-tabs [aria-current="page"] { border-bottom: 2px solid #fd8c73; font-weight: 600; }
+main { max-width: 1120px; margin: 26px auto; padding: 0 32px; }
+main h1 { font-size: 28px; font-weight: 400; line-height: 1.25; }
+react-app { display: block; }
+
+.fixture-search {
+  margin: 16px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--borderColor-default);
+  border-radius: 6px;
+  color: var(--fgColor-muted);
+}
+
+[data-listview-component="items-list"] {
+  list-style: none;
+  border: 1px solid var(--borderColor-default);
+  border-radius: 8px;
+  padding: 0;
+}
+
+[data-listview-component="items-list"] > li { padding: 11px 16px; }
+[data-listview-component="items-list"] > li + li { border-top: 1px solid var(--borderColor-default); }
+[data-listview-item-title-container] { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+[data-listview-item-title-container] h3 { font-size: 15px; }
+[class*="trailingBadgesContainer"] { display: inline-flex; gap: 4px; }
+[class*="trailingBadgesContainer"] span[class*="prc-Label"] {
+  display: inline-block;
+  padding: 0 7px;
+  border: 1px solid var(--borderColor-default);
+  border-radius: 20px;
+  font-size: 11px;
+}
+
+.fixture-meta { color: var(--fgColor-muted); font-size: 12px; }
+[data-component="PageHeader"] { display: flex; align-items: start; gap: 12px; }
+[data-component="TitleArea"], [class*="titleWithAction"] { display: flex; align-items: baseline; flex-wrap: wrap; }
+[data-component="TitleArea"] { flex: 1; }
+[data-component="PH_Actions"]:empty { display: none; }
+[class*="issueNumberText"], [class*="titleSuffix"] { color: var(--fgColor-muted); }
+[class*="titleSuffix"] { margin-inline-start: 8px; font-size: 28px; }
+
+.fixture-native {
+  border: 1px solid #238636;
+  border-radius: 6px;
+  background: #238636;
+  color: white;
+  padding: 5px 12px;
+  white-space: nowrap;
+}
+
+.fixture-state { padding: 12px 0 16px; color: var(--fgColor-muted); }
+.fixture-state strong { border-radius: 20px; color: white; background: #8250df; padding: 5px 12px; }
+.fixture-detail-tabs { display: flex; gap: 24px; border-bottom: 1px solid var(--borderColor-default); }
+.fixture-detail-tabs a:first-child { border-bottom: 2px solid #fd8c73; }
+.fixture-conversation { margin-top: 16px; max-width: 720px; border: 1px solid var(--borderColor-default); border-radius: 6px; }
+.fixture-conversation header { padding: 10px 14px; background: var(--bgColor-muted); border-bottom: 1px solid var(--borderColor-default); }
+.fixture-conversation p { padding: 14px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
