@@ -1,0 +1,194 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fixtures, github, launchExtension, panelControl, replay } from "./chromium.mjs";
+
+const trigger = ".cagents-browser-trigger";
+const menu = "[data-cagents-menu]";
+const notices = ".cagents-browser-notices";
+const open = (page, number) => page.getByRole("button", { name: `cagents commands for #${number}`, exact: true });
+
+test("PR and issue lists add one control per row and survive Turbo restores", async (t) => {
+  const app = await launchExtension();
+  t.after(app.close);
+  const { page } = app;
+
+  await page.goto(`${github}/cli/cli/pulls`);
+  await open(page, 15192).waitFor();
+  assert.equal(await page.locator(trigger).count(), 5);
+  assert.deepEqual(await app.requests(), []);
+
+  await open(page, 15192).click();
+  const choice = await panelControl(page, menu, ".choice", "Review with a focus");
+  await page.evaluate(() => {
+    document.querySelector('[data-listview-component="items-list"] > li').addEventListener("click", () => {
+      document.documentElement.dataset.rowClicked = "true";
+    });
+  });
+  await page.mouse.click(choice.x, choice.y);
+  await panelControl(page, menu, "textarea");
+  assert.equal(await page.locator("html").getAttribute("data-row-clicked"), null);
+  await page.evaluate(() => {
+    const app = document.querySelector("react-app");
+    app.replaceWith(app.cloneNode(true));
+    document.dispatchEvent(new Event("turbo:render"));
+  });
+  await open(page, 15192).click();
+  assert.ok((await panelControl(page, menu, ".choice", "Review pull request")).focused);
+  assert.equal(await page.locator(trigger).count(), 5);
+  assert.equal(await page.locator(menu).count(), 1);
+
+  const html = await readFile(join(fixtures, "issue-list.html"), "utf8");
+  await page.evaluate((html) => {
+    history.pushState({}, "", "/cli/cli/issues");
+    const issues = new DOMParser().parseFromString(html, "text/html");
+    document.querySelector("react-app").replaceWith(issues.querySelector("react-app"));
+    document.dispatchEvent(new Event("turbo:render"));
+  }, html);
+  await open(page, 15229).waitFor();
+  assert.equal(await page.locator(trigger).count(), 5);
+  assert.equal(await page.locator(menu).count(), 0);
+  await open(page, 15229).click();
+  assert.equal((await panelControl(page, menu, "[role='status'], .choice", "Triage issue")).text,
+    "Triage issueSummarize the report and suggest the next step.");
+  assert.equal(await page.locator(menu).evaluate((host) => host.shadowRoot), null);
+  await page.keyboard.press("Escape");
+  await open(page, 15229).evaluate((button) => button.remove());
+  await open(page, 15229).waitFor();
+  assert.equal(await page.locator(trigger).count(), 5);
+});
+
+test("a retained detail heading is refreshed after its text changes", async (t) => {
+  const app = await launchExtension();
+  t.after(app.close);
+  const { page } = app;
+  await page.goto(`${github}/cli/cli/issues/10000`);
+  await open(page, 10000).waitFor();
+  await page.evaluate(() => {
+    history.pushState({}, "", "/other/repo/issues/10000");
+    document.dispatchEvent(new Event("turbo:render"));
+  });
+  await open(page, 10000).waitFor({ state: "detached" });
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="issue-title"]').lastChild.nodeValue = "A report in the new repository";
+  });
+  await open(page, 10000).click();
+  await panelControl(page, menu, ".choice", "Triage issue");
+});
+
+test("PR detail runs the selected command from the keyboard with bounded inline input", async (t) => {
+  const app = await launchExtension({ viewport: { width: 440, height: 660 } });
+  t.after(app.close);
+  const { page } = app;
+  const consoleErrors = [];
+  page.on("pageerror", (error) => consoleErrors.push(error.message));
+  await page.goto(`${github}/cli/cli/pull/10020`);
+  const control = open(page, 10020);
+  await control.waitFor();
+  assert.equal(await page.locator(trigger).count(), 1);
+
+  await control.evaluate((button) => button.click());
+  assert.equal(await page.locator(menu).count(), 0);
+  await control.press("Enter");
+  const first = await panelControl(page, menu, ".choice", "Review pull request");
+  assert.equal(first.focused, true);
+  assert.ok(first.x > 0 && first.x < 440);
+  await page.keyboard.press("Escape");
+  assert.equal(await control.evaluate((button) => document.activeElement === button), true);
+
+  const runWithFocus = async (input) => {
+    await control.press("Enter");
+    await panelControl(page, menu, ".choice", "Review pull request");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+    assert.equal((await panelControl(page, menu, "textarea")).focused, true);
+    await page.keyboard.insertText(input);
+    await panelControl(page, menu, "button.run", "Run", { syntheticClick: true });
+    assert.equal(await page.locator(menu).count(), 1);
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+  };
+
+  await runWithFocus("🙂".repeat(1025));
+  assert.match((await panelControl(page, menu, ".input-error")).text, /4 KiB/);
+  assert.equal((await app.requests()).filter(({ op }) => op === "run_command").length, 0);
+  await page.keyboard.press("Escape");
+
+  for (let index = 0; index < 2; index++) {
+    await runWithFocus(replay.run_command.request.params.input);
+    const success = await panelControl(page, notices, ".notice:last-child [role='status']", 'Started "Review with a focus"');
+    assert.match(success.text, /on #10020 · Open in cagents$/);
+  }
+  const frames = await app.requests();
+  const { version } = frames[0].client;
+  assert.match(version, /^\d+\.\d+\.\d+$/);
+  assert.deepEqual(frames[0], {
+    ...replay.hello.request, client: { ...replay.hello.request.client, version },
+  });
+  const runs = frames.filter(({ op }) => op === "run_command");
+  const { idempotency_key: _, ...expected } = replay.run_command.request.params;
+  assert.equal(runs.length, 2);
+  for (const { params: { idempotency_key: key, ...params } } of runs) {
+    assert.match(key, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(params, expected);
+  }
+  assert.notEqual(runs[0].params.idempotency_key, runs[1].params.idempotency_key);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test("issue detail uses dark theme colors and explains run failures", async (t) => {
+  const app = await launchExtension({ response: "unknown_repository" });
+  t.after(app.close);
+  const { page } = app;
+  await page.goto(`${github}/cli/cli/issues/10000?dark`);
+  const control = open(page, 10000);
+  assert.equal(await control.evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(33, 40, 48)");
+  await control.click();
+  const triage = await panelControl(page, menu, ".choice", "Triage issue");
+  await page.mouse.click(triage.x, triage.y);
+  await panelControl(page, notices, ".notice", "This repository is not registered as a cagents project.");
+  const frames = await app.requests();
+  const run = frames.find(({ op }) => op === "run_command");
+  assert.deepEqual(run.params.subject, { host: "github.com", owner: "cli", repo: "cli", kind: "issue", number: 10000 });
+  assert.equal("input" in run.params, false);
+
+  await app.respondWith("already_running");
+  await control.click();
+  await panelControl(page, menu, ".choice", "Triage issue");
+  await page.keyboard.press("Enter");
+  const action = await panelControl(page, notices, "a", "Open");
+  assert.equal(action.text, "Open");
+  assert.equal(action.href, `cagents://conversation/${replay.run_command.reply.session}`);
+
+  await app.respondWith("daemon_unavailable");
+  await control.click();
+  await panelControl(page, menu, ".menu-status", "The cagents daemon is unavailable.");
+  assert.equal((await panelControl(page, menu, "a", "Open cagents")).href, "cagents://open");
+});
+
+test("opening a menu explains version mismatch and retries on the next open", async (t) => {
+  const app = await launchExtension({ response: "unsupported_api" });
+  t.after(app.close);
+  const { page } = app;
+  await page.goto(`${github}/cli/cli/issues/10000`);
+  const control = open(page, 10000);
+  await control.click();
+  await panelControl(page, menu, ".menu-status", "use different protocol versions.");
+  await page.keyboard.press("Escape");
+  await app.respondWith("");
+  await control.click();
+  await panelControl(page, menu, ".choice", "Triage issue");
+  assert.equal((await app.requests()).filter(({ type }) => type === "hello").length, 2);
+});
+
+test("opening a menu gives the installer command when the native host is missing", async (t) => {
+  const app = await launchExtension({ host: false });
+  t.after(app.close);
+  const { page } = app;
+  await page.goto(`${github}/cli/cli/issues/10000`);
+  await open(page, 10000).click();
+  await panelControl(page, menu, ".menu-status", "The cagents browser host is not installed.");
+  await panelControl(page, menu, "code", "cagents browser-extension install");
+});

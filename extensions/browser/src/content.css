@@ -1,0 +1,38 @@
+.cagents-browser-trigger {
+  appearance: none;
+  align-items: center;
+  display: inline-flex;
+  flex: none;
+  vertical-align: middle;
+  gap: 5px;
+  margin-inline-start: 8px;
+  padding: 2px 8px;
+  min-block-size: 26px;
+  color: var(--fgColor-default, var(--color-fg-default, CanvasText));
+  background: var(--button-default-bgColor-rest, var(--color-btn-bg, ButtonFace));
+  border: 1px solid var(--button-default-borderColor-rest, var(--color-btn-border, GrayText));
+  border-radius: 6px;
+  cursor: pointer;
+  font: 500 12px/1.5 var(--fontStack-system, system-ui, sans-serif);
+}
+
+.cagents-browser-trigger:hover,
+.cagents-browser-trigger[aria-expanded="true"] {
+  background: var(--button-default-bgColor-hover, var(--color-btn-hover-bg, ButtonFace));
+  border-color: var(--button-default-borderColor-hover, var(--color-btn-hover-border, GrayText));
+}
+
+.cagents-browser-trigger:focus-visible {
+  outline: 2px solid var(--focus-outlineColor, var(--color-accent-fg, Highlight));
+  outline-offset: 2px;
+}
+
+.cagents-browser-trigger > span {
+  color: var(--fgColor-muted, var(--color-fg-muted, GrayText));
+  font-size: 10px;
+}
+
+.cagents-browser-trigger--detail {
+  align-self: center;
+  margin-block: 4px;
+}
