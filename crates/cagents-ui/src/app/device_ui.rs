@@ -341,6 +341,7 @@ pub(super) struct State {
     worktree_branch: String,
     worktree_source: Option<WorktreeSource>,
     commit_message: String,
+    commit_message_edited: bool,
     busy: bool,
     /// The device this window is switching to, until the switch settles.
     switching: Option<String>,
@@ -585,6 +586,7 @@ impl Default for State {
             worktree_branch: String::new(),
             worktree_source: None,
             commit_message: String::new(),
+            commit_message_edited: false,
             busy: false,
             switching: None,
             load: Default::default(),
@@ -1633,6 +1635,7 @@ impl Cagents {
             }
             Action::CommitMessage(value) => {
                 self.device_ui.commit_message = value;
+                self.device_ui.commit_message_edited = true;
                 return Task::none();
             }
             Action::Edit(action) => {
@@ -1869,6 +1872,16 @@ impl Cagents {
                         if matches!(
                             pending,
                             Some(Operation::Git {
+                                operation: GitOperation::Commit { .. },
+                                ..
+                            })
+                        ) && !self.device_ui.commit_message_edited
+                        {
+                            self.device_ui.commit_message.clear();
+                        }
+                        if matches!(
+                            pending,
+                            Some(Operation::Git {
                                 operation: GitOperation::Worktrees
                                     | GitOperation::CreateWorktree { .. }
                                     | GitOperation::RemoveWorktree { .. },
@@ -1995,6 +2008,9 @@ impl Cagents {
 
     fn start_device_operation(&mut self, operation: Operation) -> Task<Message> {
         if let Operation::Git { operation, .. } = &operation {
+            if matches!(operation, GitOperation::Commit { .. }) {
+                self.device_ui.commit_message_edited = false;
+            }
             self.device_ui.panel = match operation {
                 GitOperation::Worktrees
                 | GitOperation::CreateWorktree { .. }
@@ -4641,6 +4657,35 @@ mod tests {
         }));
         assert_eq!(app.device_ui.output, "Git status");
         assert_eq!(app.device_ui.commit_message, "Fix startup ordering");
+    }
+
+    #[test]
+    fn committing_clears_only_an_unedited_message_on_success() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.directory = "/remote/project".into();
+        drop(app.update_device(Action::CommitMessage("Fix startup".into())));
+        for (edit, result, expected) in [
+            (None, Err("Commit rejected".into()), "Fix startup"),
+            (
+                Some("Next change"),
+                Ok(Reply::Text("Committed".into())),
+                "Next change",
+            ),
+            (None, Ok(Reply::Text("Committed again".into())), ""),
+        ] {
+            drop(app.update_device(Action::Git(GitOperation::Commit {
+                message: app.device_ui.commit_message.clone(),
+            })));
+            if let Some(edit) = edit {
+                drop(app.update_device(Action::CommitMessage(edit.into())));
+            }
+            drop(app.update_device(Action::Loaded {
+                generation: app.device_ui.generation,
+                result,
+            }));
+            assert_eq!(app.device_ui.commit_message, expected);
+            assert!(!app.device_ui.busy);
+        }
     }
 
     #[test]
