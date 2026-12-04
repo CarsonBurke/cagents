@@ -391,10 +391,15 @@ impl Record {
         }
     }
 
-    fn path(&self, directory: &Path) -> PathBuf {
-        directory.join(format!("{}.json", self.terminal))
+    fn file_name(&self) -> String {
+        format!("{}.json", self.terminal)
     }
 
+    fn path(&self, directory: &Path) -> PathBuf {
+        directory.join(self.file_name())
+    }
+
+    /// Publishes a complete record without replacing existing evidence.
     /// Writes without fsync: the record carries its boot ID, so no reader
     /// accepts it after an OS crash, and the page cache serves every reader in
     /// this boot. An fsync on a disk-backed runtime directory can instead hold
@@ -402,24 +407,36 @@ impl Record {
     #[cfg(any(feature = "host", test))]
     pub fn create(&self, directory: &Path) -> io::Result<()> {
         use std::io::Write;
-        let path = self.path(directory);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)?;
-        let identity = file.metadata()?;
-        let result = (|| {
-            serde_json::to_writer(&mut file, self).map_err(io::Error::other)?;
-            file.flush()
-        })();
-        if result.is_err()
-            && fs::symlink_metadata(&path).is_ok_and(|actual| {
-                actual.dev() == identity.dev() && actual.ino() == identity.ino()
+
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        self.publish(directory, |file| file.write_all(&bytes))
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn publish(
+        &self,
+        directory: &Path,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use crate::fs_safety::{self, Root};
+
+        let directory = Root::open_local(directory)?;
+        // The temporary name has no .json extension, so an interrupted write
+        // leaves no candidate for the strict ownership scan to read.
+        let (mut file, temporary) =
+            fs_safety::create_temporary_in(&directory, 0o600).map_err(io::Error::other)?;
+        let result = write(&mut file).and_then(|()| {
+            let name = self.file_name();
+            fs_safety::rename_new_within(&directory, &temporary, name.as_ref()).map_err(|error| {
+                if error.is_already_exists() {
+                    io::Error::new(io::ErrorKind::AlreadyExists, error)
+                } else {
+                    io::Error::other(error)
+                }
             })
-        {
-            let _ = fs::remove_file(path);
+        });
+        if result.is_err() {
+            let _ = fs_safety::unlink_within(&directory, &temporary);
         }
         result
     }
@@ -805,6 +822,64 @@ fn discover_inner(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn partial_publication_stays_out_of_the_strict_census() {
+        use std::io::Write;
+
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-publication-").unwrap();
+        let directory = directory.path();
+        let live = record();
+        let observe = || {
+            observe_records(
+                directory,
+                observed_directory(directory).unwrap().unwrap(),
+                live.kind,
+                &live.boot,
+                |_| true,
+            )
+        };
+
+        let error = live
+            .publish(directory, |file| {
+                file.write_all(b"{")?;
+                // This is also the filesystem state if the writer dies here.
+                assert!(!live.path(directory).exists());
+                assert!(observe().unwrap().is_empty());
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
+
+        live.create(directory).unwrap();
+        assert_eq!(observe().unwrap().as_slice(), std::slice::from_ref(&live));
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+
+        fs::write(live.path(directory), b"{").unwrap();
+        assert!(observe().is_err());
+    }
+
+    #[test]
+    fn publication_preserves_a_record_created_while_staging() {
+        use std::io::Write;
+
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-publication-").unwrap();
+        let directory = directory.path();
+        let winner = record();
+        let mut pending = winner.clone();
+        pending.version += 1;
+
+        let error = pending
+            .publish(directory, |file| {
+                file.write_all(&serde_json::to_vec(&pending)?)?;
+                winner.create(directory)
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(read(&winner.path(directory)).unwrap(), winner);
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+    }
 
     #[test]
     fn retained_close_receipts_do_not_spend_the_discovery_budget() {
