@@ -8,7 +8,7 @@ use crate::chat::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::Read,
 };
@@ -21,6 +21,7 @@ const MAX_IMAGE: u64 =
 /// adapters retain a comparable amount of a session's tool history.
 const MAX_CALLS: usize = 128;
 const MAX_CHILDREN: usize = 32;
+const MAX_ROSTER_FINISHED: usize = 256;
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let mut spec = ProcessSpec::from(&launch.recipe);
@@ -172,7 +173,7 @@ struct Omp {
     child_requests: HashMap<String, String>,
     subscribed: bool,
     subscription_request: Option<String>,
-    children_request: Option<String>,
+    children_request: Option<ChildRosterRequest>,
     child_loaded: std::collections::HashSet<String>,
     /// Children a description has named. OMP's progress frames may carry
     /// only the agent's type, which must not rename one back to it.
@@ -191,6 +192,13 @@ struct Omp {
 struct StateRequest {
     id: String,
     activity: ActivityStamp,
+}
+
+struct ChildRosterRequest {
+    id: String,
+    /// Finished IDs can outlive their cache entries while the roster is in flight.
+    /// `None` means too many children finished to reconcile the reply safely.
+    finished: Option<HashSet<String>>,
 }
 
 /// Old OMP can stop between loops without emitting a terminal agent_end.
@@ -507,14 +515,23 @@ impl Omp {
         ] {
             step.writes.push(self.request(kind));
         }
-        if self.children_request.is_none() {
-            let request = self.request("get_subagents");
-            self.children_request = Some(text(&request, "id").into());
-            step.writes.push(request);
-        }
+        self.request_child_roster(&mut step);
         step
     }
+    fn request_child_roster(&mut self, step: &mut Step) {
+        if self.children_request.is_none() {
+            let request = self.request("get_subagents");
+            self.children_request = Some(ChildRosterRequest {
+                id: text(&request, "id").into(),
+                finished: Some(self.child_finished.iter().cloned().collect()),
+            });
+            step.writes.push(request);
+        }
+    }
     fn child(&mut self, id: &str) -> Option<&mut Child> {
+        if !valid_child_id(id) {
+            return None;
+        }
         if !self.children.contains_key(id)
             && self.children.len() >= MAX_CHILDREN
             && let Some(old) = self.child_finished.pop_front()
@@ -525,10 +542,7 @@ impl Omp {
             self.child_buffer.remove(&old);
             self.child_requests.retain(|_, id| id != &old);
         }
-        if id.is_empty()
-            || id.len() > 256
-            || (!self.children.contains_key(id) && self.children.len() >= MAX_CHILDREN)
-        {
+        if !self.children.contains_key(id) && self.children.len() >= MAX_CHILDREN {
             return None;
         }
         Some(self.children.entry(id.into()).or_default())
@@ -544,7 +558,12 @@ impl Omp {
         self.child_buffer.insert(id.into(), ChildBuffer::default());
         step.writes.push(request);
     }
-    fn child_metadata(&mut self, payload: &Value, step: &mut Step) -> Result<(), String> {
+    fn child_metadata(
+        &mut self,
+        payload: &Value,
+        started: bool,
+        step: &mut Step,
+    ) -> Result<(), String> {
         let progress = child_progress(payload);
         let id = text(progress, "id");
         let status = match text(progress, "status") {
@@ -553,6 +572,19 @@ impl Omp {
             "aborted" => ToolStatus::Stopped,
             _ => ToolStatus::Running,
         };
+        if valid_child_id(id)
+            && let Some(request) = &mut self.children_request
+            && let Some(finished) = &mut request.finished
+        {
+            if started {
+                finished.remove(id);
+            } else if status != ToolStatus::Running {
+                finished.insert(id.into());
+                if finished.len() > MAX_ROSTER_FINISHED {
+                    request.finished = None;
+                }
+            }
+        }
         if self.child(id).is_none() {
             return Ok(());
         }
@@ -1280,9 +1312,19 @@ impl Adapter for Omp {
                 } else {
                     None
                 };
+                let roster_finished = if command == "get_subagents" {
+                    let Some(request) = self
+                        .children_request
+                        .take_if(|request| frame["id"].as_str() == Some(request.id.as_str()))
+                    else {
+                        return Ok(step);
+                    };
+                    request.finished
+                } else {
+                    None
+                };
                 let pending = match command {
                     "get_messages_page" => Some(&mut self.history_request),
-                    "get_subagents" => Some(&mut self.children_request),
                     "set_subagent_subscription" => Some(&mut self.subscription_request),
                     "get_branch_messages" => Some(&mut self.branch_request),
                     "compact" => Some(&mut self.compact_request),
@@ -1593,22 +1635,19 @@ impl Adapter for Omp {
                         });
                     }
                     "get_subagents" => {
-                        // A terminal lifecycle frame can overtake the sampled roster.
-                        // Qualify all rows before admitting any, since a new child can
-                        // evict the finished entry that disqualifies a later row.
-                        let agents: Vec<_> = data["subagents"]
+                        let Some(finished) = roster_finished else {
+                            self.request_child_roster(&mut step);
+                            return Ok(step);
+                        };
+                        for agent in data["subagents"]
                             .as_array()
                             .or_else(|| data.as_array())
                             .into_iter()
                             .flatten()
+                            .filter(|agent| !finished.contains(text(child_progress(agent), "id")))
                             .take(MAX_CHILDREN)
-                            .filter(|agent| {
-                                let id = text(child_progress(agent), "id");
-                                !self.child_finished.iter().any(|finished| finished == id)
-                            })
-                            .collect();
-                        for agent in agents {
-                            self.child_metadata(agent, &mut step)?;
+                        {
+                            self.child_metadata(agent, false, &mut step)?;
                         }
                     }
                     "set_subagent_subscription" => {
@@ -1829,7 +1868,10 @@ impl Adapter for Omp {
                 }));
             }
             "subagent_lifecycle" | "subagent_progress" => {
-                self.child_metadata(&frame["payload"], &mut step)?;
+                let payload = &frame["payload"];
+                let started =
+                    frame["type"] == "subagent_lifecycle" && payload["status"] == "started";
+                self.child_metadata(payload, started, &mut step)?;
             }
             "subagent_event" => {
                 self.child_frame(
@@ -2045,6 +2087,10 @@ fn run_boundary_usage(before: &chat::Usage, messages: &Value) -> Option<chat::Us
         });
     }
     observed.then_some(usage)
+}
+
+fn valid_child_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256
 }
 
 fn child_progress(payload: &Value) -> &Value {
@@ -2982,6 +3028,113 @@ mod tests {
         assert_eq!(roster.writes[0]["subagentId"], "new");
         assert_eq!(adapter.child_finished, ["next-finished"]);
         assert_eq!(adapter.children.len(), MAX_CHILDREN);
+    }
+
+    #[test]
+    fn subagent_roster_keeps_completion_after_a_live_start_evicts_the_child() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        subagent_lifecycle(&mut adapter, "child", "started");
+        for index in 0..MAX_CHILDREN - 1 {
+            subagent_lifecycle(&mut adapter, &format!("running-{index}"), "started");
+        }
+        let request = request_subagent_roster(&mut adapter);
+        subagent_lifecycle(&mut adapter, "child", "completed");
+        subagent_lifecycle(&mut adapter, "new", "started");
+        assert!(!adapter.children.contains_key("child"));
+        assert_eq!(adapter.children.len(), MAX_CHILDREN);
+        // This child can now be evicted to admit the stale row.
+        subagent_lifecycle(&mut adapter, "running-0", "completed");
+
+        let rows = json!([{"id":"child","status":"running"}]);
+        let late = subagent_roster(&mut adapter, json!({"id":"previous"}), rows.clone());
+        assert!(late.events.is_empty());
+        let roster = subagent_roster(&mut adapter, request, rows.clone());
+        assert!(roster.events.is_empty());
+        assert!(roster.writes.is_empty());
+        assert_eq!(adapter.child_finished, ["running-0"]);
+
+        let request = request_subagent_roster(&mut adapter);
+        let current = subagent_roster(&mut adapter, request, rows);
+        assert!(matches!(current.events.as_slice(),
+            [Event::Subagent { id, status: Some(ToolStatus::Running), .. }] if id == "child"
+        ));
+    }
+
+    #[test]
+    fn subagent_roster_filters_finished_children_before_limiting_discovery() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        let mut rows = Vec::new();
+        for index in 0..MAX_CHILDREN {
+            let id = format!("finished-{index}");
+            subagent_lifecycle(&mut adapter, &id, "completed");
+            rows.push(json!({"id":id,"status":"running"}));
+        }
+        rows.push(json!({"id":"new","status":"running"}));
+
+        let request = request_subagent_roster(&mut adapter);
+        let roster = subagent_roster(&mut adapter, request, Value::Array(rows));
+        assert!(matches!(roster.events.as_slice(),
+            [Event::Subagent { id, status: Some(ToolStatus::Running), .. }] if id == "new"
+        ));
+        assert_eq!(roster.writes.len(), 1);
+        assert_eq!(roster.writes[0]["subagentId"], "new");
+    }
+
+    #[test]
+    fn subagent_roster_accepts_a_live_restart_before_the_reply() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        subagent_lifecycle(&mut adapter, "child", "started");
+        let request = request_subagent_roster(&mut adapter);
+        subagent_lifecycle(&mut adapter, "child", "completed");
+        subagent_lifecycle(&mut adapter, "child", "started");
+
+        let roster = subagent_roster(
+            &mut adapter,
+            request,
+            json!([{"id":"child","status":"running"}]),
+        );
+        assert!(matches!(roster.events.as_slice(),
+            [Event::Subagent { id, status: Some(ToolStatus::Running), .. }] if id == "child"
+        ));
+    }
+
+    #[test]
+    fn subagent_roster_refreshes_when_too_many_children_finish_in_flight() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Default::default()
+        };
+        let request = request_subagent_roster(&mut adapter);
+        for index in 0..=MAX_ROSTER_FINISHED {
+            subagent_lifecycle(&mut adapter, &format!("finished-{index}"), "completed");
+        }
+
+        let roster = subagent_roster(
+            &mut adapter,
+            request,
+            json!([{"id":"finished-0","status":"running"}]),
+        );
+        assert!(roster.events.is_empty());
+        assert_eq!(roster.writes.len(), 1);
+        let retry = &roster.writes[0];
+        assert_eq!(retry["type"], "get_subagents");
+        let current = subagent_roster(
+            &mut adapter,
+            retry.clone(),
+            json!([{"id":"new","status":"running"}]),
+        );
+        assert!(matches!(current.events.as_slice(),
+            [Event::Subagent { id, status: Some(ToolStatus::Running), .. }] if id == "new"
+        ));
     }
 
     /// Agents of one type are told apart by their short description; the

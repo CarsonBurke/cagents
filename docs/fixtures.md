@@ -791,8 +791,8 @@ evidence cli --json agent spawn --provider omp --surface chat \
 
 To replay a late roster reply, run `evidence env touch
 '{fixture}/home/.config/fixture-omp-stale-roster'` before opening a new OMP
-chat. Records worker should stay completed after the roster arrives, and its
-tab should show the worker's saved reply.
+chat. Records worker should appear under **Finished** after the roster arrives.
+Open it there to read its saved reply.
 
 ## An offline Codex
 
