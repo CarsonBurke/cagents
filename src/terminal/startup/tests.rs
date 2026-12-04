@@ -357,19 +357,25 @@ fn an_unanswered_readiness_handshake_reports_the_daemon_unresponsive() {
 
 #[test]
 fn reaper_allocation_failure_prevents_daemon_launch() {
-    let daemon = Path::new("fixture-daemon");
-    let result = start_daemon_at(
+    let error = start_daemon_at(
         Path::new("fixture-daemon.sock"),
         Duration::from_secs(2),
-        daemon,
+        Path::new("fixture-daemon"),
         true,
         || Err(io::Error::from_raw_os_error(libc::EAGAIN)),
         |_| panic!("daemon launch requires a reaper"),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "could not start a thread to supervise cagentsd: {}",
+            io::Error::from_raw_os_error(libc::EAGAIN)
+        )
     );
     assert!(matches!(
-        result,
-        Err(HostedTerminalStartError::LaunchHost { path, source })
-            if path == daemon && source.raw_os_error() == Some(libc::EAGAIN)
+        error,
+        HostedTerminalStartError::ReaperThread(source) if source.raw_os_error() == Some(libc::EAGAIN)
     ));
 }
 
@@ -395,6 +401,42 @@ fn failed_launch_releases_unused_reaper() {
     ));
 }
 
+fn reap_handed_off_child(receiver: &mpsc::Receiver<Child>) -> u32 {
+    let mut child = receiver
+        .try_recv()
+        .expect("startup did not hand off its child");
+    let pid = child.id();
+    child.wait().unwrap();
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    pid
+}
+
+fn launch_child_waiting_for_stdin() -> io::Result<Child> {
+    Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+}
+
+#[test]
+fn panic_during_startup_hands_off_the_child() {
+    let child = launch_child_waiting_for_stdin().unwrap();
+    let pid = child.id();
+    let (reaper, receiver) = mpsc::sync_channel(1);
+    let result = std::panic::catch_unwind(move || {
+        let _startup_child = DaemonStartupChild {
+            child: Some(child),
+            reaper,
+        };
+        panic!("injected startup panic");
+    });
+    assert_eq!(reap_handed_off_child(&receiver), pid);
+    assert!(result.is_err());
+}
+
 #[test]
 fn unavailable_scope_launcher_falls_back_once() {
     for spawn_error in [false, true] {
@@ -402,12 +444,15 @@ fn unavailable_scope_launcher_falls_back_once() {
         let socket = directory.path().join("daemon.sock");
         let mut attempts = Vec::new();
         let mut listener = None;
+        let mut last_launched = None;
+        // Detect an extra handoff without blocking startup before the assertion.
+        let (sender, receiver) = mpsc::sync_channel(2);
         start_daemon_at(
             &socket,
             Duration::from_secs(2),
             Path::new("fixture-daemon"),
             true,
-            reserve_daemon_reaper,
+            || Ok(sender),
             |scoped| {
                 attempts.push(scoped);
                 if scoped && spawn_error {
@@ -416,10 +461,13 @@ fn unavailable_scope_launcher_falls_back_once() {
                 if !scoped {
                     listener = Some(crate::descriptor::bind(&socket).unwrap());
                 }
-                Command::new("false").spawn()
+                let child = Command::new("false").spawn()?;
+                last_launched = Some(child.id());
+                Ok(child)
             },
         )
         .unwrap();
+        assert_eq!(Some(reap_handed_off_child(&receiver)), last_launched);
         assert_eq!(attempts, [true, false]);
     }
 }
@@ -429,17 +477,22 @@ fn failed_scope_and_direct_launch_stop_after_one_fallback() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("daemon.sock");
     let mut attempts = Vec::new();
+    let mut last_launched = None;
+    let (sender, receiver) = mpsc::sync_channel(2);
     let result = start_daemon_at(
         &socket,
         Duration::from_secs(2),
         Path::new("fixture-daemon"),
         true,
-        reserve_daemon_reaper,
+        || Ok(sender),
         |scoped| {
             attempts.push(scoped);
-            Command::new("false").spawn()
+            let child = Command::new("false").spawn()?;
+            last_launched = Some(child.id());
+            Ok(child)
         },
     );
+    assert_eq!(Some(reap_handed_off_child(&receiver)), last_launched);
     assert!(matches!(
         result,
         Err(HostedTerminalStartError::HostExited { .. })
@@ -453,22 +506,52 @@ fn scoped_launch_failure_does_not_replace_a_restoring_daemon() {
     let socket = directory.path().join("daemon.sock");
     let _lease = hold_startup_lease(&socket);
     let mut attempts = Vec::new();
+    let mut last_launched = None;
+    let (sender, receiver) = mpsc::sync_channel(1);
     let result = start_daemon_at(
         &socket,
         Duration::from_millis(75),
         Path::new("fixture-daemon"),
         true,
-        reserve_daemon_reaper,
+        || Ok(sender),
         |scoped| {
             attempts.push(scoped);
-            Command::new("false").spawn()
+            let child = Command::new("false").spawn()?;
+            last_launched = Some(child.id());
+            Ok(child)
         },
     );
+    assert_eq!(Some(reap_handed_off_child(&receiver)), last_launched);
     assert!(matches!(
         result,
         Err(HostedTerminalStartError::HostReadyTimeout { .. })
     ));
     assert_eq!(attempts, [true]);
+}
+
+#[test]
+fn readiness_timeout_hands_off_a_running_child() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let mut launched = None;
+    let result = start_daemon_at(
+        &socket,
+        Duration::ZERO,
+        Path::new("fixture-daemon"),
+        false,
+        || Ok(sender),
+        |_| {
+            let child = launch_child_waiting_for_stdin()?;
+            launched = Some(child.id());
+            Ok(child)
+        },
+    );
+    assert_eq!(Some(reap_handed_off_child(&receiver)), launched);
+    assert!(matches!(
+        result,
+        Err(HostedTerminalStartError::HostReadyTimeout { .. })
+    ));
 }
 
 #[test]
