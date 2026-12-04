@@ -12060,10 +12060,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
             .map(|card_id| HashMap::from([(card_id, CardRuntime::Loading)]))
             .unwrap_or_default(),
         card_chrome: HashMap::new(),
-        card_indices: HashMap::new(),
-        closed_cards_by_terminal: HashMap::new(),
-        card_indices_source: std::sync::Weak::new(),
-        terminal_ordinals_source: std::sync::Weak::new(),
+        card_indices: card_index::CardIndex::default(),
         navigation_cache: sidebar::NavigationCache::default(),
         place_index: inspector_activity::PlaceIndex::default(),
         palette: palette_ui::State::default(),

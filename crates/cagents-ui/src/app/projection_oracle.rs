@@ -195,6 +195,7 @@ impl Snapshot {
                 .collect(),
             card_indices: app
                 .card_indices
+                .positions
                 .iter()
                 .map(|(card, index)| (*card, *index))
                 .collect(),
