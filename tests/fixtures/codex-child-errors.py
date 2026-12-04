@@ -111,7 +111,8 @@ class Scenario:
     def request(self, frame, codex_home):
         identifier, method = frame.get("id"), frame.get("method")
         params = frame.get("params", {})
-        if identifier is None:
+        if identifier is None or method is None:
+            # A response to a server-initiated approval needs no reply.
             return []
         after = []
         if method == "initialize":
