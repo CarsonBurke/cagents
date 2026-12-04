@@ -188,6 +188,13 @@ fn close_archives_an_acp_queue_published_during_teardown_and_retries_storage_fai
         return;
     }
     let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join(".cagents-fixture-root"), "").unwrap();
+    fs::create_dir(directory.path().join("lib")).unwrap();
+    fs::write(
+        directory.path().join("lib/fixture-home.sh"),
+        include_str!("../../../../../tests/fixtures/lib/fixture-home.sh"),
+    )
+    .unwrap();
     let provider = directory.path().join("agy");
     fs::write(
         &provider,
@@ -203,7 +210,10 @@ fn close_archives_an_acp_queue_published_during_teardown_and_retries_storage_fai
             program: provider.to_string_lossy().into_owned(),
             arguments: Vec::new(),
             working_directory: directory.path().into(),
-            environment: BTreeMap::new(),
+            environment: BTreeMap::from([(
+                "HOME".into(),
+                directory.path().to_str().unwrap().into(),
+            )]),
             unset_environment: Default::default(),
         },
         draft_model: None,

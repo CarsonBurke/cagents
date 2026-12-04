@@ -1,4 +1,9 @@
 #!/bin/sh
+set -eu
+. "$(dirname -- "$0")/lib/fixture-home.sh"
+require_fixture_home HOME
+require_fixture_home PWD "$(pwd -P)"
+
 while IFS= read -r frame; do
     case "$frame" in
         *'"method":"initialize"'*)
