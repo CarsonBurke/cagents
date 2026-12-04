@@ -12673,9 +12673,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
             agents.known_through(0);
             agents
         },
-        shared_repositories_in_flight: HashSet::new(),
-        shared_repository_loads: HashMap::new(),
-        shared_repository_retries: HashSet::new(),
+        shared_project_recovery: Default::default(),
         workspace_model_rx: async_channel::unbounded().1,
         // Unbounded and unread: a fixture publishes into a queue nobody
         // drains, which is what keeps a test off the daemon entirely.
@@ -14268,7 +14266,15 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap().join("directory");
     std::fs::create_dir(&root).unwrap();
-    let loaded = load_project(&root, None, CancellationToken::default(), |_| None).unwrap();
+    let loaded = load_project(
+        &root,
+        None,
+        CancellationToken::default(),
+        true,
+        None,
+        |_| None,
+    )
+    .unwrap();
     assert_eq!(loaded.project.kind, ProjectKind::Folder);
     assert!(loaded.repository.is_none());
     assert!(loaded.worktrees.is_empty());
@@ -14312,6 +14318,8 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
         &alias,
         Some(project),
         CancellationToken::default(),
+        true,
+        None,
         |canonical| {
             assert_eq!(canonical, root);
             Some(ProjectKind::Folder)
@@ -14320,7 +14328,17 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
     .unwrap();
     assert_eq!(refreshed.project.kind, ProjectKind::Folder);
     assert_eq!(refreshed.project.repository, root);
-    assert!(load_project(&root, None, CancellationToken::default(), |_| None).is_err());
+    assert!(
+        load_project(
+            &root,
+            None,
+            CancellationToken::default(),
+            true,
+            None,
+            |_| None
+        )
+        .is_err()
+    );
 }
 
 #[test]

@@ -91,6 +91,7 @@ mod safety_tests;
 mod saved_terminal;
 mod session_recovery;
 mod settings_ui;
+mod shared_project_recovery;
 pub use cagents_ui_settings::{SettingsCategory, SettingsField};
 use cagents_ui_settings::{
     SettingsDecision, SettingsDraft, SettingsFeedback, refusal, settings_update,
@@ -2620,7 +2621,7 @@ fn finish_repository_load_failure(model: &mut SidebarModel, project_id: ProjectI
     // path, which has no durable project yet, or a project closed while its
     // read was in flight. Either way there is nothing to mark, and the status
     // notice already carries the reason.
-    model.data_state = if model.projects.is_empty() {
+    model.data_state = if !model.has_project_rows() {
         SidebarDataState::Error(error)
     } else {
         SidebarDataState::Ready
@@ -5452,13 +5453,7 @@ pub struct Cagents {
     workspace_model: workspace_model_sync::WindowModel,
     /// The browser panes agent sessions opened, as this window knows them.
     browser_agents: browser_agents::State,
-    /// Shared local checkouts with an adoption load in flight.
-    shared_repositories_in_flight: HashSet<PathBuf>,
-    /// The original model key for each provisional local project ID.
-    shared_repository_loads: HashMap<ProjectId, PathBuf>,
-    /// Unavailable checkouts wait for a full workspace refresh, so settling
-    /// another repository's load does not immediately retry them.
-    shared_repository_retries: HashSet<PathBuf>,
+    shared_project_recovery: shared_project_recovery::State,
     workspace_model_rx: async_channel::Receiver<workspace_model_sync::ModelUpdate>,
     workspace_model_tx: workspace_model_sync::ModelPublisher,
     activation_rx: async_channel::Receiver<instance::UiActivation>,
@@ -18221,9 +18216,7 @@ impl Application for Cagents {
             shared_views,
             workspace_model: Default::default(),
             browser_agents,
-            shared_repositories_in_flight: HashSet::new(),
-            shared_repository_loads: HashMap::new(),
-            shared_repository_retries: HashSet::new(),
+            shared_project_recovery: Default::default(),
             workspace_model_rx,
             workspace_model_tx,
             activation_rx,
@@ -22515,6 +22508,8 @@ fn load_project(
     path: &Path,
     project_id: Option<ProjectId>,
     cancellation: CancellationToken,
+    read_github: bool,
+    known_kind: Option<ProjectKind>,
     kind_at: impl FnOnce(&Path) -> Option<ProjectKind>,
 ) -> Result<LoadedRepository, String> {
     if crate::device::is_remote() {
@@ -22522,20 +22517,28 @@ fn load_project(
     }
     let directory = path
         .canonicalize()
-        .map_err(|error| format!("could not resolve project {}: {error}", path.display()))?;
-    let folder = match kind_at(&directory) {
+        .map_err(|error| project_path_error(path, known_kind, error))?;
+    let folder = match known_kind.or_else(|| kind_at(&directory)) {
         Some(ProjectKind::Folder) => true,
         Some(ProjectKind::Git) => false,
         None => {
-            let location = crate::project_location::discover_checkout(&directory)?;
+            let location =
+                crate::project_location::discover_checkout(&directory).map_err(|error| {
+                    tracing::debug!(path = %directory.display(), %error, "Project discovery failed");
+                    format!("Could not identify the project at {}", directory.display())
+                })?;
             location.kind == ProjectKind::Folder
         }
     };
     if !folder {
-        return load_repository(&directory, project_id, cancellation);
+        return if read_github {
+            load_repository(&directory, project_id, cancellation)
+        } else {
+            load_repository_checkout(&directory, project_id, &cancellation)
+        };
     }
     std::fs::read_dir(&directory)
-        .map_err(|error| format!("could not read folder {}: {error}", directory.display()))?;
+        .map_err(|error| project_path_error(&directory, Some(ProjectKind::Folder), error))?;
     Ok(LoadedRepository {
         project: ProjectState {
             id: project_id.unwrap_or_default(),
@@ -22553,10 +22556,49 @@ fn load_project(
     })
 }
 
+fn project_read_location(path: &Path, kind: Option<ProjectKind>) -> (&Path, &'static str) {
+    match kind {
+        Some(ProjectKind::Folder) => (path, "folder"),
+        Some(ProjectKind::Git) => (crate::workspace_model::primary_checkout(path), "checkout"),
+        None => (crate::workspace_model::primary_checkout(path), "project"),
+    }
+}
+
+fn project_path_error(path: &Path, kind: Option<ProjectKind>, error: std::io::Error) -> String {
+    let (location, subject) = project_read_location(path, kind);
+    tracing::debug!(path = %path.display(), %error, "Project path could not be read");
+    match error.kind() {
+        std::io::ErrorKind::NotFound => format!("No {subject} found at {}", location.display()),
+        std::io::ErrorKind::PermissionDenied => {
+            format!(
+                "Permission denied reading the {subject} at {}",
+                location.display()
+            )
+        }
+        _ => format!("Could not read the {subject} at {}", location.display()),
+    }
+}
+
 fn load_repository(
     path: &Path,
     project_id: Option<ProjectId>,
     cancellation: CancellationToken,
+) -> Result<LoadedRepository, String> {
+    let mut loaded = load_repository_checkout(path, project_id, &cancellation)?;
+    let repository = loaded.repository.as_ref().expect("a Git project");
+    (loaded.github, loaded.review_binding) = load_repository_github(
+        repository,
+        &GitHubService::system("gh"),
+        false,
+        &cancellation,
+    );
+    Ok(loaded)
+}
+
+fn load_repository_checkout(
+    path: &Path,
+    project_id: Option<ProjectId>,
+    cancellation: &CancellationToken,
 ) -> Result<LoadedRepository, String> {
     if crate::device::is_remote() {
         return Err("Use Device files for remote browsing and Git operations".into());
@@ -22564,15 +22606,28 @@ fn load_repository(
     let service = RepositoryService::system("git");
     // Git discovery and stable worktree identities must see the real checkout,
     // not a spelling introduced by a picker symlink or a relative launch path.
-    let path = path
+    let directory = path
         .canonicalize()
-        .map_err(|error| format!("could not resolve repository {}: {error}", path.display()))?;
+        .map_err(|error| project_path_error(path, Some(ProjectKind::Git), error))?;
+    let (location, _) = project_read_location(&directory, Some(ProjectKind::Git));
     let repository = service
-        .discover(&path, &cancellation)
-        .map_err(|error| error.to_string())?;
+        .discover(&directory, cancellation)
+        .map_err(|error| {
+            tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
+            format!(
+                "Could not read Git metadata for the checkout at {}",
+                location.display()
+            )
+        })?;
     let worktrees = service
-        .list_worktrees(&repository.common_dir, &cancellation)
-        .map_err(|error| error.to_string())?
+        .list_worktrees(&repository.common_dir, cancellation)
+        .map_err(|error| {
+            tracing::debug!(path = %directory.display(), %error, "Worktree listing failed");
+            format!(
+                "Could not list worktrees for the checkout at {}",
+                location.display()
+            )
+        })?
         .into_iter()
         .filter(|worktree| worktree_ui::worktree_directory_available(&worktree.path))
         // The local Git worker reads status once the watcher is registered.
@@ -22582,16 +22637,10 @@ fn load_repository(
         .iter()
         .filter_map(|(record, _)| {
             let branch = record.branch.as_deref()?.strip_prefix("refs/heads/")?;
-            let key = crate::github::worktree_head_repository(&record.path, branch, &cancellation)?;
+            let key = crate::github::worktree_head_repository(&record.path, branch, cancellation)?;
             Some((record.id, key))
         })
         .collect();
-    let (github_availability, review_binding) = load_repository_github(
-        &repository,
-        &GitHubService::system("gh"),
-        false,
-        &cancellation,
-    );
     // The shared model's own derivation, not a second copy of it: a project
     // this window opened and one the CLI opened are one row in the registry,
     // and two rules for its name would make the sidebar show whichever of them
@@ -22608,8 +22657,8 @@ fn load_repository(
         },
         repository: Some(repository),
         worktrees,
-        github: github_availability,
-        review_binding,
+        github: GitHubAvailability::Loading { confirmed: None },
+        review_binding: None,
         head_repositories,
     })
 }
