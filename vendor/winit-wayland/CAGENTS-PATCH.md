@@ -18,7 +18,11 @@ protocol error, including when calloop discovers the failure during dispatch.
 `mise run test:contracts -- --test wayland_flush` exercises the shared dispatch
 against a private socket pair.
 
+Create the client-side decoration frame when a window first enables
+decorations. An undecorated window can open without waiting for Adwaita to
+read the color scheme and button layout from the desktop settings portal.
+
 Cargo.toml expands the upstream workspace metadata/dependencies. Shared dpi,
 winit-core and winit-common stay on the original pinned COSMIC dependency graph.
-Remove this override when the pinned upstream includes equivalent cleanup and
-backpressure handling.
+Remove this override when the pinned upstream includes equivalent cleanup,
+backpressure handling and lazy decoration setup.
