@@ -2023,9 +2023,13 @@ fn card_accessible_name(type_label: &str, title: &str, caption: &str, focused: b
 /// toplevel title as a freshly reported one does. A title left with nothing
 /// legible falls back to its card kind rather than blanking the header.
 fn normalize_restored_titles(state: &mut WorkspaceState) {
-    for card in &mut state.cards {
-        card.title = normalize_card_name(&card.title)
+    for index in 0..state.cards.len() {
+        let card = &state.cards[index];
+        let title = normalize_card_name(&card.title)
             .unwrap_or_else(|| card_kind_labels(Some(&card.kind)).type_label.to_owned());
+        if title != card.title {
+            state.cards[index].title = title;
+        }
     }
 }
 
@@ -2038,12 +2042,13 @@ fn normalize_restored_titles(state: &mut WorkspaceState) {
 fn retire_duplicate_utility_cards(state: &mut WorkspaceState) {
     let mut seen = Vec::<CardKind>::new();
     let mut retired = false;
-    for card in &mut state.cards {
+    for index in 0..state.cards.len() {
+        let card = &state.cards[index];
         if !card.existence.is_open() || !card.kind.is_utility() {
             continue;
         }
         if seen.contains(&card.kind) {
-            card.existence = project_ui::removed_existence("duplicate utility pane");
+            state.cards[index].existence = project_ui::removed_existence("duplicate utility pane");
             retired = true;
         } else {
             seen.push(card.kind.clone());
@@ -8760,10 +8765,6 @@ impl Cagents {
     /// window. It visits only cards that wear chrome (`wears_chrome`), so it
     /// costs what the window can show rather than every card it ever held.
     fn sync_chrome(&mut self) -> Task<Message> {
-        self.sync_chrome_with_ordinals(false)
-    }
-
-    fn sync_chrome_with_ordinals(&mut self, force_ordinals: bool) -> Task<Message> {
         let _timing = reconciliation_timing::measure(reconciliation_timing::Stage::Chrome);
         #[cfg(test)]
         terminal_output_tests::record_chrome();
@@ -8773,8 +8774,8 @@ impl Cagents {
         self.terminal_find
             .retain(|card, _| self.cards.contains_key(card));
         self.index_cards();
-        if force_ordinals
-            || self.chrome_ui.terminal_ordinals_revision != Some(self.durable.cards.revision())
+        if self.chrome_ui.terminal_ordinals_revision
+            != Some(self.durable.cards.structural_revision())
         {
             self.sync_terminal_ordinals();
         }
@@ -8872,7 +8873,7 @@ impl Cagents {
         self.chrome_ui
             .terminal_ordinals
             .retain(|id, _| self.card_indices.positions.contains_key(id));
-        self.chrome_ui.terminal_ordinals_revision = Some(self.durable.cards.revision());
+        self.chrome_ui.terminal_ordinals_revision = Some(self.durable.cards.structural_revision());
     }
 
     /// Whether `card` gets chrome, the tab, title and accessible names drawn
@@ -8994,7 +8995,12 @@ impl Cagents {
             if matches!(card.kind, CardKind::Terminal(_))
                 && !self.chrome_ui.terminal_ordinals.contains_key(id)
             {
-                return self.sync_chrome_with_ordinals(true);
+                debug_assert_ne!(
+                    self.chrome_ui.terminal_ordinals_revision,
+                    Some(self.durable.cards.structural_revision()),
+                    "current ordinals cover every saved terminal"
+                );
+                return self.sync_chrome();
             }
             needs_full_chrome |=
                 Self::wears_chrome(card, &held_closed) && !self.card_chrome.contains_key(id);

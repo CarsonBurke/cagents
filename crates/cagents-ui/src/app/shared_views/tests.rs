@@ -4426,14 +4426,15 @@ fn presentation_scoped_chrome_matches_full_and_initializes_missing_caches() {
 
 #[test]
 fn presentation_missing_terminal_ordinal_uses_the_global_counter() {
-    let (mut app, _, _, pane) = channel_move_fixture_with_kind(Some(moving_terminal_kind()));
+    let (mut app, _, _, pane) = channel_move_fixture_with_kind(None);
     let mut history = app.card_state(pane.id).unwrap().clone();
     history.id = CardId::new();
+    history.kind = moving_terminal_kind();
     history.existence = super::super::project_ui::removed_existence("history");
     Arc::make_mut(&mut app.durable).cards.push(history.clone());
     drop(app.sync_chrome());
     let existing = app.chrome_ui.terminal_ordinals[&history.id];
-    app.chrome_ui.terminal_ordinals.remove(&pane.id);
+    app.card_state_mut(pane.id).unwrap().kind = moving_terminal_kind();
     app.shared_views.chrome_cards_visited.set(0);
     drop(app.sync_scoped_chrome(&[pane.id]));
     assert_eq!(

@@ -1555,9 +1555,66 @@ impl<T: PartialEq<T>> PartialEq<T> for Shared<T> {
 /// shared with the snapshot the session writer holds, card by card. Changing a
 /// card through `get_mut`, `iter_mut` or indexing copies only that card, and
 /// only while a snapshot still shares it. Moving a card moves it as it is.
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Cards(crate::revision::Revisioned<Vec<Shared<CardState>>>);
+pub struct Cards(
+    crate::revision::Revisioned<Vec<Shared<CardState>>>,
+    #[serde(skip)] CardStructure,
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CardIndexKey {
+    id: CardId,
+    open: bool,
+    terminal: Option<TerminalId>,
+}
+
+impl From<&CardState> for CardIndexKey {
+    fn from(card: &CardState) -> Self {
+        Self {
+            id: card.id,
+            open: card.existence.is_open(),
+            terminal: match &card.kind {
+                CardKind::Terminal(session) => Some(session.id),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// A mutable borrow can escape its accessor. Compare the old index keys on
+/// the next read or write, using the content revision if they changed. Bulk
+/// borrows are resolved once; a per-card borrow needs a single comparison.
+#[derive(Clone)]
+enum CardStructure {
+    Known(u64),
+    Length {
+        before: u64,
+        len: usize,
+    },
+    One {
+        before: u64,
+        index: usize,
+        key: CardIndexKey,
+    },
+    Many {
+        before: u64,
+        keys: std::sync::Arc<[CardIndexKey]>,
+        resolved: std::sync::OnceLock<u64>,
+    },
+}
+
+impl Default for CardStructure {
+    fn default() -> Self {
+        Self::Known(crate::revision::next_revision())
+    }
+}
+
+impl PartialEq for Cards {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
 
 impl std::fmt::Debug for Cards {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1572,6 +1629,39 @@ impl Cards {
 
     pub fn revision(&self) -> u64 {
         crate::revision::Revisioned::revision(&self.0)
+    }
+
+    /// Revision of saved card order, identity, open state and terminal keys.
+    /// Presentation and launch metadata still advance [`Self::revision`].
+    pub fn structural_revision(&self) -> u64 {
+        match &self.1 {
+            CardStructure::Known(revision) => *revision,
+            CardStructure::Length { before, len } => {
+                if self.len() == *len {
+                    *before
+                } else {
+                    self.revision()
+                }
+            }
+            CardStructure::One { before, index, key } => {
+                if CardIndexKey::from(&self[*index]) == *key {
+                    *before
+                } else {
+                    self.revision()
+                }
+            }
+            CardStructure::Many {
+                before,
+                keys,
+                resolved,
+            } => *resolved.get_or_init(|| {
+                if self.iter().map(CardIndexKey::from).eq(keys.iter().copied()) {
+                    *before
+                } else {
+                    self.revision()
+                }
+            }),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1590,6 +1680,11 @@ impl Cards {
     /// `&mut CardState` writes through it, so read first and write only the
     /// cards that change.
     pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Shared<CardState>> {
+        self.1 = CardStructure::Many {
+            before: self.structural_revision(),
+            keys: self.iter().map(CardIndexKey::from).collect(),
+            resolved: std::sync::OnceLock::new(),
+        };
         self.0.iter_mut()
     }
 
@@ -1599,7 +1694,13 @@ impl Cards {
 
     /// The card at `index`, copied first if a snapshot still shares it.
     pub fn get_mut(&mut self, index: usize) -> Option<&mut CardState> {
-        self.0.get_mut(index).map(|card| &mut **card)
+        let key = CardIndexKey::from(self.get(index)?);
+        self.1 = CardStructure::One {
+            before: self.structural_revision(),
+            index,
+            key,
+        };
+        Some(&mut self.0[index])
     }
 
     pub fn first(&self) -> Option<&CardState> {
@@ -1612,21 +1713,48 @@ impl Cards {
 
     pub fn push(&mut self, card: impl Into<Shared<CardState>>) {
         self.0.push(card.into());
+        self.1 = CardStructure::Known(self.revision());
     }
 
     pub fn insert(&mut self, index: usize, card: impl Into<Shared<CardState>>) {
         self.0.insert(index, card.into());
+        self.1 = CardStructure::Known(self.revision());
+    }
+
+    /// Replaces a card without copying the value held by other snapshots.
+    pub fn replace(&mut self, index: usize, card: CardState) {
+        let before = self.structural_revision();
+        let keys_changed = CardIndexKey::from(&self[index]) != CardIndexKey::from(&card);
+        self.0[index] = card.into();
+        self.1 = CardStructure::Known(if keys_changed {
+            self.revision()
+        } else {
+            before
+        });
     }
 
     /// Takes the card out as it is, so that putting it back elsewhere copies
     /// nothing.
     pub fn remove(&mut self, index: usize) -> Shared<CardState> {
-        self.0.remove(index)
+        let card = self.0.remove(index);
+        self.1 = CardStructure::Known(self.revision());
+        card
     }
 
     /// The cards `keep` accepts, in order, shared with these.
     pub fn filtered(&self, mut keep: impl FnMut(&CardState) -> bool) -> Self {
-        Self(self.0.iter().filter(|card| keep(card)).cloned().collect())
+        let cards = self
+            .0
+            .iter()
+            .filter(|card| keep(card))
+            .cloned()
+            .collect::<Vec<_>>();
+        let structure = if cards.len() == self.len() {
+            CardStructure::Known(self.structural_revision())
+        } else {
+            CardStructure::default()
+        };
+        Self(cards.into(), structure)
     }
 
     /// Puts the cards `order` names into the places those cards already hold,
@@ -1649,21 +1777,42 @@ impl Cards {
             .map(|slot| self.0[*slot].clone())
             .collect::<Vec<_>>();
         members.sort_by_key(|card| rank[&card.id]);
-        for (slot, card) in slots.into_iter().zip(members) {
-            self.0[slot] = card;
+        if slots
+            .iter()
+            .zip(&members)
+            .any(|(&slot, card)| self[slot].id != card.id)
+        {
+            let entries = &mut *self.0;
+            for (slot, card) in slots.into_iter().zip(members) {
+                entries[slot] = card;
+            }
+            self.1 = CardStructure::Known(self.revision());
         }
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&CardState) -> bool) {
+        self.track_card_length();
         self.0.retain(|card| keep(card));
     }
 
     pub fn clear(&mut self) {
-        self.0.clear();
+        if !self.is_empty() {
+            self.0.clear();
+            self.1 = CardStructure::Known(self.revision());
+        }
     }
 
     pub fn swap(&mut self, a: usize, b: usize) {
+        let before = self.structural_revision();
         self.0.swap(a, b);
+        self.1 = CardStructure::Known(if a == b { before } else { self.revision() });
+    }
+
+    fn track_card_length(&mut self) {
+        self.1 = CardStructure::Length {
+            before: self.structural_revision(),
+            len: self.len(),
+        };
     }
 }
 
@@ -1710,7 +1859,7 @@ impl std::ops::Index<usize> for Cards {
 impl std::ops::IndexMut<usize> for Cards {
     /// Copies the card first if a snapshot still shares it.
     fn index_mut(&mut self, index: usize) -> &mut CardState {
-        &mut self.0[index]
+        self.get_mut(index).expect("card index out of bounds")
     }
 }
 
@@ -1728,12 +1877,16 @@ impl<const N: usize> From<[CardState; N]> for Cards {
 
 impl FromIterator<CardState> for Cards {
     fn from_iter<I: IntoIterator<Item = CardState>>(cards: I) -> Self {
-        Self(cards.into_iter().map(Shared::new).collect())
+        Self(
+            cards.into_iter().map(Shared::new).collect(),
+            CardStructure::default(),
+        )
     }
 }
 
 impl Extend<CardState> for Cards {
     fn extend<I: IntoIterator<Item = CardState>>(&mut self, cards: I) {
+        self.track_card_length();
         self.0.extend(cards.into_iter().map(Shared::new));
     }
 }
@@ -1782,7 +1935,7 @@ impl<'a> IntoIterator for &'a mut Cards {
     type IntoIter = std::slice::IterMut<'a, Shared<CardState>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter_mut()
+        self.iter_mut()
     }
 }
 
@@ -2091,6 +2244,36 @@ mod durable_save_workload;
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn card_structure_tracks_keys_across_writers_and_restored_snapshots() {
+        let mut cards = Cards::from([titled("First"), titled("Second")]);
+        let saved = cards.clone();
+        let structure = cards.structural_revision();
+        cards[0].title = "Renamed".into();
+        for card in &mut cards {
+            card.width_fraction = 0.75;
+        }
+        cards.retain(|_| true);
+        cards.arrange_within(&[saved[0].id, saved[1].id]);
+        assert_eq!(cards.structural_revision(), structure);
+        assert_ne!(cards.revision(), saved.revision());
+        assert_eq!(cards.filtered(|_| true).structural_revision(), structure);
+
+        cards.arrange_within(&[saved[1].id, saved[0].id]);
+        assert_eq!(cards[0].id, saved[1].id);
+        assert_ne!(cards.structural_revision(), structure);
+        let reordered = cards.clone();
+        cards.iter_mut().next().unwrap().id = CardId::new();
+        assert_ne!(cards.structural_revision(), reordered.structural_revision());
+        assert_eq!(saved.structural_revision(), structure);
+
+        let json = serde_json::to_string(&cards).unwrap();
+        assert!(json.starts_with('['), "the saved payload stays a list");
+        let restored: Cards = serde_json::from_str(&json).unwrap();
+        assert_eq!(cards, restored);
+        assert_ne!(cards.structural_revision(), restored.structural_revision());
+    }
 
     fn claude_session(session_id: &str) -> crate::chat::Session {
         crate::chat::Session {

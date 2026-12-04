@@ -5338,12 +5338,12 @@ impl Cagents {
                         existence: Existence::Open,
                         kind: pane.kind.clone(),
                     };
-                    let durable = Arc::make_mut(&mut self.durable);
-                    if let Some(existing) = durable.cards.iter_mut().find(|card| card.id == pane.id)
-                    {
-                        *existing = card.into();
+                    let position = self.card_index(pane.id);
+                    let cards = &mut Arc::make_mut(&mut self.durable).cards;
+                    if let Some(position) = position {
+                        cards.replace(position, card);
                     } else {
-                        durable.cards.push(card);
+                        cards.push(card);
                     }
                     // A pane arriving from another window starts here unseen
                     // and unstarted, whatever this window last held for it.
