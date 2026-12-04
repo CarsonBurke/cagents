@@ -6367,7 +6367,7 @@ fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
     let switch = "--dangerously-skip-permissions";
     let started = |arguments: &[&str]| {
         let launch = antigravity_launch(home.path(), arguments);
-        let startup = antigravity::startup_for_chat(&launch, None, false).unwrap();
+        let startup = antigravity::startup_following_choice(&launch, None, false, false).unwrap();
         let (spec, acp) = prepare_startup(&antigravity::PROFILE, &launch, startup, None).unwrap();
         (
             spec.arguments.iter().any(|argument| argument == switch),
@@ -6478,7 +6478,8 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
     let fresh = antigravity_launch(home.path(), &[]);
     let records = antigravity_records(data.path(), home.path());
     let peer_records = antigravity_records(data.path(), peer.path());
-    let startup = antigravity::startup_for_chat(&fresh, Some(&records), false).unwrap();
+    let startup =
+        antigravity::startup_following_choice(&fresh, Some(&records), false, false).unwrap();
     let (_, mut acp) =
         prepare_startup(&antigravity::PROFILE, &fresh, startup, Some(records)).unwrap();
     let session = ready(&mut acp);
@@ -6488,7 +6489,8 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
         ..fresh
     };
     let resume = |launch: &Launch, records: &antigravity_records::Records, confirmed| {
-        let startup = antigravity::startup_for_chat(launch, Some(records), confirmed).unwrap();
+        let startup =
+            antigravity::startup_following_choice(launch, Some(records), confirmed, false).unwrap();
         (startup.bypass, startup.settings.mode)
     };
     save_antigravity_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
@@ -6583,7 +6585,8 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     save_antigravity_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
     let launch = antigravity_launch(home.path(), &["--mode", "default"]);
     let records = antigravity_records(data.path(), home.path());
-    let startup = antigravity::startup_for_chat(&launch, Some(&records), false).unwrap();
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
     let (spec, mut acp) =
         prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
     assert!(!spec.arguments.iter().any(|argument| argument == switch));
@@ -6682,7 +6685,8 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     );
     let mut reopened = launch.clone();
     reopened.session_id = Some(session.clone());
-    let restored = antigravity::startup_for_chat(&reopened, Some(&records), true).unwrap();
+    let restored =
+        antigravity::startup_following_choice(&reopened, Some(&records), true, false).unwrap();
     assert!(restored.bypass);
     // So does one a later daemon starts from the card's saved launch, though
     // not a terminal's newer launch handed to chat.
@@ -6710,7 +6714,8 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
             .any(|argument| argument == "--cli_dir_name")
     );
     assert_eq!(records.permission_mode(&session).as_deref(), Some("plan"));
-    let restored = antigravity::startup_for_chat(&reopened, Some(&records), true).unwrap();
+    let restored =
+        antigravity::startup_following_choice(&reopened, Some(&records), true, false).unwrap();
     assert!(!restored.bypass);
     assert_eq!(restored.settings.mode.as_deref(), Some("plan"));
 
@@ -6732,7 +6737,8 @@ fn a_failed_antigravity_mode_write_cannot_revive_the_broader_receipt() {
     let home = tempfile::tempdir().unwrap();
     let fresh = antigravity_launch(home.path(), &[]);
     let records = antigravity_records(data.path(), home.path());
-    let startup = antigravity::startup_for_chat(&fresh, Some(&records), false).unwrap();
+    let startup =
+        antigravity::startup_following_choice(&fresh, Some(&records), false, false).unwrap();
     let (_, mut acp) =
         prepare_startup(&antigravity::PROFILE, &fresh, startup, Some(records)).unwrap();
     let session = ready(&mut acp);
@@ -6802,8 +6808,10 @@ fn a_failed_antigravity_mode_write_cannot_revive_the_broader_receipt() {
     let mut named = fresh;
     named.session_id = Some(session);
     named.recipe.arguments = vec!["--mode".into(), "auto".into()];
-    let restored = antigravity::startup_for_chat(&named, Some(&records), true).unwrap();
+    let restored =
+        antigravity::startup_following_choice(&named, Some(&records), true, false).unwrap();
     assert_eq!(restored.settings.mode.as_deref(), Some("default"));
-    let explicit = antigravity::startup_for_chat(&named, Some(&records), false).unwrap();
+    let explicit =
+        antigravity::startup_following_choice(&named, Some(&records), false, false).unwrap();
     assert_eq!(explicit.settings.mode.as_deref(), Some("auto"));
 }

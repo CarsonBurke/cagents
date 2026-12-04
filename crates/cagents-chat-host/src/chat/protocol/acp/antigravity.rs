@@ -128,17 +128,9 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
 
 /// Resolve a missing permission selection for a real start, outside the host
 /// state lock. Validation and environment comparison use `launch` alone.
-pub(super) fn startup_for_chat(
-    launch: &Launch,
-    records: Option<&Records>,
-    restore_confirmed: bool,
-) -> Result<Startup, String> {
-    startup_following_choice(launch, records, restore_confirmed, false)
-}
-
-/// As [`startup_for_chat`], where a saved conversation's launch also gives
-/// way to a mode the person chose for it after it started, such as asking
-/// again after Always proceed. A live terminal's observed launch does not.
+/// With `follows_choice`, a saved conversation's launch also gives way to a
+/// mode the person chose for it after it started, such as asking again after
+/// Always proceed. A live terminal's observed launch does not.
 pub(super) fn startup_following_choice(
     launch: &Launch,
     records: Option<&Records>,
@@ -479,7 +471,7 @@ mod tests {
             launch
         };
         let switches = |arguments: &[&str]| {
-            let startup = startup_for_chat(&at(arguments), None, false).unwrap();
+            let startup = startup_following_choice(&at(arguments), None, false, false).unwrap();
             (startup.bypass, startup.settings.mode)
         };
         assert_eq!(switches(&[]), (true, None));
@@ -493,7 +485,7 @@ mod tests {
         assert_eq!(switches(&[BYPASS_SWITCH]), (true, None));
         // The recipe's own home is the one read, not the daemon's.
         assert!(
-            !startup_for_chat(&launch_of(&[], None), None, false)
+            !startup_following_choice(&launch_of(&[], None), None, false, false)
                 .unwrap()
                 .bypass
         );
