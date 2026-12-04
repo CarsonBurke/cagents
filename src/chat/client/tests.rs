@@ -7271,7 +7271,7 @@ fn text_copy_pending_requests_fail_on_disconnect_and_explicit_close() {
 }
 
 #[test]
-fn text_copy_restarts_from_the_beginning_after_an_interrupted_page() {
+fn manually_retrying_text_copy_after_an_interrupted_page_starts_at_offset_zero() {
     use crate::chat::{TextCopyPage, failure::cache_read};
 
     let (client, mut server) = UnixStream::pair().unwrap();

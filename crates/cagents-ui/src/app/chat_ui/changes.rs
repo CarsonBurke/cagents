@@ -12,18 +12,22 @@ const UNANSWERED: &str = "The agent was too busy to answer. Refresh again in a m
 const UNREADABLE: &str = "The agent isn't connected";
 
 #[derive(Clone, Copy)]
-enum Read {
-    Files,
+enum Read<'a> {
+    Files(Option<&'a FileChangeKey>),
     Edits,
 }
 
-impl Read {
+impl Read<'_> {
     fn recovery(self, target: Target) -> (&'static str, &'static str, Action) {
         match self {
-            Self::Files => (
+            Self::Files(after) => (
                 "Loading files stopped when the chat view changed.",
-                "Reload files",
-                Action::ChangeFiles(target, None),
+                if after.is_some() {
+                    "Reload more files"
+                } else {
+                    "Reload files"
+                },
+                Action::ChangeFiles(target, after.cloned()),
             ),
             Self::Edits => (
                 "Loading edits stopped when the chat view changed.",
@@ -62,6 +66,7 @@ pub(super) struct State {
     pub(super) list: Option<chat::FileChangesSummary>,
     page: Option<Arc<chat::FileChangePage>>,
     list_request: Option<u64>,
+    list_after: Option<FileChangeKey>,
     patch_request: Option<u64>,
     waiting: HashSet<u64>,
     pub(super) patch_index: usize,
@@ -97,6 +102,7 @@ impl State {
         self.loaded_patch = None;
         self.patch_request = None;
         self.list_request = None;
+        self.list_after = None;
         self.waiting.clear();
         self.files_error = None;
         self.edits_error = None;
@@ -154,10 +160,11 @@ impl State {
         self.edits_error = None;
     }
 
-    fn request(&mut self, read: Read) -> u64 {
+    fn request(&mut self, read: Read<'_>) -> u64 {
         let id = NEXT_REVIEW_REQUEST.fetch_add(1, Ordering::Relaxed);
         let previous = match read {
-            Read::Files => {
+            Read::Files(after) => {
+                self.list_after = after.cloned();
                 self.files_error = None;
                 self.list_request.replace(id)
             }
@@ -393,6 +400,9 @@ impl Runtime {
             .unwrap_or(self.snapshot.file_changes.as_ref());
         let readable = self.handle().is_some() && !self.disconnected;
         let narrow = width < 560.0;
+        let list_interrupted = matches!(self.changes.files_error, Some(LoadError::Interrupted));
+        let reload_more = list_interrupted && self.changes.list_after.is_some();
+        let reload_first = list_interrupted && !reload_more;
         // The patch's width inside the card's padding, the two panes' gap and
         // the detail pane's scrollbar rail.
         let inner = width - 2.0 * space::S;
@@ -457,7 +467,13 @@ impl Runtime {
         }
         if summary.revision != self.snapshot.file_changes.revision {
             coverage.push("New edits available");
-            explanation.push("New edits were reported. Refresh files to include them.");
+            explanation.push(if narrow && self.changes.selected.is_some() {
+                "New edits were reported. Go back to the file list to load them."
+            } else if reload_first {
+                "New edits were reported. Reload files to include them."
+            } else {
+                "New edits were reported. Refresh files to include them."
+            });
         }
         if !coverage.is_empty() {
             rows.push(crate::interaction::tooltip(
@@ -555,7 +571,7 @@ impl Runtime {
             }
             let after = summary.files.last().map(|file| file.key.clone());
             let mut actions = Vec::new();
-            if !matches!(self.changes.files_error, Some(LoadError::Interrupted)) {
+            if !reload_first {
                 actions.push(
                     crate::ui_controls::icon_button(
                         crate::ui_controls::Icon::Refresh,
@@ -566,14 +582,16 @@ impl Runtime {
                     .into(),
                 );
             }
-            actions.push(
-                crate::ui_controls::button::quiet("More files")
-                    .on_press_maybe(
-                        (readable && summary.has_more)
-                            .then(|| action(Action::ChangeFiles(target, after))),
-                    )
-                    .into(),
-            );
+            if !reload_more {
+                actions.push(
+                    crate::ui_controls::button::quiet("More files")
+                        .on_press_maybe(
+                            (readable && summary.has_more)
+                                .then(|| action(Action::ChangeFiles(target, after))),
+                        )
+                        .into(),
+                );
+            }
             files.push(
                 widget::row::with_children(actions)
                     .spacing(space::XS)
@@ -631,7 +649,7 @@ impl Runtime {
         rows.push(body);
         for (read, error, shown) in [
             (
-                Read::Files,
+                Read::Files(self.changes.list_after.as_ref()),
                 &self.changes.files_error,
                 !narrow || self.changes.selected.is_none(),
             ),
@@ -641,11 +659,8 @@ impl Runtime {
                 !narrow || self.changes.selected.is_some(),
             ),
         ] {
-            if !shown {
-                continue;
-            }
             match error {
-                Some(LoadError::Interrupted) => {
+                Some(LoadError::Interrupted) if shown => {
                     let (message, label, reload) = read.recovery(target);
                     rows.push(
                         widget::row::with_children(vec![
@@ -663,7 +678,7 @@ impl Runtime {
                     crate::ui_controls::FadeText::caption(message.as_str()),
                     message.clone(),
                 )),
-                None => {}
+                _ => {}
             }
         }
         crate::interaction::focused_escape(
@@ -924,7 +939,7 @@ impl Cagents {
         if !runtime.changes.open || runtime.disconnected {
             return Task::none();
         }
-        let id = runtime.changes.request(Read::Files);
+        let id = runtime.changes.request(Read::Files(after.as_ref()));
         send(
             target,
             handle,
@@ -1127,7 +1142,7 @@ mod tests {
     #[test]
     fn an_unanswered_query_reads_as_a_busy_agent_in_the_panel() {
         let mut state = State::default();
-        let request = state.request(Read::Files);
+        let request = state.request(Read::Files(None));
         state.complete(
             request,
             Err(format!(
@@ -1163,7 +1178,7 @@ mod tests {
         let target = runtime.target;
         runtime.changes.show();
         runtime.changes.select(key("src/lib.rs"));
-        let files = runtime.changes.request(Read::Files);
+        let files = runtime.changes.request(Read::Files(None));
         let edits = runtime.changes.request(Read::Edits);
         assert!(
             !runtime
@@ -1192,7 +1207,7 @@ mod tests {
         assert_eq!(reloads(&runtime, 960.0), [true, true]);
         assert_eq!(reloads(&runtime, 360.0), [false, true]);
         assert!(
-            matches!(Read::Files.recovery(target).2, Action::ChangeFiles(t, None) if t == target)
+            matches!(Read::Files(None).recovery(target).2, Action::ChangeFiles(t, None) if t == target)
         );
         assert!(
             matches!(Read::Edits.recovery(target).2, Action::ChangePatches(t, None) if t == target)
@@ -1200,7 +1215,7 @@ mod tests {
         runtime.changes.back();
         assert_eq!(reloads(&runtime, 360.0), [true, false]);
 
-        let retry = runtime.changes.request(Read::Files);
+        let retry = runtime.changes.request(Read::Files(None));
         assert!(
             !runtime
                 .changes
@@ -1214,6 +1229,72 @@ mod tests {
             }))
         ));
         assert_eq!(reloads(&runtime, 360.0), [false, false]);
+    }
+
+    #[test]
+    fn reloading_more_files_sends_the_interrupted_page_cursor() {
+        use super::super::{
+            test_support::{button_bounds, centre, click, laid_out},
+            tests::live_runtime,
+        };
+        use iced::{advanced::Layout, mouse::Cursor};
+
+        let (mut runtime, _handle) = live_runtime(crate::agent::Provider::Claude, Vec::new());
+        runtime.changes.show();
+        let after = key("src/last-on-page.rs");
+        let id = runtime.changes.request(Read::Files(Some(&after)));
+        assert!(
+            !runtime
+                .changes
+                .receive(id, Err(chat::failure::cache_read::HIDDEN.into()))
+        );
+
+        let size = iced::Size::new(960.0, 600.0);
+        let renderer = crate::app::tests::headless_renderer();
+        let mut panel = runtime.changes_view(size.width);
+        let (mut tree, node) = laid_out(&mut panel, &renderer, size);
+        let layout = Layout::new(&node);
+        let accessible = panel
+            .as_widget()
+            .a11y_nodes(layout, &tree, Cursor::Unavailable);
+        assert!(button_bounds(&accessible, "Refresh files").is_some());
+        assert!(button_bounds(&accessible, "More files").is_none());
+        let reload = button_bounds(&accessible, "Reload more files").unwrap();
+        let mut messages = Vec::new();
+        click(
+            &mut panel,
+            &mut tree,
+            layout,
+            &renderer,
+            Cursor::Available(centre(reload)),
+            &iced::Rectangle::with_size(size),
+            &mut messages,
+        );
+        assert!(matches!(messages.as_slice(),
+            [Message::ChatUi(Action::ChangeFiles(target, Some(cursor)))]
+                if *target == runtime.target && *cursor == after
+        ));
+    }
+
+    #[test]
+    fn a_narrow_edit_view_keeps_a_failed_file_list_notice_visible() {
+        use super::super::{test_support::texts, tests::live_runtime};
+
+        let (mut runtime, _handle) = live_runtime(crate::agent::Provider::Claude, Vec::new());
+        runtime.changes.show();
+        runtime.changes.select(key("src/lib.rs"));
+        let id = runtime.changes.request(Read::Files(None));
+        assert!(
+            !runtime
+                .changes
+                .receive(id, Err(chat::failure::actor_transport::DEADLINE.into()))
+        );
+        let mut panel = runtime.changes_view(360.0);
+        assert!(
+            texts(&mut panel, iced::Size::new(360.0, 600.0))
+                .iter()
+                .any(|line| line == UNANSWERED)
+        );
     }
 
     #[test]
@@ -1277,8 +1358,8 @@ mod tests {
     fn two_windows_keep_their_own_file_list_and_same_file_patch_cursor_replies() {
         let mut first = State::default();
         let mut second = State::default();
-        let a = first.request(Read::Files);
-        let b = second.request(Read::Files);
+        let a = first.request(Read::Files(None));
+        let b = second.request(Read::Files(None));
         // The query transport routes pages to their requesters; neither
         // query can replace a shared actor-wide response slot.
         assert_ne!(a, b);
@@ -1329,8 +1410,8 @@ mod tests {
     #[test]
     fn only_current_accepted_pages_reset_scroll_and_back_retains_the_file_list() {
         let mut state = State::default();
-        let old = state.request(Read::Files);
-        let current = state.request(Read::Files);
+        let old = state.request(Read::Files(None));
+        let current = state.request(Read::Files(None));
         state.list_scroll = 800.0;
         let old_reply = chat::FileChangesSummary {
             request_id: old,
