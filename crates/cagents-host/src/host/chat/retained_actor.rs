@@ -38,6 +38,10 @@ pub(super) struct ClosedStartup {
 }
 
 impl Startup {
+    pub(in crate::host) fn names_conversation(&self, matches: impl Fn(&Session) -> bool) -> bool {
+        matches(&self.source) || matches(&self.requested)
+    }
+
     pub(in crate::host) fn working_directory(&self) -> &std::path::Path {
         &self.source.launch.recipe.working_directory
     }

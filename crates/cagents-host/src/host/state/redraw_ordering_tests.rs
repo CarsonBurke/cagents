@@ -704,6 +704,7 @@ fn publishing_a_spawn_reveals_a_worker_hidden_while_it_started() {
                     pane: None,
                     original: PublicationSource::Observed(None),
                     reservation: None,
+                    retry: None,
                 },
             );
         }

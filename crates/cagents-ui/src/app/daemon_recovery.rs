@@ -1528,7 +1528,7 @@ mod tests {
         assert!(recovered.session.transcript_path.is_some());
         assert_eq!(
             recovered.session.transcript_path,
-            super::super::terminal_transcript_path(recovered.session.id)
+            super::super::transcript_path_for(&recovered.session.launch, recovered.session.id)
         );
     }
 

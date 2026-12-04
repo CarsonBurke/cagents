@@ -38,6 +38,7 @@ enum LocalPane<'a> {
     Held(&'a Pane),
     Card {
         card: &'a CardState,
+        kind: &'a CardKind,
         title: &'a str,
         user_title: Option<&'a String>,
         pending_terminal_start: bool,
@@ -51,6 +52,7 @@ impl<'p> LocalPane<'p> {
             Self::Held(pane) => pane.clone(),
             Self::Card {
                 card,
+                kind,
                 title,
                 user_title,
                 pending_terminal_start,
@@ -61,7 +63,7 @@ impl<'p> LocalPane<'p> {
                 user_title: user_title.cloned(),
                 pending_terminal_start,
                 width_fraction: card.width_fraction,
-                kind: views::shared_kind(&card.kind),
+                kind: views::shared_kind(kind),
                 scope: scope.map(Path::to_owned),
             },
         }
@@ -85,6 +87,7 @@ impl<'p> LocalPane<'p> {
             Self::Held(held) => held == pane,
             Self::Card {
                 card,
+                kind,
                 title,
                 user_title,
                 pending_terminal_start,
@@ -105,7 +108,7 @@ impl<'p> LocalPane<'p> {
                     && *shared_pending == pending_terminal_start
                     && *shared_width == card.width_fraction
                     && shared_scope.as_deref() == scope
-                    && views::is_shared_kind(&card.kind, shared_kind)
+                    && views::is_shared_kind(kind, shared_kind)
             }
         }
     }
@@ -1910,6 +1913,9 @@ impl Cagents {
         }
         Some(LocalPane::Card {
             card,
+            kind: self
+                .device_retry_publication_source(scope, id)
+                .map_or(&card.kind, |source| &source.kind),
             title: self
                 .held_reported_title(scope, id)
                 .unwrap_or(card.title.as_str()),
@@ -5095,7 +5101,8 @@ impl Cagents {
                 tasks.push(task);
                 current.extend(saved_copy);
             }
-            let keep_live = self.observe_terminal_save(pane);
+            let keep_live = self.observe_terminal_save(pane)
+                || self.observe_device_terminal_retry(&view.scope, shared);
             if !keep_live {
                 let title_changed =
                     self.chrome_ui.user_titles.get(&pane.id) != pane.user_title.as_ref();
@@ -5196,7 +5203,7 @@ impl Cagents {
                         ));
                         continue;
                     }
-                    if *saved != pane.kind && !resuming {
+                    if *saved != pane.kind && !resuming && !keep_live {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
                         let same_session = match (&*saved, &pane.kind) {
@@ -5690,6 +5697,7 @@ impl Cagents {
     /// The pane leaves the strip later, in one edit with everything else the
     /// projection changes there: see `SharedViews::strip_detached`.
     fn detach_shared_pane(&mut self, id: CardId) {
+        self.forget_device_terminal_retry(id);
         self.shared_views.defaults.remove(&id);
         Arc::make_mut(&mut self.durable)
             .pending_terminal_creations

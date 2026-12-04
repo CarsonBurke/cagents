@@ -398,12 +398,17 @@ impl HostState {
 
     pub(in crate::host) fn removal_in_transition(&self, id: TerminalId) -> bool {
         self.spawning.contains(&id)
+            || self.terminal_retry_source_reserved(id)
             || self.retained_terminal_closes.contains_key(&id)
             || self.startup_custody.contains(&id)
             || self.publication_pending.contains_key(&id)
             || super::super::chat::terminal_claim_pending(self, id)
             || self.chat_handoffs.contains_key(&id)
             || self.chat_bindings.contains_key(&id)
+    }
+
+    pub(super) fn latest_terminal_worker(&self, id: TerminalId) -> Option<uuid::Uuid> {
+        self.published_terminal_workers.latest.get(&id).copied()
     }
 
     pub(super) fn retained_terminal_close_conflicts(

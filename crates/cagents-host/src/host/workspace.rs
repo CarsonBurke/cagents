@@ -287,6 +287,17 @@ fn edit_then_guarded<T, G>(
     };
     // A replayed operation returns its original result without re-checking later pane ownership.
     if !replay {
+        if !host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retry_allows_workspace_edit(&edit)
+        {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::ViewConflict,
+                Registry::VIEW_SOURCE_CONFLICT,
+                true,
+            ));
+        }
         super::account_lifecycle::admit_pane_edit(host, admission)?;
     }
     // A stale source edit is checked by applying it, which refuses it as a

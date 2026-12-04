@@ -1,6 +1,12 @@
 //! Bounded terminal diagnostics and current, descriptor-authorized folder actions.
 use super::*;
-use crate::{control::ControlClient, model::TranscriptMetadata, transcript_location};
+use crate::{
+    control::ControlClient,
+    device_service::{RetriedTerminal, TerminalRetryRequest},
+    model::TranscriptMetadata,
+    transcript_location,
+    workspace_model::views::{CapturedTerminalSource, Pane, Scope, same_removal_source},
+};
 use std::borrow::Cow;
 use std::ops::Deref;
 
@@ -175,7 +181,7 @@ fn retry_after_restoring_picker(provider: &str) -> String {
 const RETRY_SHELL: &str = "Retry starts a new shell in this pane.";
 /// Retry would refuse to start anything, so the pane disables it. The disabled
 /// Retry's accessible description repeats this.
-pub(super) const RETRY_UNAVAILABLE: &str = "cagents can't restart this agent. Its saved command may reopen a conversation the agent has since left, and cagents can't open the agent's conversation picker instead. Open a new terminal to keep working.";
+pub(super) use crate::terminal::retry::RETRY_UNAVAILABLE;
 /// The title of a new terminal's pane when the terminal didn't open, naming
 /// the device it was to run on.
 pub(super) fn creation_title(pane: Option<&str>) -> Cow<'static, str> {
@@ -645,12 +651,21 @@ impl Probe {
 struct Attempt {
     operation: uuid::Uuid,
     details: Details,
+    device: bool,
+}
+
+struct DeviceRetry {
+    request: TerminalRetryRequest,
+    // Successful replies can precede the canonical view observation. Keep the
+    // prior pane as the publication source until the observer catches up.
+    published: bool,
 }
 #[derive(Default)]
 pub(super) struct State {
     probes: HashMap<CardId, Probe>,
     attempts: HashMap<CardId, Attempt>,
     outstanding: HashMap<uuid::Uuid, CardId>,
+    device_retries: HashMap<CardId, DeviceRetry>,
 }
 
 impl State {
@@ -797,6 +812,158 @@ fn fresh_transcript(
     }
 }
 impl Cagents {
+    pub(super) fn retry_device_terminal(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+    ) -> Task<Message> {
+        if self.terminal_start_held(card, true) {
+            return Task::none();
+        }
+        let Some(details) = self.terminal_details(card) else {
+            return Task::none();
+        };
+        let exposure = self.exposure(card);
+        let config = self.terminal_config(exposure == Exposure::Visible);
+        let Some(request) = self.device_retry_request(card, terminal, config) else {
+            self.status = Some(TransientNotice::warning(
+                "Cagents couldn't confirm this pane in the device's workspace. Reconnect to the device and choose Retry.",
+            ));
+            return Task::none();
+        };
+        let epoch = unix_millis().max(1) as u64;
+        self.register_presence(card, exposure, Residency::Hydrating { epoch });
+        self.startup_gate.initial_panes.explicit_action(card);
+        self.terminal_recovery_attempts.remove(&terminal);
+        self.cards.insert(card, CardRuntime::Loading);
+        self.status = None;
+        self.begin_terminal_start(card);
+        let sender = self.terminal_wake_tx.clone();
+        let task = cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let retried = crate::device_service::retry_terminal(request)?;
+                attach_device_retry(card, retried, sender)
+                    .map_err(|error| {
+                        tracing::warn!(%error, %card, "could not attach the device Retry result");
+                        "The device confirmed the terminal, but Cagents couldn't connect to it. Choose Retry to reconnect.".into()
+                    })
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, %card, "device terminal retry worker failed");
+                Err("Cagents couldn't confirm the terminal on the device. Choose Retry to check again.".into())
+            });
+            Message::TerminalStarted {
+                card,
+                terminal,
+                result,
+            }
+        });
+        self.track_terminal_retry(card, details, task, true)
+    }
+
+    fn device_retry_request(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        config: TerminalConfig,
+    ) -> Option<TerminalRetryRequest> {
+        let state = self.card_state(card)?;
+        let holds_source = |capture: &CapturedTerminalSource| {
+            Pane::from_card(state, capture.before.scope.clone())
+                .is_some_and(|local| same_removal_source(&capture.before, &local))
+        };
+        let capture = self.capture_shared_terminal_retry(card, terminal);
+        if let Some(previous) = self.terminal_failure.device_retries.get(&card)
+            && !previous.published
+            && previous.request.capture.registry == self.workspace_model.identity
+            && holds_source(&previous.request.capture)
+            && capture.as_ref().is_none_or(|current| {
+                let original = &previous.request.capture;
+                original.registry == current.registry
+                    && original.scope == current.scope
+                    && original.repository == current.repository
+                    && same_removal_source(&original.before, &current.before)
+            })
+        {
+            // A failed round trip may already have started and published a
+            // terminal. Send the same request even if the view revision moved.
+            return Some(previous.request.clone());
+        }
+        let request = TerminalRetryRequest {
+            capture: capture.filter(holds_source)?,
+            operation: uuid::Uuid::new_v4(),
+            options: config.into(),
+        };
+        self.terminal_failure.device_retries.insert(
+            card,
+            DeviceRetry {
+                request: request.clone(),
+                published: false,
+            },
+        );
+        Some(request)
+    }
+
+    pub(super) fn forget_device_terminal_retry(&mut self, card: CardId) {
+        self.terminal_failure.device_retries.remove(&card);
+    }
+
+    /// Closing a completed pane during a device Retry still names its
+    /// original terminal, which remains the local source until a reply.
+    pub(super) fn completed_source_for_device_retry(
+        &self,
+        card: CardId,
+    ) -> Option<&TerminalSession> {
+        let attempt = self.terminal_failure.attempts.get(&card)?;
+        if attempt.device
+            && let CardKind::Terminal(source) = &self.card_state(card)?.kind
+            && terminal_ended(source)
+        {
+            return Some(source);
+        }
+        None
+    }
+
+    pub(super) fn device_retry_publication_source(
+        &self,
+        scope: &Scope,
+        card: CardId,
+    ) -> Option<&Pane> {
+        let retry = self.terminal_failure.device_retries.get(&card)?;
+        let capture = &retry.request.capture;
+        if !retry.published
+            || &capture.scope != scope
+            || capture.registry != self.workspace_model.identity
+        {
+            return None;
+        }
+        self.workspace_model
+            .views
+            .iter()
+            .find(|view| &view.scope == scope)?
+            .panes
+            .iter()
+            .find(|pane| same_removal_source(&capture.before, pane))
+    }
+
+    /// Until the committed view arrives, an observation of the previous
+    /// canonical source must not evict the attached result of Retry.
+    pub(super) fn observe_device_terminal_retry(&mut self, scope: &Scope, pane: &Pane) -> bool {
+        let Some(retry) = self.terminal_failure.device_retries.get(&pane.id) else {
+            return false;
+        };
+        let capture = &retry.request.capture;
+        if capture.registry == self.workspace_model.identity
+            && &capture.scope == scope
+            && same_removal_source(&capture.before, pane)
+        {
+            return retry.published;
+        }
+        self.forget_device_terminal_retry(pane.id);
+        false
+    }
+
     pub(super) fn terminal_details(&self, card: CardId) -> Option<Details> {
         let state = self
             .card_state(card)
@@ -1171,7 +1338,12 @@ impl Cagents {
             widget::container(
                 widget::column::with_children(vec![
                     crate::ui_controls::activity_spinner(24.0, design::accent_color),
-                    design::title(attempt.details.attempt_title()).into(),
+                    design::title(if attempt.device {
+                        "Checking terminal on the device…"
+                    } else {
+                        attempt.details.attempt_title()
+                    })
+                    .into(),
                     design::caption(attempt.details.attempt_caption()).into(),
                     widget::row::with_children(vec![
                         crate::ui_controls::button::primary("Retrying…").into(),
@@ -1194,14 +1366,20 @@ impl Cagents {
         card: CardId,
         details: Details,
         task: Task<Message>,
+        device: bool,
     ) -> Task<Message> {
         if !self.terminal_start_in_flight(card) {
             return task;
         }
         let operation = uuid::Uuid::new_v4();
-        self.terminal_failure
-            .attempts
-            .insert(card, Attempt { operation, details });
+        self.terminal_failure.attempts.insert(
+            card,
+            Attempt {
+                operation,
+                details,
+                device,
+            },
+        );
         self.terminal_failure.outstanding.insert(operation, card);
         self.terminal_failure.probes.remove(&card);
         task.map(move |action| match action {
@@ -1369,8 +1547,24 @@ impl Cagents {
                     .is_some_and(|attempt| attempt.operation == operation);
                 let prior = current_operation
                     .then(|| self.terminal_failure.attempts.remove(&card))
-                    .flatten()
-                    .map(|attempt| attempt.details);
+                    .flatten();
+                let device = prior.as_ref().is_some_and(|attempt| attempt.device);
+                if device && let Ok(started) = &result {
+                    let same_source = self.card_state(card).is_some_and(|state| {
+                        state.existence.is_open()
+                            && matches!(&state.kind, CardKind::Terminal(source) if source.id == terminal)
+                    }) && matches!(self.cards.get(&card), Some(CardRuntime::Loading));
+                    if same_source && started.session.id != terminal {
+                        self.sidebar_state.forget_card_attention(card);
+                        self.retained_outputs.remove(&terminal);
+                        self.shared_views.terminal_source_workers.remove(&card);
+                        if let Some(retry) = self.terminal_failure.device_retries.get_mut(&card) {
+                            retry.published = true;
+                        }
+                    } else {
+                        self.forget_device_terminal_retry(card);
+                    }
+                }
                 // Existing identity/close checks retire stale spawned handles
                 // and decrement the actual start count even after presentation
                 // was replaced or its card was closed.
@@ -1381,7 +1575,8 @@ impl Cagents {
                     result.map(|started| *started),
                     current_operation,
                 );
-                let (Some(prior), Some(refusal)) = (prior, refusal) else {
+                let (Some(prior), Some(refusal)) = (prior.map(|attempt| attempt.details), refusal)
+                else {
                     return task;
                 };
                 let pane = self.notice_pane_name(card);
@@ -1390,6 +1585,17 @@ impl Cagents {
                 else {
                     return task;
                 };
+                if device {
+                    // A dropped reply can hide an admitted launch or a pane
+                    // save that the next press completes. Keep that outcome
+                    // distinct from a refusal that proved nothing ran.
+                    details.retry_refusal = Some(refusal.clone());
+                    self.status = Some(
+                        TransientNotice::error(terminal_notice(pane.as_deref(), &refusal))
+                            .with_key(NoticeKey::TerminalStart(card)),
+                    );
+                    return task;
+                }
                 // Recovery's own sentence is written for the reader and can name
                 // the process in the way. Any other error stays out of the pane.
                 let readable =
@@ -1433,6 +1639,33 @@ impl Cagents {
     }
 }
 
+fn attach_device_retry(
+    card: CardId,
+    retried: RetriedTerminal,
+    sender: async_channel::Sender<TerminalWakeup>,
+) -> Result<StartedTerminal, String> {
+    let handle = HostedTerminalHandle::connect_to_worker_at(
+        retried.socket,
+        retried.session.id,
+        retried.proof,
+        retried.worker,
+        move |wake| {
+            let _ = sender.try_send(TerminalWakeup {
+                card,
+                generation: wake.generation,
+            });
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    handle.wait_until_attached(crate::terminal::SPAWN_START_TIMEOUT + Duration::from_secs(10))?;
+    Ok(StartedTerminal {
+        handle: TerminalSurface::from(handle),
+        session: retried.session,
+        spawned: false,
+        save_failure: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1451,6 +1684,146 @@ mod tests {
         );
         (app, card, session)
     }
+
+    fn device_retry_fixture(completed: bool) -> (Cagents, CardId, TerminalSession) {
+        let (mut app, card, mut source) = app_and_session();
+        source.continuity = if completed {
+            TerminalContinuity::Exited {
+                last_exit: crate::model::TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 42,
+                },
+            }
+        } else {
+            TerminalContinuity::Live {
+                host_session_id: "device-host".into(),
+                boot_id: "device-boot".into(),
+                host_incarnation: "previous-daemon".into(),
+            }
+        };
+        app.card_state_mut(card).unwrap().kind = CardKind::Terminal(source.clone());
+        let scope = Scope::Worktree {
+            repository: "/device/repo/.git".into(),
+            path: "/device/repo".into(),
+        };
+        let mut view = crate::workspace_model::views::View::empty(scope);
+        view.panes
+            .push(Pane::from_card(app.card_state(card).unwrap(), None).unwrap());
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        app.workspace_model.views.push(view);
+        if completed {
+            app.cards.insert(card, CardRuntime::Completed);
+        } else {
+            app.fail_runtime(card, TERMINAL_DAEMON_RESTARTED.into());
+        }
+        (app, card, source)
+    }
+
+    #[test]
+    fn device_retry_preserves_the_source_and_reuses_the_request_after_a_lost_reply() {
+        for completed in [false, true] {
+            let (mut app, card, source) = device_retry_fixture(completed);
+            drop(app.retry_device_terminal(card, source.id));
+            let first = app.terminal_failure.device_retries[&card].request.clone();
+            let attempt = &app.terminal_failure.attempts[&card];
+            assert!(attempt.device);
+            assert_eq!(
+                first.capture.before.kind,
+                CardKind::Terminal(source.clone())
+            );
+            assert_eq!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Terminal(source.clone())
+            );
+            assert_eq!(
+                app.completed_source_for_device_retry(card),
+                completed.then_some(&source)
+            );
+
+            let unconfirmed =
+                "Cagents couldn't confirm the terminal on the device. Choose Retry to check again.";
+            drop(app.update_terminal_failure(Action::RetryFinished {
+                card,
+                operation: attempt.operation,
+                terminal: source.id,
+                result: Err(unconfirmed.into()),
+            }));
+            assert_eq!(
+                app.terminal_details(card).unwrap().retry_refusal.as_deref(),
+                Some(unconfirmed)
+            );
+            assert!(!app.terminal_start_in_flight(card));
+
+            app.workspace_model.views[0].revision += 1;
+            app.workspace_model.views[0].panes[0].title = "Renamed in another window".into();
+            drop(app.retry_device_terminal(card, source.id));
+            assert_eq!(app.terminal_failure.device_retries[&card].request, first);
+        }
+    }
+
+    #[test]
+    fn device_retry_does_not_use_an_old_request_after_the_pane_source_changes() {
+        let (mut app, card, source) = device_retry_fixture(false);
+        assert!(
+            app.device_retry_request(card, source.id, TerminalConfig::default())
+                .is_some()
+        );
+        let CardKind::Terminal(local) = &mut app.card_state_mut(card).unwrap().kind else {
+            unreachable!();
+        };
+        local.launch.arguments.push("changed".into());
+        assert!(
+            app.device_retry_request(card, source.id, TerminalConfig::default())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_device_retry_reply_keeps_its_exact_replacement_until_the_view_confirms_it() {
+        let (mut app, card, source) = device_retry_fixture(true);
+        drop(app.retry_device_terminal(card, source.id));
+        let operation = app.terminal_failure.attempts[&card].operation;
+        let mut replacement = source.clone();
+        replacement.id = TerminalId::new();
+        replacement.predecessor = Some(source.id);
+        let directory = tempfile::tempdir().unwrap();
+        let handle = super::super::tests::unconnected_surface(directory.path(), replacement.id);
+        drop(app.update_terminal_failure(Action::RetryFinished {
+            card,
+            operation,
+            terminal: source.id,
+            result: Ok(Box::new(StartedTerminal {
+                handle,
+                session: replacement.clone(),
+                spawned: false,
+                save_failure: None,
+            })),
+        }));
+
+        let view = &app.workspace_model.views[0];
+        let scope = view.scope.clone();
+        let original = view.panes[0].clone();
+        assert_eq!(
+            app.device_retry_publication_source(&scope, card),
+            Some(&original)
+        );
+        assert!(app.observe_device_terminal_retry(&scope, &original));
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Terminal(replacement.clone())
+        );
+
+        let canonical = Pane {
+            kind: CardKind::Terminal(replacement),
+            ..original
+        };
+        app.workspace_model.views[0].panes[0] = canonical.clone();
+        assert!(!app.observe_device_terminal_retry(&scope, &canonical));
+        assert!(app.device_retry_publication_source(&scope, card).is_none());
+        assert!(!app.terminal_failure.device_retries.contains_key(&card));
+    }
+
     #[test]
     fn pending_start_failure_does_not_promise_a_fresh_terminal() {
         let (mut app, card, _) = app_and_session();
@@ -2541,6 +2914,7 @@ mod tests {
             Attempt {
                 operation: current,
                 details: Details::capture(&session, None),
+                device: false,
             },
         );
         drop(app.update_terminal_failure(Action::RetryFinished {
@@ -2985,26 +3359,37 @@ mod ownership_tests {
         ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
         ServerResponse, TerminalDescriptor, read_frame, write_frame,
     };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PaneAfterRetry {
+        Terminal,
+        Chat,
+        Closed,
+    }
+
     #[test]
     fn stale_success_same_terminal_never_sends_shutdown_to_the_winning_client() {
-        assert_rejected_success_preserves_owner(false, false);
+        assert_rejected_success_preserves_owner(PaneAfterRetry::Terminal, false);
     }
     #[test]
     fn stale_success_after_native_handoff_never_shuts_down_the_chat_owner() {
-        assert_rejected_success_preserves_owner(true, false);
+        assert_rejected_success_preserves_owner(PaneAfterRetry::Chat, false);
     }
     #[test]
     fn current_retry_success_rejected_after_handoff_preserves_the_native_owner() {
-        assert_rejected_success_preserves_owner(true, true);
+        assert_rejected_success_preserves_owner(PaneAfterRetry::Chat, true);
     }
-    fn assert_rejected_success_preserves_owner(native_owner: bool, current_operation: bool) {
+    #[test]
+    fn device_retry_reply_after_close_never_shuts_down_the_published_terminal() {
+        assert_rejected_success_preserves_owner(PaneAfterRetry::Closed, true);
+    }
+    fn assert_rejected_success_preserves_owner(pane: PaneAfterRetry, current_operation: bool) {
         let (mut app, card, _source_directory) = super::super::tests::live_agent_app("codex");
         let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
             unreachable!()
         };
-        let session = session.clone();
+        let mut session = session.clone();
         let terminal = session.id;
-        if native_owner {
+        if pane == PaneAfterRetry::Chat {
             drop(app.update(Message::ChatUi(chat_ui::Action::Switch(card))));
             let ready = chat_ui::ready_message_for_pending_switch(
                 &app,
@@ -3015,6 +3400,19 @@ mod ownership_tests {
             assert!(
                 matches!(&app.card_state(card).unwrap().kind, CardKind::Chat(session) if session.id == terminal)
             );
+        }
+        let device = pane == PaneAfterRetry::Closed;
+        if device {
+            app.cards.remove(&card);
+            app.card_state_mut(card).unwrap().existence = Existence::Closed {
+                tombstone: crate::model::Tombstone {
+                    operation_id: None,
+                    closed_at_unix_ms: 1,
+                    reason: None,
+                },
+            };
+            session.id = TerminalId::new();
+            session.predecessor = Some(terminal);
         }
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
@@ -3103,10 +3501,10 @@ mod ownership_tests {
             }
         });
         let handle = TerminalSurface::from(
-            HostedTerminalHandle::connect_at(socket, terminal, None, |_| {}).unwrap(),
+            HostedTerminalHandle::connect_at(socket, session.id, None, |_| {}).unwrap(),
         );
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        if !native_owner {
+        if pane == PaneAfterRetry::Terminal {
             app.cards
                 .insert(card, CardRuntime::Terminal(handle.clone()));
         }
@@ -3119,6 +3517,7 @@ mod ownership_tests {
                 Attempt {
                     operation: stale,
                     details: Details::capture(&session, None),
+                    device,
                 },
             );
         }
@@ -3129,18 +3528,23 @@ mod ownership_tests {
             result: Ok(Box::new(StartedTerminal {
                 handle,
                 session,
-                spawned: true,
+                spawned: !device,
                 save_failure: None,
             })),
         }));
-        assert!(app.terminal_runtime_claims(terminal));
-        if native_owner {
-            assert!(matches!(app.cards.get(&card), Some(CardRuntime::Chat(_))));
-        } else {
-            assert!(matches!(
-                app.cards.get(&card),
-                Some(CardRuntime::Terminal(_))
-            ));
+        match pane {
+            PaneAfterRetry::Terminal => {
+                assert!(app.terminal_runtime_claims(terminal));
+                assert!(matches!(
+                    app.cards.get(&card),
+                    Some(CardRuntime::Terminal(_))
+                ));
+            }
+            PaneAfterRetry::Chat => {
+                assert!(app.terminal_runtime_claims(terminal));
+                assert!(matches!(app.cards.get(&card), Some(CardRuntime::Chat(_))));
+            }
+            PaneAfterRetry::Closed => assert!(!app.cards.contains_key(&card)),
         }
         assert!(!app.terminal_start_in_flight(card));
         assert!(

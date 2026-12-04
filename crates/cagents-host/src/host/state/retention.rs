@@ -155,6 +155,7 @@ impl HostState {
         self.terminal_completions.observed.remove(&id);
         let removed = self.terminals.remove(&id);
         if removed.is_some() {
+            self.terminal_retry_sources.remove(&id);
             self.inventory_changed();
         }
         removed
@@ -186,6 +187,7 @@ impl HostState {
             // record reachable until exact checked Close settles that custody.
             && !self.startup_custody.contains(&id)
             && !self.publication_pending.contains_key(&id)
+            && !self.terminal_retry_source_reserved(id)
             && !self.terminal_retirements.contains_key(&id)
             && self.subscriptions.clients(id).is_empty()
             && !self.chats.contains_key(&id)

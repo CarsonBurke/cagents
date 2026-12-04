@@ -238,6 +238,22 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            43 => {
+                let accepted: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM terminal_retry_acceptances)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if accepted {
+                    return Err("A terminal Retry still has an unconfirmed result; keep this installation until it is resolved".into());
+                }
+                tx.execute_batch(
+                    "DROP TABLE terminal_retry_acceptances; DROP TABLE terminal_retry_receipts;",
+                )
+                .map_err(|error| error.to_string())?;
+            }
             42 => tx
                 .execute_batch("DROP TABLE local_pane_chat_drafts;")
                 .map_err(|error| error.to_string())?,
@@ -460,6 +476,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -492,6 +509,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         40 => &FORTY,
         41 => &FORTY_ONE,
         42 => &FORTY_TWO,
+        43 => &FORTY_THREE,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -988,6 +1006,8 @@ mod tests {
             (24, "DROP TABLE console_relaunches;"),
             (25, "DROP TABLE session_channels;"),
             (26, "DROP TABLE terminal_pane_bindings;"),
+            (43, "DROP TABLE terminal_retry_acceptances;"),
+            (43, "DROP TABLE terminal_retry_receipts;"),
             (28, "DROP TABLE pane_chat_starts;"),
             (28, "DROP TABLE pane_chat_allocations;"),
             (29, "DROP TABLE deleted_channels;"),
@@ -1442,7 +1462,8 @@ mod tests {
             // records agent browser panes, schema 40 records the agent
             // runs an update stops or carries, and schema 41 those that
             // carry on a turn an update stopped. Schema 42 remembers which
-            // local draft each first send consumed.
+            // local draft each first send consumed. Schema 43 retains
+            // terminal Retry acceptances and exact results.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1460,6 +1481,9 @@ mod tests {
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "local_pane_chat_drafts",
+                "terminal_retry_acceptances",
+                "terminal_retry_receipts",
+                "terminal_retry_receipts_by_pane",
                 "deleted_channels",
                 "agent_runs_by_message",
                 "agent_runs_unfinished_by_agent",
@@ -1503,6 +1527,8 @@ mod tests {
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "local_pane_chat_drafts",
+                "terminal_retry_acceptances",
+                "terminal_retry_receipts",
                 "deleted_channels",
                 "chat_pane_successions",
                 "agent_run_continuations",
@@ -1881,7 +1907,7 @@ mod tests {
         let _clear = Clear;
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

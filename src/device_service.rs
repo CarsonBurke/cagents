@@ -1,5 +1,4 @@
-//! Filesystem and Git operations executed by the selected daemon, rather than
-//! interpreting a remote path on the computer displaying the window.
+//! Operations whose authority and state belong to the selected daemon.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -112,7 +111,24 @@ pub enum Operation {
     /// every check has let its pane go. Appended wire tag.
     CloseTerminalProof(Box<crate::close_proof::CloseProofRequest>),
     CloseTerminalRetained(Box<crate::close_proof::RetainedCloseRequest>),
+    /// Retry the exact saved terminal in a canonical pane on this device.
+    RetryTerminal(Box<TerminalRetryRequest>),
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalRetryRequest {
+    pub capture: crate::workspace_model::views::CapturedTerminalSource,
+    /// Keep this identity when asking again after losing the reply.
+    pub operation: uuid::Uuid,
+    pub options: crate::terminal_ipc::TerminalSpawnOptions,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalRetryResult {
+    pub session: crate::model::TerminalSession,
+    pub worker: uuid::Uuid,
+}
+
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -233,6 +249,8 @@ pub enum Reply {
     /// wire tag.
     TerminalCloseProof(crate::close_proof::CloseProofReply),
     TerminalRetainedClosed,
+    /// The published session to attach to through the same device.
+    TerminalRetried(Box<TerminalRetryResult>),
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -294,6 +312,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::CloseTerminalProof(_) | Operation::CloseTerminalRetained(_) => {
             Err("A terminal's absence is proven under daemon admission".into())
         }
+        Operation::RetryTerminal(_) => Err("Terminal Retry requires daemon admission".into()),
         Operation::AccountReset { .. } => Err("Account resets require daemon admission".into()),
         Operation::RemoveMergedWorktree { .. } => {
             Err("Automatic cleanup requires the daemon lifecycle fence".into())
@@ -2747,6 +2766,60 @@ pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
         ready_client,
         reader_message,
     )
+}
+
+#[cfg(feature = "ui")]
+pub struct RetriedTerminal {
+    pub session: crate::model::TerminalSession,
+    pub socket: PathBuf,
+    pub proof: crate::model::HostSessionProof,
+    pub worker: uuid::Uuid,
+}
+
+/// Retry on the device's existing daemon. Attach to the returned session on
+/// the same bridge and daemon incarnation, including after asking again for
+/// an operation whose reply was lost.
+#[cfg(feature = "ui")]
+pub fn retry_terminal(request: TerminalRetryRequest) -> Result<RetriedTerminal, String> {
+    use crate::control::{ControlClient, ControlError};
+
+    let authority = crate::agent_execution::Authority::from_environment();
+    let describe = |error| match (&error, crate::device::selected()) {
+        (ControlError::UnsupportedVersion { actual }, Some(device)) => {
+            crate::device::Incompatible {
+                device: device.name.clone(),
+                actual: *actual,
+            }
+            .to_string()
+        }
+        (ControlError::Remote { .. } | ControlError::DeviceAccess(_), _) => reader_message(error),
+        _ => terminal_retry_unconfirmed(error),
+    };
+    let socket =
+        crate::terminal::existing_daemon_socket_path().map_err(terminal_retry_unconfirmed)?;
+    let mut client = ControlClient::connect(&socket).map_err(describe)?;
+    client.authenticate(authority).map_err(describe)?;
+    let Reply::TerminalRetried(result) = client
+        .device_operation(Operation::RetryTerminal(Box::new(request)))
+        .map_err(describe)?
+    else {
+        return Err(terminal_retry_unconfirmed("unexpected Retry reply"));
+    };
+    if result.worker.is_nil() {
+        return Err(terminal_retry_unconfirmed("missing Retry worker identity"));
+    }
+    Ok(RetriedTerminal {
+        session: result.session,
+        socket,
+        proof: client.proof().clone(),
+        worker: result.worker,
+    })
+}
+
+#[cfg(feature = "ui")]
+fn terminal_retry_unconfirmed(detail: impl std::fmt::Display) -> String {
+    tracing::warn!(%detail, "could not confirm the device terminal retry");
+    "Cagents couldn't confirm the terminal on the device. Choose Retry to check again.".into()
 }
 
 /// Asks the selected device's daemon whether the terminal of a pane is gone

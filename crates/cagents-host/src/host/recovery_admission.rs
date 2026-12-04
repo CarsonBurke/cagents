@@ -72,6 +72,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatListPage { .. }
         | R::VerifyChatTerminalHandoff { .. }
         | R::Attach { .. }
+        | R::AttachTerminalWorker { .. }
         | R::Detach { .. }
         | R::Snapshot { .. }
         | R::TerminalAcknowledge { .. }
@@ -334,6 +335,9 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         // The proof checks StartupState and reports that it cannot establish
         // absence while the daemon's inventory is incomplete.
         | O::CloseTerminalProof(_)
+        // Retry can find an exact existing result during recovery. Replaying a
+        // command applies its own stricter ready-daemon admission.
+        | O::RetryTerminal(_)
         // Source control reads and changes the index, as Git's Stage and
         // Commit above do, and removes nothing a recovery holds.
         | O::Repository(_) => Access::Open,

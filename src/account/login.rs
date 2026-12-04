@@ -1,10 +1,40 @@
 //! Coordination metadata for the provider-owned browser login. No login
 //! output, callback request, or credential is retained here.
 
-use crate::model::LaunchRecipe;
+use crate::{agent::Provider, model::LaunchRecipe};
 
 pub const BUSY: &str = "A Codex browser sign-in is already running. Finish or cancel it, or choose ChatGPT (Codex) with a code.";
 pub const PORT_BUSY: &str = "Codex's browser callback port (1455) is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.";
+
+/// The provider's interactive sign-in command. Codex uses a device code
+/// when the terminal and browser may be on different computers.
+pub fn arguments(provider: Provider, device: bool) -> Option<&'static [&'static str]> {
+    Some(match (provider, device) {
+        (Provider::Claude, _) => &["auth", "login", "--claudeai"],
+        (Provider::Codex, false) => &["login"],
+        (Provider::Codex, true) => &["login", "--device-auth"],
+        (Provider::Antigravity, _) => &["acp", "--login", "--disable-telemetry"],
+        (Provider::Muse, _) => &["login"],
+        (Provider::Omp, _) => return None,
+    })
+}
+
+pub fn provider(recipe: &LaunchRecipe) -> Option<Provider> {
+    let (provider, bound) = Provider::launched(recipe)?;
+    let mut unbound;
+    let command = if provider == Provider::Antigravity {
+        unbound = bound.to_vec();
+        crate::agent::antigravity::bind_home(&mut unbound, None).ok()?;
+        unbound.as_slice()
+    } else {
+        bound
+    };
+    let login = [false, true]
+        .into_iter()
+        .filter_map(|device| arguments(provider, device))
+        .any(|login| command.iter().map(String::as_str).eq(login.iter().copied()));
+    (login || (provider == Provider::Claude && command == ["auth", "login"])).then_some(provider)
+}
 
 pub fn is_codex_browser(recipe: &LaunchRecipe) -> bool {
     std::path::Path::new(&recipe.program)
