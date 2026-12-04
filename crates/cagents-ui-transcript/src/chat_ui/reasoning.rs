@@ -80,9 +80,9 @@ pub fn one_line(line: &str) -> Cow<'_, str> {
     // Punctuation that starts no inline markup and, after a letter, no block.
     const INERT: &[u8] = b",.:;'\"?()/%@$=";
     if !line.starts_with(|first: char| first.is_ascii_digit())
-        && line
-            .bytes()
-            .all(|byte| byte != b'\n' && (!byte.is_ascii_punctuation() || INERT.contains(&byte)))
+        && line.chars().all(|ch| {
+            !line_break(ch) && (!ch.is_ascii_punctuation() || INERT.contains(&(ch as u8)))
+        })
     {
         return Cow::Borrowed(line);
     }
@@ -90,11 +90,26 @@ pub fn one_line(line: &str) -> Cow<'_, str> {
         .char_indices()
         .nth(ONE_LINE_CHARS)
         .map_or(line.len(), |(end, _)| end);
-    match plain_line(&line[..end]) {
-        Some(plain) if end < line.len() => Cow::Owned(format!("{plain}…")),
-        Some(plain) => Cow::Owned(plain),
-        None => Cow::Borrowed(line),
+    let source = &line[..end];
+    let parsed = plain_line(source);
+    let words = parsed.as_deref().unwrap_or(source);
+    if end == line.len() && !words.contains(line_break) {
+        return parsed.map_or(Cow::Borrowed(line), Cow::Owned);
     }
+    let mut words = words
+        .split(line_break)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if end < line.len() {
+        words.push('…');
+    }
+    Cow::Owned(words)
+}
+
+fn line_break(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
 fn plain_line(line: &str) -> Option<String> {
@@ -194,6 +209,13 @@ mod tests {
                 "Fix the probe then report",
             ),
             ("- Retry it\n- Say why", "Retry it Say why"),
+            (
+                "```sh\nprintf one\nprintf two\n```",
+                "printf one printf two",
+            ),
+            ("---\n---", "--- ---"),
+            ("Check&#10;then report", "Check then report"),
+            ("Check\u{2028}then report", "Check then report"),
             ("Check 思考 and 🚀 launch", "Check 思考 and 🚀 launch"),
             ("AT&amp;T \\*not emphasis\\*", "AT&T *not emphasis*"),
         ] {

@@ -2813,23 +2813,11 @@ impl Runtime {
     /// the first line of the task it was given, which tells apart agents of
     /// one type better than the type does. Claude and OMP report a name, then
     /// a short description, then the type; Codex reports only a nickname.
-    /// It reads as plain words, without the markdown a task is written in.
-    pub(super) fn native_child_name(agent: &chat::Subagent) -> Cow<'_, str> {
+    pub(super) fn native_child_name_source(agent: &chat::Subagent) -> &str {
         Some(agent.kind.trim())
             .filter(|name| !name.is_empty())
-            .map(reasoning::one_line)
-            .or_else(|| Self::native_child_task(agent))
-            .unwrap_or(Cow::Borrowed("Subagent"))
-    }
-
-    /// Whether `agent` goes by the task it was given, which its tab then
-    /// already says.
-    pub(super) fn named_by_task(agent: &chat::Subagent) -> bool {
-        let task = Self::native_child_task_source(agent);
-        match agent.kind.trim() {
-            "" => task.is_some(),
-            name => task == Some(name),
-        }
+            .or_else(|| Self::native_child_task_source(agent))
+            .unwrap_or("Subagent")
     }
 
     /// How `agent` stands now, in the words every row, tab and notice about
@@ -2952,11 +2940,10 @@ impl Runtime {
         // A child named by its task says it whole here only where its name
         // was cut.
         if let Some(task) = Self::native_child_task(agent).filter(|task| {
-            !Self::named_by_task(agent) || task.chars().nth(CHILD_LABEL_CHARS).is_some()
+            self.child_name(agent) != *task || task.chars().nth(CHILD_LABEL_CHARS).is_some()
         }) {
-            let task = &*task;
             identity.push_str(" · Task: ");
-            identity.push_str(&Self::short_description(task, TASK_CHARS));
+            identity.push_str(&Self::short_description(&task, TASK_CHARS));
         }
         identity
     }
@@ -2985,8 +2972,7 @@ impl Runtime {
     /// [`reasoning::one_line`].
     pub(super) fn agent_failure_source(agent: &chat::Subagent) -> &str {
         Self::native_child_task_source(agent)
-            .or_else(|| Some(agent.kind.trim()).filter(|name| !name.is_empty()))
-            .unwrap_or("Subagent")
+            .unwrap_or_else(|| Self::native_child_name_source(agent))
     }
 
     pub(super) fn agent_failure_task(agent: &chat::Subagent) -> Cow<'_, str> {

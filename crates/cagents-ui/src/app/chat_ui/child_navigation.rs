@@ -302,7 +302,19 @@ fn tab_namesake(name: &str) -> (&str, bool) {
 /// The host does not number children, and its trimmed snapshot cannot say
 /// which names were taken before, so the pane remembers what it has seen.
 #[derive(Default)]
-pub(super) struct Ordinals(HashMap<String, (String, usize)>);
+pub(super) struct Ordinals(HashMap<String, AssignedName>);
+
+struct AssignedName {
+    source: String,
+    plain: Option<String>,
+    ordinal: usize,
+}
+
+impl AssignedName {
+    fn display(&self) -> &str {
+        self.plain.as_deref().unwrap_or(&self.source)
+    }
+}
 
 impl Ordinals {
     /// Record each installed publication. Unchanged names cost one lookup
@@ -312,30 +324,52 @@ impl Ordinals {
         {
             return;
         }
-        let names: HashMap<&str, Cow<'_, str>> = children
+        let sources: HashMap<_, _> = children
             .iter()
-            .map(|child| (child.id.as_str(), Runtime::native_child_name(child)))
+            .map(|child| (child.id.as_str(), Runtime::native_child_name_source(child)))
             .collect();
-        // A child that left, or now goes by another name, frees its number.
-        self.0.retain(|id, (name, _)| {
-            names
-                .get(id.as_str())
-                .is_some_and(|listed| listed == name.as_str())
+        // A child that left or changed its display name frees its number.
+        self.0.retain(|id, name| {
+            sources.get(id.as_str()).is_some_and(|&source| {
+                if source == name.source {
+                    return true;
+                }
+                let plain = reasoning::one_line(source);
+                if plain != name.display() {
+                    return false;
+                }
+                name.source = source.to_owned();
+                name.plain = owned_name(plain);
+                true
+            })
         });
+        let unassigned: Vec<_> = children
+            .iter()
+            .filter(|child| !self.0.contains_key(&child.id))
+            .map(|child| {
+                let source = sources[child.id.as_str()];
+                (child.id.as_str(), source, reasoning::one_line(source))
+            })
+            .collect();
         let mut taken: HashMap<(String, bool), HashSet<usize>> = HashMap::new();
         let namesake = |name: &str| {
             let (shown, cut) = tab_namesake(name);
             (shown.to_owned(), cut)
         };
-        for (name, ordinal) in self.0.values() {
-            taken.entry(namesake(name)).or_default().insert(*ordinal);
+        for name in self.0.values() {
+            taken
+                .entry(namesake(name.display()))
+                .or_default()
+                .insert(name.ordinal);
         }
-        let literal: HashSet<&str> = names.values().map(AsRef::as_ref).collect();
-        for child in children {
-            if self.0.contains_key(&child.id) {
-                continue;
-            }
-            let name = &names[child.id.as_str()];
+        let literal: HashSet<_> = self
+            .0
+            .values()
+            .map(AssignedName::display)
+            .chain(unassigned.iter().map(|(_, _, name)| name.as_ref()))
+            .collect();
+        let mut assigned = Vec::with_capacity(unassigned.len());
+        for (_, _, name) in &unassigned {
             let taken = taken.entry(namesake(name.as_ref())).or_default();
             // Skip a number another child already carries in its own name,
             // so a second Explore beside a real "Explore 2" reads "Explore 3".
@@ -347,46 +381,72 @@ impl Ordinals {
                 })
                 .unwrap_or(1);
             taken.insert(ordinal);
-            self.0.insert(child.id.clone(), (name.to_string(), ordinal));
+            assigned.push(ordinal);
+        }
+        for ((id, source, name), ordinal) in unassigned.into_iter().zip(assigned) {
+            self.0.insert(
+                id.to_owned(),
+                AssignedName {
+                    source: source.to_owned(),
+                    plain: owned_name(name),
+                    ordinal,
+                },
+            );
         }
     }
 
-    fn get(&self, child: &chat::Subagent) -> Option<usize> {
+    fn get(&self, child: &chat::Subagent) -> Option<&AssignedName> {
         self.0
             .get(&child.id)
-            .filter(|(name, _)| *name == Runtime::native_child_name(child))
-            .map(|(_, ordinal)| *ordinal)
+            .filter(|name| name.source == Runtime::native_child_name_source(child))
+    }
+
+    fn name<'a>(&'a self, child: &'a chat::Subagent) -> Cow<'a, str> {
+        match self.get(child) {
+            Some(name) => Cow::Borrowed(name.display()),
+            None => reasoning::one_line(Runtime::native_child_name_source(child)),
+        }
+    }
+}
+
+fn owned_name(name: Cow<'_, str>) -> Option<String> {
+    match name {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(name) => Some(name),
     }
 }
 
 /// The number `child` goes by among children of its name, 1 for the first.
 /// A publication the pane has not installed yet, such as one a test built
-/// in place, numbers by earlier namesakes: one pass with no allocation.
+/// in place, numbers by earlier namesakes.
 fn child_ordinal(
     children: &[chat::Subagent],
     ordinals: &Ordinals,
     child: &chat::Subagent,
 ) -> usize {
-    ordinals.get(child).unwrap_or_else(|| {
-        let name = Runtime::native_child_name(child);
-        let namesake = tab_namesake(&name);
-        1 + children
-            .iter()
-            .take_while(|other| other.id != child.id)
-            .filter(|other| tab_namesake(&Runtime::native_child_name(other)) == namesake)
-            .count()
-    })
+    ordinals.get(child).map_or_else(
+        || {
+            let name = ordinals.name(child);
+            let namesake = tab_namesake(&name);
+            1 + children
+                .iter()
+                .take_while(|other| other.id != child.id)
+                .filter(|other| tab_namesake(&ordinals.name(other)) == namesake)
+                .count()
+        },
+        |name| name.ordinal,
+    )
 }
 
 /// `child`'s name as it is listed among `children`, cut to `limit`
 /// characters before its number so the number always shows.
 pub(super) fn child_label<'a>(
     children: &[chat::Subagent],
-    ordinals: &Ordinals,
+    ordinals: &'a Ordinals,
     child: &'a chat::Subagent,
     limit: usize,
 ) -> Cow<'a, str> {
-    let name = Runtime::native_child_name(child);
+    let name = ordinals.name(child);
     let ordinal = child_ordinal(children, ordinals, child);
     let cut = name.chars().nth(limit).is_some();
     match (ordinal, cut) {
@@ -587,6 +647,7 @@ impl Picker {
                         &child_label(children, ordinals, child, usize::MAX),
                         // Whole, as written: words past what any line
                         // shows still find their child.
+                        Runtime::native_child_name_source(child),
                         Runtime::native_child_task_source(child).unwrap_or_default(),
                         &child.id,
                         child.model.as_deref().unwrap_or_default(),
@@ -594,6 +655,8 @@ impl Picker {
                     ]
                     .iter()
                     .any(|part| part.to_lowercase().contains(&query))
+                    || Runtime::native_child_task(child)
+                        .is_some_and(|task| task.to_lowercase().contains(&query))
             })
             .collect();
         let order: HashMap<_, _> = self
@@ -678,8 +741,16 @@ impl Runtime {
 
     /// The name a child goes by wherever it is listed, numbered when it
     /// shares that name with another child. See [`Ordinals`].
-    pub(super) fn child_label<'a>(&self, child: &'a chat::Subagent, limit: usize) -> Cow<'a, str> {
+    pub(super) fn child_label<'a>(
+        &'a self,
+        child: &'a chat::Subagent,
+        limit: usize,
+    ) -> Cow<'a, str> {
         child_label(&self.snapshot.subagents, &self.child_ordinals, child, limit)
+    }
+
+    pub(super) fn child_name<'a>(&'a self, child: &'a chat::Subagent) -> Cow<'a, str> {
+        self.child_ordinals.name(child)
     }
 
     /// The number `child` goes by among children of its name; see
@@ -693,7 +764,7 @@ impl Runtime {
     /// the child's ID is the provider's address for it, not a name.
     pub(super) fn child_choice_name(&self, child: &chat::Subagent, label: &str) -> String {
         let status = self.native_child_status(child);
-        match Self::native_child_task(child).filter(|_| !Self::named_by_task(child)) {
+        match Self::native_child_task(child).filter(|task| self.child_name(child) != *task) {
             Some(task) => format!(
                 "{label} · {status} · Task: {}",
                 Self::short_description(&task, 120),
@@ -869,7 +940,7 @@ impl Runtime {
                     crate::ui_controls::QuietTab {
                         // Whole, to fade past the tab's budget; the number
                         // that tells namesakes apart stays whole after it.
-                        label: Self::native_child_name(child),
+                        label: self.child_name(child),
                         limit: Some(if wide { wide_chars } else { TAB_CHARS }),
                         suffix: (ordinal > 1).then(|| ordinal.to_string().into()),
                         description: description.into(),
@@ -1695,7 +1766,7 @@ mod tests {
         ];
         runtime.child_ordinals.observe(&runtime.snapshot.subagents);
         let children = &runtime.snapshot.subagents;
-        assert_eq!(Runtime::native_child_name(&children[1]), plain);
+        assert_eq!(runtime.child_name(&children[1]), plain);
         assert_eq!(runtime.child_label(&children[0], 80), "Hume");
         for (_, name) in mounted_tabs(&runtime) {
             assert!(!name.contains('`') && !name.contains("**"), "{name}");
@@ -1716,14 +1787,43 @@ mod tests {
                 .is_empty(),
             "only the task's first line is searched"
         );
-        picker.query = "`make check`".into();
+        for query in ["`make check`", "Run make check in the project"] {
+            picker.query = query.into();
+            assert_eq!(
+                picker
+                    .rows(children, &runtime.child_ordinals, &runtime.agent_work)
+                    .len(),
+                3,
+                "search by {query:?} finds named and unnamed children"
+            );
+        }
+    }
+
+    #[test]
+    fn names_with_equivalent_markdown_keep_their_ordinals() {
+        use chat::ToolStatus::Running;
+        let mut children = [
+            named("first", "**Explore**", Running, false),
+            named("second", "`Explore`", Running, false),
+        ];
+        let mut ordinals = Ordinals::default();
+        ordinals.observe(&children);
+        assert_eq!(labels(&children, &ordinals), ["Explore", "Explore 2"]);
+        assert!(matches!(
+            ordinals.name(&children[1]),
+            Cow::Borrowed("Explore")
+        ));
+        let mut picker = Picker::new(&children);
+        picker.query = "`Explore`".into();
         assert_eq!(
-            picker
-                .rows(children, &runtime.child_ordinals, &runtime.agent_work)
-                .len(),
-            3,
-            "the task as written still finds its children"
+            ids(picker.rows(&children, &ordinals, &Default::default())),
+            ["second"]
         );
+
+        children[1].kind = "_Explore_".into();
+        children.swap(0, 1);
+        ordinals.observe(&children);
+        assert_eq!(labels(&children, &ordinals), ["Explore 2", "Explore"]);
     }
 
     /// The chooser, as drawn, sends a letter typed on one of its rows to its
@@ -2160,15 +2260,15 @@ mod tests {
             ["failed"],
             "the visible number is searchable"
         );
-        assert_eq!(Runtime::native_child_name(&children[0]), "Agent done");
+        assert_eq!(Ordinals::default().name(&children[0]), "Agent done");
         children[0].kind = " \t".into();
         assert_eq!(
-            Runtime::native_child_name(&children[0]),
+            Ordinals::default().name(&children[0]),
             "A long task description told apart from its name",
             "an unnamed agent goes by its task"
         );
         children[0].description = " \n".into();
-        assert_eq!(Runtime::native_child_name(&children[0]), "Subagent");
+        assert_eq!(Ordinals::default().name(&children[0]), "Subagent");
     }
 
     /// Only a failure is drawn as one, with the error mark its row and
