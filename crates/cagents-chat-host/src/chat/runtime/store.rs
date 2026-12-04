@@ -1536,7 +1536,7 @@ impl Store {
         &mut self,
         events: Vec<Event>,
         mut observe: impl FnMut(&Event),
-    ) -> Result<(Vec<crate::chat::QueuedMessage>, Vec<Event>), String> {
+    ) -> Result<(Vec<crate::chat::QueuedMessage>, Vec<Event>, Vec<String>), String> {
         let mut events = events.into_iter();
         let Some(Event::QueueChanged(queue)) = events.next() else {
             return Err("Missing queue update for the ACP queued turn".into());
@@ -1590,16 +1590,20 @@ impl Store {
                 return Err(error.into());
             }
         };
-        for write in writes {
-            self.account_item_write(&write);
-            self.changed(&write.id);
-            self.dirty = true;
-        }
+        let item_ids = writes
+            .into_iter()
+            .map(|write| {
+                self.account_item_write(&write);
+                self.changed(&write.id);
+                self.dirty = true;
+                write.id
+            })
+            .collect();
         if let Some(warning) = self.pending_text_warning.take() {
             projected.insert(0, nonfatal(warning));
         }
         self.trim_wal();
-        Ok((queue, projected))
+        Ok((queue, projected, item_ids))
     }
 
     /// Startup preserves whether a private-cache failure can be repaired
@@ -2909,6 +2913,12 @@ impl Store {
             && first.is_some_and(|first| first > from)
         {
             self.forward = Some(from);
+            return self.window_reusing(previous);
+        }
+        // A deleted tail can leave a forward window beyond every remaining
+        // row. Recover the newest page before publishing an empty transcript.
+        if items.is_empty() && self.forward.is_some() && self.item_count != 0 {
+            self.latest();
             return self.window_reusing(previous);
         }
         if self.forward.is_none() {
@@ -4230,6 +4240,42 @@ mod tests {
             full.history.total(full.items.len()),
             WINDOW_ITEMS as u64 + 10
         );
+    }
+
+    #[test]
+    fn deleting_the_tail_reanchors_a_forward_window() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        store
+            .put(history_item("completed", "The previous reply"), false)
+            .unwrap();
+        store
+            .put(
+                history_item("undelivered", &"x".repeat(WINDOW_BYTES * 4)),
+                false,
+            )
+            .unwrap();
+        store.window().unwrap();
+        for _ in 0..2 {
+            store.earlier().unwrap();
+            store.window().unwrap();
+        }
+        store.later().unwrap();
+        let draft = store.window().unwrap();
+        assert!(draft.has_later);
+        assert_eq!(
+            store.forward.unwrap().0,
+            store.ordinal("undelivered").unwrap().unwrap()
+        );
+
+        store
+            .apply(Event::ItemsRemoved {
+                ids: vec!["undelivered".into()],
+            })
+            .unwrap();
+        let remaining = store.window().unwrap();
+        assert_eq!(remaining.items.len(), 1);
+        assert_eq!(remaining.items[0].id, "completed");
+        assert!(!remaining.has_earlier && !remaining.has_later);
     }
 
     #[test]

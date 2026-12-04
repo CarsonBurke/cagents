@@ -1405,10 +1405,7 @@ impl LocalHandle {
                 // notification lets a reader fetch it. A detached or
                 // unproved process might still consume its own queue.
                 if had_provider && direct_closed && native_closed && !preserve_holder {
-                    *exited_recovery_queue
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) =
-                        actor.adapter.recovery_queue().map(Arc::from);
+                    actor.recover_exited_queue(&exited_recovery_queue);
                 }
                 if let Some(reply) = actor.courier_reply.take() {
                     let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
@@ -3364,7 +3361,12 @@ struct QueuedWrite {
     bytes: Vec<u8>,
     /// See [`Adapter::expendable_write`].
     expendable: bool,
-    queued_turn_prompt: bool,
+    queued_turn: Option<QueuedPromptWrite>,
+}
+
+struct QueuedPromptWrite {
+    request: u64,
+    item_ids: Vec<String>,
 }
 
 /// How long a closed provider's output is read for after it exits, for
@@ -4433,8 +4435,8 @@ impl Actor {
                         self.offset += n;
                         self.queued -= n;
                         if self.offset == write.bytes.len() {
-                            if write.queued_turn_prompt {
-                                self.adapter.queued_turn_written();
+                            if let Some(prompt) = &write.queued_turn {
+                                self.adapter.queued_turn_written(prompt.request);
                             }
                             self.pending.pop_front();
                             self.offset = 0;
@@ -5327,9 +5329,12 @@ impl Actor {
             .iter()
             .enumerate()
             .filter(|(_, frame)| frame["method"] == "session/prompt");
-        let Some((prompt, _)) = prompts.next() else {
+        let Some((prompt, frame)) = prompts.next() else {
             return Err("Missing prompt write for the ACP queued turn".into());
         };
+        let request = frame["id"]
+            .as_u64()
+            .ok_or("Missing prompt request ID for the ACP queued turn")?;
         if prompts.next().is_some() {
             return Err("Multiple prompt writes for the ACP queued turn".into());
         }
@@ -5339,23 +5344,26 @@ impl Actor {
         let applied = self
             .stage_writes(writes)
             .and_then(|()| self.publish_queued_turn(events));
-        if let Err(error) = applied {
-            // The actor has not reached the transport. Drop the entire
-            // successor suffix and retain its exact input for recovery.
-            self.pending.truncate(pending_len);
-            self.queued = queued;
-            self.write_started = write_started;
-            return Err(error);
-        }
+        let item_ids = match applied {
+            Ok(item_ids) => item_ids,
+            Err(error) => {
+                // The actor has not reached the transport. Drop the entire
+                // successor suffix and retain its exact input for recovery.
+                self.pending.truncate(pending_len);
+                self.queued = queued;
+                self.write_started = write_started;
+                return Err(error);
+            }
+        };
         // The prompt can be between older control writes and optional title
         // requests. Only its final byte discharges the recovery receipt.
         let write = &mut self.pending[pending_len + prompt];
         debug_assert!(!write.expendable);
-        write.queued_turn_prompt = true;
+        write.queued_turn = Some(QueuedPromptWrite { request, item_ids });
         Ok(())
     }
 
-    fn publish_queued_turn(&mut self, mut events: Vec<Event>) -> Result<(), String> {
+    fn publish_queued_turn(&mut self, mut events: Vec<Event>) -> Result<Vec<String>, String> {
         self.recognize_live_items(&mut events);
         let store = self.store.clone();
         let state = self.state.clone();
@@ -5365,9 +5373,9 @@ impl Actor {
             .notification_preview
             .as_ref()
             .clone();
-        let (name_changed, error_changed) = {
+        let (name_changed, error_changed, item_ids) = {
             let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
-            let (queue, events) =
+            let (queue, events, item_ids) =
                 store.apply_queued_turn(events, |event| preview.observe(event))?;
             // Readers acquire Store before state. Publish the queue and the
             // successor's turn boundary with the committed transcript.
@@ -5382,11 +5390,51 @@ impl Actor {
                 name_changed |= self.project_resident_event(&mut state, event, true);
             }
             self.resident_dirty |= self.retained_observer.is_some();
-            (name_changed, self.account_projection(&mut state))
+            (name_changed, self.account_projection(&mut state), item_ids)
         };
         self.notify_projection(name_changed, error_changed);
         self.publish_activity();
-        Ok(())
+        Ok(item_ids)
+    }
+
+    fn recover_exited_queue(&mut self, recovery: &Mutex<Option<Arc<[super::QueuedMessage]>>>) {
+        let queue = self.adapter.recovery_queue().map(Arc::from);
+        let ids: Vec<_> = self
+            .pending
+            .iter_mut()
+            .filter_map(|write| write.queued_turn.take())
+            .flat_map(|prompt| prompt.item_ids)
+            .collect();
+        let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        // Publish the recovery receipt under the same Store lock used by
+        // snapshot readers. Completed frames have already been popped from
+        // the write queue, leaving only the row IDs of incomplete frames.
+        let removal = if ids.is_empty() {
+            Ok(())
+        } else {
+            store.apply(Event::ItemsRemoved { ids }).map(|_| ())
+        };
+        *recovery.lock().unwrap_or_else(|p| p.into_inner()) = queue;
+        drop(store);
+        if let Err(error) = removal {
+            tracing::warn!(%error, "undelivered queued rows could not be removed");
+            let warning =
+                "The transcript may still show queued messages that did not reach the agent.";
+            let message = self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .error
+                .as_ref()
+                .map_or_else(
+                    || warning.to_owned(),
+                    |cause| format!("{warning}\n\n{cause}"),
+                );
+            self.apply(Event::Error {
+                message,
+                fatal: false,
+            });
+        }
     }
 
     fn stage_writes(&mut self, writes: Vec<serde_json::Value>) -> Result<(), String> {
@@ -5427,7 +5475,7 @@ impl Actor {
             self.pending.push_back(QueuedWrite {
                 bytes,
                 expendable,
-                queued_turn_prompt: false,
+                queued_turn: None,
             });
             if self.write_started.is_none() {
                 self.write_started = Some(Instant::now());

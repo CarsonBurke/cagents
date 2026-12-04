@@ -1847,6 +1847,40 @@ A plain start installs neither, so Antigravity and Muse are not installed.
 The ACP adapter's runtime test in `crates/cagents-chat-host/src/chat/runtime/tests.rs` drives it
 through a real pipe.
 
+### Recover a queued draft after a broken pipe
+
+The offline Antigravity fixture can reproduce a prompt that fails after it
+has moved from the queue into the transcript. Start it through the native
+development runner.
+
+```sh
+evidence() {
+    scripts/native-evidence --remote fw16 --task "$HOME/.local/state/cev/6501-acp-queue" "$@"
+}
+evidence build after HEAD
+evidence start after --acp --width 1500 --height 900
+evidence cli project open '{fixture}/project'
+evidence env rm -f '{fixture}/acp/agy/release-broken-pipe'
+```
+
+Start an Antigravity chat in the fixture project and send
+`Reproduce a broken ACP pipe.` Wait for `Ready for a queued follow-up.` Type
+`Review the queued draft.` and choose **Queue for the next turn**. In the
+busy Antigravity composer, Ctrl+Shift+Enter selects Queue when the main
+button offers Steer. Verify the message appears in the queue, then release
+the provider and capture the recovered draft.
+
+```sh
+evidence env touch '{fixture}/acp/agy/release-broken-pipe'
+evidence drive wait 'back in your draft' --timeout 30
+evidence shot queued-draft-recovered
+evidence stop
+```
+
+The fixture closes stdin before it sends the first turn's successful reply.
+In the resulting pane, the follow-up appears in the composer, the recovery
+banner says it was undelivered, and the transcript contains the first turn.
+
 ## Saved Codex history
 
 For saved Codex turns in the Resume conversation picker, use

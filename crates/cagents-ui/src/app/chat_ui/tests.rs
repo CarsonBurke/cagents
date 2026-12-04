@@ -15810,7 +15810,8 @@ fn a_queue_the_daemon_lost_comes_back_to_the_draft_unsent() {
         runtime.restored_waiting,
         Some(RestoredWaiting {
             count: 2,
-            whole: true
+            whole: true,
+            delivery: RecoveredDelivery::Uncertain,
         })
     );
     assert!(runtime.commands.is_idle());
@@ -15873,7 +15874,17 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 1,
-            whole: true
+            whole: true,
+            delivery: RecoveredDelivery::Undelivered,
+        }
+        .caption(),
+        "The agent didn’t receive a queued message. It’s back in your draft."
+    );
+    assert_eq!(
+        RestoredWaiting {
+            count: 1,
+            whole: true,
+            delivery: RecoveredDelivery::Uncertain,
         }
         .caption(),
         "Back in your draft: a message that was still queued when this conversation stopped. It has not been resent; the agent may already have received it."
@@ -15881,7 +15892,8 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 3,
-            whole: false
+            whole: false,
+            delivery: RecoveredDelivery::Uncertain,
         }
         .caption(),
         "Back in your draft: 3 messages that were still queued when this conversation stopped. They have not been resent; the agent may already have received some of them. Only part of what was queued could be restored; check it before sending."
@@ -15899,7 +15911,8 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
         runtime.restored_waiting,
         Some(RestoredWaiting {
             count: 1,
-            whole: false
+            whole: false,
+            delivery: RecoveredDelivery::Uncertain,
         })
     );
 }
@@ -15931,7 +15944,8 @@ fn a_queue_the_new_provider_still_lists_stays_with_the_provider() {
             runtime.restored_waiting,
             Some(RestoredWaiting {
                 count: 1,
-                whole: false
+                whole: false,
+                delivery: RecoveredDelivery::Uncertain,
             })
         );
     }
@@ -29020,7 +29034,8 @@ fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
     let canonical = f.canonical.clone();
     assert!(f.app.durable.local_only_cards.is_empty());
     if returned == "without a runtime" {
-        f.app.restore_saved_exit_queue(f.card, canonical.id, &queue);
+        f.app
+            .restore_saved_exit_queue(f.card, canonical.id, &queue, RecoveredDelivery::Uncertain);
     }
 
     let (socket, peer) = exact_retry_peer(
@@ -31827,9 +31842,29 @@ fn early_completed_queues_recover_in_delivery_order() {
             answer_start(&mut app, target, Ok(handle.clone()));
             snapshot.generation += 1;
             snapshot.exited = true;
-            handle.publish_snapshot_for_test(snapshot);
+            let warning =
+                "The transcript may still show queued messages that did not reach the agent.";
+            snapshot.error = Some(format!("{warning}\n\nProvider stdin: Broken pipe"));
+            snapshot.items = vec![item(
+                "acp:3",
+                chat::Role::User,
+                text("The current actor's queued message"),
+            )];
+            show_chat_snapshot_for_test(&mut app, card, snapshot);
             drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
-            assert!(chat_runtime(&app, card).complete_exit_queue);
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.complete_exit_queue);
+            assert!(
+                runtime
+                    .failure_ui
+                    .incidents
+                    .iter()
+                    .any(|incident| incident.summary == warning)
+            );
+            assert_eq!(
+                runtime.restored_waiting.unwrap().caption(),
+                "The agent didn’t receive 2 queued messages. They’re back in your draft."
+            );
         }
         assert!(!app.chat_ui.completed_queues.contains_key(&card));
 

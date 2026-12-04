@@ -446,7 +446,7 @@ impl Cagents {
         let mut changed = false;
         for (_, closed, source, key, queue) in waiting {
             changed |=
-                self.return_closed_exit_queue(closed, source, key, winner, recipient.id, &queue);
+                self.return_closed_exit_queue(closed, source, key, winner, recipient, &queue);
         }
         changed
     }
@@ -508,7 +508,7 @@ impl Cagents {
         source: TerminalId,
         key: Option<ExitedQueueKey>,
         winner: CardId,
-        destination: TerminalId,
+        destination: &chat::Session,
         queue: &[chat::QueuedMessage],
     ) -> bool {
         if key.is_some_and(|key| self.returned_chat_queue(closed, key)) {
@@ -533,14 +533,15 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&winner),
         };
+        let delivery = RecoveredDelivery::for_provider_exit(destination.launch.provider);
         if let Some(runtime) = runtime {
-            if runtime.session.id != destination {
+            if runtime.session.id != destination.id {
                 return false;
             }
             let snapshot = runtime.latest_snapshot();
-            runtime.restore_confirmed_queue(&snapshot, &messages);
+            runtime.restore_confirmed_queue(&snapshot, &messages, delivery);
         } else {
-            self.restore_saved_exit_queue(winner, destination, &messages);
+            self.restore_saved_exit_queue(winner, destination.id, &messages, delivery);
         }
 
         if let Some(key) = key {
@@ -653,7 +654,12 @@ impl Cagents {
             // Fold the checked queue into the inert draft before inserting
             // the new card saves it. The same save records the old IDs at
             // their origin, even though the inert draft has no session yet.
-            self.restore_saved_exit_queue(closed, proof.source.id, &draft.waiting);
+            self.restore_saved_exit_queue(
+                closed,
+                proof.source.id,
+                &draft.waiting,
+                RecoveredDelivery::for_provider_exit(proof.source.launch.provider),
+            );
             checkpoint.restored_queue = self.chat_ui.restored_queues.remove(&closed);
             if let Some(key) = proof.receipt_key() {
                 self.checkpoint_returned_chat_queue(closed, key, closed);
@@ -1139,7 +1145,8 @@ mod tests {
             runtime.restored_waiting,
             Some(RestoredWaiting {
                 count: 1,
-                whole: true
+                whole: true,
+                delivery: RecoveredDelivery::Uncertain,
             }),
             "the composer says the agent may have had the queued message"
         );
