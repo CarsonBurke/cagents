@@ -21424,7 +21424,7 @@ impl Cagents {
             Action::OpenDocument(target, raw) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     let document = runtime.document_link_origin();
-                    return self.open_document_link_from(
+                    return self.open_clicked_document_link_from(
                         Some(target.card),
                         document.as_deref(),
                         &raw,
@@ -21433,7 +21433,7 @@ impl Cagents {
             }
             Action::OpenDocumentFrom(target, document, raw) => {
                 if self.chat_runtime_mut(target).is_some() {
-                    return self.open_document_link_from(
+                    return self.open_clicked_document_link_from(
                         Some(target.card),
                         document.as_deref(),
                         &raw,

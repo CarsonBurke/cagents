@@ -4123,6 +4123,9 @@ pub enum Message {
     PreviewLocalFile(CardId),
     OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
+    /// A file link opened in its system application: the file's name, and
+    /// what the opener reported.
+    SystemFileOpened(String, Result<(), String>),
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
     ExternalUrlOpened(Result<(), String>),
@@ -7674,16 +7677,29 @@ impl Cagents {
     }
 
     fn open_clicked_link(&mut self, url: Url) -> Task<Message> {
-        // Ctrl+click on Linux, Command+click on macOS.
-        let gesture =
-            self.keyboard_modifiers
-                .command()
-                .then_some(if self.keyboard_modifiers.shift() {
-                    LinkOpenGesture::ControlShiftClick
-                } else {
-                    LinkOpenGesture::ControlClick
-                });
+        let gesture = self.clicked_link_gesture();
+        // A file opens with its system application on the same gesture that
+        // sends a web link to the system browser.
+        if url.scheme() == "file"
+            && gesture == Some(self.settings.link_open_gesture)
+            && !crate::device::is_remote()
+            && let Ok(path) = url.to_file_path()
+        {
+            return self.open_file_in_system(path);
+        }
         self.open_link_in(url, self.settings.link_destination(gesture))
+    }
+
+    /// The link gesture held with a click: Ctrl on Linux, Command on macOS,
+    /// with or without Shift.
+    fn clicked_link_gesture(&self) -> Option<LinkOpenGesture> {
+        self.keyboard_modifiers
+            .command()
+            .then_some(if self.keyboard_modifiers.shift() {
+                LinkOpenGesture::ControlShiftClick
+            } else {
+                LinkOpenGesture::ControlClick
+            })
     }
 
     #[cfg(feature = "integrated-browser")]
@@ -19717,6 +19733,14 @@ impl Cagents {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::error(format!(
                         "could not open link in the system browser: {error}"
+                    )));
+                }
+                Task::none()
+            }
+            Message::SystemFileOpened(name, result) => {
+                if let Err(error) = result {
+                    self.status = Some(TransientNotice::error(format!(
+                        "Couldn't open {name} in its default app: {error}"
                     )));
                 }
                 Task::none()

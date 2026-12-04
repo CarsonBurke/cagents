@@ -108,7 +108,7 @@ pub enum SystemUrlOpener {
     #[default]
     Desktop,
     /// Records each URL it is given and reports it opened.
-    #[cfg(all(any(test, feature = "test-support"), feature = "integrated-browser"))]
+    #[cfg(any(test, feature = "test-support"))]
     Recording(std::sync::Arc<std::sync::Mutex<Vec<Url>>>),
 }
 
@@ -126,7 +126,7 @@ impl SystemUrlOpener {
         async move {
             match opener {
                 Self::Desktop => open_system_url_tracked(url).await,
-                #[cfg(all(any(test, feature = "test-support"), feature = "integrated-browser"))]
+                #[cfg(any(test, feature = "test-support"))]
                 Self::Recording(opened) => {
                     opened.lock().unwrap().push(url);
                     Ok(())

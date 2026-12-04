@@ -1158,8 +1158,8 @@ fn settings_category_controls<'a>(
                     ],
                 ),
                 settings_choice(
-                    "System browser gesture",
-                    "The other gesture opens the in-app browser. Both work regardless of the default above.",
+                    "System default gesture",
+                    "Opens a link in the system browser, and a file an agent names in its default app. The other gesture opens either one in cagents. Both work regardless of the default above.",
                     SettingsField::LinkOpenGesture,
                     [
                         (
