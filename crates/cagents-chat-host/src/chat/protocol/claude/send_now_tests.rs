@@ -1,6 +1,7 @@
 //! Send now: handing what is queued to a running Claude turn without stopping
 //! its subagents, as `interrupt_send_now_v1` offers.
 
+use super::tests::confirm_courier_turn;
 use super::*;
 
 /// A ready adapter for a CLI that advertises Send now, with a turn running.
@@ -353,7 +354,7 @@ fn a_turn_whose_queue_is_taken_back_before_it_starts_settles_then() {
 #[test]
 fn a_held_courier_message_keeps_a_turn_that_made_way_at_work() {
     let mut adapter = working();
-    adapter.confirm_turn_start(&mut Step::default());
+    confirm_courier_turn(&mut adapter);
     let courier = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -384,6 +385,8 @@ fn a_held_courier_message_keeps_a_turn_that_made_way_at_work() {
     let started = adapter
         .receive(json!({"type":"command_lifecycle","command_uuid":courier,"state":"started"}))
         .unwrap();
+    assert!(started.events.contains(&Event::TurnStarted));
+    assert!(started.events.contains(&Event::TurnStartConfirmed));
     assert!(
         started
             .events

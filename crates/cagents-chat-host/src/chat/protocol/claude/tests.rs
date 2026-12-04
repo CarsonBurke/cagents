@@ -2625,6 +2625,26 @@ fn idle_steer_waits_for_consumption_and_starts_a_turn() {
     assert!(adapter.queued.is_empty());
 }
 
+fn start_unconfirmed_turn(adapter: &mut Claude) {
+    let started = adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"working"}))
+        .unwrap();
+    assert!(started.events.contains(&Event::TurnStarted));
+    assert!(!started.events.contains(&Event::TurnStartConfirmed));
+    assert!(!adapter.courier_steers());
+}
+
+pub(super) fn confirm_courier_turn(adapter: &mut Claude) {
+    start_unconfirmed_turn(adapter);
+    let id = format!("courier-turn-{}", adapter.attention_generation);
+    let confirmed = adapter
+        .receive(stream(json!({"type":"message_start","message":{"id":id}})))
+        .unwrap();
+    assert!(confirmed.events.contains(&Event::TurnStartConfirmed));
+    assert!(!confirmed.events.contains(&Event::TurnStarted));
+    assert!(adapter.courier_steers());
+}
+
 #[test]
 fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     let mut adapter = Claude {
@@ -2639,11 +2659,10 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
         mode: PromptMode::Steer,
     };
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
-    // Not before Claude Code has started the person's turn.
+    // Claude Code must confirm the person's turn before the courier can steer.
     assert!(!adapter.courier_steers());
     assert!(adapter.courier_steer(steer("early")).is_err());
-    adapter.confirm_turn_start(&mut Step::default());
-    assert!(adapter.courier_steers());
+    confirm_courier_turn(&mut adapter);
 
     let sent = adapter
         .courier_steer(steer("[Message from Release notes]"))
@@ -2694,7 +2713,7 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
 
     let next_turn = |adapter: &mut Claude| {
         adapter.advance_attention_generation();
-        adapter.confirm_turn_start(&mut Step::default());
+        confirm_courier_turn(adapter);
     };
     // One Claude Code drops before it holds it goes back to the courier,
     // with nothing for the person to see. The courier delivers it after the
@@ -2758,7 +2777,7 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
             async_input: true,
             ..Default::default()
         };
-        adapter.confirm_turn_start(&mut Step::default());
+        confirm_courier_turn(&mut adapter);
         adapter
     };
     // Held when the turn ends: the next turn is the message's, so the
@@ -2785,13 +2804,15 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
         .receive(json!({"type":"result","is_error":false}))
         .unwrap();
     assert!(own_turn.busy_only_for_courier());
-    own_turn
-        .receive(json!({"type":"system","subtype":"session_state_changed","state":"working"}))
-        .unwrap();
+    start_unconfirmed_turn(&mut own_turn);
     assert!(!own_turn.busy_only_for_courier());
     // Stopping that turn, Claude Code lets the message go into it: the
     // turn still runs until its result, so the conversation stays busy.
     let stop = own_turn.command(Command::Interrupt).unwrap();
+    assert!(stop.events.contains(&Event::Status {
+        busy: true,
+        detail: chat::TURN_STOPPING.into(),
+    }));
     let request = stop.writes[0]["request_id"].clone();
     own_turn
         .receive(
@@ -2832,9 +2853,7 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
     assert!(!adapter.busy);
     assert!(matches!(adapter.take_courier_steer(), Some(Err(_))));
     // That refusal belonged to no running turn, so the next is steered.
-    adapter.confirm_turn_start(&mut Step::default());
-    adapter.busy = true;
-    assert!(adapter.courier_steers());
+    confirm_courier_turn(&mut adapter);
 }
 
 /// The items `events` leave in a conversation, in order, as its store keeps
@@ -2863,7 +2882,7 @@ fn a_held_courier_message_keeps_the_conversation_busy_past_its_last_decision() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirm_turn_start(&mut Step::default());
+    confirm_courier_turn(&mut adapter);
     let id = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -2920,7 +2939,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
         async_input: true,
         ..Default::default()
     };
-    adapter.confirm_turn_start(&mut Step::default());
+    confirm_courier_turn(&mut adapter);
     let id = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -3608,7 +3627,7 @@ fn a_courier_message_let_go_at_a_stop_does_not_answer_for_the_next() {
             async_input: true,
             ..Default::default()
         };
-        adapter.confirm_turn_start(&mut Step::default());
+        confirm_courier_turn(&mut adapter);
         let first = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
         adapter.receive(lifecycle(&first, "queued")).unwrap();
         let stop = adapter.command(Command::Interrupt).unwrap();
@@ -3625,8 +3644,7 @@ fn a_courier_message_let_go_at_a_stop_does_not_answer_for_the_next() {
         // The next turn takes the next message.
         adapter.interruption = None;
         adapter.advance_attention_generation();
-        adapter.confirm_turn_start(&mut Step::default());
-        assert!(adapter.courier_steers(), "{later}");
+        confirm_courier_turn(&mut adapter);
         let second = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
         adapter.receive(lifecycle(&second, "queued")).unwrap();
         match later {
@@ -3665,7 +3683,7 @@ fn a_courier_message_claude_code_took_is_delivered_only_as_it_starts() {
             async_input: true,
             ..Default::default()
         };
-        adapter.confirm_turn_start(&mut Step::default());
+        confirm_courier_turn(&mut adapter);
         let id = adapter
             .courier_steer(Command::Prompt {
                 text: "[Message from Release notes]".into(),
