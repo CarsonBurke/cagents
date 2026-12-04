@@ -1729,6 +1729,33 @@ enum ReopeningAttachment {
     Moved,
     Closed,
     Replaced,
+    MissingMarker,
+    Deadline,
+    RefusedWrite,
+    BusyWrite,
+    RepeatedBusyWrite,
+    DisconnectedAtReceipt,
+    PredecessorAtReceipt,
+    QueueBeforeReady,
+    QueueAfterReady,
+    QueueAfterRevocation,
+}
+
+fn reopening_completed_queue(target: chat_ui::Target, canonical: &Session) -> chat_ui::Action {
+    chat_ui::Action::Wake(
+        target,
+        crate::chat::client::Wake::CompletedQueue {
+            source: Box::new(canonical.clone()),
+            messages: vec![crate::chat::QueuedMessage {
+                id: "confirmed-queued".into(),
+                text: "A recovered message".into(),
+                editable: true,
+                delivery: Default::default(),
+                attachments: vec![],
+            }],
+            current: true,
+        },
+    )
 }
 
 fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
@@ -1754,7 +1781,11 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
     let text = "Continue in the same conversation";
     app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(pane.id, text.into())]));
     let queued = "A message previously queued on the old daemon";
-    if scenario == ReopeningAttachment::Retry {
+    let had_waiting = matches!(
+        scenario,
+        ReopeningAttachment::Retry | ReopeningAttachment::DisconnectedAtReceipt
+    );
+    if had_waiting {
         app.chat_ui = std::mem::take(&mut app.chat_ui).with_waiting_messages(HashMap::from([(
             pane.id,
             crate::model::SavedQueue {
@@ -1817,6 +1848,11 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
     });
     let mut changed = false;
     settle_observing(&mut app, connected, |app, message| {
+        if scenario == ReopeningAttachment::QueueBeforeReady
+            && let Message::ChatUi(chat_ui::Action::ReopeningReady(target, ..)) = &message
+        {
+            drop(app.handle_chat_ui(reopening_completed_queue(*target, &canonical)));
+        }
         if scenario == ReopeningAttachment::RegistryChanges
             && !changed
             && matches!(
@@ -1877,6 +1913,33 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
 
     assert_eq!(ready, Some(proof.clone()));
     assert!(!app.chat_awaiting_admission(pane.id));
+    if matches!(
+        scenario,
+        ReopeningAttachment::QueueBeforeReady
+            | ReopeningAttachment::QueueAfterReady
+            | ReopeningAttachment::QueueAfterRevocation
+    ) {
+        if scenario == ReopeningAttachment::QueueAfterReady {
+            drop(app.handle_chat_ui(reopening_completed_queue(target, &canonical)));
+        }
+        let expected = format!("A recovered message\n{text}");
+        drop(app.apply_workspace_model_update(ModelUpdate::Unavailable(
+            "Observer disconnected".into(),
+        )));
+        assert!(!app.chat_has_reopening_attachment(pane.id));
+        if scenario == ReopeningAttachment::QueueAfterRevocation {
+            drop(app.handle_chat_ui(reopening_completed_queue(target, &canonical)));
+        }
+        assert_eq!(
+            app.chat_composer_text(pane.id).as_deref(),
+            Some(expected.as_str())
+        );
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts.get(&pane.id), Some(&expected));
+        assert!(saved.returned_chat_queues.contains_key(&pane.id));
+        assert!(daemon.commands.lock().unwrap().is_empty());
+        return;
+    }
     assert_eq!(
         app.card_state(pane.id).unwrap().kind,
         CardKind::Chat(source.clone())
@@ -1948,6 +2011,17 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         Some(&source)
     );
 
+    if scenario == ReopeningAttachment::MissingMarker {
+        Arc::make_mut(&mut app.durable)
+            .pending_chat_admissions
+            .remove(&pane.id);
+        drop(app.apply_workspace_model_update(ModelUpdate::Unavailable(
+            "Observer disconnected".into(),
+        )));
+        assert_attachment_lost(&app);
+        return;
+    }
+
     if matches!(
         scenario,
         ReopeningAttachment::ObserverUnverified
@@ -2005,6 +2079,31 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         Some(&source)
     );
 
+    if scenario == ReopeningAttachment::Deadline {
+        let deadline = app.reopening_chat_deadline().unwrap();
+        writable.sequence += 1;
+        let repeated = app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model: writable,
+            closed: vec![],
+            proof: Some(proof),
+        });
+        settle(&mut app, repeated);
+        assert_eq!(app.reopening_chat_deadline(), Some(deadline));
+        drop(app.handle_chat_ui(chat_ui::Action::ReopeningExpired(
+            deadline - Duration::from_millis(1),
+        )));
+        assert_same_attachment(&app);
+        drop(app.handle_chat_ui(chat_ui::Action::ReopeningExpired(deadline)));
+        assert_attachment_lost(&app);
+        assert!(app.chat_awaiting_admission(pane.id));
+        assert_eq!(
+            app.card_state(pane.id).unwrap().kind,
+            CardKind::Chat(source)
+        );
+        assert_eq!(daemon.requests(), vec![canonical]);
+        return;
+    }
+
     let draft = "A second message still being edited";
     let edit = app.handle_chat_ui(chat_ui::Action::Composer(
         target,
@@ -2042,6 +2141,9 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         edit,
         view_effects(&writable, &upgraded, scopes),
     );
+    if scenario == ReopeningAttachment::RefusedWrite {
+        drop(app.session.take());
+    }
     let checkpoint = app.apply_workspace_model_update(update);
     assert!(app.chat_has_reopening_attachment(pane.id));
     assert_same_attachment(&app);
@@ -2061,9 +2163,41 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
     settle_observing(&mut app, checkpoint, |app, message| {
         if let Message::ChatUi(chat_ui::Action::ReopeningCommitted(received, result)) = &message {
             assert_eq!(*received, target);
-            assert!(result.is_ok(), "writer rebind failed: {result:?}");
             assert_same_attachment(app);
             receipts += 1;
+            if scenario == ReopeningAttachment::RefusedWrite {
+                assert!(matches!(
+                    result,
+                    Err(crate::session::ChatRebindError::Failed(_))
+                ));
+                return Some(message);
+            }
+            assert!(result.is_ok(), "writer rebind failed: {result:?}");
+            if scenario == ReopeningAttachment::BusyWrite && receipts == 1
+                || scenario == ReopeningAttachment::RepeatedBusyWrite
+            {
+                // Deliver a typed failure at the receipt boundary. A second
+                // write to this same row is idempotent in the real store.
+                return Some(Message::ChatUi(chat_ui::Action::ReopeningCommitted(
+                    target,
+                    Err(crate::session::ChatRebindError::Busy("fixture busy".into())),
+                )));
+            }
+            if scenario == ReopeningAttachment::DisconnectedAtReceipt {
+                live.disconnect_for_test();
+            }
+            if scenario == ReopeningAttachment::PredecessorAtReceipt {
+                let mut predecessor = writable.clone();
+                predecessor.sequence = upgraded.sequence + 1;
+                drop(
+                    app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                        model: predecessor,
+                        closed: vec![],
+                        proof: Some(proof.clone()),
+                    }),
+                );
+                assert_attachment_lost(app);
+            }
             if scenario == ReopeningAttachment::Closed {
                 let mut closed = upgraded.clone();
                 closed.sequence += 1;
@@ -2079,13 +2213,58 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         }
         Some(message)
     });
-    assert_eq!(receipts, 1);
+    let retried = matches!(
+        scenario,
+        ReopeningAttachment::BusyWrite | ReopeningAttachment::RepeatedBusyWrite
+    );
+    assert_eq!(receipts, if retried { 2 } else { 1 });
     if scenario == ReopeningAttachment::Closed {
         assert_attachment_lost(&app);
         return;
     }
-    assert_same_attachment(&app);
-    let expected_draft = if scenario == ReopeningAttachment::Retry {
+    if matches!(
+        scenario,
+        ReopeningAttachment::RefusedWrite | ReopeningAttachment::RepeatedBusyWrite
+    ) {
+        let mut repeated = upgraded;
+        repeated.sequence += 1;
+        let snapshot = app.apply_workspace_model_update(ModelUpdate::Read(repeated));
+        settle(&mut app, snapshot);
+        assert_attachment_lost(&app);
+        assert!(app.chat_awaiting_admission(pane.id));
+        assert_eq!(
+            app.card_state(pane.id).unwrap().kind,
+            CardKind::Chat(source)
+        );
+        assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
+        assert_eq!(daemon.requests(), vec![canonical]);
+        return;
+    }
+    if scenario == ReopeningAttachment::PredecessorAtReceipt {
+        assert_attachment_lost(&app);
+        assert!(app.chat_awaiting_admission(pane.id));
+        assert_eq!(
+            app.card_state(pane.id).unwrap().kind,
+            CardKind::Chat(canonical.clone())
+        );
+        assert_eq!(daemon.requests(), vec![canonical.clone()]);
+        upgraded.sequence += 2;
+        let readmit = app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model: upgraded,
+            closed: vec![],
+            proof: Some(proof.clone()),
+        });
+        settle(&mut app, readmit);
+    }
+    if matches!(
+        scenario,
+        ReopeningAttachment::DisconnectedAtReceipt | ReopeningAttachment::PredecessorAtReceipt
+    ) {
+        assert_attachment_lost(&app);
+    } else {
+        assert_same_attachment(&app);
+    }
+    let expected_draft = if had_waiting {
         format!("{queued}\n{draft}")
     } else {
         draft.to_owned()
@@ -2105,13 +2284,28 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         app.card_state(pane.id).unwrap().kind,
         CardKind::Chat(canonical.clone())
     );
-    let attachments = if scenario == ReopeningAttachment::Retry {
+    let attachments = if matches!(
+        scenario,
+        ReopeningAttachment::Retry
+            | ReopeningAttachment::DisconnectedAtReceipt
+            | ReopeningAttachment::PredecessorAtReceipt
+    ) {
         2
     } else {
         1
     };
     assert_eq!(daemon.requests(), vec![canonical.clone(); attachments]);
-    assert_eq!(daemon.resolutions(), vec![source; attachments * 2]);
+    assert_eq!(
+        daemon.resolutions(),
+        vec![
+            source;
+            if scenario == ReopeningAttachment::Retry {
+                4
+            } else {
+                2
+            }
+        ]
+    );
     assert_eq!(
         daemon.commands.lock().unwrap().len(),
         1,
@@ -2196,6 +2390,87 @@ fn reopening_chat_stays_detached_when_close_overtakes_the_writer_receipt() {
         return;
     }
     exercise_reopening_attachment(ReopeningAttachment::Closed);
+}
+
+#[test]
+fn reopening_chat_revokes_reader_even_when_its_saved_marker_disappears() {
+    if isolated("reopening_chat_revokes_reader_even_when_its_saved_marker_disappears") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::MissingMarker);
+}
+
+#[test]
+fn reopening_chat_deadline_expires_when_the_view_never_advances() {
+    if isolated("reopening_chat_deadline_expires_when_the_view_never_advances") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::Deadline);
+}
+
+#[test]
+fn reopening_chat_returns_to_admission_on_permanent_write_failure() {
+    if isolated("reopening_chat_returns_to_admission_on_permanent_write_failure") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::RefusedWrite);
+}
+
+#[test]
+fn reopening_chat_retries_a_busy_write_without_replacing_the_reader() {
+    if isolated("reopening_chat_retries_a_busy_write_without_replacing_the_reader") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::BusyWrite);
+}
+
+#[test]
+fn reopening_chat_returns_to_admission_after_two_busy_writes() {
+    if isolated("reopening_chat_returns_to_admission_after_two_busy_writes") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::RepeatedBusyWrite);
+}
+
+#[test]
+fn reopening_chat_readmits_the_saved_successor_after_its_reader_disconnects() {
+    if isolated("reopening_chat_readmits_the_saved_successor_after_its_reader_disconnects") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::DisconnectedAtReceipt);
+}
+
+#[test]
+fn reopening_chat_keeps_the_saved_successor_when_a_predecessor_overtakes_its_receipt() {
+    if isolated("reopening_chat_keeps_the_saved_successor_when_a_predecessor_overtakes_its_receipt")
+    {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::PredecessorAtReceipt);
+}
+
+#[test]
+fn reopening_chat_keeps_the_completed_queue_received_before_ready() {
+    if isolated("reopening_chat_keeps_the_completed_queue_received_before_ready") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::QueueBeforeReady);
+}
+
+#[test]
+fn reopening_chat_keeps_the_completed_queue_received_while_provisional() {
+    if isolated("reopening_chat_keeps_the_completed_queue_received_while_provisional") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::QueueAfterReady);
+}
+
+#[test]
+fn reopening_chat_keeps_the_completed_queue_delivered_just_after_revocation() {
+    if isolated("reopening_chat_keeps_the_completed_queue_delivered_just_after_revocation") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::QueueAfterRevocation);
 }
 
 #[test]

@@ -318,17 +318,21 @@ impl Ready {
 
 /// Waits for the session writer's answer to a card rebind.
 async fn rebind_receipt(
-    receipt: Result<std::sync::mpsc::Receiver<Result<(), String>>, String>,
-) -> Result<(), String> {
+    receipt: crate::session::ChatRebindReceipt,
+) -> Result<(), crate::session::ChatRebindError> {
+    use crate::session::ChatRebindError;
+
     let receipt = receipt?;
     tokio::task::spawn_blocking(move || {
         receipt
             .recv()
-            .map_err(|error| format!("Session writer disconnected: {error}"))
+            .map_err(|error| {
+                ChatRebindError::Failed(format!("Session writer disconnected: {error}"))
+            })
             .and_then(|result| result)
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| ChatRebindError::Failed(error.to_string()))
     .and_then(|result| result)
 }
 
@@ -487,7 +491,8 @@ pub enum Action {
     ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
     AccountCommitted(Target, Ready, Result<(), String>),
     UpgradeCommitted(Target, Ready, Result<(), String>),
-    ReopeningCommitted(Target, Result<(), String>),
+    ReopeningCommitted(Target, Result<(), crate::session::ChatRebindError>),
+    ReopeningExpired(Instant),
     ResumeCommitted(Target, Ready, Result<(), String>),
     RetainedCopyCommitted(CardId, Result<(), String>),
     /// The result of giving up a conversation's daemon actor after its card
@@ -1143,6 +1148,7 @@ impl Action {
             Self::AccountCommitted(..) => "AccountCommitted",
             Self::UpgradeCommitted(..) => "UpgradeCommitted",
             Self::ReopeningCommitted(..) => "ReopeningCommitted",
+            Self::ReopeningExpired(..) => "ReopeningExpired",
             Self::ResumeCommitted(..) => "ResumeCommitted",
             Self::RetainedCopyCommitted(..) => "RetainedCopyCommitted",
             Self::Retired(..) => "Retired",
@@ -1365,6 +1371,7 @@ impl Action {
                 | Self::AccountCommitted(..)
                 | Self::UpgradeCommitted(..)
                 | Self::ReopeningCommitted(..)
+                | Self::ReopeningExpired(..)
                 | Self::ResumeCommitted(..)
                 | Self::RetainedCopyCommitted(..)
                 | Self::Wake(..)
@@ -1799,6 +1806,8 @@ pub(super) struct State {
     receiver: async_channel::Receiver<(Target, Wake)>,
     generation: u64,
     phases: HashMap<CardId, Phase>,
+    reopening_checkpoints: HashMap<CardId, pending_admission::ReopeningCheckpoint>,
+    reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
     /// Cards whose first message waits for its scope's admission. Each one's
     /// `Queued::admission` holds the start; this only finds them.
@@ -1941,6 +1950,8 @@ impl Default for State {
             receiver,
             generation: 0,
             phases: HashMap::new(),
+            reopening_checkpoints: HashMap::new(),
+            reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
@@ -4043,6 +4054,7 @@ pub(super) struct Runtime {
     pub(super) session: chat::Session,
     connection: Connection,
     reopening: Option<pending_admission::ReopeningAttachment>,
+    reopening_queue_source: Option<chat::Session>,
     /// Set only by exact shared-view retirement, independently of transport failure.
     closed_elsewhere: bool,
     /// The usage limit stopping the conversation, as the daemon judges it.
@@ -5724,6 +5736,7 @@ impl Runtime {
     /// retire old insert ownership before those callbacks become unreachable.
     fn retarget(&mut self, target: Target) {
         if self.target != target {
+            self.reopening_queue_source = None;
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -5782,6 +5795,7 @@ impl Runtime {
             finished_stamp: None,
             connection,
             reopening: None,
+            reopening_queue_source: None,
             closed_elsewhere: false,
             usage_limit: None,
             limit_refresh_pending: false,
@@ -11907,46 +11921,6 @@ impl Cagents {
         if agent_updates != self.durable.agent_updates {
             Arc::make_mut(&mut self.durable).agent_updates = agent_updates;
         }
-        let mut admission_sources = self
-            .chat_ui
-            .phases
-            .iter()
-            .filter_map(|(card, phase)| match phase {
-                Phase::Starting(attempt) if attempt.upgrade_admission.is_some() => {
-                    Some((*card, &attempt.session))
-                }
-                _ => None,
-            })
-            .collect::<HashMap<_, _>>();
-        for card in self.durable.pending_chat_admissions.keys() {
-            if let Some(CardRuntime::Chat(runtime)) = self.cards.get(card)
-                && let Some(source) = runtime.reopening_save_source()
-                && self.card_state(*card).is_some_and(
-                    |state| matches!(&state.kind, CardKind::Chat(projected) if projected != source),
-                )
-            {
-                admission_sources.insert(*card, source);
-            }
-        }
-        let writer_identity = self
-            .session
-            .as_ref()
-            .map(|writer| Arc::downgrade(&writer.operation_store()));
-        let draft_starts = self
-            .chat_ui
-            .draft_checkpoints
-            .iter()
-            .filter(|(card, pending)| {
-                let same_writer = writer_identity
-                    .as_ref()
-                    .is_some_and(|writer| writer.ptr_eq(&pending.writer));
-                same_writer
-                    && self.card_state(**card).is_some_and(|state| {
-                        matches!(&state.kind, CardKind::Chat(source) if source == &pending.source)
-                    })
-            })
-            .map(|(card, pending)| (*card, &pending.candidate))
-            .collect::<HashMap<_, _>>();
         // Durable holds what was last saved of these too, as it does unread
         // state: a draft written once would otherwise differ from durable at
         // every later save, each of which then copied the whole workspace.
@@ -11978,6 +11952,58 @@ impl Cagents {
                 }
             }
         }
+        let mut admission_sources = self
+            .chat_ui
+            .phases
+            .iter()
+            .filter_map(|(card, phase)| match phase {
+                Phase::Starting(attempt) if attempt.upgrade_admission.is_some() => {
+                    Some((*card, (&attempt.session, true)))
+                }
+                _ => None,
+            })
+            .collect::<HashMap<_, _>>();
+        for (card, runtime) in self.reopening_chats() {
+            if let Some(source) = runtime.reopening_save_source()
+                && self.card_state(card).is_some_and(|state| {
+                    state.existence.is_open()
+                        && matches!(&state.kind, CardKind::Chat(projected) if projected == &runtime.session)
+                })
+            {
+                admission_sources.insert(
+                    card,
+                    (source, self.durable.pending_chat_admissions.get(&card) == Some(source)),
+                );
+            }
+        }
+        admission_sources.extend(self.reopening_write_sources().map(|(card, source)| {
+            (
+                card,
+                (
+                    source,
+                    self.durable.pending_chat_admissions.get(&card) == Some(source),
+                ),
+            )
+        }));
+        let writer_identity = self
+            .session
+            .as_ref()
+            .map(|writer| Arc::downgrade(&writer.operation_store()));
+        let draft_starts = self
+            .chat_ui
+            .draft_checkpoints
+            .iter()
+            .filter(|(card, pending)| {
+                let same_writer = writer_identity
+                    .as_ref()
+                    .is_some_and(|writer| writer.ptr_eq(&pending.writer));
+                same_writer
+                    && self.card_state(**card).is_some_and(|state| {
+                        matches!(&state.kind, CardKind::Chat(source) if source == &pending.source)
+                    })
+            })
+            .map(|(card, pending)| (*card, &pending.candidate))
+            .collect::<HashMap<_, _>>();
         if defaults.is_empty() && draft_starts.is_empty() && admission_sources.is_empty() {
             return Arc::clone(&self.durable);
         }
@@ -11988,13 +12014,15 @@ impl Cagents {
                 // must not race the explicit A -> B checkpoint back to A.
                 card.kind = CardKind::Chat((*pending).clone());
             }
-            if let Some(source) = admission_sources.get(&card.id) {
+            if let Some(&(source, pending)) = admission_sources.get(&card.id) {
                 // The canonical view permits an attachment, not a speculative
                 // snapshot rewrite of ownership before the writer's receipt.
-                card.kind = CardKind::Chat((**source).clone());
-                saved
-                    .pending_chat_admissions
-                    .insert(card.id, (**source).clone());
+                card.kind = CardKind::Chat(source.clone());
+                if pending {
+                    saved
+                        .pending_chat_admissions
+                        .insert(card.id, source.clone());
+                }
             }
         }
         if defaults.is_empty() {
@@ -12463,6 +12491,12 @@ impl Cagents {
         let wakes = Subscription::run_with(Source(self.chat_ui.receiver.clone()), stream)
             .map(|(target, wake)| Message::ChatUi(Action::Wake(target, wake)));
         let mut subscriptions = vec![wakes, self.dictation_subscription()];
+        if let Some(deadline) = self.chat_ui.reopening_deadline {
+            subscriptions.push(Subscription::run_with(
+                deadline,
+                pending_admission::reopening_expiry,
+            ));
+        }
         for card in self.cards.values() {
             if let CardRuntime::Chat(runtime) = card {
                 subscriptions.extend(images::subscriptions(runtime));
@@ -12905,6 +12939,7 @@ impl Cagents {
         // Dropping a phase also fences a late attachment result. Unlike
         // abandoned creator starts, it grants no authority to close an actor.
         self.chat_ui.phases.remove(&card);
+        self.forget_settled_reopening_checkpoint(card);
         self.release_draft_start_capture(card);
         self.chat_ui.parked.remove(&card);
         self.observe_agent_activity_for_card(card, None);
@@ -12928,6 +12963,7 @@ impl Cagents {
 
     pub(super) fn chat_forget(&mut self, card: CardId) {
         self.chat_ui.completed_queues.remove(&card);
+        self.forget_settled_reopening_checkpoint(card);
         self.dictation_forget(card);
         self.chat_ui.explicit_starts.remove(&card);
         self.chat_ui.capacity_offers.remove(&card);
@@ -16398,7 +16434,11 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get(&target.card),
         }
-        .is_some_and(|runtime| runtime.target == target && receipt.matches(&runtime.session))
+        .is_some_and(|runtime| {
+            runtime.target == target
+                && runtime.reopening.is_none()
+                && receipt.matches(&runtime.session)
+        })
     }
 
     fn take_completed_chat_queues(
@@ -17306,6 +17346,10 @@ impl Cagents {
             Action::ReopeningCommitted(target, result) => {
                 return self.finish_reopening_chat_checkpoint(target, result);
             }
+            Action::ReopeningExpired(deadline) => {
+                self.expire_reopening_chats(deadline);
+                return Task::none();
+            }
             Action::ResumeCommitted(target, ready, result) => {
                 match result {
                     Ok(()) => {
@@ -17588,7 +17632,11 @@ impl Cagents {
                                 let receipt = self
                                     .session
                                     .as_ref()
-                                    .ok_or_else(|| "Session storage is unavailable".to_owned())
+                                    .ok_or_else(|| {
+                                        crate::session::ChatRebindError::Failed(
+                                            "Session storage is unavailable".into(),
+                                        )
+                                    })
                                     .and_then(|writer| {
                                         writer.rebind_authenticated_chat_upgrade(
                                             target.card,
@@ -17600,7 +17648,9 @@ impl Cagents {
                                     .insert(target.card, Phase::Starting(attempt));
                                 let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                                 return cosmic::task::future(async move {
-                                    let result = rebind_receipt(receipt).await;
+                                    let result = rebind_receipt(receipt)
+                                        .await
+                                        .map_err(|error| error.to_string());
                                     Message::ChatUi(Action::UpgradeCommitted(target, ready, result))
                                 });
                             }
@@ -17626,7 +17676,11 @@ impl Cagents {
                                 let receipt = self
                                     .session
                                     .as_ref()
-                                    .ok_or_else(|| "Session storage is unavailable".to_owned())
+                                    .ok_or_else(|| {
+                                        crate::session::ChatRebindError::Failed(
+                                            "Session storage is unavailable".into(),
+                                        )
+                                    })
                                     .and_then(|writer| {
                                         writer.rebind_chat_resume(
                                             target.card,
@@ -17639,7 +17693,9 @@ impl Cagents {
                                     .insert(target.card, Phase::Starting(attempt));
                                 let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                                 return cosmic::task::future(async move {
-                                    let result = rebind_receipt(receipt).await;
+                                    let result = rebind_receipt(receipt)
+                                        .await
+                                        .map_err(|error| error.to_string());
                                     Message::ChatUi(Action::ResumeCommitted(target, ready, result))
                                 });
                             }
@@ -17666,7 +17722,11 @@ impl Cagents {
                                 let receipt = self
                                     .session
                                     .as_ref()
-                                    .ok_or_else(|| "Session storage is unavailable".to_owned())
+                                    .ok_or_else(|| {
+                                        crate::session::ChatRebindError::Failed(
+                                            "Session storage is unavailable".into(),
+                                        )
+                                    })
                                     .and_then(|writer| {
                                         writer.rebind_chat_account(
                                             target.card,
@@ -17676,7 +17736,9 @@ impl Cagents {
                                     });
                                 let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                                 return cosmic::task::future(async move {
-                                    let result = rebind_receipt(receipt).await;
+                                    let result = rebind_receipt(receipt)
+                                        .await
+                                        .map_err(|error| error.to_string());
                                     Message::ChatUi(Action::AccountCommitted(target, ready, result))
                                 });
                             }
@@ -18529,7 +18591,9 @@ impl Cagents {
                         else {
                             return Task::none();
                         };
-                        if self.current_completed_queue_target(target, &receipt) {
+                        if self.current_completed_queue_target(target, &receipt)
+                            || self.reopening_completed_queue_target(target, &receipt)
+                        {
                             return self.restore_completed_chat_queues(
                                 target.card,
                                 vec![receipt],
@@ -18537,10 +18601,8 @@ impl Cagents {
                             );
                         }
                         if matches!(self.chat_ui.phases.get(&target.card),
-                            Some(Phase::Starting(attempt)) if attempt.target == target)
-                            || self.chat_runtime(target).is_some_and(|runtime| {
-                                runtime.reopening.is_some() && receipt.matches(&runtime.session)
-                            })
+                            Some(Phase::Starting(attempt)) if attempt.target == target
+                                && attempt.reopening_admission.is_none())
                         {
                             self.chat_ui
                                 .completed_queues

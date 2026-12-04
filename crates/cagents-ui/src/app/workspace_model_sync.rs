@@ -2600,6 +2600,7 @@ impl Cagents {
                     self.sweep_empty_channels();
                     return reconciled;
                 }
+                self.arm_reopening_chat_deadline();
                 let channels = self.resume_workspace_channel_writes();
                 let projects = self.resume_workspace_project_writes();
                 let chats = self.resume_workspace_chat_transitions();

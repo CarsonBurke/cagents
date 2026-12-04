@@ -1,5 +1,6 @@
 //! Cached shared descriptors can present saved text, but cannot start providers.
 use super::*;
+use crate::session::ChatRebindError;
 use crate::workspace_model::views::{Pane, Scope, View};
 
 /// Whether `a` and `b` name one conversation: the same chat and provider
@@ -254,7 +255,46 @@ const RETAINED_COPY_EXPLANATION: &str =
 pub(super) struct ReopeningAttachment {
     scope: Scope,
     source: chat::Session,
-    checkpoint_pending: bool,
+}
+
+/// Outlives the provisional reader so a committed write can still settle
+/// after the connection is revoked.
+pub(super) struct ReopeningCheckpoint {
+    target: Target,
+    source: chat::Session,
+    successor: chat::Session,
+    write: ReopeningWrite,
+}
+
+#[derive(PartialEq, Eq)]
+enum ReopeningWrite {
+    First,
+    Retry,
+    Saved,
+    Failed,
+}
+
+impl ReopeningCheckpoint {
+    fn writing(&self) -> bool {
+        matches!(self.write, ReopeningWrite::First | ReopeningWrite::Retry)
+    }
+
+    fn covers(&self, kind: &CardKind) -> bool {
+        matches!(kind, CardKind::Chat(session)
+            if session == &self.source || session == &self.successor)
+    }
+}
+
+const REOPENING_GRACE: Duration = Duration::from_secs(15);
+
+pub(super) fn reopening_expiry(
+    deadline: &Instant,
+) -> impl cosmic::iced::futures::Stream<Item = Message> + use<> {
+    let deadline = *deadline;
+    cosmic::iced::futures::stream::once(async move {
+        tokio::time::sleep_until(deadline.into()).await;
+        Message::ChatUi(Action::ReopeningExpired(deadline))
+    })
 }
 
 impl Runtime {
@@ -435,7 +475,6 @@ impl Cagents {
             return Task::none();
         }
         let target = self.chat_ui.next_target(card);
-        self.chat_ui.completed_queues.remove(&card);
         self.chat_ui.phases.insert(
             card,
             Phase::Starting(Box::new(Attempt {
@@ -553,11 +592,7 @@ impl Cagents {
         // shared admission owns the durable rebind after the writer returns.
         runtime.retarget(target);
         runtime.session = replacement;
-        runtime.reopening = Some(ReopeningAttachment {
-            scope,
-            source,
-            checkpoint_pending: false,
-        });
+        runtime.reopening = Some(ReopeningAttachment { scope, source });
         runtime.connection = Connection::Live(handle);
         runtime.disconnected = false;
         runtime.error = None;
@@ -576,16 +611,68 @@ impl Cagents {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.reopening.is_some())
     }
 
+    pub(super) fn reopening_chats(&self) -> impl Iterator<Item = (CardId, &Runtime)> {
+        self.cards
+            .iter()
+            .filter_map(|(&card, runtime)| match runtime {
+                CardRuntime::Chat(runtime) if runtime.reopening.is_some() => {
+                    Some((card, runtime.as_ref()))
+                }
+                _ => None,
+            })
+    }
+
+    pub(super) fn reopening_completed_queue_target(
+        &self,
+        target: Target,
+        receipt: &CompletedChatQueue,
+    ) -> bool {
+        if let Some(runtime) = self.chat_runtime(target)
+            && let Some(attachment) = runtime.reopening.as_ref()
+        {
+            return receipt.source == runtime.session
+                && self.card_state(target.card).is_some_and(|state| {
+                    state.existence.is_open()
+                        && matches!(&state.kind, CardKind::Chat(session)
+                            if session == &attachment.source || session == &runtime.session)
+                });
+        }
+        if let Some(runtime) = self.chat_runtime(target)
+            && runtime.awaiting_admission()
+            && runtime.reopening_queue_source.as_ref() == Some(&receipt.source)
+        {
+            // A final queue can already be in the wake channel when the
+            // observer revokes its reader.
+            return self.card_state(target.card).is_some_and(|state| {
+                state.existence.is_open()
+                    && matches!(&state.kind, CardKind::Chat(session) if session == &runtime.session)
+            });
+        }
+        // The client sends queue wakes as soon as its grant-bound connection
+        // is authenticated. The queue can reach the reducer before Ready.
+        self.chat_ui.attempt(target.card).is_some_and(|attempt| {
+            attempt.target == target
+                && attempt
+                    .reopening_admission
+                    .as_ref()
+                    .is_some_and(|(scope, proof)| {
+                        self.reopening_chat_scope(target.card, &attempt.session) == Some(scope)
+                            && exact_reopening_successor(&attempt.session, &receipt.source, proof)
+                    })
+        })
+    }
+
     fn return_to_shared_chat_admission(&mut self, card: CardId) {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
             && let Some(attachment) = runtime.reopening.take()
         {
             runtime.connection = Connection::AwaitingAdmission;
-            self.chat_ui.completed_queues.remove(&card);
             let successor = std::mem::replace(&mut runtime.session, attachment.source.clone());
+            let projected_successor = CardKind::Chat(successor.clone());
+            runtime.reopening_queue_source = Some(successor);
             if self
                 .card_state(card)
-                .is_some_and(|state| state.kind == CardKind::Chat(successor))
+                .is_some_and(|state| state.kind == projected_successor)
                 && let Some(state) = self.card_state_mut(card)
             {
                 state.kind = CardKind::Chat(attachment.source);
@@ -603,6 +690,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn forget_reopening_chat_starts(&mut self) {
+        self.chat_ui.reopening_deadline = None;
         self.chat_ui.phases.retain(|_, phase| {
             !matches!(phase, Phase::Starting(attempt) if attempt.reopening_admission.is_some())
         });
@@ -613,15 +701,9 @@ impl Cagents {
         proof: Option<&HostSessionProof>,
     ) {
         let invalid = self
-            .durable
-            .pending_chat_admissions
-            .keys()
-            .copied()
-            .filter(|card| {
-                matches!(self.cards.get(card), Some(CardRuntime::Chat(runtime))
-                if runtime.reopening.is_some()
-                    && (proof.is_none() || runtime.session.proof.as_ref() != proof))
-            })
+            .reopening_chats()
+            .filter(|(_, runtime)| proof.is_none() || runtime.session.proof.as_ref() != proof)
+            .map(|(card, _)| card)
             .collect::<Vec<_>>();
         for card in invalid {
             self.return_to_shared_chat_admission(card);
@@ -633,12 +715,8 @@ impl Cagents {
     /// duplicate or removal.
     pub(in crate::app) fn validate_reopening_chat_panes(&mut self) {
         let mut attachments = self
-            .durable
-            .pending_chat_admissions
-            .keys()
-            .copied()
-            .filter(|card| self.chat_has_reopening_attachment(*card))
-            .map(|card| (card, None))
+            .reopening_chats()
+            .map(|(card, _)| (card, None))
             .collect::<HashMap<_, _>>();
         if attachments.is_empty() {
             return;
@@ -659,6 +737,45 @@ impl Cagents {
         }
     }
 
+    pub(in crate::app) fn arm_reopening_chat_deadline(&mut self) {
+        if self.chat_ui.reopening_deadline.is_none() && self.reopening_chats().next().is_some() {
+            self.chat_ui.reopening_deadline = Some(Instant::now() + REOPENING_GRACE);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn reopening_chat_deadline(&self) -> Option<Instant> {
+        self.chat_ui.reopening_deadline
+    }
+
+    pub(super) fn expire_reopening_chats(&mut self, deadline: Instant) {
+        if self.chat_ui.reopening_deadline != Some(deadline) {
+            return;
+        }
+        self.chat_ui.reopening_deadline = None;
+        let expired = self
+            .reopening_chats()
+            .filter(|(card, _)| !self.chat_ui.reopening_checkpoints.contains_key(card))
+            .map(|(card, _)| card)
+            .collect::<Vec<_>>();
+        for card in expired {
+            self.return_to_shared_chat_admission(card);
+            self.reopening_chat_notice(
+                card,
+                "This chat is taking longer than expected to reconnect. Keep this window open while it reconnects.",
+            );
+        }
+    }
+
+    fn reopening_chat_notice(&mut self, card: CardId, what_happened: &str) {
+        self.status = Some(
+            TransientNotice::warning(format!(
+                "{what_happened} You can also copy your draft before reopening the workspace."
+            ))
+            .with_key(NoticeKey::ChatAttach(card)),
+        );
+    }
+
     fn reopening_chat_matches(&self, view: &View, pane: &Pane) -> bool {
         let card = pane.id;
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
@@ -668,6 +785,7 @@ impl Cagents {
             return false;
         };
         attachment.scope == view.scope
+            && self.durable.pending_chat_admissions.get(&card) == Some(&attachment.source)
             && !view.retired.contains(&card)
             && !self.shared_views.closed.contains(&card)
             && !self.shared_views.quarantined.contains(&card)
@@ -683,7 +801,7 @@ impl Cagents {
                             if session == &attachment.source || session == &runtime.session)
             })
             && matches!(&pane.kind, CardKind::Chat(session)
-                if (!attachment.checkpoint_pending && session == &attachment.source)
+                if (!self.chat_ui.reopening_checkpoints.contains_key(&card) && session == &attachment.source)
                     || (self.shared_views.reopening.is_none() && session == &runtime.session))
     }
 
@@ -704,11 +822,7 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&pane.id) else {
             return None;
         };
-        let attachment = runtime.reopening.as_ref()?;
-        let Some(writer) = &self.session else {
-            return Some(Task::none());
-        };
-        if attachment.checkpoint_pending
+        if self.chat_ui.reopening_checkpoints.contains_key(&pane.id)
             || self.shared_views.reopening.is_some()
             || !matches!(&pane.kind, CardKind::Chat(canonical) if canonical == &runtime.session)
             || !self.workspace_model.views.iter().any(|raw| {
@@ -726,71 +840,239 @@ impl Cagents {
             return None;
         };
         let target = runtime.target;
-        runtime.reopening.as_mut().unwrap().checkpoint_pending = true;
-        let receipt = writer.rebind_authenticated_chat_upgrade(pane.id, recovery);
-        Some(cosmic::task::future(async move {
+        Some(self.write_reopening_checkpoint(target, recovery, ReopeningWrite::First))
+    }
+
+    fn write_reopening_checkpoint(
+        &mut self,
+        target: Target,
+        recovery: chat::client::UpgradeRecovery,
+        write: ReopeningWrite,
+    ) -> Task<Message> {
+        self.chat_ui.reopening_checkpoints.insert(
+            target.card,
+            ReopeningCheckpoint {
+                target,
+                source: recovery.source().clone(),
+                successor: recovery.replacement().clone(),
+                write,
+            },
+        );
+        let receipt = self
+            .session
+            .as_ref()
+            .ok_or_else(|| ChatRebindError::Failed("Session storage is unavailable".into()))
+            .and_then(|writer| writer.rebind_authenticated_chat_upgrade(target.card, recovery));
+        cosmic::task::future(async move {
             Message::ChatUi(Action::ReopeningCommitted(
                 target,
                 rebind_receipt(receipt).await,
             ))
-        }))
+        })
+    }
+
+    /// Keep ordinary admission from starting another write while the first
+    /// one's result is still in flight. A committed successor also outranks
+    /// a view that still lists the exact predecessor.
+    pub(in crate::app) fn defer_reopening_admission(&mut self, pane: &Pane) -> Option<bool> {
+        if self.chat_has_reopening_attachment(pane.id) {
+            return None;
+        }
+        let checkpoint = self.chat_ui.reopening_checkpoints.get(&pane.id)?;
+        if self
+            .card_state(pane.id)
+            .is_none_or(|state| !checkpoint.covers(&state.kind))
+            || !checkpoint.covers(&pane.kind)
+            || checkpoint.write == ReopeningWrite::Saved
+                && matches!(&pane.kind, CardKind::Chat(session) if session == &checkpoint.successor)
+        {
+            if !checkpoint.writing() {
+                self.chat_ui.reopening_checkpoints.remove(&pane.id);
+            }
+            return None;
+        }
+        Some(
+            checkpoint.write == ReopeningWrite::Failed
+                || matches!(&pane.kind, CardKind::Chat(session) if session == &checkpoint.source),
+        )
+    }
+
+    /// Publish the view's descriptor while a saved successor waits for this
+    /// window to observe its canonical row.
+    pub(in crate::app) fn held_reopening_kind(
+        &self,
+        scope: &Scope,
+        card: CardId,
+    ) -> Option<&CardKind> {
+        let checkpoint = self.chat_ui.reopening_checkpoints.get(&card)?;
+        if checkpoint.writing()
+            || !self
+                .card_state(card)
+                .is_some_and(|state| checkpoint.covers(&state.kind))
+        {
+            return None;
+        }
+        self.workspace_model.views.iter().find(|view| &view.scope == scope)?
+            .panes.iter().find(|pane| pane.id == card && if checkpoint.write == ReopeningWrite::Failed {
+                checkpoint.covers(&pane.kind)
+            } else {
+                matches!(&pane.kind, CardKind::Chat(session) if session == &checkpoint.source)
+            })
+            .map(|pane| &pane.kind)
+    }
+
+    pub(super) fn forget_settled_reopening_checkpoint(&mut self, card: CardId) {
+        if self
+            .chat_ui
+            .reopening_checkpoints
+            .get(&card)
+            .is_some_and(|checkpoint| !checkpoint.writing())
+        {
+            self.chat_ui.reopening_checkpoints.remove(&card);
+        }
+    }
+
+    fn reopening_write_failed(&self, card: CardId) -> bool {
+        !self.workspace_write_held()
+            && self
+                .chat_ui
+                .reopening_checkpoints
+                .get(&card)
+                .is_some_and(|checkpoint| checkpoint.write == ReopeningWrite::Failed)
+    }
+
+    pub(in crate::app) fn retry_failed_reopening_chat(
+        &mut self,
+        card: CardId,
+    ) -> Option<Task<Message>> {
+        if !self.reopening_write_failed(card) {
+            return None;
+        }
+        self.chat_ui.reopening_checkpoints.remove(&card);
+        Some(self.reconcile_shared_views())
+    }
+
+    pub(super) fn reopening_write_sources(&self) -> impl Iterator<Item = (CardId, &chat::Session)> {
+        self.chat_ui.reopening_checkpoints.iter().filter_map(|(&card, checkpoint)| {
+            (checkpoint.writing()
+                && self.card_state(card).is_some_and(|state| state.existence.is_open()
+                    && matches!(&state.kind, CardKind::Chat(session) if session == &checkpoint.successor)))
+                .then_some((card, &checkpoint.source))
+        })
     }
 
     pub(super) fn finish_reopening_chat_checkpoint(
         &mut self,
         target: Target,
-        result: Result<(), String>,
+        result: Result<(), ChatRebindError>,
     ) -> Task<Message> {
-        self.validate_reopening_chat_panes();
-        let Some(runtime) = self.chat_runtime_mut(target) else {
-            return Task::none();
-        };
-        if !runtime
-            .reopening
-            .as_ref()
-            .is_some_and(|attachment| attachment.checkpoint_pending)
+        if self
+            .chat_ui
+            .reopening_checkpoints
+            .get(&target.card)
+            .is_none_or(|checkpoint| checkpoint.target != target || !checkpoint.writing())
         {
             return Task::none();
         }
-        if runtime.reopening_recovery().is_none() {
-            return self.reopening_chat_disconnected(target.card);
-        }
+        self.validate_reopening_chat_panes();
+        let mut checkpoint = self
+            .chat_ui
+            .reopening_checkpoints
+            .remove(&target.card)
+            .unwrap();
+        let recovery = self
+            .chat_runtime(target)
+            .and_then(Runtime::reopening_recovery);
+        let card = target.card;
+        let current = !self.shared_views.closed.contains(&card)
+            && !self.pane_close_owned(card)
+            && self
+                .card_state(card)
+                .is_some_and(|state| state.existence.is_open() && checkpoint.covers(&state.kind));
         if let Err(error) = result {
-            runtime.reopening.as_mut().unwrap().checkpoint_pending = false;
-            self.status = Some(TransientNotice::error(format!(
-                "The upgraded conversation could not be saved: {error}."
-            )));
+            if current
+                && checkpoint.write == ReopeningWrite::First
+                && matches!(error, ChatRebindError::Busy(_))
+                && let Some(recovery) = recovery.cloned()
+            {
+                return self.write_reopening_checkpoint(target, recovery, ReopeningWrite::Retry);
+            }
+            tracing::warn!(%card, %error, "could not save a retained chat's workspace handoff");
+            if current {
+                self.return_to_shared_chat_admission(card);
+                checkpoint.write = ReopeningWrite::Failed;
+                self.chat_ui.reopening_checkpoints.insert(card, checkpoint);
+                self.reopening_chat_notice(
+                    card,
+                    "Cagents couldn’t save this chat in this window. Choose Retry to reconnect.",
+                );
+            }
             return Task::none();
         }
-        let source = runtime.reopening.take().unwrap().source;
-        let session = runtime.session.clone();
+        // A close or an unrelated replacement still wins. A disconnected
+        // reader does not undo a successful write for this exact pane.
+        if !current {
+            return Task::none();
+        }
+        let keep_reader = recovery.is_some();
+        self.restore_reopening_saved_queue(card, &checkpoint.source, &checkpoint.successor);
+        if !keep_reader {
+            self.return_to_shared_chat_admission(card);
+            let successor = checkpoint.successor.clone();
+            self.install_chat_session(card, successor.clone());
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+                && (runtime.session == checkpoint.source || runtime.session == successor)
+            {
+                runtime.session = successor.clone();
+                runtime.connection = Connection::AwaitingAdmission;
+            } else {
+                self.await_shared_chat_admission(card, successor.clone());
+            }
+            Arc::make_mut(&mut self.durable)
+                .pending_chat_admissions
+                .insert(card, successor);
+            checkpoint.write = ReopeningWrite::Saved;
+            self.chat_ui.reopening_checkpoints.insert(card, checkpoint);
+            self.save_workspace_with_view_publication(|_| {});
+            return if self.workspace_write_held() || self.shared_views.registry_unavailable {
+                Task::none()
+            } else {
+                self.reconcile_shared_views()
+            };
+        }
+        self.chat_runtime_mut(target).unwrap().reopening = None;
+        let session = checkpoint.successor;
         self.startup_gate
             .initial_panes
             .settled(target.card, session.id);
         Arc::make_mut(&mut self.durable)
             .pending_chat_admissions
             .remove(&target.card);
-        let completed = self.take_completed_chat_queues(target, &session);
-        let mut saved = self
-            .chat_ui
-            .waiting
-            .remove(&target.card)
-            .unwrap_or_default();
-        if !completed.iter().any(|receipt| receipt.current)
-            && let Some(runtime) = self.chat_runtime_mut(target)
-        {
+        self.install_chat_session(target.card, session);
+        self.persist();
+        Task::none()
+    }
+
+    fn restore_reopening_saved_queue(
+        &mut self,
+        card: CardId,
+        source: &chat::Session,
+        successor: &chat::Session,
+    ) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return;
+        };
+        if &runtime.session != source && &runtime.session != successor {
+            return;
+        }
+        let mut saved = self.chat_ui.waiting.remove(&card).unwrap_or_default();
+        if !runtime.complete_exit_queue {
             if saved.stopped || saved.host == source.proof {
                 // The live reader can already have taken a queued message
                 // back while the window still held the predecessor's save.
-                saved.messages.retain(|message| {
-                    !runtime.queue_taken_back(&message.id)
-                        && !completed.iter().any(|receipt| {
-                            receipt
-                                .messages
-                                .iter()
-                                .any(|returned| returned.id == message.id)
-                        })
-                });
+                saved
+                    .messages
+                    .retain(|message| !runtime.queue_taken_back(&message.id));
                 let snapshot = runtime.latest_snapshot();
                 let waiting = unaccounted(&snapshot, saved.messages);
                 if saved.stopped {
@@ -801,9 +1083,6 @@ impl Cagents {
             }
             runtime.restore_exited_queue();
         }
-        self.install_chat_session(target.card, session);
-        self.persist();
-        self.restore_completed_chat_queues(target.card, completed, true)
     }
 
     pub(in crate::app) fn chat_awaiting_admission(&self, card: CardId) -> bool {
@@ -854,7 +1133,8 @@ impl Cagents {
         } else {
             PendingPane::Waiting {
                 held: self.channel_pane_view_hold(card),
-                retry: self.reopening_chat_retry(card).is_some(),
+                retry: self.reopening_chat_retry(card).is_some()
+                    || self.reopening_write_failed(card),
             }
         }
     }
