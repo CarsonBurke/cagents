@@ -35,6 +35,19 @@ class BusyButtonsFixture(unittest.TestCase):
             "code": -32602, "message": "This Codex subagent is no longer available",
         }}, "/fixture/home/.codex"), [])
 
+    def test_request_limit_leaves_more_parent_approvals_pending_than_cagents_holds(self):
+        scenario = PEER["Scenario"]()
+        replies = scenario.request({"id": 17, "method": "turn/start", "params": {
+            "threadId": scenario.parent,
+            "input": [{"type": "text", "text": "request-limit"}],
+        }}, "/fixture/home/.codex")
+        approvals = [frame for frame in replies
+                     if frame.get("method") == "item/commandExecution/requestApproval"]
+        self.assertEqual(len({frame["id"] for frame in approvals}), 130)
+        self.assertTrue(all(frame["params"]["threadId"] == scenario.parent for frame in approvals))
+        self.assertFalse(any(frame.get("method") == "turn/completed"
+                             and frame["params"]["threadId"] == scenario.parent for frame in replies))
+
     def test_authentication_refusal_is_a_parent_rpc_error_without_child_activity(self):
         scenario = PEER["Scenario"]()
         replies = scenario.request({"id": 17, "method": "turn/start", "params": {

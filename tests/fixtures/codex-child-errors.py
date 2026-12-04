@@ -8,7 +8,8 @@ false/null/missing-retry child diagnostics before an authentic failed turn;
 `failed-turn`, `retry`, `retry-failed`, `disconnect` and `closed-after-finish`
 select the neighboring cases. `delete-with-pending-approval` removes a child
 while its approval is pending. `delete-with-late-approval` also delivers an
-approval for that child after deletion. `large` adds a multi-page UTF-8 original; `unavailable`
+approval for that child after deletion. `request-limit` leaves more parent
+approvals pending than the adapter's 128-request table holds. `large` adds a multi-page UTF-8 original; `unavailable`
 exceeds the per-original quota. This models protocol/UI behavior only, not
 provider execution or account recovery.
 One fixture process owns one synthetic parent conversation.
@@ -75,6 +76,14 @@ class Scenario:
             raw += "\n" + "猫 original λ\n" * 100_000
         elif "large" in text:
             raw += "\n" + "猫 original λ\n" * 20_000 + "TAIL original λ"
+        if "request-limit" in text:
+            # Two more than the adapter's pending-request table holds; the turn
+            # waits on them, as Codex does until each request is answered.
+            return frames + [{"id": 1000 + index, **notify(
+                "item/commandExecution/requestApproval", self.parent,
+                turnId=parent_turn, itemId=f"limit-approval-{index}",
+                command=f"echo pending {index}", availableDecisions=["accept", "decline"])}
+                for index in range(130)]
         if "delete-with-pending-approval" in text or "delete-with-late-approval" in text:
             approval = notify("item/commandExecution/requestApproval", self.child,
                               turnId=self.turns[self.child], itemId="child-approval",
