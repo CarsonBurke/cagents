@@ -655,6 +655,12 @@ fn start_runtime_collection(
         let now = std::time::Instant::now();
         if now >= next_daily_collection {
             next_daily_collection = now + std::time::Duration::from_secs(24 * 60 * 60);
+            if let Err(error) = service::attempt("saved transcript cleanup", || {
+                crate::chat::protocol::prune_saved_transcripts(|| chat::hosted_transcript_launches(&host))
+                    .map_err(|error| error.to_string())
+            }) {
+                tracing::warn!(%error, "saved transcripts were not pruned");
+            }
             let serving = host
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())

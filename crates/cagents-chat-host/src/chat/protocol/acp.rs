@@ -52,6 +52,11 @@ mod subagents;
 mod tests;
 mod tools;
 
+pub(super) fn hosted_transcript_scope(path: &std::path::Path, launch: &Launch) -> Option<String> {
+    antigravity_records::Records::for_launch_at(path.to_owned(), &launch.recipe)?
+        .scope(launch.session_id.as_deref()?)
+}
+
 /// What an agent calls a conversation it has not named yet, as Muse's own
 /// session list does.
 const PLACEHOLDER_TITLES: &[&str] = &["New session"];

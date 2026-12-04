@@ -48,7 +48,7 @@ pub(super) struct Receipt {
 }
 
 impl saved::Fact for Receipt {
-    const KIND: &'static str = "claude-stop-markers";
+    const KIND: &'static str = saved::STOP_MARKERS;
     const LABEL: &'static str = "Claude stop marker";
     fn validate_scope(scope: &str) -> Result<(), String> {
         super::validate_id(scope)
@@ -58,11 +58,16 @@ impl saved::Fact for Receipt {
     }
 }
 
-pub(super) fn save(root: &Path, session: &str, receipt: &Receipt) -> io::Result<()> {
+pub(super) fn save(
+    root: &Path,
+    session: &str,
+    receipt: &Receipt,
+    source: Option<&saved::Source>,
+) -> io::Result<()> {
     if receipt.anchors.is_empty() {
         return Ok(());
     }
-    saved::save(root, session, receipt)
+    saved::save(root, session, receipt, source)
 }
 
 pub(super) fn load(root: &Path, session: &str) -> io::Result<Vec<Receipt>> {

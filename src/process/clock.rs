@@ -49,8 +49,8 @@ pub fn start_ticks_now() -> io::Result<u64> {
 /// # Errors
 ///
 /// Returns the underlying error when the clock cannot be read.
-#[cfg(any(target_os = "linux", feature = "ui", test))]
-pub(crate) fn since_boot() -> io::Result<std::time::Duration> {
+#[cfg(any(target_os = "linux", feature = "host", feature = "ui", test))]
+pub fn since_boot() -> io::Result<std::time::Duration> {
     #[cfg(target_os = "linux")]
     const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
     #[cfg(target_os = "macos")]
