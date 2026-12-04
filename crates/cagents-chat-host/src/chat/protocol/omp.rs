@@ -289,7 +289,7 @@ struct Execution {
     session: Option<String>,
     phase: ExecutionPhase,
     slash_receipt_pending: bool,
-    catalogued_async_slash: bool,
+    catalogued_extension: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1744,15 +1744,15 @@ impl Adapter for Omp {
             .ok_or("OMP did not create the prompt request")?;
         let request = text(prompt, "id").to_owned();
         let name = slash_name(text(prompt, "message"));
-        let catalogued_async_slash = name.is_some_and(|name| {
+        let catalogued_extension = name.is_some_and(|name| {
             self.async_slash_commands
                 .as_ref()
-                .is_some_and(|catalog| catalog.contains_key(name))
+                .is_some_and(|catalog| catalog.get(name) == Some(&AsyncSlashCommand::Extension))
         });
         // On legacy OMP, a catalog update can arrive after its handler already
         // became available. A cache miss cannot make the next turn attributable.
         let slash_receipt_pending =
-            catalogued_async_slash || (!self.supports_prompt_results && name.is_some());
+            catalogued_extension || (!self.supports_prompt_results && name.is_some());
         let key = format!("omp-request:{request}");
         self.take_interactive_prompt(&request);
         self.turn_error = TurnError::default();
@@ -1763,7 +1763,7 @@ impl Adapter for Omp {
             session: self.session_id.clone(),
             request,
             slash_receipt_pending,
-            catalogued_async_slash,
+            catalogued_extension,
         });
         if slash_receipt_pending {
             step.execution_capture = Some(ExecutionCapture::Provisional);
@@ -2100,7 +2100,7 @@ impl Adapter for Omp {
                     execution.accept();
                     if data["agentInvoked"] == true
                         && execution.slash_receipt_pending
-                        && (execution.catalogued_async_slash
+                        && (execution.catalogued_extension
                             || matches!(execution.phase, ExecutionPhase::Accepted))
                     {
                         let probe = execution.settled();
@@ -8114,6 +8114,42 @@ mod tests {
     }
 
     #[test]
+    fn legacy_skill_can_use_a_model_turn_acknowledged_before_start() {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        adapter
+            .receive(json!({"type":"available_commands_update", "commands":[
+                {"name":"skill:review", "source":"skill"}
+            ]}))
+            .unwrap();
+        let run = RunId::new();
+        let prompt = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "/skill:review".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let request = &prompt.writes[0]["id"];
+        let confirmation = adapter
+            .receive(json!({"type":"response","id":request,"command":"prompt",
+                "success":true,"data":{"agentInvoked":true}}))
+            .unwrap();
+        assert!(
+            matches!(confirmation.execution_capture, Some(ExecutionCapture::Confirm(id)) if id == run)
+        );
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        assert!(adapter.execution.as_ref().is_some_and(Execution::capturing));
+    }
+
+    #[test]
     fn stale_legacy_catalog_cannot_attach_an_independent_reply_to_a_run() {
         for commands in [json!([]), json!([{"name":"fetch", "source":"file"}])] {
             for ack_before_turn in [true, false] {
@@ -8262,6 +8298,51 @@ mod tests {
             event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded },
         } if *finished == run)));
         assert!(adapter.execution.is_none());
+    }
+
+    #[test]
+    fn modern_mcp_does_not_capture_a_turn_that_ended_before_acknowledgement() {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        let probe = adapter.request("get_state");
+        let mut state = state_reply(&probe, "session");
+        state["data"]["isSettled"] = json!(true);
+        adapter.receive(state).unwrap();
+        adapter
+            .receive(json!({"type":"available_commands_update", "commands":[
+                {"name":"fetch", "source":"mcp_prompt"}
+            ]}))
+            .unwrap();
+        let run = RunId::new();
+        let prompt = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "/fetch".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let request = &prompt.writes[0]["id"];
+        let answer = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
+            "content":[{"type":"text","text":"Independent reply"}],"usage":{"input":31,"output":17}});
+        let frames = [
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":answer}),
+            json!({"type":"agent_end","messages":[answer]}),
+            json!({"type":"response","id":request,"command":"prompt","success":true}),
+            json!({"type":"prompt_result","id":request,"status":"completed","agentInvoked":true}),
+        ];
+        let ManagedReplay { snapshot, runs, .. } =
+            replay_managed_frames(&mut adapter, prompt, frames);
+        assert_eq!(runs, [(run, State::Succeeded, ResultSummary::default())]);
+        assert!(snapshot.items.iter().any(|item| matches!(&item.content,
+            ItemContent::Text { text, .. } if text == "Independent reply")));
     }
 
     #[test]
