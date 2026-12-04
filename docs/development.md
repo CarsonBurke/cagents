@@ -859,23 +859,27 @@ found all ten held in 58 of 60 readings, with 27.8 GiB available. Six
 conditional shares now follow the host's count
 (`CAGENTS_BUILD_EXTRA_SHARES` sets how many; none where `CAGENTS_BUILD_SLOTS`
 is set, as for a lock used as a mutex). A build takes extra shares only when
-they complete what it needs, and only while there is memory for it: its own
-shares' memory and 4 GiB for each extra share another build holds must fit
-both in `MemAvailable` less 8 GiB and in what the build slice's `MemoryHigh`
+they complete what it needs. The incoming peak estimate must fit both in
+`MemAvailable` less 8 GiB and in what the build slice's `MemoryHigh`
 leaves above its builds' anonymous memory, and memory pressure (PSI "some"
-over 10 seconds) must be at most 1%. Otherwise it waits at the head of the
-queue as for any share, says so, and those behind it wait too. The extra
+over 10 seconds) must be at most 1%. The estimate uses the maximum recent
+sampled scope peak for the same command kind and share count with 25%
+headroom, at least 2 GiB per share. Idle builds and commands with fewer
+than six recent samples reserve 4 GiB per share. Current memory readings
+already include other builds' memory. The extra
 shares overcommit the slice's `MemoryHigh`, below: where builds run in scopes,
 it throttles builds whose peaks coincide after all.
 
-The main sentinel uses `CAGENTS_BUILD_YIELD=1` for background checks,
-tests, and native evidence. Its builds run at idle CPU and I/O priority with
-private Cargo jobs. If they cannot take shares immediately, or a foreground
-build waits for shares while they compile, they exit 124 and release their
-shares. The sentinel resumes completed check lanes and passing test lanes
-at the same revision. Tests that have already released their shares run at
-reduced CPU and I/O priority. A release requesting `--require-tests SHA`
-uses normal admission and scheduling for its exact commit.
+The main sentinel tries background checks, bisection and tests at idle CPU
+priority with private Cargo jobs and opportunistic memory admission. On a
+busy host, these attempts can exit 124 and resume later. After two deferrals
+the pass joins the ordinary queue and completes at idle CPU priority.
+Checks resume the same revision. Tests reuse completed lanes only for the
+newest checked revision, including lanes that reported a code failure.
+I/O priority hints apply only on schedulers that honor them. Tests that
+have released their shares keep reduced CPU priority. A release requesting
+`--require-tests SHA` uses normal admission and scheduling for its exact
+commit.
 
 A build with nothing to compile does not wait in that queue. When its shares
 are not free at once, a `build`, `check`, `clippy`, `--no-run` or the build
@@ -1090,9 +1094,9 @@ set starts a new count. Other outside-code stops preserve the count.
 After the test lanes finish, the sentinel bisects any check failures and
 reports the test verdict. It then builds the three executables
 [native evidence](#native-evidence) uses and keeps them under `builds/` for the
-six newest built commits, about 0.6 GiB each. This optional build waits up to
-two minutes for admission by default. A build that fails or cannot start is
-logged to `logs/SHA-evidence.log`. Native evidence copies a cached build when
+six newest built commits, about 0.6 GiB each. This build joins the ordinary
+queue at idle CPU priority and keeps its shares until compilation finishes.
+An interrupted admission or publication is retried. Native evidence copies a cached build when
 available and builds the requested commit when needed.
 
 `scripts/main-build-sentinel --repository PATH --require-tests SHA` prints a

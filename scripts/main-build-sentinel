@@ -130,6 +130,9 @@ TEST_PASS_COOLDOWN = 60 * 60
 # commit, so it leaves no verdict and the lane is tested again.
 CODE_FAILURE = 101
 DEFERRED = 124
+# A busy build host gets two chances to run the pass opportunistically.
+# Subsequent attempts join the ordinary queue and keep idle scheduling.
+MAX_BUILD_DEFERRALS = 2
 # Match the diagnostic from src/test_fixture.rs and the enclosing libtest
 # failure output. Cargo summarizes the failing targets after --no-fail-fast.
 FIXTURE_REFUSAL = re.compile(
@@ -360,14 +363,14 @@ def checkout_commit(repository, sha):
     return checkout
 
 
-def check_commit(repository, directory, sha, lanes, completed=None):
+def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=True):
     """Checks out `sha` in the sentinel's worktree and checks each of `lanes`
     the commit has; returns their exit statuses and warning counts."""
     checkout = checkout_commit(repository, sha)
     (directory / "logs").mkdir(exist_ok=True)
     statuses, warnings = completed if completed is not None else ({}, {})
     packages = workspace_packages(checkout)
-    environment = background_environment()
+    environment = background_environment(yielding=yielding)
     for lane in lanes:
         if lane in statuses:
             continue
@@ -420,8 +423,11 @@ def bisect(repository, directory, state):
     for lane, bounds in search["lanes"].items():
         while bounds["bad"] - bounds["good"] > 1:
             middle = (bounds["good"] + bounds["bad"]) // 2
-            statuses, warnings = check_commit(repository, directory, commits[middle], [lane])
+            options = ({"yielding": False} if bounds.get("deferrals", 0) >= MAX_BUILD_DEFERRALS else {})
+            statuses, warnings = check_commit(repository, directory, commits[middle], [lane], **options)
             if DEFERRED in statuses.values():
+                bounds["deferrals"] = min(MAX_BUILD_DEFERRALS, bounds.get("deferrals", 0) + 1)
+                save(path, state)
                 return
             fails = failed_lanes({"lanes": statuses, "warnings": warnings})
             bounds["bad" if fails else "good"] = middle
@@ -531,14 +537,14 @@ def keep_main_build(repository, directory, state):
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         if listed.returncode == 0 and listed.stdout.strip():
             print(f"main-build-sentinel: {sha} native-evidence build", flush=True)
-            # This cache is optional. Leave the next tick a chance to check
-            # main even when all build slots are busy.
-            environment = background_environment(admission_seconds=120)
+            # Building this once in the background saves each subsequent
+            # evidence request from building the same baseline.
+            environment = background_environment(yielding=False)
             with (directory / "logs" / f"{sha}-evidence.log").open("w") as log:
                 built = subprocess.run([str(tool), "--task", str(EVIDENCE_TASK), "build", "before", str(checkout)],
                                        cwd=checkout, env=environment, stdout=log,
                                        stderr=subprocess.STDOUT).returncode
-            if built == DEFERRED:
+            if built not in (0, CODE_FAILURE):
                 return
             staging = builds / f".{sha}.new"
             try:
@@ -554,6 +560,7 @@ def keep_main_build(repository, directory, state):
                 # Evidence then builds this commit itself; the checks are unaffected.
                 print(f"main-build-sentinel: could not keep {sha}'s build: {error}", flush=True)
                 shutil.rmtree(staging, ignore_errors=True)
+                return
     state["built"] = sha
     save(directory / "state.json", state)
     with (builds / ".lock").open("a") as lock:
@@ -583,16 +590,19 @@ def test_command(lane, packages=None, checkout=None):
             *present(TEST_LANES[lane], packages, exclude=exclude)]
 
 
-def background_environment(admission_seconds=10):
-    environment = dict(os.environ, CAGENTS_BUILD_REMOTE="fw16", CAGENTS_BUILD_YIELD="1")
-    # The sentinel normally runs on fw16, but an offloaded invocation must
-    # also give up promptly when all checkout slots are held.
-    environment.setdefault("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", str(admission_seconds))
+def background_environment(*, yielding):
+    environment = dict(os.environ, CAGENTS_BUILD_REMOTE="fw16", CAGENTS_BUILD_IDLE="1")
+    if yielding:
+        # Limit the slot wait too if this gate offloads.
+        environment["CAGENTS_BUILD_YIELD"] = "1"
+        environment.setdefault("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", "10")
+    else:
+        environment.pop("CAGENTS_BUILD_YIELD", None)
     return environment
 
 
-def test_environment(lane, background):
-    source = background_environment() if background else os.environ
+def test_environment(lane, background, yielding):
+    source = background_environment(yielding=yielding) if background else os.environ
     environment = {name: value for name, value in source.items()
                    if not TEST_ENVIRONMENT_IGNORED.match(name)}
     environment["CAGENTS_BUILD_REMOTE"] = "fw16"
@@ -682,7 +692,9 @@ def test_commit(repository, directory, state, sha, background=False):
     checkout = checkout_commit(repository, sha)
     (directory / "logs").mkdir(exist_ok=True)
     progress = state.get("background_tests", {}) if background else {}
-    lanes = dict(progress.get("passed", {})) if progress.get("sha") == sha else {}
+    lanes = dict(progress.get("lanes", progress.get("passed", {}))) if progress.get("sha") == sha else {}
+    deferrals = progress.get("deferrals", 0)
+    yielding = background and deferrals < MAX_BUILD_DEFERRALS
     packages = workspace_packages(checkout)
     # Take a baseline before any lane can create a marker another lane sees.
     markers_before = enclosing_git_markers(os.environ, repository)
@@ -695,7 +707,7 @@ def test_commit(repository, directory, state, sha, background=False):
         path = directory / "logs" / f"{sha}-test-{lane}.log"
         with path.open("w") as log:
             status = subprocess.run([str(checkout / command[0]), *command[1:]], cwd=checkout,
-                                    env=test_environment(lane, background), stdout=log,
+                                    env=test_environment(lane, background, yielding), stdout=log,
                                     stderr=subprocess.STDOUT).returncode
         lanes[lane] = {"status": status, "seconds": round(time.monotonic() - started), "command": command}
         if background and status == DEFERRED:
@@ -723,8 +735,11 @@ def test_commit(repository, directory, state, sha, background=False):
     state_path = directory / "state.json"
     if background:
         if any(entry["status"] == DEFERRED for entry in lanes.values()):
-            state["background_tests"] = {"sha": sha, "passed": {
-                lane: entry for lane, entry in lanes.items() if entry["status"] == 0}}
+            state["background_tests"] = {
+                "sha": sha, "deferrals": min(MAX_BUILD_DEFERRALS, deferrals + 1),
+                "lanes": {lane: entry for lane, entry in lanes.items()
+                          if entry["status"] in (0, CODE_FAILURE) and not entry.get("stray_git_markers")},
+            }
             save(state_path, state)
             verdict["deferred"] = True
         elif state.pop("background_tests", None) is not None:
@@ -841,17 +856,9 @@ def test_main(repository, directory, state):
     sha = state.get("checked")
     if state.get("tests_pending") or not sha:
         return
-    partial = state.get("background_tests", {}).get("sha")
-    if partial and partial != sha:
-        ancestor = subprocess.run(["git", "-C", str(repository), "merge-base",
-                                   "--is-ancestor", partial, sha]).returncode
-        if ancestor == 0:
-            sha = partial
-        else:
-            del state["background_tests"]
-            save(path, state)
-            partial = None
-    if sha != partial and state.get("compiled") != sha:
+    # Only resume results for the newest compiled tip. Retain the contention
+    # count so advancing main cannot indefinitely postpone queued tests.
+    if state.get("compiled") != sha:
         return
     tested = state.get("tested")
     verdict = read_verdict(directory, sha)
@@ -1034,14 +1041,20 @@ def tick_locked(repository, directory, github_repository):
                 progress = state.get("background_checks", {})
                 completed = ((progress["lanes"], progress["warnings"])
                              if progress.get("sha") == sha else None)
-                statuses, warnings = (check_commit(repository, directory, sha, CHECKS, completed)
-                                      if completed else check_commit(repository, directory, sha, CHECKS))
+                deferrals = progress.get("deferrals", 0) if completed else 0
+                options = {"completed": completed} if completed else {}
+                if deferrals >= MAX_BUILD_DEFERRALS:
+                    options["yielding"] = False
+                statuses, warnings = check_commit(repository, directory, sha, CHECKS, **options)
                 if DEFERRED in statuses.values():
                     deferred = [lane for lane, status in statuses.items() if status == DEFERRED]
                     for lane in deferred:
                         del statuses[lane]
                         warnings.pop(lane, None)
-                    state["background_checks"] = {"sha": sha, "lanes": statuses, "warnings": warnings}
+                    state["background_checks"] = {
+                        "sha": sha, "lanes": statuses, "warnings": warnings,
+                        "deferrals": min(MAX_BUILD_DEFERRALS, deferrals + 1),
+                    }
                     save(path, state)
                     return
                 state.pop("background_checks", None)

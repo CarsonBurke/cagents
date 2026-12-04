@@ -511,6 +511,8 @@ if Path('warning-' + lane).exists():
     def test_a_yielded_check_resumes_the_same_tip_without_checking_completed_lanes(self):
         with patch.dict(os.environ, SENTINEL_YIELD_CHECK="host"):
             self.tick()
+            self.now += 120
+            self.tick()
         path = self.state / "state.json"
         state = json.loads(path.read_text())
         self.assertNotIn("checked", state)
@@ -519,20 +521,24 @@ if Path('warning-' + lane).exists():
 
         self.commit("another merge")
         self.now += 120
-        self.tick()
+        with patch.dict(os.environ, SENTINEL_YIELD_CHECK="host"):
+            self.tick()
         state = json.loads(path.read_text())
         self.assertEqual(state["last_good"], self.first)
         self.assertNotIn("background_checks", state)
         checks = [entry[:2] for entry in self.recorded() if len(entry) == 4]
-        self.assertEqual(checks, [[self.first, "cli"], [self.first, "host"],
+        self.assertEqual(checks, [[self.first, "cli"], [self.first, "host"], [self.first, "host"],
                                   *[[self.first, lane] for lane in list(sentinel.LANES)[1:]]])
+        self.now += 120
+        self.tick()
+        self.assertNotEqual(json.loads(path.read_text())["checked"], self.first)
 
     def test_an_automatic_test_pass_resumes_and_an_exact_request_runs_at_normal_priority(self):
         with patch.dict(os.environ, SENTINEL_YIELD_TEST="host"):
             self.tick()
         path = self.state / "state.json"
         state = json.loads(path.read_text())
-        self.assertEqual(set(state["background_tests"]["passed"]), {"cli"})
+        self.assertEqual(set(state["background_tests"]["lanes"]), {"cli"})
         self.assertIsNone(sentinel.read_verdict(self.state, self.first))
 
         tip = self.commit("release wants this commit")
@@ -540,12 +546,53 @@ if Path('warning-' + lane).exists():
         self.tick()
         state = json.loads(path.read_text())
         self.assertEqual(state["checked"], tip)
-        self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+        self.assertIsNone(sentinel.read_verdict(self.state, self.first))
+        self.assertTrue(sentinel.read_verdict(self.state, tip)["passed"])
         self.assertEqual([entry[1] for entry in self.recorded_tests()],
-                         ["cli", "host", *list(sentinel.TEST_LANES)[1:]])
+                         ["cli", "host", *sentinel.TEST_LANES])
 
+        release = self.commit("release only")
         with patch.dict(os.environ, CAGENTS_BUILD_YIELD="1", SENTINEL_YIELD_TEST="host"):
-            self.assertTrue(sentinel.require_tests(self.repo, self.state, tip)["passed"])
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, release)["passed"])
+
+    def test_earlier_failed_test_lane_survives_yield_and_resumption(self):
+        (self.origin / "failing-cli").touch()
+        tip = self.commit("a test fails before a background yield")
+        with patch.dict(os.environ, SENTINEL_YIELD_TEST="host"):
+            self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["background_tests"]["lanes"]["cli"]["status"], 101)
+        self.now += 120
+        self.tick()
+        verdict = sentinel.read_verdict(self.state, tip)
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["lanes"]["cli"]["status"], 101)
+        self.assertEqual([entry[1] for entry in self.recorded_tests()].count("cli"), 1)
+
+    def test_bisection_defers_then_queues_under_sustained_contention(self):
+        self.tick()
+        first = self.commit("bad host merge", broken="host")
+        tip = self.commit("still broken")
+        path = self.state / "state.json"
+        original = sentinel.check_commit
+
+        def contended(repo, directory, sha, lanes, *args, **options):
+            if lanes == ["host"] and options.get("yielding", True):
+                return {"host": 124}, {"host": 0}
+            return original(repo, directory, sha, lanes, *args, **options)
+
+        with patch.object(sentinel, "check_commit", contended):
+            for _ in range(sentinel.MAX_BUILD_DEFERRALS):
+                self.now += 120
+                self.tick()
+                state = json.loads(path.read_text())
+                self.assertEqual(state["checked"], tip)
+                self.assertIn("bisect", state)
+            self.now += 120
+            self.tick()
+        self.assertNotIn("bisect", json.loads(path.read_text()))
+        comment = next(call for call in self.recorded() if call[:2] == ["issue", "comment"])
+        self.assertIn(first, comment[4])
 
     def test_an_interrupted_bisection_resumes_without_checking_again_what_it_checked(self):
         self.tick()
@@ -915,11 +962,17 @@ if Path('warning-' + lane).exists():
                       if call[:4] == ["issue", "create", "--title", sentinel.TEST_TITLE])
         evidence = next(index for index, call in enumerate(calls) if call[:2] == [tip, "evidence"])
         self.assertLess(report, evidence)
-        self.assertEqual(calls[evidence][2]["admission_timeout"], "120")
+        self.assertIsNone(calls[evidence][2]["admission_timeout"])
+        self.assertIsNone(calls[evidence][2]["yield"])
+        self.assertEqual(calls[evidence][2]["idle"], "1")
         self.assertFalse((self.state / "builds" / tip).exists())
         state = json.loads((self.state / "state.json").read_text())
         self.assertEqual(state["tested"], tip)
         self.assertNotIn("tests_pending", state)
+        self.assertNotEqual(state.get("built"), tip)
+        self.now += 120
+        self.tick()
+        self.assertEqual(sum(call[:2] == [tip, "evidence"] for call in self.recorded()), 2)
 
     def test_a_required_commit_is_tested_once_and_its_verdict_returned(self):
         self.tick()
@@ -1310,6 +1363,8 @@ with open(os.environ["SENTINEL_CALLS"], "a") as out:
     out.write(json.dumps([sha, "evidence", {
         "arguments": sys.argv[1:],
         "admission_timeout": os.environ.get("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS"),
+        "yield": os.environ.get("CAGENTS_BUILD_YIELD"),
+        "idle": os.environ.get("CAGENTS_BUILD_IDLE"),
     }]) + "\\n")
 if Path(sys.argv[5], "busy-evidence").exists():
     sys.exit(124)

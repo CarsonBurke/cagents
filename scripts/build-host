@@ -30,6 +30,7 @@ import array
 import contextlib
 import errno
 import fcntl
+import json
 import os
 import re
 import select
@@ -77,7 +78,7 @@ Environment:
   CAGENTS_BUILD_EXTRA_SHARES
                        Shares beyond those, taken only while MemAvailable,
                        less 8 GiB, and the build slice's room hold the
-                       build's shares and the extra shares others hold, and
+                       incoming build's estimated peak, and
                        memory pressure is low (default 6, or 0 when
                        CAGENTS_BUILD_SLOTS is set)
   CAGENTS_BUILD_PROC   Where meminfo and pressure/memory are read, for tests
@@ -110,8 +111,8 @@ SHARE = 4 * 2**30
 # average and at most 57%. A build takes extra shares only
 # when they complete what it needs, and only if both the host's MemAvailable,
 # less a floor, and what the build slice's MemoryHigh leaves above its builds'
-# anonymous memory hold the build's share memory and that of the extra shares
-# others hold, which may not be in use yet; memory PSI's "some" avg10 must be
+# anonymous memory hold the incoming build's estimated peak. Both readings
+# already account for memory that other builds use. Memory PSI's "some" avg10 must be
 # at most EXTRA_PRESSURE percent too. Otherwise the build waits in line as for
 # any share. MemoryHigh, which the extra shares overcommit, throttles builds
 # whose peaks coincide after all.
@@ -121,6 +122,9 @@ SHARE = 4 * 2**30
 EXTRA_SHARES = 6
 EXTRA_FLOOR = 8 * 2**30
 EXTRA_PRESSURE = 1.0
+PEAK_SAMPLES = 16
+PEAK_MIN_SAMPLES = 6
+PEAK_MAX_AGE = 24 * 60 * 60
 # Builds go in systemd's background.slice, whose CPUWeight of 30 is below the
 # 100 of app.slice, where agent sessions, the desktop's applications and tests
 # run.
@@ -410,7 +414,7 @@ class LockUnavailable(Exception):
 
 
 @contextlib.contextmanager
-def shares(needed, deadline, queue_up=True):
+def shares(needed, deadline, queue_up=True, peak=None):
     """Holds `needed` of the host's shares until the block ends. Waiters line
     up on a queue lock, and the one at its head takes shares as they free, so
     a build needing two is not passed over by builds needing one. A command
@@ -421,6 +425,7 @@ def shares(needed, deadline, queue_up=True):
     lock = lock_path()
     total = share_count()
     needed = max(1, min(needed, total))
+    peak = needed * SHARE if peak is None else peak
     paths = share_paths(lock, total + extra_share_count())
     extras = paths[total:]
     slice_memory = build_slice_memory() if extras else None
@@ -455,9 +460,8 @@ def shares(needed, deadline, queue_up=True):
         # as in a sandbox, which it passes over: no build holds them.
         missing = set()
         def free(candidates):
-            """Locks each of `candidates` this does not hold that is free,
-            and returns those and how many others hold."""
-            taken, busy = [], 0
+            """Lock the available candidates the caller does not already hold."""
+            taken = []
             for path in candidates:
                 if path in missing or any(name == path for name, _ in held):
                     continue
@@ -474,23 +478,21 @@ def shares(needed, deadline, queue_up=True):
                     fcntl.flock(share, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     share.close()
-                    busy += 1
                     continue
                 taken.append((path, share))
-            return taken, busy
+            return taken
         def take():
             for path in paths[:total]:
                 if len(held) == needed:
                     break
-                taken, _ = free([path])
-                held.extend(taken)
+                held.extend(free([path]))
             # Extra shares only to complete the build, so that the memory
             # they are taken on is the memory it starts with.
             if len(held) < needed and extras:
-                taken, busy = free(extras)
+                taken = free(extras)
                 short[0] = False
                 if len(held) + len(taken) >= needed:
-                    if memory_allows((needed + busy) * SHARE, slice_memory):
+                    if memory_allows(peak, slice_memory):
                         extra = needed - len(held)
                         held.extend(taken[:extra])
                         taken = taken[extra:]
@@ -554,6 +556,44 @@ def prepare_slice(name=BUILD_SLICE):
 
 def jobserver_directory():
     return os.environ.get("CAGENTS_BUILD_JOBSERVER") or f"/run/user/{os.getuid()}/cagents-jobserver"
+
+
+def peak_history(cohort, peak=None):
+    """Read or append the recent successful builds in one command cohort."""
+    if cohort is None or os.environ.get("CAGENTS_BUILD_SCOPE") == "0":
+        return []
+    path = f"{jobserver_directory()}.peak-{cohort}.json"
+    try:
+        # Lock a separate inode so a crash cannot expose a partial history.
+        with open_lock(path + ".lock", missing_ok=True) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            now = time.time()
+            recent = []
+            with contextlib.suppress(FileNotFoundError):
+                with open(path) as source:
+                    entries = json.loads(source.read(8192))
+                recent = [(at, size) for at, size in entries[-PEAK_SAMPLES:]
+                          if 0 <= now - at <= PEAK_MAX_AGE and 0 < size <= 2**50]
+            if peak is not None:
+                with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path),
+                                                 delete=False) as output:
+                    try:
+                        json.dump([*recent[-(PEAK_SAMPLES - 1):], (now, peak)], output)
+                        output.flush()
+                        os.replace(output.name, path)
+                    finally:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(output.name)
+            return [size for _, size in recent]
+    except (OSError, AttributeError, TypeError, ValueError):
+        return []
+
+
+def estimated_peak(cohort, needed):
+    recent = peak_history(cohort)
+    if len(recent) < PEAK_MIN_SAMPLES:
+        return None
+    return max(needed * SHARE // 2, max(recent) * 5 // 4)
 
 
 def pending(descriptor):
@@ -843,6 +883,9 @@ def build_environment(environment, auth):
         environment.setdefault("CARGO_BUILD_JOBS", str(cpus))
     else:
         environment.setdefault("CARGO_BUILD_JOBS", str(max(2, min(8, cpus // 2))))
+        if idle():
+            for name in ("MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"):
+                environment.pop(name, None)
     environment[HELD_MARK] = str(os.getpid())
     return environment
 
@@ -909,7 +952,7 @@ class Interrupted(Exception):
         self.number = number
 
 
-def run(command, environment, scoped, group=True, capture=False, idle=False, queue=None):
+def run(command, environment, scoped, group=True, capture=False, idle=False, queue=None, sample_peak=None):
     """Runs `command` to its end, in a scope of the build slice when
     `scoped`, and returns its status, with its standard output when
     `capture`. A signal to this process interrupts it: first as a Ctrl-C
@@ -963,6 +1006,12 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
     previous = {number: signal.signal(number, forward) for number in SIGNALS}
     contended_since = None
     yielded_at = None
+    peak = 0
+    started = next_sample = time.monotonic()
+    if sample_peak is not None and scoped and not idle:
+        memory_stat = os.path.join(os.path.dirname(build_slice_memory()), unit, "memory.stat")
+    else:
+        memory_stat = None
     try:
         stopped = False
         while True:
@@ -972,6 +1021,13 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
             except subprocess.TimeoutExpired:
                 pass
             now = time.monotonic()
+            if memory_stat is not None and now >= next_sample:
+                next_sample = now + 1.0
+                try:
+                    with open(memory_stat) as memory:
+                        peak = max(peak, next(int(line.split()[1]) for line in memory if line.startswith("anon ")))
+                except (OSError, StopIteration, ValueError, IndexError):
+                    pass
             if queue is not None and not interrupted and yielded_at is None:
                 if not queue_contended(queue):
                     contended_since = None
@@ -1001,6 +1057,8 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
         if interrupted:
             raise Interrupted(interrupted[0][0])
         status = 124
+    if status == 0 and peak and time.monotonic() - started >= 10.0:
+        sample_peak(peak)
     if capture:
         reader.join()
         return status, output[0] if output else b""
@@ -1206,6 +1264,8 @@ class Build:
         self.probe = None
         self.retry_links = False
         self.build_event = "build_ms"
+        self.cohort = None
+        self.peak = 0
 
     def mark(self, event, value):
         if lease_timing is not None:
@@ -1257,7 +1317,8 @@ class Build:
         acquired = False
         try:
             # None for a command within the shares of a build that started it.
-            with shares(self.shares, self.deadline, queue_up) if self.shares else contextlib.nullcontext():
+            peak = estimated_peak(self.cohort, self.shares) if self.shares and not idle() else None
+            with shares(self.shares, self.deadline, queue_up, peak) if self.shares else contextlib.nullcontext():
                 acquired = True
                 waited = time.monotonic() - started
                 self.mark("share_wait_ms", round(waited * 1000) if queue_up else 0)
@@ -1285,6 +1346,8 @@ class Build:
                         trimmer.close()
                     if self.jobserver:
                         self.jobserver.close()
+                    if self.peak:
+                        peak_history(self.cohort, self.peak)
         except Busy:
             if not yielding():
                 raise
@@ -1307,11 +1370,15 @@ class Build:
         if self.probe:
             return self.probe.run(command, build_environment(environment, None), capture)
         auth = self.jobserver.auth if self.jobserver else None
-        if yielding():
+        if idle():
             command = background_command(command)
         with self.measure(self.build_event), watch_queue(yielding() and self.shares) as queue:
             return run(command, build_environment(environment, auth), self.scoped,
-                       group=not self.nested, capture=capture, idle=idle(), queue=queue)
+                       group=not self.nested, capture=capture, idle=idle(), queue=queue,
+                       sample_peak=self.observe_peak if self.cohort else None)
+
+    def observe_peak(self, peak):
+        self.peak = max(self.peak, peak)
 
 
 def separate(arguments):
@@ -1416,6 +1483,8 @@ def cargo_command(build, cargo, arguments):
     index = 1 if arguments[:1] and arguments[0].startswith("+") else 0
     if arguments[index:index + 1] and arguments[index] in ALIASES:
         arguments = [*arguments[:index], ALIASES[arguments[index]], *arguments[index + 1:]]
+    if arguments[index:index + 1] and arguments[index] in ("check", "clippy", "build", "test", "bench", "run"):
+        build.cohort = f"{arguments[index]}-{build.shares}"
     tests = runs_tests(arguments, index)
     if build.runner and arguments[index:index + 1] in (["run"], ["test"], ["bench"]):
         arguments = [*arguments[:index + 1], "--config", build.runner, *arguments[index + 1:]]
@@ -1454,7 +1523,7 @@ def cargo_command(build, cargo, arguments):
     command = [cargo, *arguments]
     if tests:
         command = under_test_limit(command)
-    if yielding():
+    if idle():
         command = background_command(command)
     if LEASE_PHASES:
         os.environ.pop("CAGENTS_BUILD_LEASE_PHASES", None)

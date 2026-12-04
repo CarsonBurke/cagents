@@ -569,16 +569,40 @@ class ExtraShares(BuildHostFixture):
         self.assertIn("an extra share is free, but not the memory for it", stderr)
         self.assertIn("admitted on 1 extra build memory share, as memory allows", stderr)
 
-    def test_extra_shares_others_hold_count_against_memory_available(self):
-        # Another build took an extra share and may not have used its memory yet.
+    def test_extra_share_admission_counts_only_the_incoming_estimate(self):
+        # MemAvailable already reflects memory in use by the other build.
         self.hold(self.share(2))
         self.memory(available=(4 + 8) * self.GiB)
         build = self.held_build("second", 1)
-        self.assert_waits("second", "memory counted once for two builds")
-        self.memory(available=(2 * 4 + 8) * self.GiB)
-        self.wait_for(lambda: self.started("second"), "the build once memory held both")
+        self.wait_for(lambda: self.started("second"), "the build once its estimate fits")
         self.assertTrue(self.is_locked(self.share(3)))
         self.assertEqual(self.finish(build, "second")[0], 0)
+
+    def test_legacy_share_range_and_new_extras_share_the_same_locks(self):
+        for index in range(self.slots, self.slots + 2):
+            self.hold(self.share(index))
+        queue = self.hold(f"{self.lock}.queue")
+        env = self.env | {"CAGENTS_BUILD_EXTRA_SHARES": "6"}
+        build = self.start("build", "--", str(self.cargo), "new",
+                           env=env | {"FIXTURE_HOLD": "new"})
+        self.assert_waiting_for_share(build)
+        self.assertFalse(self.is_locked(self.share(4)))
+        queue.close()
+        self.wait_for(lambda: self.started("new"), "new build to use a share above the old cap")
+        self.assertTrue(self.is_locked(self.share(4)))
+        self.assertEqual(self.finish(build, "new")[0], 0)
+
+    def test_peak_uses_recent_successful_scope_observations_with_margin(self):
+        with unittest.mock.patch.dict(os.environ, {
+                "CAGENTS_BUILD_SCOPE": "1", "CAGENTS_BUILD_JOBSERVER": str(self.root / "jobserver"),
+        }):
+            self.assertIsNone(build_host.estimated_peak("test-2", 2))
+            for size in (3, 4, 3, 4, 3, 4):
+                build_host.peak_history("test-2", size * self.GiB)
+            self.assertEqual(build_host.estimated_peak("test-2", 2), 5 * self.GiB)
+            self.assertIsNone(build_host.estimated_peak("check-1", 1))
+            with unittest.mock.patch.object(build_host.time, "time", return_value=time.time() + 86401):
+                self.assertIsNone(build_host.estimated_peak("test-2", 2))
 
     def test_a_build_waits_under_memory_pressure_and_starts_once_it_eases(self):
         self.memory(pressure=5.0)

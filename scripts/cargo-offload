@@ -363,7 +363,7 @@ def forwarded_environment(environment):
         if name.startswith(("RUST_", "CARGO_TERM_", "CARGO_PROFILE_")) or name in (
             "RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_INCREMENTAL", "CARGO_ENCODED_RUSTFLAGS",
             "CARGO_ENCODED_RUSTDOCFLAGS", "NEXTEST_PROFILE", "GHOSTTY_VT_OPTIMIZE",
-            "CAGENTS_BUILD_YIELD",
+            "CAGENTS_BUILD_IDLE", "CAGENTS_BUILD_YIELD",
         ):
             kept[name] = value
         elif name.startswith("CAGENTS_") and not name.startswith("CAGENTS_BUILD_") \
