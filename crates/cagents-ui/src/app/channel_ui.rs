@@ -960,9 +960,11 @@ impl Cagents {
             {
                 if let Err(error) = result {
                     self.status = Some(
-                        TransientNotice::error(format!(
-                            "The channel was removed, but closing its sessions failed: {error}"
-                        ))
+                        TransientNotice::error(
+                            "The channel was removed, but closing its sessions failed",
+                        )
+                        .with_workspace_error(error)
+                        .with_key(NoticeKey::ChannelDelete(id))
                         .answering_request_if(requested_here),
                     );
                 }
@@ -1011,7 +1013,9 @@ impl Cagents {
                         })
                         .unwrap_or(Cow::Borrowed("the channel"));
                     self.status = Some(
-                        TransientNotice::error(format!("Could not delete {title}: {error}"))
+                        TransientNotice::error(format!("Could not delete {title}"))
+                            .with_workspace_error(error.clone())
+                            .with_key(NoticeKey::ChannelDelete(id))
                             .answering_request_if(requested_here),
                     );
                     self.channel_ui.failed.insert(id, error);
@@ -1041,6 +1045,7 @@ impl Cagents {
             }
             Action::DismissFailed(id) => {
                 if self.channel_ui.failed.remove(&id).is_some() {
+                    self.resolve_notice(NoticeKey::ChannelDelete(id));
                     self.refresh_sidebar_channels();
                 }
                 Task::none()
@@ -2393,6 +2398,8 @@ impl Cagents {
             );
             self.forget_channel_revival(id);
             self.channel_ui.failed.remove(&id);
+            // This attempt answers for itself; the last one's report is stale.
+            self.resolve_notice(NoticeKey::ChannelDelete(id));
             started.push((id, cards, deadline));
         }
         if started.is_empty() {
@@ -2495,7 +2502,8 @@ impl Cagents {
         }) {
             self.channel_ui.deleting.remove(&id);
             self.channel_ui.failed.insert(id, reason.into());
-            self.status = Some(TransientNotice::warning(reason));
+            self.status =
+                Some(TransientNotice::warning(reason).with_key(NoticeKey::ChannelDelete(id)));
             self.refresh_sidebar_channels();
             Task::none()
         } else if starting {
@@ -5277,7 +5285,11 @@ pub(in crate::app) mod tests {
             Err("the daemon refused".into()),
         )));
         let notice = app.status.as_ref().expect("the failed close is reported");
-        assert!(notice.message.contains("the daemon refused"), "{notice:?}");
+        assert_eq!(
+            notice.details.as_deref(),
+            Some("the daemon refused"),
+            "{notice:?}"
+        );
     }
 
     /// Clicking down the channel list changes where this window is and
@@ -5560,8 +5572,13 @@ pub(in crate::app) mod tests {
             Some(RowDeletion::Failed("the daemon is unreachable".into()))
         );
         assert_eq!(
-            app.status.as_ref().map(|notice| notice.message.as_str()),
-            Some("Could not delete Investigation: the daemon is unreachable")
+            app.status
+                .as_ref()
+                .map(|notice| (notice.message.as_str(), notice.details.as_deref())),
+            Some((
+                "Could not delete Investigation",
+                Some("the daemon is unreachable")
+            ))
         );
         assert!(app.durable.channels.iter().any(|row| row.id == doomed));
 
@@ -5625,6 +5642,43 @@ pub(in crate::app) mod tests {
             assert!(notice.message.starts_with(heading));
             assert_eq!(notice.replaced_by(&DAEMON_OUTAGE), !requested);
         }
+    }
+
+    /// Retrying a failed deletion withdraws the last attempt's report, so a
+    /// retry that then succeeds leaves no failure behind in the notices.
+    #[test]
+    fn retrying_a_failed_channel_deletion_withdraws_its_report() {
+        use crate::app::tests::DAEMON_OUTAGE_ERROR;
+
+        let (mut app, doomed, _, _) = channel_with_a_conversation();
+        drop(app.handle_channel_ui(Action::Delete(doomed)));
+        drop(app.handle_channel_ui(Action::ConfirmDelete));
+        drop(app.handle_channel_ui(Action::SessionsClosed(
+            doomed,
+            app.channel_ui.close_operation(doomed),
+            Err(DAEMON_OUTAGE_ERROR.into()),
+        )));
+        let report = app.status.take().unwrap();
+        assert_eq!(report.key, Some(NoticeKey::ChannelDelete(doomed)));
+        assert_eq!(
+            report.details.as_deref(),
+            Some(format!("Try again once cagents reconnects.\n{DAEMON_OUTAGE_ERROR}").as_str())
+        );
+        app.notices.record(report.clone());
+
+        drop(app.handle_channel_ui(Action::RetryFailed(doomed)));
+        assert!(app.channel_ui.is_deleting(doomed));
+        assert!(app.notices.entries.is_empty() && app.status.is_none());
+
+        // Declining the retry from the row puts its report away too.
+        drop(app.handle_channel_ui(Action::SessionsClosed(
+            doomed,
+            app.channel_ui.close_operation(doomed),
+            Err(DAEMON_OUTAGE_ERROR.into()),
+        )));
+        app.notices.record(app.status.take().unwrap());
+        drop(app.handle_channel_ui(Action::DismissFailed(doomed)));
+        assert!(app.notices.entries.is_empty());
     }
 
     #[test]

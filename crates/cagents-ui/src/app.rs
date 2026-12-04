@@ -388,6 +388,8 @@ enum NoticeKey {
     ClipboardRead,
     /// A job whose update could not be verified.
     UpdateVerification(String),
+    /// Deleting this channel, which stopped short.
+    ChannelDelete(crate::model::ChannelId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
