@@ -363,7 +363,7 @@ def checkout_commit(repository, sha):
     return checkout
 
 
-def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=True):
+def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=True, compile_pass=None):
     """Checks out `sha` in the sentinel's worktree and checks each of `lanes`
     the commit has; returns their exit statuses and warning counts."""
     checkout = checkout_commit(repository, sha)
@@ -405,7 +405,9 @@ def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=
                        "--no-default-features", *LANE_TARGETS.get(lane, ["--all-targets"]),
                        *present(LANES[lane], packages), *opt_ins(lane, checkout)]
         print(f"main-build-sentinel: {sha} {lane}", flush=True)
-        statuses[lane], warnings[lane] = check_lane(command, checkout, environment, log, warnings_log, packages)
+        lane_environment = (compile_pass.lane_environment(checkout, environment, canonical=lane not in MACOS_CHECKS)
+                            if compile_pass is not None else environment)
+        statuses[lane], warnings[lane] = check_lane(command, checkout, lane_environment, log, warnings_log, packages)
         if statuses[lane] == DEFERRED:
             break
     return statuses, warnings
@@ -539,7 +541,7 @@ def keep_main_build(repository, directory, state):
             print(f"main-build-sentinel: {sha} native-evidence build", flush=True)
             # Building this once in the background saves each subsequent
             # evidence request from building the same baseline.
-            environment = background_environment(yielding=False, canonical=False)
+            environment = background_environment(yielding=False)
             with (directory / "logs" / f"{sha}-evidence.log").open("w") as log:
                 built = subprocess.run([str(tool), "--task", str(EVIDENCE_TASK), "build", "before", str(checkout)],
                                        cwd=checkout, env=environment, stdout=log,
@@ -590,8 +592,88 @@ def test_command(lane, packages=None, checkout=None):
             *present(TEST_LANES[lane], packages, exclude=exclude)]
 
 
-def background_environment(*, yielding, canonical=True):
-    environment = dict(os.environ, CAGENTS_BUILD_REMOTE="fw16",
+SENTINEL_CANONICAL = "CAGENTS_MAIN_SENTINEL_CANONICAL"
+HOLD_SETTING = "CAGENTS_BUILD_OFFLOAD_HELD"
+CANONICAL_QUALIFICATION = "canonical-qualification"
+CANONICAL_CONFIRMATION = "cargo-offload: using required canonical build paths"
+
+
+def ordinary_environment():
+    return {name: value for name, value in os.environ.items()
+            if name not in (HOLD_SETTING, "CAGENTS_BUILD_REMOTE_LOOPBACK")
+            and not name.startswith("CAGENTS_BUILD_CANONICAL")}
+
+
+def canonical_qualified(directory):
+    try:
+        result = json.loads((directory / CANONICAL_QUALIFICATION / "qualified.json").read_text())
+        return result.get("passed") is True and result.get("host") == socket.gethostname()
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+class CanonicalPass:
+    """Keep a leased checkout across the check and test lanes, including their pauses."""
+
+    def __init__(self, *, required=False):
+        self.required = required
+        self.attempted = False
+        self.holder = None
+        self.token = None
+        self.started = None
+        self.held_seconds = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        if self.holder is None:
+            return
+        self.holder.stdin.close()
+        self.holder.stdout.close()
+        try:
+            self.holder.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.holder.terminate()
+            self.holder.wait(timeout=30)
+        if self.started is not None:
+            self.held_seconds = round(time.monotonic() - self.started, 1)
+            print(f"main-build-sentinel: held one canonical build slot for {self.held_seconds}s", flush=True)
+
+    def lane_environment(self, checkout, environment, *, canonical=True):
+        if not self.attempted:
+            self.attempted = True
+            # The gate leases the slot and gives its child a fenced hold. The
+            # child transfers that token, then releases the lease on pipe EOF.
+            helper = ("import os, sys; "
+                      "print(os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD', ''), flush=True); "
+                      "sys.stdin.read()")
+            hold_environment = environment | {"CAGENTS_BUILD_REMOTE_LOOPBACK": "1"}
+            hold_environment.setdefault("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", "3600" if self.required else "120")
+            try:
+                self.holder = subprocess.Popen(
+                    [str(checkout / "scripts/cargo-gate"), "exec", "--hold",
+                     sys.executable, "-I", "-B", "-c", helper],
+                    cwd=checkout, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                    env=hold_environment)
+                token = self.holder.stdout.readline().strip()
+                if token and json.loads(token).get("generation"):
+                    self.token = token
+                    self.started = time.monotonic()
+            except (OSError, ValueError, AttributeError):
+                pass
+        if self.token is None or self.holder.poll() is not None:
+            if self.required:
+                raise RuntimeError("canonical qualification could not hold a build slot")
+            return environment
+        return environment | {HOLD_SETTING: self.token, "CAGENTS_BUILD_REMOTE_LOOPBACK": "1",
+                              "CAGENTS_BUILD_CANONICAL_MAIN": "1",
+                              "CAGENTS_BUILD_CANONICAL": "1" if canonical else "0",
+                              "CAGENTS_BUILD_CANONICAL_REQUIRED": "1" if canonical and self.required else "0"}
+
+
+def background_environment(*, yielding):
+    environment = dict(ordinary_environment(), CAGENTS_BUILD_REMOTE="fw16",
                        CAGENTS_BUILD_IDLE="1" if yielding else "queued")
     if yielding:
         # Limit the slot wait too if this gate offloads.
@@ -599,16 +681,11 @@ def background_environment(*, yielding, canonical=True):
         environment.setdefault("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", "10")
     else:
         environment.pop("CAGENTS_BUILD_YIELD", None)
-    if canonical and environment.get("CAGENTS_BUILD_CANONICAL") == "1":
-        # Use the same physical offload pool and canonical Cargo paths as
-        # other worktrees. A successful lane can then donate its artifacts.
-        environment["CAGENTS_BUILD_REMOTE_LOOPBACK"] = "1"
-        environment["CAGENTS_BUILD_CANONICAL_MAIN"] = "1"
     return environment
 
 
 def test_environment(lane, background, yielding):
-    source = background_environment(yielding=yielding) if background else os.environ
+    source = background_environment(yielding=yielding) if background else ordinary_environment()
     environment = {name: value for name, value in source.items()
                    if not TEST_ENVIRONMENT_IGNORED.match(name)}
     environment["CAGENTS_BUILD_REMOTE"] = "fw16"
@@ -690,7 +767,7 @@ def stray_git_markers(log, markers, repository):
     return []
 
 
-def test_commit(repository, directory, state, sha, background=False):
+def test_commit(repository, directory, state, sha, background=False, *, compile_pass=None):
     """Runs each test lane the commit has, in the sentinel's worktree, and
     returns the verdict: passed only when every lane's tests ran and passed.
     It is recorded unless a lane failed for a reason outside the code.
@@ -700,7 +777,7 @@ def test_commit(repository, directory, state, sha, background=False):
     progress = state.get("background_tests", {}) if background else {}
     lanes = dict(progress.get("lanes", progress.get("passed", {}))) if progress.get("sha") == sha else {}
     deferrals = progress.get("deferrals", 0)
-    yielding = background and deferrals < MAX_BUILD_DEFERRALS
+    yielding = background and deferrals < MAX_BUILD_DEFERRALS and not (compile_pass and compile_pass.required)
     packages = workspace_packages(checkout)
     # Take a baseline before any lane can create a marker another lane sees.
     markers_before = enclosing_git_markers(os.environ, repository)
@@ -711,10 +788,12 @@ def test_commit(repository, directory, state, sha, background=False):
         started = time.monotonic()
         command = test_command(lane, packages, checkout)
         path = directory / "logs" / f"{sha}-test-{lane}.log"
+        environment = test_environment(lane, background, yielding)
+        if compile_pass is not None:
+            environment = compile_pass.lane_environment(checkout, environment)
         with path.open("w") as log:
             status = subprocess.run([str(checkout / command[0]), *command[1:]], cwd=checkout,
-                                    env=test_environment(lane, background, yielding), stdout=log,
-                                    stderr=subprocess.STDOUT).returncode
+                                    env=environment, stdout=log, stderr=subprocess.STDOUT).returncode
         lanes[lane] = {"status": status, "seconds": round(time.monotonic() - started), "command": command}
         if background and status == DEFERRED:
             break
@@ -856,7 +935,7 @@ def report_tests(directory, state, verdict):
     state["tests_failing"] = True
 
 
-def test_main(repository, directory, state):
+def test_main(repository, directory, state, *, compile_pass=None):
     """Resume a yielded pass, or test the newest commit once it has compiled."""
     path = directory / "state.json"
     sha = state.get("checked")
@@ -883,7 +962,8 @@ def test_main(repository, directory, state):
                     finished = previous.get("finished")
                     if type(finished) in (int, float) and now - TEST_PASS_COOLDOWN < finished <= now:
                         return
-        verdict = test_commit(repository, directory, state, sha, background=True)
+        options = {"compile_pass": compile_pass} if compile_pass is not None else {}
+        verdict = test_commit(repository, directory, state, sha, background=True, **options)
     if verdict.get("deferred"):
         return
     if state.get("background_tests", {}).get("sha") == sha:
@@ -970,6 +1050,54 @@ def require_tests(repository, directory, revision):
         return verdict
 
 
+def qualify_canonical(repository, directory, revision):
+    """Run one timed pass without touching the watcher's verdicts or GitHub."""
+    started = time.monotonic()
+    sha = git(repository, "rev-parse", "--verify", f"{revision}^{{commit}}")
+    worktrees = repository / ".worktrees"
+    worktrees.mkdir(exist_ok=True)
+    qualification = directory / CANONICAL_QUALIFICATION
+    directory = qualification / sha
+    directory.mkdir(parents=True, exist_ok=True)
+    with (worktrees / ".main-build-sentinel.lock").open("a") as checkout_lock:
+        try:
+            fcntl.flock(checkout_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("the main sentinel is already using its checkout") from None
+        checkout = worktrees / "main-build-sentinel"
+        previous = git(checkout, "rev-parse", "HEAD") if checkout.is_dir() else None
+        try:
+            with CanonicalPass(required=True) as compile_pass:
+                statuses, warnings = check_commit(repository, directory, sha, CHECKS, yielding=False,
+                                                  compile_pass=compile_pass)
+                failed = failed_lanes({"lanes": statuses, "warnings": warnings})
+                verdict = (test_commit(repository, directory, {}, sha, background=True, compile_pass=compile_pass)
+                           if not failed else None)
+        finally:
+            if previous is not None:
+                checkout_commit(repository, previous)
+
+    def confirmed(log):
+        with (directory / "logs" / log).open(errors="replace") as output:
+            return any(line.rstrip() == CANONICAL_CONFIRMATION for line in output)
+
+    checks = {lane for lane in statuses if lane in LANES}
+    tests = set(verdict["lanes"]) if verdict else set()
+    confirmed_checks = sorted(lane for lane in checks if confirmed(f"{sha}-{lane}.log"))
+    confirmed_tests = sorted(lane for lane in tests if confirmed(f"{sha}-test-{lane}.log"))
+    # A checkout may have an older gate that ignores the required setting.
+    canonical = bool(checks and tests and checks == set(confirmed_checks) and tests == set(confirmed_tests))
+    result = {"sha": sha, "checks": statuses, "warnings": warnings, "tests": verdict,
+              "host": socket.gethostname(),
+              "wall_seconds": round(time.monotonic() - started, 1), "held_seconds": compile_pass.held_seconds,
+              "canonical_checks": confirmed_checks, "canonical_tests": confirmed_tests,
+              "passed": bool(canonical and not failed and verdict["passed"] and compile_pass.held_seconds is not None)}
+    save(directory / "result.json", result)
+    if result["passed"]:
+        save(qualification / "qualified.json", result)
+    return result
+
+
 def start_prebuild():
     """Starts the release prebuild service, where it is installed, without
     waiting for it. It bundles the newest commit that compiled while that
@@ -1036,62 +1164,68 @@ def tick_locked(repository, directory, github_repository):
             state["queue"] = commits[-1:]
             state["between"] = commits[:-1]
             save(path, state)
-        while state.get("pending") or state.get("queue"):
-            if not state.get("pending"):
-                # A queue of every commit, as an earlier sentinel saved it.
-                if len(state["queue"]) > 1:
-                    state["between"] = [*state.get("between", []), *state["queue"][:-1]]
-                    state["queue"] = state["queue"][-1:]
+        use_canonical = os.environ.get(SENTINEL_CANONICAL) == "1" and canonical_qualified(directory)
+        pilot = CanonicalPass() if use_canonical else contextlib.nullcontext()
+        with pilot as compile_pass:
+            while state.get("pending") or state.get("queue"):
+                if not state.get("pending"):
+                    # A queue of every commit, as an earlier sentinel saved it.
+                    if len(state["queue"]) > 1:
+                        state["between"] = [*state.get("between", []), *state["queue"][:-1]]
+                        state["queue"] = state["queue"][-1:]
+                        save(path, state)
+                    sha = state["queue"][0]
+                    progress = state.get("background_checks", {})
+                    completed = ((progress["lanes"], progress["warnings"])
+                                 if progress.get("sha") == sha else None)
+                    deferrals = progress.get("deferrals", 0) if completed else 0
+                    options = {"completed": completed} if completed else {}
+                    if deferrals >= MAX_BUILD_DEFERRALS:
+                        options["yielding"] = False
+                    if compile_pass is not None:
+                        options["compile_pass"] = compile_pass
+                    statuses, warnings = check_commit(repository, directory, sha, CHECKS, **options)
+                    if DEFERRED in statuses.values():
+                        deferred = [lane for lane, status in statuses.items() if status == DEFERRED]
+                        for lane in deferred:
+                            del statuses[lane]
+                            warnings.pop(lane, None)
+                        state["background_checks"] = {
+                            "sha": sha, "lanes": statuses, "warnings": warnings,
+                            "deferrals": min(MAX_BUILD_DEFERRALS, deferrals + 1),
+                        }
+                        save(path, state)
+                        return
+                    state.pop("background_checks", None)
+                    state["pending"] = {"sha": sha, "lanes": statuses, "warnings": warnings}
                     save(path, state)
-                sha = state["queue"][0]
-                progress = state.get("background_checks", {})
-                completed = ((progress["lanes"], progress["warnings"])
-                             if progress.get("sha") == sha else None)
-                deferrals = progress.get("deferrals", 0) if completed else 0
-                options = {"completed": completed} if completed else {}
-                if deferrals >= MAX_BUILD_DEFERRALS:
-                    options["yielding"] = False
-                statuses, warnings = check_commit(repository, directory, sha, CHECKS, **options)
-                if DEFERRED in statuses.values():
-                    deferred = [lane for lane, status in statuses.items() if status == DEFERRED]
-                    for lane in deferred:
-                        del statuses[lane]
-                        warnings.pop(lane, None)
-                    state["background_checks"] = {
-                        "sha": sha, "lanes": statuses, "warnings": warnings,
-                        "deferrals": min(MAX_BUILD_DEFERRALS, deferrals + 1),
-                    }
-                    save(path, state)
-                    return
-                state.pop("background_checks", None)
-                state["pending"] = {"sha": sha, "lanes": statuses, "warnings": warnings}
+                state["retry_after"] = time.time() + 120
                 save(path, state)
-            state["retry_after"] = time.time() + 120
-            save(path, state)
-            report(repository, directory, state)
-            state.pop("retry_after", None)
-            pending = state.pop("pending")
-            failed = failed_lanes(pending)
-            between = state.pop("between", [])
-            # Only a break since a passing commit has a first failing commit.
-            # A state saved before the Darwin lanes ran does not establish
-            # an earlier passing Darwin build.
-            bisectable = [lane for lane in failed if lane not in MACOS_CHECKS or state.get("last_good_macos")]
-            if bisectable and between and state.get("checked") and state.get("checked") == state.get("last_good"):
-                state["bisect"] = {"after": state["checked"], "commits": [*between, pending["sha"]],
-                                   "lanes": {lane: {"good": -1, "bad": len(between)} for lane in bisectable}}
-            state["checked"] = pending["sha"]
-            if not any(status for lane, status in pending["lanes"].items() if lane != ISOLATION):
-                state["compiled"] = pending["sha"]
-            # A passing commit passes every check, isolation too.
-            if not failed:
-                state["last_good"] = pending["sha"]
-                state["last_good_macos"] = all(lane in pending["lanes"] for lane in MACOS_CHECKS)
-            state["queue"].pop(0)
-            save(path, state)
-        # Before the tests, which take long enough to bundle the commit beside.
-        start_prebuild()
-        test_main(repository, directory, state)
+                report(repository, directory, state)
+                state.pop("retry_after", None)
+                pending = state.pop("pending")
+                failed = failed_lanes(pending)
+                between = state.pop("between", [])
+                # Only a break since a passing commit has a first failing commit.
+                # A state saved before the Darwin lanes ran does not establish
+                # an earlier passing Darwin build.
+                bisectable = [lane for lane in failed if lane not in MACOS_CHECKS or state.get("last_good_macos")]
+                if bisectable and between and state.get("checked") and state.get("checked") == state.get("last_good"):
+                    state["bisect"] = {"after": state["checked"], "commits": [*between, pending["sha"]],
+                                       "lanes": {lane: {"good": -1, "bad": len(between)} for lane in bisectable}}
+                state["checked"] = pending["sha"]
+                if not any(status for lane, status in pending["lanes"].items() if lane != ISOLATION):
+                    state["compiled"] = pending["sha"]
+                # A passing commit passes every check, isolation too.
+                if not failed:
+                    state["last_good"] = pending["sha"]
+                    state["last_good_macos"] = all(lane in pending["lanes"] for lane in MACOS_CHECKS)
+                state["queue"].pop(0)
+                save(path, state)
+            # Before the tests, which take long enough to bundle the commit beside.
+            start_prebuild()
+            options = {"compile_pass": compile_pass} if compile_pass is not None else {}
+            test_main(repository, directory, state, **options)
         if state.get("bisect"):
             bisect(repository, directory, state)
         # A build-slot wait for optional evidence must not hide a verdict.
@@ -1108,16 +1242,27 @@ def main():
     parser.add_argument("--repository", type=Path, required=True)
     parser.add_argument("--state", type=Path, default=Path.home() / ".local/state/cagents-main-sentinel")
     parser.add_argument("--github-repository", default="CarsonBurke/cagents")
-    parser.add_argument("--require-tests", metavar="SHA",
-                        help="print SHA's test verdict, testing it first if it has none; exit 0 "
-                             "if its tests passed, 1 if they failed, 3 if a lane stopped outside "
-                             "the code, as when the build host refused it, 4 on any other error")
+    commands = parser.add_mutually_exclusive_group()
+    commands.add_argument("--require-tests", metavar="SHA",
+                          help="print SHA's test verdict, testing it first if it has none; exit 0 "
+                               "if its tests passed, 1 if they failed, 3 if a lane stopped outside "
+                               "the code, as when the build host refused it, 4 on any other error")
+    commands.add_argument("--qualify-canonical", metavar="SHA",
+                          help="time one check and test pass with a single canonical build slot")
     args = parser.parse_args()
     if socket.gethostname().split(".")[0] != "fw16":
         parser.error("run this watcher on fw16; builds still go through scripts/cargo-gate")
     # Some UI test runs need more files than a service's default limit of 1024.
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    if args.qualify_canonical:
+        try:
+            result = qualify_canonical(args.repository.resolve(), args.state.resolve(), args.qualify_canonical)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"main-build-sentinel: canonical qualification stopped: {error}", file=sys.stderr)
+            sys.exit(4)
+        print(json.dumps(result, indent=2))
+        sys.exit(0 if result["passed"] else 1)
     if args.require_tests:
         try:
             verdict = require_tests(args.repository.resolve(), args.state.resolve(), args.require_tests)

@@ -107,7 +107,7 @@ JOBS = (
         Suite("build lease timing", "tests/cargo_lease_timing.py",
               sources=("scripts/cargo_lease_timing.py", "scripts/build-throughput")),
         Suite("canonical Cargo paths", "tests/cargo_canonical.py",
-              sources=("scripts/cargo_canonical.py", "scripts/dedupe-build-slots")),
+              sources=("scripts/cargo_canonical.py", "scripts/dedupe-build-slots", "scripts/btrfs_build_space.py")),
     )),
     Job("cargo gate", suites=(
         Suite("held-command cancellation", "tests/cargo_gate.py",
@@ -130,7 +130,8 @@ JOBS = (
               syntax=(("sh", "scripts/seed-build-dir"),)),
         Suite("build disk guard and gate install", "tests/build_disk_guard.py",
               sources=("scripts/build-disk-guard", "scripts/install-cargo-gate", "scripts/cargo_build_layout.py",
-                       "scripts/cargo_artifacts.py", "scripts/cargo_lease_timing.py", "scripts/cargo_canonical.py"),
+                       "scripts/cargo_artifacts.py", "scripts/cargo_lease_timing.py", "scripts/cargo_canonical.py",
+                       "scripts/btrfs_build_space.py"),
               syntax=(("sh", "scripts/build-disk-guard"), ("sh", "scripts/install-cargo-gate"))),
         Suite("lock holders", "tests/lock_holders.py", sources=("scripts/lock-holders",)),
         Suite("native slots", "tests/native_slots.py", sources=("scripts/native_slots.py",)),

@@ -40,6 +40,25 @@ class SentinelTests(unittest.TestCase):
         gate.write_text('''#!/usr/bin/python3
 import json, os, subprocess, sys
 from pathlib import Path
+events = os.environ.get('SENTINEL_HOLD_EVENTS')
+if events:
+    def record(event):
+        with open(events, 'a') as out:
+            out.write(json.dumps(event) + '\\n')
+    if sys.argv[1:3] == ['exec', '--hold']:
+        if os.environ.get('SENTINEL_HOLD_UNAVAILABLE') == '1':
+            record(['unavailable'])
+            sys.exit(124)
+        record(['hold', os.environ.get('CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS')])
+        print(json.dumps({'generation': 'one-slot'}), flush=True)
+        sys.stdin.read()
+        record(['release'])
+        sys.exit(0)
+    token = json.loads(os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD', 'null'))
+    record([sys.argv[1], token, os.environ.get('CAGENTS_BUILD_CANONICAL'),
+            os.environ.get('CAGENTS_BUILD_CANONICAL_REQUIRED')])
+    if os.environ.get('CAGENTS_BUILD_CANONICAL_REQUIRED') == '1' and not os.environ.get('SENTINEL_STALE_GATE'):
+        print('cargo-offload: using required canonical build paths', file=sys.stderr)
 if sys.argv[1] == 'test':
     assert sys.argv[2:5] == ['--locked', '--all-targets', '--no-fail-fast'], sys.argv
     selection = sys.argv[5:]
@@ -282,6 +301,82 @@ with open({str(self.prunes)!r}, 'a') as out:
 
     def recorded(self):
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
+
+    def test_canonical_qualification_and_the_watcher_use_one_hold_for_all_lanes(self):
+        events = self.root / "holds"
+        with patch.dict(os.environ, {
+            sentinel.SENTINEL_CANONICAL: "1", "SENTINEL_HOLD_EVENTS": str(events),
+            "CAGENTS_BUILD_CANONICAL": "1", "CAGENTS_BUILD_REMOTE_LOOPBACK": "1",
+        }):
+            os.environ.pop("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", None)
+            # Ordinary agent opt-in and the sentinel setting alone cannot
+            # activate the watcher before a full measured pass.
+            self.tick()
+            self.assertTrue(all(event[1:] == [None, None, None]
+                                for event in map(json.loads, events.read_text().splitlines())))
+            self.assertFalse(sentinel.canonical_qualified(self.state))
+            events.unlink()
+
+            tip = self.commit("qualify this tip")
+            self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", "main")
+            result = sentinel.qualify_canonical(self.repo, self.state, tip)
+            self.assertTrue(result["passed"])
+            self.assertGreaterEqual(result["held_seconds"], 0)
+            self.assertIsNone(sentinel.read_verdict(self.state, tip))
+            self.assertTrue(sentinel.canonical_qualified(self.state))
+            recorded = [json.loads(line) for line in events.read_text().splitlines()]
+            self.assertEqual(recorded[0], ["hold", "3600"])
+            self.assertEqual(recorded[-1], ["release"])
+            self.assertEqual([event[0] for event in recorded[1:-1]],
+                             ["clippy"] * len(sentinel.LANES) + ["test"] * len(sentinel.TEST_LANES))
+            self.assertTrue(all(event[1:] == [{"generation": "one-slot"}, "1", "1"]
+                                for event in recorded[1:-1]))
+
+            # The same lease spans the watcher's checks and tests once it
+            # runs this qualified tip. The real watchdog verdict stays separate.
+            events.unlink()
+            self.now += sentinel.TEST_PASS_COOLDOWN + 120
+            self.tick()
+            recorded = [json.loads(line) for line in events.read_text().splitlines()]
+            self.assertEqual(recorded[0], ["hold", "10"])
+            self.assertEqual(recorded[-1], ["release"])
+            self.assertEqual(len(recorded), 2 + len(sentinel.LANES) + len(sentinel.TEST_LANES))
+            self.assertTrue(all(event[1:] == [{"generation": "one-slot"}, "1", "0"]
+                                for event in recorded[1:-1]))
+            self.assertTrue(sentinel.read_verdict(self.state, tip)["passed"])
+
+            events.unlink()
+            checkout = self.repo / ".worktrees/main-build-sentinel"
+            environment = sentinel.background_environment(yielding=False)
+            with sentinel.CanonicalPass() as held:
+                lane = held.lane_environment(checkout, environment)
+                self.assertNotIn("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", lane)
+            self.assertEqual([json.loads(line) for line in events.read_text().splitlines()],
+                             [["hold", "120"], ["release"]])
+
+    def test_a_failed_canonical_hold_uses_the_local_watcher_and_cannot_qualify(self):
+        events = self.root / "holds"
+        qualification = self.state / sentinel.CANONICAL_QUALIFICATION
+        qualification.mkdir(parents=True)
+        sentinel.save(qualification / "qualified.json", {"passed": True, "host": sentinel.socket.gethostname()})
+        with patch.dict(os.environ, {
+            sentinel.SENTINEL_CANONICAL: "1", "SENTINEL_HOLD_EVENTS": str(events),
+            "SENTINEL_HOLD_UNAVAILABLE": "1",
+        }):
+            self.tick()
+            recorded = [json.loads(line) for line in events.read_text().splitlines()]
+            self.assertEqual(recorded[0], ["unavailable"])
+            self.assertTrue(all(event[1:] == [None, None, None] for event in recorded[1:]))
+            with self.assertRaisesRegex(RuntimeError, "could not hold a build slot"):
+                sentinel.qualify_canonical(self.repo, self.state, self.first)
+        self.assertFalse((qualification / self.first / "result.json").exists())
+
+    def test_a_gate_that_ignores_canonical_paths_cannot_qualify(self):
+        with patch.dict(os.environ, SENTINEL_HOLD_EVENTS=str(self.root / "holds"), SENTINEL_STALE_GATE="1"):
+            result = sentinel.qualify_canonical(self.repo, self.state, self.first)
+        self.assertTrue(result["tests"]["passed"])
+        self.assertFalse(result["passed"])
+        self.assertFalse(sentinel.canonical_qualified(self.state))
 
     def test_macos_checks_report_a_compile_failure_and_bisect_from_a_verified_baseline(self):
         self.tick()

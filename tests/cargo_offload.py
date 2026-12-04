@@ -220,6 +220,24 @@ class BuildIdentity(unittest.TestCase):
         self.assertNotEqual(group("test"), group("test", "--target", "aarch64-unknown-linux-gnu"))
         self.assertNotEqual(group("test"), group("test", environment={"RUSTFLAGS": "-Dwarnings"}))
 
+    def test_only_the_sentinel_can_use_canonical_paths_inside_a_hold(self):
+        environment = {"CAGENTS_BUILD_CANONICAL": "1"}
+        client = offload.Offload("host", offload.parse(["clippy", "--all-targets"]), environment)
+        client.held_operation = "one"
+        self.assertFalse(client.canonical_paths())
+        environment["CAGENTS_BUILD_CANONICAL_MAIN"] = "1"
+        self.assertTrue(client.canonical_paths())
+
+    def test_a_sentinel_lane_cannot_lease_its_own_slot_when_the_hold_is_lost(self):
+        client = offload.Offload("host", offload.parse(["test"]), {"CAGENTS_BUILD_CANONICAL_MAIN": "1"})
+        with patch.object(client, "local", return_value=("/repo", "/repo", "/repo", {}, "pool")), \
+             patch.object(client, "share_connection", side_effect=AssertionError("unexpected extra lease")):
+            with patch.object(client, "held", return_value=None):
+                self.assertEqual(client.run_build(), offload.EXPIRED)
+            with patch.object(client, "held", return_value=("hold",)), \
+                 patch.object(client, "build_held", return_value=255):
+                self.assertEqual(client.run_build(), offload.EXPIRED)
+
 
 class Rewrite(unittest.TestCase):
     def test_the_build_hosts_paths_become_this_hosts(self):
@@ -1001,7 +1019,8 @@ class StandInHost(unittest.TestCase):
         (python_tools / "python3").symlink_to(Path(sys.executable).resolve())
         for name in ("build-host", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard",
                      "cargo-incremental-retry.py", "cargo-offload", "offload_client.py", "native_slots.py",
-                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py", "cargo_canonical.py"):
+                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py",
+                     "cargo_canonical.py", "btrfs_build_space.py"):
             shutil.copy2(ROOT / "scripts" / name, tools / name)
         (tools / "ssh").write_text(STAND_IN_SSH)
         (tools / "ssh").chmod(0o755)
@@ -2878,12 +2897,12 @@ class RemoteRun(unittest.TestCase):
             yield scope.name
 
     def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget="", compiles="",
-              tree=None, kind="", alongside=None, prelude=""):
+              tree=None, kind="", alongside=None, prelude="", canonical=False, source=None):
         encoded = "" if tree is None else base64.b64encode(zlib.compress(json.dumps(tree).encode())).decode()
         lease = self.agent(
             self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget), kind,
-            compiles, encoded,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, prelude=prelude,
+            compiles, encoded, "canonical" if canonical else "",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, prelude=prelude, source=source,
             env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)}
             | ({} if alongside is None else {"CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES": str(alongside)}))
         return lease, offload.Lines(lease.stdout)
@@ -2976,18 +2995,41 @@ class RemoteRun(unittest.TestCase):
             """))
             cargo.chmod(0o755)
             command = self.agent(self.scope, "run-client", slot["path"], ".", cargo, "check",
-                                 source=source, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                                 source=source, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
             output = offload.Lines(command.stdout)
             self.assertEqual(output.next(HANG_GUARD), "cargo-offload-ready")
             command.stdin.write(json.dumps({
                 "environment": {}, "tools": TOOLS, "generation": slot["generation"],
-                "metadata": [[], []], "canonical": True, "report_directories": True,
+                "metadata": [[], []], "canonical": True, "canonical_required": True, "report_directories": True,
             }) + "\n")
             command.stdin.flush()
             report = json.loads(output.next(HANG_GUARD).removeprefix("cargo-offload-directories "))
             self.assertEqual(report["canonical_paths"], [["/namespace/target", report["target"]]])
             self.assertEqual(output.next(HANG_GUARD), "compiled")
             self.assertEqual(command.wait(timeout=HANG_GUARD), 0)
+            self.assertIn("using required canonical build paths", command.stderr.read())
+            command.stdin.close()
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def test_required_canonical_paths_defer_if_the_namespace_is_unavailable(self):
+        mount = "canonical.Namespace.prepare = lambda *args, **options: None"
+        source = offload.REMOTE_AGENT.replace("\nBOOTSTRAP_CODE =", "\n" + mount + "\nBOOTSTRAP_CODE =", 1)
+        with self.slots() as base:
+            lease, lines = self.lease(base, slots=1, kind="check:1")
+            slot = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+            command = self.agent(self.scope, "run-client", slot["path"], ".", "unused-cargo", "check",
+                                 source=source, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+            self.assertEqual(command.stdout.readline().strip(), "cargo-offload-ready")
+            command.stdin.write(json.dumps({
+                "environment": {}, "generation": slot["generation"],
+                "metadata": [[], []], "canonical": True, "canonical_required": True,
+            }) + "\n")
+            command.stdin.flush()
+            self.assertEqual(command.wait(timeout=HANG_GUARD), offload.EXPIRED)
+            self.assertIn("canonical build paths are required", command.stderr.read())
             command.stdin.close()
             lease.stdin.close()
             self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
@@ -3280,6 +3322,30 @@ class RemoteRun(unittest.TestCase):
             self.assertEqual(leased["index"], 1)
             self.assertEqual(leased["path"], os.path.realpath(Path(base, "slot-1")))
             self.assertRegex(leased["generation"], r"^[0-9a-f]{32}$")
+
+    def test_a_new_canonical_slot_budgets_a_second_target(self):
+        with self.slots() as base:
+            free = os.statvfs(base)
+            slot_disk = int(free.f_bavail * free.f_frsize * 0.6)
+            lock = self.hold(base, 0)
+            lease, lines = self.lease(base, slots=2, slot_disk=slot_disk, canonical=True)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            self.assertFalse(Path(base, "slot-1").exists())
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            self.assertTrue(Path(base, "slot-0/made-canonical").is_file())
+
+    def test_ordinary_lease_refuses_when_metadata_stays_critical(self):
+        with self.slots() as base:
+            header = '\nif command == "lease":'
+            source = offload.REMOTE_AGENT.replace(header,
+                '\nbtrfs.Space.levels = lambda self: ("critical", "0.16 GiB Btrfs metadata available")\n'
+                + header, 1)
+            lease, lines = self.lease(base, floor=0, source=source)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            self.assertEqual(lines.next(HANG_GUARD), "refuse-metadata 0.16 GiB Btrfs metadata available")
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
 
     def test_no_further_slot_is_made_without_disk_for_one_or_beyond_the_most(self):
         for slots, slot_disk in ((2, 2**62), (1, 0)):

@@ -903,6 +903,7 @@ _companion = Path(__file__).resolve().with_name
 _layout_source = _companion("cargo_build_layout.py").read_text(encoding="utf-8")
 _timing_source = _companion("cargo_lease_timing.py").read_text(encoding="utf-8")
 _canonical_source = _companion("cargo_canonical.py").read_text(encoding="utf-8")
+_btrfs_source = _companion("btrfs_build_space.py").read_text(encoding="utf-8")
 # Starts the agent and arguments `remote_command` encodes; the agent starts
 # itself this way too, so its source is AGENT_SOURCE.
 BOOTSTRAP_CODE = ("import base64, json, sys, zlib; AGENT_SOURCE, sys.argv[1:] = "
@@ -917,10 +918,14 @@ exec(compile({_layout_source!r}, "cargo_build_layout.py", "exec"), layout.__dict
 timing = types.ModuleType("cargo_lease_timing")
 sys.modules[timing.__name__] = timing
 exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
+btrfs = types.ModuleType("btrfs_build_space")
+sys.modules[btrfs.__name__] = btrfs
+exec(compile({_btrfs_source!r}, "btrfs_build_space.py", "exec"), btrfs.__dict__)
 canonical = types.ModuleType("cargo_canonical")
 exec(compile({_canonical_source!r}, "cargo_canonical.py", "exec"), canonical.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
 TIMED_COMMANDS = {TIMED_COMMANDS!r}
+EXPIRED = {EXPIRED}
 ''' + r'''
 import base64, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
@@ -1581,8 +1586,9 @@ def trim_free(base, budget, floor, mine=None):
     shared, still finds that it ended. Trims of one slot take turns on its
     `running` lock."""
     trimmed = []
+    metadata_level, _ = btrfs.Space(base).levels()
     try:
-        if Path(base, canonical.SNAPSHOT).is_dir() and free_space(base) < floor:
+        if Path(base, canonical.SNAPSHOT).is_dir() and (metadata_level != "ok" or free_space(base) < floor):
             canonical.retire_snapshot(Path(base))
     except OSError:
         pass
@@ -1607,7 +1613,8 @@ def trim_free(base, budget, floor, mine=None):
                 except BlockingIOError:
                     continue
                 try:
-                    moved = trim(slot, budget, free_space(slot) < pressure_floor(slot, floor))
+                    pressed = metadata_level != "ok" or free_space(slot) < pressure_floor(slot, floor)
+                    moved = trim(slot, budget, pressed)
                 except OSError:
                     # What it moved out before failing is still to remove.
                     moved = 0
@@ -2107,6 +2114,8 @@ if command == "lease":
     except (IndexError, ValueError, zlib.error):
         tree = None
     os.makedirs(base, exist_ok=True)
+    metadata_space = btrfs.Space(base)
+    canonical_request = sys.argv[12:13] == ["canonical"]
     leases = []
     waiting_for = None
     proof_gate = threading.Lock()
@@ -2240,14 +2249,17 @@ if command == "lease":
         # The first slot is always made; the disk floor below governs it. A
         # further one needs room for its build output beyond what the slots
         # made lately have yet to take as they fill.
-        def growing(index):
+        def growing(index, marker):
             try:
-                made = os.stat(os.path.join(base, f"slot-{index}", "made")).st_mtime
+                made = os.stat(os.path.join(base, f"slot-{index}", marker)).st_mtime
             except OSError:
                 return False
             return time.time() - made < SLOT_FILLS
-        pending = SLOT_DISK * sum(1 for index in existing if growing(index))
-        if not existing or len(existing) < slots and free() - floor - pending >= SLOT_DISK:
+        pending = SLOT_DISK * sum(growing(index, marker) for index in existing
+                                 for marker in ("made", "made-canonical"))
+        required = SLOT_DISK * (2 if canonical_request else 1)
+        if not existing or (len(existing) < slots and free() - floor - pending >= required
+                            and metadata_space.levels()[0] == "ok"):
             indices.append(max(existing, default=-1) + 1)
         owners = {index: owner(index) for index in indices}
         built_indices = {index for index in existing if built(index)}
@@ -2392,6 +2404,12 @@ if command == "lease":
     with open(os.path.join(slot, "claim.new"), "w") as file:
         json.dump({"build": build, "key": key, "own": own, "kind": kind}, file)
     os.replace(os.path.join(slot, "claim.new"), os.path.join(slot, "claim"))
+    if canonical_request:
+        try:
+            with open(os.path.join(slot, "made-canonical"), "x"):
+                pass
+        except OSError:
+            pass
     queue.close()
     # A previous build's command or transfer may outlive its lease's
     # connection; nothing in the slot changes until it has ended.
@@ -2406,7 +2424,8 @@ if command == "lease":
     # Before this build adds to it, the slot keeps only the build output its
     # builds used last within its budget; below twice the floor, so does
     # every slot no lease holds. The removal itself goes on after.
-    pressed = free() < pressure_floor(base, floor)
+    metadata_level, _ = metadata_space.levels()
+    pressed = free() < pressure_floor(base, floor) or metadata_level != "ok"
     trimmed = [slot]
     # The trim goes on while the caller sends the sources, which it leaves
     # alone: it holds TRIMMING, and a command starts Cargo only once it has
@@ -2422,7 +2441,7 @@ if command == "lease":
             pass
         finally:
             fcntl.flock(trimming, fcntl.LOCK_UN)
-    if free() - floor >= TRIM_ALONGSIDE:
+    if free() - floor >= TRIM_ALONGSIDE and metadata_level != "critical":
         if pressed:
             # In a session of its own, which passes over this slot: this
             # lease may end, with a short build, well before every other
@@ -2454,20 +2473,24 @@ if command == "lease":
         if not announced:
             slow.cancel()
             slow.join()
-    if free() < floor:
+    if free() < floor or metadata_space.levels()[0] == "critical":
         # What it moved out may be enough.
         say("wait")
         announced = True
         remove_evicted(trimmed, wait=True)
     else:
         remove_evicted(trimmed)
-    if free() < floor:
+    if free() < floor or metadata_space.levels()[0] == "critical":
         # This slot's build output is the one this build may discard.
         say("wait")
         shutil.rmtree(os.path.join(slot, "src", "target"), ignore_errors=True)
+        metadata_level, metadata_details = metadata_space.levels()
+        if metadata_level == "critical":
+            say("refuse-metadata", metadata_details)
+            release()
         if free() < floor:
             say("refuse", free() // 2**30, sys.argv[5])
-            sys.exit(0)
+            release()
     # Gates from before copies were compared by content keep each file's
     # time from the calling host, under which the slot can hold a build of
     # other sources than its copy has. They lease the slot without this
@@ -2738,12 +2761,9 @@ elif command in ("run", "run-client"):
             child = subprocess.Popen(arguments, start_new_session=True, **options)
             return child
 
-    def copy_seed(arguments, *, before_admission=True):
+    def copy_seed(arguments, *, timeout):
         global child
-        seconds = 60
-        if before_admission and deadline is not None:
-            seconds = min(seconds, deadline - time.monotonic())
-        if seconds <= 0:
+        if timeout <= 0:
             raise subprocess.TimeoutExpired(arguments, 0)
         process = start(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL)
@@ -2752,8 +2772,8 @@ elif command in ("run", "run-client"):
             try:
                 exited = select.poll()
                 exited.register(pidfd, select.POLLIN)
-                if not exited.poll(int(seconds * 1000)):
-                    raise subprocess.TimeoutExpired(arguments, seconds)
+                if not exited.poll(int(timeout * 1000)):
+                    raise subprocess.TimeoutExpired(arguments, timeout)
             finally:
                 os.close(pidfd)
             with launch_gate:
@@ -2768,8 +2788,8 @@ elif command in ("run", "run-client"):
                     process.wait()
                     child = None
 
-    def copy_snapshot(arguments):
-        copy_seed(["nice", "-n", "10", *arguments], before_admission=False)
+    def copy_snapshot(arguments, *, timeout):
+        copy_seed(["nice", "-n", "10", *arguments], timeout=timeout)
         # The receiving slot's epoch cannot attest to a donor's sessions.
         for directory in layout.incremental_directories(arguments[-1]):
             evict(base, directory)
@@ -2846,6 +2866,9 @@ elif command in ("run", "run-client"):
     if request.get("canonical") is True and request.get("metadata") is not None:
         namespace = canonical.Namespace.prepare(base, temporary, tests=request.get("runs_tests", False))
         if namespace is None:
+            if request.get("canonical_required") is True:
+                print("cargo-offload: canonical build paths are required for this pass", file=sys.stderr, flush=True)
+                os._exit(EXPIRED)
             print("cargo-offload: canonical build paths unavailable; using the legacy target",
                   file=sys.stderr, flush=True)
     directories = {}
@@ -2914,7 +2937,8 @@ elif command in ("run", "run-client"):
             if baseline_sources and request.get("canonical_main") is not True:
                 donor = canonical.seed(Path(base), baseline_sources, request.get("compiles"),
                                        group=request.get("canonical_group"),
-                                       replace=request.get("canonical_moved") is True, copy=copy_seed)
+                                       replace=request.get("canonical_moved") is True, copy=copy_seed,
+                                       deadline=deadline)
                 if donor is not None:
                     timing.record(phase_log, "canonical_seed", True)
                     record_synced(base, read_record(os.path.join(base, SYNCED_FILES)))
@@ -2969,6 +2993,8 @@ elif command in ("run", "run-client"):
         environment = namespace.environment(environment)
         arguments = namespace.command(arguments, os.getcwd())
         timing.record(phase_log, "canonical", True)
+        if request.get("canonical_required") is True:
+            print("cargo-offload: using required canonical build paths", file=sys.stderr, flush=True)
     timing.record(phase_log, "prepare_ms", (time.monotonic_ns() - prepare_started) // 1_000_000)
     started = time.time()
     build = start(arguments, env=environment, stdin=subprocess.DEVNULL)
@@ -3357,7 +3383,8 @@ class Offload:
             return 2
         except LeaseLost:
             say(f"lost the build slot lease on {self.host}")
-            return EXPIRED if self.lease.returncode == EXPIRED else 255
+            lost_sentinel_hold = self.environment.get("CAGENTS_BUILD_CANONICAL_MAIN") == "1"
+            return EXPIRED if lost_sentinel_hold or (self.lease and self.lease.returncode == EXPIRED) else 255
         finally:
             for number, handler in previous.items():
                 signal.signal(number, handler)
@@ -3382,6 +3409,10 @@ class Offload:
             top, workspace, cwd, metadata, base = self.local(self.locate, admitting=True)
         except Refusal as refusal:
             return self.refuse(str(refusal))
+        canonical_required = self.environment.get("CAGENTS_BUILD_CANONICAL_REQUIRED") == "1"
+        if canonical_required and (workspace != top or not self.canonical_paths()):
+            say("canonical build paths are required but this command cannot use them")
+            return EXPIRED
         trace("located the checkout")
         if self.plan.fixes and not self.plan.flag("--allow-no-vcs"):
             dirty, staged = self.local(
@@ -3400,10 +3431,14 @@ class Offload:
 
         if self.cancelled:
             return 128 + self.cancelled
+        sentinel_hold = self.environment.get("CAGENTS_BUILD_CANONICAL_MAIN") == "1"
         if (held := self.held(base, top)) is not None:
             status = self.build_held(held, base, top, workspace, cwd, metadata)
             if status is not None:
-                return status
+                return EXPIRED if sentinel_hold and status == 255 else status
+        if sentinel_hold:
+            say("the sentinel no longer holds its build slot")
+            return EXPIRED
         self.share_connection()
         try:
             status, slot = self.lease_slot(base, top)
@@ -3612,7 +3647,8 @@ class Offload:
 
     def canonical_paths(self):
         return (self.environment.get("CAGENTS_BUILD_CANONICAL") == "1"
-                and getattr(self, "held_operation", None) is None
+                and (getattr(self, "held_operation", None) is None
+                     or self.environment.get("CAGENTS_BUILD_CANONICAL_MAIN") == "1")
                 and self.plan.subcommand in ("build", "check", "clippy", "test")
                 and not self.plan.no_run and not self.plan.fixes
                 and not path_settings(self.environment)
@@ -3645,7 +3681,8 @@ class Offload:
             self.remote("lease", base, self.slots, f"{os.uname().nodename}:{top}", self.floor,
                         profile_config(user_cargo_config(self.environment)),
                         self.build_identity(directory), self.incremental, self.lease_kind(),
-                        self.compile_identity(directory), self.source_tree(top)),
+                        self.compile_identity(directory), self.source_tree(top),
+                        "canonical" if self.environment.get("CAGENTS_BUILD_CANONICAL") == "1" else ""),
             timeout=self.command_timeout, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
@@ -3707,6 +3744,9 @@ class Offload:
         if words[:1] == ["refuse"]:
             self.stop(lease)
             return "waiting", f"{self.host} has {words[1]} GiB free, below its {words[2]} GiB floor"
+        if words[:1] == ["refuse-metadata"]:
+            self.stop(lease)
+            return "waiting", f"{self.host}: {line.removeprefix('refuse-metadata ')}"
         try:
             status = lease.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -3895,6 +3935,7 @@ class Offload:
         if self.canonical_paths() and workspace == top:
             request["canonical"] = True
             request["canonical_main"] = self.environment.get("CAGENTS_BUILD_CANONICAL_MAIN") == "1"
+            request["canonical_required"] = self.environment.get("CAGENTS_BUILD_CANONICAL_REQUIRED") == "1"
             request["canonical_floor"] = self.floor
             request["canonical_group"] = self.canonical_group()
             distance = getattr(self, "slot_distance", None)

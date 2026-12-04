@@ -12,6 +12,7 @@ import stat
 import struct
 import time
 
+from btrfs_build_space import Space
 from cargo_canonical import TARGET, idle_slot
 
 
@@ -44,8 +45,10 @@ def products(slot, deadline):
                 yield (path.name, info.st_size), path, (info.st_dev, info.st_ino)
 
 
-def dedupe(source, destination, size, offset=0, length=None, *, inodes=None):
+def dedupe(source, destination, size, *, inodes=None):
     """Have the filesystem compare bytes and share extents without rewriting data."""
+    if not 0 < size <= MAX_RANGE:
+        return 0
     with contextlib.ExitStack() as stack:
         flags = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
         descriptors = []
@@ -63,12 +66,13 @@ def dedupe(source, destination, size, offset=0, length=None, *, inodes=None):
         (src, before), (dst, after) = descriptors
         if before.st_dev != after.st_dev or before.st_ino == after.st_ino:
             return 0
-        request = bytearray(HEADER.pack(offset, size if length is None else length, 1, 0, 0)
-                            + DESTINATION.pack(dst, offset, 0, 0, 0))
+        request = bytearray(HEADER.pack(0, size, 1, 0, 0) + DESTINATION.pack(dst, 0, 0, 0, 0))
         fcntl.ioctl(src, FIDEDUPERANGE, request, True)
         _, _, shared, status, _ = DESTINATION.unpack_from(request, HEADER.size)
         if status < 0:
             raise OSError(-status, os.strerror(-status))
+        if status == 0 and shared != size:
+            raise OSError("filesystem returned a partial deduplication")
         return shared if status == 0 else 0
 
 
@@ -93,41 +97,49 @@ def run(root, budget, deadline, apply, start_group=0):
     before = free()
     report = {"candidate_groups": sum(len(group) > 1 for group in inventory.values()),
               "compared_bytes": 0, "shared_bytes": 0, "busy_slots": busy_slots,
-              "busy_pairs": 0, "filesystem_errors": 0}
+              "busy_pairs": 0, "filesystem_errors": 0, "oversize_groups": 0}
     groups = [(key, paths) for key, paths in sorted(inventory.items()) if len(paths) > 1]
     if apply:
-        for group_index, ((_, size), group) in enumerate(groups[start_group:], start_group):
-            if time.monotonic() >= deadline or report["compared_bytes"] >= budget:
-                report["next_group"] = group_index
-                break
-            for index, (source_slot, source, source_inode) in enumerate(group):
-                with idle_slot(source_slot) as acquired:
-                    if not acquired:
-                        report["busy_pairs"] += len(group) - index - 1
-                        continue
-                    for dest_slot, destination, dest_inode in group[index + 1:]:
-                        if time.monotonic() >= deadline or report["compared_bytes"] >= budget:
-                            break
-                        if source_slot == dest_slot:
-                            continue
-                        with idle_slot(dest_slot) as available:
-                            if not available:
-                                report["busy_pairs"] += 1
-                                continue
-                            for offset in range(0, size, MAX_RANGE):
-                                length = min(MAX_RANGE, size - offset)
-                                if time.monotonic() >= deadline or report["compared_bytes"] + length > budget:
-                                    break
-                                report["compared_bytes"] += length
-                                try:
-                                    report["shared_bytes"] += dedupe(source, destination, size, offset, length,
-                                                                     inodes=(source_inode, dest_inode))
-                                except OSError:
-                                    report["filesystem_errors"] += 1
-                                    break
-                    break
+        space = Space(root)
+        with space.extent_writer() as writable:
+            if writable:
+                share_groups(groups, start_group, deadline, budget, space, report)
+            else:
+                report["metadata_guarded"] = True
     report.update(free_bytes_before=before, free_bytes_after=free())
     return report
+
+
+def share_groups(groups, start, deadline, budget, space, report):
+    for group_index, ((_, size), group) in enumerate(groups[start:], start):
+        if size > min(MAX_RANGE, budget):
+            report["oversize_groups"] += 1
+            continue
+        for index, (source_slot, source, source_inode) in enumerate(group):
+            with idle_slot(source_slot) as acquired:
+                if not acquired:
+                    report["busy_pairs"] += len(group) - index - 1
+                    continue
+                for dest_slot, destination, dest_inode in group[index + 1:]:
+                    if source_slot == dest_slot:
+                        continue
+                    if time.monotonic() >= deadline or report["compared_bytes"] + size > budget:
+                        report["next_group"] = group_index
+                        return
+                    with idle_slot(dest_slot) as available:
+                        if not available:
+                            report["busy_pairs"] += 1
+                            continue
+                        if not space.can_share_extents():
+                            report.update(metadata_guarded=True, next_group=group_index)
+                            return
+                        report["compared_bytes"] += size
+                        try:
+                            report["shared_bytes"] += dedupe(source, destination, size,
+                                                             inodes=(source_inode, dest_inode))
+                        except OSError:
+                            report["filesystem_errors"] += 1
+                break
 
 
 def main():

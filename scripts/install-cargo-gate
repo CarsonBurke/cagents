@@ -47,6 +47,7 @@ cargo_artifacts.py:cargo_artifacts.py
 cargo_build_layout.py:cargo_build_layout.py
 cargo_lease_timing.py:cargo_lease_timing.py
 cargo_canonical.py:cargo_canonical.py
+btrfs_build_space.py:btrfs_build_space.py
 cargo-gate-sync.py:cargo-gate-sync.py
 cargo-gate-rustc-guard:cargo-gate-rustc-guard
 cargo-incremental-retry.py:cargo-incremental-retry.py

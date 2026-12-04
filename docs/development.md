@@ -1428,12 +1428,20 @@ Set `CAGENTS_BUILD_CANONICAL=1` for the Linux offload pilot. Standard
 in a private mount namespace. The source, target and scratch paths are fixed
 across slots. Canonical outputs have a separate physical target, and the
 gate maps artifact paths back before copying them to the caller. Commands
-with explicit path overrides, held operations and tests that copy their
-harnesses back still use the ordinary path. A host without working
-bubblewrap also uses the ordinary path.
+with explicit path overrides, ordinary held operations and tests that copy
+their harnesses back use the ordinary path. A host without working
+bubblewrap also uses that path.
 
-Set the same flag for the main sentinel to build its lanes in the common
-offload pool. Each successful canonical lane can publish its source
+The main sentinel uses its own build directory by default. A separate
+sentinel pilot holds one offload slot across the check and test lanes and
+releases it before bisection or native-evidence builds. On fw16, run
+`scripts/main-build-sentinel --repository REPO --state STATE --qualify-canonical SHA`
+to time a full pass at a revision with the new gate. It records total
+and lease time and confirms canonical paths in each applicable lane.
+Service opt-in via `CAGENTS_MAIN_SENTINEL_CANONICAL=1` requires a successful
+qualification on that host.
+
+Each successful canonical sentinel lane can publish its source
 membership, content digests and timestamps beside its target. The sentinel
 can also publish one reflink snapshot for the pool, usable while its source
 slot is leased. Snapshot attempts are at least 15 minutes apart, use the
@@ -1446,16 +1454,25 @@ the same membership and Cargo configuration. Snapshots contain compiled
 units without the donor’s incremental sessions.
 Changed sources get newer timestamps. A cold slot without legacy artifacts
 can also preserve the donor’s timestamps for equal inputs. A manifest,
-build-script, lockfile or toolchain change, unavailable compatible donor, or
-unsupported reflink leaves Cargo to build in the usual way. Cargo validates
-the resulting target before using its files.
+build-script, lockfile or toolchain change, unavailable compatible donor,
+or unsupported reflink leaves Cargo to build in the usual way. Receivers
+share one 60-second donor budget, shortened by any admission deadline.
+Cargo validates the resulting target before using its files.
 
 `scripts/dedupe-build-slots ~/.cache/cagents-offload/cagents` inventories
-Cargo products on idle slots. `--apply` lets Btrfs compare the file ranges
-and share identical extents under both slot locks. The byte and time
-budgets bound each run. The returned free-space change includes other
-activity on the filesystem, so the logical bytes shared are reported
-separately. Additional slots still need the normal free-space allowance.
+Cargo products on idle slots. `--apply` compares whole files of up to
+16 MiB using Btrfs and shares identical extents under both slot locks.
+The byte and time budgets bound each run. It reports logical shared bytes
+separately from net free space, which includes other filesystem activity.
+New canonical slots budget for both the canonical and ordinary targets.
+
+On Btrfs, metadata headroom accounts for current reservations, pinned
+space and space unavailable for allocation. At less than 10% or 2 GiB
+available, whichever is larger, the ordinary guard requests an early trim.
+It refuses below 5% or 1 GiB after reclaim. Publishing, seeding and dedupe
+also require known unallocated device space sufficient for a metadata
+chunk, including its replicas, and at least 2 GiB. Space already assigned
+to data blocks does not count toward that threshold.
 
 `build-throughput` separates canonical build phases and shadow samples
 from the ordinary cohorts. Compare their command kinds, counts, distances,

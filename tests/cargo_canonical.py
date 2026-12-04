@@ -3,6 +3,7 @@
 
 import importlib.machinery
 import importlib.util
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import shutil
@@ -11,11 +12,12 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import cargo_canonical as canonical
+import btrfs_build_space as btrfs
 
 loader = importlib.machinery.SourceFileLoader("dedupe_build_slots", str(ROOT / "scripts/dedupe-build-slots"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -29,6 +31,11 @@ class CanonicalPaths(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.alias = Path("/run/user/1000/cb1")
+        self.space = Mock()
+        self.space.extent_writer.side_effect = lambda: nullcontext(self.space.can_share_extents())
+        self.space.can_share_extents.return_value = True
+        self.enterContext(patch.object(canonical, "Space", return_value=self.space))
+        self.enterContext(patch.object(dedupe_slots, "Space", return_value=self.space))
 
     def slot(self, index, source):
         slot = self.root / f"slot-{index}"
@@ -97,7 +104,7 @@ class CanonicalPaths(unittest.TestCase):
         current = canonical.manifest(receiver / "src", {b"lib.rs": "same"})
         receipt = canonical.publish(donor, prior, "full-lane", {}, group="metadata")
 
-        def clone(args):
+        def clone(args, *, timeout):
             self.assertIn("--reflink=always", args)
             shutil.copytree(args[-2], args[-1])
 
@@ -123,10 +130,10 @@ class CanonicalPaths(unittest.TestCase):
         receipt = canonical.publish(donor, source, "lane", {})
         snapshot = self.root / canonical.SNAPSHOT
 
-        def clone(args):
+        def clone(args, *, timeout):
             shutil.copytree(args[-2], args[-1])
 
-        def fail(args):
+        def fail(args, *, timeout):
             Path(args[-1]).mkdir()
             raise subprocess.TimeoutExpired(args, 60)
 
@@ -165,6 +172,60 @@ class CanonicalPaths(unittest.TestCase):
         with_both = canonical.manifest(source, {b"linked.rs": "l:lib.rs", b"lib.rs": "same"})
         self.assertEqual(with_both["linked.rs"][0], "l:lib.rs")
 
+    def test_repository_cargo_config_is_part_of_the_donor_receipt(self):
+        donor, receiver = self.slot(0, "same"), self.slot(1, "same")
+        paths = {}
+        for slot in (donor, receiver):
+            paths[slot] = path = slot / "src/.cargo/config.toml"
+            path.parent.mkdir()
+            path.write_text("[build]\njobs = 2\n")
+        sources = {b"lib.rs": "same"}
+        canonical.publish(donor, canonical.manifest(donor / "src", sources), "lane", {})
+        paths[receiver].write_text("[build]\njobs = 3\n")
+        clone = Mock()
+        self.assertIsNone(canonical.seed(receiver, canonical.manifest(receiver / "src", sources),
+                                         "lane", copy=clone))
+        clone.assert_not_called()
+
+    def test_seed_shares_one_copy_budget_across_all_donors(self):
+        receiver = self.slot(0, "same")
+        sources = {b"lib.rs": "same"}
+        for index in (1, 2, 3):
+            donor = self.slot(index, "same")
+            canonical.publish(donor, canonical.manifest(donor / "src", sources), "lane", {})
+        elapsed, budgets = 0, []
+
+        def copy(args, *, timeout):
+            nonlocal elapsed
+            budgets.append(timeout)
+            elapsed += min(37, timeout)
+            raise subprocess.TimeoutExpired(args, timeout)
+
+        with patch.object(canonical.time, "monotonic", side_effect=lambda: elapsed):
+            current = canonical.manifest(receiver / "src", sources)
+            self.assertIsNone(canonical.seed(receiver, current, "lane", copy=copy))
+        self.assertEqual(budgets, [60, 23])
+
+    def test_metadata_guard_blocks_publication_seeding_and_dedupe(self):
+        donor, receiver = self.slot(0, "same"), self.slot(1, "same")
+        for slot in (donor, receiver):
+            deps = slot / "src/target/debug/deps"
+            deps.mkdir(parents=True)
+            (deps / "library.rmeta").write_bytes(b"same")
+        sources = {b"lib.rs": "same"}
+        receipt = canonical.publish(donor, canonical.manifest(donor / "src", sources), "lane", {})
+        self.space.can_share_extents.return_value = False
+        copy = Mock()
+        self.assertFalse(canonical.publish_snapshot(donor, receipt, floor=0, copy=copy))
+        self.assertIsNone(canonical.seed(receiver, canonical.manifest(receiver / "src", sources),
+                                         "lane", copy=copy))
+        copy.assert_not_called()
+        with patch.object(dedupe_slots, "dedupe") as dedupe:
+            report = dedupe_slots.run(self.root, 4, time.monotonic() + 10, True)
+        self.assertTrue(report["metadata_guarded"])
+        self.assertEqual(report["compared_bytes"], 0)
+        dedupe.assert_not_called()
+
     def test_dedupe_checks_regular_files_and_uses_the_filesystems_comparison(self):
         left, right = self.root / "a", self.root / "b"
         left.write_bytes(b"same")
@@ -196,6 +257,52 @@ class CanonicalPaths(unittest.TestCase):
         self.assertEqual(report["compared_bytes"], 4)
         self.assertEqual(report["shared_bytes"], 4)
         compare.assert_called_once()
+
+    def test_dedupe_does_not_share_a_file_in_pieces(self):
+        for index in (0, 1):
+            directory = self.slot(index, "same") / canonical.TARGET / "debug/deps"
+            directory.mkdir(parents=True)
+            (directory / "library.rmeta").write_bytes(b"same")
+        with patch.object(dedupe_slots, "MAX_RANGE", 2), patch.object(dedupe_slots, "dedupe") as share:
+            report = dedupe_slots.run(self.root, 10, time.monotonic() + 10, True)
+        self.assertEqual(report["oversize_groups"], 1)
+        self.assertEqual(report["compared_bytes"], 0)
+        share.assert_not_called()
+
+
+class BtrfsSpace(unittest.TestCase):
+    def test_dup_metadata_reservations_and_device_slack_both_matter(self):
+        directory = tempfile.TemporaryDirectory(prefix="btrfs-counters-", dir="/var/tmp")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        metadata = root / "allocation/metadata"
+        metadata.mkdir(parents=True)
+        counters = {
+            "total_bytes": 35 * btrfs.GIB, "bytes_used": 28 * btrfs.GIB,
+            "bytes_reserved": 0, "bytes_pinned": 0, "bytes_may_use": 2 * btrfs.GIB,
+            "bytes_readonly": 0, "bytes_zone_unusable": 0,
+            "chunk_size": btrfs.GIB, "disk_total": 70 * btrfs.GIB,
+        }
+        for key, value in counters.items():
+            (metadata / key).write_text(str(value))
+        with patch.object(btrfs, "is_btrfs", return_value=True), \
+                patch.object(btrfs, "filesystem_info", return_value=root), \
+                patch.object(btrfs, "unallocated_device_bytes", return_value=2**20) as device:
+            space = btrfs.Space(root)
+            self.assertEqual(space.headroom().available, 5 * btrfs.GIB)
+            self.assertEqual(space.headroom().chunk, 2 * btrfs.GIB)
+            self.assertEqual(space.levels()[0], "ok")
+            self.assertFalse(space.can_share_extents())
+            device.return_value = 4 * btrfs.GIB
+            self.assertTrue(space.can_share_extents())
+            (metadata / "bytes_may_use").write_text(str(4 * btrfs.GIB))
+            self.assertEqual(space.levels()[0], "pressure")
+            self.assertFalse(space.can_share_extents())
+            (metadata / "bytes_pinned").write_text(str(2 * btrfs.GIB))
+            self.assertEqual(space.levels()[0], "critical")
+            (metadata / "bytes_used").unlink()
+            self.assertIn("could not be verified", space.levels()[1])
+            self.assertFalse(space.can_share_extents())
 
 
 if __name__ == "__main__":

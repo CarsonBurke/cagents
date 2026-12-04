@@ -32,7 +32,7 @@ INSTALLER = "scripts/install-cargo-gate"
 # What the gate needs beside it, should a record not say.
 GATE_FILES = ["scripts/cargo-gate", "scripts/build-host", "scripts/cargo-gate-command.py", "scripts/cargo-gate-sync.py",
               "scripts/cargo-host-test-helper.py", "scripts/cargo_artifacts.py", "scripts/cargo_build_layout.py",
-              "scripts/cargo_lease_timing.py", "scripts/cargo_canonical.py",
+              "scripts/cargo_lease_timing.py", "scripts/cargo_canonical.py", "scripts/btrfs_build_space.py",
               "scripts/cargo-gate-rustc-guard", "scripts/cargo-incremental-retry.py",
               "scripts/cargo-offload", "scripts/offload_client.py", "scripts/native_slots.py",
               "scripts/git_ancestry.py", "scripts/seed-build-dir", "scripts/build-disk-guard",

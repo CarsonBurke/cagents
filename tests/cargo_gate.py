@@ -527,7 +527,8 @@ class InstalledGateSync(unittest.TestCase):
     """A gate change merged into main is installed by the next gate run."""
 
     files = ("cargo-gate", "build-host", "cargo-gate-command.py", "cargo-gate-sync.py",
-             "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py", "cargo_canonical.py",
+             "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py",
+             "cargo_canonical.py", "btrfs_build_space.py",
              "cargo-gate-rustc-guard", "cargo-incremental-retry.py", "cargo-offload", "git_ancestry.py", "memory-capped",
              "offload_client.py", "native_slots.py",
              "seed-build-dir", "build-disk-guard", "prune-build-dirs", "install-cargo-gate")
@@ -1996,7 +1997,7 @@ class PreflightCancellation(unittest.TestCase):
     def install_offload(self):
         # The real router, with the helper it reads beside itself.
         for name in ("cargo-offload", "git_ancestry.py", "offload_client.py", "native_slots.py", "cargo_build_layout.py",
-                     "cargo_lease_timing.py", "cargo_canonical.py"):
+                     "cargo_lease_timing.py", "cargo_canonical.py", "btrfs_build_space.py"):
             shutil.copy2(ROOT / "scripts" / name, self.root / name)
 
     def test_read_only_cargo_queries_skip_build_preflight_and_admission(self):

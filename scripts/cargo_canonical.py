@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+from btrfs_build_space import Space
+
 
 LAYOUT = "canonical-v1"
 TARGET = Path("src/target") / (".cagents-" + LAYOUT)
@@ -172,7 +174,8 @@ def manifest(source, digests):
 def configuration(slot):
     checksum = hashlib.sha256()
     cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
-    for path in (slot / ".cargo/config.toml", cargo_home / "config", cargo_home / "config.toml"):
+    for path in (slot / "src/.cargo/config", slot / "src/.cargo/config.toml",
+                 slot / ".cargo/config.toml", cargo_home / "config", cargo_home / "config.toml"):
         try:
             with path.open("rb") as config:
                 checksum.update(hashlib.file_digest(config, "sha256").digest())
@@ -227,13 +230,13 @@ def write_baseline(slot, data):
             Path(entry.name).unlink(missing_ok=True)
 
 
-def clone_target(source, destination, copy):
+def clone_target(source, destination, copy, *, timeout):
     command = ["cp", "-a", "--reflink=always", "--", str(source), str(destination)]
     if copy is not None:
-        copy(command)
+        copy(command, timeout=timeout)
     else:
         subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                       check=True, timeout=60)
+                       check=True, timeout=timeout)
 
 
 def evict(path, directory):
@@ -255,11 +258,19 @@ def replace_target(staged, destination, evicted):
 
 def publish_snapshot(slot, receipt, *, floor, copy):
     """Reflink a completed main target without pinning the writer's slot."""
+    if not receipt:
+        return False
+    btrfs_space = Space(slot.parent)
+    with btrfs_space.extent_writer() as writable:
+        return writable and publish_with_space(slot, receipt, floor, copy, btrfs_space)
+
+
+def publish_with_space(slot, receipt, floor, copy, btrfs_space):
     pool = slot.parent
     snapshot = pool / SNAPSHOT
     attempt = pool / (SNAPSHOT + ".attempt")
     with snapshot_lock(pool, write=True) as locked:
-        if not locked or not receipt or snapshot.is_symlink():
+        if not locked or snapshot.is_symlink():
             return False
         try:
             if time.time_ns() - attempt.stat().st_mtime_ns < SNAPSHOT_INTERVAL_NS:
@@ -274,10 +285,10 @@ def publish_snapshot(slot, receipt, *, floor, copy):
             staged = Path(scratch) / SNAPSHOT
             target = staged / TARGET
             target.parent.mkdir(parents=True)
-            clone_target(slot / TARGET, target, copy)
+            clone_target(slot / TARGET, target, copy, timeout=60)
             write_baseline(staged, receipt)
             space = os.statvfs(pool)
-            if space.f_bavail * space.f_frsize < floor:
+            if space.f_bavail * space.f_frsize < floor or not btrfs_space.can_share_extents():
                 return False
             replace_target(staged, snapshot, pool / "evicted")
         return True
@@ -325,12 +336,24 @@ def restamp(source, mine, original, *, preserve_equal):
     return True
 
 
-def seed(slot, sources, lane, *, group=None, replace=False, copy=None):
+def seed(slot, sources, lane, *, group=None, replace=False, copy=None, deadline=None):
     """Seed from a published target or a compatible, idle main slot."""
     destination = slot / TARGET
     populated = next(destination.iterdir(), None) is not None
     if not sources or not lane or populated and not replace:
         return None
+    finish = time.monotonic() + 60
+    if deadline is not None:
+        finish = min(finish, deadline)
+    space = Space(slot.parent)
+    with space.extent_writer() as writable:
+        if writable:
+            return seed_from_donor(slot, sources, lane, group, populated, copy, finish, space)
+    return None
+
+
+def seed_from_donor(slot, sources, lane, group, populated, copy, finish, space):
+    destination = slot / TARGET
     preserve_equal = not populated and all(path.name in (destination.name, "CACHEDIR.TAG", ".cagents-offload-built")
                                            for path in destination.parent.iterdir())
     try:
@@ -349,6 +372,8 @@ def seed(slot, sources, lane, *, group=None, replace=False, copy=None):
         if stat.S_ISREG(receipt.st_mode):
             donors.append((receipt.st_mtime_ns, donor))
     for _, donor in sorted(donors, reverse=True):
+        if time.monotonic() >= finish or not space.can_share_extents():
+            return None
         lock = snapshot_lock(slot.parent) if donor == snapshot else idle_slot(donor)
         with lock as acquired:
             if not acquired:
@@ -370,7 +395,12 @@ def seed(slot, sources, lane, *, group=None, replace=False, copy=None):
                     continue
                 with tempfile.TemporaryDirectory(prefix="canonical-seed-", dir=slot) as scratch:
                     staged = Path(scratch) / "target"
-                    clone_target(donor / TARGET, staged, copy)
+                    left = finish - time.monotonic()
+                    if left <= 0:
+                        return None
+                    clone_target(donor / TARGET, staged, copy, timeout=left)
+                    if not space.can_share_extents():
+                        return None
                     if not restamp(slot / "src", sources, previous, preserve_equal=preserve_equal):
                         continue
                     # The receiver's incremental epoch will verify its sessions.
