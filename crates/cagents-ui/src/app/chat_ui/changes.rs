@@ -11,6 +11,46 @@ const UNANSWERED: &str = "The agent was too busy to answer. Refresh again in a m
 /// Why the reported edits can't be read again: no running agent answers.
 const UNREADABLE: &str = "The agent isn't connected";
 
+#[derive(Clone, Copy)]
+enum Read {
+    Files,
+    Edits,
+}
+
+impl Read {
+    fn recovery(self, target: Target) -> (&'static str, &'static str, Action) {
+        match self {
+            Self::Files => (
+                "Loading files stopped when the chat view changed.",
+                "Reload files",
+                Action::ChangeFiles(target, None),
+            ),
+            Self::Edits => (
+                "Loading edits stopped when the chat view changed.",
+                "Reload edits",
+                Action::ChangePatches(target, None),
+            ),
+        }
+    }
+}
+
+enum LoadError {
+    Other(String),
+    Interrupted,
+}
+
+impl From<String> for LoadError {
+    fn from(error: String) -> Self {
+        if chat::failure::cache_read::interrupted(&error) {
+            Self::Interrupted
+        } else if chat::failure::actor_transport::timed_out(&error).is_some() {
+            Self::Other(UNANSWERED.into())
+        } else {
+            Self::Other(error)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) open: bool,
@@ -33,7 +73,8 @@ pub(super) struct State {
     /// whole.
     pub(super) patch_view: patch_view::ViewState,
     loaded_patch: Option<(u64, usize)>,
-    error: Option<String>,
+    files_error: Option<LoadError>,
+    edits_error: Option<LoadError>,
 }
 
 impl State {
@@ -57,7 +98,8 @@ impl State {
         self.patch_request = None;
         self.list_request = None;
         self.waiting.clear();
-        self.error = None;
+        self.files_error = None;
+        self.edits_error = None;
     }
 
     pub(super) fn record_scroll(
@@ -93,7 +135,7 @@ impl State {
         self.patch = None;
         self.loaded_patch = None;
         self.patch_index = 0;
-        self.error = None;
+        self.edits_error = None;
     }
 
     pub(super) fn select(&mut self, key: FileChangeKey) {
@@ -109,26 +151,30 @@ impl State {
         self.patch = None;
         self.patch_index = 0;
         self.patch_request = None;
-        self.error = None;
+        self.edits_error = None;
     }
 
-    fn request(&mut self, patches: bool) -> u64 {
+    fn request(&mut self, read: Read) -> u64 {
         let id = NEXT_REVIEW_REQUEST.fetch_add(1, Ordering::Relaxed);
-        let previous = if patches {
-            self.patch_index = 0;
-            self.patch = None;
-            self.page = None;
-            self.models = Arc::new([]);
-            self.loaded_patch = None;
-            self.patch_request.replace(id)
-        } else {
-            self.list_request.replace(id)
+        let previous = match read {
+            Read::Files => {
+                self.files_error = None;
+                self.list_request.replace(id)
+            }
+            Read::Edits => {
+                self.patch_index = 0;
+                self.patch = None;
+                self.page = None;
+                self.models = Arc::new([]);
+                self.loaded_patch = None;
+                self.edits_error = None;
+                self.patch_request.replace(id)
+            }
         };
         if let Some(previous) = previous {
             self.waiting.remove(&previous);
         }
         self.waiting.insert(id);
-        self.error = None;
         id
     }
 
@@ -142,13 +188,13 @@ impl State {
         if !self.waiting.remove(&id) {
             return false;
         }
-        match result {
+        let error = match result {
             Ok(chat::FileChangeReply::Files(summary))
                 if self.list_request == Some(id) && summary.request_id == id =>
             {
                 self.list = Some(summary);
                 self.list_scroll = 0.0;
-                true
+                return true;
             }
             Ok(chat::FileChangeReply::Patches(page))
                 if self.patch_request == Some(id)
@@ -158,26 +204,19 @@ impl State {
                 self.page = Some(Arc::new(page));
                 self.models = models;
                 self.sync();
-                true
+                return true;
             }
-            Ok(_) => {
-                self.error =
-                    Some("The requested edits were not returned. Refresh to try again.".into());
-                false
-            }
-            Err(error) => {
-                self.error = Some(
-                    if chat::failure::actor_transport::timed_out(&error).is_some() {
-                        // Nothing is wrong with the edits; the agent was too
-                        // busy to look them up.
-                        UNANSWERED.into()
-                    } else {
-                        error
-                    },
-                );
-                false
-            }
+            Ok(_) => LoadError::Other(
+                "The requested edits were not returned. Refresh to try again.".into(),
+            ),
+            Err(error) => error.into(),
+        };
+        if self.patch_request == Some(id) {
+            self.edits_error = Some(error);
+        } else {
+            self.files_error = Some(error);
         }
+        false
     }
 
     fn page(&self) -> Option<&chat::FileChangePage> {
@@ -515,8 +554,9 @@ impl Runtime {
                 files.push(design::caption("No file edits have been reported.").into());
             }
             let after = summary.files.last().map(|file| file.key.clone());
-            files.push(
-                widget::row::with_children(vec![
+            let mut actions = Vec::new();
+            if !matches!(self.changes.files_error, Some(LoadError::Interrupted)) {
+                actions.push(
                     crate::ui_controls::icon_button(
                         crate::ui_controls::Icon::Refresh,
                         "Refresh files",
@@ -524,15 +564,20 @@ impl Runtime {
                     .on_press_maybe(readable.then(|| action(Action::ChangeFiles(target, None))))
                     .disabled_reason(UNREADABLE)
                     .into(),
-                    crate::ui_controls::button::quiet("More files")
-                        .on_press_maybe(
-                            (readable && summary.has_more)
-                                .then(|| action(Action::ChangeFiles(target, after))),
-                        )
-                        .into(),
-                ])
-                .spacing(space::XS)
-                .into(),
+                );
+            }
+            actions.push(
+                crate::ui_controls::button::quiet("More files")
+                    .on_press_maybe(
+                        (readable && summary.has_more)
+                            .then(|| action(Action::ChangeFiles(target, after))),
+                    )
+                    .into(),
+            );
+            files.push(
+                widget::row::with_children(actions)
+                    .spacing(space::XS)
+                    .into(),
             );
         }
         let list_epoch = self.changes.list_epoch;
@@ -584,11 +629,42 @@ impl Runtime {
             .into()
         };
         rows.push(body);
-        if let Some(error) = &self.changes.error {
-            rows.push(crate::interaction::tooltip(
-                crate::ui_controls::FadeText::caption(error.as_str()),
-                error.clone(),
-            ));
+        for (read, error, shown) in [
+            (
+                Read::Files,
+                &self.changes.files_error,
+                !narrow || self.changes.selected.is_none(),
+            ),
+            (
+                Read::Edits,
+                &self.changes.edits_error,
+                !narrow || self.changes.selected.is_some(),
+            ),
+        ] {
+            if !shown {
+                continue;
+            }
+            match error {
+                Some(LoadError::Interrupted) => {
+                    let (message, label, reload) = read.recovery(target);
+                    rows.push(
+                        widget::row::with_children(vec![
+                            design::caption(message).width(Length::Fill).into(),
+                            crate::ui_controls::button::quiet(label)
+                                .on_press_maybe(readable.then(|| action(reload)))
+                                .into(),
+                        ])
+                        .align_y(Alignment::Center)
+                        .spacing(space::XS)
+                        .into(),
+                    );
+                }
+                Some(LoadError::Other(message)) => rows.push(crate::interaction::tooltip(
+                    crate::ui_controls::FadeText::caption(message.as_str()),
+                    message.clone(),
+                )),
+                None => {}
+            }
         }
         crate::interaction::focused_escape(
             widget::container(
@@ -608,6 +684,7 @@ impl Runtime {
         let Some(key) = &self.changes.selected else {
             return design::caption("Choose a file to review its reported edits.").into();
         };
+        let interrupted = matches!(self.changes.edits_error, Some(LoadError::Interrupted));
         let path = design::body(&key.path)
             .font(iced::Font::MONOSPACE)
             .width(Length::Fill);
@@ -730,25 +807,29 @@ impl Runtime {
                     rows.push(design::caption("No patch details are available.").into());
                 }
             }
-        } else {
+        } else if !interrupted {
             rows.push(design::caption("Refresh edits to load the file's patch history.").into());
         }
-        rows.push(
-            widget::row::with_children(vec![
-                crate::ui_controls::button::quiet("First edits")
-                    .on_press_maybe(readable.then(|| action(Action::ChangePatches(target, None))))
-                    .into(),
-                crate::ui_controls::button::quiet("More edits")
-                    .on_press_maybe(
-                        page.and_then(|page| page.next.clone())
-                            .filter(|_| readable)
-                            .map(|cursor| action(Action::ChangePatches(target, Some(cursor)))),
-                    )
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .into(),
-        );
+        if !interrupted {
+            rows.push(
+                widget::row::with_children(vec![
+                    crate::ui_controls::button::quiet("First edits")
+                        .on_press_maybe(
+                            readable.then(|| action(Action::ChangePatches(target, None))),
+                        )
+                        .into(),
+                    crate::ui_controls::button::quiet("More edits")
+                        .on_press_maybe(
+                            page.and_then(|page| page.next.clone())
+                                .filter(|_| readable)
+                                .map(|cursor| action(Action::ChangePatches(target, Some(cursor)))),
+                        )
+                        .into(),
+                ])
+                .spacing(space::XS)
+                .into(),
+            );
+        }
         crate::interaction::overflow_fade_y(
             widget::scrollable(
                 widget::column::with_children(rows)
@@ -843,7 +924,7 @@ impl Cagents {
         if !runtime.changes.open || runtime.disconnected {
             return Task::none();
         }
-        let id = runtime.changes.request(false);
+        let id = runtime.changes.request(Read::Files);
         send(
             target,
             handle,
@@ -886,7 +967,7 @@ impl Cagents {
                 .find(|file| file.key == key)
                 .map_or(0, |file| file.revision)
         };
-        let id = runtime.changes.request(true);
+        let id = runtime.changes.request(Read::Edits);
         send(
             target,
             handle,
@@ -946,7 +1027,7 @@ impl State {
     pub(super) fn show_page(&mut self, mut page: chat::FileChangePage) {
         self.open = true;
         self.select(page.key.clone());
-        page.request_id = self.request(true);
+        page.request_id = self.request(Read::Edits);
         assert!(self.receive(page.request_id, Ok(chat::FileChangeReply::Patches(page))));
     }
 }
@@ -989,7 +1070,7 @@ mod tests {
             ..State::default()
         };
         state.select(key("src/lib.rs"));
-        let id = state.request(true);
+        let id = state.request(Read::Edits);
         let diff = "@@ -1,2 +1,2 @@\n-old\n+new\n keep\n";
         let chat::FileChangeReply::Patches(mut reply) = page(id, key("src/lib.rs"), diff, 0) else {
             unreachable!()
@@ -1016,7 +1097,7 @@ mod tests {
             ..State::default()
         };
         state.select(key("src/lib.rs"));
-        let id = state.request(true);
+        let id = state.request(Read::Edits);
         let reply = page(id, key("src/lib.rs"), "@@ -1 +1 @@\n-old\n+new\n", 0);
         assert!(state.receive(id, Ok(reply)));
         state.patch_view.apply(patch_view::Event::ShowMore);
@@ -1046,7 +1127,7 @@ mod tests {
     #[test]
     fn an_unanswered_query_reads_as_a_busy_agent_in_the_panel() {
         let mut state = State::default();
-        let request = state.request(false);
+        let request = state.request(Read::Files);
         state.complete(
             request,
             Err(format!(
@@ -1055,30 +1136,97 @@ mod tests {
             )),
             Arc::from([]),
         );
-        assert_eq!(state.error.as_deref(), Some(UNANSWERED));
-        let request = state.request(true);
+        assert!(
+            matches!(&state.files_error, Some(LoadError::Other(message)) if message == UNANSWERED)
+        );
+        let request = state.request(Read::Edits);
         state.complete(
             request,
             Err("File identity exceeds the limit".into()),
             Arc::from([]),
         );
-        assert_eq!(
-            state.error.as_deref(),
-            Some("File identity exceeds the limit")
+        assert!(
+            matches!(&state.edits_error, Some(LoadError::Other(message)) if message == "File identity exceeds the limit")
         );
+    }
+
+    #[test]
+    fn interrupted_lists_and_edits_offer_their_own_reload_across_layouts() {
+        use super::super::{
+            test_support::{button_bounds, laid_out},
+            tests::live_runtime,
+        };
+        use chat::failure::cache_read;
+        use iced::advanced::Layout;
+
+        let (mut runtime, _handle) = live_runtime(crate::agent::Provider::Claude, Vec::new());
+        let target = runtime.target;
+        runtime.changes.show();
+        runtime.changes.select(key("src/lib.rs"));
+        let files = runtime.changes.request(Read::Files);
+        let edits = runtime.changes.request(Read::Edits);
+        assert!(
+            !runtime
+                .changes
+                .receive(files, Err(cache_read::HIDDEN.into()))
+        );
+        assert!(
+            !runtime
+                .changes
+                .receive(edits, Err(cache_read::ATTACHMENT_CHANGED.into()))
+        );
+        assert!(runtime.changes.waiting.is_empty());
+
+        let renderer = crate::app::tests::headless_renderer();
+        let reloads = |runtime: &Runtime, width| {
+            let mut panel = runtime.changes_view(width);
+            let (tree, node) = laid_out(&mut panel, &renderer, iced::Size::new(width, 600.0));
+            let accessible = panel.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            ["Reload files", "Reload edits"]
+                .map(|label| button_bounds(&accessible, label).is_some())
+        };
+        assert_eq!(reloads(&runtime, 960.0), [true, true]);
+        assert_eq!(reloads(&runtime, 360.0), [false, true]);
+        assert!(
+            matches!(Read::Files.recovery(target).2, Action::ChangeFiles(t, None) if t == target)
+        );
+        assert!(
+            matches!(Read::Edits.recovery(target).2, Action::ChangePatches(t, None) if t == target)
+        );
+        runtime.changes.back();
+        assert_eq!(reloads(&runtime, 360.0), [true, false]);
+
+        let retry = runtime.changes.request(Read::Files);
+        assert!(
+            !runtime
+                .changes
+                .receive(files, Err(cache_read::HIDDEN.into()))
+        );
+        assert!(runtime.changes.receive(
+            retry,
+            Ok(chat::FileChangeReply::Files(chat::FileChangesSummary {
+                request_id: retry,
+                ..Default::default()
+            }))
+        ));
+        assert_eq!(reloads(&runtime, 360.0), [false, false]);
     }
 
     #[test]
     fn stale_reply_errors_do_not_replace_the_selected_file() {
         let mut state = State::default();
-        let old = state.request(true);
-        let current = state.request(true);
+        let old = state.request(Read::Edits);
+        let current = state.request(Read::Edits);
         state.receive(old, Err("stale".into()));
-        assert!(state.error.is_none());
+        assert!(state.edits_error.is_none());
         assert!(state.waiting.contains(&current));
         state.close();
         state.receive(current, Err("closed".into()));
-        assert!(state.error.is_none());
+        assert!(state.edits_error.is_none());
         assert!(state.patch.is_none());
     }
 
@@ -1089,10 +1237,10 @@ mod tests {
             ..State::default()
         };
         state.select(key("first.rs"));
-        let old = state.request(true);
+        let old = state.request(Read::Edits);
         for index in 0..200 {
             state.select(key(&format!("file-{index}.rs")));
-            state.request(true);
+            state.request(Read::Edits);
             assert_eq!(state.waiting.len(), 1);
         }
         let current = state.patch_request.unwrap();
@@ -1129,8 +1277,8 @@ mod tests {
     fn two_windows_keep_their_own_file_list_and_same_file_patch_cursor_replies() {
         let mut first = State::default();
         let mut second = State::default();
-        let a = first.request(false);
-        let b = second.request(false);
+        let a = first.request(Read::Files);
+        let b = second.request(Read::Files);
         // The query transport routes pages to their requesters; neither
         // query can replace a shared actor-wide response slot.
         assert_ne!(a, b);
@@ -1148,8 +1296,8 @@ mod tests {
         first.receive(a, Ok(chat::FileChangeReply::Files(first_list)));
         first.select(key("same.rs"));
         second.select(key("same.rs"));
-        let a = first.request(true);
-        let b = second.request(true);
+        let a = first.request(Read::Edits);
+        let b = second.request(Read::Edits);
         second.receive(b, Ok(page(b, key("same.rs"), "+continued\n", 8192)));
         first.receive(a, Ok(page(a, key("same.rs"), "+first\n", 0)));
         assert_eq!(first.page().unwrap().patches[0].offset, 0);
@@ -1164,10 +1312,10 @@ mod tests {
     fn delayed_retired_review_reply_is_rejected_by_a_replacement_on_the_same_card() {
         let mut retired = State::default();
         retired.select(key("same.rs"));
-        let old = retired.request(true);
+        let old = retired.request(Read::Edits);
         let mut replacement = State::default();
         replacement.select(key("same.rs"));
-        let current = replacement.request(true);
+        let current = replacement.request(Read::Edits);
         assert_ne!(old, current);
         replacement.receive(old, Ok(page(old, key("same.rs"), "+retired\n", 0)));
         assert!(replacement.page.is_none());
@@ -1181,8 +1329,8 @@ mod tests {
     #[test]
     fn only_current_accepted_pages_reset_scroll_and_back_retains_the_file_list() {
         let mut state = State::default();
-        let old = state.request(false);
-        let current = state.request(false);
+        let old = state.request(Read::Files);
+        let current = state.request(Read::Files);
         state.list_scroll = 800.0;
         let old_reply = chat::FileChangesSummary {
             request_id: old,
@@ -1204,7 +1352,7 @@ mod tests {
         );
         state.list_scroll = 80.0;
         state.select(key("file.rs"));
-        let id = state.request(true);
+        let id = state.request(Read::Edits);
         assert!(state.receive(id, Ok(page(id, key("file.rs"), "+new\n", 0))));
         state.back();
         assert!(state.selected.is_none());

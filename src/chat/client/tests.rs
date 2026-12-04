@@ -7271,6 +7271,105 @@ fn text_copy_pending_requests_fail_on_disconnect_and_explicit_close() {
 }
 
 #[test]
+fn text_copy_restarts_from_the_beginning_after_an_interrupted_page() {
+    use crate::chat::{TextCopyPage, failure::cache_read};
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let source = text_copy_source(1, 6);
+    let peer_source = source.clone();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        handoff_handshake(&mut server, &mut codec);
+        let proof = handoff_proof();
+        let start: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatStart { session, .. } = start.request else {
+            panic!("expected chat attachment");
+        };
+        let chat_id = session.id;
+        handoff_reply(
+            &mut server,
+            &mut codec,
+            Some(start.request_id),
+            &proof,
+            ServerMessage::Response {
+                response: ServerResponse::ChatAttached {
+                    session,
+                    snapshot: Snapshot::default(),
+                },
+            },
+        );
+        for (offset, text, refusal) in [
+            (0, "new", None),
+            (3, "", Some(cache_read::ATTACHMENT_CHANGED)),
+            (0, "new", None),
+            (3, "", Some(cache_read::HIDDEN)),
+            (0, "new", None),
+            (3, "est", None),
+        ] {
+            let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            assert_eq!(
+                request.request,
+                ClientRequest::ChatCommand {
+                    chat_id,
+                    command: Command::ReadTextCopy {
+                        source: peer_source.clone(),
+                        offset
+                    },
+                }
+            );
+            let message = if let Some(reason) = refusal {
+                ServerMessage::Error(ipc::ProtocolError::new(
+                    ipc::ProtocolErrorCode::InvalidRequest,
+                    reason,
+                    false,
+                ))
+            } else {
+                ServerMessage::Response {
+                    response: ServerResponse::ChatTextCopy {
+                        chat_id,
+                        page: TextCopyPage {
+                            source: peer_source.clone(),
+                            offset,
+                            text: text.into(),
+                            done: offset == 3,
+                        },
+                    },
+                }
+            };
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                Some(request.request_id),
+                &proof,
+                message,
+            );
+        }
+    });
+    let client = ClientHandle::connect_on(
+        client,
+        omp_card(None, None),
+        Intent::Start,
+        None,
+        false,
+        None,
+        None,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            client.copy_text(source.clone()).unwrap_err(),
+            "Copy stopped when the chat view changed. Try copying again."
+        );
+        assert!(client.inner.text_copy_pending.lock().unwrap().is_empty());
+        assert_eq!(client.inner.text_copies.load(Ordering::Acquire), 0);
+    }
+    assert_eq!(client.copy_text(source).unwrap(), "newest");
+    peer.join().unwrap();
+}
+
+#[test]
 fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
     let (stream, _server) = UnixStream::pair().unwrap();
     let wire = Mutex::new(Wire {

@@ -143,9 +143,16 @@ impl Handle {
     /// Neither fixture has a live helper or permits real provider operations.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_remote_attachment_pair() -> (Self, Self) {
-        let first = RemoteActor::fixture();
-        let second = first.distinct_attachment_fixture();
-        (Self(Owner::Remote(first)), Self(Owner::Remote(second)))
+        let first = Self(Owner::Remote(RemoteActor::fixture()));
+        let second = first.fixture_distinct_remote_attachment();
+        (first, second)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_distinct_remote_attachment(&self) -> Self {
+        match &self.0 {
+            Owner::Remote(remote) => Self(Owner::Remote(remote.distinct_attachment_fixture())),
+            Owner::Local(_) => panic!("attachment fixture requires a retained actor"),
+        }
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn take_pending_visibility_fixture(&self) -> Option<bool> {
