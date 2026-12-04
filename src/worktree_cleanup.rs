@@ -356,7 +356,6 @@ fn remove_fenced_checkout(
     timeout: std::time::Duration,
     service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
 ) -> Result<RemovedWorktree, String> {
-    use crate::process::ProcessExecutor;
     let path = target.checkout.path();
     target.ensure_directories_current()?;
     // Git's own metadata locks prevent checkout, commit, and packed-ref
