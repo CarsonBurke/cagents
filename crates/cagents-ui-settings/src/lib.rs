@@ -6,6 +6,9 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 mod form;
 mod pane;
+mod shortcut_conflicts;
+
+pub use shortcut_conflicts::ConflictLayout;
 
 pub use form::{
     SettingsCategory, SettingsDecision, SettingsDraft, SettingsFeedback, SettingsField, refusal,

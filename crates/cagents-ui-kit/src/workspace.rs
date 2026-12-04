@@ -533,7 +533,7 @@ impl ViewportProjection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FocusDirection {
     Left,
     Right,

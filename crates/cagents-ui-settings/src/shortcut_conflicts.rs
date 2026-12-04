@@ -1,0 +1,223 @@
+use std::collections::HashMap;
+
+use cagents::settings::{ShortcutBinding, ShortcutKey};
+use cagents_ui_kit::{interaction::KeyChord, workspace_widget as workspace};
+use cosmic::iced::keyboard::{self, key::Code};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictLayout {
+    #[default]
+    Active,
+    Us,
+    French,
+}
+
+impl ConflictLayout {
+    pub(crate) const ALL: [Self; 3] = [Self::Active, Self::Us, Self::French];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Active layout",
+            Self::Us => "US",
+            Self::French => "French AZERTY",
+        }
+    }
+
+    fn preview(self) -> Vec<keyboard::LayoutKey> {
+        let (digits, symbols) = match self {
+            Self::Active => return Vec::new(),
+            Self::Us => ("1234567890", "!@#$%^&*()"),
+            Self::French => ("&é\"'(-è_çà", "1234567890"),
+        };
+        let punctuation = match self {
+            Self::Active => unreachable!(),
+            Self::Us => ("`-=[]\\;',./", "~_+{}|:\"<>?"),
+            Self::French => ("²)=ù$*!,;:<", "~°+%£µ§?./>"),
+        };
+        let number_row = [
+            Code::Digit1,
+            Code::Digit2,
+            Code::Digit3,
+            Code::Digit4,
+            Code::Digit5,
+            Code::Digit6,
+            Code::Digit7,
+            Code::Digit8,
+            Code::Digit9,
+            Code::Digit0,
+        ];
+        number_row
+            .into_iter()
+            .zip(digits.chars().zip(symbols.chars()))
+            .map(|(code, (base, shifted))| keyboard::LayoutKey {
+                physical: keyboard::key::Physical::Code(code),
+                base: Some(base),
+                shifted: Some(shifted),
+            })
+            .chain(
+                punctuation
+                    .0
+                    .chars()
+                    .zip(punctuation.1.chars())
+                    .map(|(base, shifted)| keyboard::LayoutKey {
+                        physical: keyboard::key::Physical::Unidentified(
+                            keyboard::key::NativeCode::Unidentified,
+                        ),
+                        base: Some(base),
+                        shifted: Some(shifted),
+                    }),
+            )
+            .collect()
+    }
+}
+
+pub(crate) struct DraftShortcut {
+    pub action: workspace::GlobalShortcut,
+    pub binding: ShortcutBinding,
+    pub matches_pressed_key: bool,
+}
+
+pub(crate) fn warnings(
+    shortcuts: &[DraftShortcut],
+    pressed: Option<&keyboard::Event>,
+    preview: ConflictLayout,
+    active: Option<&[keyboard::LayoutKey]>,
+) -> HashMap<workspace::GlobalShortcut, String> {
+    let mut warnings = HashMap::new();
+    if let Some(event) = pressed {
+        collisions(shortcuts.iter(), event, preview, &mut warnings);
+        return warnings;
+    }
+
+    let preview_keys;
+    let keys = match preview {
+        ConflictLayout::Active => active.unwrap_or_default(),
+        _ => {
+            preview_keys = preview.preview();
+            &preview_keys
+        }
+    };
+    let mut by_modifiers: [Vec<&DraftShortcut>; 16] = std::array::from_fn(|_| Vec::new());
+    for shortcut in shortcuts {
+        let binding = shortcut.binding;
+        if matches!(binding.key, ShortcutKey::Character(_)) {
+            let index = usize::from(binding.shift)
+                | (usize::from(binding.control) << 1)
+                | (usize::from(binding.alt) << 2)
+                | (usize::from(binding.logo) << 3);
+            by_modifiers[index].push(shortcut);
+        }
+    }
+    for candidates in by_modifiers
+        .iter()
+        .filter(|candidates| candidates.len() > 1)
+    {
+        let binding = candidates[0].binding;
+        if cfg!(target_os = "macos") && binding.alt && !(binding.control || binding.logo) {
+            // Option can select a different symbol level than Shift.
+            continue;
+        }
+        let mut modifiers = keyboard::Modifiers::empty();
+        modifiers.set(keyboard::Modifiers::SHIFT, binding.shift);
+        modifiers.set(keyboard::Modifiers::CTRL, binding.control);
+        modifiers.set(keyboard::Modifiers::ALT, binding.alt);
+        modifiers.set(keyboard::Modifiers::LOGO, binding.logo);
+        for &keyboard::LayoutKey {
+            physical,
+            base,
+            shifted,
+        } in keys
+        {
+            let shifted = if binding.shift { shifted } else { base };
+            if shifted == base && !workspace::is_shortcut_number_row(physical) {
+                continue;
+            }
+            let key = |character: Option<char>| {
+                character.map_or(keyboard::Key::Unidentified, |character| {
+                    keyboard::Key::Character((&*character.encode_utf8(&mut [0; 4])).into())
+                })
+            };
+            let event = keyboard::Event::KeyPressed {
+                key: key(base),
+                modified_key: key(shifted),
+                physical_key: physical,
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            };
+            collisions(candidates.iter().copied(), &event, preview, &mut warnings);
+        }
+    }
+    warnings
+}
+
+fn collisions<'a>(
+    shortcuts: impl Iterator<Item = &'a DraftShortcut>,
+    event: &keyboard::Event,
+    preview: ConflictLayout,
+    warnings: &mut HashMap<workspace::GlobalShortcut, String>,
+) {
+    let mut matching = shortcuts.filter_map(|shortcut| {
+        if workspace::shortcut_event_matches_unmodified(shortcut.binding, event) {
+            Some((false, shortcut))
+        } else if workspace::shortcut_event_matches(shortcut.binding, event) {
+            Some((true, shortcut))
+        } else {
+            None
+        }
+    });
+    let (Some(first), Some(second)) = (matching.next(), matching.next()) else {
+        return;
+    };
+    let mut matches: Vec<_> = [first, second].into_iter().chain(matching).collect();
+    matches.sort_by_key(|(fallback, shortcut)| {
+        let order = workspace::GLOBAL_SHORTCUT_DESCRIPTORS
+            .iter()
+            .position(|descriptor| descriptor.action == shortcut.action)
+            .expect("shortcut descriptor");
+        (*fallback, order)
+    });
+    for (index, &(_, loser)) in matches.iter().enumerate().skip(1) {
+        let losing = workspace::shortcut_descriptor(loser.action);
+        if matches[..index]
+            .iter()
+            .any(|(_, earlier)| earlier.action == loser.action)
+        {
+            continue;
+        }
+        let Some((_, winner)) = matches[..index].iter().find(|(_, winner)| {
+            winner.binding != loser.binding
+                && workspace::shortcut_descriptor(winner.action)
+                    .scope
+                    .overlaps(losing.scope)
+        }) else {
+            continue;
+        };
+        let winning = workspace::shortcut_descriptor(winner.action);
+        let scope = match (winning.scope, losing.scope) {
+            (workspace::ShortcutScope::Chat, _) | (_, workspace::ShortcutScope::Chat) => " in chat",
+            (workspace::ShortcutScope::Review, _) | (_, workspace::ShortcutScope::Review) => {
+                " in review"
+            }
+            (workspace::ShortcutScope::Workspace, workspace::ShortcutScope::Workspace) => "",
+            _ => " where both apply",
+        };
+        let layout = match preview {
+            ConflictLayout::Active => "",
+            ConflictLayout::Us => "On US keyboards, ",
+            ConflictLayout::French => "On French AZERTY keyboards, ",
+        };
+        let warning = format!(
+            "{layout}{} runs {}{scope}. {} can’t run {}{scope}.",
+            KeyChord::from(winner.binding),
+            winning.label,
+            KeyChord::from(loser.binding),
+            losing.label,
+        );
+        warnings
+            .entry(winner.action)
+            .or_insert_with(|| warning.clone());
+        warnings.entry(loser.action).or_insert(warning);
+    }
+}

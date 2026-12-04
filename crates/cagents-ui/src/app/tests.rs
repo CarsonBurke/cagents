@@ -12356,6 +12356,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         context_sections: context_sections::Sections::default(),
         settings_category: SettingsCategory::Appearance,
         settings_search: String::new(),
+        shortcut_conflict_layout: cagents_ui_settings::ConflictLayout::Active,
+        keyboard_layout: None,
         tab_history: crate::tab_history::TabHistory::default(),
         workspace_history: crate::tab_history::TabHistory::default(),
         workspace_cycle_modifiers: keyboard::Modifiers::empty(),
