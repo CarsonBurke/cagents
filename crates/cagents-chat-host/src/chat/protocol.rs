@@ -16,8 +16,38 @@ mod protobuf;
 mod saved;
 mod terminal_output;
 
-/// Collect instance-local transcript facts during daemon storage maintenance.
-pub fn prune_saved_transcripts(hosted: impl Fn() -> Option<Vec<Launch>>) -> std::io::Result<()> {
+#[derive(Default)]
+pub struct HostedTranscriptSessions {
+    pub claude: std::collections::HashSet<String>,
+    pub antigravity: std::collections::HashSet<uuid::Uuid>,
+    antigravity_hosted: bool,
+}
+
+impl HostedTranscriptSessions {
+    pub fn include(&mut self, provider: crate::agent::Provider, id: Option<&str>) {
+        match provider {
+            crate::agent::Provider::Claude => self.claude.extend(id.map(str::to_owned)),
+            crate::agent::Provider::Antigravity => {
+                self.antigravity_hosted = true;
+                self.antigravity
+                    .extend(id.and_then(|id| uuid::Uuid::try_parse(id).ok()));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscriptPrune {
+    Complete,
+    Deferred,
+}
+
+/// Collect instance-local facts. `hosted` returns the roster and the guard
+/// that keeps it stable through the final unlink of a conversation's facts.
+pub fn prune_saved_transcripts<G>(
+    hosted: impl Fn() -> Option<(HostedTranscriptSessions, G)>,
+) -> std::io::Result<TranscriptPrune> {
     saved::retention::collect(hosted)
 }
 
