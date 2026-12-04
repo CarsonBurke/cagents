@@ -1222,12 +1222,14 @@ impl Cagents {
                         self.browser_agents.refused.insert(browser);
                     }
                     tracing::warn!(%browser, ?control, %message, "an agent browser pane's hand-over failed");
-                    self.status = Some(TransientNotice::error(match control {
-                        BrowserControl::Person => {
-                            format!("Couldn't take over this page: {message}")
-                        }
-                        _ => format!("Couldn't return this page: {message}"),
-                    }));
+                    self.status = Some(
+                        TransientNotice::error(match control {
+                            BrowserControl::Person => "Couldn't take over this page",
+                            _ => "Couldn't return this page",
+                        })
+                        .with_details(message)
+                        .answering_request(),
+                    );
                 }
                 Task::none()
             }

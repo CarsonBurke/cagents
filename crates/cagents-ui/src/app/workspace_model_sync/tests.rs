@@ -8932,7 +8932,8 @@ fn a_refused_rename_gives_the_channel_back_the_registrys_title() {
     };
     let notice = Some(
         TransientNotice::warning("Could not change the channel's name")
-            .with_details("Fixture registry refused the name"),
+            .with_details("Fixture registry refused the name")
+            .answering_request(),
     );
     let (mut app, channel, _, _requests) = window_with_unnamed_channel();
     rename_channel(&mut app, channel, "Roadmap");

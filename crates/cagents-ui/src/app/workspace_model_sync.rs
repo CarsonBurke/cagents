@@ -2734,7 +2734,8 @@ impl Cagents {
                 tracing::warn!(%channel, %error, "the registry refused a change of a channel's name");
                 self.status = Some(
                     TransientNotice::warning("Could not change the channel's name")
-                        .with_details(error),
+                        .with_details(error)
+                        .answering_request(),
                 );
                 // A later change still unanswered brings its own row.
                 if self.note_channel_retitle_answered(channel) {
@@ -2832,9 +2833,11 @@ impl Cagents {
                 Task::none()
             }
             ModelUpdate::NavigationFailed(error) => {
-                self.status = Some(TransientNotice::warning(format!(
-                    "Could not reorder the sidebar: {error}"
-                )));
+                self.status = Some(
+                    TransientNotice::warning("Could not reorder the sidebar")
+                        .with_details(error)
+                        .answering_request(),
+                );
                 Task::none()
             }
             ModelUpdate::Unavailable(error) => {
@@ -2873,9 +2876,11 @@ impl Cagents {
                 self.project_ui
                     .reopening
                     .retain(|_, path| path != &repository);
-                self.status = Some(crate::app::TransientNotice::error(format!(
-                    "Could not reopen project: {error}"
-                )));
+                self.status = Some(
+                    TransientNotice::error("Could not reopen project")
+                        .with_details(error)
+                        .answering_request(),
+                );
                 self.apply_closed_project_tombstones()
             }
             ModelUpdate::Changed { .. } => {

@@ -2544,10 +2544,15 @@ impl Cagents {
     }
 
     pub(super) fn reject_pane_transfer(&mut self, operation: uuid::Uuid, error: String) {
+        if !self.shared_views.is_requested_transfer(operation) {
+            return;
+        }
         self.shared_views.refused(operation);
-        self.status = Some(TransientNotice::warning(format!(
-            "Could not move pane: {error}"
-        )));
+        self.report_notice(
+            TransientNotice::warning("Could not move pane")
+                .with_details(error)
+                .answering_request(),
+        );
     }
 
     pub(super) fn publish_new_managed_pane(&mut self, scope: Scope, card: CardId) {
