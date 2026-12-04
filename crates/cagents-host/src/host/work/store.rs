@@ -13,7 +13,9 @@ use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection}
 
 use crate::work::Column;
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
+/// Keep a warm snapshot for recently active checkouts that might reopen.
+pub(super) const INACTIVE_FORGE_SNAPSHOTS: i64 = 64;
 
 mod schema {
     diesel::table! {
@@ -34,6 +36,7 @@ mod schema {
             repository -> Binary,
             synced_at_unix_ms -> BigInt,
             snapshot -> Text,
+            last_active_at_unix_ms -> BigInt,
         }
     }
     diesel::table! {
@@ -92,11 +95,15 @@ impl Store {
         let uri = url::Url::from_file_path(absolute)
             .map_err(|()| failed("the path cannot be represented as a file URI"))?;
         let mut connection = SqliteConnection::establish(uri.as_str()).map_err(failed)?;
-        let version: SchemaVersion = diesel::sql_query("PRAGMA user_version")
-            .get_result(&mut connection)
-            .map_err(failed)?;
-        if version.user_version > SCHEMA_VERSION {
-            return Err(failed("it was created by a newer cagents version"));
+        let schema_version = |connection: &mut SqliteConnection| {
+            diesel::sql_query("PRAGMA user_version")
+                .get_result::<SchemaVersion>(connection)
+                .map(|version| version.user_version)
+        };
+        let version = schema_version(&mut connection).map_err(failed)?;
+        let newer = || failed("it was created by a newer cagents version");
+        if version > SCHEMA_VERSION {
+            return Err(newer());
         }
         // Losing the last write to a power cut costs at most one pin or one
         // activity stamp; every other fact is re-read from Git.
@@ -104,21 +111,41 @@ impl Store {
             .batch_execute(
                 "PRAGMA busy_timeout=1000;
                  PRAGMA journal_mode=WAL;
-                 PRAGMA synchronous=NORMAL;
-                 CREATE TABLE IF NOT EXISTS session_activity (
-                     worktree BLOB PRIMARY KEY, at_unix_ms INTEGER NOT NULL);
-                 CREATE TABLE IF NOT EXISTS pins (
-                     repository BLOB NOT NULL, item TEXT NOT NULL, placement TEXT NOT NULL,
-                     PRIMARY KEY (repository, item));
-                 CREATE TABLE IF NOT EXISTS forge (
-                     repository BLOB PRIMARY KEY, synced_at_unix_ms INTEGER NOT NULL,
-                     snapshot TEXT NOT NULL);
-                 CREATE TABLE IF NOT EXISTS tickets (
-                     reference TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL,
-                     url TEXT NOT NULL);
-                 PRAGMA user_version=1;",
+                 PRAGMA synchronous=NORMAL;",
             )
             .map_err(failed)?;
+        if version < SCHEMA_VERSION {
+            let supported = connection
+            .immediate_transaction(|connection| {
+                let version = schema_version(connection)?;
+                if version > SCHEMA_VERSION {
+                    return Ok::<_, diesel::result::Error>(false);
+                }
+                if version < SCHEMA_VERSION {
+                    connection.batch_execute(
+                        "CREATE TABLE IF NOT EXISTS session_activity (
+                             worktree BLOB PRIMARY KEY, at_unix_ms INTEGER NOT NULL);
+                         CREATE TABLE IF NOT EXISTS pins (
+                             repository BLOB NOT NULL, item TEXT NOT NULL, placement TEXT NOT NULL,
+                             PRIMARY KEY (repository, item));
+                         CREATE TABLE IF NOT EXISTS forge (
+                             repository BLOB PRIMARY KEY, synced_at_unix_ms INTEGER NOT NULL,
+                             snapshot TEXT NOT NULL);
+                         CREATE TABLE IF NOT EXISTS tickets (
+                             reference TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL,
+                             url TEXT NOT NULL);
+                         ALTER TABLE forge ADD COLUMN last_active_at_unix_ms INTEGER NOT NULL DEFAULT 0;
+                         UPDATE forge SET last_active_at_unix_ms = synced_at_unix_ms;",
+                    )?;
+                    connection.batch_execute(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
+                }
+                Ok(true)
+            })
+            .map_err(failed)?;
+            if !supported {
+                return Err(newer());
+            }
+        }
         Ok(Self(connection))
     }
 
@@ -227,16 +254,52 @@ impl Store {
         Ok(gone)
     }
 
-    /// The last forge listing of each repository: when it was taken and its
-    /// serialized form, which the forge poller owns.
-    pub(super) fn forge_snapshots(&mut self) -> Result<BTreeMap<PathBuf, (u64, String)>, String> {
-        Ok(forge::table
-            .select((forge::repository, forge::synced_at_unix_ms, forge::snapshot))
-            .load::<(Vec<u8>, i64, String)>(&mut self.0)
-            .map_err(failed)?
-            .into_iter()
-            .map(|(repository, at, snapshot)| (path(repository), (millis(at), snapshot)))
-            .collect())
+    /// Reads just the checkout being tracked, without loading inactive payloads.
+    pub(super) fn forge_snapshot(
+        &mut self,
+        repository: &Path,
+    ) -> Result<Option<(u64, String)>, String> {
+        forge::table
+            .find(bytes(repository))
+            .select((forge::synced_at_unix_ms, forge::snapshot))
+            .first::<(i64, String)>(&mut self.0)
+            .optional()
+            .map(|row| row.map(|(at, snapshot)| (millis(at), snapshot)))
+            .map_err(failed)
+    }
+
+    pub(super) fn prune_forge_snapshots<'a>(
+        &mut self,
+        active: impl Iterator<Item = &'a Path>,
+    ) -> Result<(), String> {
+        let inactive = diesel::alias!(forge as inactive_forge);
+        let repository = inactive.field(forge::repository);
+        let overflow = inactive
+            .filter(repository.ne_all(active.map(bytes)))
+            .select(repository)
+            .order((
+                inactive.field(forge::last_active_at_unix_ms).desc(),
+                repository.asc(),
+            ))
+            .limit(i64::MAX)
+            .offset(INACTIVE_FORGE_SNAPSHOTS);
+        diesel::delete(forge::table.filter(forge::repository.eq_any(overflow)))
+            .execute(&mut self.0)
+            .map(drop)
+            .map_err(failed)
+    }
+
+    pub(super) fn mark_forge_snapshots_active<'a>(
+        &mut self,
+        repositories: impl Iterator<Item = &'a Path>,
+        at_unix_ms: u64,
+    ) -> Result<(), String> {
+        diesel::update(forge::table.filter(forge::repository.eq_any(repositories.map(bytes))))
+            .filter(forge::last_active_at_unix_ms.lt(stored(at_unix_ms)))
+            .set(forge::last_active_at_unix_ms.eq(stored(at_unix_ms)))
+            .execute(&mut self.0)
+            .map(drop)
+            .map_err(failed)
     }
 
     pub(super) fn save_forge_snapshot(
@@ -250,12 +313,16 @@ impl Store {
                 forge::repository.eq(bytes(repository)),
                 forge::synced_at_unix_ms.eq(stored(synced_at_unix_ms)),
                 forge::snapshot.eq(snapshot),
+                forge::last_active_at_unix_ms.eq(stored(synced_at_unix_ms)),
             ))
             .on_conflict(forge::repository)
             .do_update()
             .set((
                 forge::synced_at_unix_ms.eq(stored(synced_at_unix_ms)),
                 forge::snapshot.eq(snapshot),
+                forge::last_active_at_unix_ms.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                    "max(forge.last_active_at_unix_ms, excluded.last_active_at_unix_ms)",
+                )),
             ))
             .execute(&mut self.0)
             .map(drop)
@@ -360,8 +427,8 @@ mod tests {
             ])
         );
         assert_eq!(
-            store.forge_snapshots().unwrap()[&repository],
-            (6, "{\"second\":2}".to_owned())
+            store.forge_snapshot(&repository).unwrap(),
+            Some((6, "{\"second\":2}".to_owned()))
         );
 
         store.set_pin(&repository, "branch:other", None).unwrap();
@@ -396,12 +463,92 @@ mod tests {
     }
 
     #[test]
+    fn pruning_with_no_open_checkouts_keeps_at_most_64_with_deterministic_ties() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("work.sqlite3")).unwrap();
+        let repositories = (0..INACTIVE_FORGE_SNAPSHOTS + 3)
+            .map(|ordinal| PathBuf::from(format!("/repo/{ordinal:02}")))
+            .collect::<Vec<_>>();
+        for repository in repositories.iter().rev() {
+            store.save_forge_snapshot(repository, 10, "{}").unwrap();
+        }
+
+        store.prune_forge_snapshots(std::iter::empty()).unwrap();
+
+        for (ordinal, repository) in (0..).zip(&repositories) {
+            assert_eq!(
+                store.forge_snapshot(repository).unwrap().is_some(),
+                ordinal < INACTIVE_FORGE_SNAPSHOTS,
+                "{}",
+                repository.display()
+            );
+        }
+    }
+
+    #[test]
+    fn pruning_uses_activity_instead_of_the_listing_timestamp() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("work.sqlite3")).unwrap();
+        let open = Path::new("/open");
+        let recently_closed = Path::new("/recently-closed");
+        store.save_forge_snapshot(open, 1, "{}").unwrap();
+        store.save_forge_snapshot(recently_closed, 1, "{}").unwrap();
+        for ordinal in 0..INACTIVE_FORGE_SNAPSHOTS {
+            let repository = PathBuf::from(format!("/inactive/{ordinal:02}"));
+            store.save_forge_snapshot(&repository, 10, "{}").unwrap();
+        }
+        for at in [20, 5] {
+            store
+                .mark_forge_snapshots_active(std::iter::once(recently_closed), at)
+                .unwrap();
+        }
+
+        store.prune_forge_snapshots(std::iter::once(open)).unwrap();
+
+        assert_eq!(store.forge_snapshot(open).unwrap(), Some((1, "{}".into())));
+        assert_eq!(
+            store.forge_snapshot(recently_closed).unwrap(),
+            Some((1, "{}".into()))
+        );
+        let oldest = PathBuf::from(format!("/inactive/{:02}", INACTIVE_FORGE_SNAPSHOTS - 1));
+        assert!(store.forge_snapshot(&oldest).unwrap().is_none());
+    }
+
+    #[test]
+    fn migrating_v1_uses_the_listing_timestamp_as_initial_activity() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("work.sqlite3");
+        let mut connection = SqliteConnection::establish(file.to_str().unwrap()).unwrap();
+        connection
+            .batch_execute(
+                "CREATE TABLE forge (repository BLOB PRIMARY KEY, synced_at_unix_ms INTEGER NOT NULL,
+                    snapshot TEXT NOT NULL);
+                 INSERT INTO forge VALUES (CAST('/legacy' AS BLOB), 7, '{}');
+                 PRAGMA user_version=1;",
+            )
+            .unwrap();
+        drop(connection);
+
+        let mut store = Store::open(&file).unwrap();
+        let repository = Path::new("/legacy");
+        assert_eq!(
+            store.forge_snapshot(repository).unwrap(),
+            Some((7, "{}".into()))
+        );
+        let activity = forge::table
+            .find(bytes(repository))
+            .select(forge::last_active_at_unix_ms)
+            .first::<i64>(&mut store.0)
+            .unwrap();
+        assert_eq!(activity, 7);
+    }
+
+    #[test]
     fn a_newer_schema_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("work.sqlite3");
-        drop(Store::open(&file).unwrap());
         let mut connection = SqliteConnection::establish(file.to_str().unwrap()).unwrap();
-        connection.batch_execute("PRAGMA user_version=2;").unwrap();
+        connection.batch_execute("PRAGMA user_version=3;").unwrap();
         drop(connection);
         assert!(
             Store::open(&file)
