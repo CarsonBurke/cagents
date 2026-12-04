@@ -4377,12 +4377,9 @@ pub(in crate::app) mod tests {
         assert!(row.members.is_empty(), "the channel keeps its glyph");
     }
 
-    /// The row's badge and its tooltip count the same people: the tooltip
-    /// lists the members the badge counts, then the chats no agent is
-    /// running, rather than a chat count of its own that disagrees with the
-    /// badge (#3593). Three chats with one ended badge 2 and say so; one chat
-    /// and a shell badge 2 and list both. A channel with nobody in it keeps
-    /// its chat count.
+    /// The tooltip lists the members its badge counts, followed by the
+    /// remaining chats (#3593). An idle agent and a shell both count as
+    /// members. A channel with no members shows its chat count.
     #[test]
     fn a_channel_rows_tooltip_names_whom_its_badge_counts() {
         use crate::agent::{Activity, ActivityState, Provider};
@@ -4420,7 +4417,7 @@ pub(in crate::app) mod tests {
         for (card, provider, state) in [
             (claude, Provider::Claude, ActivityState::Idle),
             (codex, Provider::Codex, ActivityState::Idle),
-            // What a native chat reports once its provider has exited.
+            // A native chat may report this during startup or reconnection.
             (ended, Provider::Claude, ActivityState::Unknown),
         ] {
             app.sidebar_state
@@ -4432,11 +4429,11 @@ pub(in crate::app) mod tests {
         assert_eq!(row.members.len(), 2);
         assert_eq!(
             row.tooltip_for_test(),
-            "Investigation\nClaude Code, idle; Codex, idle; 1 chat not running"
+            "Investigation\nClaude Code, idle; Codex, idle; 1 other chat"
         );
         assert!(
             row.accessible_name_for_test().starts_with(
-                "Open channel Investigation, Claude Code, idle; Codex, idle; 1 chat not running"
+                "Open channel Investigation, Claude Code, idle; Codex, idle; 1 other chat"
             ),
             "{}",
             row.accessible_name_for_test()
