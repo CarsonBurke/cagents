@@ -1,4 +1,7 @@
-use super::{Adapter, EmbeddedFrame, ExecutionCapture, ProcessSpec, PromptAcknowledgement, Step};
+use super::{
+    Adapter, EmbeddedFrame, ExecutionCapture, MetadataWake, ProcessSpec, PromptAcknowledgement,
+    Step,
+};
 use crate::agent_execution::{CompactionOutcome, MAX_DIAGNOSTIC_BYTES};
 use crate::chat::activity::{ActivityStamp, ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::{
@@ -11,6 +14,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::Read,
+    time::{Duration, Instant},
 };
 
 mod chunks;
@@ -25,6 +29,8 @@ const MAX_CHILDREN: usize = 32;
 const MAX_ROSTER_FINISHED: usize = 256;
 const MAX_DETACHED_FAILURES: usize = 16;
 const UNCONFIRMED_SLASH_COMMAND: &str = "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running.";
+const HISTORY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const HISTORY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let mut spec = ProcessSpec::from(&launch.recipe);
@@ -163,7 +169,9 @@ struct Omp {
     session_id: Option<String>,
     state_request: Option<StateRequest>,
     legacy_continuation: Option<LegacyContinuation>,
-    history_request: Option<String>,
+    history_request: Option<HistoryPage>,
+    history_retry: Option<HistoryRetry>,
+    history_recovery_deadline: Option<Instant>,
     history_messages: MessageOccurrences,
     messages: MessageKeys,
     /// The failure that ended the latest exchange across history pages. A live
@@ -173,7 +181,7 @@ struct Omp {
     /// The opening found while replaying OMP's oldest-first history. A
     /// missing outer option means a page could not establish coverage.
     history_opening: Option<Option<chat::OpeningTitle>>,
-    requests: HashMap<String, String>,
+    requests: HashMap<String, Request>,
     chunks: chunks::Reader,
     calls: HashMap<String, Call>,
     call_order: VecDeque<String>,
@@ -209,6 +217,19 @@ struct Omp {
 struct StateRequest {
     id: String,
     activity: ActivityStamp,
+}
+
+struct HistoryPage {
+    id: String,
+    cursor: Option<String>,
+}
+
+struct HistoryRetry {
+    cursor: Option<String>,
+    discard_prefix: bool,
+    /// When to sample state if the provider has not already sent a turn or
+    /// compaction boundary. Once requested, the matching state reply decides.
+    probe_at: Option<Instant>,
 }
 
 struct DirectPrompt {
@@ -1140,6 +1161,9 @@ impl Omp {
         self.sequence = self.sequence.wrapping_add(1);
         let id = format!("cagents-{}", self.sequence);
         if kind == "get_state" {
+            if let Some(retry) = &mut self.history_retry {
+                retry.probe_at = None;
+            }
             self.state_request = Some(StateRequest {
                 id: id.clone(),
                 activity: self.activity.stamp(),
@@ -1184,6 +1208,16 @@ impl Omp {
         }
         self.request_child_roster(&mut step);
         step
+    }
+
+    fn clear_children(&mut self) {
+        self.children.clear();
+        self.child_requests.clear();
+        self.child_loaded.clear();
+        self.child_described.clear();
+        self.child_buffer.clear();
+        self.child_finished.clear();
+        self.children_request = None;
     }
 
     fn command_catalog(&mut self, data: &Value) -> [Event; 2] {
@@ -1415,8 +1449,117 @@ impl Omp {
         if let Some(cursor) = cursor {
             request["cursor"] = cursor.into();
         }
-        self.history_request = request["id"].as_str().map(str::to_owned);
+        self.history_request = Some(HistoryPage {
+            id: text(&request, "id").into(),
+            cursor: cursor.map(str::to_owned),
+        });
         request
+    }
+
+    fn clear_history(&mut self) {
+        self.history_request = None;
+        self.history_retry = None;
+        self.history_recovery_deadline = None;
+        self.history_error = None;
+        self.history_opening = None;
+        self.history_messages = MessageOccurrences::default();
+    }
+
+    fn retry_history(&mut self, page: HistoryPage, stale: bool, now: Instant) -> Step {
+        self.history_recovery_deadline
+            .get_or_insert(now + HISTORY_RECOVERY_TIMEOUT);
+        self.history_retry = Some(HistoryRetry {
+            discard_prefix: stale && page.cursor.is_some(),
+            cursor: if stale { None } else { page.cursor },
+            probe_at: (!stale).then_some(now + HISTORY_PROBE_INTERVAL),
+        });
+        let mut step = Step::default();
+        if stale {
+            step.writes.push(self.request("get_state"));
+        }
+        step
+    }
+
+    fn fail_history(&mut self, cursor: Option<String>, message: String) -> Step {
+        self.history_recovery_deadline = None;
+        let pending = self.history_request.take();
+        let event = if self.started {
+            // Keep the provider and the current branch available for Refresh.
+            self.history_retry
+                .get_or_insert(HistoryRetry {
+                    cursor: pending.and_then(|page| page.cursor).or(cursor),
+                    discard_prefix: false,
+                    probe_at: None,
+                })
+                .probe_at = None;
+            Event::HistoryError(message)
+        } else {
+            self.history_retry = None;
+            Event::Error {
+                message,
+                fatal: true,
+            }
+        };
+        Step {
+            events: vec![event],
+            ..Step::default()
+        }
+    }
+
+    fn history_wake(&mut self, now: Instant) -> Option<Step> {
+        if now >= self.history_recovery_deadline? {
+            return Some(
+                self.fail_history(None, "OMP timed out loading conversation history.".into()),
+            );
+        }
+        if now < self.history_retry.as_ref()?.probe_at? {
+            return None;
+        }
+        Some(Step {
+            writes: vec![self.request("get_state")],
+            ..Step::default()
+        })
+    }
+
+    fn load_history_when_idle(&mut self, step: &mut Step) {
+        if self.ready || self.history_request.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if self.history_recovery_deadline.is_some_and(|at| at <= now) {
+            step.events
+                .extend(self.history_wake(now).unwrap_or_default().events);
+            return;
+        }
+        if let Some(retry) = &mut self.history_retry {
+            if self.history_recovery_deadline.is_none() || retry.probe_at.is_some() {
+                return;
+            }
+            if self.activity.is_busy() {
+                retry.probe_at = Some(now + HISTORY_PROBE_INTERVAL);
+                return;
+            }
+        } else if self.activity.is_busy() {
+            return;
+        }
+        let cursor = self.history_retry.take().and_then(|retry| {
+            if retry.discard_prefix {
+                // The provider invalidated the snapshot behind rows already
+                // in the Store. Rebuild in order and reapply this session's
+                // metadata below, without retaining a copy of the history.
+                self.calls.clear();
+                self.call_order.clear();
+                self.clear_children();
+                step.events.push(Event::Reset {
+                    reason: "Reloading OMP conversation history.".into(),
+                });
+                step.events
+                    .extend(self.requests.values().cloned().map(Event::Request));
+                self.request_child_roster(step);
+            }
+            retry.cursor
+        });
+        step.writes.push(self.history_page(cursor.as_deref()));
     }
     fn message_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
         let role_name = text(message, "role");
@@ -1642,7 +1785,6 @@ impl Omp {
                 if id.is_empty() {
                     return Err("OMP interaction is missing its request ID.".into());
                 }
-                self.requests.insert(id.clone(), method.into());
                 let choices = frame["options"]
                     .as_array()
                     .into_iter()
@@ -1674,7 +1816,7 @@ impl Omp {
                         choices_only: method == "select",
                     }]
                 };
-                step.events.push(Event::Request(Request {
+                let request = Request {
                     kind: crate::chat::RequestKind::Question,
                     id,
                     title: text(frame, "title").into(),
@@ -1697,7 +1839,9 @@ impl Omp {
                             description: String::new(),
                         },
                     ],
-                }));
+                };
+                self.requests.insert(request.id.clone(), request.clone());
+                step.events.push(Event::Request(request));
             }
             "cancel" => {
                 let target = text(frame, "targetId");
@@ -1863,8 +2007,33 @@ impl Adapter for Omp {
         !self.started
     }
 
+    fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
+        let deadline = self.history_recovery_deadline?;
+        let at = self
+            .history_retry
+            .as_ref()
+            .and_then(|retry| retry.probe_at)
+            .map_or(deadline, |probe| probe.min(deadline));
+        Some(MetadataWake::retry(at))
+    }
+
+    fn refresh_metadata(&mut self) -> Option<Step> {
+        self.history_wake(Instant::now())
+    }
+
     fn command(&mut self, command: Command) -> Result<Step, String> {
-        if !self.ready {
+        // A background extension can be waiting on an answer in the session
+        // whose history is recovering. Its exact request can still be used.
+        let answers_pending = (self.history_retry.is_some()
+            || self.history_recovery_deadline.is_some())
+            && matches!(&command, Command::Answer { request_id, .. }
+                if self.requests.contains_key(request_id));
+        if !self.ready && !answers_pending {
+            if command == Command::Refresh && self.started && self.history_retry.is_some() {
+                self.history_recovery_deadline
+                    .get_or_insert(Instant::now() + HISTORY_RECOVERY_TIMEOUT);
+                return Ok(self.refresh());
+            }
             return Err("OMP is still initializing its structured connection.".into());
         }
         let mut step = Step::default();
@@ -1977,10 +2146,10 @@ impl Adapter for Omp {
                 step.writes.push(request);
             }
             Command::Answer{request_id,action,answers} => {
-                let method=self.requests.get(&request_id).ok_or("This OMP request is no longer pending.")?;
+                let request=self.requests.get(&request_id).ok_or("This OMP request is no longer pending.")?;
                 let response=if action=="cancel" {json!({"type":"extension_ui_response","id":request_id,"cancelled":true})}
                 else if action!="submit" {return Err("Unknown OMP interaction response.".into());}
-                else if method=="confirm" {json!({"type":"extension_ui_response","id":request_id,"confirmed":true})}
+                else if request.fields.is_empty() {json!({"type":"extension_ui_response","id":request_id,"confirmed":true})}
                 else {json!({"type":"extension_ui_response","id":request_id,"value":answer_value(&answers)})};
                 self.requests.remove(&request_id); step.writes.push(response); step.events.push(Event::RequestResolved{id:request_id});
             }
@@ -2109,8 +2278,23 @@ impl Adapter for Omp {
                 } else {
                     None
                 };
+                let history_page = if command == "get_messages_page" {
+                    if !self
+                        .history_request
+                        .as_ref()
+                        .is_some_and(|page| frame["id"].as_str() == Some(page.id.as_str()))
+                    {
+                        return Ok(step);
+                    }
+                    let now = Instant::now();
+                    if self.history_recovery_deadline.is_some_and(|at| at <= now) {
+                        return Ok(self.history_wake(now).unwrap_or_default());
+                    }
+                    self.history_request.take()
+                } else {
+                    None
+                };
                 let pending = match command {
-                    "get_messages_page" => Some(&mut self.history_request),
                     "set_subagent_subscription" => Some(&mut self.subscription_request),
                     "get_branch_messages" => Some(&mut self.branch_request),
                     "compact" => Some(&mut self.compact_request),
@@ -2156,6 +2340,20 @@ impl Adapter for Omp {
                 }
                 if success != Some(true) {
                     let error = text(&frame, "error");
+                    if let Some(page) = history_page {
+                        match (success, text(&frame, "code")) {
+                            (Some(false), "session_busy") => {
+                                return Ok(self.retry_history(page, false, Instant::now()));
+                            }
+                            (Some(false), "stale_cursor") => {
+                                return Ok(self.retry_history(page, true, Instant::now()));
+                            }
+                            _ => return Ok(self.fail_history(page.cursor, error.into())),
+                        }
+                    }
+                    if command == "get_state" && self.history_recovery_deadline.is_some() {
+                        return Ok(self.fail_history(None, error.into()));
+                    }
                     if tracked_compaction {
                         step.compaction = Some(if success == Some(false) {
                             CompactionOutcome::Failed(if error.is_empty() {
@@ -2172,11 +2370,8 @@ impl Adapter for Omp {
                     // The conversation takes commands only once these have
                     // answered, so one that fails leaves it never ready; it
                     // ends with the reason rather than waiting on nothing.
-                    let fatal = !self.started
-                        && matches!(
-                            command,
-                            "negotiate_protocol" | "get_state" | "get_messages_page"
-                        );
+                    let fatal =
+                        !self.started && matches!(command, "negotiate_protocol" | "get_state");
                     step.events.push(Event::Error {
                         message: error.into(),
                         fatal,
@@ -2276,10 +2471,7 @@ impl Adapter for Omp {
                             self.interactive_prompts.clear();
                             self.legacy_continuation = None;
                             self.ready = false;
-                            self.history_request = None;
-                            self.history_error = None;
-                            self.history_opening = None;
-                            self.history_messages = MessageOccurrences::default();
+                            self.clear_history();
                             self.messages = MessageKeys::default();
                             self.loop_end = None;
                             self.stop_requested = false;
@@ -2289,13 +2481,7 @@ impl Adapter for Omp {
                             self.requests.clear();
                             self.calls.clear();
                             self.call_order.clear();
-                            self.children.clear();
-                            self.child_requests.clear();
-                            self.child_loaded.clear();
-                            self.child_described.clear();
-                            self.child_buffer.clear();
-                            self.child_finished.clear();
-                            self.children_request = None;
+                            self.clear_children();
                             self.branch_request = None;
                             self.configured_reasoning = None;
                             self.usage = chat::Usage::default();
@@ -2305,27 +2491,6 @@ impl Adapter for Omp {
                             step.events.push(Event::Ready(false));
                         }
                         self.session_id = Some(id.into());
-                        if let Some(text) = self.branch_draft.take() {
-                            step.events.push(Event::Composer { text });
-                        }
-                        if let Some(mode) = data["interruptMode"].as_str() {
-                            step.events.push(Event::InterruptMode(mode.into()));
-                        }
-                        if let Some(messages) = data["queuedMessages"]["followUp"].as_array() {
-                            step.events.push(Event::QueueChanged(
-                                messages
-                                    .iter()
-                                    .take(chat::QueuedMessage::LIMIT)
-                                    .enumerate()
-                                    .filter_map(|(index, message)| {
-                                        Some(chat::QueuedMessage::new(
-                                            format!("omp-followup-{index}"),
-                                            message.as_str()?.to_owned(),
-                                        ))
-                                    })
-                                    .collect(),
-                            ));
-                        }
                         let streaming = data["isStreaming"].as_bool();
                         let compacting = data["isCompacting"].as_bool();
                         let idle = streaming == Some(false) && compacting == Some(false);
@@ -2391,11 +2556,29 @@ impl Adapter for Omp {
                         }
                         if self.activity.awaits_snapshot() {
                             step.writes.push(self.request("get_state"));
-                        } else if !self.ready
-                            && !self.activity.is_busy()
-                            && self.history_request.is_none()
-                        {
-                            step.writes.push(self.history_page(None));
+                        } else {
+                            self.load_history_when_idle(&mut step);
+                        }
+                        if let Some(text) = self.branch_draft.take() {
+                            step.events.push(Event::Composer { text });
+                        }
+                        if let Some(mode) = data["interruptMode"].as_str() {
+                            step.events.push(Event::InterruptMode(mode.into()));
+                        }
+                        if let Some(messages) = data["queuedMessages"]["followUp"].as_array() {
+                            step.events.push(Event::QueueChanged(
+                                messages
+                                    .iter()
+                                    .take(chat::QueuedMessage::LIMIT)
+                                    .enumerate()
+                                    .filter_map(|(index, message)| {
+                                        Some(chat::QueuedMessage::new(
+                                            format!("omp-followup-{index}"),
+                                            message.as_str()?.to_owned(),
+                                        ))
+                                    })
+                                    .collect(),
+                            ));
                         }
                         step.events.push(Event::Session {
                             id: id.into(),
@@ -2539,15 +2722,9 @@ impl Adapter for Omp {
                         if data["cancelled"] != true {
                             self.ready = false;
                             step.events.push(Event::Ready(false));
-                            self.history_request = None;
+                            self.clear_history();
                             self.branch_request = None;
-                            self.children.clear();
-                            self.child_requests.clear();
-                            self.child_loaded.clear();
-                            self.child_described.clear();
-                            self.child_buffer.clear();
-                            self.child_finished.clear();
-                            self.children_request = None;
+                            self.clear_children();
                             step.writes.push(self.request("get_state"));
                             self.branch_draft = data["text"].as_str().map(str::to_owned);
                         }
@@ -2580,6 +2757,9 @@ impl Adapter for Omp {
                             step.writes.push(self.history_page(Some(cursor)));
                         } else {
                             self.history_messages = MessageOccurrences::default();
+                            if self.history_recovery_deadline.take().is_some() {
+                                step.events.push(Event::HistoryRecovered);
+                            }
                             if let Some(opening) = self.history_opening.take() {
                                 if let Some(title) = opening {
                                     step.events.push(Event::OpeningTitle(title));
@@ -10170,6 +10350,232 @@ mod tests {
         json!({"type":"response","id":request["id"],"command":"get_messages_page","success":true,"data":{"messages":[{"role":"user","timestamp":1,"content":message}],"nextCursor":cursor,"totalMessages":if cursor.is_some(){2}else{1}}})
     }
 
+    fn page_failure(request: &Value, code: &str) -> Value {
+        json!({"type":"response","id":request["id"],"command":"get_messages_page","success":false,"code":code,"error":"History unavailable"})
+    }
+
+    fn write(step: &Step, kind: &str) -> Value {
+        step.writes
+            .iter()
+            .find(|frame| frame["type"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind} in {:?}", step.writes))
+            .clone()
+    }
+
+    #[test]
+    fn history_recovery_loads_the_active_snapshot_before_enabling_commands() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        for branched in [false, true] {
+            for published_prefix in [false, true] {
+                for code in ["session_busy", "stale_cursor"] {
+                    let mut adapter = Omp::default();
+                    let mut stored = HistoryHarness::default();
+                    let hello = adapter.receive(json!({"type":"ready"})).unwrap();
+                    let refresh = adapter.receive(json!({"type":"response","id":hello.writes[0]["id"],"command":"negotiate_protocol","success":true})).unwrap();
+                    let state = write(&refresh, "get_state");
+                    let mut loaded = adapter.receive(state_reply(&state, "original")).unwrap();
+                    let mut page = write(&loaded, "get_messages_page");
+                    stored.apply_step(loaded);
+                    let session = if branched {
+                        stored.apply_step(
+                            adapter
+                                .receive(page_reply(&page, "Original history", None))
+                                .unwrap(),
+                        );
+                        let branch = adapter
+                            .command(Command::Branch {
+                                id: Some("entry".into()),
+                            })
+                            .unwrap();
+                        let switched = adapter.receive(json!({"type":"response","id":branch.writes[0]["id"],"command":"branch","success":true,"data":{"text":"Selected prompt"}})).unwrap();
+                        let state = write(&switched, "get_state");
+                        stored.apply_step(switched);
+                        loaded = adapter.receive(state_reply(&state, "branched")).unwrap();
+                        page = write(&loaded, "get_messages_page");
+                        stored.apply_step(loaded);
+                        "branched"
+                    } else {
+                        "original"
+                    };
+                    if published_prefix {
+                        let partial = adapter
+                            .receive(page_reply(&page, "Earlier page", Some("next")))
+                            .unwrap();
+                        page = write(&partial, "get_messages_page");
+                        stored.apply_step(partial);
+                        assert_eq!(stored.items().len(), 1);
+                    }
+
+                    let refused = adapter.receive(page_failure(&page, code)).unwrap();
+                    assert!(
+                        refused.events.is_empty(),
+                        "branched={branched} published_prefix={published_prefix} code={code}"
+                    );
+                    assert!(adapter.command(Command::ListBranches).is_err());
+                    assert_eq!(adapter.initialization_pending(), !branched);
+                    let probe = if code == "session_busy" {
+                        assert!(refused.writes.is_empty());
+                        let at = adapter.metadata_wake().unwrap().retry_at.unwrap();
+                        assert!(
+                            adapter
+                                .history_wake(at - Duration::from_millis(1))
+                                .is_none()
+                        );
+                        let first_probe = adapter.history_wake(at).unwrap();
+                        let mut still_busy = state_reply(&first_probe.writes[0], session);
+                        still_busy["data"]["isCompacting"] = true.into();
+                        let waiting = adapter.receive(still_busy).unwrap();
+                        assert!(waiting.writes.is_empty());
+                        assert!(!stored.ready);
+                        let at = adapter.metadata_wake().unwrap().retry_at.unwrap();
+                        write(&adapter.history_wake(at).unwrap(), "get_state")
+                    } else {
+                        write(&refused, "get_state")
+                    };
+                    let resumed = adapter.receive(state_reply(&probe, session)).unwrap();
+                    let retry = write(&resumed, "get_messages_page");
+                    let kept_prefix = published_prefix && code == "session_busy";
+                    assert_eq!(retry["cursor"].as_str(), kept_prefix.then_some("next"));
+                    stored.apply_step(resumed);
+                    assert_eq!(stored.items().len(), usize::from(kept_prefix));
+
+                    // Even a duplicate error for the abandoned request must
+                    // leave the replacement page and its deadline intact.
+                    let late = adapter
+                        .receive(page_failure(&page, "stale_cursor"))
+                        .unwrap();
+                    assert!(late.events.is_empty() && late.writes.is_empty());
+                    let mut completed = page_reply(&retry, "Current history", None);
+                    completed["data"]["messages"][0]["timestamp"] = 2.into();
+                    stored.apply_step(adapter.receive(completed).unwrap());
+
+                    let texts = stored
+                        .items()
+                        .into_iter()
+                        .map(|item| match item.content {
+                            ItemContent::Text { text, .. } => text,
+                            other => panic!("unexpected item: {other:?}"),
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        texts,
+                        if kept_prefix {
+                            vec!["Earlier page", "Current history"]
+                        } else {
+                            vec!["Current history"]
+                        }
+                    );
+                    assert_eq!(stored.session_id.as_deref(), Some(session));
+                    if branched {
+                        assert_eq!(stored.composer.as_deref(), Some("Selected prompt"));
+                    }
+                    assert!(stored.ready);
+                    assert!(!adapter.initialization_pending());
+                    assert!(adapter.metadata_wake().is_none());
+                    assert_eq!(
+                        write(
+                            &adapter
+                                .command(Command::Prompt {
+                                    text: "Continue the conversation".into(),
+                                    attachments: Vec::new(),
+                                    mode: PromptMode::Send,
+                                })
+                                .unwrap(),
+                            "prompt"
+                        )["message"],
+                        "Continue the conversation"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn history_recovery_timeout_closes_first_attach_and_allows_refresh_after_branch() {
+        for started in [false, true] {
+            let mut adapter = Omp {
+                started,
+                session_id: Some("current".into()),
+                ..Default::default()
+            };
+            let page = adapter.history_page(None);
+            adapter
+                .receive(page_failure(&page, "session_busy"))
+                .unwrap();
+            let at = adapter.metadata_wake().unwrap().retry_at.unwrap();
+            let probe = write(&adapter.history_wake(at).unwrap(), "get_state");
+            let deadline = adapter.metadata_wake().unwrap().retry_at.unwrap();
+            let timeout = adapter.history_wake(deadline).unwrap();
+            assert!(adapter.metadata_wake().is_none());
+            assert!(timeout.writes.is_empty());
+            if started {
+                assert!(matches!(&timeout.events[..], [Event::HistoryError(_)]));
+                let late = adapter.receive(state_reply(&probe, "current")).unwrap();
+                assert!(late.writes.is_empty());
+                let refresh = adapter.command(Command::Refresh).unwrap();
+                let state = write(&refresh, "get_state");
+                let resumed = adapter.receive(state_reply(&state, "current")).unwrap();
+                let page = write(&resumed, "get_messages_page");
+                let loaded = adapter
+                    .receive(page_reply(&page, "Restored", None))
+                    .unwrap();
+                assert!(loaded.events.contains(&Event::HistoryRecovered));
+                assert!(loaded.events.contains(&Event::Ready(true)));
+            } else {
+                assert!(matches!(
+                    &timeout.events[..],
+                    [Event::Error { fatal: true, .. }]
+                ));
+                assert!(adapter.command(Command::Refresh).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn history_restart_keeps_the_active_sessions_extension_request() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        let mut adapter = Omp {
+            session_id: Some("branch".into()),
+            started: true,
+            ..Default::default()
+        };
+        let mut stored = HistoryHarness::default();
+        let first = adapter.history_page(None);
+        let partial = adapter
+            .receive(page_reply(&first, "Obsolete", Some("next")))
+            .unwrap();
+        let page = write(&partial, "get_messages_page");
+        stored.apply_step(partial);
+        stored.apply_step(adapter.receive(json!({"type":"extension_ui_request","id":"confirm","method":"confirm","title":"Continue?"})).unwrap());
+
+        let stale = adapter
+            .receive(page_failure(&page, "stale_cursor"))
+            .unwrap();
+        let state = write(&stale, "get_state");
+        let restarted = adapter.receive(state_reply(&state, "branch")).unwrap();
+        stored.apply_step(restarted);
+        assert!(stored.items().is_empty());
+        assert!(
+            stored
+                .requests
+                .iter()
+                .any(|request| request.id == "confirm")
+        );
+        let answer = adapter
+            .command(Command::Answer {
+                request_id: "confirm".into(),
+                action: "submit".into(),
+                answers: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            answer.writes,
+            [json!({"type":"extension_ui_response","id":"confirm","confirmed":true})]
+        );
+    }
+
     #[test]
     fn empty_history_confirms_the_opening_only_after_valid_pages() {
         for (messages, expected) in [(json!([]), true), (Value::Null, false)] {
@@ -10260,6 +10666,11 @@ mod tests {
             .unwrap();
         assert!(stale.events.is_empty());
         assert!(stale.writes.is_empty());
+        let stale_failure = adapter
+            .receive(page_failure(stale_page, "session_busy"))
+            .unwrap();
+        assert!(stale_failure.events.is_empty() && stale_failure.writes.is_empty());
+        assert!(adapter.metadata_wake().is_none());
         assert!(!adapter.ready);
         let loaded = adapter
             .receive(page_reply(page, "New conversation", Some("new-cursor")))
