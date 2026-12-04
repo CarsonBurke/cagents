@@ -7875,6 +7875,28 @@ fn report_outcomes_require_a_canonical_task_heading() {
     }
 }
 
+#[test]
+fn an_agent_report_names_its_child_in_plain_words() {
+    let title = "Agent \"Fix `parse_args` in **cli.rs**\"";
+    let mut heading = format!("{title} reported finished · now waiting\nRead `cli.rs`.");
+    assert_eq!(
+        delivery_report_name(title, &mut heading).as_deref(),
+        Some("Fix parse_args in cli.rs")
+    );
+    assert_eq!(
+        heading,
+        "Agent \"Fix parse_args in cli.rs\" reported finished · now waiting\nRead `cli.rs`."
+    );
+
+    let title = "Agent Check the [release notes](docs/RELEASE.md)";
+    let mut heading = format!("{title} failed");
+    assert_eq!(
+        delivery_report_name(title, &mut heading).as_deref(),
+        Some("Check the release notes")
+    );
+    assert_eq!(heading, "Agent Check the release notes failed");
+}
+
 /// An agent's report or notice says how the agent stands now, as its row and
 /// tab do, so that one saying it finished never sits beside a row saying it
 /// still waits; and only a failed agent's is marked as an error.

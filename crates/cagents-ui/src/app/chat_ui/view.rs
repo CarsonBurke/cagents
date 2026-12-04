@@ -2443,6 +2443,22 @@ fn delivery_agent_name(title: &str) -> Option<&str> {
     (!name.trim().is_empty()).then_some(name)
 }
 
+/// The name in an agent's report headline, also used in its accessible heading.
+/// The provider's report and its copy action keep the original wording.
+fn delivery_report_name(title: &str, heading: &mut String) -> Option<String> {
+    let name = delivery_agent_name(title)?;
+    let plain = reasoning::one_line(name);
+    if plain != name && heading.starts_with(title) {
+        let start = if title.starts_with("Agent \"") && title.ends_with('"') {
+            "Agent \"".len()
+        } else {
+            "Agent ".len()
+        };
+        heading.replace_range(start..start + name.len(), &plain);
+    }
+    Some(plain.chars().take(1024).collect())
+}
+
 fn delivery_command_failed(heading: &str) -> bool {
     turn::command_outcome(heading).is_some_and(|(_, outcome)| outcome.starts_with("failed"))
 }
@@ -9044,7 +9060,7 @@ impl Runtime {
             glyph,
             mark,
             detail,
-            heading,
+            mut heading,
             report,
         } = self.delivery_outcome(
             *kind,
@@ -9055,16 +9071,15 @@ impl Runtime {
             first,
             &heading,
         );
-        // Bound synchronous text shaping. The original remains in the tooltip,
-        // copy action and expanded detail; fades never introduce an ellipsis.
-        let short: String = title.chars().take(1024).collect();
         // An agent's report is told by its glyph and outcome, so its row
         // names the agent as every row of the timeline does, by weight,
         // without the "Agent" and quotes the provider's heading wraps it in.
-        // Its tooltip and accessible name keep the heading whole.
-        let headline = match report.then(|| delivery_agent_name(&short)).flatten() {
-            Some(name) => disclosure::Headline::Name(name.to_owned()),
-            None => disclosure::Headline::Text(short),
+        let headline = match report
+            .then(|| delivery_report_name(title, &mut heading))
+            .flatten()
+        {
+            Some(name) => disclosure::Headline::Name(name),
+            None => disclosure::Headline::Text(title.chars().take(1024).collect()),
         };
         let disclosure = delivery_opens(
             has_body,
