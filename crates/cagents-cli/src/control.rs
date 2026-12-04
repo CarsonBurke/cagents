@@ -2404,7 +2404,7 @@ fn protocol_error(error: ControlError) -> AppError {
     }
     let kind = match &error {
         ControlError::WaitTimeout { .. }
-        | ControlError::SnapshotTimeout
+        | ControlError::SnapshotTimeout { .. }
         | ControlError::TerminalListTimeout => "timeout",
         ControlError::DeviceAccess(_) => "permission_denied",
         ControlError::Connect(_)
