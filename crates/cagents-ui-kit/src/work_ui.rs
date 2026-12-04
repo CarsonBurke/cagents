@@ -1204,10 +1204,9 @@ impl State {
                             .estimate(CARD_ESTIMATE)
                             .keep_built(self.open_menu_key()),
                         )
-                        .padding(design::with_vertical_rail(Padding {
-                            top: space::XS,
-                            ..Padding::from([0.0, space::XS])
-                        })),
+                        // Room on every side for the ring keyboard focus
+                        // draws around a card, at either end of the lane.
+                        .padding(design::with_vertical_rail(Padding::new(space::XS))),
                     )
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
@@ -2412,40 +2411,53 @@ fn notice<'a>(text: String, ink: fn(&Theme) -> iced::widget::text::Style) -> Ele
 }
 
 /// A raised card that lifts on hover and stays lifted while its menu is open.
+///
+/// Keyboard focus rings the card rather than lifting it, so the card the
+/// keyboard is on can be told from the one under the pointer and from the
+/// one whose menu is open.
 pub(crate) fn card_style(selected: bool) -> cosmic::theme::Button {
-    fn appearance(theme: &Theme, lifted: bool, selected: bool) -> widget::button::Style {
+    fn appearance(
+        theme: &Theme,
+        focused: bool,
+        lifted: bool,
+        selected: bool,
+    ) -> widget::button::Style {
         let mut fill = design::raised(theme);
         if lifted || selected {
             let on: iced::Color = theme.current_container().on.into();
             fill = design::mix(fill, on, if selected { 0.08 } else { 0.04 });
         }
-        widget::button::Style {
-            background: Some(iced::Background::Color(fill)),
-            border_radius: design::RADIUS_S.into(),
-            border_width: design::BORDER_WIDTH,
-            border_color: if selected {
-                design::accent_color(theme)
-            } else {
-                design::hairline(theme)
+        crate::ui_controls::focus_ring(
+            widget::button::Style {
+                background: Some(iced::Background::Color(fill)),
+                border_radius: design::RADIUS_S.into(),
+                border_width: design::BORDER_WIDTH,
+                border_color: if selected {
+                    design::accent_color(theme)
+                } else {
+                    design::hairline(theme)
+                },
+                text_color: Some(theme.current_container().on.into()),
+                ..design::button_style()
             },
-            text_color: Some(theme.current_container().on.into()),
-            ..design::button_style()
+            focused,
+            theme,
+        )
+    }
+    // Noncapturing closures, one class per selection, keep the boxed styles
+    // free of allocation for a board of many cards.
+    fn class<const SELECTED: bool>() -> cosmic::theme::Button {
+        cosmic::theme::Button::Custom {
+            active: Box::new(|focused, theme| appearance(theme, focused, false, SELECTED)),
+            disabled: Box::new(|theme| appearance(theme, false, false, SELECTED)),
+            hovered: Box::new(|focused, theme| appearance(theme, focused, true, SELECTED)),
+            pressed: Box::new(|focused, theme| appearance(theme, focused, true, SELECTED)),
         }
     }
     if selected {
-        cosmic::theme::Button::Custom {
-            active: Box::new(|_, theme| appearance(theme, false, true)),
-            disabled: Box::new(|theme| appearance(theme, false, true)),
-            hovered: Box::new(|_, theme| appearance(theme, true, true)),
-            pressed: Box::new(|_, theme| appearance(theme, true, true)),
-        }
+        class::<true>()
     } else {
-        cosmic::theme::Button::Custom {
-            active: Box::new(|focused, theme| appearance(theme, focused, false)),
-            disabled: Box::new(|theme| appearance(theme, false, false)),
-            hovered: Box::new(|_, theme| appearance(theme, true, false)),
-            pressed: Box::new(|_, theme| appearance(theme, true, false)),
-        }
+        class::<false>()
     }
 }
 
@@ -2535,6 +2547,45 @@ fn now_unix_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::work::{Comparison, Dirty, Project, PullRequest};
+
+    /// Keyboard focus rings a card and leaves its fill alone, so the card
+    /// the keyboard is on never looks like the one under the pointer, and
+    /// a focused card whose menu is open still shows both (#3660).
+    #[test]
+    fn a_focused_card_is_ringed_not_lifted() {
+        for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+            for selected in [false, true] {
+                let cosmic::theme::Button::Custom {
+                    active,
+                    hovered,
+                    pressed,
+                    ..
+                } = card_style(selected)
+                else {
+                    panic!("a custom style");
+                };
+                let resting = active(false, &theme);
+                let focused = active(true, &theme);
+                let hovered_card = hovered(false, &theme);
+                assert_eq!(resting.outline_width, 0.0);
+                assert!(focused.outline_width > 0.0, "selected: {selected}");
+                assert_eq!(focused.outline_color, design::accent_color(&theme));
+                assert_eq!(focused.background, resting.background);
+                assert_eq!(hovered_card.outline_width, 0.0);
+                if !selected {
+                    assert_ne!(focused.background, hovered_card.background);
+                }
+                let both = hovered(true, &theme);
+                assert_eq!(both.background, hovered_card.background);
+                assert!(both.outline_width > 0.0);
+                let pressed_focused = pressed(true, &theme);
+                assert_eq!(pressed_focused.background, hovered_card.background);
+                assert!(pressed_focused.outline_width > 0.0);
+                // An open menu's accent border stays under the ring.
+                assert_eq!(focused.border_color, resting.border_color);
+            }
+        }
+    }
 
     fn item(branch: &str, project: &str) -> Item {
         Item {
