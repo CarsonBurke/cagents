@@ -13977,6 +13977,125 @@ fn a_background_agents_interim_and_final_reports_are_delivered_once_in_either_or
     }
 }
 
+#[test]
+fn a_paused_agents_replay_can_arrive_after_it_resumes_under_the_same_tool() {
+    for (system_run_ids, replay_run_ids, replay_second_pause) in [
+        (true, true, true),
+        (false, false, true),
+        (false, true, true),
+        // A pause with only a system copy is retired when the final pairs.
+        (false, true, false),
+    ] {
+        let mut adapter = Claude::default();
+        adapter
+            .receive(scoped_call(
+                None,
+                "launch",
+                "tool",
+                "Agent",
+                json!({"run_in_background":true}),
+            ))
+            .unwrap();
+        let started = |run: &str| {
+            let mut frame = json!({"type":"system","subtype":"task_started","uuid":format!("start-{run}"),
+                "task_id":"task","tool_use_id":"tool","task_type":"local_agent","is_backgrounded":true});
+            if system_run_ids {
+                frame["run_id"] = json!(run);
+            }
+            frame
+        };
+        adapter.receive(started("a")).unwrap();
+        adapter
+            .receive(scoped_call(
+                None,
+                "foreground",
+                "bash",
+                "Bash",
+                json!({"command":"printf checks"}),
+            ))
+            .unwrap();
+
+        let [pause_a, pause_b] = interim_notifications("tool", "task");
+        let final_report = notification_frame("final", "tool", "task", "completed");
+        for (run, resume, mut replay, body, note, status) in [
+            (
+                "a",
+                Some("b"),
+                pause_a,
+                "So far",
+                INTERIM_NOTE_TEXT,
+                ToolStatus::Waiting,
+            ),
+            (
+                "b",
+                Some("c"),
+                pause_b,
+                "So far",
+                INTERIM_NOTE_TEXT,
+                ToolStatus::Waiting,
+            ),
+            (
+                "c",
+                None,
+                final_report,
+                "Exact report",
+                FINAL_NOTE_TEXT,
+                ToolStatus::Succeeded,
+            ),
+        ] {
+            let mut system = json!({"type":"system","subtype":"task_notification","uuid":format!("report-{run}"),
+                "task_id":"task","tool_use_id":"tool","status":"completed","summary":body,"note":note});
+            if system_run_ids {
+                system["run_id"] = json!(run);
+            }
+            let shown = adapter.receive(system).unwrap();
+            assert_eq!(notification_agent_statuses(&shown, "tool"), [status]);
+            assert!(matches!(
+                &deliveries(&shown)[..],
+                [(Role::User, ItemContent::Delivery { kind: DeliveryKind::Report, body: shown, .. })]
+                    if shown == body
+            ));
+            if let Some(next_run) = resume {
+                let resumed = adapter.receive(started(next_run)).unwrap();
+                assert_eq!(
+                    notification_agent_statuses(&resumed, "tool"),
+                    [ToolStatus::Running]
+                );
+            }
+            if run == "b" && !replay_second_pause {
+                continue;
+            }
+            if run == "c" && !replay_second_pause {
+                assert!(
+                    adapter
+                        .delivered_task_endings
+                        .iter()
+                        .any(|ending| ending.status == ToolStatus::Waiting),
+                    "the first final report leaves room for a delayed pause replay"
+                );
+            }
+            replay["isReplay"] = json!(true);
+            if replay_run_ids {
+                replay["origin"]["runId"] = json!(run);
+            }
+            let duplicate = adapter.receive(replay).unwrap();
+            assert!(
+                !deliveries(&duplicate)
+                    .iter()
+                    .any(|(_, content)| matches!(content, ItemContent::Delivery { .. })),
+                "duplicate report for run {run}, system_run_ids={system_run_ids}, replay_run_ids={replay_run_ids}"
+            );
+        }
+        assert!(
+            adapter
+                .delivered_task_endings
+                .iter()
+                .all(|ending| ending.status != ToolStatus::Waiting),
+            "the paired final report leaves no unidentified pause receipts"
+        );
+    }
+}
+
 fn check_background_ending(
     name: &str,
     task_type: &str,

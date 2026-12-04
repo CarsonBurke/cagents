@@ -5209,13 +5209,26 @@ impl Claude {
                 self.delivered_task_endings.remove(index);
                 return false;
             }
-        } else if let Some(first) = self
-            .delivered_task_endings
-            .iter()
-            .rev()
-            .find(|ending| matches(ending))
-        {
-            return first.source == source;
+        } else if let Some(index) = self.delivered_task_endings.iter().rposition(matches) {
+            let first = &self.delivered_task_endings[index];
+            if first.source == source {
+                return true;
+            }
+            let run = if run.is_empty() { &first.run } else { run }.to_owned();
+            let tool = if tool.is_empty() { &first.tool } else { tool }.to_owned();
+            // Once both copies of the final report have arrived, retire
+            // older unmatched pauses for its run. Leave newer receipts in
+            // place in case the task has already resumed.
+            let mut before_final = index;
+            self.delivered_task_endings.retain(|ending| {
+                let earlier = before_final > 0;
+                before_final = before_final.saturating_sub(1);
+                !(earlier
+                    && ending.task == task
+                    && ending.status == ToolStatus::Waiting
+                    && ending.same_run(&run, &tool))
+            });
+            return false;
         }
         if fresh {
             let current = !self.notice_predates_restart(tool, task);
@@ -10028,10 +10041,12 @@ impl Claude {
                         if ending.task != task {
                             return true;
                         }
-                        // Keep identifiable receipts for a delayed copy of the
-                        // old ending. An unlabelled ending belongs to this run.
+                        // A queued pause can replay after the same tool starts
+                        // again, even when Claude omitted the earlier run ID.
                         ending.current = !run.is_empty() && ending.run == run;
-                        !ending.run.is_empty() || (!ending.tool.is_empty() && ending.tool != tool)
+                        !ending.run.is_empty()
+                            || (!ending.tool.is_empty()
+                                && (ending.tool != tool || ending.status == ToolStatus::Waiting))
                     });
                     let remember = |tasks: &mut VecDeque<String>, kept: bool| {
                         tasks.retain(|known| known != task);
