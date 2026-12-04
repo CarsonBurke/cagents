@@ -510,7 +510,7 @@ fn snapshot_output_preserves_its_partial_terminal_state_for_the_next_delta() {
             ("before🦀\r", "after", "before🦀\nafter"),
         ] {
             let mut adapter = adapter();
-            adapter.busy = true;
+            adapter.observe_scalar_busy(true);
             adapter.receive(output_window_started("")).unwrap();
             adapter.receive(output_window_delta("old\u{1b}[")).unwrap();
             match snapshot {
@@ -563,7 +563,7 @@ fn small_marker_budgets_still_retain_the_latest_complete_utf8_tail() {
 fn repeated_native_started_replaces_clipped_window_and_partial_decoder_together() {
     for whole_turn in [false, true] {
         let mut adapter = adapter();
-        adapter.busy = true;
+        adapter.observe_scalar_busy(true);
         adapter.receive(output_window_started("")).unwrap();
         let source = large_window_output();
         adapter.receive(output_window_delta(&source)).unwrap();
@@ -591,7 +591,7 @@ fn repeated_native_started_replaces_clipped_window_and_partial_decoder_together(
 #[test]
 fn native_started_snapshot_retains_original_clipping_accounting_for_next_delta() {
     let mut adapter = adapter();
-    adapter.busy = true;
+    adapter.observe_scalar_busy(true);
     let mut source = large_window_output();
     adapter.receive(output_window_started(&source)).unwrap();
     assert_window_accounting(&adapter, &source);
@@ -604,7 +604,7 @@ fn native_started_snapshot_retains_original_clipping_accounting_for_next_delta()
 fn active_history_hydration_retains_clipping_window_without_replacing_live_owner() {
     for existing in [false, true] {
         let mut adapter = adapter();
-        adapter.busy = true;
+        adapter.observe_scalar_busy(true);
         let mut source = large_window_output();
         if existing {
             adapter.receive(output_window_started("")).unwrap();
@@ -895,9 +895,9 @@ print(json.dumps({'frames': frames, 'replies': {
     for frame in &frames[..pause] {
         active.receive(frame.clone()).unwrap();
     }
-    assert!(active.parser.busy);
+    assert!(active.parser.activity.is_busy());
     assert!(
-        active.parser.children["child-exact"].busy,
+        active.parser.children["child-exact"].activity.is_busy(),
         "the pause must represent actual delegated work"
     );
     assert_eq!(
@@ -968,8 +968,8 @@ fn rejected_turn_start_releases_optimistic_activity_for_sign_in_recovery() {
         |event| matches!(event, Event::Status { busy: false, detail } if detail == "Turn failed")
     ));
     assert!(rejected.events.iter().any(|event| matches!(event, Event::Error { message, fatal: false } if chat::requires_sign_in(crate::agent::Provider::Codex, message))));
-    assert!(!adapter.busy);
-    assert!(adapter.turn.is_none());
+    assert!(!adapter.activity.is_busy());
+    assert!(adapter.turn().is_none());
     assert!(
         adapter
             .command(Command::Prompt {
@@ -1007,19 +1007,16 @@ fn rejected_turn_start_does_not_settle_a_newer_provider_turn() {
                 json!({"id":request["id"],"error":{"code":-32000,"message":"Old request failed"}}),
             )
             .unwrap();
-        assert!(!rejected.events.iter().any(|event| matches!(
-            event,
-            Event::Status { .. }
-                | Event::Waiting(_)
-                | Event::TurnSettled
-                | Event::TurnFinished { .. }
-        )));
-        assert_eq!(adapter.lifecycle_revision, revision);
-        assert_eq!(adapter.busy, !completed);
-        assert_eq!(
-            adapter.turn.as_deref(),
-            (!completed).then_some("newer-turn")
+        assert!(
+            !rejected
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
         );
+        assert_eq!(rejected.released_reservation.is_some(), completed);
+        assert_eq!(adapter.lifecycle_revision, revision);
+        assert_eq!(adapter.activity.is_busy(), !completed);
+        assert_eq!(adapter.turn(), (!completed).then_some("newer-turn"));
     }
 }
 
@@ -1032,6 +1029,7 @@ fn supported_thread_names_follow_only_the_exact_codex_conversation() {
     adapter
         .thread_state(
             &json!({"id":"thread-exact","name":"Encrypted bundle review","status":{"type":"idle"}}),
+            true,
             true,
             &mut restored,
         )
@@ -1558,7 +1556,7 @@ fn a_history_page_answered_during_a_turn_start_does_not_take_a_held_stop() {
         "history must leave the held stop waiting for the new turn"
     );
     assert_eq!(adapter.held_stop(), HeldStop::Waiting);
-    assert!(adapter.turn.is_none());
+    assert!(adapter.turn().is_none());
 
     let answered = adapter
         .receive(json!({"id":start_id,"result":{"turn":{"id":"new"}}}))
@@ -1589,32 +1587,32 @@ fn a_history_page_requested_during_a_turn_start_names_no_turn() {
     let mut history = Step::default();
     adapter.history(&mut history, None).unwrap();
     adapter.receive(json!({"id":history.writes[0]["id"],"result":{"data":[{"id":"old","status":"inProgress","items":[]}],"nextCursor":null}})).unwrap();
-    assert!(adapter.turn.is_none());
+    assert!(adapter.turn().is_none());
 }
 
 #[test]
 fn history_names_the_newest_in_progress_turn_only() {
     for (status, expected) in [("inProgress", Some("newer")), ("completed", None)] {
         let mut adapter = adapter();
-        adapter.busy = true;
+        adapter.observe_scalar_busy(true);
         let mut history = Step::default();
         adapter.history(&mut history, None).unwrap();
         assert_eq!(history.writes[0]["params"]["sortDirection"], "desc");
         adapter.receive(json!({"id":history.writes[0]["id"],"result":{"data":[{"id":"newer","status":status,"items":[]},{"id":"older","status":"inProgress","items":[]}],"nextCursor":null}})).unwrap();
-        assert_eq!(adapter.turn.as_deref(), expected);
+        assert_eq!(adapter.turn(), expected);
     }
 }
 
 #[test]
 fn an_earlier_history_page_never_names_the_current_turn() {
     let mut adapter = adapter();
-    adapter.busy = true;
+    adapter.observe_scalar_busy(true);
     let mut history = Step::default();
     adapter
         .history(&mut history, Some("older-page".into()))
         .unwrap();
     adapter.receive(json!({"id":history.writes[0]["id"],"result":{"data":[{"id":"old","status":"inProgress","items":[]}],"nextCursor":null}})).unwrap();
-    assert!(adapter.turn.is_none());
+    assert!(adapter.turn().is_none());
 }
 
 #[test]
@@ -1626,7 +1624,7 @@ fn a_history_page_requested_before_a_lifecycle_change_names_no_turn() {
     adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"other","status":"completed","items":[]}}})).unwrap();
     adapter.receive(json!({"method":"thread/status/changed","params":{"threadId":"thread-exact","status":{"type":"active"}}})).unwrap();
     adapter.receive(json!({"id":history.writes[0]["id"],"result":{"data":[{"id":"old","status":"inProgress","items":[]}],"nextCursor":null}})).unwrap();
-    assert!(adapter.turn.is_none());
+    assert!(adapter.turn().is_none());
     assert_eq!(
         adapter.command(Command::Interrupt).err().as_deref(),
         Some("There is no known active Codex turn to interrupt")
@@ -1644,7 +1642,7 @@ fn attach_still_names_its_active_turn() {
         },
     );
     adapter.receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","status":{"type":"active"}},"initialTurnsPage":{"data":[{"id":"newer","status":"inProgress","items":[]}],"nextCursor":null}}})).unwrap();
-    assert_eq!(adapter.turn.as_deref(), Some("newer"));
+    assert_eq!(adapter.turn(), Some("newer"));
 }
 
 #[test]
@@ -1660,15 +1658,131 @@ fn notification_history_and_scalar_idle_cannot_replace_exact_live_turn_proof() {
     let id = request.writes[0]["id"].clone();
     adapter.receive(start("new-b")).unwrap();
     adapter.receive(json!({"id":id,"result":{"data":[{"id":"old-a","status":"inProgress","items":[]}],"nextCursor":null}})).unwrap();
-    assert_eq!(adapter.turn.as_deref(), Some("new-b"));
+    assert_eq!(adapter.turn(), Some("new-b"));
     assert_eq!(adapter.turn_boundary.current(), Some("new-b"));
     let old = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"old-a","status":"completed","items":[]}}})).unwrap();
     assert!(old.suppress_current_notification);
-    adapter.receive(json!({"method":"thread/status/changed","params":{"threadId":"thread-exact","status":{"type":"idle"}}})).unwrap();
-    assert!(adapter.turn.is_none());
+    let idle = adapter.receive(json!({"method":"thread/status/changed","params":{"threadId":"thread-exact","status":{"type":"idle"}}})).unwrap();
+    assert!(
+        !idle
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Status { busy: false, .. }))
+    );
+    assert_eq!(adapter.turn(), Some("new-b"));
+    let next_prompt = || Command::Prompt {
+        text: "Next prompt".into(),
+        attachments: vec![],
+        mode: PromptMode::Send,
+    };
+    assert!(adapter.command(next_prompt()).is_err());
     let current = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"new-b","status":"completed","items":[]}}})).unwrap();
     assert!(!current.suppress_current_notification);
     assert!(current.events.iter().any(|event| matches!(event, Event::TurnFinished { key, .. } if key.as_deref() == Some("codex:thread-exact:new-b"))));
+    assert!(adapter.command(next_prompt()).is_ok());
+}
+
+#[test]
+fn parent_thread_loss_retires_activity_without_settling_an_exact_managed_run() {
+    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+
+    for (status, message) in [
+        ("systemError", "Codex reported a system error"),
+        ("notLoaded", "Thread not loaded"),
+    ] {
+        let mut adapter = adapter();
+        let run = crate::model::RunId::new();
+        let submitted = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Managed work".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        adapter
+            .receive(json!({"id":submitted.writes[0]["id"],"result":{"turn":{"id":"older"}}}))
+            .unwrap();
+        adapter
+            .receive(
+                json!({"method":"item/started","params":{"threadId":"thread-exact",
+            "turnId":"older","item":{"type":"commandExecution","id":"command",
+            "command":"printf offline","cwd":"/tmp","status":"inProgress","commandActions":[]}}}),
+            )
+            .unwrap();
+
+        let loss = adapter
+            .receive(json!({"method":"thread/status/changed","params":{
+                "threadId":"thread-exact","status":{"type":status}
+            }}))
+            .unwrap();
+        assert!(loss.events.contains(&Event::TurnSettled));
+        assert!(loss.events.iter().any(|event| matches!(event,
+            Event::Status { busy: false, detail } if detail == message
+        )));
+        assert!(loss.events.iter().any(|event| matches!(event,
+            Event::Item(item) if item.content.status() == Some(ToolStatus::Stopped)
+        )));
+        assert!(
+            !loss
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnFinished { .. } | Event::Execution { .. }))
+        );
+        assert!(adapter.turn().is_none());
+        assert!(adapter.turn_boundary.current().is_none());
+        assert!(!adapter.activity.is_busy());
+
+        adapter
+            .receive(
+                json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":"newer","status":"inProgress","items":[]}}}),
+            )
+            .unwrap();
+        let completed = adapter
+            .receive(json!({"method":"turn/completed","params":{
+                "threadId":"thread-exact","turn":{"id":"older","status":"completed","items":[]}
+            }}))
+            .unwrap();
+        assert!(completed.suppress_current_notification);
+        assert!(!completed.events.contains(&Event::TurnSettled));
+        assert!(completed.events.iter().any(|event| matches!(event,
+            Event::Execution { run: actual, event: ProviderEvent::Finished { outcome: Kind::Succeeded } }
+            if *actual == run
+        )));
+        assert_eq!(adapter.turn(), Some("newer"));
+    }
+}
+
+#[test]
+fn a_stale_thread_read_cannot_retire_a_newer_parent_turn() {
+    for status in ["systemError", "notLoaded"] {
+        let mut adapter = adapter();
+        let refresh = adapter.command(Command::Refresh).unwrap();
+        let read = refresh
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/read")
+            .unwrap();
+        adapter
+            .receive(
+                json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":"newer","status":"inProgress","items":[]}}}),
+            )
+            .unwrap();
+        let stale = adapter
+            .receive(json!({"id":read["id"],"result":{"thread":{
+                "id":"thread-exact","status":{"type":status},"canAcceptDirectInput":true
+            }}}))
+            .unwrap();
+        assert!(!stale.events.iter().any(|event| matches!(
+            event,
+            Event::TurnSettled | Event::Status { busy: false, .. }
+        )));
+        assert_eq!(adapter.turn(), Some("newer"));
+    }
 }
 
 #[test]
@@ -1713,7 +1827,7 @@ fn an_adopted_turn_can_settle_after_scalar_idle_without_confirming_a_start() {
             }}))
             .unwrap(),
     );
-    assert!(current.turn.is_none());
+    assert_eq!(current.turn(), Some("adopted"));
     let final_turn = json!({"id":"adopted","status":"completed","items":[
         {"id":"answer","type":"agentMessage","text":"Work completed."}
     ]});
@@ -1813,7 +1927,7 @@ fn notification_pending_request_promotes_only_its_exact_early_completion() {
             .project(&accepted.events);
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0].preview, "Exact B final response");
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
 }
 
 #[test]
@@ -1908,8 +2022,18 @@ fn notification_early_managed_result_cannot_replace_a_newer_current_turn() {
         .find(|frame| frame["method"] == "turn/start")
         .unwrap()["id"]
         .clone();
-    adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact",
-        "turn":{"id":"early-b","status":"completed","items":[{"id":"b-answer","type":"agentMessage","text":"B result retained"}]}}})).unwrap();
+    let completion = |id: &str| {
+        json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+        "turn":{"id":id,"status":"completed","items":[{"id":"b-answer","type":"agentMessage","text":"B result retained"}]}}})
+    };
+    adapter.receive(completion("early-b")).unwrap();
+    for index in 1..MAX_EARLY_TURNS {
+        adapter
+            .receive(completion(&format!("other-{index}")))
+            .unwrap();
+    }
+    // This is the same candidate, even when the retained result set is full.
+    adapter.receive(completion("early-b")).unwrap();
     adapter
         .receive(
             json!({"method":"turn/started","params":{"threadId":"thread-exact",
@@ -1920,14 +2044,21 @@ fn notification_early_managed_result_cannot_replace_a_newer_current_turn() {
         .receive(json!({"id":request,"result":{"turn":{"id":"early-b"}}}))
         .unwrap();
     assert!(accepted.suppress_current_notification);
-    assert_eq!(adapter.turn.as_deref(), Some("new-c"));
-    assert!(adapter.busy);
+    assert_eq!(adapter.turn(), Some("new-c"));
+    assert!(adapter.activity.is_busy());
     assert!(!accepted.events.iter().any(|event| matches!(
         event,
         Event::TurnFinished { .. } | Event::Status { busy: false, .. }
     )));
     assert!(accepted.events.iter().any(|event| matches!(event, Event::Execution { run: current, event: ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded } } if *current == run)));
     assert!(accepted.events.iter().any(|event| matches!(event, Event::Item(item) if matches!(&item.content, ItemContent::Text { text, .. } if text == "B result retained"))));
+    let repeated = adapter.receive(completion("early-b")).unwrap();
+    assert!(
+        !repeated
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Execution { .. }))
+    );
 }
 
 #[test]
@@ -2460,11 +2591,11 @@ fn adapter() -> Codex {
         default_reasoning: Default::default(),
         pricing: Default::default(),
         turn_pricing: Default::default(),
-        turn: None,
+        history_turn: None,
         held_stop: HeldStop::None,
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
-        busy: false,
+        activity: ParentActivity::default(),
         compaction_starting: false,
         tracked_compaction: None,
         compaction_attribution_lost: false,
@@ -2692,11 +2823,11 @@ fn terminal_child_errors_keep_exact_provider_notices_without_claiming_lifecycle(
                 observed.writes.is_empty(),
                 "A diagnostic never retries or sends a command"
             );
-            assert!(parent.busy);
-            assert_eq!(parent.turn.as_deref(), Some("parent-turn"));
+            assert!(parent.activity.is_busy());
+            assert_eq!(parent.turn(), Some("parent-turn"));
             let child = &parent.children["child-thread"];
-            assert!(child.busy && child.subagent_waiting);
-            assert_eq!(child.turn.as_deref(), Some("child-turn"));
+            assert!(child.activity.is_busy() && child.subagent_waiting);
+            assert_eq!(child.turn(), Some("child-turn"));
             assert_eq!(child.subagent_status, Some(ToolStatus::Running));
             assert_eq!(child.subagent_detail, "Waiting for your answer");
         }
@@ -3118,7 +3249,9 @@ fn sparse_child_diagnostic_shapes_preserve_exact_fallback_without_lifecycle_clai
                 );
             }
             assert!(observed.writes.is_empty());
-            assert!(!parent.busy && !parent.children["child-thread"].busy);
+            assert!(
+                !parent.activity.is_busy() && !parent.children["child-thread"].activity.is_busy()
+            );
         }
     }
 }
@@ -3384,7 +3517,7 @@ fn child_discovery_cannot_replay_active_metadata_over_idle_hydration() {
     let mut parent = adapter();
     let started = parent.receive(json!({"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"thread-exact","agentNickname":"Scout","status":{"type":"active"}}}})).unwrap();
     let hydrated = parent.receive(json!({"id":started.writes[0]["id"],"result":{"thread":{"id":"child","status":{"type":"idle"}},"initialTurnsPage":{"data":[],"nextCursor":null}}})).unwrap();
-    assert!(!parent.children["child"].busy);
+    assert!(!parent.children["child"].activity.is_busy());
     assert!(hydrated.events.iter().any(|event| matches!(
         event,
         Event::Subagent {
@@ -3416,8 +3549,8 @@ fn native_prompt_late_ack_does_not_claim_a_new_active_turn_without_an_id() {
     adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"old","status":"completed","items":[]}}})).unwrap();
     adapter.receive(json!({"method":"thread/status/changed","params":{"threadId":"thread-exact","status":{"type":"active"}}})).unwrap();
     adapter.receive(json!({"id":sent.writes[0]["id"],"result":{"turn":{"id":"old","status":"inProgress","items":[]}}})).unwrap();
-    assert!(adapter.busy);
-    assert_eq!(adapter.turn, None);
+    assert!(adapter.activity.is_busy());
+    assert_eq!(adapter.turn(), None);
     assert!(adapter.turn_boundary.current().is_none());
 }
 
@@ -3520,13 +3653,10 @@ fn delayed_interactive_stop_only_targets_a_named_parent_turn() {
     );
 }
 
-/// Codex names a turn only once it has started. A stop given while the
-/// turn's start is unanswered waits for that name, whichever of the start's
-/// answer or its notification brings it first, even once the thread has
-/// reported itself active, and is sent once. A start that
-/// fails leaves nothing to stop.
+/// A shared server names turns in notices without identifying the local
+/// start request. A held Stop waits for the one reply that binds its target.
 #[test]
-fn a_stop_given_before_a_turn_starts_interrupts_it_once_named() {
+fn a_stop_given_before_a_turn_starts_interrupts_the_acknowledged_turn_once() {
     let prompt = |adapter: &mut Codex| {
         let step = adapter
             .command(Command::Prompt {
@@ -3557,6 +3687,18 @@ fn a_stop_given_before_a_turn_starts_interrupts_it_once_named() {
     let request = prompt(&mut adapter);
     let stop = adapter.command(Command::Interrupt).unwrap();
     assert!(stop.writes.is_empty(), "no turn to name yet");
+    let idle = adapter
+        .receive(json!({"method":"thread/status/changed","params":{
+            "threadId":"thread-exact","status":{"type":"idle"}
+        }}))
+        .unwrap();
+    assert!(adapter.activity.is_busy());
+    assert!(
+        !idle
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Status { busy: false, .. }))
+    );
     let answered = adapter
         .receive(json!({"id":request,"result":{"turn":{"id":"turn-a"}}}))
         .unwrap();
@@ -3569,20 +3711,25 @@ fn a_stop_given_before_a_turn_starts_interrupts_it_once_named() {
 
     let request = prompt(&mut adapter);
     adapter.command(Command::Interrupt).unwrap();
-    let started = adapter
-        .receive(
-            json!({"method":"turn/started","params":{"threadId":"thread-exact",
-            "turn":{"id":"turn-b","status":"inProgress","items":[]}}}),
-        )
-        .unwrap();
-    assert_eq!(
-        interrupts(&started),
-        vec![json!({"threadId":"thread-exact","turnId":"turn-b"})]
-    );
+    let start = |id: &str| {
+        json!({"method":"turn/started","params":{"threadId":"thread-exact",
+        "turn":{"id":id,"status":"inProgress","items":[]}}})
+    };
+    let started = adapter.receive(start("unrelated")).unwrap();
+    assert!(interrupts(&started).is_empty());
+    assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+    adapter.receive(finish("unrelated")).unwrap();
+    let started = adapter.receive(start("turn-b")).unwrap();
+    assert!(interrupts(&started).is_empty());
     let answered = adapter
         .receive(json!({"id":request,"result":{"turn":{"id":"turn-b"}}}))
         .unwrap();
-    assert!(interrupts(&answered).is_empty(), "stopped once");
+    assert_eq!(
+        interrupts(&answered),
+        vec![json!({"threadId":"thread-exact","turnId":"turn-b"})]
+    );
+    let repeated = adapter.receive(start("turn-b")).unwrap();
+    assert!(interrupts(&repeated).is_empty(), "stopped once");
     adapter.receive(finish("turn-b")).unwrap();
 
     // The thread can report itself active before the start's answer, which
@@ -3645,6 +3792,245 @@ fn a_stop_given_before_a_turn_starts_interrupts_it_once_named() {
         .unwrap();
     assert!(interrupts(&answered).is_empty(), "nothing left to stop");
     assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+
+    let request = prompt(&mut adapter);
+    adapter.command(Command::Interrupt).unwrap();
+    adapter.receive(start("turn-e")).unwrap();
+    adapter.receive(finish("turn-e")).unwrap();
+    adapter.receive(start("later-turn")).unwrap();
+    let answered = adapter
+        .receive(json!({"id":request,"result":{"turn":{"id":"turn-e"}}}))
+        .unwrap();
+    assert!(interrupts(&answered).is_empty());
+    assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+    assert_eq!(adapter.turn(), Some("later-turn"));
+}
+
+#[test]
+fn stop_pressed_after_terminal_notice_waits_for_the_exact_ack_and_then_drops() {
+    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+
+    for managed in [false, true] {
+        let mut adapter = adapter();
+        let run = crate::model::RunId::new();
+        let prompt = Command::Prompt {
+            text: "Work".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+        let submitted = if managed {
+            adapter.command_for_run(run, prompt).unwrap()
+        } else {
+            adapter.command(prompt).unwrap()
+        };
+        let notice = |method, id, status| {
+            json!({"method":method,"params":{"threadId":"thread-exact",
+                "turn":{"id":id,"status":status,"items":[]}}})
+        };
+        adapter
+            .receive(notice("turn/started", "owned", "inProgress"))
+            .unwrap();
+        adapter
+            .receive(notice("turn/completed", "owned", "completed"))
+            .unwrap();
+        if managed {
+            adapter
+                .receive(notice("turn/started", "other", "inProgress"))
+                .unwrap();
+        }
+
+        let stop = if managed {
+            adapter.interrupt_run(run).unwrap()
+        } else {
+            adapter.command(Command::Interrupt).unwrap()
+        };
+        assert!(stop.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let ack = adapter
+            .receive(json!({"id":submitted.writes[0]["id"],"result":{"turn":{"id":"owned"}}}))
+            .unwrap();
+        assert!(ack.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+        assert_eq!(adapter.turn(), managed.then_some("other"));
+        assert_eq!(ack.events.iter().filter(|event| matches!(event,
+            Event::Execution { run: actual, event: ProviderEvent::Finished { outcome: Kind::Succeeded } }
+            if *actual == run
+        )).count(), usize::from(managed));
+    }
+}
+
+#[test]
+fn held_stop_is_dropped_when_older_terminal_ids_exceed_the_request_bound() {
+    let mut adapter = adapter();
+    let submitted = adapter
+        .command(Command::Prompt {
+            text: "Work".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    for index in 0..=MAX_EARLY_TURNS {
+        let id = format!("turn-{index}");
+        adapter
+            .receive(
+                json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":id,"status":"inProgress","items":[]}}}),
+            )
+            .unwrap();
+        adapter
+            .receive(
+                json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+            "turn":{"id":id,"status":"completed","items":[]}}}),
+            )
+            .unwrap();
+    }
+    assert!(
+        adapter
+            .command(Command::Interrupt)
+            .unwrap()
+            .writes
+            .is_empty()
+    );
+    let ack = adapter
+        .receive(json!({"id":submitted.writes[0]["id"],
+        "result":{"turn":{"id":format!("turn-{MAX_EARLY_TURNS}")}}}))
+        .unwrap();
+    assert!(ack.writes.is_empty());
+    assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+}
+
+#[test]
+fn managed_completion_and_held_stop_follow_the_request_across_start_orderings() {
+    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+
+    #[derive(Clone, Copy)]
+    enum Fact {
+        Accepted,
+        OtherTurnStarted,
+        Completed,
+    }
+    use Fact::*;
+
+    for order in [
+        &[Accepted, OtherTurnStarted, Completed][..],
+        &[Accepted, Completed, OtherTurnStarted],
+        &[OtherTurnStarted, Accepted, Completed],
+        &[OtherTurnStarted, Completed, Accepted],
+        &[Completed, Accepted, OtherTurnStarted],
+        &[Completed, OtherTurnStarted, Accepted],
+        &[OtherTurnStarted, Completed],
+        &[Completed, OtherTurnStarted],
+    ] {
+        let mut adapter = adapter();
+        let run = crate::model::RunId::new();
+        let sent = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Run".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        assert!(
+            adapter
+                .command(Command::Interrupt)
+                .unwrap()
+                .writes
+                .is_empty()
+        );
+        let mut settled = Vec::new();
+        let mut stop_targets = Vec::new();
+        let mut accepted = false;
+        let mut completed = false;
+        let mut expect_stop = false;
+        for fact in order {
+            let frame = match fact {
+                Accepted => {
+                    accepted = true;
+                    expect_stop = !completed;
+                    json!({"id":sent.writes[0]["id"],"result":{"turn":{"id":"owned"}}})
+                }
+                OtherTurnStarted => json!({"method":"turn/started","params":{
+                    "threadId":"thread-exact","turn":{"id":"newer","status":"inProgress","items":[]}
+                }}),
+                Completed => {
+                    completed = true;
+                    json!({"method":"turn/completed","params":{
+                        "threadId":"thread-exact","turn":{"id":"owned","status":"completed","items":[]}
+                    }})
+                }
+            };
+            let copies = if matches!(fact, Completed) { 2 } else { 1 };
+            for _ in 0..copies {
+                let step = adapter.receive(frame.clone()).unwrap();
+                settled.extend(step.events.into_iter().filter_map(|event| match event {
+                    Event::Execution {
+                        run: id,
+                        event: ProviderEvent::Finished { outcome },
+                    } => Some((id, outcome)),
+                    _ => None,
+                }));
+                stop_targets.extend(step.writes.into_iter().filter_map(|frame| {
+                    (frame["method"] == "turn/interrupt").then(|| frame["params"]["turnId"].clone())
+                }));
+            }
+            if !accepted {
+                assert!(settled.is_empty());
+                assert!(stop_targets.is_empty());
+            }
+            if accepted && completed {
+                assert_eq!(settled, [(run, Kind::Succeeded)]);
+            }
+        }
+        if expect_stop {
+            assert_eq!(stop_targets, [json!("owned")]);
+        } else {
+            assert!(stop_targets.is_empty());
+        }
+        assert_eq!(adapter.turn(), Some("newer"));
+    }
+}
+
+#[test]
+fn a_managed_stop_never_targets_a_different_visible_codex_turn() {
+    for accepted in [false, true] {
+        let mut adapter = adapter();
+        let run = crate::model::RunId::new();
+        let sent = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Managed run".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let ack = json!({"id":sent.writes[0]["id"],"result":{"turn":{"id":"owned"}}});
+        if accepted {
+            adapter.receive(ack.clone()).unwrap();
+        }
+        adapter
+            .receive(json!({"method":"turn/started","params":{
+                "threadId":"thread-exact","turn":{"id":"foreign","status":"inProgress","items":[]}
+            }}))
+            .unwrap();
+        assert!(adapter.interrupt_run(crate::model::RunId::new()).is_err());
+        let requested = adapter.interrupt_run(run).unwrap();
+        let delivered = if accepted {
+            requested
+        } else {
+            assert!(requested.writes.is_empty());
+            adapter.receive(ack).unwrap()
+        };
+        assert_eq!(delivered.writes.len(), 1);
+        assert_eq!(delivered.writes[0]["method"], "turn/interrupt");
+        assert_eq!(delivered.writes[0]["params"]["turnId"], "owned");
+        assert_eq!(adapter.turn(), Some("foreign"));
+    }
 }
 
 /// A child is a thread of its own: stopping it interrupts its turn alone,
@@ -3653,7 +4039,8 @@ fn a_stop_given_before_a_turn_starts_interrupts_it_once_named() {
 fn stopping_a_child_interrupts_only_its_own_turn() {
     let mut parent = adapter();
     parent.thread = Some("parent".into());
-    parent.turn = Some("parent-turn".into());
+    parent.history_turn = Some("parent-turn".into());
+    parent.observe_scalar_busy(true);
     parent.ready = true;
     for (id, turn) in [
         ("busy-child", Some("child-turn")),
@@ -3663,7 +4050,8 @@ fn stopping_a_child_interrupts_only_its_own_turn() {
         let mut child = adapter();
         child.thread = Some(id.into());
         child.is_child = true;
-        child.turn = turn.map(str::to_owned);
+        child.history_turn = turn.map(str::to_owned);
+        child.observe_scalar_busy(turn.is_some());
         parent.children.insert(id.into(), Box::new(child));
     }
     assert!(parent.capabilities().stop_subagent);
@@ -3713,15 +4101,9 @@ fn stopping_a_child_interrupts_only_its_own_turn() {
         .receive(json!({"id":stop.writes[0]["id"],"result":{}}))
         .unwrap();
     assert!(acknowledged.events.is_empty());
-    assert_eq!(parent.turn.as_deref(), Some("parent-turn"));
-    assert_eq!(
-        parent.children["sibling"].turn.as_deref(),
-        Some("sibling-turn")
-    );
-    assert_eq!(
-        parent.children["busy-child"].turn.as_deref(),
-        Some("child-turn")
-    );
+    assert_eq!(parent.turn(), Some("parent-turn"));
+    assert_eq!(parent.children["sibling"].turn(), Some("sibling-turn"));
+    assert_eq!(parent.children["busy-child"].turn(), Some("child-turn"));
     let cancel = parent.command(Command::Interrupt).unwrap();
     assert_eq!(
         cancel.writes[0]["params"],
@@ -3748,8 +4130,8 @@ fn native_prompt_late_ack_and_old_completion_cannot_reactivate_or_stop_a_new_tur
             adapter.receive(start("new")).unwrap();
         }
         let ack = adapter.receive(json!({"id":sent.writes[0]["id"],"result":{"turn":{"id":"old","status":"inProgress","items":[]}}})).unwrap();
-        assert_eq!(adapter.busy, newer);
-        assert_eq!(adapter.turn.as_deref(), newer.then_some("new"));
+        assert_eq!(adapter.activity.is_busy(), newer);
+        assert_eq!(adapter.turn(), newer.then_some("new"));
         assert!(
             !ack.events
                 .iter()
@@ -3763,8 +4145,8 @@ fn native_prompt_late_ack_and_old_completion_cannot_reactivate_or_stop_a_new_tur
                     .iter()
                     .any(|event| matches!(event, Event::TurnSettled))
             );
-            assert!(adapter.busy);
-            assert_eq!(adapter.turn.as_deref(), Some("new"));
+            assert!(adapter.activity.is_busy());
+            assert_eq!(adapter.turn(), Some("new"));
             assert!(!adapter.active_items.is_empty());
             let current = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"new","status":"completed","items":[]}}})).unwrap();
             assert!(
@@ -3775,6 +4157,30 @@ fn native_prompt_late_ack_and_old_completion_cannot_reactivate_or_stop_a_new_tur
             );
         }
     }
+}
+
+#[test]
+fn a_late_ack_releases_actor_admission_after_the_turn_already_completed() {
+    let mut adapter = adapter();
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "Prompt".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let (_, snapshot) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+        Box::new(adapter),
+        vec![
+            json!({"method":"turn/started","params":{"threadId":"thread-exact",
+                "turn":{"id":"owned","status":"inProgress","items":[]}}}),
+            json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+                "turn":{"id":"owned","status":"completed","items":[]}}}),
+            json!({"id":sent.writes[0]["id"],"result":{"turn":{"id":"owned","status":"inProgress"}}}),
+        ],
+        false,
+    );
+    assert!(!snapshot.busy);
 }
 
 #[test]
@@ -3812,7 +4218,7 @@ fn child_hydration_buffers_live_output_and_routes_unique_rpc_ids() {
         .unwrap();
     assert!(replied.events.is_empty());
     let stale = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"child-exact","turn":{"id":"older","status":"failed","items":[]}}})).unwrap();
-    assert!(adapter.children["child-exact"].busy);
+    assert!(adapter.children["child-exact"].activity.is_busy());
     assert!(!stale.events.iter().any(|event| matches!(
         event,
         Event::Subagent {
@@ -3972,9 +4378,9 @@ fn queue_mutations_and_forks_use_exact_provider_identifiers() {
             })
             .is_err()
     );
-    adapter.busy = true;
+    adapter.observe_scalar_busy(true);
     assert!(adapter.command(Command::Branch { id: None }).is_err());
-    adapter.busy = false;
+    adapter.observe_scalar_busy(false);
     let fork = adapter
         .command(Command::Branch {
             id: Some("completed-turn".into()),
@@ -4957,7 +5363,7 @@ fn listed_descendants_are_read_after_their_parents_and_not_loaded_is_not_running
             adapter.children["grandchild"].subagent_status,
             Some(ToolStatus::Succeeded)
         );
-        assert!(adapter.children["grandchild"].turn.is_none());
+        assert!(adapter.children["grandchild"].turn().is_none());
     }
 }
 
@@ -4986,7 +5392,7 @@ fn a_failed_child_read_settles_a_recorded_child_but_not_a_live_one() {
         });
         assert_eq!(settled, !live);
         let child = &parent.children["child"];
-        assert_eq!(child.busy, live);
+        assert_eq!(child.activity.is_busy(), live);
         assert_eq!(
             child.subagent_status,
             Some(if live {
@@ -5132,7 +5538,7 @@ fn child_history_recovers_failed_and_interrupted_outcomes_without_rewinding_live
         let mut page = Step::default();
         child.page(&json!({"data":[{"id":"oldest","status":"completed","items":[]}],"nextCursor":null}), &mut page, true).unwrap();
         assert_eq!(child.subagent_status, Some(expected));
-        child.observe_thread_status(&json!({"type":"active"}));
+        child.observe_thread_status(&json!({"type":"active"}), &mut Step::default());
         child
             .page(
                 &json!({"data":[{"id":"latest","status":outcome,"items":[]}],"nextCursor":null}),
@@ -5141,7 +5547,7 @@ fn child_history_recovers_failed_and_interrupted_outcomes_without_rewinding_live
             )
             .unwrap();
         assert_eq!(child.subagent_status, Some(ToolStatus::Running));
-        assert!(child.busy);
+        assert!(child.activity.is_busy());
     }
 }
 
@@ -5350,12 +5756,9 @@ fn active_child_history_fallback_names_the_newest_turn_to_stop() {
     assert_eq!(resumed.writes[0]["method"], "thread/turns/list");
     assert!(resumed.writes[0]["params"]["cursor"].is_null());
     assert_eq!(resumed.writes[0]["params"]["sortDirection"], "desc");
-    assert!(parent.children["child-exact"].turn.is_none());
+    assert!(parent.children["child-exact"].turn().is_none());
     parent.receive(json!({"id":resumed.writes[0]["id"],"result":{"data":[{"id":"newer","status":"inProgress","items":[]},{"id":"older","status":"inProgress","items":[]}],"nextCursor":null}})).unwrap();
-    assert_eq!(
-        parent.children["child-exact"].turn.as_deref(),
-        Some("newer")
-    );
+    assert_eq!(parent.children["child-exact"].turn(), Some("newer"));
     let stopped = parent
         .command(Command::StopSubagent {
             id: "child-exact".into(),
@@ -5381,7 +5784,7 @@ fn active_child_history_fallback_with_completed_newest_turn_has_no_turn_to_stop(
     assert!(resumed.writes[0]["params"]["cursor"].is_null());
     assert_eq!(resumed.writes[0]["params"]["sortDirection"], "desc");
     parent.receive(json!({"id":resumed.writes[0]["id"],"result":{"data":[{"id":"newer","status":"completed","items":[]},{"id":"older","status":"inProgress","items":[]}],"nextCursor":null}})).unwrap();
-    assert!(parent.children["child-exact"].turn.is_none());
+    assert!(parent.children["child-exact"].turn().is_none());
     assert_eq!(
         parent
             .command(Command::StopSubagent {
@@ -5693,7 +6096,7 @@ fn permission_picker_updates_both_codex_policies() {
         "threadSettings": {"approvalPolicy":"on-failure","sandboxPolicy":{"type":"workspaceWrite"}}
     }})).unwrap();
     assert!(custom.events.contains(&Event::PermissionMode(None)));
-    adapter.busy = true;
+    adapter.observe_scalar_busy(true);
     assert!(
         adapter
             .command(Command::SetPermissionMode {
@@ -5761,7 +6164,7 @@ fn accepted_run_waits_for_its_exact_turn_even_when_completion_precedes_ack() {
         })
         .collect::<Vec<_>>();
     assert_eq!(texts, ["Owned answer"]);
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
     assert!(adapter.execution.is_none());
 }
 
@@ -5790,7 +6193,7 @@ fn initial_scalar_activation_before_early_completion_keeps_exact_ack_authority()
         assert!(acknowledged.events.iter().any(|event| matches!(event,
             Event::TurnFinished { key, outcome: crate::notifications::Kind::Succeeded } if key.as_deref() == Some("codex:thread-exact:owned")
         )));
-        assert!(!adapter.busy);
+        assert!(!adapter.activity.is_busy());
         assert_eq!(acknowledged.events.iter().filter(|event| matches!(event,
             Event::Execution { run: actual, event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded } } if *actual == run
         )).count(), usize::from(managed));
@@ -5799,7 +6202,13 @@ fn initial_scalar_activation_before_early_completion_keeps_exact_ack_authority()
 
 #[test]
 fn superseded_early_completion_cannot_reclaim_notification_authority_after_idle() {
-    for supersession in ["active", "metadata-active", "systemError", "closed"] {
+    for supersession in [
+        "active",
+        "metadata-active",
+        "systemError",
+        "notLoaded",
+        "closed",
+    ] {
         for managed in [false, true] {
             let mut adapter = adapter();
             let run = crate::model::RunId::new();
@@ -5855,7 +6264,7 @@ fn superseded_early_completion_cannot_reclaim_notification_authority_after_idle(
             );
             assert_eq!(adapter.lifecycle_revision, revision);
             assert!(adapter.turn_boundary.current().is_none());
-            assert!(!adapter.busy);
+            assert!(!adapter.activity.is_busy());
             assert_eq!(acknowledged.events.iter().filter(|event| matches!(event,
                 Event::Execution { run: actual, event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded } } if *actual == run
             )).count(), usize::from(managed));
@@ -5912,7 +6321,7 @@ fn managed_completion_publishes_final_content_once_per_step_in_either_ack_order(
             Event::Execution { run: actual, event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Failed } } if *actual == run
         )).count(), 1, "{:?}", final_step.events);
         assert!(adapter.execution.is_none());
-        assert!(!adapter.busy);
+        assert!(!adapter.activity.is_busy());
     }
 }
 
@@ -5946,12 +6355,12 @@ fn managed_late_ack_settles_its_run_without_claiming_new_unidentified_work() {
         Event::TurnFinished { .. } | Event::Status { busy: false, .. }
     )));
     assert!(adapter.execution.is_none());
-    assert!(adapter.busy && adapter.subagent_waiting);
+    assert!(adapter.activity.is_busy() && adapter.subagent_waiting);
     assert_eq!(adapter.lifecycle_revision, revision);
-    assert!(adapter.turn.is_none() && adapter.turn_boundary.current().is_none());
+    assert!(adapter.turn().is_none() && adapter.turn_boundary.current().is_none());
     adapter.receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"new","status":"inProgress","items":[]}}})).unwrap();
     let finished = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"new","status":"completed","items":[]}}})).unwrap();
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
     assert!(finished.events.iter().any(|event| matches!(
         event,
         Event::TurnFinished {
@@ -5975,9 +6384,9 @@ fn child_buffered_new_turn_supersedes_its_initial_active_history_binding() {
         Some("new")
     );
     parent.receive(json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"old","status":"failed","items":[]}}})).unwrap();
-    assert!(parent.children["child"].busy);
+    assert!(parent.children["child"].activity.is_busy());
     let completed = parent.receive(json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"new","status":"completed","items":[]}}})).unwrap();
-    assert!(!parent.children["child"].busy);
+    assert!(!parent.children["child"].activity.is_busy());
     assert!(completed.events.iter().any(|event| matches!(event, Event::Subagent { id, status: Some(ToolStatus::Succeeded), .. } if id == "child")));
 }
 
@@ -6709,7 +7118,7 @@ fn an_answer_after_the_parent_thread_closes_is_a_no_op() {
 #[test]
 fn command_output_reaches_the_transcript_without_terminal_escapes() {
     let mut adapter = adapter();
-    adapter.busy = true;
+    adapter.observe_scalar_busy(true);
     let item = json!({"id":"0","type":"commandExecution","command":"cargo build","cwd":"/tmp","status":"inProgress","aggregatedOutput":"\u{1b}[1mStart\u{1b}[0m\n"});
     let mut page = Step::default();
     adapter.page(&json!({"data":[{"id":"turn-a","status":"inProgress","items":[item]}],"nextCursor":"older"}),&mut page, false).unwrap();
@@ -6927,7 +7336,7 @@ fn paired_fork_rollout_preserves_completed_work_and_the_interrupted_turn() {
 #[test]
 fn resumed_step_and_final_history_use_same_turn_scoped_identity() {
     let mut adapter = adapter();
-    adapter.busy = true;
+    adapter.observe_scalar_busy(true);
     let item = json!({"id":"0","type":"commandExecution","command":"echo hello","cwd":"/tmp","status":"inProgress","aggregatedOutput":"hel"});
     let mut page = Step::default();
     adapter.page(&json!({"data":[{"id":"turn-a","status":"inProgress","items":[item]}],"nextCursor":"older"}),&mut page, false).unwrap();
@@ -6946,7 +7355,7 @@ fn resumed_step_and_final_history_use_same_turn_scoped_identity() {
 #[test]
 fn long_active_turn_history_tracks_only_running_tools() {
     let mut adapter = adapter();
-    adapter.busy = true;
+    adapter.observe_scalar_busy(true);
     let mut items: Vec<_> = (0..MAX_ACTIVE_ITEMS + 32)
         .map(|index| json!({"id":index.to_string(),"type":"commandExecution","command":"echo done","cwd":"/repo","status":"completed","aggregatedOutput":"done"}))
         .collect();
@@ -6998,7 +7407,7 @@ fn orchestrating_turn_outlives_the_live_tool_bound() {
         }
     };
     let mut adapter = adapter();
-    adapter.busy = true;
+    adapter.observe_scalar_busy(true);
     let mut items: Vec<_> = (0..MAX_ACTIVE_ITEMS * 2).map(auxiliary).collect();
     items.push(json!({"id":"running","type":"commandExecution","command":"echo live","cwd":"/repo","status":"inProgress","aggregatedOutput":"start"}));
     let turn = json!({"id":"long","status":"inProgress","items":items});
@@ -7027,7 +7436,7 @@ fn orchestrating_turn_outlives_the_live_tool_bound() {
 #[test]
 fn running_tools_past_the_bound_go_unheld_without_ending_the_session() {
     let mut adapter = adapter();
-    adapter.busy = true;
+    adapter.observe_scalar_busy(true);
     let command = |index: usize, status: &str| json!({"id":index.to_string(),"type":"commandExecution","command":"sleep 1","cwd":"/repo","status":status,"aggregatedOutput":""});
     for index in 0..=MAX_ACTIVE_ITEMS {
         let started = adapter.receive(json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn","item":command(index, "inProgress")}})).unwrap();
@@ -7052,7 +7461,7 @@ fn running_tools_past_the_bound_go_unheld_without_ending_the_session() {
 #[test]
 fn active_turn_history_releases_tools_that_completed_unseen() {
     let mut adapter = adapter();
-    adapter.busy = true;
+    adapter.observe_scalar_busy(true);
     let command = |status: &str| json!({"id":"cmd","type":"commandExecution","command":"echo hi","cwd":"/repo","status":status,"aggregatedOutput":"hi"});
     adapter.receive(json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn","item":command("inProgress")}})).unwrap();
     adapter.receive(json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"thread-exact","turnId":"turn","itemId":"cmd","delta":"\u{1b}["}})).unwrap();
@@ -7103,7 +7512,7 @@ fn oversized_tool_output_keeps_stream_and_completion_alive() {
     ));
     assert!(adapter.active_items.is_empty());
     adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"turn","status":"completed","items":[]}}})).unwrap();
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
 }
 
 #[test]
@@ -8011,14 +8420,14 @@ fn active_model_turn_completed_before_ack_is_confirmed_without_restarting() {
         .receive(json!({"id":request,"result":{"turn":{"id":"chosen"}}}))
         .unwrap();
     assert_active_model_selection(&adapter, Some("override-model"), Some("high"));
-    assert!(!adapter.busy);
-    assert!(adapter.turn.is_none());
+    assert!(!adapter.activity.is_busy());
+    assert!(adapter.turn().is_none());
     assert!(adapter.turn_boundary.current().is_none());
     let duplicate = adapter
         .receive(active_model_turn_started("chosen"))
         .unwrap();
     assert!(duplicate.suppress_current_notification);
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
 }
 
 #[test]
@@ -8035,7 +8444,7 @@ fn active_model_turn_settled_duplicate_cannot_claim_a_new_scalar_lifecycle() {
             "threadId":"thread-exact","status":{"type":"active","activeFlags":[]}
         }}))
         .unwrap();
-    assert!(adapter.busy);
+    assert!(adapter.activity.is_busy());
     let lifecycle = adapter.lifecycle_revision;
     let notifications = adapter.notification_revision;
     let stale = adapter
@@ -8045,7 +8454,7 @@ fn active_model_turn_settled_duplicate_cannot_claim_a_new_scalar_lifecycle() {
     assert_eq!(adapter.lifecycle_revision, lifecycle);
     assert_eq!(adapter.notification_revision, notifications);
     assert!(adapter.turn_boundary.current().is_none());
-    assert!(adapter.turn.is_none());
+    assert!(adapter.turn().is_none());
     assert_active_model_selection(&adapter, Some("override-model"), Some("high"));
 }
 
@@ -8175,8 +8584,8 @@ fn catalog_default_reasoning_is_reported_separately_from_selected_effort() {
 #[test]
 fn changing_model_never_sends_control_to_a_running_turn() {
     let mut adapter = adapter();
-    adapter.busy = true;
-    adapter.turn = Some("active".into());
+    adapter.observe_scalar_busy(true);
+    adapter.history_turn = Some("active".into());
     let change = adapter
         .command(Command::SetModel {
             model: "model".into(),
@@ -8218,8 +8627,8 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
             .unwrap()
     };
     let mut adapter = adapter();
-    adapter.busy = true;
-    adapter.turn = Some("active".into());
+    adapter.observe_scalar_busy(true);
+    adapter.history_turn = Some("active".into());
     // Not before Codex has named the turn it runs.
     assert!(!adapter.courier_steers());
     adapter.turn_boundary.confirm_start("active");
@@ -8288,7 +8697,6 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
             })
             .is_err()
     );
-    adapter.turn = Some("next".into());
     adapter.turn_boundary.confirm_start("next");
     assert!(adapter.courier_steers());
     // Nor is anything but a steering prompt sent as one.

@@ -368,7 +368,10 @@ fn a_completed_tail_from_disk_and_live_has_one_row_in_either_order() {
             resident.apply_step(reader.refresh_metadata().unwrap());
             assert_completed_tail(&resident.items());
         }
-        resident.apply_step(reader.receive(live).unwrap());
+        let completed = reader.receive(live).unwrap();
+        assert!(!completed.events.contains(&Event::TurnStarted));
+        assert!(!completed.events.contains(&Event::TurnStartConfirmed));
+        resident.apply_step(completed);
         if !disk_first {
             resident.apply_step(reader.refresh_metadata().unwrap());
         }

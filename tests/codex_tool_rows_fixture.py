@@ -610,6 +610,21 @@ class CodexToolRowsFixture(unittest.TestCase):
                     scenario.request({"id": 1, "method": "turn/start", "params": {
                         "threadId": scenario.thread}}, home)
 
+    def test_stale_parent_idle_is_sent_before_the_pause_without_changing_turn_history(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            Path(home, "fixture-stale-idle").touch()
+            scenario = PEER["Scenario"]()
+            replies = scenario.request({"id": 1, "method": "turn/start", "params": {
+                "threadId": scenario.thread}}, home)
+            pause = next(index for index, reply in enumerate(replies) if "_sleep" in reply)
+            sent = self.publish(scenario, replies[:pause], scenario.playback(replies))
+            self.assertEqual(sent[-1], {"method": "thread/status/changed", "params": {
+                "threadId": scenario.thread, "status": {"type": "idle"}}})
+            self.assertEqual(scenario.latest["status"], "inProgress")
+            self.publish(scenario, replies[pause + 1:], scenario.playback(replies))
+            self.assertEqual(scenario.latest["status"], "completed")
+
     def test_a_held_turn_start_answers_after_its_delay_and_accepts_a_steer_once_known(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
             Path(home, ".cagents-fixture-root").touch()

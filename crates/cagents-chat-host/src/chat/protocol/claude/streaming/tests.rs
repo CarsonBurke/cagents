@@ -1,7 +1,7 @@
 use super::super::Adapter;
 use super::super::tests::{
-    assert_scoped_body, correlation_history, errors, scoped_call, scoped_item, scoped_result,
-    stream, stream_message,
+    assert_scoped_body, busy_activity, correlation_history, errors, scoped_call, scoped_item,
+    scoped_result, stream, stream_message,
 };
 use super::*;
 use crate::chat::runtime::history_test::HistoryHarness;
@@ -328,7 +328,7 @@ fn valid_stream_tools_still_overflow_the_block_budget_nonfatally() {
                         .count(),
                     MAX_TOOLS - count
                 );
-                assert!(adapter.busy && adapter.streams.by_parent[""].truncated);
+                assert!(adapter.activity.is_busy() && adapter.streams.by_parent[""].truncated);
             }
         }
     }
@@ -460,7 +460,7 @@ fn valid_stream_delta_overflow_keeps_unknown_indices_and_next_text_usable() {
 #[test]
 fn a_post_turn_summary_does_not_fail_the_turn() {
     let mut adapter = Claude {
-        busy: true,
+        activity: busy_activity(),
         ..Claude::default()
     };
     adapter.receive(json!({"type":"assistant","uuid":"00000000-0000-4000-8000-000000000002","message":{"id":"m","role":"assistant","content":[{"type":"text","text":"ready"}]}})).unwrap();
@@ -492,13 +492,13 @@ fn a_post_turn_summary_does_not_fail_the_turn() {
             ..
         }
     )));
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
 }
 
 #[test]
 fn unknown_frames_do_not_interrupt_a_streamed_turn() {
     let mut adapter = Claude {
-        busy: true,
+        activity: busy_activity(),
         ..Claude::default()
     };
     for frame in [
@@ -561,7 +561,7 @@ fn unknown_frames_do_not_interrupt_a_streamed_turn() {
             .iter()
             .any(|event| matches!(event, Event::Error { .. }))
     );
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
 
     let message = adapter.receive(json!({"type":"assistant","uuid":"unknown-body","message":{"role":"assistant","content":[{"type":"future_content","payload":"private protocol payload"}]}})).unwrap();
     assert!(
@@ -1119,7 +1119,7 @@ fn a_parent_result_preserves_background_child_streams() {
         .unwrap();
     assert!(adapter.streams.by_parent.is_empty());
     assert!(stream_block_counts(&adapter).0 == 0);
-    assert!(!adapter.busy);
+    assert!(!adapter.activity.is_busy());
 }
 
 /// Claude Code closes a message it abandons mid-stream, but a message

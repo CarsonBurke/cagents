@@ -748,9 +748,9 @@ fn real_retained_claude_update_preview_preserves_pre_id_and_active_turns() {
 /// first, as a frame spanning several reads looks to the actor. Only the
 /// replaced lines differ from the ordinary fixture provider.
 const SPLIT_THIRD_FRAME: (&str, &str) = (
-    r#"            send({'type':'assistant','uuid':f'frame-{index}','message':{'id':f'frame-{index}','role':'assistant','content':[{'type':'text','text':f'FRAME_{index:03}|'}]}})
+    r#"            send({'type':'assistant','uuid':message_id,'message':{'id':message_id,'role':'assistant','content':[{'type':'text','text':f'FRAME_{index:03}|'}]}})
             with (root/'produced').open('a') as log: log.write(str(index)+'\n')"#,
-    r#"            frame={'type':'assistant','uuid':f'frame-{index}','message':{'id':f'frame-{index}','role':'assistant','content':[{'type':'text','text':f'FRAME_{index:03}|'}]}}
+    r#"            frame={'type':'assistant','uuid':message_id,'message':{'id':message_id,'role':'assistant','content':[{'type':'text','text':f'FRAME_{index:03}|'}]}}
             if index==2:
                 line=json.dumps(frame)
                 sys.stdout.write(line[:len(line)//2]); sys.stdout.flush()

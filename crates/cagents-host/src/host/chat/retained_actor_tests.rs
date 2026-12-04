@@ -1642,12 +1642,14 @@ for line in sys.stdin:
             # The provider dies mid-turn, as under an out-of-memory kill. The
             # marker is consumed first, so a resumed provider answers normally.
             (root/'stop-on-prompt').unlink()
-            send({'type':'assistant','uuid':'stopping','message':{'id':'stopping','role':'assistant','content':[{'type':'text','text':'STOPPING|'}]}})
+            message_id=f'stopping-{received}'
+            send({'type':'assistant','uuid':message_id,'message':{'id':message_id,'role':'assistant','content':[{'type':'text','text':'STOPPING|'}]}})
             import signal
             os.kill(os.getpid(), signal.SIGKILL)
         send({'type':'command_lifecycle','command_uuid':received,'state':'started','session_id':session,'uuid':'lifecycle-'+received})
         for index in range(40):
-            send({'type':'assistant','uuid':f'frame-{index}','message':{'id':f'frame-{index}','role':'assistant','content':[{'type':'text','text':f'FRAME_{index:03}|'}]}})
+            message_id=f'frame-{received}-{index}'
+            send({'type':'assistant','uuid':message_id,'message':{'id':message_id,'role':'assistant','content':[{'type':'text','text':f'FRAME_{index:03}|'}]}})
             with (root/'produced').open('a') as log: log.write(str(index)+'\n')
             gate=root/'lease-third-frame-gate'
             if index==2 and gate.exists():
@@ -1663,7 +1665,7 @@ for line in sys.stdin:
             # Claude Code's live background tasks, which it reports when they change.
             send({'type':'system','subtype':'background_tasks_changed','uuid':'level-'+received,'session_id':session,'tasks':json.loads(level.read_text())})
             level.unlink()
-        send({'type':'result','uuid':'final','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
+        send({'type':'result','uuid':f'final-{received}','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
         (root/'provider-done').write_text('done')
 finish_history_on_close()
 "#).unwrap();

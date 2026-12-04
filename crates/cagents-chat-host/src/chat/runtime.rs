@@ -4445,6 +4445,10 @@ impl Actor {
                 _ => None,
             };
             let scoped_interrupt = matches!(command, ActorCommand::InterruptTurn { .. });
+            let interrupted_run = match &command {
+                ActorCommand::Interrupt { run, .. } => *run,
+                _ => None,
+            };
             // A steer the agent refuses, such as one that reaches a turn
             // before the provider has named it, is the courier's to retry,
             // not the conversation's error.
@@ -4784,6 +4788,8 @@ impl Actor {
             let was_selecting_first_model = self.adapter.first_model_pending();
             let prepared = if scoped_interrupt {
                 self.adapter.interrupt_interactive_turn()
+            } else if let Some(run) = interrupted_run {
+                self.adapter.interrupt_run(run)
             } else if tracked_compaction.is_some() {
                 self.adapter.tracked_compaction()
             } else if courier_steer {
@@ -5157,6 +5163,7 @@ impl Actor {
             writes,
             events,
             notification_preview: None,
+            released_reservation: None,
             history_append: None,
             compaction: None,
             suppress_current_notification: false,
@@ -5392,11 +5399,28 @@ impl Actor {
                 continue;
             }
             if let Event::Execution { run, event } = event {
-                if let crate::agent_execution::ProviderEvent::Started { key } = event {
-                    let update = self.execution.start(run, key)?;
-                    (self.notify)(Update::Execution { run, update });
-                } else {
-                    execution_events.push((run, event));
+                use crate::{agent_execution::ProviderEvent, notifications::Kind};
+                match event {
+                    ProviderEvent::Started { key } => {
+                        let update = self.execution.start(run, key)?;
+                        (self.notify)(Update::Execution { run, update });
+                    }
+                    ProviderEvent::Finished {
+                        outcome: Kind::Interrupted,
+                    } => {
+                        // Capture the old conversation's usage before a
+                        // following Reset or Session can replace it.
+                        let usage = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .usage
+                            .clone();
+                        self.execution.settle(run, usage)?;
+                        let update = self.execution.finish(run, Kind::Interrupted)?;
+                        (self.notify)(Update::Execution { run, update });
+                    }
+                    event => execution_events.push((run, event)),
                 }
                 continue;
             }
@@ -5542,6 +5566,13 @@ impl Actor {
             if let Some(message) = fatal {
                 frame_error.get_or_insert(message);
             }
+        }
+        if let Some(detail) = step.released_reservation {
+            self.apply(Event::Waiting(false));
+            self.apply(Event::Status {
+                busy: false,
+                detail,
+            });
         }
         if !addresses.is_empty() && self.agent_addresses.learn(addresses) {
             (self.notify)(Update::AgentAddresses(self.agent_addresses.list()));

@@ -1,4 +1,61 @@
-use super::{ActivityStamp, NamedTurnBoundary, ParentActivity};
+use super::{ActivityStamp, NamedTurnBoundary, ParentActivity, TurnStart};
+
+#[test]
+fn a_reserved_start_is_confirmed_once_until_the_turn_retires() {
+    let mut start = TurnStart::default();
+    assert!(!start.is_started());
+    assert!(start.begin());
+    assert!(start.is_started());
+    assert!(!start.is_confirmed());
+    assert!(!start.begin());
+    assert!(start.confirm());
+    assert!(!start.confirm());
+    assert!(start.is_confirmed());
+
+    start.reset();
+    assert!(!start.is_started());
+    assert!(start.begin());
+    assert!(start.confirm());
+}
+
+#[test]
+fn a_provider_idle_sample_does_not_release_local_input_custody() {
+    let mut activity = ParentActivity::default();
+    let requested = activity.stamp();
+    activity.set_reserved(true);
+    assert!(activity.is_busy());
+    for stamp in [requested, activity.stamp()] {
+        activity.observe_snapshot(stamp, Some(false), Some(false));
+        assert!(activity.is_busy());
+    }
+    activity.set_reserved(false);
+    assert!(!activity.is_busy());
+}
+
+#[test]
+fn a_reserved_turn_can_confirm_without_releasing_a_successor_reservation() {
+    let mut activity = ParentActivity::default();
+    assert!(activity.reserve_turn());
+    assert!(!activity.reserve_turn());
+    assert!(!activity.turn_started());
+    activity.observe_snapshot(activity.stamp(), Some(false), Some(false));
+    assert!(activity.is_busy());
+    assert!(activity.confirm_turn());
+    assert!(!activity.confirm_turn());
+    assert!(activity.turn_started());
+
+    activity.set_reserved(true);
+    assert!(activity.end_turn());
+    assert!(!activity.turn_started());
+    assert!(activity.is_busy());
+    assert!(!activity.end_turn());
+    assert!(activity.reserve_turn());
+    activity.set_reserved(false);
+    assert!(activity.is_busy());
+    assert!(activity.start_turn());
+    assert!(activity.end_turn());
+    assert!(!activity.is_busy());
+}
 
 #[test]
 fn retiring_an_adopted_turn_preserves_only_the_last_confirmed_start() {
