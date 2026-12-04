@@ -146,6 +146,20 @@ pub(super) fn pause_before_publication(chat: TerminalId) {
     }
 }
 
+thread_local! {
+    static REPLY_ADMISSION_GATE: std::cell::Cell<Option<(
+        crossbeam_channel::Sender<()>,
+        crossbeam_channel::Receiver<()>,
+    )>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn pause_before_reply_admission() {
+    if let Some((paused, resume)) = REPLY_ADMISSION_GATE.with(|gate| gate.take()) {
+        paused.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+}
+
 #[test]
 fn admission_capacity_is_typed_and_keeps_daemon_detail() {
     for (code, recovery) in [
@@ -6521,6 +6535,115 @@ fn text_copy_replies_refuse_other_chat_and_other_response_types() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        handoff_handshake(&mut server, &mut codec);
+        let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatStart { session, .. } = request.request else {
+            panic!("expected chat attachment");
+        };
+        handoff_reply(
+            &mut server,
+            &mut codec,
+            Some(request.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::ChatAttached {
+                    session,
+                    snapshot: Snapshot::default(),
+                },
+            },
+        );
+        server
+    });
+    let (drained, disconnect) = crossbeam_channel::bounded(1);
+    let client = ClientHandle::connect_on(
+        client,
+        omp_card(None, None),
+        Intent::Start,
+        None,
+        false,
+        None,
+        None,
+        None,
+        move |wake| {
+            if matches!(wake, Wake::Disconnected(_)) {
+                drained.send(()).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    let server = peer.join().unwrap();
+
+    let requests = [
+        (
+            (|client: &ClientHandle| client.send(Command::Interrupt))
+                as fn(&ClientHandle) -> Result<(), String>,
+            "Chat is disconnected; exact reattachment is required",
+        ),
+        (
+            |client| {
+                client
+                    .file_changes(Command::LoadFileChanges {
+                        request_id: 1,
+                        after: None,
+                    })
+                    .map(|_| ())
+            },
+            "Chat is disconnected; retained file pages remain readable",
+        ),
+        (
+            |client| client.copy_text(text_copy_source(1, 100)).map(|_| ()),
+            "Chat is disconnected; text copy is unavailable",
+        ),
+    ];
+    let timeout = Duration::from_secs(5);
+    let (paused, parked) = crossbeam_channel::bounded(requests.len());
+    let (resume, ready) = crossbeam_channel::bounded(requests.len());
+    let callers = requests.map(|(request, expected)| {
+        let client = client.clone();
+        let (paused, ready) = (paused.clone(), ready.clone());
+        let (finished, result) = crossbeam_channel::bounded(1);
+        let caller = thread::spawn(move || {
+            REPLY_ADMISSION_GATE.with(|gate| gate.set(Some((paused, ready))));
+            let _ = finished.send(request(&client));
+        });
+        (caller, result, expected)
+    });
+    for _ in &callers {
+        parked
+            .recv_timeout(timeout)
+            .expect("caller reached admission");
+    }
+    // EOF ends the reader while the socket could still accept request writes.
+    server.shutdown(Shutdown::Write).unwrap();
+    disconnect
+        .recv_timeout(timeout)
+        .expect("reader drained replies");
+
+    // Hold the writer to prove callers return at admission, before attempting IO.
+    let writer = client.inner.wire.lock().unwrap();
+    for _ in &callers {
+        resume.send(()).unwrap();
+    }
+    let deadline = Instant::now() + timeout;
+    let results = callers
+        .map(|(caller, result, expected)| (caller, result.recv_deadline(deadline), expected));
+    // Release any caller that regresses into writing so the test can join it.
+    server.shutdown(Shutdown::Read).unwrap();
+    drop(writer);
+    for (caller, result, expected) in results {
+        caller.join().unwrap();
+        assert_eq!(result.expect(expected), Err(expected.to_string()));
+    }
+    assert!(client.inner.pending.lock().unwrap().is_empty());
+    assert!(client.inner.file_pending.lock().unwrap().is_empty());
+    assert!(client.inner.text_copy_pending.lock().unwrap().is_empty());
 }
 
 #[test]
