@@ -3,11 +3,11 @@
 use super::fields::{Detail, Row, seconds, word};
 use super::*;
 use cagents::control::grammar::work::*;
-use cagents::control::{BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 use cagents::work::{
     Board, CheckOutcome, Column, Forge, Item, ItemKey, Keep, PullRequestState, Removal,
     RemovalPlan, Removed, Request, Response, Review, SavedSnapshot, Scope,
 };
+use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 
 /// How long a board may wait on its first scan or a fresh rescan, on top of
 /// daemon's own minute.
@@ -81,7 +81,7 @@ impl Daemon {
         timeout: Duration,
         failed: impl FnOnce(ControlError) -> AppError,
     ) -> Result<Response, AppError> {
-        self.client.work(request, timeout).map_err(failed)
+        work_client::request(&mut self.client, request, timeout).map_err(failed)
     }
 }
 

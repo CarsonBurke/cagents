@@ -43,7 +43,6 @@ mod handshake;
 pub(crate) mod invocation;
 mod launch;
 pub mod transcript_output;
-mod work_client;
 
 #[cfg(test)]
 use handshake::HandshakePolicy;
@@ -55,7 +54,6 @@ pub use launch::{
 #[cfg(target_os = "linux")]
 pub(crate) use launch::{read_ui_launch_handshake, ui_launch_timeout};
 pub use transcript_output::{Arrival, PlacedIn};
-pub use work_client::{BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A complete paged inventory shares this budget, even while every page advances.
@@ -896,6 +894,35 @@ impl ControlClient {
         {
             return Ok((observed, stats));
         }
+        self.next_subscription_event(|message| match message {
+            ServerMessage::DeviceStats {
+                revision: observed,
+                stats,
+            } if observed > revision => Some((observed, stats)),
+            _ => None,
+        })
+    }
+
+    /// Takes the newest board that arrived during a correlated request.
+    pub fn take_work_board_update(&mut self) -> Option<(u64, Box<crate::work::Board>)> {
+        self.observed_work.take()
+    }
+
+    /// Takes the newest conversation list that arrived during a correlated request.
+    pub fn take_conversation_pull_request_update(
+        &mut self,
+    ) -> Option<(u64, Box<crate::work::ConversationPullRequests>)> {
+        self.observed_conversation.take()
+    }
+
+    /// Reads whole frames from a subscribed connection until one event matches.
+    /// Call after the subscribe reply, with no correlated request outstanding.
+    /// An idle subscription can wait indefinitely. Timing out during a frame
+    /// would leave its unread bytes in the stream.
+    pub fn next_subscription_event<T>(
+        &mut self,
+        mut select: impl FnMut(ServerMessage) -> Option<T>,
+    ) -> Result<T, ControlError> {
         self.stream
             .set_read_timeout(None)
             .map_err(ControlError::Configure)?;
@@ -903,12 +930,6 @@ impl ControlClient {
             let envelope = self.read_envelope()?;
             self.validate_pinned_envelope(&envelope)?;
             match envelope.message {
-                ServerMessage::DeviceStats {
-                    revision: observed,
-                    stats,
-                } if observed > revision => return Ok((observed, stats)),
-                // The daemon is about to close this connection; the watcher
-                // reconnects to its successor.
                 ServerMessage::HostShuttingDown => return Err(ControlError::ConnectionClosed),
                 ServerMessage::Error(error) => {
                     return Err(ControlError::Remote {
@@ -917,7 +938,11 @@ impl ControlClient {
                         retryable: error.retryable,
                     });
                 }
-                _ => {}
+                message => {
+                    if let Some(event) = select(message) {
+                        return Ok(event);
+                    }
+                }
             }
         }
     }
@@ -3136,7 +3161,8 @@ impl ControlClient {
         self.request_inner(request, streaming_terminal, None)
     }
 
-    fn request_with_deadline(
+    /// Sends a correlated request within a caller's absolute I/O deadline.
+    pub fn request_with_deadline(
         &mut self,
         request: ClientRequest,
         deadline: Instant,

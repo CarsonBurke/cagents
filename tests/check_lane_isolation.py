@@ -157,6 +157,15 @@ class LaneIsolationTests(unittest.TestCase):
         self.assertIn("the host lane resolves CLI execution (cagents-cli), through:", result.stderr)
         self.assertIn("cagents-host v0.1.0", result.stderr)
 
+    def test_the_daemon_lane_cannot_resolve_the_work_client(self):
+        self.package("crates/cagents-work-client", "cagents-work-client")
+        manifest = self.root / "crates/cagents-host/Cargo.toml"
+        manifest.write_text(manifest.read_text() + 'cagents-work-client = { path = "../cagents-work-client" }\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the host lane resolves the Work board client (cagents-work-client), through:", result.stderr)
+        self.assertIn("cagents-host v0.1.0", result.stderr)
+
     def test_a_host_lane_that_resolves_the_ui_toolkit_fails(self):
         self.write_vars(dict(VARS, host=VARS["host"] + ",cagents/ui"))
         result = self.run_check()
