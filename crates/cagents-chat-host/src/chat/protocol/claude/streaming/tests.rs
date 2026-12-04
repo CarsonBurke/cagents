@@ -8,6 +8,47 @@ use crate::chat::runtime::history_test::HistoryHarness;
 use serde_json::json;
 
 #[test]
+#[ignore = "offline timing replay; run explicitly on fw16 with --ignored --nocapture"]
+fn measure_stream_event_replay() {
+    use std::time::Instant;
+
+    let mut frames = Vec::with_capacity(3_072);
+    for call in 0..512 {
+        let parent = (call % 2 == 1).then_some("child");
+        let input_delta = |fragment: &str| {
+            json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"input_json_delta","partial_json":fragment}})
+        };
+        let events = [
+            json!({"type":"message_start","message":{"id":format!("message-{call}")}}),
+            json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"tool_use","id":format!("tool-{call}"),"name":"Bash","input":{}}}),
+            input_delta(r#"{"command":"echo "#),
+            input_delta(r#"hello"}"#),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_stop"}),
+        ];
+        for (index, event) in events.into_iter().enumerate() {
+            frames.push(
+                json!({"type":"stream_event","uuid":format!("stream-{call}-{index}"),
+                "parent_tool_use_id":parent,"event":event}),
+            );
+        }
+    }
+    assert_eq!(frames.len(), 3_072);
+
+    let mut adapter = Claude::default();
+    let start = Instant::now();
+    let emitted: usize = frames
+        .into_iter()
+        .map(|frame| adapter.receive(frame).unwrap().events.len())
+        .sum();
+    let elapsed = start.elapsed();
+    assert_eq!(emitted, 2_307);
+    eprintln!("Claude stream replay: 3,072 notifications, {emitted} events, {elapsed:?}");
+}
+
+#[test]
 fn stream_event_replay_window_evicts_in_arrival_order_and_clears_on_reset() {
     let mut adapter = Claude::default();
     let start_text = |adapter: &mut Claude| {
