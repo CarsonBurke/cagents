@@ -434,6 +434,7 @@ pub(crate) struct HostState {
     pub(super) chat_bindings: BTreeMap<TerminalId, super::chat::PendingBinding>,
     pub(super) native_closing: BTreeMap<TerminalId, super::chat::NativeClose>,
     pub(super) native_actor_outcomes: Option<super::chat::retained_actor::Broker>,
+    pub(super) native_execution_observations: super::agent_execution::observations::Pending,
     pub(super) native_actor_startups: BTreeMap<TerminalId, super::chat::retained_actor::Startup>,
     pub(super) native_adoption_failures: super::chat::AdoptionFailures,
     pub(crate) agent_observer: Arc<crate::agent::observe::Observer>,
@@ -663,6 +664,7 @@ impl HostState {
             chat_bindings: BTreeMap::new(),
             native_closing: BTreeMap::new(),
             native_actor_outcomes: None,
+            native_execution_observations: Default::default(),
             native_actor_startups: BTreeMap::new(),
             native_adoption_failures: Default::default(),
             agent_observer: Arc::new(crate::agent::observe::Observer::new()),
@@ -4005,14 +4007,14 @@ pub(super) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
                     state
                         .chats
                         .get(&chat.source.id)
-                        .map(|record| record.handle.clone())
+                        .map(|record| (record.handle.clone(), record.execution_instance))
                         .ok_or_else(|| {
                             "Checkpoint native provider disappeared during shutdown".to_string()
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
-        for (chat, handle) in checkpoint.chats.iter_mut().zip(chats) {
+        for (chat, (handle, instance)) in checkpoint.chats.iter_mut().zip(chats) {
             let durable = handle.native_continuity().retains_provider();
             if durable {
                 handle.preserve_for_restart()?;
@@ -4024,6 +4026,7 @@ pub(super) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
                     "Native provider shutdown remains unconfirmed; checkpoint retained".into(),
                 );
             }
+            super::agent_execution::flush_observations(host, chat.source.id, instance)?;
             if durable {
                 // The retained server and every issued alias refer to this exact
                 // launch. A terminal resume recipe describes a new server, not
