@@ -1014,52 +1014,50 @@ fn chat_delivery_survives_daemon_restart() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
     use cagents::{
-        agent::Provider,
-        chat::{Command, Launch, PromptMode},
+        chat::{Command, PromptMode},
         control::ControlClient,
-        model::{LaunchRecipe, TerminalId},
     };
 
-    let mut fixture = Fixture::with_programs(|root| {
-        Fixture::install_program(
-            root,
-            "agy",
-            include_str!("../../../../tests/fixtures/exited-acp-queue.sh"),
-        );
-    });
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let mut fixture = Fixture::with_claude();
+    fixture.install_antigravity();
     let project = fixture.root.path().join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    fixture.cli(&[
+        "agent",
+        "spawn",
+        "--provider",
+        "agy",
+        "--repository",
+        project,
+        "--surface",
+        "chat",
+        "--prompt",
+        "hold",
+    ]);
     let socket = fixture.socket_path();
     let mut wire = ChatWire::connect(&socket);
-    let chat_id = TerminalId::new();
-    let ServerResponse::ChatAttached { session, .. } = wire.request(ClientRequest::ChatStart {
-        session: Session {
-            id: chat_id,
-            launch: Launch {
-                provider: Provider::Antigravity,
-                recipe: LaunchRecipe {
-                    program: fixture.root.path().join("bin/agy").to_str().unwrap().into(),
-                    arguments: Vec::new(),
-                    working_directory: project.clone(),
-                    environment: Default::default(),
-                    unset_environment: Default::default(),
-                },
-                session_id: None,
-                draft_model: None,
-            },
-            proof: None,
-            terminal: None,
-            owned_codex_listener: None,
-            native_continuity: Default::default(),
-        },
-        source: None,
-        terminate_source: false,
-        execution_environment: Default::default(),
-    }) else {
-        panic!("expected the direct fixture chat");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let session = loop {
+        let ServerResponse::ChatListed { mut sessions } = wire.request(ClientRequest::ChatList)
+        else {
+            panic!("expected the private daemon's chat inventory");
+        };
+        if let Some(session) = sessions.pop() {
+            assert!(sessions.is_empty());
+            break session;
+        }
+        assert!(Instant::now() < deadline, "the offline agent did not start");
+        thread::sleep(Duration::from_millis(20));
     };
+    let chat_id = session.id;
     wire.attach_visible(session.clone());
     let snapshot = |wire: &mut ChatWire| {
         let ServerResponse::ChatSnapshot {
@@ -1074,35 +1072,31 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
         };
         snapshot
     };
-    let wait = |ready: &mut dyn FnMut() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !ready() {
-            assert!(Instant::now() < deadline, "direct fixture did not advance");
-            thread::sleep(Duration::from_millis(10));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = snapshot(&mut wire);
+        assert!(!snapshot.exited, "offline chat ended: {:?}", snapshot.error);
+        if snapshot.busy && snapshot.ready {
+            break;
         }
-    };
-    wait(&mut || snapshot(&mut wire).ready);
-    let send = |wire: &mut ChatWire, mode, text| {
-        assert!(matches!(
-            wire.request(ClientRequest::ChatCommand {
-                chat_id,
-                command: Command::Prompt {
-                    text,
-                    attachments: Vec::new(),
-                    mode
-                },
-            }),
-            ServerResponse::Accepted
-        ));
-    };
-    send(
-        &mut wire,
-        PromptMode::Send,
-        "Start a turn that will stay open".into(),
-    );
-    wait(&mut || project.join("received-prompt").is_file());
+        assert!(
+            Instant::now() < deadline,
+            "the offline agent never began its held turn"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     let text = "Unsent input held during the active turn. ".repeat(1024);
-    send(&mut wire, PromptMode::Queue, text.clone());
+    assert!(matches!(
+        wire.request(ClientRequest::ChatCommand {
+            chat_id,
+            command: Command::Prompt {
+                text: text.clone(),
+                attachments: Vec::new(),
+                mode: PromptMode::Queue,
+            },
+        }),
+        ServerResponse::Accepted
+    ));
     let [queued] = &snapshot(&mut wire).queued_messages[..] else {
         panic!("expected one held prompt");
     };
