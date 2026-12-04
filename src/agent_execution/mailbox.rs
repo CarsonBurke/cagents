@@ -1039,7 +1039,7 @@ impl Recognizer {
             .filter(|item| frame_text(item).is_some())
             .collect();
         let (opened, retry) =
-            self.classify(candidates.iter().map(|item| &**item).enumerate(), true);
+            self.classify(candidates.iter().map(|item| &**item).enumerate(), |_| false);
         let retry = retry.into_iter().map(|item| item.id.clone()).collect();
         for (index, content) in opened {
             candidates[index].content = content;
@@ -1050,7 +1050,7 @@ impl Recognizer {
     fn classify<'a>(
         &self,
         items: impl Iterator<Item = (usize, &'a crate::chat::Item)>,
-        check_receipts: bool,
+        deferred: impl Fn(&str) -> bool,
     ) -> (
         Vec<(usize, crate::chat::ItemContent)>,
         Vec<&'a crate::chat::Item>,
@@ -1064,11 +1064,11 @@ impl Recognizer {
             };
             if looks_like_recorded(text) {
                 if self.deliveries.is_some() {
-                    if check_receipts {
+                    if deferred(&item.id) {
+                        retry.push(item);
+                    } else {
                         let text = text.strip_suffix('\n').unwrap_or(text);
                         recorded.push((index, item, text, digest(text)));
-                    } else {
-                        retry.push(item);
                     }
                 }
             } else if let Some(frames) = open_all(text, self) {
@@ -1107,23 +1107,25 @@ impl Recognizer {
                 .iter()
                 .map(std::sync::Arc::as_ref)
                 .enumerate(),
-            true,
+            |_| false,
         );
         replace_snapshot_items(snapshot, opened);
     }
 
     /// As [`Self::recognize_snapshot`], for a transcript read or its update
-    /// on its way to a window. Return the IDs whose receipt lookups were busy
-    /// or deferred. One still encoded is decoded only if its bytes hold a
-    /// frame's opening, and passes as it came if it does not decode.
+    /// on its way to a window. Recorded prompts whose IDs are `deferred` are
+    /// left unverified; every other one is looked up. Return the IDs whose
+    /// receipt lookups were busy or deferred. One still encoded is decoded
+    /// only if its bytes hold a frame's opening, and passes as it came if it
+    /// does not decode.
     pub fn recognize_presentation(
         &self,
         response: crate::terminal_ipc::PreparedResponse,
-        check_receipts: bool,
+        deferred: impl Fn(&str) -> bool,
     ) -> (crate::terminal_ipc::PreparedResponse, Vec<String>) {
         let mut pending = Vec::new();
         let response = recognize_presented(response, OPENING.as_bytes(), |items| {
-            let (opened, retry) = self.classify(items, check_receipts);
+            let (opened, retry) = self.classify(items, &deferred);
             pending.extend(retry.into_iter().map(|item| item.id.clone()));
             opened
         });
@@ -1974,7 +1976,7 @@ mod tests {
         };
         // A helper speaking an older wire answers decoded.
         let (decoded, retry) = recognizer
-            .recognize_presentation(PreparedResponse::Decoded(read(window.clone())), true);
+            .recognize_presentation(PreparedResponse::Decoded(read(window.clone())), |_| false);
         assert!(retry.is_empty());
         let shown = opened(decoded);
         assert_eq!(shown, expected);
@@ -1986,7 +1988,7 @@ mod tests {
         // One speaking this wire answers in bytes.
         let bytes = postcard::to_allocvec(&read(window)).unwrap();
         let (encoded, retry) = recognizer
-            .recognize_presentation(PreparedResponse::EncodedChat { chat_id, bytes }, true);
+            .recognize_presentation(PreparedResponse::EncodedChat { chat_id, bytes }, |_| false);
         assert!(retry.is_empty());
         assert_eq!(opened(encoded), expected);
         // Bytes holding no frame are relayed as they came, undecoded.
@@ -2001,7 +2003,7 @@ mod tests {
                     chat_id,
                     bytes: bytes.clone(),
                 },
-                true,
+                |_| false,
             )
             .0
         {
@@ -2017,7 +2019,7 @@ mod tests {
                         chat_id,
                         bytes: garbled
                     },
-                    true
+                    |_| false
                 )
                 .0,
             PreparedResponse::EncodedChat { .. }
@@ -2038,7 +2040,7 @@ mod tests {
             },
         };
         match recognizer
-            .recognize_presentation(PreparedResponse::Decoded(update), true)
+            .recognize_presentation(PreparedResponse::Decoded(update), |_| false)
             .0
             .decode()
             .unwrap()

@@ -112,9 +112,12 @@ impl RemoteActor {
                 after = None;
                 continue;
             }
-            let check_receipts = state.retries.at.is_none_or(|at| at <= now);
-            let (response, retry) = frames.recognize_presentation(response, check_receipts);
-            if after.is_none() && check_receipts && !state.retries.pending.is_empty() {
+            // During the cooldown only the prompts already waiting on a busy
+            // database wait for it; any other prompt is looked up now.
+            let due = state.retries.at.is_none_or(|at| at <= now);
+            let (response, retry) = frames
+                .recognize_presentation(response, |id| !due && state.retries.pending.contains(id));
+            if after.is_none() && due && !state.retries.pending.is_empty() {
                 if retry.is_empty() && state.repair(&response) {
                     return Ok(response);
                 }

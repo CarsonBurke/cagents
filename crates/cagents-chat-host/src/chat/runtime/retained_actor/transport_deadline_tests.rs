@@ -135,28 +135,38 @@ fn a_contended_legacy_delta_is_repaired_for_each_reader_without_a_new_generation
         state: State::Pending,
         created_ms: 0,
     };
+    let later = Message {
+        id: crate::model::MessageId::new(),
+        body: "Deploy finished.".into(),
+        ..message.clone()
+    };
     let framed = FramedPrompt::batch([&message], 0);
-    receipts
-        .record(chat_id, &framed.evidence(&seal, chat_id))
-        .unwrap();
+    let framed_later = FramedPrompt::batch([&later], 0);
+    for framed in [&framed, &framed_later] {
+        receipts
+            .record(chat_id, &framed.evidence(&seal, chat_id))
+            .unwrap();
+    }
     let recognizer = Arc::new(receipts.recognizer(&seal, vec![chat_id]));
     let writer = rusqlite::Connection::open(&path).unwrap();
     writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
 
-    let item = chat::Item {
-        id: "courier-echo".into(),
+    let echo = |id: &str, text: String| chat::Item {
+        id: id.into(),
         role: chat::Role::User,
         content: chat::ItemContent::Text {
-            text: framed.text,
+            text,
             thinking: false,
             phase: chat::Phase::Final,
         },
         started_at: None,
         at: None,
     };
+    let item = echo("courier-echo", framed.text);
+    let later_item = echo("courier-echo-later", framed_later.text);
     let proxy = actor.clone();
     let helper = thread::spawn(move || {
-        for after in [Some(1), None, None, Some(4)] {
+        for after in [Some(1), Some(2), None, None, Some(4)] {
             let (socket, _) = crate::descriptor::accept(&listener).unwrap();
             let request: Invocation =
                 deadline_io::receive_until(&socket, Instant::now() + TIMEOUT).unwrap();
@@ -182,11 +192,29 @@ fn a_contended_legacy_delta_is_repaired_for_each_reader_without_a_new_generation
                         children: Vec::new(),
                     },
                 },
+                // A later prompt arrives while the first waits out its retry.
+                Some(2) => ServerResponse::ChatUpdate {
+                    chat_id,
+                    update: Presentation {
+                        base_generation: 2,
+                        file_changes_unchanged: true,
+                        metadata: Snapshot {
+                            generation: 3,
+                            ..Default::default()
+                        },
+                        order: vec![item.id.clone(), later_item.id.clone()],
+                        changes: vec![
+                            ItemChange::Replace(item.clone()),
+                            ItemChange::Replace(later_item.clone()),
+                        ],
+                        children: Vec::new(),
+                    },
+                },
                 None => ServerResponse::ChatSnapshot {
                     chat_id,
                     snapshot: Some(Snapshot {
-                        generation: 2,
-                        items: vec![Arc::new(item.clone())],
+                        generation: 3,
+                        items: vec![Arc::new(item.clone()), Arc::new(later_item.clone())],
                         ..Default::default()
                     }),
                 },
@@ -224,6 +252,18 @@ fn a_contended_legacy_delta_is_repaired_for_each_reader_without_a_new_generation
         chat::ItemContent::Text { .. }
     ));
     writer.execute_batch("ROLLBACK").unwrap();
+    // During the cooldown the waiting prompt stays as it was, but a new one
+    // is looked up at once rather than shown raw until the retry.
+    let ServerResponse::ChatUpdate { update, .. } = read(Some(2)) else {
+        panic!("expected the delta during the cooldown");
+    };
+    let cooled = update.apply(&raw).unwrap();
+    assert!(matches!(
+        cooled.items[0].content,
+        chat::ItemContent::Text { .. }
+    ));
+    assert!(matches!(&cooled.items[1].content,
+        chat::ItemContent::Delivery { body, .. } if body == "Deploy finished."));
     let due = actor
         .0
         .reread_at
@@ -234,7 +274,7 @@ fn a_contended_legacy_delta_is_repaired_for_each_reader_without_a_new_generation
     actor.ask_for_due_reread();
     assert!(matches!(notifications.try_recv(), Ok(Update::Presentation)));
 
-    for after in [raw.generation, 1] {
+    for after in [cooled.generation, 1] {
         let ServerResponse::ChatSnapshot {
             snapshot: Some(repaired),
             ..
@@ -242,9 +282,11 @@ fn a_contended_legacy_delta_is_repaired_for_each_reader_without_a_new_generation
         else {
             panic!("expected the full repaired snapshot");
         };
-        assert_eq!(repaired.generation, raw.generation);
+        assert_eq!(repaired.generation, cooled.generation);
         assert!(matches!(&repaired.items[0].content,
             chat::ItemContent::Delivery { body, .. } if body == "Release approved."));
+        assert!(matches!(&repaired.items[1].content,
+            chat::ItemContent::Delivery { body, .. } if body == "Deploy finished."));
     }
     assert!(matches!(
         read(Some(4)),
