@@ -35,7 +35,8 @@ struct Queue {
 }
 
 struct Failure {
-    unclassified_since: Option<Instant>,
+    abandon_at: Option<Instant>,
+    outage_started: Option<Instant>,
     retry_at: Instant,
     warn_at: Instant,
     delay: Duration,
@@ -57,22 +58,26 @@ impl Queue {
 
     fn failed(&mut self, at: Instant, may_poison: bool) -> RetryDecision {
         let failure = self.failure.get_or_insert(Failure {
-            unclassified_since: None,
+            abandon_at: None,
+            outage_started: None,
             retry_at: at,
             warn_at: at,
             delay: RETRY,
         });
         failure.retry_at = at + failure.delay;
         if may_poison {
-            let abandon_at = *failure.unclassified_since.get_or_insert(at) + RETRY_WINDOW;
-            if at >= abandon_at {
+            let abandon_at = failure.abandon_at.get_or_insert(at + RETRY_WINDOW);
+            if let Some(outage_started) = failure.outage_started.take() {
+                *abandon_at += at - outage_started;
+            }
+            if at >= *abandon_at {
                 return RetryDecision::Complete;
             }
-            failure.retry_at = failure.retry_at.min(abandon_at);
-        } else {
-            // A storage outage is independent of this observation. Keep the
-            // evidence even if it takes longer than the poison retry window.
-            failure.unclassified_since = None;
+            failure.retry_at = failure.retry_at.min(*abandon_at);
+        } else if failure.abandon_at.is_some() {
+            // Pause the window for an outage while keeping the time already
+            // spent retrying this observation before storage failed.
+            failure.outage_started.get_or_insert(at);
         }
         failure.delay = (failure.delay * 2).min(MAX_RETRY_DELAY);
         if at >= failure.warn_at {
@@ -305,14 +310,17 @@ mod tests {
 
     #[test]
     fn storage_outages_keep_evidence_past_the_poison_retry_window() {
-        let disk_full = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
-            None,
-        );
-        assert!(matches!(
-            ExecutionError::from(disk_full),
-            ExecutionError::Storage(_)
-        ));
+        for code in [
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_NOTADB,
+        ] {
+            let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+            assert!(matches!(
+                ExecutionError::from(error),
+                ExecutionError::Storage(_)
+            ));
+        }
 
         let start = Instant::now();
         let mut queue = Queue::default();
@@ -324,6 +332,31 @@ mod tests {
             queue.failed(long_outage + MAX_RETRY_DELAY, true),
             RetryDecision::Wait
         );
+    }
+
+    #[test]
+    fn recurring_outages_pause_the_poison_window_without_resetting_it() {
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        assert_eq!(queue.failed(start, true), RetryDecision::Warn);
+
+        let first_outage = start + RETRY_WINDOW / 2;
+        assert_eq!(queue.failed(first_outage, false), RetryDecision::Warn);
+        assert_eq!(
+            queue.failed(first_outage + RETRY_WINDOW, false),
+            RetryDecision::Warn
+        );
+        let recovered = first_outage + RETRY_WINDOW * 2;
+        assert_eq!(queue.failed(recovered, true), RetryDecision::Warn);
+
+        let second_outage = recovered + RETRY_WINDOW / 2 - RETRY;
+        assert_eq!(queue.failed(second_outage, false), RetryDecision::Warn);
+        let recovered_again = second_outage + MAX_RETRY_DELAY;
+        assert_eq!(queue.failed(recovered_again, true), RetryDecision::Wait);
+        assert!(!queue.ready(recovered_again));
+        let deadline = recovered_again + RETRY;
+        assert!(queue.ready(deadline));
+        assert_eq!(queue.failed(deadline, true), RetryDecision::Complete);
     }
 }
 

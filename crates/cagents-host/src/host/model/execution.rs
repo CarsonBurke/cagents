@@ -105,6 +105,8 @@ impl From<rusqlite::Error> for ExecutionError {
                         | ErrorCode::SystemIoFailure
                         | ErrorCode::DiskFull
                         | ErrorCode::CannotOpen
+                        | ErrorCode::DatabaseCorrupt
+                        | ErrorCode::NotADatabase
                         | ErrorCode::FileLockingProtocolFailed
                         | ErrorCode::OperationInterrupted
                         | ErrorCode::SchemaChanged
