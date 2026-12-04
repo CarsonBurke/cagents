@@ -11487,6 +11487,83 @@ fn correlated_run_keeps_its_identity_when_interrupt_ack_follows_the_next_prompt(
 }
 
 #[test]
+fn a_previous_result_or_stop_cannot_retire_the_next_turns_courier_message() {
+    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+
+    for first_aborted in [true, false] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Default::default()
+        };
+        let prompt = |text: &str, mode| Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode,
+        };
+        let first = crate::model::RunId::new();
+        adapter
+            .command_for_run(first, prompt("first", PromptMode::Send))
+            .unwrap();
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        let request = stop.writes[0]["request_id"].as_str().unwrap();
+        let outcome = if first_aborted {
+            "aborted_streaming"
+        } else {
+            "completed"
+        };
+        let result = json!({"type":"result","uuid":"first-result","subtype":"success",
+            "terminal_reason":outcome,"is_error":false});
+        adapter.receive(result.clone()).unwrap();
+        assert_eq!(adapter.outcome_pending(), first_aborted);
+
+        adapter.command(prompt("next", PromptMode::Send)).unwrap();
+        adapter
+            .receive(stream(
+                json!({"type":"message_start","message":{"id":"next-model"}}),
+            ))
+            .unwrap();
+        let queued = adapter
+            .courier_steer(prompt("[Message from Review]", PromptMode::Steer))
+            .unwrap();
+        let lifecycle = |state| {
+            json!({"type":"command_lifecycle","state":state,
+            "command_uuid":queued.writes[0]["uuid"]})
+        };
+        adapter.receive(lifecycle("queued")).unwrap();
+
+        // A duplicate result or an idle observation has no authority to
+        // retire the newer turn or its still-held input.
+        assert!(adapter.receive(result).unwrap().events.is_empty());
+        let idle = adapter
+            .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+            .unwrap();
+        assert_eq!(last_status(&idle), None);
+        assert!(adapter.activity.is_busy());
+        assert!(adapter.courier_steer_pending());
+
+        let answer = reply(request, json!({"still_queued":[]}));
+        let late = adapter.receive(answer.clone()).unwrap();
+        assert_eq!(last_status(&late), None);
+        assert!(last_items(&late.events).is_empty());
+        assert_eq!(
+            late.events.iter().any(|event| matches!(event,
+            Event::Execution { run, event: ProviderEvent::Finished { outcome: Kind::Cancelled } }
+                if *run == first)),
+            first_aborted
+        );
+        assert!(adapter.receive(answer).unwrap().events.is_empty());
+        assert!(!adapter.outcome_pending());
+        assert!(adapter.courier_steer_pending());
+        assert_eq!(adapter.take_courier_steer(), None);
+
+        adapter.receive(lifecycle("started")).unwrap();
+        assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+        assert!(!adapter.courier_steer_pending());
+    }
+}
+
+#[test]
 fn an_expired_stop_reply_cannot_settle_the_next_run() {
     use crate::{agent_execution::ProviderEvent, model::RunId, notifications::Kind};
 
@@ -11591,83 +11668,6 @@ fn an_expired_stop_reply_cannot_release_a_later_courier_message() {
         .unwrap();
     assert!(adapter.busy_only_for_courier());
     assert_eq!(adapter.take_courier_steer(), None);
-}
-
-#[test]
-fn a_previous_result_or_stop_cannot_retire_the_next_turns_courier_message() {
-    use crate::{agent_execution::ProviderEvent, notifications::Kind};
-
-    for first_aborted in [true, false] {
-        let mut adapter = Claude {
-            ready: true,
-            async_input: true,
-            ..Default::default()
-        };
-        let prompt = |text: &str, mode| Command::Prompt {
-            text: text.into(),
-            attachments: Vec::new(),
-            mode,
-        };
-        let first = crate::model::RunId::new();
-        adapter
-            .command_for_run(first, prompt("first", PromptMode::Send))
-            .unwrap();
-        let stop = adapter.command(Command::Interrupt).unwrap();
-        let request = stop.writes[0]["request_id"].as_str().unwrap();
-        let outcome = if first_aborted {
-            "aborted_streaming"
-        } else {
-            "completed"
-        };
-        let result = json!({"type":"result","uuid":"first-result","subtype":"success",
-            "terminal_reason":outcome,"is_error":false});
-        adapter.receive(result.clone()).unwrap();
-        assert_eq!(adapter.outcome_pending(), first_aborted);
-
-        adapter.command(prompt("next", PromptMode::Send)).unwrap();
-        adapter
-            .receive(stream(
-                json!({"type":"message_start","message":{"id":"next-model"}}),
-            ))
-            .unwrap();
-        let queued = adapter
-            .courier_steer(prompt("[Message from Review]", PromptMode::Steer))
-            .unwrap();
-        let lifecycle = |state| {
-            json!({"type":"command_lifecycle","state":state,
-            "command_uuid":queued.writes[0]["uuid"]})
-        };
-        adapter.receive(lifecycle("queued")).unwrap();
-
-        // A duplicate result or an idle observation has no authority to
-        // retire the newer turn or its still-held input.
-        assert!(adapter.receive(result).unwrap().events.is_empty());
-        let idle = adapter
-            .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
-            .unwrap();
-        assert_eq!(last_status(&idle), None);
-        assert!(adapter.activity.is_busy());
-        assert!(adapter.courier_steer_pending());
-
-        let answer = reply(request, json!({"still_queued":[]}));
-        let late = adapter.receive(answer.clone()).unwrap();
-        assert_eq!(last_status(&late), None);
-        assert!(last_items(&late.events).is_empty());
-        assert_eq!(
-            late.events.iter().any(|event| matches!(event,
-            Event::Execution { run, event: ProviderEvent::Finished { outcome: Kind::Cancelled } }
-                if *run == first)),
-            first_aborted
-        );
-        assert!(adapter.receive(answer).unwrap().events.is_empty());
-        assert!(!adapter.outcome_pending());
-        assert!(adapter.courier_steer_pending());
-        assert_eq!(adapter.take_courier_steer(), None);
-
-        adapter.receive(lifecycle("started")).unwrap();
-        assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
-        assert!(!adapter.courier_steer_pending());
-    }
 }
 
 #[test]
