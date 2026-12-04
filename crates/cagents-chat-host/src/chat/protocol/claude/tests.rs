@@ -17367,9 +17367,9 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
         ScopedId::new(Some("agent-call"), "push"),
     ];
     for call in &calls {
-        blocked_calls::save(&saved, SESSION, call).unwrap();
+        blocked_calls::save(&saved, SESSION, call, None).unwrap();
         // Saving one already kept changes nothing.
-        blocked_calls::save(&saved, SESSION, call).unwrap();
+        blocked_calls::save(&saved, SESSION, call, None).unwrap();
     }
     // The same call made elsewhere is not one of them.
     assert!(

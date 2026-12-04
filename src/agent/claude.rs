@@ -158,6 +158,11 @@ impl TranscriptLookup {
     fn hashed(&self) -> bool {
         self.project.len() > PROJECT_KEY_LIMIT
     }
+
+    fn hashed_prefix(&self) -> String {
+        format!("{}-", &self.project[..PROJECT_KEY_LIMIT])
+    }
+
     fn projects(
         &self,
         root: &Path,
@@ -165,7 +170,7 @@ impl TranscriptLookup {
         if !self.hashed() {
             return Ok(Box::new(std::iter::once(Ok(root.join(&self.project)))));
         }
-        let prefix = format!("{}-", &self.project[..PROJECT_KEY_LIMIT]);
+        let prefix = self.hashed_prefix();
         Ok(Box::new(std::fs::read_dir(root)?.filter_map(
             move |entry| match entry {
                 Ok(entry) if entry.file_name().to_string_lossy().starts_with(&prefix) => {
@@ -176,6 +181,43 @@ impl TranscriptLookup {
             },
         )))
     }
+}
+
+/// Whether the provider transcript is conclusively absent. A linked or
+/// inaccessible candidate is ambiguous and cannot justify orphan cleanup.
+#[cfg(feature = "host")]
+pub fn transcript_missing_beneath(
+    root: &crate::fs_safety::Root,
+    config: &Path,
+    cwd: &Path,
+    id: &str,
+) -> bool {
+    use crate::fs_safety;
+
+    let Ok(lookup) = TranscriptLookup::new(cwd, id) else {
+        return false;
+    };
+    let projects = match fs_safety::open_directory_beneath(root, &config.join("projects")) {
+        Ok(projects) => projects,
+        Err(error) => return error.is_not_found(),
+    };
+    let absent = |project: &std::ffi::OsStr| {
+        fs_safety::metadata_beneath(&projects, &Path::new(project).join(&lookup.filename))
+            .is_err_and(|error| error.is_not_found())
+    };
+    if !lookup.hashed() {
+        return absent(lookup.project.as_ref());
+    }
+    let prefix = lookup.hashed_prefix();
+    // Absence is optional for retention. Bound discovery in large provider
+    // homes with many hashed projects and leave an inconclusive scope to TTL.
+    let mut scanned = 0;
+    fs_safety::any_entry_within(&projects, |project| {
+        scanned += 1;
+        scanned > 4096
+            || (project.as_encoded_bytes().starts_with(prefix.as_bytes()) && !absent(project))
+    })
+    .is_ok_and(|found| !found)
 }
 
 /// Whether Claude Code has a transcript for `id` in `cwd`, even one that

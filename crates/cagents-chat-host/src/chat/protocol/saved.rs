@@ -1,35 +1,54 @@
-//! Facts about a provider session that its transcript does not record, kept in
-//! cagents' own local data as one small private file per fact, so that a
-//! conversation read back later ends as it did live.
-use serde::{Serialize, de::DeserializeOwned};
+//! Private facts omitted from provider transcripts, stored by kind and session.
+use crate::fs_safety::{self, ResolveError, Root};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    ffi::{CString, OsStr},
+    fs::Metadata,
     io::{self, Read, Write},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::MetadataExt,
+    },
     path::{Path, PathBuf},
 };
 
-/// At most this many facts of a kind are read back for a session, and at most
-/// twice as many entries looked at, so a directory that grew without bound,
-/// by a fault or by hand, cannot stall opening its conversation.
+pub(super) mod retention;
+
+pub(super) const BLOCKED_CALLS: &str = "claude-blocked-calls";
+pub(super) const STOP_MARKERS: &str = "claude-stop-markers";
+pub(super) const QUESTIONS: &str = "antigravity-question-records";
+
+const SOURCE: &str = ".provider";
+const MAX_SOURCE_BYTES: u64 = 16 * 1024;
+/// Bound the work of opening a conversation even before the first collection.
 const MAX_FACTS: usize = 1024;
 
 pub(super) trait Fact: Serialize + DeserializeOwned {
-    /// The directory under the data root that holds this kind, by session.
     const KIND: &'static str;
-    /// What the fact is called in errors and warnings.
     const LABEL: &'static str;
     const MAX_BYTES: u64 = 16 * 1024;
-    /// Validate the directory key before joining it to the storage root.
     fn validate_scope(scope: &str) -> Result<(), String>;
-    /// What names this fact uniquely within its session, and so its file.
     fn identity(&self) -> String;
 }
 
-/// Where facts are kept: this instance's local data directory.
+/// Paths are for presence checks only. Every mutation stays under the cagents
+/// data root. Legacy records without a source still expire by age and quota.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub(super) enum Source {
+    Claude {
+        config: PathBuf,
+        cwd: PathBuf,
+    },
+    Antigravity {
+        home: PathBuf,
+        inode: u64,
+        session: uuid::Uuid,
+    },
+}
+
 pub(super) fn root() -> Option<PathBuf> {
-    // An adapter built by another crate's test harness also keeps no facts
-    // unless its test supplies a private root.
+    // Tests, including other crates' harnesses, supply their own private roots.
     if cfg!(test) || crate::test_binary::is_test_binary() {
         return None;
     }
@@ -40,81 +59,280 @@ fn file_name(identity: &str) -> String {
     format!("{:x}.json", Sha256::digest(identity.as_bytes()))
 }
 
-fn directory<T: Fact>(root: &Path, session: &str) -> io::Result<PathBuf> {
-    T::validate_scope(session).map_err(io::Error::other)?;
-    Ok(root.join(T::KIND).join(session))
+fn io_error(error: ResolveError) -> io::Error {
+    let kind = if error.is_not_found() {
+        io::ErrorKind::NotFound
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(kind, error)
+}
+
+fn system_relative(path: &Path) -> io::Result<PathBuf> {
+    crate::secure_file::sqlite_path(path)
+        .strip_prefix("/")
+        .ok()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_owned)
+        .ok_or_else(|| io::Error::other("Expected an absolute storage path below /"))
+}
+
+fn data_root(path: &Path, create: bool) -> io::Result<Root> {
+    let system = Root::open(Path::new("/"))?;
+    let path = system_relative(path)?;
+    let directory = if create {
+        fs_safety::create_directories_beneath(&system, &path, 0o700)
+    } else {
+        fs_safety::open_directory_beneath(&system, &path)
+    }
+    .map_err(io_error)?;
+    require_owned(&directory)?;
+    Ok(directory)
+}
+
+fn require_owned(directory: &Root) -> io::Result<()> {
+    if directory.metadata()?.uid() != crate::daemon::current_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Storage directory has another owner",
+        ));
+    }
+    Ok(())
+}
+
+fn locks(root: &Root) -> io::Result<Root> {
+    let directory =
+        fs_safety::create_directories_beneath(root, Path::new(".saved-transcript-locks"), 0o700)
+            .map_err(io_error)?;
+    require_owned(&directory)?;
+    Ok(directory)
+}
+
+fn lock(directory: &Root, name: &OsStr, operation: i32) -> io::Result<crate::instance::OwnedLock> {
+    let file = fs_safety::open_or_create_within(directory, name, 0o600).map_err(io_error)?;
+    if !private_file(&file.metadata()?) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unsafe transcript lock",
+        ));
+    }
+    crate::instance::owned_file_lock(file, operation)
+}
+
+fn lock_name(session: &str) -> String {
+    // Both Claude kinds use the same lock, even before either scope exists.
+    // A fixed set of locks avoids a second unbounded store of session IDs.
+    format!("{:02x}", Sha256::digest(session.as_bytes())[0] % 64)
+}
+
+struct Scope {
+    directory: Root,
+    _lock: Option<crate::instance::OwnedLock>,
+}
+
+impl Scope {
+    fn open(
+        root: &Path,
+        kind: &str,
+        session: &str,
+        create: bool,
+        operation: i32,
+    ) -> io::Result<Self> {
+        let root = data_root(root, create)?;
+        let relative = Path::new(kind).join(session);
+        if !create {
+            // A missing scope needs no lock files or directories.
+            fs_safety::open_directory_beneath(&root, &relative).map_err(io_error)?;
+        }
+        let lock =
+            locks(&root).and_then(|locks| lock(&locks, OsStr::new(&lock_name(session)), operation));
+        let lock = if operation == libc::LOCK_SH {
+            // Read-only copies of instance state can still replay their facts.
+            // Each file is opened beneath the pinned scope and read atomically.
+            lock.ok()
+        } else {
+            Some(lock?)
+        };
+        let directory = if create {
+            fs_safety::create_directories_beneath(&root, &relative, 0o700)
+        } else {
+            fs_safety::open_directory_beneath(&root, &relative)
+        }
+        .map_err(io_error)?;
+        require_owned(&directory)?;
+        Ok(Self {
+            directory,
+            _lock: lock,
+        })
+    }
+}
+
+fn same_inode(left: &Metadata, right: &Metadata) -> bool {
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+fn private_file(metadata: &Metadata) -> bool {
+    metadata.is_file()
+        && metadata.uid() == crate::daemon::current_uid()
+        && metadata.nlink() == 1
+        && metadata.mode() & 0o077 == 0
 }
 
 fn oversized<T: Fact>() -> io::Error {
     io::Error::other(format!("{} exceeds its size limit", T::LABEL))
 }
 
-/// Save a fact once. Files are only ever added, so two writers never lose
-/// each other's facts, and saving one already kept changes nothing.
-pub(super) fn save<T: Fact>(root: &Path, session: &str, fact: &T) -> io::Result<()> {
-    write(root, session, fact, false)
+/// Publish an immutable fact once, with optional provider source information.
+pub(super) fn save<T: Fact>(
+    root: &Path,
+    session: &str,
+    fact: &T,
+    source: Option<&Source>,
+) -> io::Result<()> {
+    write(root, session, fact, source, false)
 }
 
-/// Atomically update a fact that may change, keeping the old value readable
-/// until the complete replacement is ready.
+/// Replace a mutable fact atomically. Permission modes are outside transcript retention.
 pub(super) fn replace<T: Fact>(root: &Path, session: &str, fact: &T) -> io::Result<()> {
-    write(root, session, fact, true)
+    write(root, session, fact, None, true)
 }
 
-/// Invalidate a mutable fact when its replacement cannot be written.
 pub(super) fn remove<T: Fact>(root: &Path, session: &str, identity: &str) -> io::Result<()> {
-    let directory = directory::<T>(root, session)?;
-    crate::secure_file::reject_symlink_components(&directory)?;
-    match fs::remove_file(directory.join(file_name(identity))) {
-        Ok(()) => File::open(&directory)?.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+    T::validate_scope(session).map_err(io::Error::other)?;
+    let scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_EX) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    match fs_safety::unlink_within(&scope.directory, OsStr::new(&file_name(identity))) {
+        Ok(()) => fs_safety::sync_directory(&scope.directory),
+        Err(error) if error.is_not_found() => Ok(()),
+        Err(error) => Err(io_error(error)),
     }
 }
 
-fn write<T: Fact>(root: &Path, session: &str, fact: &T, replace: bool) -> io::Result<()> {
-    let directory = directory::<T>(root, session)?;
+fn write<T: Fact>(
+    root: &Path,
+    session: &str,
+    fact: &T,
+    source: Option<&Source>,
+    replace: bool,
+) -> io::Result<()> {
+    T::validate_scope(session).map_err(io::Error::other)?;
     let bytes = serde_json::to_vec(fact)?;
     if bytes.len() as u64 > T::MAX_BYTES {
         return Err(oversized::<T>());
     }
-    crate::secure_file::prepare_private_directory(&directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-    file.write_all(&bytes)?;
-    file.as_file().sync_all()?;
-    let path = directory.join(file_name(&fact.identity()));
-    let result = if replace {
-        file.persist(path)
-    } else {
-        file.persist_noclobber(path)
-    };
-    match result {
-        Ok(_) => File::open(&directory)?.sync_all(),
-        Err(error) if !replace && error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error.error),
+    let scope = Scope::open(root, T::KIND, session, true, libc::LOCK_EX)?;
+    let directory = &scope.directory;
+    if let Some(source) = source {
+        remember(directory, source);
+    }
+    let name = file_name(&fact.identity());
+    if !replace && fs_safety::metadata_beneath(directory, Path::new(&name)).is_ok() {
+        return Ok(());
+    }
+    let published = publish(directory, OsStr::new(&name), &bytes, replace)?;
+    drop(scope);
+    if published && !replace {
+        retention::record_written(root, bytes.len() as u64);
+    }
+    Ok(())
+}
+
+/// Refresh the source after successful Claude history loading, including when
+/// an existing UUID was reopened from a different provider account.
+pub(super) fn remember_claude(root: &Path, session: &str, source: &Source) {
+    for kind in [BLOCKED_CALLS, STOP_MARKERS] {
+        if let Ok(scope) = Scope::open(root, kind, session, false, libc::LOCK_EX) {
+            remember(&scope.directory, source);
+        }
     }
 }
 
-/// Every fact of this kind saved for the session. One that cannot be read is
-/// skipped with a warning rather than costing the others.
+fn remember(directory: &Root, source: &Source) {
+    let result = (|| {
+        if read_source(directory).as_ref() == Some(source) {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(source)?;
+        if bytes.len() as u64 <= MAX_SOURCE_BYTES {
+            publish(directory, OsStr::new(SOURCE), &bytes, true)?;
+        }
+        Ok::<_, io::Error>(())
+    })();
+    if let Err(error) = result {
+        tracing::debug!(%error, "Cannot save provider transcript location");
+    }
+}
+
+fn read_source(directory: &Root) -> Option<Source> {
+    serde_json::from_slice(&read_bytes(directory, OsStr::new(SOURCE), MAX_SOURCE_BYTES).ok()?).ok()
+}
+
+fn publish(directory: &Root, name: &OsStr, bytes: &[u8], replace: bool) -> io::Result<bool> {
+    let (mut file, temporary) =
+        fs_safety::create_temporary_in(directory, 0o600).map_err(io_error)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if replace {
+            fs_safety::rename_within(directory, &temporary, name).map_err(io_error)?;
+        } else {
+            match fs_safety::rename_new_within(directory, &temporary, name) {
+                Ok(()) => {}
+                Err(error) if error.is_already_exists() => return Ok(false),
+                // Keep the hard-link fallback of tempfile::persist_noclobber
+                // on filesystems that cannot rename with exclusive creation.
+                Err(_) => match link_new(directory, &temporary, name) {
+                    Ok(()) => fs_safety::unlink_within(directory, &temporary).map_err(io_error)?,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                    Err(error) => return Err(error),
+                },
+            }
+        }
+        fs_safety::sync_directory(directory)?;
+        Ok(true)
+    })();
+    if !matches!(result, Ok(true)) {
+        let _ = fs_safety::unlink_within(directory, &temporary);
+    }
+    result
+}
+
+fn link_new(directory: &Root, temporary: &OsStr, name: &OsStr) -> io::Result<()> {
+    let temporary = CString::new(temporary.as_encoded_bytes())?;
+    let name = CString::new(name.as_encoded_bytes())?;
+    let directory = directory.as_fd().as_raw_fd();
+    // SAFETY: both names are generated single components, and the retained
+    // directory and C strings outlive linkat. With no flags it follows no link.
+    let status =
+        unsafe { libc::linkat(directory, temporary.as_ptr(), directory, name.as_ptr(), 0) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 pub(super) fn load<T: Fact>(root: &Path, session: &str) -> io::Result<Vec<T>> {
-    let directory = directory::<T>(root, session)?;
-    crate::secure_file::reject_symlink_components(&directory)?;
-    let entries = match fs::read_dir(directory) {
+    T::validate_scope(session).map_err(io::Error::other)?;
+    let scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_SH) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         result => result?,
     };
+    let directory = &scope.directory;
+    let (names, _) = fs_safety::first_entries_beneath(directory, Path::new(""), 2 * MAX_FACTS)
+        .map_err(io_error)?;
     let mut facts = Vec::new();
-    for entry in entries.take(2 * MAX_FACTS) {
+    for name in names {
         if facts.len() == MAX_FACTS {
             tracing::warn!("Reading only the first {MAX_FACTS} saved {}s", T::LABEL);
             break;
         }
-        let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
+        if Path::new(&name).extension() != Some(OsStr::new("json")) {
             continue;
         }
-        match read::<T>(&path) {
+        match read::<T>(directory, &name) {
             Ok(fact) => facts.push(fact),
             Err(error) => tracing::warn!(%error, "Cannot read a saved {}", T::LABEL),
         }
@@ -123,31 +341,41 @@ pub(super) fn load<T: Fact>(root: &Path, session: &str) -> io::Result<Vec<T>> {
 }
 
 pub(super) fn find<T: Fact>(root: &Path, session: &str, identity: &str) -> io::Result<Option<T>> {
-    let directory = directory::<T>(root, session)?;
-    crate::secure_file::reject_symlink_components(&directory)?;
-    match read(&directory.join(file_name(identity))) {
+    T::validate_scope(session).map_err(io::Error::other)?;
+    let scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_SH) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    match read(&scope.directory, OsStr::new(&file_name(identity))) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         result => result.map(Some),
     }
 }
 
-fn read<T: Fact>(path: &Path) -> io::Result<T> {
-    let mut bytes = Vec::new();
-    crate::secure_file::open_existing_private_file_readonly(path)?
-        .take(T::MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+fn read<T: Fact>(directory: &Root, name: &OsStr) -> io::Result<T> {
+    let bytes = read_bytes(directory, name, T::MAX_BYTES)?;
     if bytes.len() as u64 > T::MAX_BYTES {
         return Err(oversized::<T>());
     }
     let fact: T = serde_json::from_slice(&bytes)?;
-    if path
-        .file_name()
-        .is_none_or(|name| name != file_name(&fact.identity()).as_str())
-    {
+    if name != OsStr::new(&file_name(&fact.identity())) {
         return Err(io::Error::other(format!(
             "{} identity does not match its file",
             T::LABEL
         )));
     }
     Ok(fact)
+}
+
+fn read_bytes(directory: &Root, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+    let file = fs_safety::open_beneath(directory, Path::new(name)).map_err(io_error)?;
+    if !private_file(&file.metadata()?) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Expected a singly linked private file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }

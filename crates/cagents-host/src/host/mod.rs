@@ -748,6 +748,11 @@ fn collect_runtime_directory(
             }
         }
     }
+    if let Err(error) = service::attempt("saved transcript cleanup", || {
+        chat::protocol::prune_saved_transcripts().map_err(|error| error.to_string())
+    }) {
+        tracing::warn!(%error, "saved transcripts were not pruned");
+    }
     match service::attempt("retired actor receipt compaction", || {
         chat::retained_actor::compact_retired_receipts(&host)
     }) {

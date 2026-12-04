@@ -16,6 +16,11 @@ mod protobuf;
 mod saved;
 mod terminal_output;
 
+/// Collect instance-local transcript facts during daemon storage maintenance.
+pub fn prune_saved_transcripts() -> std::io::Result<()> {
+    saved::retention::collect()
+}
+
 /// The step that shows context a hook added for the model, whichever
 /// provider ran the hook.
 pub(crate) const HOOK_CONTEXT: &str = "Hook context";

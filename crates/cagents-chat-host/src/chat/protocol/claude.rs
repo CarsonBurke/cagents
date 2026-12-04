@@ -232,6 +232,17 @@ fn create_inner(
         .map(|id| History::locate(launch, id).map(|place| (place, id)))
         .transpose()?;
     let saved_root = saved::root();
+    let session_id = prepared
+        .map(|identity| identity.session_id)
+        .or_else(|| launch.session_id.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let saved_source = saved_root.as_ref().and_then(|_| {
+        let (config, cwd) = match &transcript {
+            Some(((config, cwd), _)) => (config.clone(), cwd.clone()),
+            None => History::locate(launch, &session_id).ok()?,
+        };
+        Some(saved::Source::Claude { config, cwd })
+    });
     let (history, history_error) = match transcript
         .map(|((config, cwd), id)| History::open(&config, &cwd, id, saved_root.as_deref()))
         .transpose()
@@ -248,10 +259,6 @@ fn create_inner(
     if history_only {
         spec.transport = super::TransportSpec::History;
     }
-    let session_id = prepared
-        .map(|identity| identity.session_id)
-        .or_else(|| launch.session_id.clone())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if launch.session_id.is_none() {
         spec.arguments.push(format!("--session-id={session_id}"));
     }
@@ -272,6 +279,7 @@ fn create_inner(
             history,
             history_error,
             saved_root,
+            saved_source,
             titles: super::claude_titles::ClaudeTitles::new(launch),
             selected: launch_model(&launch.recipe.arguments),
             plans: config_dir(launch, &launch.recipe.working_directory)
@@ -1245,6 +1253,7 @@ struct Claude {
     root_message_starts: VecDeque<[u8; 32]>,
     deferred_attention: HashMap<u64, DeferredAttention>,
     saved_root: Option<PathBuf>,
+    saved_source: Option<saved::Source>,
     turn_carriers: stop_markers::Carriers,
     execution: Option<crate::model::RunId>,
     pending: HashMap<String, Value>,
@@ -2183,7 +2192,7 @@ impl Claude {
     }
     fn save_stop(&self, session: Option<&str>, stop: &StopReceipt) {
         if let (Some(root), Some(session)) = (&self.saved_root, session)
-            && let Err(error) = stop_markers::save(root, session, stop)
+            && let Err(error) = stop_markers::save(root, session, stop, self.saved_source.as_ref())
         {
             tracing::warn!(%error, "Cannot save Claude stop marker");
         }
@@ -9720,7 +9729,8 @@ impl Claude {
             // The transcript keeps only the result, which may be just the
             // reason, so the conversation read back later needs this too.
             if let (Some(root), Some(session)) = (&self.saved_root, &self.session_id)
-                && let Err(error) = blocked_calls::save(root, session, call)
+                && let Err(error) =
+                    blocked_calls::save(root, session, call, self.saved_source.as_ref())
             {
                 tracing::warn!(%error, "Cannot save a Claude blocked call");
             }
@@ -10999,6 +11009,16 @@ impl History {
             .into_iter()
             .flatten()
             .collect();
+        if let Some(root) = saved_root {
+            saved::remember_claude(
+                root,
+                id,
+                &saved::Source::Claude {
+                    config: config.to_owned(),
+                    cwd: cwd.to_owned(),
+                },
+            );
+        }
         Ok(history)
     }
     #[cfg(test)]
