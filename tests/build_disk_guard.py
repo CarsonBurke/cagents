@@ -164,7 +164,27 @@ class BuildDiskGuard(unittest.TestCase):
         directory = self.root / "guard"
         directory.mkdir()
         shutil.copy2(GUARD, directory / GUARD.name)
+        shutil.copy2(GUARD.with_name("btrfs_build_space.py"), directory)
         return directory / GUARD.name
+
+    def test_btrfs_metadata_floor_refuses_even_with_free_data_space(self):
+        guard = self.alone()
+        guard.with_name("btrfs_build_space.py").write_text(
+            'print("critical 0.25 GiB Btrfs metadata available")\n')
+        result = self.guard(1, guard=guard)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("refusing to build", result.stderr)
+        self.assertIn("0.25 GiB Btrfs metadata available", result.stderr)
+        self.assertEqual(self.prunes(), 1)
+
+    def test_btrfs_metadata_is_rechecked_after_reclaim(self):
+        guard = self.alone()
+        guard.with_name("btrfs_build_space.py").write_text(
+            "from pathlib import Path\n"
+            f"print('ok' if Path({str(self.pruned)!r}).exists() else 'critical low metadata')\n")
+        result = self.guard(1, guard=guard)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prunes(), 1)
 
     def test_without_a_pruner_it_says_so_and_refuses(self):
         del self.env["CAGENTS_BUILD_PRUNE"]
@@ -601,8 +621,8 @@ class InstallCargoGate(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         names = ["build-disk-guard", "build-host", "cagents-cargo-gate", "cargo-gate-command.py",
-                 "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py",
-                 "cargo-gate-rustc-guard", "cargo-gate-sync.py", "cargo-incremental-retry.py", "cargo-offload",
+                 "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py", "cargo_canonical.py",
+                 "cargo-gate-rustc-guard", "cargo-gate-sync.py", "cargo-incremental-retry.py", "cargo-offload", "btrfs_build_space.py",
                  "offload_client.py", "native_slots.py", "git_ancestry.py", "memory-capped",
                  "prune-build-dirs", "seed-build-dir"]
         self.assertEqual(
@@ -647,10 +667,10 @@ class InstallCargoGate(unittest.TestCase):
         scripts = self.root / "checkout/scripts"
         scripts.mkdir(parents=True)
         for name in ("install-cargo-gate", "cargo-gate", "build-host", "cargo-gate-command.py",
-                     "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py",
+                     "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py", "cargo_canonical.py",
                      "cargo-gate-sync.py", "cargo-gate-rustc-guard", "cargo-incremental-retry.py", "cargo-offload",
                      "offload_client.py", "native_slots.py", "git_ancestry.py", "seed-build-dir", "memory-capped",
-                     "build-disk-guard", "prune-build-dirs"):
+                     "build-disk-guard", "prune-build-dirs", "btrfs_build_space.py"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         (scripts / "cargo-gate-command.py").write_text("import sys\nsys.exit(3)\n")
         installed = self.root / "installed"

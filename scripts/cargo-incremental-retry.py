@@ -266,8 +266,10 @@ def record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest):
     rustc = Path(arguments[0]).resolve(strict=True)
     if (not source.is_relative_to(slot) or not build.is_relative_to(slot)
             or not cwd.is_relative_to(source) or manifest != source / "crates/cagents-git-watch"
-            or not out.is_relative_to(build) or out.parent.name != "debug"
-            or out.name != "deps" or rustc.name != "rustc"
+            or not out.is_relative_to(build)
+            or not re.fullmatch(r"debug/(?:deps|build/cagents-git-watch/[0-9a-f]{16}/out)",
+                                out.relative_to(build).as_posix())
+            or rustc.name != "rustc"
             or not re.fullmatch(r"-[0-9a-f]+", extra)):
         return
     dep_info = out / f"{SHADOW_CRATE}{extra}.d"
@@ -342,6 +344,7 @@ def record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest):
                         for key, value in tracked.items())]
     entry = {
         "version": 1, "crate": SHADOW_CRATE, "kind": "metadata",
+        "layout": os.environ.get("CAGENTS_BUILD_CANONICAL_LAYOUT", "legacy"),
         "started_ns": started, "elapsed_ms": elapsed_ms,
         "unproven_candidate": digest(candidate),
         "compiler": digest(compiler_id),

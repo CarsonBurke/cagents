@@ -902,6 +902,8 @@ LOCAL_DIGESTS = "cagents-offload-digests"
 _companion = Path(__file__).resolve().with_name
 _layout_source = _companion("cargo_build_layout.py").read_text(encoding="utf-8")
 _timing_source = _companion("cargo_lease_timing.py").read_text(encoding="utf-8")
+_canonical_source = _companion("cargo_canonical.py").read_text(encoding="utf-8")
+_btrfs_source = _companion("btrfs_build_space.py").read_text(encoding="utf-8")
 # Starts the agent and arguments `remote_command` encodes; the agent starts
 # itself this way too, so its source is AGENT_SOURCE.
 BOOTSTRAP_CODE = ("import base64, json, sys, zlib; AGENT_SOURCE, sys.argv[1:] = "
@@ -916,8 +918,14 @@ exec(compile({_layout_source!r}, "cargo_build_layout.py", "exec"), layout.__dict
 timing = types.ModuleType("cargo_lease_timing")
 sys.modules[timing.__name__] = timing
 exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
+btrfs = types.ModuleType("btrfs_build_space")
+sys.modules[btrfs.__name__] = btrfs
+exec(compile({_btrfs_source!r}, "btrfs_build_space.py", "exec"), btrfs.__dict__)
+canonical = types.ModuleType("cargo_canonical")
+exec(compile({_canonical_source!r}, "cargo_canonical.py", "exec"), canonical.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
 TIMED_COMMANDS = {TIMED_COMMANDS!r}
+EXPIRED = {EXPIRED}
 ''' + r'''
 import base64, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
@@ -1253,6 +1261,7 @@ def trim(slot, budget, pressed):
     compiled units no build has looked at for days.
     Returns the bytes moved out. A crate whose session a rustc holds stays,
     whatever started it."""
+    canonical.clear_seed_stages(Path(slot))
     if pressed:
         budget //= PRESSED_SHARE
     # Rustc names each finalized session afresh, so measure its size when
@@ -1267,8 +1276,10 @@ def trim(slot, budget, pressed):
         known = {}
     measured, crates = {}, []
     moved = 0
-    build = Path(slot).resolve() / "src/target"
-    for incremental in layout.prunable_incremental_directories(build, require_fingerprints=False):
+    builds = [Path(slot).resolve() / "src/target", Path(slot).resolve() / canonical.TARGET]
+    for incremental in (directory for build in builds if build.is_dir() and not build.is_symlink()
+                        for directory in layout.prunable_incremental_directories(
+                            build, require_fingerprints=False)):
         try:
             with os.scandir(incremental) as entries:
                 candidates = list(entries)
@@ -1355,8 +1366,10 @@ def trim(slot, budget, pressed):
     # would look unread.
     if due and not os.statvfs(slot).f_flag & os.ST_NOATIME:
         try:
-            moved += sweep_dependencies(slot, time.time() - DEPENDENCY_IDLE,
-                                        time.time() - WORKSPACE_IDLE)
+            for build in builds:
+                if build.is_dir() and not build.is_symlink():
+                    moved += sweep_dependencies(slot, time.time() - DEPENDENCY_IDLE,
+                                                time.time() - WORKSPACE_IDLE, build)
             open(swept, "a").close()
             os.utime(swept)
         except OSError:
@@ -1400,7 +1413,7 @@ def workspace_member(unit):
     return False
 
 
-def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
+def sweep_dependencies(slot, cutoff, workspace_cutoff=None, build=None):
     """Moves out of each profile of the slot's target the compiled units
     that no build has looked at since `cutoff`, or since `workspace_cutoff`
     for a workspace member's, and returns the bytes moved.
@@ -1420,7 +1433,7 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
     whose unit has gone.
     """
     moved = 0
-    build = Path(slot).resolve() / "src/target"
+    build = Path(slot).resolve() / "src/target" if build is None else build
     directories = layout.CargoDirectories(build, build)
     for profile in directories.profiles(allow_unfingerprinted=True, skip_unsafe=True):
         for scratch in profile.scratch:
@@ -1573,6 +1586,14 @@ def trim_free(base, budget, floor, mine=None):
     shared, still finds that it ended. Trims of one slot take turns on its
     `running` lock."""
     trimmed = []
+    metadata_level, _ = btrfs.Space(base).levels()
+    try:
+        if Path(base, canonical.SNAPSHOT).is_dir() and (metadata_level != "ok" or free_space(base) < floor):
+            canonical.retire_snapshot(Path(base))
+    except OSError:
+        pass
+    if evicted_left(base):
+        trimmed.append((base, 0))
     for index in slot_indices(base):
         slot = os.path.join(base, f"slot-{index}")
         if slot == mine:
@@ -1592,7 +1613,8 @@ def trim_free(base, budget, floor, mine=None):
                 except BlockingIOError:
                     continue
                 try:
-                    moved = trim(slot, budget, free_space(slot) < pressure_floor(slot, floor))
+                    pressed = metadata_level != "ok" or free_space(slot) < pressure_floor(slot, floor)
+                    moved = trim(slot, budget, pressed)
                 except OSError:
                     # What it moved out before failing is still to remove.
                     moved = 0
@@ -2092,6 +2114,8 @@ if command == "lease":
     except (IndexError, ValueError, zlib.error):
         tree = None
     os.makedirs(base, exist_ok=True)
+    metadata_space = btrfs.Space(base)
+    canonical_request = sys.argv[12:13] == ["canonical"]
     leases = []
     waiting_for = None
     proof_gate = threading.Lock()
@@ -2210,6 +2234,18 @@ if command == "lease":
     def free():
         stat = os.statvfs(base)
         return stat.f_bavail * stat.f_frsize
+
+    def room_for_targets(existing):
+        def growing(index, marker):
+            try:
+                made = os.stat(os.path.join(base, f"slot-{index}", marker)).st_mtime
+            except OSError:
+                return False
+            return time.time() - made < SLOT_FILLS
+        pending = SLOT_DISK * sum(growing(index, marker) for index in existing
+                                 for marker in ("made", "made-canonical"))
+        return free() - floor - pending
+
     def candidates():
         existing = slot_indices(base)
         # The same build, running: once it ends, this one has nothing left
@@ -2222,17 +2258,10 @@ if command == "lease":
         if same:
             return same, set(), True
         indices = existing[:]
-        # The first slot is always made; the disk floor below governs it. A
-        # further one needs room for its build output beyond what the slots
-        # made lately have yet to take as they fill.
-        def growing(index):
-            try:
-                made = os.stat(os.path.join(base, f"slot-{index}", "made")).st_mtime
-            except OSError:
-                return False
-            return time.time() - made < SLOT_FILLS
-        pending = SLOT_DISK * sum(1 for index in existing if growing(index))
-        if not existing or len(existing) < slots and free() - floor - pending >= SLOT_DISK:
+        # A new layout needs room beyond what recent targets have yet to take.
+        required = SLOT_DISK * (2 if canonical_request else 1)
+        if not existing or (len(existing) < slots and room_for_targets(existing) >= required
+                            and metadata_space.levels()[0] == "ok"):
             indices.append(max(existing, default=-1) + 1)
         owners = {index: owner(index) for index in indices}
         built_indices = {index for index in existing if built(index)}
@@ -2361,7 +2390,7 @@ if command == "lease":
     if own_wait is not None:
         own_waited = time.time() - own_wait[0]
     granted = {"time": time.time(), "slot": index, "key": key, "own": own,
-               "kind": kind, "queue_ms": queue_ms}
+               "kind": kind, "queue_ms": queue_ms, "distance": near}
     warm_route = not own and near == 0
     if warm_route:
         granted["warm_route"] = True
@@ -2377,6 +2406,14 @@ if command == "lease":
     with open(os.path.join(slot, "claim.new"), "w") as file:
         json.dump({"build": build, "key": key, "own": own, "kind": kind}, file)
     os.replace(os.path.join(slot, "claim.new"), os.path.join(slot, "claim"))
+    canonical_marker = Path(slot, "made-canonical")
+    if (canonical_request and not canonical_marker.exists() and metadata_space.levels()[0] == "ok"
+            and room_for_targets(slot_indices(base)) >= SLOT_DISK):
+        try:
+            with canonical_marker.open("x"):
+                pass
+        except OSError:
+            pass
     queue.close()
     # A previous build's command or transfer may outlive its lease's
     # connection; nothing in the slot changes until it has ended.
@@ -2391,7 +2428,8 @@ if command == "lease":
     # Before this build adds to it, the slot keeps only the build output its
     # builds used last within its budget; below twice the floor, so does
     # every slot no lease holds. The removal itself goes on after.
-    pressed = free() < pressure_floor(base, floor)
+    metadata_level, _ = metadata_space.levels()
+    pressed = free() < pressure_floor(base, floor) or metadata_level != "ok"
     trimmed = [slot]
     # The trim goes on while the caller sends the sources, which it leaves
     # alone: it holds TRIMMING, and a command starts Cargo only once it has
@@ -2407,7 +2445,7 @@ if command == "lease":
             pass
         finally:
             fcntl.flock(trimming, fcntl.LOCK_UN)
-    if free() - floor >= TRIM_ALONGSIDE:
+    if free() - floor >= TRIM_ALONGSIDE and metadata_level != "critical":
         if pressed:
             # In a session of its own, which passes over this slot: this
             # lease may end, with a short build, well before every other
@@ -2439,20 +2477,29 @@ if command == "lease":
         if not announced:
             slow.cancel()
             slow.join()
-    if free() < floor:
+    if free() < floor or metadata_space.levels()[0] == "critical":
         # What it moved out may be enough.
         say("wait")
         announced = True
         remove_evicted(trimmed, wait=True)
     else:
         remove_evicted(trimmed)
-    if free() < floor:
+    if free() < floor or metadata_space.levels()[0] == "critical":
         # This slot's build output is the one this build may discard.
         say("wait")
         shutil.rmtree(os.path.join(slot, "src", "target"), ignore_errors=True)
+        try:
+            if not Path(slot, canonical.TARGET).exists():
+                canonical_marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+        metadata_level, metadata_details = metadata_space.levels()
+        if metadata_level == "critical":
+            say("refuse-metadata", metadata_details)
+            release()
         if free() < floor:
             say("refuse", free() // 2**30, sys.argv[5])
-            sys.exit(0)
+            release()
     # Gates from before copies were compared by content keep each file's
     # time from the calling host, under which the slot can hold a build of
     # other sources than its copy has. They lease the slot without this
@@ -2516,7 +2563,7 @@ if command == "lease":
         lease_proof.flush()
         os.replace(proof_path + ".new", proof_path)
     say("slot", json.dumps({"index": index, "path": os.path.realpath(slot), "generation": generation,
-                            "distance": near}))
+                            "distance": near, "own": own}))
     while True:
         time.sleep(3600)
 
@@ -2662,11 +2709,14 @@ elif command == "trim":
         trimmed += trim_free(repository.rstrip(os.sep), budget, floor)
     # Waiting, for every slot's removal, including those of a trim that
     # held a slot this one passed over.
-    remove_evicted(sorted(glob.glob(os.path.join(glob.escape(base), "*", "slot-*"))) if wait
-                   else [slot for slot, _ in trimmed], wait=wait)
+    evicted = {slot for slot, _ in trimmed}
+    if wait:
+        evicted.update(glob.glob(os.path.join(glob.escape(base), "*", "slot-*")))
+    remove_evicted(sorted(evicted), wait=wait)
     moved = sum(size for _, size in trimmed)
     if moved:
-        say(f"moved {moved / GIB:.1f} GiB of build output out of {len(trimmed)} idle build slots")
+        count = sum(size > 0 for _, size in trimmed)
+        say(f"moved {moved / GIB:.1f} GiB of build output out of {count} idle build slots")
 
 elif command == "exists":
     # Whether a result the caller may copy back is there.
@@ -2720,6 +2770,39 @@ elif command in ("run", "run-client"):
             child = subprocess.Popen(arguments, start_new_session=True, **options)
             return child
 
+    def copy_seed(arguments, *, timeout):
+        global child
+        if timeout <= 0:
+            raise subprocess.TimeoutExpired(arguments, 0)
+        process = start(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL)
+        try:
+            pidfd = os.pidfd_open(process.pid)
+            try:
+                exited = select.poll()
+                exited.register(pidfd, select.POLLIN)
+                if not exited.poll(int(timeout * 1000)):
+                    raise subprocess.TimeoutExpired(arguments, timeout)
+            finally:
+                os.close(pidfd)
+            with launch_gate:
+                status = process.wait()
+                child = None
+            if status:
+                raise subprocess.CalledProcessError(status, arguments)
+        finally:
+            with launch_gate:
+                if child is process:
+                    interrupt(process)
+                    process.wait()
+                    child = None
+
+    def copy_snapshot(arguments, *, timeout):
+        copy_seed(["nice", "-n", "10", *arguments], timeout=timeout)
+        # The receiving slot's epoch cannot attest to a donor's sessions.
+        for directory in layout.incremental_directories(arguments[-1]):
+            evict(base, directory)
+
     if command == "run-client":
         # A complete request can still lose its SSH channel while waiting for
         # the slot or preparing Cargo. Revoke it before that work can start.
@@ -2744,6 +2827,8 @@ elif command in ("run", "run-client"):
     fcntl.flock(running, fcntl.LOCK_EX)
     require_generation(base, request.get("generation"), request.get("operation"))
     prepare_started = time.monotonic_ns()
+    seconds = request.get("admission_seconds")
+    deadline = None if seconds is None else time.monotonic() + seconds
     # Its lease's trim of the build output ends before Cargo starts.
     with open(os.path.join(base, TRIMMING), "a") as trimming:
         fcntl.flock(trimming, fcntl.LOCK_SH)
@@ -2786,6 +2871,19 @@ elif command in ("run", "run-client"):
         environment["PATH"] = shims + os.pathsep + environment.get("PATH", "")
         # See the note at the top of scripts/cargo-gate: a test's fixture may move HOME.
         environment.setdefault("MISE_DATA_DIR", os.path.dirname(shims))
+    namespace = None
+    if request.get("canonical") is True and request.get("metadata") is not None:
+        allowance = Path(base, "made-canonical").is_file()
+        if allowance:
+            namespace = canonical.Namespace.prepare(base, temporary, tests=request.get("runs_tests", False))
+        if namespace is None:
+            reason = "canonical build paths unavailable" if allowance else "no disk allowance for a canonical target"
+            if request.get("canonical_required") is True:
+                print(f"cargo-offload: {reason}; canonical build paths are required for this pass",
+                      file=sys.stderr, flush=True)
+                os._exit(EXPIRED)
+            print(f"cargo-offload: {reason}; using the legacy target",
+                  file=sys.stderr, flush=True)
     directories = {}
     if request.get("metadata") is not None:
         # Where this host's Cargo puts the build's results and intermediates,
@@ -2800,10 +2898,14 @@ elif command in ("run", "run-client"):
         # What Cargo says depends only on the manifests, the configuration
         # and the toolchain, which each build seldom changes: kept by their
         # files' status, a describing command runs only when one changed.
+        if namespace is not None:
+            metadata_environment = namespace.environment(metadata_environment)
         described_key = metadata_key(base, os.getcwd(), metadata_command, metadata_environment,
-                                     request.get("manifests"))
+                                      request.get("manifests"))
         described = cached_metadata(base, described_key)
         if described is None:
+            if namespace is not None:
+                metadata_command = namespace.command(metadata_command, os.getcwd())
             metadata_child = start(metadata_command,
                 env=metadata_environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL)
@@ -2823,15 +2925,38 @@ elif command in ("run", "run-client"):
                 reported = layout.CargoDirectories.from_metadata(workspace)
                 if reported is not None:
                     members = set(workspace.get("workspace_members", ()))
-                    described = {"target": str(reported.target_directory),
-                                 "build": str(reported.build_directory),
-                                 "members": [os.path.realpath(os.path.dirname(package["manifest_path"]))
+                    physical = namespace.physical if namespace is not None else str
+                    described = {"target": physical(str(reported.target_directory)),
+                                 "build": physical(str(reported.build_directory)),
+                                 "members": [os.path.realpath(physical(os.path.dirname(package["manifest_path"])))
                                              for package in workspace.get("packages", ())
                                              if package["id"] in members]}
                     cache_metadata(base, described_key, described)
         if described is not None:
             directories = {"target": described["target"], "build": described["build"]}
         build_dir = os.path.realpath(directories["build"]) if directories else None
+        baseline_sources = None
+        if namespace is not None:
+            if build_dir != str(namespace.target) or directories.get("target") != build_dir:
+                sys.exit("cargo-offload: Cargo did not select the isolated canonical target")
+            try:
+                baseline_sources = canonical.manifest(Path(base, "src"), read_record(os.path.join(base, SYNCED_FILES)))
+            except (OSError, ValueError, TypeError):
+                pass
+            # A failed or interrupted build must never publish a usable
+            # receipt for a potentially changed target.
+            baseline = canonical.read_baseline(Path(base))
+            Path(base, canonical.BASELINE).unlink(missing_ok=True)
+            if baseline_sources and request.get("canonical_main") is not True:
+                donor = canonical.seed(Path(base), baseline_sources, request.get("compiles"),
+                                       group=request.get("canonical_group"),
+                                       replace=request.get("canonical_moved") is True, copy=copy_seed,
+                                       deadline=deadline)
+                if donor is not None:
+                    timing.record(phase_log, "canonical_seed", True)
+                    record_synced(base, read_record(os.path.join(base, SYNCED_FILES)))
+        elif build_dir and Path(build_dir).is_relative_to(Path(base, canonical.TARGET)):
+            sys.exit("cargo-offload: the canonical target requires canonical build paths")
         if (build_dir and os.path.commonpath([os.path.realpath(base), build_dir])
                 == os.path.realpath(base)
                 and repair_incremental(base, build_dir, incremental_epoch(base))):
@@ -2842,7 +2967,10 @@ elif command in ("run", "run-client"):
             # outside this slot. Do not read or modify its incremental cache.
             environment["CARGO_INCREMENTAL"] = "0"
     if request.get("report_directories"):
-        sys.stdout.write(DIRECTORIES_MARKER + json.dumps(directories) + "\n")
+        reported = directories
+        if namespace is not None:
+            reported = directories | {"canonical_paths": namespace.reports()}
+        sys.stdout.write(DIRECTORIES_MARKER + json.dumps(reported) + "\n")
         sys.stdout.flush()
     # Outside its build output, as the command starts: what it writes comes back.
     outputs = [os.path.join(base, "src", "target"), *request.get("outputs", [])]
@@ -2872,6 +3000,14 @@ elif command in ("run", "run-client"):
     # could alias a later same-size source update within one timestamp tick.
     arguments = [sys.executable, "-I", "-B", os.path.join(tools, "build-host"), "cargo",
                  *admission, "--", *arguments]
+    if namespace is not None:
+        environment["CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"] = json.dumps([
+            namespace.virtual(path) for path in described["members"]])
+        environment = namespace.environment(environment)
+        arguments = namespace.command(arguments, os.getcwd())
+        timing.record(phase_log, "canonical", True)
+        if request.get("canonical_required") is True:
+            print("cargo-offload: using required canonical build paths", file=sys.stderr, flush=True)
     timing.record(phase_log, "prepare_ms", (time.monotonic_ns() - prepare_started) // 1_000_000)
     started = time.time()
     build = start(arguments, env=environment, stdin=subprocess.DEVNULL)
@@ -2888,12 +3024,25 @@ elif command in ("run", "run-client"):
         status = build.wait()
         child = None
     timing.record(phase_log, "status", status)
+    if status == 0 and namespace is not None and request.get("canonical_main") is True and baseline_sources:
+        try:
+            if not written_since(base) and canonical.manifest(
+                    Path(base, "src"), read_record(os.path.join(base, SYNCED_FILES))) == baseline_sources:
+                receipt = canonical.publish(Path(base), baseline_sources, request.get("compiles"), baseline,
+                                            group=request.get("canonical_group"))
+                if canonical.publish_snapshot(
+                        Path(base), receipt, floor=request.get("canonical_floor", 40) * GIB,
+                        copy=copy_snapshot):
+                    remove_evicted([os.path.dirname(base)])
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            pass
     try:
         # How the build for this operation ended, for a hold's lease.
         with open(os.path.join(base, LAST_BUILD + ".new"), "w") as file:
             file.write(f"{request.get('generation')} {request.get('operation') or ''} {status}")
         os.replace(os.path.join(base, LAST_BUILD + ".new"), os.path.join(base, LAST_BUILD))
-        if status == 0 and isinstance(request.get("compiles"), str) and request["compiles"]:
+        if (status == 0 and (namespace is not None or request.get("canonical") is not True)
+                and isinstance(request.get("compiles"), str) and request["compiles"]):
             # What it built is the slot's, for slot_distance: Cargo then
             # judges each file by whether it was written after its unit
             # was built.
@@ -3247,7 +3396,8 @@ class Offload:
             return 2
         except LeaseLost:
             say(f"lost the build slot lease on {self.host}")
-            return EXPIRED if self.lease.returncode == EXPIRED else 255
+            lost_sentinel_hold = self.environment.get("CAGENTS_BUILD_CANONICAL_MAIN") == "1"
+            return EXPIRED if lost_sentinel_hold or (self.lease and self.lease.returncode == EXPIRED) else 255
         finally:
             for number, handler in previous.items():
                 signal.signal(number, handler)
@@ -3272,6 +3422,10 @@ class Offload:
             top, workspace, cwd, metadata, base = self.local(self.locate, admitting=True)
         except Refusal as refusal:
             return self.refuse(str(refusal))
+        canonical_required = self.environment.get("CAGENTS_BUILD_CANONICAL_REQUIRED") == "1"
+        if canonical_required and (workspace != top or not self.canonical_paths()):
+            say("canonical build paths are required but this command cannot use them")
+            return EXPIRED
         trace("located the checkout")
         if self.plan.fixes and not self.plan.flag("--allow-no-vcs"):
             dirty, staged = self.local(
@@ -3290,10 +3444,14 @@ class Offload:
 
         if self.cancelled:
             return 128 + self.cancelled
+        sentinel_hold = self.environment.get("CAGENTS_BUILD_CANONICAL_MAIN") == "1"
         if (held := self.held(base, top)) is not None:
             status = self.build_held(held, base, top, workspace, cwd, metadata)
             if status is not None:
-                return status
+                return EXPIRED if sentinel_hold and status == 255 else status
+        if sentinel_hold:
+            say("the sentinel no longer holds its build slot")
+            return EXPIRED
         self.share_connection()
         try:
             status, slot = self.lease_slot(base, top)
@@ -3490,13 +3648,35 @@ class Offload:
         slot has built."""
         options = [option for option in self.plan.options
                    if option[0] is not None or self.plan.subcommand not in ("test", "bench")]
-        identity = json.dumps([self.plan.toolchain, self.plan.subcommand, directory, options,
+        identity = [self.plan.toolchain, self.plan.subcommand, directory, options,
                                sorted((name, value) for name, value
                                       in forwarded_environment(self.environment).items()
                                       if not name.startswith(("CAGENTS_", "CARGO_TERM_"))
                                       and name not in ("RUST_BACKTRACE", "RUST_LIB_BACKTRACE",
-                                                       "RUST_LOG"))])
-        return hashlib.sha256(identity.encode()).hexdigest()[:24]
+                                                       "RUST_LOG"))]
+        if self.canonical_paths():
+            identity.append("canonical-v1")
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
+
+    def canonical_paths(self):
+        return (self.environment.get("CAGENTS_BUILD_CANONICAL") == "1"
+                and (getattr(self, "held_operation", None) is None
+                     or self.environment.get("CAGENTS_BUILD_CANONICAL_MAIN") == "1")
+                and self.plan.subcommand in ("build", "check", "clippy", "test")
+                and not self.plan.no_run and not self.plan.fixes
+                and not path_settings(self.environment)
+                and not any(self.plan.flag(option) for option in
+                            ("--config", "--manifest-path", "--target-dir", "--doc", "--timings")))
+
+    def canonical_group(self):
+        """Cargo can share units between a full lane and a narrower build."""
+        profile = self.plan.values("--profile") or ["release" if self.plan.flag("--release") else "dev"]
+        mode = "metadata" if self.plan.subcommand in ("check", "clippy") else "linked"
+        settings = {name: value for name, value in forwarded_environment(self.environment).items()
+                    if name in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"}
+                    or name.startswith(("CARGO_TARGET_", "CARGO_PROFILE_"))}
+        group = [mode, self.plan.toolchain, profile, self.plan.values("--target"), settings]
+        return hashlib.sha256(json.dumps(group, sort_keys=True).encode()).hexdigest()[:24]
 
     def lease_kind(self):
         """What kind of command leases the slot, by which the build host
@@ -3514,7 +3694,8 @@ class Offload:
             self.remote("lease", base, self.slots, f"{os.uname().nodename}:{top}", self.floor,
                         profile_config(user_cargo_config(self.environment)),
                         self.build_identity(directory), self.incremental, self.lease_kind(),
-                        self.compile_identity(directory), self.source_tree(top)),
+                        self.compile_identity(directory), self.source_tree(top),
+                        "canonical" if self.environment.get("CAGENTS_BUILD_CANONICAL") == "1" else ""),
             timeout=self.command_timeout, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
@@ -3569,11 +3750,16 @@ class Offload:
         if words[:1] == ["slot"]:
             details = json.loads(line.removeprefix("slot "))
             self.slot_generation = details["generation"]
+            self.slot_distance = details.get("distance")
+            self.slot_exchanged = details.get("own") is False
             trace(f"leased slot {details['index']} at distance {details.get('distance')}")
             return "slot", details["path"]
         if words[:1] == ["refuse"]:
             self.stop(lease)
             return "waiting", f"{self.host} has {words[1]} GiB free, below its {words[2]} GiB floor"
+        if words[:1] == ["refuse-metadata"]:
+            self.stop(lease)
+            return "waiting", f"{self.host}: {line.removeprefix('refuse-metadata ')}"
         try:
             status = lease.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -3759,6 +3945,15 @@ class Offload:
                    "outputs": sorted({remote_target, *(remote for remote, _ in directories.values())}),
                    "tools": self.tools, "shares": self.shares,
                    "compiles": self.compile_identity(os.path.relpath(os.path.realpath(os.getcwd()), top))}
+        if self.canonical_paths() and workspace == top:
+            request["canonical"] = True
+            request["canonical_main"] = self.environment.get("CAGENTS_BUILD_CANONICAL_MAIN") == "1"
+            request["canonical_required"] = self.environment.get("CAGENTS_BUILD_CANONICAL_REQUIRED") == "1"
+            request["canonical_floor"] = self.floor
+            request["canonical_group"] = self.canonical_group()
+            distance = getattr(self, "slot_distance", None)
+            request["canonical_moved"] = (getattr(self, "slot_exchanged", False)
+                                          and isinstance(distance, int) and distance >= UNBUILT)
         if self.plan.subcommand in TIMED_COMMANDS and self.held_operation is None:
             request["phase_sync_ms"] = sync_ms
         command, status = self.start_command(slot, os.path.relpath(cwd, top), arguments, request)
@@ -3766,11 +3961,13 @@ class Offload:
             return status
         messages = []
         launch = None
+        canonical_paths = []
         if plan.captures:
             keep_artifacts = plan.executables or plan.flag("--open")
             for line in command.stdout:
                 if line.startswith(DIRECTORIES_MARKER.encode()):
                     there = json.loads(line[len(DIRECTORIES_MARKER):])
+                    canonical_paths = there.get("canonical_paths", [])
                     if "target" in there:
                         if "--target-dir" not in directories:
                             remote_target = there["target"]
@@ -3788,6 +3985,8 @@ class Offload:
                     except ValueError:
                         message = None
                     if message is not None:
+                        if canonical_paths:
+                            message = rewrite(message, canonical_paths)
                         if keep_artifacts and message.get("reason") == "compiler-artifact":
                             messages.append(message)
                         if plan.caller_wants_json or not plan.executables and not plan.flag("--open"):

@@ -182,7 +182,7 @@ class TestLib(unittest.TestCase):
         scripts.mkdir()
         for name in ("test-lib", "cargo-gate", "cargo-gate-command.py", "cargo_build_layout.py", "build-host"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
-        for name in ("seed-build-dir", "build-disk-guard"):
+        for name in ("seed-build-dir", "build-disk-guard", "btrfs_build_space.py"):
             if (ROOT / "scripts" / name).exists():
                 shutil.copy2(ROOT / "scripts" / name, scripts / name)
         (self.root / "Cargo.toml").write_text("# private fake Cargo manifest\n")

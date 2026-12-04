@@ -15,6 +15,7 @@
     66
   ],
   "build lease timing": 1,
+  "canonical Cargo paths": 1,
   "held-command cancellation": 71,
   "offload client admission": 1,
   "build host admission and jobserver": 32,

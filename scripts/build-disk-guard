@@ -12,8 +12,8 @@
 # the pruner leaves to the leases. Below the floor itself the build waits
 # for both, within a budget, then is refused if there is still too little
 # room, so it fails with an explanation instead of filling the disk that
-# other builds, agents and their logs share. A guard that cannot tell how
-# much room there is lets the build run.
+# other builds, agents and their logs share. Btrfs also needs room for
+# filesystem metadata even when df shows free data space.
 set -eu
 
 program=build-disk-guard
@@ -26,6 +26,8 @@ with an explanation, when it is below the floor even after reclaiming
 unused build directories with prune-build-dirs. Every
 CAGENTS_BUILD_PRUNE_INTERVAL_HOURS, or every hour below twice the floor, it
 also starts the pruner in the background.
+
+Btrfs metadata pressure can also trigger reclaim or refusal.
 
 With the default pruner, each of its runs first has cargo-offload beside
 this guard trim this host's offload build slots that no lease holds, under
@@ -100,10 +102,16 @@ done
 
 # Size and free space in GiB, rounded down.
 read_space() {
+    metadata=$(/usr/bin/python3 -I -B "$here/btrfs_build_space.py" "$directory") ||
+        metadata='critical Btrfs metadata headroom could not be verified'
+    metadata_level=${metadata%% *}
     space=$(df -Pk -- "$directory" 2>/dev/null |
         awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
             print int($2 / 1048576), int($4 / 1048576) }') || space=
-    [ -n "$space" ] || exit 0
+    if [ -z "$space" ]; then
+        [ "$metadata_level" = critical ] || exit 0
+        space='0 0'
+    fi
     size=${space% *}
     free=${space#* }
 }
@@ -189,7 +197,7 @@ if [ -z "$floor" ]; then
     [ "$floor" -le 64 ] || floor=64
 fi
 
-if [ "$free" -ge $((floor * 2)) ]; then
+if [ "$free" -ge $((floor * 2)) ] && [ "$metadata_level" = ok ]; then
     # Every few hours, at idle priority. One cut short or killed is started
     # again by the next build.
     if [ -n "$pruner" ] && [ "$interval" -gt 0 ]; then
@@ -198,12 +206,13 @@ if [ "$free" -ge $((floor * 2)) ]; then
     exit 0
 fi
 
-if [ "$free" -ge "$floor" ] && [ -n "$pruner" ]; then
+if [ "$free" -ge "$floor" ] && [ "$metadata_level" != critical ] && [ -n "$pruner" ]; then
     # Running low, but with room for this build: search everything at once,
     # and again every hour, without making builds wait.
     if detach 60 10 '-c2 -n7' $urgent; then
         printf '%s: %s GiB free on %s; reclaiming unused build directories in the background\n' \
             "$program" "$free" "$directory" >&2
+        [ "$metadata_level" = ok ] || printf '%s: %s\n' "$program" "${metadata#* }" >&2
     fi
     exit 0
 fi
@@ -264,10 +273,14 @@ if [ -n "$prune$pruner" ] && open7 "$state"; then
     $bounded sync -f -- "$directory" 2>/dev/null || :
     read_space
 fi
-[ "$free" -lt "$floor" ] || exit 0
+[ "$free" -lt "$floor" ] || [ "$metadata_level" = critical ] || exit 0
 
-printf '%s: refusing to build: %s GiB free on %s, below the %s GiB floor.\n' \
-    "$program" "$free" "$directory" "$floor" >&2
+if [ "$metadata_level" = critical ]; then
+    printf '%s: refusing to build on %s: %s.\n' "$program" "$directory" "${metadata#* }" >&2
+else
+    printf '%s: refusing to build: %s GiB free on %s, below the %s GiB floor.\n' \
+        "$program" "$free" "$directory" "$floor" >&2
+fi
 printf '%s: remove worktrees you no longer need (their build directories go with them), or set CAGENTS_BUILD_FREE_FLOOR_GIB=0 to build anyway.\n' \
     "$program" >&2
 exit 2

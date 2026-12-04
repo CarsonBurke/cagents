@@ -39,12 +39,17 @@ def durations(rows, value, scale=1):
 
 def completed_cohort(rows):
     phases = [row["phases"] for row in rows if isinstance(row.get("phases"), dict)]
+    distances = [row["distance"] for row in rows if number(row.get("distance"))]
     return {
         "completed": len(rows),
         "held": durations(rows, lambda row: row.get("held")),
         "share_wait": durations(phases, lambda row: row.get("share_wait_ms"), 1000),
         "build": durations(phases, lambda row: row.get("build_ms"), 1000),
         "preferred_routes": sum(row.get("preferred_route") is True for row in rows),
+        "canonical_builds": sum(row.get("canonical") is True for row in phases),
+        "canonical_seeds": sum(row.get("canonical_seed") is True for row in phases),
+        "distance_samples": len(distances),
+        "median_distance": median(distances) if distances else None,
         "exact_foreign_routes": sum(row.get("warm_route") is True for row in rows),
         "confirmed_fresh_by_probe": sum(row.get("probe_fresh") is True for row in phases),
         "exact_foreign_routes_confirmed_fresh_by_probe": sum(
@@ -53,11 +58,13 @@ def completed_cohort(rows):
     }
 
 
-def shadow(slots, start, end):
+def shadow(slots, start, end, layout="legacy"):
     """Compare a sample with earlier completed samples in other slots."""
     samples = []
     for slot in slots.glob("slot-*"):
         for row in records(slot / "metadata-shadow.jsonl"):
+            if row.get("layout", "legacy") != layout:
+                continue
             started, elapsed = row.get("started_ns"), row.get("elapsed_ms")
             identity = row.get("unproven_candidate")
             output = row.get("rmeta"), row.get("diagnostics")
@@ -94,10 +101,13 @@ def summarize(slots, start, end):
 
     granted = list(window(slots / "leases.log"))
     groups = defaultdict(lambda: {"own": [], "moved": []})
+    canonical = defaultdict(lambda: {"own": [], "moved": []})
     for row in window(slots / "holds.log"):
         kind = row.get("kind")
         if isinstance(kind, str) and type(row.get("own")) is bool:
-            groups[kind]["own" if row["own"] else "moved"].append(row)
+            phases = row.get("phases")
+            group = canonical if isinstance(phases, dict) and phases.get("canonical") is True else groups
+            group[kind]["own" if row["own"] else "moved"].append(row)
     return {
         "leases": len(granted),
         "leases_per_hour": round(len(granted) * 3600 / (end - start), 2),
@@ -108,7 +118,10 @@ def summarize(slots, start, end):
         },
         "completed_by_kind": {kind: {name: completed_cohort(rows) for name, rows in group.items()}
                               for kind, group in sorted(groups.items())},
+        "canonical_by_kind": {kind: {name: completed_cohort(rows) for name, rows in group.items()}
+                              for kind, group in sorted(canonical.items())},
         "metadata_shadow": shadow(slots, start, end),
+        "canonical_metadata_shadow": shadow(slots, start, end, "canonical-v1"),
     }
 
 

@@ -285,13 +285,14 @@ class MetadataShadow(unittest.TestCase):
             """))
         self.rustc.chmod(0o700)
 
-    def slot(self, name):
+    def slot(self, name, unit_layout=False):
         slot = self.root / name
         manifest = slot / "src/crates/cagents-git-watch"
         (manifest / "src").mkdir(parents=True)
         (manifest / "src/lib.rs").write_text('include!("../../../included.rs");')
         (slot / "src/included.rs").write_text("const INPUT: i32 = 1;")
-        out = slot / "build/debug/deps"
+        output = "build/cagents-git-watch/0123456789abcdef/out" if unit_layout else "deps"
+        out = slot / "build/debug" / output
         out.mkdir(parents=True)
         (out / "libcagents-abc.rmeta").write_text("dependency bytes")
         return slot
@@ -300,7 +301,7 @@ class MetadataShadow(unittest.TestCase):
         source = slot / "src"
         manifest = str(source / "crates/cagents-git-watch")
         build = slot / "build"
-        out = build / "debug/deps"
+        out = next(build.glob("debug/build/*/*/out"), build / "debug/deps")
         env = os.environ | {
             "CAGENTS_METADATA_SHADOW": "1",
             "CAGENTS_OFFLOAD_SLOT": str(slot),
@@ -319,6 +320,12 @@ class MetadataShadow(unittest.TestCase):
 
     def records(self, slot):
         return [json.loads(line) for line in (slot / "metadata-shadow.jsonl").read_text().splitlines()]
+
+    def test_shadow_accepts_cargos_unit_output_layout(self):
+        slot = self.slot("slot-0", unit_layout=True)
+        result = self.compile(slot, overrides={"CAGENTS_BUILD_CANONICAL_LAYOUT": "canonical-v1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.records(slot)[0]["layout"], "canonical-v1")
 
     def test_opt_in_preserves_output_and_compares_two_slots_without_serving_a_hit(self):
         first = self.slot("slot-0")
@@ -521,6 +528,7 @@ class InstalledGateSync(unittest.TestCase):
 
     files = ("cargo-gate", "build-host", "cargo-gate-command.py", "cargo-gate-sync.py",
              "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py",
+             "cargo_canonical.py", "btrfs_build_space.py",
              "cargo-gate-rustc-guard", "cargo-incremental-retry.py", "cargo-offload", "git_ancestry.py", "memory-capped",
              "offload_client.py", "native_slots.py",
              "seed-build-dir", "build-disk-guard", "prune-build-dirs", "install-cargo-gate")
@@ -1989,7 +1997,7 @@ class PreflightCancellation(unittest.TestCase):
     def install_offload(self):
         # The real router, with the helper it reads beside itself.
         for name in ("cargo-offload", "git_ancestry.py", "offload_client.py", "native_slots.py", "cargo_build_layout.py",
-                     "cargo_lease_timing.py"):
+                     "cargo_lease_timing.py", "cargo_canonical.py", "btrfs_build_space.py"):
             shutil.copy2(ROOT / "scripts" / name, self.root / name)
 
     def test_read_only_cargo_queries_skip_build_preflight_and_admission(self):

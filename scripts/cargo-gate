@@ -33,7 +33,7 @@ fi
 # checkout whose gate is older than the installed one runs the installed one,
 # so a worktree that has fallen behind main does not keep main's fixes from its
 # builds.
-gate_version=65
+gate_version=68
 installed=${CAGENTS_BUILD_INSTALLED_GATE-/var/tmp/cagents-cargo-gate}
 # The helpers this gate runs are the ones beside the file it is, so an
 # installed gate keeps its own while a newer installation takes its name.
@@ -186,6 +186,9 @@ Environment:
   CAGENTS_BUILD_IDLE=queued
                          Give queued background work a low CPU weight and
                          its own Cargo jobs
+  CAGENTS_BUILD_CANONICAL=1
+                         Pilot fixed source and target paths in offloaded
+                         Linux Cargo commands, using bubblewrap
   CAGENTS_BUILD_YIELD=1  Build at idle priority and exit 124 if shares
                          are busy or another build starts waiting
 
