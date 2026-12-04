@@ -536,6 +536,7 @@ pub(super) struct Dispatch {
     pub(super) id: u64,
     pub(super) command: Command,
     pub(super) delivery: Option<chat::DeliveryKey>,
+    pub(super) sent_again: bool,
 }
 
 impl Commands {
@@ -709,11 +710,13 @@ impl Commands {
             if delivery.is_some() {
                 pending.message = Some(command.clone());
             }
+            let sent_again = pending.sent_again();
             self.in_flight = Some(pending);
             return Some(Dispatch {
                 id,
                 command,
                 delivery,
+                sent_again,
             });
         }
     }

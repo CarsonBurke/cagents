@@ -13618,7 +13618,6 @@ fn a_declined_send_is_a_notice_unless_the_conversation_cannot_go_on() {
         (delivery::UNACKNOWLEDGED_ANSWER, false),
         (delivery::UNACKNOWLEDGED_STOP, false),
         (delivery::DELIVERY_HISTORY_UNAVAILABLE, false),
-        (delivery::DELIVERY_NOT_SENT, false),
         (delivery::UNSETTLED_INPUT, false),
         (delivery::RECONNECTING_INPUT, false),
         (delivery::CROWDED_INPUT, false),
@@ -13686,6 +13685,88 @@ fn a_declined_send_is_a_notice_unless_the_conversation_cannot_go_on() {
             "{outcome}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_delivery_retry_is_bounded_and_requires_a_pre_admission_pause() {
+    use chat::failure::delivery::DELIVERY_HISTORY_UNAVAILABLE;
+
+    let paused = chat::StartFailure::retry(DELIVERY_HISTORY_UNAVAILABLE);
+    let uncertain = chat::StartFailure {
+        message: DELIVERY_HISTORY_UNAVAILABLE.to_owned(),
+        recovery: chat::Recovery::Blocked,
+    };
+    for (first, second, expected, attempts) in [
+        (paused.clone(), Ok(()), Ok(()), 2),
+        (paused.clone(), Err(paused.clone()), Err(paused.clone()), 2),
+        (uncertain.clone(), Ok(()), Err(uncertain), 1),
+    ] {
+        let mut replies = [Err(first), second].into_iter();
+        let mut tried = 0;
+        let command = Command::Prompt {
+            text: "Same message on each attempt".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+        let actual = retry_paused_delivery(command, async |command| {
+            assert!(matches!(command, Command::Prompt { text, .. }
+                if text == "Same message on each attempt"));
+            tried += 1;
+            replies.next().unwrap()
+        })
+        .await;
+        assert_eq!(actual, expected);
+        assert_eq!(tried, attempts);
+    }
+}
+
+#[test]
+fn a_paused_first_send_returns_the_draft_with_a_composer_notice() {
+    use chat::failure::delivery::DELIVERY_HISTORY_UNAVAILABLE;
+
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Keep this message"));
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let paused = chat::StartFailure::retry(DELIVERY_HISTORY_UNAVAILABLE);
+    settle(&mut app, card, Err(keyed_chat_failure(paused, false)));
+
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), "Keep this message");
+    assert_eq!(runtime.composer_note(), Some(DELIVERY_PAUSED_COMPOSER));
+    assert!(runtime.commands.unconfirmed().is_empty());
+    assert!(runtime.reported_errors().next().is_none());
+}
+
+#[test]
+fn a_paused_retry_keeps_the_message_unconfirmed_under_its_original_key() {
+    use chat::failure::delivery::{DELIVERY_HISTORY_UNAVAILABLE, UNACKNOWLEDGED_INPUT};
+
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Check the original send"));
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    settle(&mut app, card, Err(UNACKNOWLEDGED_INPUT.into()));
+    let key = chat_runtime(&app, card).commands.unconfirmed()[0]
+        .outgoing
+        .delivery;
+    drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
+    assert!(
+        chat_runtime(&app, card)
+            .commands
+            .in_flight()
+            .unwrap()
+            .sent_again()
+    );
+
+    let paused = chat::StartFailure::retry(DELIVERY_HISTORY_UNAVAILABLE);
+    settle(&mut app, card, Err(keyed_chat_failure(paused, true)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.composer.text().trim().is_empty());
+    assert!(runtime.composer_note().is_none());
+    assert!(runtime.commands.find_unconfirmed(key).is_some());
 }
 
 /// A provider exit reported after a declined send replaces the advice to

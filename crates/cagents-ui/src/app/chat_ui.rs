@@ -30,6 +30,8 @@ const WORKSPACE_HOLDS_CHANGE: &str =
 /// What Enter and Send say while the shared workspace holds a first
 /// message back.
 const WORKSPACE_REFUSAL: &str = "The conversation can start once the shared workspace is ready. Try sending then; your message is kept.";
+const DELIVERY_PAUSED_COMPOSER: &str =
+    "Sending is paused. Your message wasn't sent. Try again in a moment.";
 
 /// A value the whole application shares, such as an admission queue. Each
 /// libtest thread is its own application, so a concurrent test can neither
@@ -3523,6 +3525,55 @@ fn commands_due(target: Target) -> Task<Message> {
     })
 }
 
+fn delivery_history_paused(failure: &chat::StartFailure) -> bool {
+    failure.recovery == chat::Recovery::Retry
+        && failure.message == chat::failure::delivery::DELIVERY_HISTORY_UNAVAILABLE
+}
+
+fn keyed_chat_failure(failure: chat::StartFailure, sent_again: bool) -> String {
+    if !sent_again && delivery_history_paused(&failure) {
+        chat::failure::delivery::DELIVERY_NOT_SENT.to_owned()
+    } else {
+        failure.message
+    }
+}
+
+async fn retry_paused_delivery(
+    command: Command,
+    mut send: impl AsyncFnMut(Command) -> Result<(), chat::StartFailure>,
+) -> Result<(), chat::StartFailure> {
+    let first = send(command.clone()).await;
+    if first.as_ref().is_err_and(delivery_history_paused) {
+        // Give a handover time to release the ledger. Try the same
+        // request once before returning to the composer.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        send(command).await
+    } else {
+        first
+    }
+}
+
+async fn send_keyed_chat_command(
+    handle: Arc<ClientHandle>,
+    command: Command,
+    key: chat::DeliveryKey,
+    sent_again: bool,
+) -> Result<(), String> {
+    // The delay must not keep a closed or replaced pane's attachment alive.
+    let connection = Arc::downgrade(&handle);
+    drop(handle);
+    retry_paused_delivery(command, async |command| {
+        let handle = connection
+            .upgrade()
+            .ok_or("The conversation disconnected before this was sent.")?;
+        tokio::task::spawn_blocking(move || handle.try_send_once(command, key))
+            .await
+            .map_err(|error| chat::StartFailure::from(error.to_string()))?
+    })
+    .await
+    .map_err(|failure| keyed_chat_failure(failure, sent_again))
+}
+
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
 /// sent. A message goes under its key, so that sending it again delivers it
@@ -3536,17 +3587,18 @@ fn run_chat_command(
         id,
         command,
         delivery,
+        sent_again,
     } = dispatch;
     cosmic::task::future(async move {
-        let result = match handle {
-            Some(handle) => tokio::task::spawn_blocking(move || match delivery {
-                Some(key) => handle.send_once(command, key),
-                None => handle.send(command),
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result),
-            None => Err("The conversation disconnected before this was sent.".to_owned()),
+        let result = match (handle, delivery) {
+            (Some(handle), Some(key)) => {
+                send_keyed_chat_command(handle, command, key, sent_again).await
+            }
+            (Some(handle), None) => tokio::task::spawn_blocking(move || handle.send(command))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result),
+            (None, _) => Err("The conversation disconnected before this was sent.".to_owned()),
         };
         Message::ChatUi(Action::CommandFinished(target, id, result))
     })
@@ -20282,9 +20334,13 @@ impl Cagents {
                         } else if !pending.followups.is_empty() {
                             runtime.restore_followups();
                         }
-                        runtime.note(error.clone());
+                        if error == chat::failure::delivery::DELIVERY_NOT_SENT {
+                            runtime.note_attempt(DELIVERY_PAUSED_COMPOSER);
+                        } else {
+                            runtime.note(error.clone());
+                            runtime.error = Some(error);
+                        }
                         runtime.fork_requested = false;
-                        runtime.error = Some(error);
                         None
                     }
                 };
