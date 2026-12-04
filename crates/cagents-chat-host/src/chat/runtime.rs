@@ -5091,18 +5091,16 @@ impl Actor {
             self.publish_activity();
             return Ok(());
         }
-        let mut next = self.adapter.prepare_queued_turn()?;
+        let next = self.adapter.prepare_queued_turn()?;
         let pending_len = self.pending.len();
         let queued = self.queued;
         let write_started = self.write_started;
-        let writes = std::mem::take(&mut next.writes);
         let applied = self
-            .stage_writes(writes)
-            .and_then(|()| self.apply_step(next, None));
+            .stage_writes(next.writes)
+            .and_then(|()| self.project_queued_turn(next.events));
         if let Err(error) = applied {
             // The actor has not reached the transport. Drop the entire
-            // successor suffix and retain its exact input for recovery, even
-            // if the store already projected some of the successor events.
+            // successor suffix and retain its exact input for recovery.
             self.pending.truncate(pending_len);
             self.queued = queued;
             self.write_started = write_started;
@@ -5111,6 +5109,34 @@ impl Actor {
         // Later recovery needs a receipt for the exact queued write. From
         // here the adapter can no longer offer this input for replay.
         self.adapter.queued_turn_staged();
+        Ok(())
+    }
+
+    fn project_queued_turn(&mut self, events: Vec<Event>) -> Result<(), String> {
+        let mut preview = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notification_preview
+            .as_ref()
+            .clone();
+        let events = {
+            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            let (queue, events) =
+                store.apply_queued_turn(events, |event| preview.observe(event))?;
+            // Readers acquire Store before state. Clear the queue while
+            // still holding Store so a committed item cannot appear beside
+            // its draft in the same snapshot.
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.queued_messages = queue;
+            state.notification_preview = Arc::new(preview);
+            state.generation = state.generation.saturating_add(1);
+            events
+        };
+        for event in events {
+            self.apply_with_attention(event, None, true);
+        }
+        self.publish_activity();
         Ok(())
     }
 

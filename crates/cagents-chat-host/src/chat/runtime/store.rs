@@ -195,6 +195,14 @@ enum LatestBoundary {
 #[derive(Default)]
 struct HistoryRank(Option<(i64, u64)>);
 
+struct ItemWrite {
+    id: String,
+    ordinal: i64,
+    inserted: bool,
+    copy_invalidated: bool,
+    index_error: Option<StoreError>,
+}
+
 impl HistoryRank {
     fn before(&mut self, db: &Connection, ordinal: i64) -> rusqlite::Result<u64> {
         let (previous, count) = self.0.unwrap_or((i64::MIN, 0));
@@ -743,10 +751,36 @@ impl Store {
     }
     fn put_at(
         &mut self,
-        mut item: Item,
+        item: Item,
         origin: ItemOrigin,
         assigned: Option<i64>,
     ) -> Result<Option<String>, StoreError> {
+        let (warning, written) = self.write_item_at(item, origin, assigned)?;
+        if let Some(write) = written {
+            self.account_item_write(&write);
+            if let Some(error) = write.index_error {
+                return Err(error);
+            }
+            self.changed(&write.id);
+            self.dirty = true;
+            #[cfg(test)]
+            if origin != ItemOrigin::Live
+                && let Some(observe) = self.after_history_item_commit.take()
+            {
+                observe();
+            }
+        }
+        Ok(warning)
+    }
+
+    /// Writes the row, body and indexes. The caller publishes the resident
+    /// changes after its transaction commits.
+    fn write_item_at(
+        &mut self,
+        mut item: Item,
+        origin: ItemOrigin,
+        assigned: Option<i64>,
+    ) -> Result<(Option<String>, Option<ItemWrite>), StoreError> {
         let older = origin != ItemOrigin::Live;
         let previous: Option<(i64, Vec<u8>, i64)> = self
             .db
@@ -789,7 +823,7 @@ impl Store {
                 || cached.role != item.role
                 || !(settles_tail || classifies_fallback)
             {
-                return Ok(None);
+                return Ok((None, None));
             }
         }
         // An adapter cannot know wall-clock time, so a live observation is
@@ -906,10 +940,13 @@ impl Store {
                     store.files_removed(std::slice::from_ref(&item.id))
                 })?;
             }
-            return Ok(Some(format!(
-                "Provider item {} exceeds the 64 KiB identity budget and was not cached",
-                brief(&item.id)
-            )));
+            return Ok((
+                Some(format!(
+                    "Provider item {} exceeds the 64 KiB identity budget and was not cached",
+                    brief(&item.id)
+                )),
+                None,
+            ));
         }
         let len0 = if preserve_input {
             previous.as_ref().map_or(0, |(_, _, length)| *length)
@@ -964,22 +1001,25 @@ impl Store {
             }
             Ok((copy_invalidated, indexed))
         })?;
-        if copy_invalidated {
+        let write = ItemWrite {
+            id: item.id,
+            ordinal,
+            inserted: previous.is_none(),
+            copy_invalidated,
+            index_error: indexed.err(),
+        };
+        Ok((warning, Some(write)))
+    }
+
+    fn account_item_write(&mut self, write: &ItemWrite) {
+        if write.copy_invalidated {
             self.copy_revision = self.copy_revision.wrapping_add(1);
         }
-        if previous.is_none() {
+        if write.inserted {
             self.item_count += 1;
-            self.window_rank.inserted(ordinal);
-            self.provider_rank.inserted(ordinal);
+            self.window_rank.inserted(write.ordinal);
+            self.provider_rank.inserted(write.ordinal);
         }
-        indexed?;
-        self.changed(&item.id);
-        self.dirty = true;
-        #[cfg(test)]
-        if older && let Some(observe) = self.after_history_item_commit.take() {
-            observe();
-        }
-        Ok(warning)
     }
 
     fn ordinal(&self, id: &str) -> Result<Option<i64>, StoreError> {
@@ -1426,6 +1466,79 @@ impl Store {
     pub fn apply(&mut self, event: Event) -> Result<Vec<Event>, String> {
         self.apply_inner(event).map_err(String::from)
     }
+
+    /// Cagents is about to send one ACP prompt for these queued drafts. Never
+    /// make a prefix visible or count it as delivered when a later item fails.
+    pub(super) fn apply_queued_turn(
+        &mut self,
+        events: Vec<Event>,
+        mut observe: impl FnMut(&Event),
+    ) -> Result<(Vec<crate::chat::QueuedMessage>, Vec<Event>), String> {
+        let mut events = events.into_iter();
+        let Some(Event::QueueChanged(queue)) = events.next() else {
+            return Err("Missing queue update for the ACP queued turn".into());
+        };
+        self.flush_text()?;
+        let count = events
+            .as_slice()
+            .iter()
+            .filter(|event| matches!(event, Event::Item(_)))
+            .count();
+        // Rebalancing has its own transaction and cursor updates.
+        let mut ordinals = self.edge_ordinals(false, count)?.into_iter();
+        let opening_title = self.opening_title.clone();
+        let history_opening = self.history_opening.clone();
+        let result = self.with_file_index(|store| {
+            let mut writes = Vec::with_capacity(count);
+            let mut projected = Vec::new();
+            for mut event in events {
+                if let Event::Item(item) = &mut event {
+                    store.recognize(item);
+                    store.observe_opening(&event, &mut projected);
+                }
+                observe(&event);
+                match event {
+                    Event::Item(item) => {
+                        let (warning, written) =
+                            store.write_item_at(item, ItemOrigin::Live, ordinals.next())?;
+                        if let Some(mut write) = written {
+                            if let Some(error) = write.index_error.take() {
+                                return Err(error);
+                            }
+                            writes.push(write);
+                        }
+                        if let Some(warning) = warning {
+                            projected.push(nonfatal(warning));
+                        }
+                    }
+                    Event::TurnStarted | Event::Status { .. } => {
+                        projected.push(event);
+                    }
+                    _ => return Err("Unexpected event while projecting an ACP queued turn".into()),
+                }
+            }
+            Ok((writes, projected))
+        });
+        let (writes, mut projected) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.opening_title = opening_title;
+                self.history_opening = history_opening;
+                return Err(error.into());
+            }
+        };
+        for write in writes {
+            self.account_item_write(&write);
+            self.changed(&write.id);
+            self.dirty = true;
+        }
+        if let Some(warning) = self.pending_text_warning.take() {
+            projected.insert(0, nonfatal(warning));
+        }
+        self.trim_wal();
+        Ok((queue, projected))
+    }
+
     /// Startup preserves whether a private-cache failure can be repaired
     /// without changing the provider event or launch identity.
     pub(super) fn apply_for_start(
