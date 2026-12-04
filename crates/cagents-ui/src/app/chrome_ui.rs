@@ -552,6 +552,42 @@ mod tests {
     }
 
     #[test]
+    fn new_terminal_after_scope_edit_uses_the_destination_counter() {
+        let mut app = tab_fixture(6, 1600.0);
+        let moved = app.durable.cards[2].id;
+        assert_eq!(app.chrome_ui.terminal_ordinals[&moved], 3);
+
+        let destination = PathBuf::from("/destination-worktree");
+        let resident = super::super::tests::terminal_card_state();
+        let resident_id = resident.id;
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.card_scopes.insert(resident_id, destination.clone());
+        durable.cards.push(resident);
+        drop(app.sync_chrome());
+        assert_eq!(app.chrome_ui.terminal_ordinals[&resident_id], 1);
+
+        let cards_revision = app.durable.cards.revision();
+        Arc::make_mut(&mut app.durable)
+            .card_scopes
+            .insert(moved, destination.clone());
+        drop(app.sync_scoped_chrome(&[moved]));
+        assert_eq!(app.durable.cards.revision(), cards_revision);
+
+        let added = super::super::tests::terminal_card_state();
+        let added_id = added.id;
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.card_scopes.insert(added_id, destination.clone());
+        durable.cards.insert(0, added);
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        drop(app.sync_scoped_chrome(&[added_id]));
+
+        assert_eq!(app.chrome_ui.terminal_ordinals[&resident_id], 1);
+        assert_eq!(app.chrome_ui.terminal_ordinals[&moved], 3);
+        assert_eq!(app.chrome_ui.terminal_ordinals[&added_id], 4);
+        assert_eq!(app.chrome_ui.terminal_next_ordinals[&destination], 4);
+    }
+
+    #[test]
     fn reported_terminal_titles_keep_osc_precedence_over_launch_fallbacks() {
         let mut app = tab_fixture(1, 1600.0);
         let id = app.durable.cards[0].id;

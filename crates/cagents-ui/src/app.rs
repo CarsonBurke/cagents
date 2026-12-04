@@ -70,6 +70,7 @@ mod pull_request_ui;
 mod question_tests;
 #[cfg(test)]
 mod reconcile_oracle;
+mod reconciliation_timing;
 mod refresh_ui;
 mod repository_loaded;
 mod repository_ui;
@@ -8754,6 +8755,11 @@ impl Cagents {
     /// window. It visits only cards that wear chrome (`wears_chrome`), so it
     /// costs what the window can show rather than every card it ever held.
     fn sync_chrome(&mut self) -> Task<Message> {
+        self.sync_chrome_with_ordinals(false)
+    }
+
+    fn sync_chrome_with_ordinals(&mut self, force_ordinals: bool) -> Task<Message> {
+        let _timing = reconciliation_timing::measure(reconciliation_timing::Stage::Chrome);
         #[cfg(test)]
         terminal_output_tests::record_chrome();
         self.follow_hovered_tab();
@@ -8762,7 +8768,9 @@ impl Cagents {
         self.terminal_find
             .retain(|card, _| self.cards.contains_key(card));
         self.index_cards();
-        if self.chrome_ui.terminal_ordinals_revision != Some(self.durable.cards.revision()) {
+        if force_ordinals
+            || self.chrome_ui.terminal_ordinals_revision != Some(self.durable.cards.revision())
+        {
             self.sync_terminal_ordinals();
         }
         // The first titled channel holding each card, as `card_display_title`
@@ -8972,14 +8980,21 @@ impl Cagents {
         let held_closed = self.closed_cards_on_the_strip();
         // Missing chrome or ordinals can mean this is the first projection
         // after restoration. Reconcile the full set before assigning numbers.
-        if cards.iter().any(|id| {
-            self.card_state(*id).is_none_or(|card| {
-                (Self::wears_chrome(card, &held_closed) && !self.card_chrome.contains_key(id))
-                    || (matches!(card.kind, CardKind::Terminal(_))
-                        && !self.chrome_ui.terminal_ordinals.contains_key(id))
-            })
-        }) {
-            self.chrome_ui.terminal_ordinals_revision = None;
+        let mut needs_full_chrome = false;
+        for id in cards {
+            let Some(card) = self.card_state(*id) else {
+                needs_full_chrome = true;
+                continue;
+            };
+            if matches!(card.kind, CardKind::Terminal(_))
+                && !self.chrome_ui.terminal_ordinals.contains_key(id)
+            {
+                return self.sync_chrome_with_ordinals(true);
+            }
+            needs_full_chrome |=
+                Self::wears_chrome(card, &held_closed) && !self.card_chrome.contains_key(id);
+        }
+        if needs_full_chrome {
             return self.sync_chrome();
         }
         #[cfg(test)]

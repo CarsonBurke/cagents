@@ -7,6 +7,7 @@ mod settled_publication;
 mod settlement;
 mod view_index;
 
+use super::reconciliation_timing::{Pass, Stage, measure};
 use super::*;
 use crate::revision::Revisioned;
 use crate::workspace_model::{
@@ -3763,6 +3764,11 @@ impl Cagents {
     }
 
     pub(super) fn reconcile_shared_views(&mut self) -> Task<Message> {
+        let _timing = Pass::start(
+            "all",
+            self.durable.cards.len(),
+            self.workspace_model.views.len(),
+        );
         let projected = self.reconcile_shared_views_in(None);
         // Acknowledging a move releases the blocker before projecting its
         // destination. Cleanup must use membership after that projection.
@@ -3783,6 +3789,11 @@ impl Cagents {
         {
             return self.reconcile_shared_views();
         }
+        let _timing = Pass::start(
+            "presentation",
+            self.durable.cards.len(),
+            self.workspace_model.views.len(),
+        );
         self.reconcile_shared_views_with(ViewProjection::Selected(scopes), None)
     }
 
@@ -3802,6 +3813,11 @@ impl Cagents {
         repositories: &[&Path],
         adopted: &HashSet<Scope>,
     ) -> Task<Message> {
+        let _timing = Pass::start(
+            "structural",
+            self.durable.cards.len(),
+            self.workspace_model.views.len(),
+        );
         self.reconcile_shared_views_in(Some((repositories, adopted)))
     }
 
@@ -4035,8 +4051,11 @@ impl Cagents {
             if presentation { selected } else { structural }
         };
         if !presentation {
-            self.shared_views.prune_restoration_requests(&self.durable);
-            self.admit_existing_views_with_topology(selected, topology);
+            {
+                let _admission = measure(Stage::Admission);
+                self.shared_views.prune_restoration_requests(&self.durable);
+                self.admit_existing_views_with_topology(selected, topology);
+            }
             phase.mark("shared_admit");
             // A delayed tombstone must not borrow a newer local actor's identity.
             // Record only raw authoritative panes, never the pending overlay below.
@@ -4270,6 +4289,7 @@ impl Cagents {
             }
         }
         phase.mark(stage("selected_prepare", "shared_worktrees"));
+        let projection_timing = measure(Stage::Projection);
         // Whether the registry lists a pane, read once for every pane this
         // pass projects rather than by a walk of every view for each.
         let listed = self.registry_listed_panes();
@@ -4354,6 +4374,7 @@ impl Cagents {
         if let Some(facts) = facts {
             self.shared_views.projection_view_facts = facts;
         }
+        drop(projection_timing);
         if !presentation {
             phase.mark("shared_project");
         }
@@ -4365,6 +4386,7 @@ impl Cagents {
         // and local/default intentions still use the ordinary publisher.
         // Held reported titles stay held: publishing them on every view
         // acknowledgment would publish each title again as its own echo.
+        let save_timing = measure(Stage::Save);
         self.save_projected_workspace(presentation, |app| {
             let revision =
                 matches!(projection, ViewProjection::All).then(|| app.view_topology_revision());
@@ -4390,6 +4412,7 @@ impl Cagents {
                 .then(|| settled_publication::Inputs::capture(app, revision).reconciled());
             }
         });
+        drop(save_timing);
         phase.mark(stage("selected_save", "shared_save"));
         tasks.push(self.run_deferred_default_pane());
         // A closed pane a view brought back after its conversation stopped

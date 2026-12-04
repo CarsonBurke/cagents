@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use crate::model::{CardId, CardKind, Cards, TerminalId};
 
+use super::reconciliation_timing::{Stage, measure};
+
 /// Positions in the saved card list, and closed cards grouped by terminal.
 /// Workspace snapshots share the revision until the card list is written.
 #[derive(Default)]
@@ -23,6 +25,7 @@ impl CardIndex {
             return false;
         }
 
+        let _timing = measure(Stage::IndexRebuild);
         self.positions.clear();
         self.closed_terminals.clear();
         for (index, card) in cards.iter().enumerate() {
@@ -60,6 +63,7 @@ impl CardIndex {
             .or_else(|| {
                 #[cfg(test)]
                 super::terminal_output_tests::record_card_lookup_scan();
+                let _timing = measure(Stage::CardLookupScan);
                 cards.iter().position(|card| card.id == id)
             })
     }
@@ -83,6 +87,7 @@ impl CardIndex {
         }
         #[cfg(test)]
         super::terminal_output_tests::record_card_lookup_scan();
+        let _timing = measure(Stage::ArchivedTerminalScan);
         cards.iter().any(|source| {
             source.id != card
                 && !source.existence.is_open()
