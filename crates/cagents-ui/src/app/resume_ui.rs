@@ -2490,8 +2490,8 @@ impl Cagents {
                     // empty queue. Leave this history row available to Retry.
                     match client.read_exited_chat_queue(source.clone()) {
                         Ok(queue) => queue,
-                        // An older, still-running daemon rejects a previous
-                        // incarnation's descriptor before it can look for a receipt.
+                        // A predecessor's proof may be refused when its exact
+                        // receipt is absent or the daemon predates archive recovery.
                         Err(crate::control::ControlError::Remote {
                             code: crate::terminal::ipc::ProtocolErrorCode::ProofMismatch,
                             retryable: false,

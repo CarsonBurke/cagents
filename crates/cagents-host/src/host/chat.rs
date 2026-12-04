@@ -6030,19 +6030,20 @@ fn completed_queue_owner(record: &Record, source: &Session, execution: Option<uu
 fn completed_queue_source(
     source: &Session,
     current: &HostSessionProof,
-) -> Result<bool, ProtocolError> {
-    if source.proof.as_ref() == Some(current) {
-        return Ok(true);
+) -> Result<Option<ProtocolError>, ProtocolError> {
+    match validate_proof(source.proof.as_ref(), current) {
+        Ok(()) => Ok(None),
+        Err(mismatch)
+            if source
+                .proof
+                .as_ref()
+                .is_some_and(|proof| proof.is_complete() && proof.boot_id == current.boot_id) =>
+        {
+            // A predecessor can name only the exact descriptor in a receipt.
+            Ok(Some(mismatch))
+        }
+        Err(mismatch) => Err(mismatch),
     }
-    if source
-        .proof
-        .as_ref()
-        .is_some_and(|proof| proof.is_complete() && proof.boot_id == current.boot_id)
-    {
-        // A predecessor can name only the exact descriptor in a receipt.
-        return Ok(false);
-    }
-    validate_proof(source.proof.as_ref(), current).map(|()| true)
 }
 
 fn commit_completed_queue(
@@ -6056,8 +6057,8 @@ fn commit_completed_queue(
     let identity = chat::exited_queue_fingerprint(queue_ids.iter().map(String::as_str));
     let (verified, archive) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let current = completed_queue_source(source, state.proof())?;
-        let verified = current
+        let verified = completed_queue_source(source, state.proof())?
+            .is_none()
             .then(|| state.chats.get(&source.id))
             .flatten()
             .filter(|record| completed_queue_owner(record, source, None))
@@ -6082,6 +6083,8 @@ fn commit_completed_queue(
             archive.mark_returned(instance);
         }
     }
+    // A predecessor's acknowledgement is still idempotent after its exact
+    // receipt has already been unlinked. It can never mark a resident owner.
     archive.commit(source, identity)
 }
 
@@ -6095,10 +6098,13 @@ fn completed_queue_page(
     // and descriptor. A helper receipt may require I/O, so read it outside
     // HostState, then require the same owner before binding its bytes to us.
     let current = |record: &&Record| completed_queue_owner(record, source, execution);
-    let (owner, archive, is_current) = {
+    let (owner, archive, mismatch) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let is_current = completed_queue_source(source, state.proof())?;
-        let owner = is_current.then(|| state.chats.get(&source.id)).flatten();
+        let mismatch = completed_queue_source(source, state.proof())?;
+        let owner = mismatch
+            .is_none()
+            .then(|| state.chats.get(&source.id))
+            .flatten();
         let resident = owner.filter(current);
         if resident.is_none()
             && execution.is_some_and(|execution| {
@@ -6110,14 +6116,23 @@ fn completed_queue_page(
         (
             resident.map(|record| (record.execution_instance, record.handle.clone())),
             Arc::clone(&state.exited_queue_archive),
-            is_current,
+            mismatch,
         )
     };
     // History names an exact descriptor without an execution. A replacement
     // may already own the pane ID, but the prior archived receipt still needs
     // to be returned before that ID can archive another receipt.
     let archived = if execution.is_none() || owner.is_none() {
-        archive.read(source, execution)?
+        match archive.read(source, execution)? {
+            queue_transfer::ReceiptLookup::Found(bytes) => Some(bytes),
+            queue_transfer::ReceiptLookup::MissingExecution => None,
+            queue_transfer::ReceiptLookup::MissingSource => {
+                if let Some(mismatch) = &mismatch {
+                    return Err(mismatch.clone());
+                }
+                None
+            }
+        }
     } else {
         None
     };
@@ -6152,7 +6167,7 @@ fn completed_queue_page(
                 })
         }
         None => {
-            !is_current
+            mismatch.is_some()
                 || execution.is_none_or(|execution| {
                     state
                         .chats

@@ -1020,6 +1020,7 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
     use cagents::{
         chat::{Command, PromptMode},
         control::ControlClient,
+        terminal::ipc::ProtocolErrorCode,
     };
 
     if retained_fixture::run_isolated() {
@@ -1137,12 +1138,13 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
         .recipe
         .arguments
         .push("another launch".into());
-    assert!(
-        reader
-            .read_exited_chat_queue(different.clone())
-            .unwrap()
-            .is_none()
-    );
+    assert!(matches!(
+        reader.read_exited_chat_queue(different.clone()),
+        Err(cagents::control::ControlError::Remote {
+            code: ProtocolErrorCode::ProofMismatch,
+            ..
+        })
+    ));
     reader
         .commit_exited_chat_queue(different, vec![id.clone()])
         .unwrap();
@@ -1163,12 +1165,13 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
     drop(reader);
     fixture.restart_daemon();
     let mut reader = ControlClient::connect(&socket).unwrap();
-    assert!(
-        reader
-            .read_exited_chat_queue(current.clone())
-            .unwrap()
-            .is_none()
-    );
+    assert!(matches!(
+        reader.read_exited_chat_queue(current.clone()),
+        Err(cagents::control::ControlError::Remote {
+            code: ProtocolErrorCode::ProofMismatch,
+            ..
+        })
+    ));
     reader.commit_exited_chat_queue(current, vec![id]).unwrap();
 }
 
