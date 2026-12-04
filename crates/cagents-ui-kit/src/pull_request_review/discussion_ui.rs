@@ -653,7 +653,7 @@ impl State {
                         composer.parse(self.syntax_theme);
                     } else {
                         composer.markdown = Arc::default();
-                        composer.fences.clear();
+                        composer.fences.close_comment_preview();
                     }
                 }
             }

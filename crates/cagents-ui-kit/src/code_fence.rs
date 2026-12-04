@@ -41,6 +41,8 @@ const INLINE_TIME: Duration = Duration::from_millis(4);
 /// Reserve one worker for compact previews and cold hovers.
 const INTERACTIVE_BYTES: usize = 24 * 1024;
 const INTERACTIVE_FENCES: usize = 32;
+/// Only a compact comment's finished palettes outlive its mounted preview.
+const HIDDEN_PREVIEW_BYTES: usize = 512 * 1024;
 
 /// Every highlighted fence of some Markdown, in both palettes of one syntax
 /// theme.
@@ -338,6 +340,18 @@ impl Fences {
     /// Drops every fence, for Markdown that is gone.
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Releases a comment's parsed Markdown and pending work. A small cache
+    /// of finished colours can be reused if the reader reopens the preview.
+    pub(crate) fn close_comment_preview(&mut self) {
+        self.pending = None;
+        self.blocks = HashMap::new();
+        self.documents = Vec::new();
+        self.cache = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.retain_compact(HIDDEN_PREVIEW_BYTES));
     }
 
     /// How many fences are indexed.
@@ -762,6 +776,112 @@ mod tests {
         assert!(fences.blocks.is_empty());
         assert!(fences.cache.is_none());
         assert!(fences.pending.is_none());
+    }
+
+    #[test]
+    fn a_compact_comment_reopens_with_its_colours_without_retaining_the_parse() {
+        let source = "```rust\npub fn find_symbol(&self, name: &str) -> Option<Symbol>\n```\n";
+        let items = parse(source);
+        let mut fences = Fences::default();
+        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.finish();
+        let warmed = fence_at(&fences, &items, 0).unwrap();
+        let retired = Arc::downgrade(&items);
+        drop(items);
+
+        fences.close_comment_preview();
+        assert!(retired.upgrade().is_none());
+        assert!(fences.blocks.is_empty());
+        assert!(fences.pending.is_none());
+
+        let items = parse(source);
+        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        assert!(Arc::ptr_eq(&fence_at(&fences, &items, 0).unwrap(), &warmed));
+        assert!(fences.pending.is_none());
+    }
+
+    /// Run the native preview's parse, admission, and worker publication with
+    /// the optimized dev-runtime profile, alone in a fresh test process.
+    #[test]
+    #[ignore = "measurement of the first plain and coloured preview frames"]
+    fn measure_small_preview_highlight_latency() {
+        const SAMPLES: usize = 32;
+        const HOVER: &str =
+            "```rust\npub fn find_symbol(&self, name: &str) -> Option<Symbol>\n```\n";
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("document worker runtime");
+        let mut updates = std::pin::pin!(updates());
+        let sync = |fences: &mut Fences, text: &str| {
+            let clock = Instant::now();
+            fences.sync(EditorSyntaxTheme::Auto, [&parse(text)]);
+            clock.elapsed()
+        };
+        let mut wait_for_colour = |fences: &Fences| {
+            if fences.highlighted_blocks() == 1 {
+                return Duration::ZERO;
+            }
+            let clock = Instant::now();
+            worker.block_on(async {
+                tokio::time::timeout(Duration::from_secs(30), updates.next())
+                    .await
+                    .expect("the worker publishes");
+            });
+            assert_eq!(fences.highlighted_blocks(), 1);
+            clock.elapsed()
+        };
+        let millis = |time: Duration| time.as_secs_f64() * 1e3;
+        let mut cold = Fences::default();
+        let cold_parse = sync(&mut cold, HOVER);
+        let cold_plain = wait_for_colour(&cold);
+        println!(
+            "cold hover: parse + sync {:.3} ms, plain {:.3} ms",
+            millis(cold_parse),
+            millis(cold_plain)
+        );
+
+        const LINE: &str = "let symbol = resolve(\"test\").expect(\"a symbol\");\n";
+        let comment = format!("Suggested change\n\n```rust\n{}```\n", LINE.repeat(16));
+        let near_limit = format!("```rust\n{}```\n", LINE.repeat(80));
+        for (name, source, reopen) in [
+            ("warm hover", HOVER, false),
+            (
+                "short comment",
+                "Suggested change\n\n```rust\nlet found = find_symbol();\nassert!(found.is_some());\n```\n",
+                false,
+            ),
+            ("longer comment", &comment, false),
+            ("reopened longer comment", &comment, true),
+            ("near inline limit", &near_limit, false),
+        ] {
+            let mut fences = Fences::default();
+            if reopen {
+                sync(&mut fences, source);
+                wait_for_colour(&fences);
+            }
+            let mut parse = Vec::new();
+            let mut plain = Vec::new();
+            for _ in 0..SAMPLES {
+                if reopen {
+                    fences.close_comment_preview();
+                } else {
+                    fences.clear();
+                }
+                parse.push(sync(&mut fences, source));
+                plain.push(wait_for_colour(&fences));
+            }
+            parse.sort_unstable();
+            plain.sort_unstable();
+            let queued = plain.iter().filter(|duration| !duration.is_zero()).count();
+            println!(
+                "{name}, {} bytes, {queued}/{SAMPLES} plain first views: parse + sync median {:.3} ms, plain median {:.3} ms, plain max {:.3} ms",
+                source.len(),
+                millis(parse[(SAMPLES - 1) / 2]),
+                millis(plain[(SAMPLES - 1) / 2]),
+                millis(plain[SAMPLES - 1])
+            );
+        }
     }
 
     fn queued_document(scheduler: &Scheduler, lines: usize) -> Fences {

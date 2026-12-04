@@ -48,6 +48,17 @@ impl Owner {
             .get(&self.0)
             .is_some_and(|document| document.evicted)
     }
+
+    pub(super) fn retain_compact(&self, bytes: usize) -> Option<Self> {
+        let mut cache = CACHE.lock().expect("fence cache");
+        if !(1..=bytes).contains(&cache.documents.get(&self.0)?.bytes) {
+            return None;
+        }
+        // A new generation keeps the finished entries and rejects any
+        // result the old worker was about to publish.
+        let (id, _) = cache.replace(Some(self.0), |_| true);
+        Some(Self(id))
+    }
 }
 
 impl Drop for Owner {
@@ -286,5 +297,22 @@ mod tests {
         let next_id = next.id();
         drop(next);
         assert!(!next_id.insert(keep, fence("closed")));
+    }
+
+    #[test]
+    fn a_closed_preview_keeps_only_compact_completed_colours() {
+        let owner = Owner::replace(None, |_| false);
+        let sample = fence("const SAMPLE: bool = true;");
+        let bytes = entry_bytes(&sample);
+        let key = blake3::hash(b"small");
+        assert!(owner.id().insert(key, sample));
+        assert!(owner.retain_compact(bytes - 1).is_none());
+        let hidden = owner.retain_compact(bytes).unwrap();
+        assert!(hidden.get(&key).is_some());
+        assert!(
+            !owner
+                .id()
+                .insert(blake3::hash(b"later"), fence("old result"))
+        );
     }
 }
