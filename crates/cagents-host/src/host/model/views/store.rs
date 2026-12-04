@@ -706,7 +706,9 @@ pub(in crate::host::model) fn predecessor_panes(
         .map_err(sql)?;
     let parse = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
     for id in bound.query_map([&current], parse).map_err(sql)? {
-        insert_resume_source(db, &mut panes, saved_card_id(id)?)?;
+        // A typed succession is a stronger placement proof than ancestry.
+        // Its first-send candidate may not have learned its identity yet.
+        panes.insert(saved_card_id(id)?);
     }
     for predecessor in super::Registry::predecessors_in(db, session)? {
         for id in saved
@@ -764,7 +766,8 @@ pub(in crate::host::model) fn chat_pane(
         .transpose()
 }
 
-/// Read just the open pane presenting the chat, using its resource key.
+/// Read the open pane for this exact allocation, using the unique
+/// `(kind, resource)` key. Refuse an ambiguous result if that invariant fails.
 pub(in crate::host::model) fn saved_chat_pane(
     db: &Connection,
     id: crate::model::TerminalId,
@@ -777,7 +780,7 @@ pub(in crate::host::model) fn saved_chat_pane(
     ))
     .and_then(|mut statement| {
         statement
-            .query_row([id.to_string()], |r| row(r, 0))
+            .query_one([id.to_string()], |r| row(r, 0))
             .optional()
     })
     .map_err(sql)?

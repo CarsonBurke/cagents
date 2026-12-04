@@ -1633,7 +1633,12 @@ for line in sys.stdin:
             let edit = update(&fixture, &stopped, &fresh);
             let admission = capacity::Reservation::new(&fixture.host, &prepared).unwrap();
             validate_known_allocation(&fixture.host, &prepared).unwrap();
-            assert!(crate::host::workspace::edit(&fixture.host, 1, edit.clone()).is_err());
+            assert_eq!(
+                crate::host::workspace::edit(&fixture.host, 1, edit.clone())
+                    .unwrap_err()
+                    .message,
+                "This pane's conversation is starting or running; attach to it before replacing its source"
+            );
             drop(admission);
             crate::host::workspace::edit(&fixture.host, 1, edit).unwrap();
 
@@ -1683,6 +1688,55 @@ for line in sys.stdin:
             .unwrap();
             assert!(launched);
         }
+    }
+
+    #[test]
+    fn a_legacy_pane_accepts_a_fresh_first_send_after_its_resumed_chat_stops() {
+        let fixture = Fixture::new();
+        let stopped = stopped_omp_pane(&fixture);
+        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+        assert!(
+            writer
+                .lock()
+                .unwrap()
+                .pane_chat_start(fixture.request.card)
+                .unwrap()
+                .is_none()
+        );
+
+        let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+        assert_eq!(
+            binding(&fixture.host, fixture.request.card).current,
+            prepared.id
+        );
+        let resumed = start_omp_fixture(&fixture.host, prepared).unwrap();
+        let launched = omp_fixture_launched(&fixture, &resumed);
+        let published =
+            crate::host::workspace::edit(&fixture.host, 2, update(&fixture, &stopped, &resumed));
+        close_omp_fixture(&fixture.host, &resumed);
+        assert!(launched);
+        published.unwrap();
+
+        let fresh = resumed.fresh_start().unwrap();
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &resumed, &fresh)).unwrap();
+        let candidate = Session {
+            id: TerminalId::new(),
+            ..fresh.clone()
+        };
+        let request = PaneChatStart {
+            source: fresh,
+            ..fixture.request.clone()
+        };
+        let _capacity = capacity::Reservation::new(&fixture.host, &candidate).unwrap();
+        let _claim = Reservation::new(&fixture.host, &request, &candidate).unwrap();
+        assert_eq!(
+            binding(&fixture.host, fixture.request.card).current,
+            candidate.id
+        );
+        assert_eq!(
+            fixture.model().views[0].panes[0].kind,
+            CardKind::Chat(candidate)
+        );
     }
 
     fn omp_fixture_launched(fixture: &Fixture, session: &Session) -> bool {

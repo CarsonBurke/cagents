@@ -585,6 +585,57 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_successor_keeps_the_placement_of_an_unproved_candidate() {
+        use crate::{
+            agent_execution::Placement,
+            workspace_model::{ModelEdit, views::Pane},
+        };
+
+        let (directory, mut registry, card, source) = fixture();
+        let root = directory.path().to_path_buf();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: root.clone(),
+                name: "First send".into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+        assert!(source.is_unstarted());
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Placement::Worktree {
+                    repository: root.clone(),
+                    path: root,
+                },
+                closed: vec![],
+                panes: vec![Pane {
+                    id: card,
+                    title: "Starting chat".into(),
+                    user_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 1.0,
+                    kind: CardKind::Chat(source.clone()),
+                    scope: None,
+                }],
+            })
+            .unwrap();
+
+        let successor = TerminalId::new();
+        drop(
+            registry
+                .succeed(successor, source.id, None, |_| false)
+                .unwrap(),
+        );
+        let placement = registry.chat_placement(successor).unwrap();
+        assert!(placement.predecessor);
+        assert_eq!(placement.panes, [card].into());
+        assert!(matches!(
+            Registry::guard_paneless_chat_insert(&registry.db, successor),
+            Err(EditError::RevisionConflict)
+        ));
+    }
+
+    #[test]
     fn local_binding_survives_reopen_and_refuses_a_stale_writer() {
         let (directory, registry, card, source) = fixture();
         let path = directory.path().join("model.sqlite3");
