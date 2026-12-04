@@ -2890,7 +2890,8 @@ class RemoteRun(unittest.TestCase):
 
     def test_test_lease_records_the_build_and_run_phases_on_release(self):
         for kind, subcommand, expected in (("test:2:run", "test", True),
-                                           ("clippy:2", "clippy", False)):
+                                           ("clippy:2", "clippy", True),
+                                           ("doc:2", "doc", False)):
             with self.subTest(kind=kind), self.slots() as base:
                 lease, lines = self.lease(base, slots=1, kind=kind)
                 slot = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
@@ -2915,7 +2916,10 @@ class RemoteRun(unittest.TestCase):
                 if expected:
                     phases = row["phases"]
                     self.assertEqual((phases["version"], phases["sync_ms"], phases["status"]), (1, 123, 0))
-                    for name in ("prepare_ms", "share_wait_ms", "build_ms", "run_ms"):
+                    fields = ["prepare_ms", "share_wait_ms", "build_ms"]
+                    if subcommand == "test":
+                        fields.append("run_ms")
+                    for name in fields:
                         self.assertGreaterEqual(phases[name], 0)
                 else:
                     self.assertNotIn("phases", row)
@@ -3067,7 +3071,7 @@ class RemoteRun(unittest.TestCase):
                 self.slot_leased(base, index, f"checkout-{index}", age)
             # Idle, slot 0 differs in the lockfile, slot 1 in the root
             # package's tests and slot 2 in a crate's library; slot 3, the
-            # same, was leased a minute ago, so its checkout is likely back
+            # same as slot 2, was leased a minute ago, so its checkout is likely back
             # soon; slot 4 differs in a document and has a group this
             # checkout lacks; slot 5 never built the command, and slot 6,
             # the same by its record, was since copied to by a gate that
@@ -3075,7 +3079,7 @@ class RemoteRun(unittest.TestCase):
             self.slot_synced(base, 0, {**mine, "lockfile": "b"}, built=60)
             self.slot_synced(base, 1, {**mine, "tests:": "b"}, built=60)
             self.slot_synced(base, 2, {**mine, "src:crates/x": "b"}, built=60)
-            self.slot_synced(base, 3, mine, built=60)
+            self.slot_synced(base, 3, {**mine, "src:crates/x": "b"}, built=60)
             self.slot_synced(base, 4, {**mine, "other:": "b", "other:vendor/z": "z"}, built=60)
             self.slot_synced(base, 5, mine)
             self.slot_synced(base, 6, mine, built=60)
@@ -3145,6 +3149,51 @@ class RemoteRun(unittest.TestCase):
             self.slot_leased(base, 1, "key", 10)
             self.slot_leased(base, 2, "checkout-2", 7200)
             self.assertEqual(self.leased_slot(base, 3), 1)
+
+    def test_an_idle_exact_match_avoids_rebuilding_in_a_cold_own_slot(self):
+        mine = {"lockfile": "ours", "src:": "ours"}
+        with self.slots() as base:
+            for cold, expected in ((True, 1), (False, 0)):
+                self.slot_leased(base, 0, "key", 60)
+                self.slot_synced(base, 0, {**mine, "src:": "old"} if cold else mine, built=60)
+                self.slot_leased(base, 1, "elsewhere", 60)
+                self.slot_synced(base, 1, mine, built=60)
+                lease, lines = self.lease(base, slots=2, compiles="check", tree=mine)
+                leased = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+                self.assertEqual(leased["index"], expected)
+                lease.stdin.close()
+                self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            records = [json.loads(line) for line in Path(base, "holds.log").read_text().splitlines()]
+            self.assertTrue(records[0]["warm_route"])
+            self.assertNotIn("warm_route", records[1])
+
+    def test_a_taken_foreign_match_does_not_supersede_a_free_own_slot(self):
+        mine = {"toolchain": "ours", "src:": "ours"}
+        with self.slots() as base:
+            self.slot_leased(base, 0, "key", 60)
+            self.slot_synced(base, 0, {**mine, "toolchain": "old"}, built=60)
+            self.slot_leased(base, 1, "elsewhere", 3600)
+            self.slot_synced(base, 1, mine, built=60)
+            self.hold(base, 1)
+            lease, lines = self.lease(base, slots=2, compiles="check", tree=mine)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def test_large_estimated_savings_can_justify_taking_a_near_foreign_slot(self):
+        mine = {"toolchain": "ours", "src:": "ours"}
+        with self.slots() as base:
+            self.slot_leased(base, 0, "key", 60)
+            self.slot_synced(base, 0, {**mine, "toolchain": "old"}, built=60)
+            self.slot_leased(base, 1, "elsewhere", 3600)
+            self.slot_synced(base, 1, {**mine, "src:": "nearby"}, built=60)
+            lease, lines = self.lease(base, slots=2, compiles="check", tree=mine)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            row = json.loads(Path(base, "leases.log").read_text())
+            self.assertTrue(row["preferred_route"])
+            self.assertFalse(row["warm_route"])
 
     def test_an_empty_slot_is_taken_before_a_new_one_is_made(self):
         with self.slots() as base:

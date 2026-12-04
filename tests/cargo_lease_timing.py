@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,48 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import cargo_lease_timing as timing
+
+
+class BuildThroughput(unittest.TestCase):
+    def test_compares_only_recorded_phases_and_earlier_cross_slot_samples(self):
+        with tempfile.TemporaryDirectory(prefix="cagents-throughput-") as directory:
+            root = Path(directory)
+
+            def log(path, rows):
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+            log(root / "leases.log", [
+                {"time": 101, "slot": 0, "own": True, "queue_ms": 0},
+                {"time": 102, "slot": 1, "own": False, "queue_ms": 12000},
+                {"time": 103, "slot": 2, "own": False},
+                {"time": 200, "slot": 3, "own": False, "queue_ms": 100000},
+            ])
+            log(root / "holds.log", [
+                {"time": 102, "kind": "check:1", "own": False, "held": 8,
+                 "warm_route": True, "phases": {"probe_fresh": True, "share_wait_ms": 0}},
+                {"time": 103, "kind": "check:1", "own": False, "held": 32,
+                 "phases": {"build_ms": 18000, "share_wait_ms": 12000}},
+            ])
+
+            def observation(started, artifact):
+                return {"version": 1, "started_ns": started * 1_000_000_000, "elapsed_ms": 100,
+                        "unproven_candidate": "key", "rmeta": artifact, "diagnostics": "same"}
+
+            log(root / "slot-0/metadata-shadow.jsonl", [observation(90, "equal"), observation(101, "equal")])
+            log(root / "slot-1/metadata-shadow.jsonl", [observation(102, "equal"), observation(110, "different")])
+            command = Path(timing.__file__).with_name("build-throughput")
+            result = subprocess.check_output(
+                [str(command), str(root), "--since", "1970-01-01T00:01:40Z",
+                 "--until", "1970-01-01T00:03:20Z"], text=True)
+            report = json.loads(result)
+            self.assertEqual(report["leases_per_hour"], 108)
+            self.assertEqual(report["slot_wait"]["moved"], {"count": 1, "median_s": 12, "p90_s": 12})
+            moved = report["completed_by_kind"]["check:1"]["moved"]
+            self.assertEqual(moved["build"], {"count": 1, "median_s": 18, "p90_s": 18})
+            self.assertEqual(moved["exact_foreign_routes_confirmed_fresh_by_probe"], 1)
+            self.assertEqual(report["metadata_shadow"], {"eligible": 3, "cross_slot_candidates": 2,
+                                                        "matching_outputs": 1, "divergent_outputs": 1})
 
 
 class LeaseTiming(unittest.TestCase):

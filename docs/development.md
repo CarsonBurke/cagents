@@ -854,7 +854,9 @@ one, and says which; any build run outside the sandbox creates it.
 
 Builds rarely reach their peaks together: with every share on fw16 held,
 builds' anonymous memory came to about a third of their shares' on average and
-never past 18 GiB of the 32. So two more shares follow the host's count
+never past 18 GiB of the 32. With two extra shares, a later fw16 sample
+found all ten held in 58 of 60 readings, with 27.8 GiB available. Six
+conditional shares now follow the host's count
 (`CAGENTS_BUILD_EXTRA_SHARES` sets how many; none where `CAGENTS_BUILD_SLOTS`
 is set, as for a lock used as a mutex). A build takes extra shares only when
 they complete what it needs, and only while there is memory for it: its own
@@ -865,6 +867,15 @@ over 10 seconds) must be at most 1%. Otherwise it waits at the head of the
 queue as for any share, says so, and those behind it wait too. The extra
 shares overcommit the slice's `MemoryHigh`, below: where builds run in scopes,
 it throttles builds whose peaks coincide after all.
+
+The main sentinel uses `CAGENTS_BUILD_YIELD=1` for background checks,
+tests, and native evidence. Its builds run at idle CPU and I/O priority with
+private Cargo jobs. If they cannot take shares immediately, or a foreground
+build waits for shares while they compile, they exit 124 and release their
+shares. The sentinel resumes completed check lanes and passing test lanes
+at the same revision. Tests that have already released their shares run at
+reduced CPU and I/O priority. A release requesting `--require-tests SHA`
+uses normal admission and scheduling for its exact commit.
 
 A build with nothing to compile does not wait in that queue. When its shares
 are not free at once, a `build`, `check`, `clippy`, `--no-run` or the build
@@ -1351,7 +1362,11 @@ rebuilds: the
 lockfile, a manifest or the root and vendored packages' libraries far more
 than a test or a document. A slot that never built the command counts a fixed
 amount more, and one used in the last 15 minutes counts more too, as its
-worktree is likely to come back for it. When each
+worktree is likely to come back for it. A free foreign slot can take
+precedence if its record matches the requested sources and command and
+the own slot needs significant work. A substantial estimated saving can
+also justify moving when the sources differ. Cargo still checks freshness
+in the selected slot. When each
 of the worktree's own slots is busy, as with another of its commands, the
 build waits for one, outside the queue, while the time that command is
 expected still to take is less than what moving costs: the host records how
@@ -1374,7 +1389,8 @@ field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
 before a grant are outside this population.
 
-For a direct offloaded `test:2:run` lease, `holds.log` can also carry
+For a direct offloaded `build`, `check`, `clippy` or `test` lease,
+`holds.log` can also carry
 `phases`. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
 covers host preparation before the command, including the wait for a slot
 trim. `share_wait_ms` is memory admission after the lease and is independent
@@ -1393,6 +1409,14 @@ figures include linking and may overlap between units. A separate
 the same live linker between polls. Short links and external wrappers can
 leave compiler or linker measurements absent. Each hold keeps a bounded
 list of the longest recorded package and target-kind groups.
+
+`scripts/build-throughput ~/.cache/cagents-offload/cagents --since START
+--until END` summarizes an ISO 8601 window on the build host. Compare the
+same command kinds and phase sample counts across windows alongside the
+lease rate and slot wait. An exact foreign route describes the scheduler's
+prediction. `probe_fresh` confirms that Cargo completed through the
+compiler guard without compiling. Metadata shadow comparisons report
+would-be cross-slot candidates and their byte and diagnostic agreement.
 
 A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only
