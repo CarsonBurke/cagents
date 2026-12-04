@@ -94,6 +94,25 @@ pub(in crate::host) fn statuses(
     .collect()
 }
 
+/// The session that now runs the authoring agent: the original, or the one
+/// that resumed its conversation after a daemon restart or a reopen.
+pub(in crate::host) fn live_author(host: &SharedHost, author: &Author) -> Option<TerminalId> {
+    let succession = registry(host)
+        .ok()
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .lineage_succession(author.lineage)
+                .ok()
+        })
+        .unwrap_or_default();
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    std::iter::once(author.session)
+        .chain(succession)
+        .find(|id| session_running(&state, *id))
+}
+
 fn session_running(state: &super::HostState, id: TerminalId) -> bool {
     state.chats.get(&id).map_or_else(
         || {
@@ -135,7 +154,7 @@ pub(in crate::host) fn deliver_author(
     };
     {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if store.has_exact_user_message(&message, author.session)? {
+        if store.has_user_message(&message)? {
             return Ok(FeedbackDelivery::Sent {
                 message: message.id,
             });
@@ -153,17 +172,26 @@ pub(in crate::host) fn deliver_author(
                 .into(),
         );
     }
-    let running = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        session_running(&state, author.session)
+    let Some(session) = live_author(host, author) else {
+        return Err(
+            "The authoring session has stopped. Resume it, or send the feedback to a new session."
+                .into(),
+        );
     };
-    if !running {
-        return Err("The authoring session has ended. Send the feedback to a new session.".into());
-    }
-    registry
+    let native = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .post_exact_user_message(&message, author.session)?;
+        .chats
+        .contains_key(&session);
+    let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if native {
+        // A native conversation takes the person's text as their own prompt.
+        store.post_exact_user_message(&message, session)?;
+    } else {
+        // A terminal agent reads its inbox, as with `cagents send`.
+        store.post_message(&message)?;
+    }
+    drop(store);
     super::mailbox::wake(host);
     Ok(FeedbackDelivery::Sent {
         message: message.id,

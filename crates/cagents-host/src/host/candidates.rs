@@ -96,6 +96,27 @@ impl Handle {
                     .store()
                     .timeline(id, before, limit.into())
                     .map_err(invalid)?;
+                // Show the authoring agent's link on its live session, which
+                // differs from the original after its conversation resumed.
+                let author = candidate.author.as_ref().and_then(|author| {
+                    Some((
+                        author.session,
+                        agent_execution::candidates::live_author(host, author)?,
+                    ))
+                });
+                if let Some((original, live)) = author {
+                    for event in &mut page.events {
+                        if let EventKind::SessionLinked {
+                            agent: None,
+                            session: session @ Some(_),
+                            ..
+                        } = &mut event.kind
+                            && *session == Some(original)
+                        {
+                            *session = Some(live);
+                        }
+                    }
+                }
                 // A launch can be accepted while it still has no provider
                 // session. Resolve the managed agent on read to follow it.
                 let registry = agent_execution::registry(host).ok();
@@ -715,12 +736,6 @@ fn read_candidate(host: &SharedHost, mut candidate: Candidate) -> Response {
 }
 
 fn project_status(host: &SharedHost, candidates: &mut [Candidate]) {
-    let statuses = agent_execution::candidates::statuses(
-        host,
-        candidates
-            .iter()
-            .filter_map(|candidate| candidate.author.as_ref().map(|author| author.session)),
-    );
     // The durable mapping doubles as the reservation. Expose it once
     // workspace creation commits, even after a crash during handoff.
     if candidates
@@ -742,10 +757,11 @@ fn project_status(host: &SharedHost, candidates: &mut [Candidate]) {
         candidate.worktree_gone = *worktrees
             .entry((candidate.project.clone(), candidate.worktree.clone()))
             .or_insert_with(|| !git::worktree_exists(&candidate.project, &candidate.worktree));
+        // The author's conversation can continue in a resumed session.
         candidate.session_ended = candidate
             .author
             .as_ref()
-            .is_some_and(|author| statuses.get(&author.session) != Some(&SessionStatus::Running));
+            .is_some_and(|author| agent_execution::candidates::live_author(host, author).is_none());
     }
 }
 

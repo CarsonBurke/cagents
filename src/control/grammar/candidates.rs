@@ -19,6 +19,7 @@ pub enum CandidateCommand {
         #[command(flatten)]
         description: Description,
         /// A directory inside the candidate's checkout on the daemon's device.
+        /// Defaults to the current directory.
         #[arg(long, value_name = "PATH")]
         directory: Option<PathBuf>,
         /// The branch the candidate would merge into.

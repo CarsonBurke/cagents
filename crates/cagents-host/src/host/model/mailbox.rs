@@ -421,20 +421,18 @@ fn select_messages(
     Ok(messages)
 }
 
-fn has_exact_user_message(
-    db: &Connection,
-    message: &Message,
-    session: TerminalId,
-) -> Result<bool, AcceptanceError> {
+/// Whether this user message was already posted under its stable ID. The
+/// courier may since have moved it to the session that resumed its
+/// recipient's conversation.
+fn has_user_message(db: &Connection, message: &Message) -> Result<bool, AcceptanceError> {
     use rusqlite::OptionalExtension;
     let existing = db
         .query_row(
-            "SELECT exact_recipient IS ?2 AND recipient_lineage IS ?3
-                 AND sender_lineage IS NULL AND body = ?4
+            "SELECT recipient_lineage IS ?2
+                 AND sender_lineage IS NULL AND body = ?3
              FROM messages WHERE id = ?1",
             params![
                 message.id.to_string(),
-                session.to_string(),
                 Recipient(message.to.lineage),
                 message.body,
             ],
@@ -488,12 +486,8 @@ impl Registry {
         self.post_routed_message(message, Some(session))
     }
 
-    pub(crate) fn has_exact_user_message(
-        &self,
-        message: &Message,
-        session: TerminalId,
-    ) -> Result<bool, AcceptanceError> {
-        has_exact_user_message(&self.db, message, session)
+    pub(crate) fn has_user_message(&self, message: &Message) -> Result<bool, AcceptanceError> {
+        has_user_message(&self.db, message)
     }
 
     fn post_routed_message(
@@ -505,9 +499,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
-        if let Some(session) = exact_recipient
-            && has_exact_user_message(&tx, message, session)?
-        {
+        if exact_recipient.is_some() && has_user_message(&tx, message)? {
             return Ok(());
         }
         let pending: i64 = tx
@@ -599,6 +591,55 @@ impl Registry {
                 ))
             })
             .collect()
+    }
+
+    /// Moves pending exact-session messages whose session no longer runs to
+    /// the live session of the same lineage, which resumed that conversation
+    /// after a restart or reopen. A lineage has one live member at a time.
+    /// Messages with no live successor keep waiting for their session.
+    pub(crate) fn retarget_exact_messages(
+        &mut self,
+        live: &BTreeMap<TerminalId, Lineage>,
+    ) -> Result<(), String> {
+        let stranded = {
+            let mut query = self
+                .db
+                .prepare_cached(
+                    "SELECT DISTINCT recipient_lineage, exact_recipient FROM messages
+                     INDEXED BY messages_pending
+                     WHERE state = 'pending' AND exact_recipient IS NOT NULL",
+                )
+                .map_err(|error| error.to_string())?;
+            query
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                .map_err(|error| error.to_string())?
+        };
+        for (lineage, exact) in stranded {
+            if exact
+                .parse::<TerminalId>()
+                .is_ok_and(|exact| live.contains_key(&exact))
+            {
+                continue;
+            }
+            let Some(successor) = live
+                .iter()
+                .find(|(_, member)| member.to_string() == lineage)
+                .map(|(session, _)| *session)
+            else {
+                continue;
+            };
+            self.db
+                .execute(
+                    "UPDATE messages SET exact_recipient = ?3
+                     WHERE state = 'pending' AND recipient_lineage = ?1 AND exact_recipient = ?2",
+                    params![lineage, exact, successor.to_string()],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     /// Protect a live author with feedback waiting, without reserving
@@ -1270,6 +1311,48 @@ mod tests {
         let store = Registry::at(&path).unwrap();
         assert!(store.message(feedback.id).unwrap().is_none());
         assert!(store.message(ordinary.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn exact_feedback_follows_only_a_live_session_of_its_lineage() {
+        let (mut store, _directory) = registry();
+        let exact = TerminalId::new();
+        let resumed = TerminalId::new();
+        let lineage = Lineage(TerminalId::new());
+        let feedback = message(Party::user(), party(lineage), 1);
+        store.post_exact_user_message(&feedback, exact).unwrap();
+        let exact_for = |store: &Registry| -> Option<String> {
+            store
+                .db
+                .query_row(
+                    "SELECT exact_recipient FROM messages WHERE id = ?1",
+                    [feedback.id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        // A live original keeps it, and another lineage's session never takes it.
+        for live in [
+            BTreeMap::from([(exact, lineage), (resumed, lineage)]),
+            BTreeMap::from([(resumed, Lineage(resumed))]),
+            BTreeMap::new(),
+        ] {
+            store.retarget_exact_messages(&live).unwrap();
+            assert_eq!(exact_for(&store), Some(exact.to_string()));
+        }
+        store
+            .retarget_exact_messages(&BTreeMap::from([(resumed, lineage)]))
+            .unwrap();
+        assert_eq!(exact_for(&store), Some(resumed.to_string()));
+        assert!(store.exact_feedback_waits(lineage, resumed).unwrap());
+        // The retry recognizes the moved message instead of posting a copy.
+        assert!(store.has_user_message(&feedback).unwrap());
+        store.post_exact_user_message(&feedback, exact).unwrap();
+        assert_eq!(exact_for(&store), Some(resumed.to_string()));
+        let claim = store
+            .deliver_messages(&[feedback.id], resumed, 2, uuid::Uuid::new_v4())
+            .unwrap();
+        assert_eq!(claim.ids, [feedback.id]);
     }
 
     fn registry() -> (Registry, tempfile::TempDir) {

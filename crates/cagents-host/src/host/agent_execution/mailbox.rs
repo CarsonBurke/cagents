@@ -1950,10 +1950,13 @@ impl Handle {
         let live = directory::live_sessions(host);
         let (pending, released, heads, pending_lineages, lineages) = {
             let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+            let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
+            // Feedback for an author whose conversation was reopened, as a
+            // daemon restart does, follows it to its new session.
+            registry.retarget_exact_messages(&lineages)?;
             let (pending, released) = registry.delivery_heads(super::now())?;
             let heads = registry.reconcile_message_attention(super::now())?;
             let pending_lineages = registry.pending_message_lineages()?;
-            let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
             (pending, released, heads, pending_lineages, lineages)
         };
         let notifications = host
@@ -3940,7 +3943,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_feedback_reaches_the_exact_author_as_user_text_once() {
+    fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
         use crate::candidates::{Author, FeedbackDelivery};
         let mut fixture = Delivering::new(&[]);
         let author = Author {
@@ -3969,37 +3972,46 @@ mod tests {
             || super::super::candidates::deliver_author(&fixture.host, &author, id, text.into());
         let message = MessageId::from_uuid(id);
         assert_eq!(send().unwrap(), FeedbackDelivery::Sent { message });
-        let mut record = {
+        // The author's conversation resumes in a new session, as a daemon
+        // restart reopens it, before the courier hands the feedback over.
+        let move_author = |from, to| {
             let mut state = fixture.host.lock().unwrap();
-            state.chats.remove(&fixture.session).unwrap()
+            let mut record = state.chats.remove(&from).unwrap();
+            record.session.id = to;
+            state.chats.insert(to, record);
         };
-        record.session.id = successor;
-        fixture.host.lock().unwrap().chats.insert(successor, record);
+        move_author(fixture.session, successor);
+        assert_eq!(
+            super::super::candidates::live_author(&fixture.host, &author),
+            Some(successor)
+        );
         fixture.pass();
-        assert_eq!(fixture.actor.prompt_count(), 0);
+        assert_eq!(fixture.actor.prompt_texts(), [text]);
+        // A retry of the same feedback is recognized and gives no second prompt.
         assert_eq!(send().unwrap(), FeedbackDelivery::Sent { message });
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 1);
+        // With no live session in the author's lineage, feedback is refused
+        // rather than left waiting for a conversation that may never return.
+        let record = fixture
+            .host
+            .lock()
+            .unwrap()
+            .chats
+            .remove(&successor)
+            .unwrap();
+        assert_eq!(
+            super::super::candidates::live_author(&fixture.host, &author),
+            None
+        );
         let new_feedback = super::super::candidates::deliver_author(
             &fixture.host,
             &author,
             uuid::Uuid::new_v4(),
             "Another comment".into(),
         );
-        assert!(new_feedback.unwrap_err().contains("session has ended"));
-        let mut record = {
-            let mut state = fixture.host.lock().unwrap();
-            state.chats.remove(&successor).unwrap()
-        };
-        record.session.id = fixture.session;
-        fixture
-            .host
-            .lock()
-            .unwrap()
-            .chats
-            .insert(fixture.session, record);
-        fixture.pass();
-        assert_eq!(fixture.actor.prompt_texts(), [text]);
-        fixture.pass();
-        assert_eq!(fixture.actor.prompt_count(), 1);
+        assert!(new_feedback.unwrap_err().contains("session has stopped"));
+        fixture.host.lock().unwrap().chats.insert(successor, record);
         fixture.actor.close();
     }
 
