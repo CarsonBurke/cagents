@@ -1796,7 +1796,7 @@ mod tests {
         observed.project(publication.clone(), false).unwrap();
         let mut observations = BTreeMap::from([(session.id, observed)]);
         let mut source = FakeSource::serve(
-            crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL,
+            crate::terminal_ipc::PROTOCOL_VERSION,
             &session,
             waiting,
             publication,
