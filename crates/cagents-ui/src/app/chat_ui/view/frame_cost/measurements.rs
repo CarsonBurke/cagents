@@ -108,9 +108,9 @@ impl Stages {
     }
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "a measurement, not a check; see the module documentation"]
-async fn a_fence_heavy_document_beside_a_long_transcript() {
+fn a_fence_heavy_document_beside_a_long_transcript() {
     use cosmic::iced::futures::StreamExt as _;
     use std::fmt::Write as _;
 
@@ -139,6 +139,10 @@ async fn a_fence_heavy_document_beside_a_long_transcript() {
     let mut highlighted = Stage::default();
     let mut view = Stage::default();
     let mut updates = std::pin::pin!(crate::code_fence::updates());
+    let worker = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("document worker runtime");
     for cycle in 0..4 {
         let clock = Instant::now();
         let items = crate::code_fence::parse(&source);
@@ -151,9 +155,11 @@ async fn a_fence_heavy_document_beside_a_long_transcript() {
         );
         parse.0.push(elapsed);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(30), updates.next())
-                .await
-                .expect("the document's worker publishes"),
+            worker.block_on(async {
+                tokio::time::timeout(Duration::from_secs(30), updates.next())
+                    .await
+                    .expect("the document's worker publishes")
+            }),
             Some(())
         );
         highlighted.0.push(clock.elapsed());
