@@ -510,8 +510,8 @@ mod tests {
         );
         drop(app.update_chrome_tip(Action::Shown(toolbar, None)));
         assert!(app.chrome_tip.withheld.is_none());
-        drop(app.update_browser_menu(super::super::browser_menu::Action::Dismiss));
-        drop(app.reconcile_chrome_tip(Task::none()));
+        let dismiss = app.browser_menu_close(card).unwrap();
+        drop(app.update(dismiss));
         assert!(app.chrome_tip.shown.is_none());
     }
 
