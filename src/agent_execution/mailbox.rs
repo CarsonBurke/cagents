@@ -935,16 +935,9 @@ impl std::fmt::Debug for RetainedRecognition {
 #[cfg(feature = "host")]
 impl RetainedRecognition {
     pub fn into_recognizer(self) -> Recognizer {
-        let deliveries = self.deliveries.and_then(|scope| match scope.open() {
-            Ok(deliveries) => Some(deliveries),
-            Err(error) => {
-                tracing::warn!(%error, "cannot open delivered mailbox frames for retained history");
-                None
-            }
-        });
         Recognizer {
             key: self.key,
-            deliveries,
+            deliveries: self.deliveries.map(DeliveryScope::into_reader),
         }
     }
 }
