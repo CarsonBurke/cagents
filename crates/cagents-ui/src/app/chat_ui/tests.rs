@@ -18532,7 +18532,12 @@ pub(super) fn fresh_close_answer(
     (target, source, requested): (Target, chat::Session, chat::Session),
     result: Result<(), String>,
 ) -> Action {
-    Action::FreshCloseFinished(target, Box::new(source), Box::new(requested), result)
+    Action::FreshCloseFinished(
+        target,
+        Box::new(source),
+        Box::new(requested),
+        result.map(|()| None),
+    )
 }
 
 /// A fresh start gives up the previous conversation before it starts the

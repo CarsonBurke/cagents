@@ -379,6 +379,23 @@ fn blocked_fresh_keeps_source_and_draft_until_checked_close_and_rejects_stale_me
 }
 
 #[test]
+fn local_fresh_uses_the_daemons_replacement_and_keeps_the_composer() {
+    let (mut app, card) = blocked_app(true, true, true);
+    app.retain_local_pane(card);
+    drop(app.begin_fresh_conversation(card));
+    let (target, source, requested) = fresh_close_request(&app, card);
+    let mut draft = source.fresh_start().unwrap();
+    draft.id = TerminalId::new();
+    drop(app.finish_fresh_conversation(target, source, requested, Ok(Some(draft.id))));
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(draft.clone())
+    );
+    assert_eq!(app.chat_ui.attempt(card).unwrap().session, draft);
+    assert_eq!(app.chat_ui.drafts[&card], "Keep this unsent note.");
+}
+
+#[test]
 fn a_fresh_close_receipt_keeps_the_reader_until_writable_and_replays_once() {
     for runtime in [false, true] {
         let (mut app, card) = blocked_app(true, true, runtime);

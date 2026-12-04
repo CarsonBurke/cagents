@@ -257,6 +257,7 @@ fn install(
 pub(super) fn prepare_resume(
     host: &SharedHost,
     requested: &Session,
+    from_history: bool,
 ) -> Result<Option<Session>, ProtocolError> {
     let ledger = crate::upgrade::floor::load().map_err(unavailable)?;
     let Some(source) = resume_source(host, &ledger, requested).map_err(unavailable)? else {
@@ -336,13 +337,14 @@ pub(super) fn prepare_resume(
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .succeed(
+                .succeed_for_resume(
                     successor.id,
                     source.id,
                     source
                         .terminal
                         .as_ref()
                         .and_then(|terminal| terminal.recovery_origin),
+                    from_history,
                     |members| {
                         host.lock()
                             .unwrap_or_else(|p| p.into_inner())
@@ -1162,7 +1164,7 @@ mod flow_tests {
             },
         );
         assert!(
-            prepare_resume(&host, source)
+            prepare_resume(&host, source, false)
                 .unwrap_err()
                 .message
                 .contains("still has a provider")

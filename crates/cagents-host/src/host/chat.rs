@@ -5783,8 +5783,19 @@ fn prepare_resume(
     host: &SharedHost,
     source: Session,
     queue: Option<&mut Option<chat::ExitedQueue>>,
+    from_history: bool,
 ) -> Result<Session, ProtocolError> {
-    if let Some(session) = floor_history::prepare_resume(host, &source)? {
+    // Only an explicit History request for a previously hosted conversation
+    // can reopen independently of the local pane that gave it up.
+    let detached_allowed = from_history
+        && source
+            .proof
+            .as_ref()
+            .is_some_and(HostSessionProof::is_complete);
+    if !detached_allowed {
+        pane_start::validate_resume_source(host, source.id)?;
+    }
+    if let Some(session) = floor_history::prepare_resume(host, &source, detached_allowed)? {
         return Ok(session);
     }
     let proof = host
@@ -5951,7 +5962,7 @@ fn prepare_resume(
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .succeed(session.id, predecessor, root, |members| {
+                .succeed_for_resume(session.id, predecessor, root, detached_allowed, |members| {
                     host.lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .any_other_live(members, predecessor)
@@ -6230,13 +6241,19 @@ fn process_inner(
             dry_run,
         }),
         ClientRequest::ChatPrepareResume { source } => {
-            let session = prepare_resume(host, source, None)?;
+            let session = prepare_resume(host, source, None, false)?;
             Ok(ServerResponse::ChatResumePrepared { session })
         }
-        ClientRequest::ChatPrepareResumeWithQueue { source } => {
+        request @ (ClientRequest::ChatPrepareResumeWithQueue { .. }
+        | ClientRequest::ChatPrepareHistoryResume { .. }) => {
+            let (source, from_history) = match request {
+                ClientRequest::ChatPrepareResumeWithQueue { source } => (source, false),
+                ClientRequest::ChatPrepareHistoryResume { source } => (source, true),
+                _ => unreachable!(),
+            };
             let id = source.id;
             let mut queued = None;
-            let prepared = prepare_resume(host, source, Some(&mut queued));
+            let prepared = prepare_resume(host, source, Some(&mut queued), from_history);
             let bytes = queued.as_ref().map(queue_transfer::encode).transpose()?;
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             let transfers = &mut state.exited_queue_transfers;
@@ -6249,6 +6266,14 @@ fn process_inner(
                 queued,
                 prepared,
             })
+        }
+        ClientRequest::ChatReplaceLocalDraft {
+            registry,
+            card,
+            source,
+        } => {
+            let draft = pane_start::replace_local_draft(host, registry, card, &source)?;
+            Ok(ServerResponse::ChatLocalDraftReplaced(draft))
         }
         ClientRequest::ChatCommitExitedQueue { source, queue_ids } => {
             commit_completed_queue(host, &source, queue_ids)?;

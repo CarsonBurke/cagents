@@ -685,6 +685,10 @@ impl Cagents {
         let Some(replacement) = source.fresh_start() else {
             return Task::none();
         };
+        let local_registry = (!self.pane_is_shared(card)
+            && (self.draft_start_scope(card).is_none()
+                || self.durable.local_only_cards.contains(&card)))
+        .then_some(self.workspace_model.identity);
         self.clear_close_refusal(card);
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
@@ -696,11 +700,22 @@ impl Cagents {
         );
         cosmic::task::future(async move {
             let closing = source.clone();
-            let result =
-                tokio::task::spawn_blocking(move || close_fresh_conversation(None, Some(closing)))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result);
+            let result = tokio::task::spawn_blocking(move || {
+                let Some(registry) = local_registry else {
+                    return close_fresh_conversation(None, Some(closing)).map(|()| None);
+                };
+                let mut daemon =
+                    crate::terminal::connect_ready_daemon().map_err(|error| error.to_string())?;
+                crate::app::channel_ui::close_captured_chat_with(&mut daemon.client, &closing)?;
+                daemon
+                    .client
+                    .replace_local_chat_draft(registry, card, closing)
+                    .map(Some)
+                    .map_err(|error| error.reason())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
             action(Action::FreshCloseFinished(
                 target,
                 Box::new(source),
@@ -715,11 +730,11 @@ impl Cagents {
         target: Target,
         source: chat::Session,
         requested: chat::Session,
-        result: Result<(), String>,
+        result: Result<Option<TerminalId>, String>,
     ) -> Task<Message> {
         if self.chat_ui.abandoned.remove(&target).is_some() {
             return match result {
-                Ok(()) => Task::none(),
+                Ok(_) => Task::none(),
                 Err(_) => self.end_chat(target.card, None, Some(source), close_fresh_conversation),
             };
         }
@@ -754,14 +769,14 @@ impl Cagents {
                     target,
                     Box::new(source.clone()),
                     Box::new(requested),
-                    Ok(()),
+                    result.clone(),
                 ),
             )
         {
             return Task::none();
         }
         let Some(Phase::Closing {
-            restart: Some(replacement),
+            restart: Some(mut replacement),
             ..
         }) = self.chat_ui.finish(target, fresh)
         else {
@@ -770,8 +785,10 @@ impl Cagents {
         if !current {
             return Task::none();
         }
-        if let Err(error) = result {
-            return self.refuse_chat_close(target.card, source, error);
+        match result {
+            Ok(Some(draft)) => replacement.id = draft,
+            Ok(None) => {}
+            Err(error) => return self.refuse_chat_close(target.card, source, error),
         }
         if self.workspace_holds_chat_start(target.card)
             || self.chat_awaiting_admission(target.card)

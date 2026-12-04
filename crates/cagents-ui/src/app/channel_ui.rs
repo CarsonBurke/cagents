@@ -67,7 +67,7 @@ fn no_daemon_captured_close_result(source: &crate::chat::Session) -> Result<(), 
     Ok(())
 }
 
-fn close_captured_chat_with(
+pub(super) fn close_captured_chat_with(
     client: &mut crate::control::ControlClient,
     source: &crate::chat::Session,
 ) -> Result<(), String> {

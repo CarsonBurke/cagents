@@ -463,7 +463,9 @@ use crate::{
 /// operations and a spawn bound to the shared terminal pane being retried.
 /// Version 266 identifies a removed managed account and whether its home
 /// can be checked for restoration. An older client receives AccountRemoved.
-pub const PROTOCOL_VERSION: u16 = 266;
+/// Version 267 appends a private pane's draft replacement and preparation
+/// from History, which can reopen a stopped conversation in another pane.
+pub const PROTOCOL_VERSION: u16 = 267;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
@@ -1133,6 +1135,14 @@ pub enum ClientRequest {
         session: TerminalSession,
         options: TerminalSpawnOptions,
     },
+    ChatReplaceLocalDraft {
+        registry: uuid::Uuid,
+        card: CardId,
+        source: crate::chat::Session,
+    },
+    ChatPrepareHistoryResume {
+        source: crate::chat::Session,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1715,6 +1725,7 @@ pub enum ServerResponse {
     TerminalLineage(TerminalLineageEvidence),
     TerminalIdsReserved(Vec<TerminalId>),
     Browser(crate::browser_agent::Reply),
+    ChatLocalDraftReplaced(TerminalId),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.
