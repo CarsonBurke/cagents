@@ -19,8 +19,10 @@ pub struct Preview {
     /// check would make it a message from another agent rather than the
     /// person's ([`Self::open_frames`]).
     unopened: Option<std::sync::Arc<super::Item>>,
+    /// The prompt whose receipt is still being verified, and the label it
+    /// earns if verification finds no receipt.
     #[cfg(feature = "host")]
-    pending_receipt: Option<String>,
+    pending_receipt: Option<(String, String)>,
 }
 
 #[cfg(feature = "host")]
@@ -159,19 +161,35 @@ impl Preview {
         }
     }
 
-    pub fn defer_receipt(&mut self, id: String) {
+    /// Holds the label of a prompt that may be another agent's message
+    /// until its receipt is verified.
+    pub fn defer_receipt(&mut self, item: &super::Item) {
+        let unverified = match &item.content {
+            ItemContent::Text {
+                text,
+                thinking: false,
+                ..
+            } => presentation::title(&presentation::preview(text)),
+            _ => String::new(),
+        };
         self.unopened = None;
-        self.pending_receipt = Some(id);
+        self.pending_receipt = Some((item.id.clone(), unverified));
     }
 
     pub fn pending_receipt(&self) -> Option<&str> {
-        self.pending_receipt.as_deref()
+        self.pending_receipt.as_ref().map(|(id, _)| id.as_str())
     }
 
+    /// Applies the verified delivery, or, when no receipt proved one, the
+    /// prompt's own label.
     pub fn settle_receipt(&mut self, content: Option<&ItemContent>) {
-        self.pending_receipt = None;
-        if let Some(content) = content {
-            self.observe_delivery(content);
+        let Some((_, unverified)) = self.pending_receipt.take() else {
+            return;
+        };
+        match content {
+            Some(content) => self.observe_delivery(content),
+            None if !unverified.is_empty() => self.topic = unverified,
+            None => {}
         }
     }
 

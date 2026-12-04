@@ -17,7 +17,7 @@ pub(super) fn observe(preview: &mut Preview, event: &Event, pending: &HashSet<St
         && pending.contains(&item.id)
         && crate::agent_execution::mailbox::may_need_receipt(item)
     {
-        preview.defer_receipt(item.id.clone());
+        preview.defer_receipt(item);
     } else {
         preview.observe(event);
     }
@@ -502,10 +502,18 @@ mod tests {
         preview.observe(&carry_on);
         assert_eq!(topic(&preview), "Tidy the settings loader");
 
-        preview.defer_receipt("courier".into());
+        let Event::Item(pending) = user(text("Unverified courier frame")) else {
+            unreachable!()
+        };
+        preview.defer_receipt(&pending);
         preview.observe(&carry_on);
-        assert_eq!(preview.pending_receipt(), Some("courier"));
+        assert_eq!(preview.pending_receipt(), Some("current-user"));
         assert_eq!(topic(&preview), "Message awaiting verification");
+        // Without a receipt, the prompt is the person's own and names the turn.
+        let mut unverified = preview.clone();
+        unverified.settle_receipt(None);
+        assert_eq!(unverified.pending_receipt(), None);
+        assert_eq!(topic(&unverified), "Unverified courier frame");
 
         preview.observe(&user(ItemContent::Delivery {
             kind: DeliveryKind::Message,

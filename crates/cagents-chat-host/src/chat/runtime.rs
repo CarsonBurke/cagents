@@ -3895,12 +3895,25 @@ impl Actor {
         let mut items = match reader.receipt_candidates(&self.receipt_retries.pending, &mut checked)
         {
             Ok(items) => items,
-            Err(error @ store::StoreError::Contended(_)) => return Err(error.into()),
+            // A busy or unavailable cache may recover; keep the batch for
+            // the backoff. Only an invalid cache drops it.
+            Err(error @ (store::StoreError::Contended(_) | store::StoreError::Unavailable(_))) => {
+                return Err(error.into());
+            }
             Err(error) => {
                 tracing::warn!(%error, "cannot read courier prompts in transcript cache");
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if state.notification_preview.pending_receipt().is_some() {
-                    Arc::make_mut(&mut state.notification_preview).settle_receipt(None);
+                let settled = {
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let pending = state.notification_preview.pending_receipt().is_some();
+                    if pending {
+                        Arc::make_mut(&mut state.notification_preview).settle_receipt(None);
+                    }
+                    pending
+                };
+                if settled {
+                    // Watchers must stop showing the awaiting label.
+                    self.touch();
+                    self.publish_activity();
                 }
                 self.receipt_retries.pending.clear();
                 return Ok(true);
@@ -5590,11 +5603,11 @@ impl Actor {
                 } else if self.receipt_retries.pending.contains(&item.id)
                     && crate::agent_execution::mailbox::may_need_receipt(item)
                 {
-                    pending = Some(item.id.clone());
+                    pending = Some(item.clone());
                 }
             });
-            if let Some(id) = pending {
-                preview.defer_receipt(id);
+            if let Some(item) = pending {
+                preview.defer_receipt(&item);
             }
             self.state
                 .lock()

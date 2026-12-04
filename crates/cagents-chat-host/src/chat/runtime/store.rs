@@ -425,7 +425,9 @@ impl CacheReader {
                 match read() {
                     Ok(true) => {}
                     Ok(false) => break,
-                    Err(error @ StoreError::Contended(_)) => return Err(error),
+                    Err(error @ (StoreError::Contended(_) | StoreError::Unavailable(_))) => {
+                        return Err(error);
+                    }
                     Err(error) => {
                         tracing::warn!(%error, item_id = %brief(id), "skipping unreadable courier prompt in transcript cache");
                     }
