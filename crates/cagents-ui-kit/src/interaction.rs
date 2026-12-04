@@ -3164,7 +3164,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. }) => {
                     POINTER_PRESSED_LAST.set(true);
                 }
-                Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. }) => {
+                // An assistive technology's action is no pointer's either:
+                // its reader keeps their place as one on the keyboard does.
+                Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. })
+                | Event::A11y(..) => {
                     POINTER_PRESSED_LAST.set(false);
                 }
                 _ => {}
@@ -4188,14 +4191,15 @@ fn set_color(value: &mut serde_json::Value, source: Srgba, progress: f32) {
 
 #[cfg(test)]
 mod tests {
-    /// Whichever press came last, a key's or the pointer's or a finger's,
-    /// and wherever it landed, is the one noted; releases, motion and
-    /// modifiers change nothing.
+    /// Whichever press came last, a key's or the pointer's or a finger's or
+    /// an assistive technology's action, and wherever it landed, is the one
+    /// noted; releases, motion and modifiers change nothing.
     #[test]
     fn notes_input_keeps_the_last_press_wherever_it_lands() {
         use cosmic::iced::advanced::clipboard;
         use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
         use cosmic::iced::{Event, Point, Size, keyboard, mouse, touch};
+        use iced_accessibility::accesskit::{Action, ActionRequest, NodeId, TreeId};
 
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut ui = UserInterface::build(
@@ -4278,6 +4282,21 @@ mod tests {
             inside
         ));
         assert!(send(press, inside), "a click inside");
+        assert!(
+            !send(
+                Event::A11y(
+                    cosmic::iced::advanced::widget::Id::from(7u64),
+                    ActionRequest {
+                        action: Action::Click,
+                        target_tree: TreeId::ROOT,
+                        target_node: NodeId(7),
+                        data: None,
+                    },
+                ),
+                outside
+            ),
+            "an assistive technology's click"
+        );
     }
 
     #[test]
