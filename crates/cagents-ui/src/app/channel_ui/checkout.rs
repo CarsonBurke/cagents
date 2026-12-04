@@ -138,6 +138,12 @@ impl Cagents {
                 self.show_worktree(path, default_pane, change)
             };
         };
+        if self.awaiting_device_checkouts(project_id) {
+            self.status = Some(TransientNotice::warning(
+                "The device has not finished reading this project.",
+            ));
+            return (false, Task::none());
+        }
         if self.legacy_strip_holds_panes(&root) {
             return self.show_worktree(path, default_pane, change);
         }
@@ -192,10 +198,17 @@ impl Cagents {
         root: &Path,
         expected_project: Option<ProjectId>,
     ) -> Option<(ProjectId, Option<PathBuf>)> {
-        use super::super::worktree_ui::project_main_checkout;
+        let remote = crate::device::is_remote();
+        let main_checkout = |project: &SidebarProject| {
+            if remote {
+                project.primary_worktree().to_path_buf()
+            } else {
+                super::super::worktree_ui::project_main_checkout(project)
+            }
+        };
         let (project, main) = if let Some(expected) = expected_project {
             let project = self.sidebar_model.project(expected)?;
-            let main = project_main_checkout(project);
+            let main = main_checkout(project);
             if main != root
                 && !project
                     .worktrees
@@ -209,14 +222,20 @@ impl Cagents {
             match self.sidebar_model.worktree_at(root) {
                 Some(key) => {
                     let project = self.sidebar_model.project(key.project_id)?;
-                    (project, project_main_checkout(project))
+                    (project, main_checkout(project))
                 }
                 None => self.sidebar_model.projects.iter().find_map(|project| {
-                    let main = project_main_checkout(project);
+                    let main = main_checkout(project);
                     (main == root).then_some((project, main))
                 })?,
             }
         };
+        if remote {
+            // Device navigation has already checked the rows on their owner.
+            // The registry uses None for the main checkout, wherever Git keeps
+            // that checkout's metadata.
+            return Some((project.id, (main != root).then(|| root.to_path_buf())));
+        }
         // A Git directory kept elsewhere, as a submodule's is, names none of
         // its rows, so which row is its main checkout rests on their order,
         // which only the Git listing guarantees. There the files decide.
@@ -225,9 +244,7 @@ impl Cagents {
             .file_name()
             .is_some_and(|name| name != ".git");
         if project.kind == ProjectKind::Folder
-            || (main == root
-                && !separate
-                && (expected_project.is_none() || crate::device::is_remote()))
+            || (main == root && !separate && expected_project.is_none())
         {
             return Some((project.id, None));
         }
@@ -254,11 +271,27 @@ impl Cagents {
         }
     }
 
+    fn awaiting_device_checkouts(&self, project_id: ProjectId) -> bool {
+        crate::device::is_remote()
+            && self
+                .sidebar_model
+                .project(project_id)
+                .is_some_and(|project| {
+                    project.kind == ProjectKind::Git && project.device_primary.is_none()
+                })
+    }
+
     /// Resolves a legacy strip whose worktree row disappeared before startup.
     /// Only a saved worktree record supplies ownership of an unlisted path.
     fn retired_strip_checkout(&self, root: &Path) -> Option<(ProjectId, Option<PathBuf>)> {
         let id = *self.channel_ui.retired_worktree_projects.get(root)?;
         let project = self.sidebar_model.project(id)?;
+        if crate::device::is_remote() {
+            return Some((
+                id,
+                (!project.is_primary_worktree(root)).then(|| root.to_path_buf()),
+            ));
+        }
         let repository = crate::workspace_model::canonical_repository(&project.repository).ok()?;
         let checkout =
             crate::workspace_model::canonical_channel_checkout(&repository, root).ok()?;
@@ -314,6 +347,7 @@ impl Cagents {
             let Some((project_id, checkout)) = self
                 .retired_strip_checkout(&root)
                 .or_else(|| self.checkout_at(&root, None))
+                .filter(|(project, _)| !self.awaiting_device_checkouts(*project))
             else {
                 // A project whose rows have not loaded yet is tried again when
                 // they do.

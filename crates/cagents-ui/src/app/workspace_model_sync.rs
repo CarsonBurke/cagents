@@ -1712,7 +1712,7 @@ impl Cagents {
         .map(|row| NavigationItem::Channel(row.id))
         .chain(
             crate::sidebar::worktrees_in_display_order(
-                &entity.repository,
+                entity,
                 self.settings.worktree_sort,
                 entity
                     .worktrees

@@ -504,10 +504,17 @@ impl LostProbe {
         self.at
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectEntryKind {
+    Choose,
+    Browse,
+    CreatedWorktree,
+}
+
 struct ProjectEntry {
     repository: PathBuf,
     path: PathBuf,
-    exact_checkout: bool,
+    kind: ProjectEntryKind,
     held_registry: Option<uuid::Uuid>,
 }
 
@@ -607,28 +614,100 @@ pub(super) const LOST_READ_RETRY_BUDGET: Duration = Duration::from_secs(8);
 async fn read_device_project(
     repository: PathBuf,
     kind: ProjectKind,
+    checkout_hint: Option<PathBuf>,
+    saved_checkouts: Vec<PathBuf>,
     budget: Duration,
     cancellation: &CancellationToken,
 ) -> Result<crate::device_service::Navigation, ReadFailure> {
     read_with_retry(cancellation, LOST_READ_FIRST_RETRY, budget, || {
-        let operation = Operation::ProjectNavigation {
-            repository: repository.clone(),
-            kind,
-        };
-        async move {
-            tokio::task::spawn_blocking(move || crate::device_service::request_read(operation))
+        read_device_checkouts(
+            &repository,
+            checkout_hint.as_deref(),
+            &saved_checkouts,
+            |directory| async move {
+                let operation = Operation::ProjectNavigation {
+                    repository: directory,
+                    kind,
+                };
+                match tokio::task::spawn_blocking(move || {
+                    crate::device_service::request_read(operation)
+                })
                 .await
-                .map_err(|error| ReadFailure::Failed(error.to_string()))
-                .and_then(|result| result)
-                .and_then(|reply| match reply {
+                .map_err(|error| ReadFailure::Failed(error.to_string()))??
+                {
                     Reply::ProjectNavigation(navigation) => Ok(navigation),
                     _ => Err(ReadFailure::Failed(
                         "Unexpected project navigation reply".into(),
                     )),
-                })
-        }
+                }
+            },
+        )
     })
     .await
+}
+
+async fn read_device_checkouts<
+    F: std::future::Future<Output = Result<crate::device_service::Navigation, ReadFailure>>,
+>(
+    repository: &Path,
+    checkout_hint: Option<&Path>,
+    saved_checkouts: &[PathBuf],
+    read: impl Fn(PathBuf) -> F,
+) -> Result<crate::device_service::Navigation, ReadFailure> {
+    let navigation = if let Some(hint) = checkout_hint {
+        match read(hint.to_owned()).await {
+            Ok(navigation) if navigation.repository == repository => navigation,
+            Err(failure @ ReadFailure::Disconnected { .. }) => return Err(failure),
+            // Older daemons echo the invocation directory as the key. A
+            // cached hint may also have moved, or now name a different repo.
+            _ => read(repository.to_owned()).await?,
+        }
+    } else {
+        read(repository.to_owned()).await?
+    };
+    let mut rows = navigation.worktrees.iter();
+    let primary_confirmed = rows.next().is_some_and(|primary| {
+        primary.bare
+            || (primary.path != repository
+                && checkout_hint.is_some_and(|hint| {
+                    hint.starts_with(&primary.path)
+                        && !rows.any(|linked| {
+                            linked.path.starts_with(&primary.path) && hint.starts_with(&linked.path)
+                        })
+                }))
+    });
+    if navigation.repository == repository && !saved_checkouts.is_empty() && !primary_confirmed {
+        // Saved rows have no Git order. A single checkout absent from the
+        // device's listing can be the primary that Git listed as metadata.
+        // Let the daemon verify it before replacing the keyed listing.
+        let listed: HashSet<_> = navigation
+            .worktrees
+            .iter()
+            .map(|row| row.path.as_path())
+            .collect();
+        let mut candidates = saved_checkouts
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| *path != repository && !listed.contains(path));
+        if let (Some(candidate), None) = (candidates.next(), candidates.next())
+            && Some(candidate) != checkout_hint
+        {
+            match read(candidate.to_owned()).await {
+                Ok(verified)
+                    if verified.repository == repository
+                        && verified
+                            .worktrees
+                            .first()
+                            .is_some_and(|row| !row.bare && row.path == candidate) =>
+                {
+                    return Ok(verified);
+                }
+                Err(failure @ ReadFailure::Disconnected { .. }) => return Err(failure),
+                _ => {}
+            }
+        }
+    }
+    Ok(navigation)
 }
 
 async fn read_with_retry<T, F: std::future::Future<Output = Result<T, ReadFailure>>>(
@@ -745,15 +824,45 @@ impl Cagents {
         {
             previous.cancel();
         }
+        let project = self.sidebar_model.project(project_id);
         let kind = kind
-            .or_else(|| {
-                self.sidebar_model
-                    .project(project_id)
-                    .map(|project| project.kind)
+            .or_else(|| project.map(|project| project.kind))
+            .unwrap_or_default();
+        let checkout_hint = self
+            .device_ui
+            .entering
+            .as_ref()
+            .filter(|entry| {
+                entry.repository == repository && entry.kind != ProjectEntryKind::CreatedWorktree
+            })
+            .map(|entry| &entry.path)
+            .or_else(|| project.and_then(|project| project.device_primary.as_ref()))
+            .filter(|path| kind == ProjectKind::Git && **path != repository)
+            .cloned();
+        let saved_checkouts = project
+            .filter(|_| kind == ProjectKind::Git)
+            .map(|project| {
+                if let Some(path) = &project.device_primary {
+                    vec![path.clone()]
+                } else {
+                    project
+                        .worktrees
+                        .iter()
+                        .map(|row| row.path.clone())
+                        .collect()
+                }
             })
             .unwrap_or_default();
         cosmic::task::future(async move {
-            let result = read_device_project(repository, kind, retry_budget, &cancellation).await;
+            let result = read_device_project(
+                repository,
+                kind,
+                checkout_hint,
+                saved_checkouts,
+                retry_budget,
+                &cancellation,
+            )
+            .await;
             Message::DeviceProjectLoaded {
                 project_id,
                 generation,
@@ -793,15 +902,16 @@ impl Cagents {
             }
             return Task::none();
         }
-        let navigation = match result {
-            Ok(navigation) if navigation.repository == project.repository => navigation,
-            Ok(_) => {
-                self.device_ui.probe.forget(project_id);
-                self.status = Some(TransientNotice::warning(
-                    "The device returned a different project identity",
-                ));
-                return Task::none();
+        let navigation = match result.and_then(|navigation| {
+            if navigation.repository == project.repository {
+                Ok(navigation)
+            } else {
+                Err(ReadFailure::Failed(
+                    "The device returned a different project identity".into(),
+                ))
             }
+        }) {
+            Ok(navigation) => navigation,
             Err(failure) => {
                 if self
                     .device_ui
@@ -858,9 +968,16 @@ impl Cagents {
                 return Task::none();
             }
         };
+        project.device_primary = navigation.worktrees.first().map(|row| row.path.clone());
         let records = navigation
             .worktrees
             .into_iter()
+            // A non-bare main row still naming the common directory means
+            // Git had no checkout location to report. Keep its place in
+            // device_primary so a linked row cannot take over as main.
+            .filter(|row| {
+                project.kind == ProjectKind::Folder || row.bare || row.path != project.repository
+            })
             .map(|record| WorktreeRecord {
                 id: crate::repository::stable_worktree_id(&record.path),
                 path: record.path,
@@ -934,21 +1051,31 @@ impl Cagents {
         let Some(project) = self.sidebar_model.projects.iter().find(|project| {
             project.repository == entry.repository
                 && !project.reloading
-                && (entry.exact_checkout || !project.worktrees.is_empty())
+                && (entry.kind == ProjectEntryKind::CreatedWorktree
+                    || project.device_primary.is_some())
         }) else {
             return Task::none();
         };
-        let exact_available = !entry.exact_checkout
-            || project
-                .worktrees
-                .iter()
-                .any(|worktree| worktree.path == entry.path);
+        let checkout_available = project.worktrees.iter().any(|worktree| {
+            if entry.kind == ProjectEntryKind::CreatedWorktree {
+                worktree.path == entry.path
+            } else {
+                entry.path.starts_with(&worktree.path)
+            }
+        });
         let Some(entry) = self.device_ui.entering.take() else {
             return Task::none();
         };
-        if !exact_available {
+        if entry.kind == ProjectEntryKind::Browse {
+            return Task::none();
+        }
+        if !checkout_available {
             self.status = Some(TransientNotice::warning(
-                "The device created the worktree but it is no longer in the checkout list.",
+                if entry.kind == ProjectEntryKind::CreatedWorktree {
+                    "The device created the worktree but it is no longer in the checkout list."
+                } else {
+                    "The device could not find a checkout for the selected folder."
+                },
             ));
             return Task::none();
         }
@@ -1682,7 +1809,7 @@ impl Cagents {
                             self.device_ui.entering = Some(ProjectEntry {
                                 repository: source.repository.clone(),
                                 path,
-                                exact_checkout: true,
+                                kind: ProjectEntryKind::CreatedWorktree,
                                 held_registry: self
                                     .workspace_write_held()
                                     .then_some(self.workspace_model.identity),
@@ -1742,20 +1869,41 @@ impl Cagents {
                             kind,
                         };
                         self.publish_model_edit(edit);
+                        let reload = self
+                            .sidebar_model
+                            .projects
+                            .iter_mut()
+                            .find(|project| {
+                                project.repository == key
+                                    && kind == ProjectKind::Git
+                                    && (project.device_primary.is_none()
+                                        || !project.worktrees.iter().any(|row| row.path == path))
+                            })
+                            .map(|project| {
+                                project.reloading = true;
+                                project.id
+                            });
+                        self.device_ui.entering = Some(ProjectEntry {
+                            repository: key.clone(),
+                            path,
+                            kind: if chose {
+                                ProjectEntryKind::Choose
+                            } else {
+                                ProjectEntryKind::Browse
+                            },
+                            held_registry: None,
+                        });
+                        let loaded = if let Some(project) = reload {
+                            self.repository_load_task(key, Some(project), false)
+                        } else {
+                            self.enter_chosen_device_project()
+                        };
                         if chose {
-                            // Done, as a local folder chooser is: the dialog
-                            // closes and the window enters the project.
                             self.device_ui.open = false;
                             self.device_ui.notice = None;
-                            self.device_ui.entering = Some(ProjectEntry {
-                                repository: key,
-                                path,
-                                exact_checkout: false,
-                                held_registry: None,
-                            });
-                            return self.enter_chosen_device_project();
+                            return loaded;
                         }
-                        return self.update_device(Action::Browse);
+                        return Task::batch([loaded, self.update_device(Action::Browse)]);
                     }
                     Ok(_) => self.device_ui.notice = Some("Unexpected device response".into()),
                 }
@@ -3150,8 +3298,11 @@ mod tests {
         std::fs::create_dir(&local_target).unwrap();
         let path = root.path().join("daemon-path");
         std::os::unix::fs::symlink(&local_target, &path).unwrap();
+        let linked = root.path().join("daemon-linked");
+        std::os::unix::fs::symlink(&local_target, &linked).unwrap();
         let project_id = ProjectId::new();
-        let repository = path.join(".git");
+        // Even a metadata directory named .git need not be in the checkout.
+        let repository = root.path().join("daemon-metadata/.git");
         *app.sidebar_model.projects = vec![SidebarProject::new(
             project_id,
             RepositoryId(project_id.as_uuid()),
@@ -3160,15 +3311,38 @@ mod tests {
             Vec::new(),
             Vec::new(),
         )];
-        app.repository_generations.insert(project_id, 2);
         let navigation = crate::device_service::Navigation {
             repository: repository.clone(),
-            worktrees: vec![crate::device_service::NavigationWorktree {
-                path: path.clone(),
-                branch: Some("refs/heads/main".into()),
-                ..Default::default()
-            }],
+            worktrees: vec![
+                crate::device_service::NavigationWorktree {
+                    path: path.clone(),
+                    branch: Some("refs/heads/main".into()),
+                    ..Default::default()
+                },
+                crate::device_service::NavigationWorktree {
+                    path: linked.clone(),
+                    branch: Some("refs/heads/topic".into()),
+                    ..Default::default()
+                },
+            ],
         };
+        let cached = crate::repository::stable_worktree_id(&path);
+        app.sidebar_model.projects[0].worktrees = vec![SidebarWorktree::from_durable(
+            cached,
+            path.clone(),
+            Some("main".into()),
+        )];
+        drop(app.update(Message::Sidebar(SidebarAction::OpenWorktree {
+            project_id,
+            worktree_id: cached,
+            path: path.clone(),
+        })));
+        assert!(app.durable.channels.is_empty());
+        assert!(app.durable.active_channel.is_none());
+        app.sidebar_model.projects[0].worktrees.clear();
+        app.status = None;
+
+        app.repository_generations.insert(project_id, 2);
         drop(app.device_project_loaded(project_id, 1, Ok(navigation.clone())));
         assert!(
             app.sidebar_model
@@ -3177,8 +3351,29 @@ mod tests {
                 .worktrees
                 .is_empty()
         );
-        drop(app.device_project_loaded(project_id, 2, Ok(navigation)));
-        let worktree = app.sidebar_model.project(project_id).unwrap().worktrees[0].id;
+        let mut unlocated = navigation.clone();
+        unlocated.worktrees[0].path = repository.clone();
+        drop(app.device_project_loaded(project_id, 2, Ok(unlocated)));
+        let project = app.sidebar_model.project(project_id).unwrap();
+        assert_eq!(project.worktrees.len(), 1);
+        assert!(!project.is_primary_worktree(&linked));
+
+        app.repository_generations.insert(project_id, 3);
+        drop(app.device_project_loaded(project_id, 3, Ok(navigation)));
+        let project = app.sidebar_model.project(project_id).unwrap();
+        assert_eq!(project.folder(), path);
+        assert!(project.is_primary_worktree(&path));
+        assert!(!project.is_primary_worktree(&linked));
+        let worktree = project.worktrees[0].id;
+        let linked_id = project.worktrees[1].id;
+        let main_channel = app
+            .create_channel(
+                project_id,
+                "Existing main channel".into(),
+                crate::model::ChannelTitleSource::Manual,
+                None,
+            )
+            .unwrap();
         drop(app.update(Message::Sidebar(SidebarAction::SelectRows {
             row: sidebar::SelectionRow::Worktree(project_id, worktree),
             intent: sidebar::SelectionIntent::Navigate,
@@ -3199,8 +3394,33 @@ mod tests {
                 .map(|source| &source.key.canonical_path),
             Some(&path)
         );
-        assert_eq!(app.active_workspace, Some(path));
+        assert_eq!(app.active_workspace.as_deref(), Some(path.as_path()));
         assert_ne!(app.active_workspace.as_ref(), Some(&local_target));
+        assert_eq!(app.durable.active_channel, Some(main_channel));
+        assert_eq!(app.durable.channels.len(), 1);
+        for _ in 0..2 {
+            drop(app.update(Message::Sidebar(SidebarAction::OpenWorktree {
+                project_id,
+                worktree_id: linked_id,
+                path: linked.clone(),
+            })));
+            assert_eq!(app.active_workspace.as_deref(), Some(linked.as_path()));
+            let channel = app
+                .durable
+                .channels
+                .iter()
+                .find(|channel| Some(channel.id) == app.durable.active_channel)
+                .unwrap();
+            assert_eq!(channel.checkout.as_deref(), Some(linked.as_path()));
+            assert_eq!(app.durable.channels.len(), 2);
+        }
+        drop(app.update(Message::Sidebar(SidebarAction::OpenWorktree {
+            project_id,
+            worktree_id: worktree,
+            path,
+        })));
+        assert_eq!(app.durable.active_channel, Some(main_channel));
+        assert_eq!(app.durable.channels.len(), 2);
         drop(app.update(Message::Sidebar(SidebarAction::ClearRowSelection)));
         assert!(!app.device_ui.open);
         // A closed project's late RPC cannot leave a global in-flight fence
@@ -3270,6 +3490,76 @@ mod tests {
             sidebar::SidebarFilter::Attention
         );
         assert!(!navigation.device_ui.open);
+    }
+
+    #[test]
+    fn device_checkout_reads_verify_saved_paths_and_fall_back_to_the_key() {
+        use crate::device_service::{Navigation, NavigationWorktree};
+        let metadata = Path::new("/device/metadata");
+        let main = Path::new("/device/checkout");
+        let linked = Path::new("/device/linked");
+        let navigation = |key: &Path, primary: &Path| Navigation {
+            repository: key.to_owned(),
+            worktrees: [primary, linked]
+                .map(|path| NavigationWorktree {
+                    path: path.to_owned(),
+                    ..Default::default()
+                })
+                .into(),
+        };
+        let saved = [linked.to_owned(), main.to_owned()];
+        let read_paths = std::cell::RefCell::new(Vec::new());
+        let restored = run(read_device_checkouts(metadata, None, &saved, |path| {
+            let result = navigation(metadata, &path);
+            read_paths.borrow_mut().push(path);
+            std::future::ready(Ok(result))
+        }))
+        .unwrap();
+        assert_eq!(restored, navigation(metadata, main));
+        assert_eq!(*read_paths.borrow(), [metadata, main]);
+
+        read_paths.borrow_mut().clear();
+        let legacy = run(read_device_checkouts(metadata, Some(main), &[], |path| {
+            let result = navigation(&path, metadata);
+            read_paths.borrow_mut().push(path);
+            std::future::ready(Ok(result))
+        }))
+        .unwrap();
+        assert_eq!(legacy, navigation(metadata, metadata));
+        assert_eq!(*read_paths.borrow(), [main, metadata]);
+    }
+
+    #[test]
+    fn picking_a_linked_checkout_does_not_replace_a_known_device_primary() {
+        use crate::device_service::{Navigation, NavigationWorktree};
+        let external = Path::new("/device/external");
+        let metadata = external.join(".git");
+        let linked = external.join("linked");
+        let main = Path::new("/device/checkout");
+        let navigation = |primary: &Path| Navigation {
+            repository: metadata.clone(),
+            worktrees: [primary, linked.as_path()]
+                .map(|path| NavigationWorktree {
+                    path: path.to_owned(),
+                    ..Default::default()
+                })
+                .into(),
+        };
+        let read_paths = std::cell::RefCell::new(Vec::new());
+        let result = run(read_device_checkouts(
+            &metadata,
+            Some(&linked),
+            &[main.to_owned()],
+            |path| {
+                let primary = if path == linked { external } else { &path };
+                let result = navigation(primary);
+                read_paths.borrow_mut().push(path);
+                std::future::ready(Ok(result))
+            },
+        ))
+        .unwrap();
+        assert_eq!(result, navigation(main));
+        assert_eq!(*read_paths.borrow(), [linked.as_path(), main]);
     }
 
     #[test]
