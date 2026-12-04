@@ -1,8 +1,47 @@
 //! Reads for the person looking at the chat: the transcript, which its owner
 //! encodes and the daemon relays as bytes, and the changed files panel.
 use super::*;
-use crate::chat::runtime::ReadFailure;
+use crate::chat::runtime::{ReadFailure, ReceiptRetries};
 use crate::terminal_ipc::{PreparedResponse, ServerResponse};
+
+#[derive(Default)]
+pub(super) struct ReceiptPresentation {
+    retries: ReceiptRetries,
+    /// Every subscriber that may have accepted a raw row needs the repair.
+    /// Keep using full snapshots for those cursors until they advance.
+    refreshed_through: Option<u64>,
+}
+
+impl ReceiptPresentation {
+    fn needs_snapshot(&self, after: u64, now: Instant) -> bool {
+        self.retries.at.is_some_and(|at| at <= now)
+            || self
+                .refreshed_through
+                .is_some_and(|through| after <= through)
+    }
+
+    fn repair(&mut self, response: &PreparedResponse) -> bool {
+        let decoded;
+        let response = match response {
+            PreparedResponse::Decoded(response) => Some(response),
+            PreparedResponse::EncodedChat { bytes, .. } => {
+                decoded = postcard::from_bytes::<ServerResponse>(bytes).ok();
+                decoded.as_ref()
+            }
+        };
+        if let Some(ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        }) = response
+        {
+            self.refreshed_through = self.refreshed_through.max(Some(snapshot.generation));
+            self.retries = ReceiptRetries::default();
+            true
+        } else {
+            false
+        }
+    }
+}
 
 impl RemoteActor {
     /// The conversation as the reader should show it. A read changes nothing
@@ -24,13 +63,7 @@ impl RemoteActor {
         deadline: Instant,
     ) -> Result<PreparedResponse, ReadFailure> {
         let read = self
-            .read_by("presentation", deadline, |deadline| {
-                self.presentation_until(id, after, deadline)
-            })
-            .map(|response| match self.0.frames.get() {
-                Some(frames) => frames.recognize_presentation(response),
-                None => response,
-            })
+            .read_presentation_by(id, after, deadline)
             .map(|response| {
                 if self.shows_internal_prompts_as_users() {
                     crate::agent_execution::mailbox::present_internal_prompts(response)
@@ -46,6 +79,58 @@ impl RemoteActor {
             self.reread_after(PRESENTATION_RETRY);
         }
         read
+    }
+
+    fn read_presentation_by(
+        &self,
+        id: crate::model::TerminalId,
+        mut after: Option<u64>,
+        deadline: Instant,
+    ) -> Result<PreparedResponse, ReadFailure> {
+        let state = &self.0.receipt_presentation;
+        let lock = || state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.0.frames.get().is_some() {
+            after = after.filter(|&after| !lock().needs_snapshot(after, Instant::now()));
+        }
+        loop {
+            let started = Instant::now();
+            let response = self.read_by("presentation", deadline, |deadline| {
+                self.presentation_until(id, after, deadline)
+            })?;
+            // Restored mailbox authority can install the recognizer during
+            // the read. Project its result with the authority now available.
+            let Some(frames) = self.0.frames.get() else {
+                return Ok(response);
+            };
+            let mut state = lock();
+            let now = Instant::now();
+            let crossed_retry = state.retries.at.is_some_and(|at| started < at && at <= now);
+            if crossed_retry || after.is_some_and(|after| state.needs_snapshot(after, now)) {
+                // A repair must sample the full window after the retry is
+                // due: older reads may have published newer raw generations
+                // during the cooldown. Fence in-flight deltas after repair too.
+                after = None;
+                continue;
+            }
+            let check_receipts = state.retries.at.is_none_or(|at| at <= now);
+            let (response, retry) = frames.recognize_presentation(response, check_receipts);
+            if after.is_none() && check_receipts && !state.retries.pending.is_empty() {
+                if retry.is_empty() && state.repair(&response) {
+                    return Ok(response);
+                }
+                if !retry.is_empty() {
+                    // The full window replaces any earlier set of candidates.
+                    state.retries.pending = retry.into_iter().collect();
+                }
+                state.retries.reschedule(Instant::now(), true);
+            } else {
+                state.retries.defer(retry);
+            }
+            if let Some(at) = state.retries.at {
+                self.reread_at(at);
+            }
+            return Ok(response);
+        }
     }
     /// The changed files the panel asked for, from the helper's cached edit
     /// metadata. Like the transcript, the query changes nothing in the
@@ -176,13 +261,16 @@ impl RemoteActor {
     /// Ask the reader to read the conversation again after `delay`, unless
     /// it is already due to sooner.
     pub(super) fn reread_after(&self, delay: Duration) {
-        let at = Instant::now() + delay;
+        self.reread_at(Instant::now() + delay);
+    }
+
+    fn reread_at(&self, at: Instant) {
         let mut reread = self.0.reread_at.lock().unwrap_or_else(|p| p.into_inner());
         if reread.is_none_or(|due| due > at) {
             *reread = Some(at);
+            drop(reread);
+            self.0.wake.notify();
         }
-        drop(reread);
-        self.0.wake.notify();
     }
     /// Tell the reader the conversation changed once a read asked for after a
     /// failure is due, so it reads again.

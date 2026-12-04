@@ -1038,7 +1038,8 @@ impl Recognizer {
             .into_iter()
             .filter(|item| frame_text(item).is_some())
             .collect();
-        let (opened, retry) = self.classify(candidates.iter().map(|item| &**item).enumerate());
+        let (opened, retry) =
+            self.classify(candidates.iter().map(|item| &**item).enumerate(), true);
         let retry = retry.into_iter().map(|item| item.id.clone()).collect();
         for (index, content) in opened {
             candidates[index].content = content;
@@ -1049,27 +1050,33 @@ impl Recognizer {
     fn classify<'a>(
         &self,
         items: impl Iterator<Item = (usize, &'a crate::chat::Item)>,
+        check_receipts: bool,
     ) -> (
         Vec<(usize, crate::chat::ItemContent)>,
         Vec<&'a crate::chat::Item>,
     ) {
         let mut opened = Vec::new();
         let mut recorded = Vec::new();
+        let mut retry = Vec::new();
         for (index, item) in items {
             let Some(text) = frame_text(item) else {
                 continue;
             };
             if looks_like_recorded(text) {
                 if self.deliveries.is_some() {
-                    let text = text.strip_suffix('\n').unwrap_or(text);
-                    recorded.push((index, item, text, digest(text)));
+                    if check_receipts {
+                        let text = text.strip_suffix('\n').unwrap_or(text);
+                        recorded.push((index, item, text, digest(text)));
+                    } else {
+                        retry.push(item);
+                    }
                 }
             } else if let Some(frames) = open_all(text, self) {
                 opened.push((index, delivery(frames)));
             }
         }
         let Some(receipts) = self.deliveries.as_ref().filter(|_| !recorded.is_empty()) else {
-            return (opened, Vec::new());
+            return (opened, retry);
         };
         match receipts.batch_lengths(&Seal::new(self.key), recorded.iter().map(|entry| &entry.3)) {
             Ok(lengths) => {
@@ -1100,18 +1107,27 @@ impl Recognizer {
                 .iter()
                 .map(std::sync::Arc::as_ref)
                 .enumerate(),
+            true,
         );
         replace_snapshot_items(snapshot, opened);
     }
 
     /// As [`Self::recognize_snapshot`], for a transcript read or its update
-    /// on its way to a window. One still encoded is decoded only if its bytes hold a frame's
-    /// opening at all, and passes as it came if it does not decode.
+    /// on its way to a window. Return the IDs whose receipt lookups were busy
+    /// or deferred. One still encoded is decoded only if its bytes hold a
+    /// frame's opening, and passes as it came if it does not decode.
     pub fn recognize_presentation(
         &self,
         response: crate::terminal_ipc::PreparedResponse,
-    ) -> crate::terminal_ipc::PreparedResponse {
-        recognize_presented(response, OPENING.as_bytes(), |items| self.classify(items).0)
+        check_receipts: bool,
+    ) -> (crate::terminal_ipc::PreparedResponse, Vec<String>) {
+        let mut pending = Vec::new();
+        let response = recognize_presented(response, OPENING.as_bytes(), |items| {
+            let (opened, retry) = self.classify(items, check_receipts);
+            pending.extend(retry.into_iter().map(|item| item.id.clone()));
+            opened
+        });
+        (response, pending)
     }
 }
 
@@ -1149,7 +1165,7 @@ fn replace_snapshot_items(
 fn recognize_presented(
     response: crate::terminal_ipc::PreparedResponse,
     needle: &[u8],
-    recognized: impl Fn(&mut dyn Iterator<Item = (usize, &crate::chat::Item)>) -> OpenedItems,
+    recognized: impl FnOnce(&mut dyn Iterator<Item = (usize, &crate::chat::Item)>) -> OpenedItems,
 ) -> crate::terminal_ipc::PreparedResponse {
     use crate::terminal_ipc::{PreparedResponse, ServerResponse};
     let mut response = match response {
@@ -1957,8 +1973,9 @@ mod tests {
             kinds(&window)
         };
         // A helper speaking an older wire answers decoded.
-        let decoded =
-            recognizer.recognize_presentation(PreparedResponse::Decoded(read(window.clone())));
+        let (decoded, retry) = recognizer
+            .recognize_presentation(PreparedResponse::Decoded(read(window.clone())), true);
+        assert!(retry.is_empty());
         let shown = opened(decoded);
         assert_eq!(shown, expected);
         assert!(
@@ -1968,8 +1985,9 @@ mod tests {
         );
         // One speaking this wire answers in bytes.
         let bytes = postcard::to_allocvec(&read(window)).unwrap();
-        let encoded =
-            recognizer.recognize_presentation(PreparedResponse::EncodedChat { chat_id, bytes });
+        let (encoded, retry) = recognizer
+            .recognize_presentation(PreparedResponse::EncodedChat { chat_id, bytes }, true);
+        assert!(retry.is_empty());
         assert_eq!(opened(encoded), expected);
         // Bytes holding no frame are relayed as they came, undecoded.
         let plain = crate::chat::Snapshot {
@@ -1977,20 +1995,31 @@ mod tests {
             ..Default::default()
         };
         let bytes = postcard::to_allocvec(&read(plain)).unwrap();
-        match recognizer.recognize_presentation(PreparedResponse::EncodedChat {
-            chat_id,
-            bytes: bytes.clone(),
-        }) {
+        match recognizer
+            .recognize_presentation(
+                PreparedResponse::EncodedChat {
+                    chat_id,
+                    bytes: bytes.clone(),
+                },
+                true,
+            )
+            .0
+        {
             PreparedResponse::EncodedChat { bytes: relayed, .. } => assert_eq!(relayed, bytes),
             PreparedResponse::Decoded(_) => panic!("a read without a frame was decoded"),
         }
         // Bytes that do not decode are relayed too, rather than failing the read.
         let garbled = b"\xff[cagents message".to_vec();
         assert!(matches!(
-            recognizer.recognize_presentation(PreparedResponse::EncodedChat {
-                chat_id,
-                bytes: garbled
-            }),
+            recognizer
+                .recognize_presentation(
+                    PreparedResponse::EncodedChat {
+                        chat_id,
+                        bytes: garbled
+                    },
+                    true
+                )
+                .0,
             PreparedResponse::EncodedChat { .. }
         ));
         // A prompt that arrives after the window is in an update.
@@ -2009,7 +2038,8 @@ mod tests {
             },
         };
         match recognizer
-            .recognize_presentation(PreparedResponse::Decoded(update))
+            .recognize_presentation(PreparedResponse::Decoded(update), true)
+            .0
             .decode()
             .unwrap()
         {
