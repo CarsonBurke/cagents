@@ -34,6 +34,8 @@ use older_clients::{is_cli_peer, older_client};
 mod project_sessions;
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
+#[cfg(feature = "development")]
+pub(super) use reply_fixture::refuse_chat_cache_read;
 mod terminal_retained_close;
 
 #[cfg(test)]

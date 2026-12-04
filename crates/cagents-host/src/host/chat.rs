@@ -5841,6 +5841,10 @@ fn chat_command(
     if reads_cache {
         // These reads leave daemon custody unchanged, like a transcript read.
         drop(shared);
+        #[cfg(feature = "development")]
+        if let Some(reason) = super::client::refuse_chat_cache_read() {
+            return Err(error(reason));
+        }
         let response = match &command {
             chat::Command::ReadTextCopy { source, offset } => {
                 let page = handle.text_copy(source, *offset).map_err(unavailable)?;
