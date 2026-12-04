@@ -197,9 +197,11 @@ fn admission_capacity_is_typed_and_keeps_daemon_detail() {
 }
 
 #[test]
-fn chat_start_preserves_managed_account_eligibility_for_current_clients() {
+fn chat_start_preserves_managed_account_eligibility_at_protocol_boundary() {
     use super::super::Recovery;
     use ipc::{ProtocolError, ProtocolErrorCode, RemovedAccount};
+
+    const MANAGED_ACCOUNT_REMOVED_PROTOCOL: u16 = 266;
 
     let proof = host_proof("account-refusal");
     for restorable_home in [false, true] {
@@ -214,10 +216,11 @@ fn chat_start_preserves_managed_account_eligibility_for_current_clients() {
             false,
         );
         let (mut client, mut daemon) = UnixStream::pair().unwrap();
-        for version in [
-            PROTOCOL_VERSION,
-            PROTOCOL_VERSION - 1,
-            ipc::CANDIDATE_LINE_PROTOCOL,
+        for (version, expected_account) in [
+            (ipc::CANDIDATE_LINE_PROTOCOL, None),
+            (MANAGED_ACCOUNT_REMOVED_PROTOCOL - 1, None),
+            (MANAGED_ACCOUNT_REMOVED_PROTOCOL, Some(removed)),
+            (PROTOCOL_VERSION, Some(removed)),
         ] {
             ipc::write_frame(
                 &mut daemon,
@@ -229,22 +232,32 @@ fn chat_start_preserves_managed_account_eligibility_for_current_clients() {
                 },
             )
             .unwrap();
-            if version == PROTOCOL_VERSION {
+            let failure = if version == PROTOCOL_VERSION {
                 let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-                let failure = receive_start(&mut client, &mut codec, 1, Some(&proof)).unwrap_err();
-                assert_eq!(failure.recovery, Recovery::Account(Some(removed)));
-                assert_eq!(failure.message, refusal.message);
+                receive_start(&mut client, &mut codec, 1, Some(&proof)).unwrap_err()
             } else {
+                // receive_start requires the matching protocol of this binary.
                 let envelope: ServerEnvelope = ipc::read_frame(&mut client).unwrap().unwrap();
+                let ServerMessage::Error(error) = envelope.message else {
+                    panic!("expected a refusal at protocol {version}");
+                };
                 assert_eq!(
-                    envelope.message,
-                    ServerMessage::Error(ProtocolError::new(
+                    error.code,
+                    expected_account.map_or(
                         ProtocolErrorCode::AccountRemoved,
-                        &refusal.message,
-                        false,
-                    ))
+                        ProtocolErrorCode::ManagedAccountRemoved,
+                    ),
+                    "protocol {version}, restorable_home={restorable_home}"
                 );
-            }
+                assert!(!error.retryable, "protocol {version}");
+                start_failure(error)
+            };
+            assert_eq!(
+                failure.recovery,
+                Recovery::Account(expected_account),
+                "protocol {version}, restorable_home={restorable_home}"
+            );
+            assert_eq!(failure.message, refusal.message, "protocol {version}");
         }
     }
 }
