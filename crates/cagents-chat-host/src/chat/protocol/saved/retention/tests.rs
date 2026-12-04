@@ -36,9 +36,18 @@ impl Fact for Question {
 }
 
 fn prune(path: &Path, now: SystemTime, budget: Usage) -> io::Result<()> {
-    super::prune(path, wall(now), budget, None, || {
-        Some(HostedScopes::default())
-    })
+    prune_at(path, wall(now), budget).map(drop)
+}
+
+fn prune_at(path: &Path, time: PassTime, budget: Usage) -> io::Result<TranscriptPrune> {
+    super::prune(
+        path,
+        time,
+        budget,
+        None,
+        || Some((HostedScopes::default(), ())),
+        std::convert::identity,
+    )
 }
 
 fn wall(wall: SystemTime) -> PassTime {
@@ -137,9 +146,14 @@ fn default_claude_projects_keep_legacy_facts_after_their_grace_period() {
     stamp_access(&blocked, old);
     stamp_access(&orphan, old);
 
-    super::prune(data.path(), wall(now), BUDGET, Some(&config), || {
-        Some(HostedScopes::default())
-    })
+    super::prune(
+        data.path(),
+        wall(now),
+        BUDGET,
+        Some(&config),
+        || Some((HostedScopes::default(), ())),
+        std::convert::identity,
+    )
     .unwrap();
     assert!(blocked.exists());
     assert!(!orphan.exists());
@@ -190,21 +204,119 @@ fn time_elapsed_on_the_same_boot_confirms_a_long_gap_between_passes() {
         wall: now + MAX_AGE,
         boot: Some((boot.clone(), 2 * ORPHAN_GRACE)),
     };
-    assert!(!jumped.allows_age(Some(&previous), Some(jumped.wall)));
-    assert!(!wall(now - MAX_AGE).allows_age(Some(&previous), Some(now)));
+    assert!(matches!(
+        jumped.age_evidence(Some(&previous)),
+        AgeEvidence::Untrusted
+    ));
+    assert!(matches!(
+        wall(now - MAX_AGE).age_evidence(Some(&previous)),
+        AgeEvidence::Untrusted
+    ));
     stamp_pass(data.path(), &previous);
-    super::prune(
+    prune_at(
         data.path(),
         PassTime {
             wall: now + MAX_AGE,
             boot: Some((boot, ORPHAN_GRACE + MAX_AGE)),
         },
         BUDGET,
-        None,
-        || Some(HostedScopes::default()),
     )
     .unwrap();
     assert!(!old.exists());
+}
+
+#[test]
+fn a_post_boot_write_does_not_validate_a_forward_jump() {
+    let data = tempfile::tempdir().unwrap();
+    let before = SystemTime::now();
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", before);
+    stamp_access(&old, before);
+    stamp_pass(
+        data.path(),
+        &PassTime {
+            wall: before,
+            boot: Some((crate::model::BootId::from("previous"), ORPHAN_GRACE)),
+        },
+    );
+    let jumped = before + MAX_AGE + CLOCK_JUMP;
+    let fresh = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "new", jumped);
+    stamp_access(&fresh, jumped);
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: jumped,
+            boot: Some((crate::model::BootId::from("current"), ORPHAN_GRACE)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+
+    assert!(old.exists() && fresh.exists());
+    let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
+    assert_eq!(last_pass(&locks).unwrap().unwrap().wall, before);
+}
+
+#[test]
+fn a_fresh_pre_boot_file_allows_age_cleanup_after_a_long_gap() {
+    let data = tempfile::tempdir().unwrap();
+    let recent = SystemTime::now();
+    let before = recent - MAX_AGE;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", before);
+    stamp_access(&old, before);
+    let pre_boot = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "pre boot", recent);
+    stamp_access(&pre_boot, recent);
+    let now = recent + ORPHAN_GRACE;
+    let post_boot = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "post boot", now);
+    stamp_pass(
+        data.path(),
+        &PassTime {
+            wall: before,
+            boot: Some((crate::model::BootId::from("previous"), ORPHAN_GRACE)),
+        },
+    );
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: now,
+            boot: Some((crate::model::BootId::from("current"), ORPHAN_GRACE / 2)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+
+    assert!(!old.exists());
+    assert!(pre_boot.exists() && post_boot.exists());
+    let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
+    assert_eq!(last_pass(&locks).unwrap().unwrap().wall, now);
+}
+
+#[test]
+fn a_backdated_access_marker_written_on_this_boot_is_not_clock_evidence() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let before = now - MAX_AGE - ORPHAN_GRACE;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", before);
+    stamp_access(&old, before);
+    let renewed = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "old", before);
+    stamp_access(&renewed, now - 2 * ORPHAN_GRACE);
+    stamp_pass(
+        data.path(),
+        &PassTime {
+            wall: before,
+            boot: Some((crate::model::BootId::from("previous"), ORPHAN_GRACE)),
+        },
+    );
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: now,
+            boot: Some((crate::model::BootId::from("current"), ORPHAN_GRACE)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+
+    assert!(old.exists());
 }
 
 #[test]
@@ -465,19 +577,121 @@ fn a_reopen_after_inventory_is_seen_under_the_eviction_lock() {
     let locks = locks(&root).unwrap();
     let checked = Cell::new(false);
 
-    super::prune(data.path(), wall(now), Usage::default(), None, || {
-        if !checked.replace(true) {
-            return Some(HostedScopes::default());
-        }
-        assert!(try_lock(&locks, &lock_name(CLAUDE)).unwrap().is_none());
-        Some(HostedScopes {
-            claude: HashSet::from([CLAUDE.into()]),
-            ..HostedScopes::default()
-        })
-    })
+    super::prune(
+        data.path(),
+        wall(now),
+        Usage::default(),
+        None,
+        || {
+            if !checked.replace(true) {
+                return Some((HostedScopes::default(), ()));
+            }
+            assert!(try_lock(&locks, &lock_name(CLAUDE)).unwrap().is_none());
+            Some((
+                HostedScopes {
+                    claude: HashSet::from([CLAUDE.into()]),
+                    ..HostedScopes::default()
+                },
+                (),
+            ))
+        },
+        std::convert::identity,
+    )
     .unwrap();
 
     assert!(blocked.exists());
+}
+
+#[test]
+fn eviction_keeps_registration_excluded_until_the_facts_are_gone() {
+    struct Registration<'a>(Option<&'a Path>);
+    impl Drop for Registration<'_> {
+        fn drop(&mut self) {
+            if let Some(fact) = self.0 {
+                assert!(!fact.exists());
+            }
+        }
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let blocked = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "blocked", now);
+    stamp_access(&blocked, now);
+    let checked = Cell::new(false);
+    super::prune(
+        data.path(),
+        wall(now),
+        Usage::default(),
+        None,
+        || {
+            assert!(blocked.exists());
+            let fact = checked.replace(true).then_some(blocked.as_path());
+            Some((HostedScopes::default(), Registration(fact)))
+        },
+        std::convert::identity,
+    )
+    .unwrap();
+
+    assert!(!blocked.exists());
+}
+
+#[test]
+fn a_busy_roster_defers_collection_at_either_check() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let blocked = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "blocked", now);
+    stamp_access(&blocked, now);
+    for initial_available in [false, true] {
+        let available = Cell::new(initial_available);
+        let status = super::prune(
+            data.path(),
+            wall(now),
+            Usage::default(),
+            None,
+            || {
+                available
+                    .replace(false)
+                    .then_some((HostedScopes::default(), ()))
+            },
+            std::convert::identity,
+        )
+        .unwrap();
+        assert_eq!(status, TranscriptPrune::Deferred);
+        assert!(blocked.exists());
+    }
+    assert_eq!(
+        prune_at(data.path(), wall(now), Usage::default()).unwrap(),
+        TranscriptPrune::Complete
+    );
+    assert!(!blocked.exists());
+}
+
+#[test]
+fn another_pass_holding_the_maintenance_lock_defers_collection() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data_root(data.path(), false).unwrap();
+    let locks = locks(&root).unwrap();
+    let guard = try_lock(&locks, "maintenance").unwrap().unwrap();
+    let now = SystemTime::now();
+    assert_eq!(
+        super::prune(
+            data.path(),
+            wall(now),
+            BUDGET,
+            None,
+            || -> Option<(HostedScopes, ())> {
+                panic!("no roster needed while collection is busy")
+            },
+            std::convert::identity,
+        )
+        .unwrap(),
+        TranscriptPrune::Deferred
+    );
+    drop(guard);
+    assert_eq!(
+        prune_at(data.path(), wall(now), BUDGET).unwrap(),
+        TranscriptPrune::Complete
+    );
 }
 
 #[test]
@@ -497,19 +711,35 @@ fn collection_skips_locked_conversations_and_revalidates_its_snapshot() {
         name: CLAUDE.into(),
         scopes: Vec::new(),
         latest: SystemTime::UNIX_EPOCH,
-        newest_file: None,
         usage: Usage::default(),
         has_facts: false,
     };
     let (_, scope) = open_scope(&root, BLOCKED_CALLS, CLAUDE).unwrap();
-    inventory(&scope, BLOCKED_CALLS, &mut candidate, now).unwrap();
+    inventory(
+        &scope,
+        BLOCKED_CALLS,
+        &mut candidate,
+        now,
+        &mut AgeEvidence::Trusted,
+    )
+    .unwrap();
     let stop = legacy(data.path(), STOP_MARKERS, CLAUDE, "stop", now);
-    assert!(!candidate.evict(&root, &locks, now, || true).unwrap());
+    assert!(matches!(
+        candidate
+            .evict(&root, &locks, now, || Some((false, ())))
+            .unwrap(),
+        Eviction::Skipped
+    ));
     assert!(blocked.exists() && stop.exists());
 
     fs::remove_dir_all(stop.parent().unwrap()).unwrap();
     let new = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "new block", now);
-    assert!(!candidate.evict(&root, &locks, now, || true).unwrap());
+    assert!(matches!(
+        candidate
+            .evict(&root, &locks, now, || Some((false, ())))
+            .unwrap(),
+        Eviction::Skipped
+    ));
     assert!(blocked.exists() && new.exists());
 }
 
@@ -555,6 +785,58 @@ fn antigravity_replacement_home_does_not_prove_the_original_session_is_missing()
 }
 
 #[test]
+fn an_inode_without_a_matching_device_cannot_prove_absence() {
+    let provider = tempfile::tempdir().unwrap();
+    let system = Root::open(Path::new("/")).unwrap();
+    let home = provider.path();
+    let metadata = fs::metadata(home).unwrap();
+    let session = uuid::Uuid::try_parse(AGY).unwrap();
+    for device in [None, Some(metadata.dev() ^ 1), Some(metadata.dev())] {
+        let claude = Source::Claude {
+            config: home.into(),
+            cwd: "/my/project".into(),
+            inode: Some(metadata.ino()),
+            device,
+        };
+        let antigravity = Source::Antigravity {
+            home: home.into(),
+            inode: metadata.ino(),
+            device,
+            session,
+        };
+        for (provider, scope, source, path) in [
+            (
+                Provider::Claude,
+                CLAUDE,
+                claude,
+                transcript_file(home, "-my-project"),
+            ),
+            (
+                Provider::Antigravity,
+                QUESTION,
+                antigravity,
+                home.join("conversations").join(format!("{session}.db")),
+            ),
+        ] {
+            // With no device, this round trip uses the legacy source format.
+            let source = serde_json::from_slice(&serde_json::to_vec(&source).unwrap()).unwrap();
+            private(&path, b"history", SystemTime::now());
+            assert_eq!(
+                provider.source_presence(&system, scope, &source),
+                TranscriptPresence::Present
+            );
+            fs::remove_file(path).unwrap();
+            let expected = if device == Some(metadata.dev()) {
+                TranscriptPresence::Missing
+            } else {
+                TranscriptPresence::Unknown
+            };
+            assert_eq!(provider.source_presence(&system, scope, &source), expected);
+        }
+    }
+}
+
+#[test]
 fn age_and_quota_skip_hosted_conversations_for_both_providers() {
     let data = tempfile::tempdir().unwrap();
     let provider_home = tempfile::tempdir().unwrap();
@@ -589,11 +871,18 @@ fn age_and_quota_skip_hosted_conversations_for_both_providers() {
     stamp_access(&question, old);
     stamp_access(&closed, now);
     let launches = [claude, antigravity];
-    super::prune(data.path(), wall(now), Usage::default(), None, || {
-        Some(HostedScopes::from_launches(&launches, |launch| {
-            crate::chat::protocol::acp::hosted_transcript_scope(data.path(), launch)
-        }))
-    })
+    super::prune(
+        data.path(),
+        wall(now),
+        Usage::default(),
+        None,
+        || Some((&launches, ())),
+        |launches| {
+            HostedScopes::from_launches(launches, |launch| {
+                crate::chat::protocol::acp::hosted_transcript_scope(data.path(), launch)
+            })
+        },
+    )
     .unwrap();
 
     assert!(blocked.exists() && stop.exists() && question.exists());
@@ -640,11 +929,17 @@ fn a_concurrent_save_defers_eviction_and_invalidates_the_old_inventory() {
         name: QUESTION.into(),
         scopes: Vec::new(),
         latest: SystemTime::UNIX_EPOCH,
-        newest_file: None,
         usage: Usage::default(),
         has_facts: false,
     };
-    inventory(&scope, QUESTIONS, &mut candidate, now).unwrap();
+    inventory(
+        &scope,
+        QUESTIONS,
+        &mut candidate,
+        now,
+        &mut AgeEvidence::Trusted,
+    )
+    .unwrap();
 
     std::thread::scope(|thread| {
         let (locked, lock_observed) = mpsc::channel();
@@ -664,12 +959,17 @@ fn a_concurrent_save_defers_eviction_and_invalidates_the_old_inventory() {
         lock_observed
             .recv_timeout(crate::test_timing::EVENTUALLY)
             .unwrap();
-        let during_write = candidate.evict(&root, &locks, now, || true);
+        let during_write = candidate.evict(&root, &locks, now, || Some((false, ())));
         proceed.send(()).unwrap();
         writer.join().unwrap().unwrap();
-        assert!(!during_write.unwrap());
+        assert!(matches!(during_write.unwrap(), Eviction::Skipped));
     });
-    assert!(!candidate.evict(&root, &locks, now, || true).unwrap());
+    assert!(matches!(
+        candidate
+            .evict(&root, &locks, now, || Some((false, ())))
+            .unwrap(),
+        Eviction::Skipped
+    ));
     assert!(old.exists());
     assert_eq!(
         saved::find::<Question>(data.path(), QUESTION, "new").unwrap(),
@@ -724,58 +1024,6 @@ fn collecting_abandoned_temporary_files_does_not_renew_old_facts() {
     assert!(fact.exists() && temp.exists());
     prune(data.path(), now + ORPHAN_GRACE, BUDGET).unwrap();
     assert!(!fact.exists() && !temp.exists());
-}
-
-#[test]
-fn an_inode_without_a_matching_device_cannot_prove_absence() {
-    let provider = tempfile::tempdir().unwrap();
-    let system = Root::open(Path::new("/")).unwrap();
-    let home = provider.path();
-    let metadata = fs::metadata(home).unwrap();
-    let session = uuid::Uuid::try_parse(AGY).unwrap();
-    for device in [None, Some(metadata.dev() ^ 1), Some(metadata.dev())] {
-        let claude = Source::Claude {
-            config: home.into(),
-            cwd: "/my/project".into(),
-            inode: Some(metadata.ino()),
-            device,
-        };
-        let antigravity = Source::Antigravity {
-            home: home.into(),
-            inode: metadata.ino(),
-            device,
-            session,
-        };
-        for (provider, scope, source, path) in [
-            (
-                Provider::Claude,
-                CLAUDE,
-                claude,
-                transcript_file(home, "-my-project"),
-            ),
-            (
-                Provider::Antigravity,
-                QUESTION,
-                antigravity,
-                home.join("conversations").join(format!("{session}.db")),
-            ),
-        ] {
-            // With no device, this round trip uses the legacy source format.
-            let source = serde_json::from_slice(&serde_json::to_vec(&source).unwrap()).unwrap();
-            private(&path, b"history", SystemTime::now());
-            assert_eq!(
-                provider.source_presence(&system, scope, &source),
-                TranscriptPresence::Present
-            );
-            fs::remove_file(path).unwrap();
-            let expected = if device == Some(metadata.dev()) {
-                TranscriptPresence::Missing
-            } else {
-                TranscriptPresence::Unknown
-            };
-            assert_eq!(provider.source_presence(&system, scope, &source), expected);
-        }
-    }
 }
 
 #[test]

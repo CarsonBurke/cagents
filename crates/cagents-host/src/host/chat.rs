@@ -1,5 +1,6 @@
 use super::{
     control_gate::Shared,
+    lock::HostGuard,
     state::{ClientId, HostLock, HostState, SharedHost},
 };
 #[cfg(test)]
@@ -61,6 +62,8 @@ mod start_retryability_tests;
 #[cfg(test)]
 mod startup_tests;
 #[cfg(test)]
+mod transcript_retention_tests;
+#[cfg(test)]
 mod unserved_resume_tests;
 pub(super) mod upgrade_resolution;
 use super::delivery::{Outbound, publish};
@@ -108,7 +111,12 @@ pub(super) struct Record {
 
 /// Take a snapshot of provider identities before doing provider filesystem
 /// probes. Paging readers, reserved starts and closing actors still use facts.
-pub(super) fn hosted_transcript_launches(host: &SharedHost) -> Option<Vec<chat::Launch>> {
+pub(super) fn hosted_transcript_launches(
+    host: &SharedHost,
+) -> Option<(
+    chat::protocol::HostedTranscriptLaunches,
+    HostGuard<'_, HostState>,
+)> {
     // Eviction rechecks under the session's storage lock. Defer if host work
     // already owns the roster, since it could be waiting on that session.
     let state = host.try_lock()?;
@@ -117,7 +125,7 @@ pub(super) fn hosted_transcript_launches(host: &SharedHost) -> Option<Vec<chat::
     }
     let supported =
         |launch: &chat::Launch| matches!(launch.provider, Provider::Claude | Provider::Antigravity);
-    let mut hosted = Vec::new();
+    let mut roster = chat::protocol::HostedTranscriptLaunches::default();
     for record in state
         .chats
         .values()
@@ -151,30 +159,34 @@ pub(super) fn hosted_transcript_launches(host: &SharedHost) -> Option<Vec<chat::
                     launch.recipe.environment.remove("HOME");
                 }
             }
-            hosted.push(launch);
+            roster.launches.push(launch);
         }
     }
-    hosted.extend(
-        state
-            .chat_spawning
-            .values()
-            .map(|session| &session.launch)
-            .chain(
-                state
-                    .native_actor_startups
-                    .values()
-                    .flat_map(|startup| [&startup.source.launch, &startup.requested.launch]),
-            )
-            .chain(
-                state
-                    .native_closing
-                    .values()
-                    .flat_map(|close| [&close.source().launch, &close.named().launch]),
-            )
-            .filter(|launch| launch.session_id.is_some() && supported(launch))
-            .cloned(),
-    );
-    Some(hosted)
+    for launch in state
+        .chat_spawning
+        .values()
+        .map(|session| &session.launch)
+        .chain(
+            state
+                .native_actor_startups
+                .values()
+                .flat_map(|startup| [&startup.source.launch, &startup.requested.launch]),
+        )
+        .chain(
+            state
+                .native_closing
+                .values()
+                .flat_map(|close| [&close.source().launch, &close.named().launch]),
+        )
+        .filter(|launch| launch.session_id.is_some() && supported(launch))
+    {
+        // Reservations and detached actors can use an effective HOME that
+        // differs from the recorded launch. Their UUIDs still protect records
+        // with a source, but a legacy hash alone cannot rule out a match.
+        roster.antigravity_home_unknown |= launch.provider == Provider::Antigravity;
+        roster.launches.push(launch.clone());
+    }
+    Some((roster, state))
 }
 
 impl Record {

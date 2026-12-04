@@ -617,6 +617,45 @@ const RUNTIME_COLLECT_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// How often the daemon stops session scopes that are empty but still loaded.
 const SCOPE_COLLECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+const DAILY_COLLECTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const TRANSCRIPT_COLLECTION_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Result<()> {
+    use crate::chat::protocol::{TranscriptPrune, prune_saved_transcripts};
+
+    let mut failures = service::Backoff::new(TRANSCRIPT_COLLECTION_RETRY);
+    service::spawn(
+        "cagents-transcript-collect",
+        TRANSCRIPT_COLLECTION_RETRY,
+        move || {
+            let Some(host) = host.upgrade() else {
+                return service::Next::Stop;
+            };
+            let result = service::attempt("saved transcript cleanup", || {
+                prune_saved_transcripts(|| chat::hosted_transcript_launches(&host))
+                    .map_err(|error| error.to_string())
+            });
+            drop(host);
+            let wait = match result {
+                Ok(status) => {
+                    failures.succeed();
+                    match status {
+                        TranscriptPrune::Complete => DAILY_COLLECTION_INTERVAL,
+                        TranscriptPrune::Deferred => TRANSCRIPT_COLLECTION_RETRY,
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "saved transcripts were not pruned");
+                    failures.fail()
+                }
+            };
+            std::thread::sleep(wait);
+            service::Next::Continue
+        },
+    )
+    .map(drop)
+}
+
 /// An empty session scope stays loaded in the user manager until it exits.
 /// Enrollment withdraws its own, but a manager too slow to answer can outlast
 /// that, and earlier versions left them too. Collecting them waits on the
@@ -655,13 +694,7 @@ fn start_runtime_collection(
     runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
         let now = std::time::Instant::now();
         if now >= next_daily_collection {
-            next_daily_collection = now + std::time::Duration::from_secs(24 * 60 * 60);
-            if let Err(error) = service::attempt("saved transcript cleanup", || {
-                crate::chat::protocol::prune_saved_transcripts(|| chat::hosted_transcript_launches(&host))
-                    .map_err(|error| error.to_string())
-            }) {
-                tracing::warn!(%error, "saved transcripts were not pruned");
-            }
+            next_daily_collection = now + DAILY_COLLECTION_INTERVAL;
             let serving = host
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
@@ -1739,6 +1772,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         tracing::warn!(%error, "lost accounts will not be restored automatically");
     }
     if !recovery_only {
+        if let Err(error) = start_transcript_collection(Arc::downgrade(&host)) {
+            tracing::warn!(%error, "saved transcript cleanup service could not start");
+        }
         let collect_host = Arc::downgrade(&host);
         let runtime_root = paths.directory.clone();
         if let Err(error) = start_runtime_collection(

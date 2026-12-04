@@ -8,7 +8,13 @@ use super::{
     fs_safety, io_error, lock, lock_name, locks, private_file, publish, publish_accessed,
     read_bytes, read_source, require_owned, root, same_inode, system_relative,
 };
-use crate::{agent::claude::TranscriptPresence, chat::Launch};
+use crate::{
+    agent::claude::TranscriptPresence,
+    chat::{
+        Launch,
+        protocol::{HostedTranscriptLaunches, TranscriptPrune},
+    },
+};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::OnceCell,
@@ -44,71 +50,122 @@ impl PassTime {
         Self { wall, boot }
     }
 
-    fn allows_age(&self, previous: Option<&Self>, newest_file: Option<SystemTime>) -> bool {
+    fn age_evidence(&self, previous: Option<&Self>) -> AgeEvidence {
+        use AgeEvidence::{Trusted, Untrusted};
         let Some(previous) = previous else {
-            return true;
+            return Trusted;
         };
         let Ok(wall) = self.wall.duration_since(previous.wall) else {
             // Preserve the trusted baseline so correcting this clock later
             // does not look like a large forward jump.
-            return false;
+            return Untrusted;
         };
         if wall <= CLOCK_JUMP {
-            return true;
+            return Trusted;
         }
+        let Some(((boot, now), (previous_boot, then))) =
+            self.boot.as_ref().zip(previous.boot.as_ref())
+        else {
+            return Untrusted;
+        };
         // Elapsed time on the same boot can corroborate a long interval,
         // including suspension, independently of filesystem timestamps.
-        if let Some(((boot, now), (previous_boot, then))) =
-            self.boot.as_ref().zip(previous.boot.as_ref())
-            && boot == previous_boot
-            && let Some(uptime) = now.checked_sub(*then)
-        {
-            return wall.saturating_sub(uptime) <= CLOCK_JUMP;
+        if boot == previous_boot {
+            return if now
+                .checked_sub(*then)
+                .is_some_and(|elapsed| wall.saturating_sub(elapsed) <= CLOCK_JUMP)
+            {
+                Trusted
+            } else {
+                Untrusted
+            };
         }
-        !newest_file.is_some_and(|time| {
-            self.wall
-                .duration_since(time)
-                .is_ok_and(|age| age > CLOCK_JUMP)
-        })
+        if wall.saturating_sub(*now) <= CLOCK_JUMP {
+            return Trusted;
+        }
+        self.wall
+            .checked_sub(*now)
+            .and_then(|boot_wall| boot_wall.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(Untrusted, AgeEvidence::NeedsPreBootWrite)
     }
 }
 
-pub(in crate::chat::protocol) fn collect(
-    hosted: impl Fn() -> Option<Vec<Launch>>,
-) -> io::Result<()> {
+enum AgeEvidence {
+    Trusted,
+    NeedsPreBootWrite(Duration),
+    Untrusted,
+}
+
+impl AgeEvidence {
+    fn observe(&mut self, file: &Metadata, modified: SystemTime) {
+        // A write after a jump on this boot cannot corroborate the jump.
+        // Check ctime too so a newly published file with a backdated mtime
+        // (including our own access marker) cannot supply that evidence.
+        if let Self::NeedsPreBootWrite(boot_wall) = *self
+            && let Ok(modified) = modified.duration_since(SystemTime::UNIX_EPOCH)
+            && modified < boot_wall
+            && boot_wall - modified <= CLOCK_JUMP
+            && u64::try_from(file.ctime()).is_ok_and(|seconds| {
+                (seconds, file.ctime_nsec())
+                    < (boot_wall.as_secs(), i64::from(boot_wall.subsec_nanos()))
+            })
+        {
+            *self = Self::Trusted;
+        }
+    }
+}
+
+pub(in crate::chat::protocol) fn collect<G>(
+    hosted: impl Fn() -> Option<(HostedTranscriptLaunches, G)>,
+) -> io::Result<TranscriptPrune> {
     if let Some(path) = root() {
         let claude = std::env::home_dir().map(|home| home.join(".claude"));
         let projected = OnceCell::new();
-        prune(
+        return prune(
             &path,
             PassTime::current(),
             BUDGET,
             claude.as_deref(),
-            || {
-                let launches = hosted()?;
+            hosted,
+            |roster| {
+                let HostedTranscriptLaunches {
+                    launches,
+                    antigravity_home_unknown,
+                } = roster;
                 // Only the initial roster is resolved on disk, before any
                 // session stripe is held. New Antigravity launches protect
                 // their known UUIDs and defer ambiguous legacy scopes.
                 let known = projected.get_or_init(|| {
-                    launches
+                    let mut known = HashMap::<String, Vec<(Launch, String)>>::new();
+                    for launch in launches
                         .iter()
                         .filter(|launch| launch.provider == crate::agent::Provider::Antigravity)
-                        .filter_map(|launch| {
-                            let scope = super::super::acp::hosted_transcript_scope(&path, launch)?;
-                            Some((launch.clone(), scope))
-                        })
-                        .collect::<Vec<_>>()
-                });
-                Some(HostedScopes::from_launches(&launches, |launch| {
+                    {
+                        if let Some(session) = &launch.session_id
+                            && let Some(scope) =
+                                super::super::acp::hosted_transcript_scope(&path, launch)
+                        {
+                            known
+                                .entry(session.clone())
+                                .or_default()
+                                .push((launch.clone(), scope));
+                        }
+                    }
                     known
+                });
+                let mut scopes = HostedScopes::from_launches(&launches, |launch| {
+                    known
+                        .get(launch.session_id.as_ref()?)?
                         .iter()
                         .find(|(known, _)| known == launch)
                         .map(|(_, scope)| scope.clone())
-                }))
+                });
+                scopes.antigravity_home_unknown |= antigravity_home_unknown;
+                scopes
             },
-        )?;
+        );
     }
-    Ok(())
+    Ok(TranscriptPrune::Complete)
 }
 
 #[derive(Default)]
@@ -174,11 +231,15 @@ struct Usage {
 }
 
 impl Usage {
-    fn add_entry(&mut self, metadata: &Metadata) {
-        self.add(Self {
+    fn entry(metadata: &Metadata) -> Self {
+        Self {
             bytes: metadata.len().max(metadata.blocks().saturating_mul(512)),
             entries: 1,
-        });
+        }
+    }
+
+    fn add_entry(&mut self, metadata: &Metadata) {
+        self.add(Self::entry(metadata));
     }
 
     fn add(&mut self, other: Self) {
@@ -294,9 +355,27 @@ struct Conversation {
     name: String,
     scopes: Vec<Candidate>,
     latest: SystemTime,
-    newest_file: Option<SystemTime>,
     usage: Usage,
     has_facts: bool,
+}
+
+enum Eviction {
+    Skipped,
+    Deferred,
+    Removed(Usage),
+}
+
+#[derive(Default)]
+struct Evictions {
+    conversations: u64,
+    usage: Usage,
+}
+
+impl Evictions {
+    fn add(&mut self, removed: Usage) {
+        self.conversations += 1;
+        self.usage.add(removed);
+    }
 }
 
 impl Conversation {
@@ -370,27 +449,28 @@ impl Conversation {
                     if private_metadata(&scope, name).is_some_and(|named| unchanged(file, &named))
                         && fs_safety::unlink_within(&scope, name).is_ok()
                     {
-                        let mut reclaimed = Usage::default();
-                        reclaimed.add_entry(file);
-                        self.usage.subtract(reclaimed);
+                        self.usage.subtract(Usage::entry(file));
                     }
                 }
             }
-            candidate.metadata = scope.metadata()?;
+            let metadata = scope.metadata()?;
+            self.usage.subtract(Usage::entry(&candidate.metadata));
+            self.usage.add_entry(&metadata);
+            candidate.metadata = metadata;
         }
         Ok(())
     }
 
-    fn evict(
+    fn evict<G>(
         &self,
         root: &Root,
         locks: &Root,
         now: SystemTime,
-        still_unhosted: impl FnOnce() -> bool,
-    ) -> io::Result<bool> {
+        hosted: impl FnOnce() -> Option<(bool, G)>,
+    ) -> io::Result<Eviction> {
         let name = lock_name(&self.name);
         let Some(_guard) = try_lock(locks, &name)? else {
-            return Ok(false);
+            return Ok(Eviction::Skipped);
         };
         // A writer can publish the other Claude kind after inventory. The
         // session lock covers even a kind whose directory did not exist yet.
@@ -400,22 +480,24 @@ impl Conversation {
                     && open_scope(root, kind, &self.name).is_ok()
             })
         {
-            return Ok(false);
+            return Ok(Eviction::Skipped);
         }
         let mut scopes = Vec::new();
         for candidate in &self.scopes {
             let (kind, scope) = match open_scope(root, candidate.kind, &self.name) {
                 Ok(opened) => opened,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Eviction::Skipped);
+                }
                 Err(error) => return Err(error),
             };
             if !unchanged(&candidate.metadata, &scope.metadata()?) {
-                return Ok(false);
+                return Ok(Eviction::Skipped);
             }
-            scopes.push((kind, scope));
+            scopes.push((kind, scope, &candidate.metadata));
         }
         let mut ready = Vec::new();
-        for (kind, scope) in scopes {
+        for (kind, scope, metadata) in scopes {
             let mut names = Vec::new();
             let mut source = None;
             let legacy_writer = fs_safety::any_entry_within(&scope, |name| {
@@ -428,32 +510,50 @@ impl Conversation {
                         return true;
                     }
                     if name == SOURCE {
-                        source = Some(name.to_owned());
+                        source = Some((name.to_owned(), Usage::entry(&file)));
                     } else {
-                        names.push(name.to_owned());
+                        names.push((name.to_owned(), Usage::entry(&file)));
                     }
                 }
                 false
             })
             .map_err(io_error)?;
             if legacy_writer {
-                return Ok(false);
+                return Ok(Eviction::Skipped);
             }
             // Keep the orphan evidence if removing a fact fails partway.
             names.extend(source);
-            ready.push((kind, scope, names));
+            ready.push((kind, scope, metadata, names));
         }
-        if !still_unhosted() {
-            return Ok(false);
+        let Some((is_hosted, roster_guard)) = hosted() else {
+            return Ok(Eviction::Deferred);
+        };
+        if is_hosted {
+            return Ok(Eviction::Skipped);
         }
-        let mut removed = 0;
+        let mut removed = Usage::default();
         let result = (|| {
-            for (kind, scope, names) in ready {
-                for name in names {
-                    fs_safety::unlink_within(&scope, &name).map_err(io_error)?;
-                    removed += 1;
+            // Keep registration excluded until its first load cannot race a
+            // deletion. Inventory, provider probes and directory cleanup all
+            // run outside the host lock.
+            for (_, scope, _, names) in &ready {
+                for (name, usage) in names {
+                    fs_safety::unlink_within(scope, name).map_err(io_error)?;
+                    removed.add(*usage);
                 }
-
+            }
+            Ok::<_, io::Error>(())
+        })();
+        drop(roster_guard);
+        if let Err(error) = result {
+            if removed.entries == 0 {
+                return Err(error);
+            }
+            tracing::warn!(entries = removed.entries, bytes = removed.bytes, %error, "Saved transcript eviction was partial");
+            return Ok(Eviction::Removed(removed));
+        }
+        for (kind, scope, inventory, _) in ready {
+            let cleanup = (|| {
                 // Remove the empty directory only if it is still the one
                 // named by its parent. Unknown children remain in place.
                 let name = Path::new(&self.name);
@@ -464,17 +564,19 @@ impl Conversation {
                 {
                     fs_safety::remove_directory_within(&kind, name.as_os_str())
                         .map_err(io_error)?;
+                    removed.add_entry(inventory);
                 }
+                Ok::<_, io::Error>(())
+            })();
+            if let Err(error) = cleanup {
+                tracing::debug!(%error, "Could not remove an empty saved transcript scope");
             }
-            Ok::<_, io::Error>(())
-        })();
-        if let Err(error) = &result
-            && removed > 0
-        {
-            tracing::warn!(removed, %error, "Saved transcript eviction was partial");
         }
-        result?;
-        Ok(true)
+        Ok(if removed.entries == 0 {
+            Eviction::Skipped
+        } else {
+            Eviction::Removed(removed)
+        })
     }
 }
 
@@ -559,6 +661,7 @@ fn inventory(
     kind: &'static str,
     conversation: &mut Conversation,
     now: SystemTime,
+    age_evidence: &mut AgeEvidence,
 ) -> io::Result<()> {
     let metadata = scope.metadata()?;
     let mut usage = Usage::default();
@@ -575,13 +678,12 @@ fn inventory(
             let is_fact = fact_name(name);
             has_facts |= is_fact;
             was_accessed |= name == ACCESSED;
-            if let Ok(modified) = file.modified() {
+            if (is_fact || name == SOURCE || name == ACCESSED)
+                && let Ok(modified) = file.modified()
+            {
+                age_evidence.observe(&file, modified);
                 let modified = modified.min(now);
-                conversation.newest_file =
-                    Some(conversation.newest_file.unwrap_or(modified).max(modified));
-                if is_fact || name == SOURCE || name == ACCESSED {
-                    latest = Some(latest.unwrap_or(modified).max(modified));
-                }
+                latest = Some(latest.unwrap_or(modified).max(modified));
             }
             if temp_name(name) && old_temp(&file, now) {
                 stale_temps.push((name.to_owned(), file));
@@ -655,22 +757,32 @@ fn default_claude_transcripts(
     present
 }
 
-fn prune(
+fn prune<T, G>(
     path: &Path,
     time: PassTime,
     budget: Usage,
     default_claude: Option<&Path>,
-    hosted: impl Fn() -> Option<HostedScopes>,
-) -> io::Result<()> {
+    hosted: impl Fn() -> Option<(T, G)>,
+    project: impl Fn(T) -> HostedScopes,
+) -> io::Result<TranscriptPrune> {
     let now = time.wall;
     let root = match data_root(path, false) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(TranscriptPrune::Complete);
+        }
         result => result?,
     };
     let locks = locks(&root)?;
     let Some(_guard) = try_lock(&locks, "maintenance")? else {
-        return Ok(());
+        return Ok(TranscriptPrune::Deferred);
     };
+    let Some((initial_hosted, roster_guard)) = hosted() else {
+        return Ok(TranscriptPrune::Deferred);
+    };
+    drop(roster_guard);
+    let initial_hosted = project(initial_hosted);
+    let previous = last_pass(&locks)?;
+    let mut age_evidence = time.age_evidence(previous.as_ref());
     let system = Root::open(Path::new("/"))?;
     let mut conversations = HashMap::new();
     for (kind_name, provider) in [
@@ -694,11 +806,12 @@ fn prune(
                         name: name.to_owned(),
                         scopes: Vec::new(),
                         latest: SystemTime::UNIX_EPOCH,
-                        newest_file: None,
                         usage: Usage::default(),
                         has_facts: false,
                     });
-                if let Err(error) = inventory(&scope, kind_name, conversation, now) {
+                if let Err(error) =
+                    inventory(&scope, kind_name, conversation, now, &mut age_evidence)
+                {
                     tracing::debug!(%error, "Could not inventory a saved transcript scope");
                 }
             }
@@ -707,15 +820,7 @@ fn prune(
         .map_err(io_error)?;
     }
 
-    let Some(initial_hosted) = hosted() else {
-        return Ok(());
-    };
-    let previous = last_pass(&locks)?;
-    let newest_file = conversations
-        .values()
-        .filter_map(|conversation| conversation.newest_file)
-        .max();
-    let allow_age = time.allows_age(previous.as_ref(), newest_file);
+    let allow_age = matches!(age_evidence, AgeEvidence::Trusted);
     // Keep the last good timestamp when the clock looks wrong. Otherwise
     // the next daily pass could validate the jump using its own new marker.
     let stamp = if allow_age {
@@ -757,15 +862,32 @@ fn prune(
             })
             .map(|conversation| conversation.name.clone()),
     );
+    let evict = |conversation: &Conversation| match conversation.evict(&root, &locks, now, || {
+        let (roster, guard) = hosted()?;
+        Some((project(roster).contains(conversation), guard))
+    }) {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::debug!(%error, "Could not evict a saved transcript scope");
+            Eviction::Skipped
+        }
+    };
+    let mut age = Evictions::default();
+    let mut quota = Evictions::default();
+    let mut status = TranscriptPrune::Complete;
     let mut retained = Vec::new();
     for conversation in conversations.into_values().filter(eligible) {
         let evidence = conversation.evidence(&system, default_present.contains(&conversation.name));
-        if allow_age
-            && conversation.expired(evidence, now)
-            && evict(&conversation, &root, &locks, now, &hosted)
-        {
-            usage.subtract(conversation.usage);
-            continue;
+        if allow_age && conversation.expired(evidence, now) {
+            match evict(&conversation) {
+                Eviction::Skipped => {}
+                Eviction::Deferred => status = TranscriptPrune::Deferred,
+                Eviction::Removed(removed) => {
+                    age.add(removed);
+                    usage.subtract(removed);
+                    continue;
+                }
+            }
         }
         retained.push((evidence, conversation));
     }
@@ -783,10 +905,26 @@ fn prune(
             if !usage.exceeds(budget) {
                 break;
             }
-            if evict(&conversation, &root, &locks, now, &hosted) {
-                usage.subtract(conversation.usage);
+            match evict(&conversation) {
+                Eviction::Skipped => {}
+                Eviction::Deferred => status = TranscriptPrune::Deferred,
+                Eviction::Removed(removed) => {
+                    quota.add(removed);
+                    usage.subtract(removed);
+                }
             }
         }
+    }
+    if age.conversations > 0 || quota.conversations > 0 {
+        tracing::info!(
+            age_conversations = age.conversations,
+            age_entries = age.usage.entries,
+            age_bytes = age.usage.bytes,
+            quota_conversations = quota.conversations,
+            quota_entries = quota.usage.entries,
+            quota_bytes = quota.usage.bytes,
+            "pruned saved transcript records"
+        );
     }
     if allow_age {
         publish(
@@ -796,25 +934,7 @@ fn prune(
             true,
         )?;
     }
-    Ok(())
-}
-
-fn evict(
-    conversation: &Conversation,
-    root: &Root,
-    locks: &Root,
-    now: SystemTime,
-    hosted: &impl Fn() -> Option<HostedScopes>,
-) -> bool {
-    match conversation.evict(root, locks, now, || {
-        hosted().is_some_and(|roster| !roster.contains(conversation))
-    }) {
-        Ok(deleted) => deleted,
-        Err(error) => {
-            tracing::debug!(%error, "Could not evict a saved transcript scope");
-            false
-        }
-    }
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -827,8 +947,10 @@ pub(in crate::chat::protocol) fn collect_fixture(path: &Path, now: SystemTime) -
         },
         BUDGET,
         None,
-        || Some(HostedScopes::default()),
+        || Some((HostedScopes::default(), ())),
+        std::convert::identity,
     )
+    .map(drop)
 }
 
 #[cfg(test)]

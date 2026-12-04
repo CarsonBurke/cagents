@@ -16,8 +16,24 @@ mod protobuf;
 mod saved;
 mod terminal_output;
 
-/// Collect instance-local transcript facts during daemon storage maintenance.
-pub fn prune_saved_transcripts(hosted: impl Fn() -> Option<Vec<Launch>>) -> std::io::Result<()> {
+#[derive(Default)]
+pub struct HostedTranscriptLaunches {
+    pub launches: Vec<Launch>,
+    /// Pending Antigravity launches may still select a different account root.
+    pub antigravity_home_unknown: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscriptPrune {
+    Complete,
+    Deferred,
+}
+
+/// Collect instance-local facts. `hosted` returns the roster and the guard
+/// that keeps it stable through the final unlink of a conversation's facts.
+pub fn prune_saved_transcripts<G>(
+    hosted: impl Fn() -> Option<(HostedTranscriptLaunches, G)>,
+) -> std::io::Result<TranscriptPrune> {
     saved::retention::collect(hosted)
 }
 
