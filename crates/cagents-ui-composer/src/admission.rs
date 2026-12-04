@@ -95,8 +95,7 @@ enum Stage {
 
 struct Insertion<Lease> {
     caret: Cursor,
-    // Dropping this revokes the application-owned worker lease. Its worker
-    // ticket still keeps the shared pool's permit until work really ends.
+    // Dropping this revokes the application-owned worker lease.
     _lease: Option<Lease>,
 }
 

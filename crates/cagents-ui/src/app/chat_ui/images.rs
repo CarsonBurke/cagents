@@ -423,8 +423,7 @@ pub(super) async fn worker(load: impl FnOnce() -> Loaded + Send + 'static) -> Lo
     run_worker(load).await.unwrap_or(Loaded::Unavailable)
 }
 
-/// Staging pasted/selected images shares both worker and memory admission
-/// with previews; cancelling the UI task cannot release running blocking work.
+/// Image reads and clipboard copies share worker admission with previews.
 pub(super) async fn run_worker<T: Send + 'static>(
     load: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -432,19 +431,13 @@ pub(super) async fn run_worker<T: Send + 'static>(
     run_admitted(&WORKERS, load).await
 }
 
-/// Staging an image: in a device window that includes sending it, which
-/// can take minutes on a slow link, so those transfers take turns among
-/// themselves rather than holding the slots previews and thumbnails share.
-/// Decoding keeps its memory admission either way.
+/// Attachment staging can wait on local files or a device transfer.
+/// It has separate worker admission and shares the decoding memory budget.
 pub(super) async fn run_staging<T: Send + 'static>(
     load: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    static TRANSFERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    if crate::device::is_remote() {
-        run_admitted(&TRANSFERS, load).await
-    } else {
-        run_worker(load).await
-    }
+    static STAGING: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    run_admitted(&STAGING, load).await
 }
 
 async fn run_admitted<T: Send + 'static>(

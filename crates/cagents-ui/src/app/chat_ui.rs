@@ -16744,7 +16744,6 @@ impl Cagents {
             | Action::HistoryNewer(target)
             | Action::AppendProviderDraft(target)
             | Action::AcceptSuggestion(target, _) => Some(*target),
-            Action::PastedText(job, ..) => Some(job.target()),
             _ => None,
         };
         let failed_start_cleanup = match &action {

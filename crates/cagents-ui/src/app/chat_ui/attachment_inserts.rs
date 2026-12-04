@@ -9,6 +9,8 @@ const ATTACHMENT_WORKERS_BUSY: &str =
     "Two attachments are already loading. Wait for them before attaching more.";
 const PASTED_WITHOUT_IMAGES: &str =
     "Two attachments are already loading. Pasted the text without its images.";
+const PASTED_WITHOUT_IMAGES_SEND_AGAIN: &str =
+    "Pasted text without its images. Send stopped. Send it again when ready.";
 
 /// Copied images and any size their owning backend could attest, in paste
 /// order. Unknown sizes are still checked by the provider at send time.
@@ -398,6 +400,44 @@ fn stage_files(
         .collect()
 }
 
+fn drop_workers() -> Arc<tokio::sync::Semaphore> {
+    use tokio::sync::Semaphore;
+
+    #[cfg(not(test))]
+    {
+        static WORKERS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+        WORKERS.get_or_init(|| Arc::new(Semaphore::new(2))).clone()
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static WORKERS: Arc<Semaphore> = Arc::new(Semaphore::new(2));
+        }
+        WORKERS.with(Arc::clone)
+    }
+}
+
+async fn run_drop_worker<T: Send + 'static>(
+    workers: Arc<tokio::sync::Semaphore>,
+    load: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, clipboard_image::StagingError> {
+    // A filesystem call can outlive the draft that requested it. Keep this
+    // permit until the call returns, and leave the preview workers available.
+    let permit = workers.try_acquire_owned().map_err(|_| {
+        clipboard_image::StagingError::Refused(
+            "Earlier file checks are still running. Inserted the dropped paths as text.".into(),
+        )
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        load()
+    })
+    .await
+    .map_err(|error| {
+        clipboard_image::StagingError::Failed(format!("Could not load the dropped files: {error}"))
+    })
+}
+
 impl Runtime {
     fn acquire_attachment_worker(
         &mut self,
@@ -612,7 +652,16 @@ impl Runtime {
 
     fn report_attachment_error(&mut self, error: clipboard_image::StagingError) {
         match error {
-            clipboard_image::StagingError::Refused(notice) => self.note_attempt(notice),
+            clipboard_image::StagingError::Refused(notice) => {
+                if self.update_standing_note(
+                    composer_note::Standing::SendAgain,
+                    format!("{notice} Send it again when ready."),
+                ) {
+                    self.drop_attempt_note();
+                } else {
+                    self.note_attempt(notice);
+                }
+            }
             clipboard_image::StagingError::Failed(error) => {
                 // The failure card now says what went wrong; an earlier
                 // refusal would read as a second, unrelated problem.
@@ -640,12 +689,14 @@ impl Runtime {
         }
     }
 
-    fn keep_draft_after_attachment_failure(&mut self) {
+    fn keep_draft_after_attachment_failure(&mut self, note: &'static str) -> bool {
         let admission = &mut self.attachment_inserts.admission;
-        if admission.has_pending_send() {
-            admission.cancel_send();
-            self.renew_standing(composer_note::Standing::SendAgain, SEND_AGAIN);
+        if !admission.has_pending_send() {
+            return false;
         }
+        admission.cancel_send();
+        self.renew_standing(composer_note::Standing::SendAgain, note);
+        true
     }
 }
 
@@ -692,15 +743,16 @@ impl Cagents {
                     .iter()
                     .any(|item| matches!(item, Item::File(path) if candidate(path)))
             {
-                if let Some((worker, lease)) = attachment_draft::admit() {
+                if let Some((worker, lease)) = attachment_draft::admit_drop() {
                     let job = runtime.begin_dropped_attachments(worker, lease);
                     let fallback = dropped.insertion(Spelling::Plain);
                     let Dropped::Items(items) = dropped else {
                         unreachable!("only URI lists stage dropped files");
                     };
+                    let workers = drop_workers();
                     let staged = staging_task(job.input.id(), move |progress| async move {
                         let worker = job.worker.clone();
-                        let prepared = images::run_staging(move || {
+                        let prepared = run_drop_worker(workers, move || {
                             let mut files = Vec::new();
                             let mut rest = Vec::new();
                             for item in items {
@@ -727,7 +779,6 @@ impl Cagents {
                             Ok((insertion, result))
                         })
                         .await
-                        .map_err(clipboard_image::StagingError::Failed)
                         .and_then(|result| result);
                         let (insertion, result) =
                             prepared.unwrap_or_else(|error| (fallback, Err(error)));
@@ -814,7 +865,7 @@ impl Cagents {
             }
             Err(error) => {
                 // Keep the drop's prose, but do not send a partial message.
-                runtime.keep_draft_after_attachment_failure();
+                runtime.keep_draft_after_attachment_failure(SEND_AGAIN);
                 (Vec::new(), Some(error))
             }
         };
@@ -937,8 +988,16 @@ impl Cagents {
                 .iter()
                 .any(|held| held.reference == image.reference)
         }) {
-            runtime.keep_draft_after_attachment_failure();
-            runtime.note_attempt(PASTED_WITHOUT_IMAGES);
+            if runtime.keep_draft_after_attachment_failure(PASTED_WITHOUT_IMAGES_SEND_AGAIN)
+                || runtime.update_standing_note(
+                    composer_note::Standing::SendAgain,
+                    PASTED_WITHOUT_IMAGES_SEND_AGAIN,
+                )
+            {
+                runtime.drop_attempt_note();
+            } else {
+                runtime.note_attempt(PASTED_WITHOUT_IMAGES);
+            }
         }
         let files = if text.is_empty() {
             Task::none()
@@ -1459,9 +1518,13 @@ mod tests {
             let executor = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
-            for text in [" ordinary text ", token.as_str()] {
+            for (text, waits_to_send, note) in [
+                (" ordinary text ", false, None),
+                (token.as_str(), false, Some(PASTED_WITHOUT_IMAGES)),
+                (token.as_str(), true, Some(PASTED_WITHOUT_IMAGES_SEND_AGAIN)),
+            ] {
                 let task = app.update(Message::ChatUi(Action::Paste(target)));
-                if text == token {
+                if waits_to_send {
                     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
                     assert!(
                         chat_runtime(&app, card)
@@ -1492,18 +1555,47 @@ mod tests {
                 assert_eq!(runtime.attachment_inserts.count(), 0);
                 assert!(!runtime.attachment_inserts.admission.has_pending_send());
                 assert!(runtime.queued.is_none());
-                assert_eq!(
-                    runtime.composer_note(),
-                    (text == token).then_some(PASTED_WITHOUT_IMAGES)
-                );
+                assert_eq!(runtime.composer_note(), note);
             }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.dismiss_composer_note();
+            assert_eq!(runtime.composer_note(), None);
             assert_eq!(
                 chat_runtime(&app, card).composer.text(),
-                format!("{token} ordinary text {token}")
+                format!("{token} ordinary text {token}{token}")
             );
             assert!(first.active() && second.active());
             assert_eq!(chat_runtime(&app, other).attachment_inserts.count(), 2);
+
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let waiting = runtime.begin_plain_paste();
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.attachment_inserts.admission.has_pending_send());
+            let paste = runtime.begin_plain_paste();
+            assert_eq!(runtime.composer_note(), Some(SEND_AGAIN));
+            drop(app.update(Message::ChatUi(Action::PastedPlainText(paste, Some(token)))));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert_eq!(
+                runtime.composer_note(),
+                Some(PASTED_WITHOUT_IMAGES_SEND_AGAIN)
+            );
+            assert!(!runtime.attachment_inserts.admission.has_pending_send());
+            runtime.cancel_attachment_insert(waiting.id(), None);
         });
+    }
+
+    async fn drop_answer(task: Task<Message>) -> Message {
+        let mut output = iced::runtime::task::into_stream(task).unwrap();
+        while let Some(event) = output.next().await {
+            if let iced::runtime::Action::Output(cosmic::Action::App(
+                message @ Message::ChatUi(Action::DropPrepared(..)),
+            )) = event
+            {
+                return message;
+            }
+        }
+        panic!("the drop worker did not answer");
     }
 
     #[test]
@@ -1534,18 +1626,7 @@ mod tests {
         let message = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(async {
-                let mut output = iced::runtime::task::into_stream(task).unwrap();
-                while let Some(event) = output.next().await {
-                    if let iced::runtime::Action::Output(cosmic::Action::App(
-                        message @ Message::ChatUi(Action::DropPrepared(..)),
-                    )) = event
-                    {
-                        return message;
-                    }
-                }
-                panic!("the failed worker did not answer");
-            });
+            .block_on(drop_answer(task));
         drop(app.update(message));
         let runtime = chat_runtime(&app, card);
         assert_eq!(
@@ -1557,11 +1638,12 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("Image processing failed")
+                .contains("Could not load the dropped files")
         );
         assert!(runtime.attachments.is_empty());
         assert!(runtime.commands.is_idle());
         assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert_eq!(runtime.composer_note(), Some(SEND_AGAIN));
     }
 
     #[test]
@@ -1644,18 +1726,7 @@ mod tests {
             assert_eq!(chat_runtime(&app, card).attachment_inserts.count(), 1);
 
             executor.block_on(async {
-                let mut output = iced::runtime::task::into_stream(task).unwrap();
-                let prepared = async {
-                    while let Some(event) = output.next().await {
-                        if let iced::runtime::Action::Output(cosmic::Action::App(
-                            message @ Message::ChatUi(Action::DropPrepared(..)),
-                        )) = event
-                        {
-                            return message;
-                        }
-                    }
-                    panic!("the staging worker did not answer")
-                };
+                let prepared = drop_answer(task);
                 tokio::pin!(prepared);
                 tokio::select! {
                     result = tokio::time::timeout(Duration::from_secs(5), metadata_entered) => {
@@ -1692,6 +1763,7 @@ mod tests {
                 assert!(runtime.commands.is_idle());
                 assert!(runtime.attachments.is_empty());
                 assert_eq!(runtime.composer.text(), "replacement");
+                assert_eq!(runtime.composer_note(), Some(SEND_AGAIN));
             } else {
                 let pending = runtime.commands.in_flight().expect("Send resumed");
                 let prompt = &pending.outgoing.as_ref().unwrap().prompt;
@@ -1703,6 +1775,88 @@ mod tests {
                 assert!(runtime.followups.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn two_blocked_drops_leave_preview_workers_free_and_release_draft_slots_on_cancel() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("blocked-drop"));
+        let target = chat_runtime(&app, card).target;
+        Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+            .capabilities
+            .attachments = true;
+        let payload = |path: &str| {
+            file_drop::Payload::new(
+                "text/uri-list".into(),
+                format!("file://{path}\n").into_bytes(),
+            )
+        };
+        let blocked = |app: &mut Cagents, path| {
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let mut entered = Some(entered);
+            let task = app.handle_attachment_drop(target, payload(path), move |_, _| {
+                entered.take().unwrap().send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                None
+            });
+            (task, started, release)
+        };
+        let (first, first_started, release_first) = blocked(&mut app, "/fixture/first.png");
+        let (second, second_started, release_second) = blocked(&mut app, "/fixture/second.png");
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let first = drop_answer(first);
+                    let second = drop_answer(second);
+                    tokio::pin!(first, second);
+                    tokio::select! {
+                        _ = async { first_started.await.unwrap(); second_started.await.unwrap(); } => {}
+                        _ = &mut first => panic!("the first drop finished while blocked"),
+                        _ = &mut second => panic!("the second drop finished while blocked"),
+                    }
+
+                    assert!(images::run_worker(|| true).await.unwrap());
+                    let runtime = app.chat_runtime_mut(target).unwrap();
+                    runtime.replace_draft(text_editor::Content::with_text("replacement "));
+                    runtime.composer.perform(text_editor::Action::Move(
+                        text_editor::Motion::DocumentEnd,
+                    ));
+                    assert_eq!(runtime.attachment_inserts.count(), 0);
+                    let first_permit = attachment_draft::admit().unwrap();
+                    let second_permit = attachment_draft::admit().unwrap();
+                    drop((first_permit, second_permit));
+
+                    // Cancel frees draft admission but can't interrupt a blocking
+                    // syscall. Preserve the new drop as text if both checks remain stuck.
+                    let next = app.handle_attachment_drop(
+                        target,
+                        payload("/fixture/next.png"),
+                        |_, _| panic!("a third file check exceeded the worker limit"),
+                    );
+                    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+                    drop(app.update(drop_answer(next).await));
+                    assert_eq!(
+                        chat_runtime(&app, card).composer_note(),
+                        Some("Earlier file checks are still running. Inserted the dropped paths as text. Send it again when ready.")
+                    );
+
+                    release_first.send(()).unwrap();
+                    release_second.send(()).unwrap();
+                    drop(app.update(first.await));
+                    drop(app.update(second.await));
+                    let runtime = chat_runtime(&app, card);
+                    assert_eq!(runtime.composer.text(), "replacement /fixture/next.png ");
+                    assert!(runtime.attachments.is_empty());
+                })
+                .await
+                .expect("blocked drop checks must leave preview work and cancellation responsive");
+            });
     }
 
     #[test]
