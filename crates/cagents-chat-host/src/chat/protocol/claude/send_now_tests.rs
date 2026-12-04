@@ -353,7 +353,7 @@ fn a_turn_whose_queue_is_taken_back_before_it_starts_settles_then() {
 #[test]
 fn a_held_courier_message_keeps_a_turn_that_made_way_at_work() {
     let mut adapter = working();
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let courier = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -910,7 +910,7 @@ fn a_compaction_that_fails_or_is_stopped_ends_its_status() {
     assert_eq!(shown(&request), Some((true, WORKING)));
 
     let mut adapter = working();
-    adapter.started_generation = Some(adapter.attention_generation);
+    adapter.start_turn(&mut Step::default());
     adapter.receive(compacting(0)).unwrap();
     let stopping = adapter.command(Command::Interrupt).unwrap();
     assert_eq!(shown(&stopping), Some((true, chat::TURN_STOPPING)));

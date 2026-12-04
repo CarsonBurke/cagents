@@ -8,6 +8,7 @@ use crate::agent::Provider;
 use crate::agent::claude::attribution::{launch_attribution_argument, managed_attribution};
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
+use crate::chat::activity::StartedTurn;
 use crate::chat::{
     AgentAddress, Answer, Attachment, AttachmentRules, Capabilities, Choice, Command,
     CommandAction, DeliveryKind, Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode,
@@ -1096,10 +1097,9 @@ struct Claude {
     refused_calls: Vec<ScopedId>,
     attention_generation: u64,
     suggestion_turn: Option<(u64, String)>,
-    /// Which result-delimited turn has already published its start. Busy may
+    /// The published start of the current result-delimited turn. Busy may
     /// stay true between turns while background permission decisions remain.
-    started_generation: Option<u64>,
-    confirmed_start_generation: Option<u64>,
+    started_turn: Option<StartedTurn>,
     root_message_starts: VecDeque<[u8; 32]>,
     deferred_attention: HashMap<u64, DeferredAttention>,
     saved_root: Option<PathBuf>,
@@ -1710,7 +1710,12 @@ impl Claude {
             return;
         }
         let reset = admitted && state == "cleared";
-        if !reset && self.confirmed_start_generation == Some(self.attention_generation) {
+        if !reset
+            && self
+                .started_turn
+                .as_ref()
+                .is_some_and(StartedTurn::is_confirmed)
+        {
             // Steering the same turn again would only be dropped again, taken
             // in or not.
             self.courier_refused_turn = Some(self.attention_generation);
@@ -1738,7 +1743,7 @@ impl Claude {
             return;
         }
         self.awaiting_courier = false;
-        if self.pending.is_empty() && self.started_generation != Some(self.attention_generation) {
+        if self.pending.is_empty() && self.started_turn.is_none() {
             let detail = if self.ended_interrupted {
                 chat::TURN_INTERRUPTED
             } else {
@@ -1840,9 +1845,9 @@ impl Claude {
         }
     }
 
-    fn start_turn(&mut self, step: &mut Step) {
+    fn start_turn(&mut self, step: &mut Step) -> &mut StartedTurn {
         self.ended_interrupted = false;
-        if self.started_generation != Some(self.attention_generation) {
+        if self.started_turn.is_none() {
             if self
                 .courier_gap_stops
                 .iter()
@@ -1857,17 +1862,18 @@ impl Claude {
             self.publish_held_stop_notice(step, false);
             self.suggestion_turn = None;
             step.events.push(Event::PromptSuggestionCleared);
-            self.started_generation = Some(self.attention_generation);
             self.stop_marked = false;
-            step.events.push(Event::TurnStarted);
         }
+        self.started_turn
+            .get_or_insert_with(|| StartedTurn::publish(&mut step.events))
     }
     fn confirm_turn_start(&mut self, step: &mut Step) {
-        self.start_turn(step);
-        if self.confirmed_start_generation != Some(self.attention_generation) {
-            self.confirmed_start_generation = Some(self.attention_generation);
-            step.events.push(Event::TurnStartConfirmed);
-        }
+        self.start_turn(step).confirm(&mut step.events);
+    }
+
+    fn advance_attention_generation(&mut self) {
+        self.attention_generation = self.attention_generation.wrapping_add(1);
+        self.started_turn = None;
     }
     fn confirm_root_message(&mut self, frame: &Value, id: &str, step: &mut Step) {
         use sha2::{Digest, Sha256};
@@ -1904,9 +1910,7 @@ impl Claude {
     fn stopping(&self) -> bool {
         self.busy
             && match self.interruption {
-                Some(accepted) => {
-                    accepted || self.started_generation == Some(self.attention_generation)
-                }
+                Some(accepted) => accepted || self.started_turn.is_some(),
                 None => false,
             }
     }
@@ -1962,7 +1966,7 @@ impl Claude {
                 // request, which waits for the compaction: until then the
                 // conversation would read as idle or as the turn before it,
                 // and a Stop as stopping nothing.
-                if self.started_generation != Some(self.attention_generation) || !self.busy {
+                if self.started_turn.is_none() || !self.busy {
                     self.confirm_turn_start(step);
                 }
                 if !self.busy {
@@ -2015,7 +2019,7 @@ impl Claude {
         // so the adapter may already be idle when it is answered. Once no
         // request or active turn remains, forget between-turn interruption:
         // this idle generation also identifies the next prompt.
-        if self.pending.is_empty() && self.started_generation != Some(self.attention_generation) {
+        if self.pending.is_empty() && self.started_turn.is_none() {
             self.clear_between_turn_interrupts();
             // A courier message Claude Code holds for its next turn still
             // keeps the conversation at work.
@@ -2065,7 +2069,7 @@ impl Claude {
         step: &mut Step,
     ) {
         let latest = generation.wrapping_add(1) == self.attention_generation
-            && self.started_generation != Some(self.attention_generation)
+            && self.started_turn.is_none()
             && self.session_id == ended.session;
         // Run outcomes retain their own identity even after a newer turn
         // owns the conversation and its notification preview.
@@ -5487,7 +5491,7 @@ impl Adapter for Claude {
                 }
                 let mut step =
                     self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
-                if self.awaiting_courier && self.started_generation != Some(generation) {
+                if self.awaiting_courier && self.started_turn.is_none() {
                     let held_message = self
                         .submissions
                         .iter()
@@ -5703,7 +5707,10 @@ impl Adapter for Claude {
         self.ready
             && self.async_input
             && self.busy
-            && self.confirmed_start_generation == Some(self.attention_generation)
+            && self
+                .started_turn
+                .as_ref()
+                .is_some_and(StartedTurn::is_confirmed)
             && self.execution.is_none()
             && self.interruption.is_none()
             && self.send_now.is_none()
@@ -5749,9 +5756,7 @@ impl Adapter for Claude {
     fn busy_only_for_courier(&self) -> bool {
         // A turn Claude Code started since, of its own or for something
         // ahead of the message, is one to stop.
-        self.awaiting_courier
-            && self.pending.is_empty()
-            && self.started_generation != Some(self.attention_generation)
+        self.awaiting_courier && self.pending.is_empty() && self.started_turn.is_none()
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
@@ -5919,8 +5924,7 @@ impl Claude {
                 self.retire(required(&frame, "request_id")?.into(), &mut step);
             }
             "conversation_reset" => {
-                self.started_generation = None;
-                self.confirmed_start_generation = None;
+                self.started_turn = None;
                 self.root_message_starts.clear();
                 self.turn_carriers = Default::default();
                 self.session_id = None;
@@ -6008,7 +6012,7 @@ impl Claude {
                 if let Some(stop) = self.courier_gap_stops.iter().find(|stop| {
                     stop.request_id == id
                         && (stop.generation != self.attention_generation
-                            || self.started_generation == Some(stop.generation))
+                            || self.started_turn.is_some())
                 }) {
                     // The late answer can settle the message held when Stop
                     // was pressed. The current turn's Stop has its own answer.
@@ -6492,7 +6496,7 @@ impl Claude {
                     && frame["subtype"] == "success"
                     && self.interruption.is_none()
                     && !self.stop_marked
-                    && self.started_generation == Some(self.attention_generation);
+                    && self.started_turn.is_some();
                 let had_turn = self.busy;
                 let interruption = self.interruption.take();
                 let native_stop = std::mem::take(&mut self.stop_marked);
@@ -6613,7 +6617,7 @@ impl Claude {
                         publish_turn_outcome(key, outcome, execution, &mut step);
                     }
                 }
-                self.attention_generation = self.attention_generation.wrapping_add(1);
+                self.advance_attention_generation();
                 self.suggestion_turn = (can_suggest && self.pending.is_empty()).then(|| {
                     (
                         self.attention_generation,
