@@ -1247,59 +1247,11 @@ fn dispatch(
     if resumes {
         continues_after_update(&registry, accepted)?;
     }
-    let path = &accepted.agent.spec.target.directory;
-    // A directory judged for this run's start, recorded once the provider
-    // runs in it.
-    let mut judged = None;
-    let directory = match directory {
-        // Opened and checked by the caller: a new agent's acceptance, or an
-        // automation's firing. An agent keeps the directory it began with.
-        Some(directory) => {
-            let identity = working_directory::identity(&directory).map_err(before)?;
-            working_directory::reopen(path, identity).map_err(before)?;
-            if matches!(accepted.agent.origin, Origin::Automation { .. }) {
-                let identity = super::automations::target::Identity::capture(&directory)
-                    .map_err(|error| before(error.to_string()))?;
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .pin_automation_agent_directory(accepted.agent.id, &identity)
-                    .map_err(before)?;
-            } else {
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .pin_agent_directory(accepted.agent.id, identity)
-                    .map_err(before)?;
-            }
-            Some(directory)
-        }
-        None => {
-            let recorded = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .agent_directory(accepted.agent.id)
-                .map_err(before)?;
-            if !matches!(accepted.agent.session, Some(HostedSession::Chat(_))) {
-                // This run starts the agent's provider.
-                let opened = working_directory::open_for_start(&registry, &accepted.agent)
-                    .map_err(before)?;
-                let directory = opened.directory.clone();
-                judged = Some(opened);
-                Some(directory)
-            } else {
-                // A provider serves the agent already, in the recorded
-                // directory: its path must still name that one. One started
-                // before directories were recorded is left as it is, and its
-                // next start records one.
-                recorded
-                    .map(|recorded| working_directory::reopen(path, recorded))
-                    .transpose()
-                    .map_err(before)?
-            }
-        }
-    };
-    let context = Arc::new(chat::protocol::ExecutionContext::new(directory));
+    let directory =
+        working_directory::for_dispatch(&registry, &accepted.agent, directory).map_err(before)?;
+    let context = Arc::new(chat::protocol::ExecutionContext::new(
+        directory.as_ref().map(|opened| opened.directory.clone()),
+    ));
     if !automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)? {
         return Err(before(
             "Interactive work took ownership of this agent; automatic dispatch was cancelled"
@@ -1410,7 +1362,7 @@ fn dispatch(
                 "Provider start returned an unexpected response".into(),
             ));
         };
-        if let Some(opened) = &judged
+        if let Some(opened) = &directory
             && let Err(error) = opened.started(&registry)
         {
             tracing::warn!(agent=%accepted.agent.id, %error, "The agent's directory was not recorded");
@@ -1550,7 +1502,9 @@ fn dispatch(
     }
     // The provider reads paths as well as its own directory, so the path must
     // still name the directory when the prompt goes.
-    context.verify_directory(path).map_err(before)?;
+    context
+        .verify_directory(&accepted.agent.spec.target.directory)
+        .map_err(before)?;
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
         // Live interactive work may survive removal; each scheduled prompt
         // still requires its explicitly selected account to be registered.
