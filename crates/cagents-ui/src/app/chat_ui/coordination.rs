@@ -397,9 +397,14 @@ fn plan_state(plan: &Plan, status: ToolStatus, output: &str) -> RowStatus {
             let plan = crate::sidebar::AttentionState::Plan;
             RowStatus::warning(plan.look().label).marked(Mark::Waiting(plan))
         }
-        (None, ToolStatus::Failed | ToolStatus::Denied) => RowStatus {
+        (None, ToolStatus::Failed) => RowStatus {
             detail: Some(last_line(output).to_owned()).filter(|line| !line.is_empty()),
             ..RowStatus::error("Failed")
+        },
+        // Refused permission to propose it: the person's answer, not a fault.
+        (None, ToolStatus::Denied) => RowStatus {
+            detail: Some(last_line(output).to_owned()).filter(|line| !line.is_empty()),
+            ..RowStatus::plain("Denied").marked(Mark::Denied)
         },
         (None, _) => RowStatus::plain("Not answered").marked(Mark::Stopped),
     }
@@ -836,7 +841,12 @@ fn message_state(
             detail: Some("Stopped before it confirmed sending.".to_owned()),
             ..RowStatus::warning("Not confirmed")
         },
-        (ToolStatus::Failed | ToolStatus::Denied | ToolStatus::Stopped, _) => RowStatus {
+        // The person refused to let it go: their answer, not a fault.
+        (ToolStatus::Denied, _) => RowStatus {
+            detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
+            ..RowStatus::plain("Denied").marked(disclosure::Mark::Denied)
+        },
+        (ToolStatus::Failed | ToolStatus::Stopped, _) => RowStatus {
             detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
             ..RowStatus::error("Not sent")
         },
@@ -2012,12 +2022,15 @@ impl Runtime {
         // the provider's limit of agents at once: there is no agent to open,
         // so pressing the row shows why in its tool call. The CLI names the
         // agent it started; a native agent that started has a transcript.
-        let unstarted = matches!(status, ToolStatus::Failed | ToolStatus::Denied)
-            && if reading.cli {
-                run.is_none()
-            } else {
-                listed.is_some_and(|agent| agent.items.is_empty())
-            };
+        // One the person denied never ran, whether or not it is listed.
+        let unstarted = match status {
+            _ if reading.cli => {
+                matches!(status, ToolStatus::Failed | ToolStatus::Denied) && run.is_none()
+            }
+            ToolStatus::Failed => listed.is_some_and(|agent| agent.items.is_empty()),
+            ToolStatus::Denied => listed.is_none_or(|agent| agent.items.is_empty()),
+            _ => false,
+        };
         // The agent's glyph leads whatever its state, which the trailing
         // mark tells, once.
         let glyph = Icon::Agent;
@@ -2033,12 +2046,20 @@ impl Runtime {
                 ToolStatus::Stopped => RowStatus::plain("Stopped")
                     .marked(disclosure::Mark::Stopped)
                     .quiet(),
+                // The person refused it: a settled answer, marked as its
+                // tab marks it, rather than a failure. The row says so in
+                // words too, as nothing else in it says why it didn't start.
+                ToolStatus::Denied => RowStatus {
+                    detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
+                    quiet: false,
+                    ..BackgroundState::Denied.status()
+                },
                 // The verb says it: the agent never started.
-                ToolStatus::Failed | ToolStatus::Denied if unstarted => RowStatus {
+                ToolStatus::Failed if unstarted => RowStatus {
                     detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
                     ..RowStatus::error("")
                 },
-                ToolStatus::Failed | ToolStatus::Denied => RowStatus {
+                ToolStatus::Failed => RowStatus {
                     detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
                     ..RowStatus::error("Failed").quiet()
                 },
@@ -2075,10 +2096,10 @@ impl Runtime {
         }
         Row {
             glyph,
-            verb: if unstarted {
-                "Couldn't start"
-            } else {
-                "Started"
+            verb: match status {
+                _ if !unstarted => "Started",
+                ToolStatus::Denied => "Didn't start",
+                _ => "Couldn't start",
             },
             label,
             shown,
@@ -3102,6 +3123,13 @@ mod identity_tests {
             failed.state.detail.as_deref(),
             Some("You are not in plan mode.")
         );
+        // Refused by the person: their answer, said plainly, not a failure.
+        let denied = row("The user doesn't want to proceed.", ToolStatus::Denied);
+        assert_eq!(
+            (denied.state.text.as_ref(), denied.state.tone),
+            ("Denied", Tone::Plain)
+        );
+        assert_eq!(denied.state.mark, Some(disclosure::Mark::Denied));
 
         // The plan and what was asked are prepared to draw, folded.
         let step = claude_step(
@@ -3185,6 +3213,61 @@ mod identity_tests {
                     "{tip}"
                 );
             }
+        }
+    }
+
+    /// #3818: an agent the person refused to start is their settled answer.
+    /// Its row says "Denied" in plain words with the mark its tab carries,
+    /// never "Failed" in the error tone, whether or not its provider listed
+    /// it.
+    #[test]
+    fn a_denied_launch_reads_as_the_persons_answer_not_a_failure() {
+        let reason = "The user doesn't want to proceed with this tool use.";
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+        let step = claude_step(
+            "Agent",
+            serde_json::json!({"description": "Review the change", "prompt": "Review the change on this branch.", "subagent_type": "general-purpose"}),
+            reason,
+        );
+        let Kind::Spawn(spawn) = &step.reading.kind else {
+            panic!("an Agent call starts an agent");
+        };
+        let denied_child = || chat::Subagent {
+            id: "toolu_step".into(),
+            kind: "general-purpose".into(),
+            description: "Review the change".into(),
+            status: ToolStatus::Denied,
+            model: None,
+            waiting: false,
+            detail: reason.into(),
+            background: false,
+            items: Vec::new(),
+        };
+        for listed in [false, true] {
+            std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = if listed {
+                vec![denied_child()]
+            } else {
+                Vec::new()
+            };
+            let row = runtime.spawn_row(&step, spawn, ToolStatus::Denied, reason);
+            assert_eq!(row.verb, "Didn't start", "listed: {listed}");
+            assert_eq!(row.state.text, "Denied");
+            assert_eq!(row.state.tone, Tone::Plain, "no error tone");
+            assert_eq!(row.state.mark, Some(disclosure::Mark::Denied));
+            assert_eq!(
+                row.state.trailing(None).detail.as_deref(),
+                Some("denied"),
+                "the row says it in words beside its mark"
+            );
+            assert!(row.open.is_none(), "there is no agent to open");
+            let (tip, accessible) = row.described();
+            let tip = tip.plain();
+            assert!(!tip.contains("Failed") && !accessible.contains("Failed"));
+            // A plain state's tooltip gives the person's answer as it came.
+            assert!(
+                tip.starts_with(&format!("Didn't start {}\n{reason}", row.label)),
+                "{tip}"
+            );
         }
     }
 
