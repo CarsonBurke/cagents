@@ -846,12 +846,12 @@ impl State {
                     latest = Some((context, text, item.id.as_str()));
                 }
             }
-            if (matches!(
-                child.status,
-                chat::ToolStatus::Failed | chat::ToolStatus::Denied
-            ) || (child.status == chat::ToolStatus::Running
-                && child.waiting
-                && Failure::parse(provider, &child.detail).is_some()))
+            // A denied child ended on the person's answer, not a failure: its
+            // reason is the row's detail, never a failure card.
+            if (child.status == chat::ToolStatus::Failed
+                || (child.status == chat::ToolStatus::Running
+                    && child.waiting
+                    && Failure::parse(provider, &child.detail).is_some()))
                 && !child.detail.trim().is_empty()
                 && !child.listed_only()
             {
@@ -3051,6 +3051,38 @@ mod tests {
                     Source::ChildItem(id.into(), "child-error:0".into()),
                     Source::ChildDetail(id.into()),
                 ]
+            );
+        }
+    }
+
+    /// #3818: a subagent the person declined to start ended on their answer,
+    /// not on a failure, so its reason raises no failure card.
+    #[test]
+    fn a_denied_child_raises_no_failure_card() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let (mut runtime, handle) = live_runtime(provider, Vec::new());
+            publish_runtime(&mut runtime, &handle, |next| {
+                next.subagents = vec![chat::Subagent {
+                    id: "child".into(),
+                    kind: "general-purpose".into(),
+                    description: "Rewrite the parser".into(),
+                    model: None,
+                    status: chat::ToolStatus::Denied,
+                    waiting: false,
+                    detail: "The user doesn't want to proceed with this tool use.".into(),
+                    background: false,
+                    items: Vec::new(),
+                }];
+            });
+            assert!(
+                runtime.failure_ui.incidents.is_empty(),
+                "{provider:?}: {:?}",
+                runtime
+                    .failure_ui
+                    .incidents
+                    .iter()
+                    .map(|incident| &incident.summary)
+                    .collect::<Vec<_>>()
             );
         }
     }
