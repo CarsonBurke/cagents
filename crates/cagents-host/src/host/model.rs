@@ -55,7 +55,7 @@ pub(super) use execution::{
     AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(crate) use mailbox::DeliveredFrames;
-pub(super) use mailbox::{ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
+pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 mod native_actor;
 mod native_actor_retirement;
 mod pane_chat_starts;

@@ -21,12 +21,22 @@ use std::collections::BTreeMap;
 // Preserve SQLite's primary error class before its diagnostic becomes text.
 // Busy snapshots and shared-cache locks have extended codes in these classes.
 fn store_error(error: rusqlite::Error) -> AcceptanceError {
-    match error.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
-            AcceptanceError::StoreBusy(error.to_string())
-        }
-        _ => AcceptanceError::Invalid(error.to_string()),
+    if store_busy(&error) {
+        AcceptanceError::StoreBusy(error.to_string())
+    } else {
+        AcceptanceError::Invalid(error.to_string())
     }
+}
+
+fn store_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+fn row_constraint(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
 }
 
 pub(crate) use crate::agent_execution::MESSAGE_RUN_KEY;
@@ -110,7 +120,13 @@ fn prepare_delivery_claim(db: &Connection) -> rusqlite::Result<rusqlite::CachedS
 pub(crate) struct ConversationClaim {
     pub(crate) ids: Vec<MessageId>,
     pub(crate) session: TerminalId,
-    token: uuid::Uuid,
+    token: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ClaimOutcome {
+    KeepDelivered,
+    ReturnPending,
 }
 
 /// Whether a message to `agent`'s conversation waits to be delivered. A
@@ -654,7 +670,12 @@ impl Registry {
         session: TerminalId,
         now: u64,
     ) -> Result<bool, String> {
-        Ok(!self.deliver_messages(&[id], session, now)?.ids.is_empty())
+        let claim = self.deliver_messages(&[id], session, now, uuid::Uuid::new_v4())?;
+        if claim.ids.is_empty() {
+            return Ok(false);
+        }
+        self.settle_conversation_claim(&claim, ClaimOutcome::KeepDelivered)?;
+        Ok(true)
     }
 
     /// Every pending message `lineage` may now receive, oldest first: what
@@ -694,8 +715,13 @@ impl Registry {
         ids: &[MessageId],
         session: TerminalId,
         now: u64,
+        courier: uuid::Uuid,
     ) -> Result<ConversationClaim, String> {
-        let token = uuid::Uuid::new_v4();
+        // A courier's identity followed by the hand-over's identity. Legacy
+        // tokens were a single UUID, even for acknowledged deliveries.
+        let mut token = [0; 32];
+        token[..16].copy_from_slice(courier.as_bytes());
+        token[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -708,7 +734,7 @@ impl Registry {
                 if update
                     .execute(rusqlite::named_params! {
                         ":id": id.to_string(), ":session": session, ":now": now as i64,
-                        ":claim": token.as_bytes().as_slice(),
+                    ":claim": token.as_slice(),
                     })
                     .map_err(|error| error.to_string())?
                     == 1
@@ -725,31 +751,103 @@ impl Registry {
         })
     }
 
-    /// Returns a refused claim to its queue. An inbox receipt or a newer
-    /// hand-over has already superseded the claim and takes precedence.
-    pub(crate) fn release_conversation_claim(
+    /// Settles this hand-over alone. An inbox receipt or a newer hand-over
+    /// may have superseded it while the conversation was answering.
+    pub(crate) fn settle_conversation_claim(
         &mut self,
         claim: &ConversationClaim,
+        outcome: ClaimOutcome,
     ) -> Result<(), AcceptanceError> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(store_error)?;
-        {
-            let mut update = tx
-                .prepare_cached(
-                    "UPDATE messages SET state = 'pending', delivered_session = NULL,
-                         settled_ms = NULL, delivery_claim = NULL
-                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2",
-                )
-                .map_err(store_error)?;
-            for id in &claim.ids {
-                update
-                    .execute(params![id.to_string(), claim.token.as_bytes().as_slice()])
-                    .map_err(store_error)?;
+        self.try_claim_write(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut failed_row = None;
+            {
+                let sql = match outcome {
+                    ClaimOutcome::KeepDelivered => {
+                        "UPDATE messages SET delivery_claim = NULL
+                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2"
+                    }
+                    ClaimOutcome::ReturnPending => {
+                        "UPDATE messages SET state = 'pending',
+                         delivered_session = NULL, settled_ms = NULL, delivery_claim = NULL
+                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2"
+                    }
+                };
+                let mut update = tx.prepare_cached(sql)?;
+                for id in &claim.ids {
+                    match update.execute(params![id.to_string(), claim.token.as_slice()]) {
+                        Ok(_) => {}
+                        // Keep valid rows settled even when one message keeps
+                        // failing. Retrying the claim only touches rows that
+                        // still carry its token.
+                        Err(error) if row_constraint(&error) && !tx.is_autocommit() => {
+                            failed_row.get_or_insert(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
             }
-        }
-        tx.commit().map_err(store_error)
+            tx.commit()?;
+            failed_row.map_or(Ok(()), Err)
+        })
+    }
+
+    /// Recover hand-overs whose answers were never durably settled by a
+    /// previous courier. Legacy tokens cannot tell those apart from settled
+    /// deliveries. The current courier may claim messages during recovery.
+    pub(crate) fn recover_conversation_claims(
+        &mut self,
+        courier: uuid::Uuid,
+    ) -> Result<(), AcceptanceError> {
+        const ORPHANED: &str = "state = 'delivered' AND typeof(delivery_claim) = 'blob'
+             AND length(delivery_claim) = 32 AND substr(delivery_claim, 1, 16) <> ?1";
+        const RESET: &str = "UPDATE messages SET state = 'pending', delivered_session = NULL,
+             settled_ms = NULL, delivery_claim = NULL";
+        let epoch = courier.as_bytes().as_slice();
+        self.try_claim_write(|db| {
+            match db.execute(&format!("{RESET} WHERE {ORPHANED}"), [epoch]) {
+                Ok(_) => return Ok(()),
+                Err(error) if row_constraint(&error) => {}
+                Err(error) => return Err(error),
+            }
+
+            // A row-specific write error must leave the other old claims
+            // recoverable. Recheck the predicate for every individual write.
+            let rows = db
+                .prepare(&format!("SELECT rowid FROM messages WHERE {ORPHANED}"))?
+                .query_map([epoch], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut reset = db.prepare(&format!("{RESET} WHERE {ORPHANED} AND rowid = ?2"))?;
+            let mut failure = None;
+            for rowid in rows {
+                match reset.execute(params![epoch, rowid]) {
+                    Ok(_) => {}
+                    Err(error) if row_constraint(&error) => {
+                        failure.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        })
+    }
+
+    /// A conversation has already answered. Queue a retry on contention so
+    /// the registry and the sender need not wait out the normal busy timeout.
+    fn try_claim_write(
+        &mut self,
+        write: impl FnOnce(&mut Connection) -> rusqlite::Result<()>,
+    ) -> Result<(), AcceptanceError> {
+        use std::time::Duration;
+
+        let timeout = self
+            .db
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .map_err(store_error)?;
+        self.db.busy_timeout(Duration::ZERO).map_err(store_error)?;
+        let result = write(&mut self.db);
+        let restored = self.db.busy_timeout(Duration::from_millis(timeout));
+        result.and(restored).map_err(store_error)
     }
 
     /// Settles a pending message as given to its recipient agent and accepts
@@ -1880,19 +1978,24 @@ mod tests {
         let session = TerminalId::new();
         assert!(registry.deliver_message(second.id, session, 11).unwrap());
         let ids = [first.id, second.id, third.id];
-        let claim = registry.deliver_messages(&ids, session, 12).unwrap();
+        let courier = uuid::Uuid::new_v4();
+        let claim = registry
+            .deliver_messages(&ids, session, 12, courier)
+            .unwrap();
         assert_eq!(claim.ids, [first.id, third.id]);
         assert!(waiting(&registry, 13).is_empty());
         assert!(
             registry
-                .deliver_messages(&ids, session, 14)
+                .deliver_messages(&ids, session, 14, courier)
                 .unwrap()
                 .ids
                 .is_empty()
         );
 
         // Refused, only the messages this hand-over claimed wait again.
-        registry.release_conversation_claim(&claim).unwrap();
+        registry
+            .settle_conversation_claim(&claim, ClaimOutcome::ReturnPending)
+            .unwrap();
         assert_eq!(waiting(&registry, 16), [first.id, third.id]);
         assert_eq!(
             registry.message(first.id).unwrap().unwrap().to.session,
@@ -1901,12 +2004,145 @@ mod tests {
 
         // A retried release may arrive after a newer hand-over to the same
         // session, even one with the same timestamp.
-        let newer = registry.deliver_messages(&ids, session, 12).unwrap();
+        let newer = registry
+            .deliver_messages(&ids, session, 12, courier)
+            .unwrap();
         assert_eq!(newer.ids, claim.ids);
-        registry.release_conversation_claim(&claim).unwrap();
+        registry
+            .settle_conversation_claim(&claim, ClaimOutcome::ReturnPending)
+            .unwrap();
         assert!(waiting(&registry, 17).is_empty());
-        registry.release_conversation_claim(&newer).unwrap();
+        registry
+            .settle_conversation_claim(&claim, ClaimOutcome::KeepDelivered)
+            .unwrap();
+        registry
+            .settle_conversation_claim(&newer, ClaimOutcome::ReturnPending)
+            .unwrap();
         assert_eq!(waiting(&registry, 18), [first.id, third.id]);
+    }
+
+    #[test]
+    fn a_failed_claim_row_does_not_hold_other_messages_in_the_same_prompt() {
+        for (outcome, settled) in [
+            (ClaimOutcome::KeepDelivered, State::Delivered),
+            (ClaimOutcome::ReturnPending, State::Pending),
+        ] {
+            let (mut registry, _directory) = registry();
+            let session = TerminalId::new();
+            let recipient = party(Lineage(session));
+            let blocked = message(Party::user(), recipient.clone(), 1);
+            let sibling = message(Party::user(), recipient, 2);
+            for entry in [&blocked, &sibling] {
+                registry.post_message(entry).unwrap();
+            }
+            let courier = uuid::Uuid::new_v4();
+            let claim = registry
+                .deliver_messages(&[blocked.id, sibling.id], session, 3, courier)
+                .unwrap();
+            registry
+                .db
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fail_settlement BEFORE UPDATE OF delivery_claim ON messages
+                     WHEN OLD.id = '{}' AND NEW.delivery_claim IS NULL
+                     BEGIN SELECT RAISE(ABORT, 'fixture blocked settlement'); END;",
+                    blocked.id,
+                ))
+                .unwrap();
+
+            assert!(registry.settle_conversation_claim(&claim, outcome).is_err());
+            let stored_claim = |registry: &Registry, id: MessageId| {
+                registry
+                    .db
+                    .query_row(
+                        "SELECT delivery_claim FROM messages WHERE id = ?1",
+                        [id.to_string()],
+                        |row| row.get::<_, Option<Vec<u8>>>(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(
+                stored_claim(&registry, blocked.id),
+                Some(claim.token.to_vec())
+            );
+            assert_eq!(stored_claim(&registry, sibling.id), None);
+            assert_eq!(
+                registry.message(sibling.id).unwrap().unwrap().state,
+                settled
+            );
+
+            registry
+                .db
+                .execute_batch("DROP TRIGGER fail_settlement")
+                .unwrap();
+            registry.settle_conversation_claim(&claim, outcome).unwrap();
+            assert_eq!(stored_claim(&registry, blocked.id), None);
+            assert_eq!(
+                registry.message(blocked.id).unwrap().unwrap().state,
+                settled
+            );
+        }
+    }
+
+    #[test]
+    fn recovering_old_claims_isolates_a_failed_row_and_preserves_live_claims() {
+        let (mut registry, _directory) = registry();
+        let session = TerminalId::new();
+        let recipient = party(Lineage(session));
+        let blocked = message(Party::user(), recipient.clone(), 1);
+        let recoverable = message(Party::user(), recipient.clone(), 2);
+        let live = message(Party::user(), recipient, 3);
+        for entry in [&blocked, &recoverable, &live] {
+            registry.post_message(entry).unwrap();
+        }
+        registry
+            .deliver_messages(
+                &[blocked.id, recoverable.id],
+                session,
+                4,
+                uuid::Uuid::new_v4(),
+            )
+            .unwrap();
+        let courier = uuid::Uuid::new_v4();
+        registry
+            .deliver_messages(&[live.id], session, 4, courier)
+            .unwrap();
+        registry
+            .db
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_recovery BEFORE UPDATE OF state ON messages
+             WHEN OLD.id = '{}' AND NEW.state = 'pending'
+             BEGIN SELECT RAISE(ABORT, 'fixture blocked recovery'); END;",
+                blocked.id,
+            ))
+            .unwrap();
+
+        assert!(registry.recover_conversation_claims(courier).is_err());
+        assert_eq!(
+            registry.message(blocked.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(
+            registry.message(recoverable.id).unwrap().unwrap().state,
+            State::Pending
+        );
+        assert_eq!(
+            registry.message(live.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+
+        registry
+            .db
+            .execute_batch("DROP TRIGGER fail_recovery")
+            .unwrap();
+        registry.recover_conversation_claims(courier).unwrap();
+        assert_eq!(
+            registry.message(blocked.id).unwrap().unwrap().state,
+            State::Pending
+        );
+        assert_eq!(
+            registry.message(live.id).unwrap().unwrap().state,
+            State::Delivered
+        );
     }
 
     #[test]
