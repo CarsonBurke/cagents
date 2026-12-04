@@ -152,6 +152,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
             chat,
             Command::Compact,
             Some(uuid::Uuid::new_v4()),
+            None,
         )
     };
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
@@ -800,17 +801,7 @@ fn only_detaching_the_last_visible_chat_subscriber_wakes_the_actor() {
     );
 }
 
-#[test]
-fn chat_read_releases_admission_while_retained_presentation_waits() {
-    use crate::{
-        host::client::process_request,
-        terminal_ipc::{SHUTDOWN_VERSION, ShutdownOperation},
-    };
-
-    // Shutdown preflight also checks the process-global child reaper.
-    if isolated_chat_case("CAGENTS_CHAT_READ_PREFLIGHT_CASE") {
-        return;
-    }
+fn retained_read_fixture() -> (SharedHost, TerminalId, chat::runtime::ScriptedHelper) {
     let host = completion_wake_host();
     let chat_id = TerminalId::new();
     let source = Session {
@@ -840,13 +831,40 @@ fn chat_read_releases_admission_while_retained_presentation_waits() {
                 session: source,
                 handle,
                 source_process: None,
-                subscribers: BTreeMap::from([(1, true)]),
+                subscribers: BTreeMap::from([(1, true), (2, true)]),
                 observations: BTreeMap::new(),
                 completion_observed: false,
                 returning_terminal: false,
             },
         );
     }
+    (host, chat_id, helper)
+}
+
+fn assert_shutdown_preflight_admitted(host: &SharedHost) {
+    use crate::terminal_ipc::{SHUTDOWN_VERSION, ShutdownOperation};
+
+    let (preflight, _, _) = super::super::client::process_request(
+        host,
+        2,
+        ClientRequest::ShutdownV1 {
+            version: SHUTDOWN_VERSION,
+            operation: ShutdownOperation::Preflight,
+        },
+    )
+    .expect("shutdown preflight should be admitted before the retained helper replies");
+    assert!(matches!(preflight, ServerResponse::ShutdownPreflight(_)));
+}
+
+#[test]
+fn chat_read_releases_admission_while_retained_presentation_waits() {
+    use crate::host::client::process_request;
+
+    // Shutdown preflight also checks the process-global child reaper.
+    if isolated_chat_case("CAGENTS_CHAT_READ_PREFLIGHT_CASE") {
+        return;
+    }
+    let (host, chat_id, helper) = retained_read_fixture();
 
     for hide_during_read in [false, true] {
         let pending = helper.hold_next_presentation();
@@ -864,16 +882,7 @@ fn chat_read_releases_admission_while_retained_presentation_waits() {
             let reply = pending
                 .recv_timeout(crate::test_timing::EVENTUALLY)
                 .expect("the retained helper should receive the transcript request");
-            let (preflight, _, _) = process_request(
-                &host,
-                2,
-                ClientRequest::ShutdownV1 {
-                    version: SHUTDOWN_VERSION,
-                    operation: ShutdownOperation::Preflight,
-                },
-            )
-            .expect("shutdown preflight should be admitted before the retained helper replies");
-            assert!(matches!(preflight, ServerResponse::ShutdownPreflight(_)));
+            assert_shutdown_preflight_admitted(&host);
             assert!(!read.is_finished());
             if hide_during_read {
                 process_request(
@@ -885,6 +894,38 @@ fn chat_read_releases_admission_while_retained_presentation_waits() {
                     },
                 )
                 .unwrap();
+            } else {
+                // The helper can serve another connection while the transcript
+                // is paused. The production transport gives each its own read.
+                let pending = helper.hold_next_json("file_query");
+                let files = scope.spawn(|| {
+                    process_request(
+                        &host,
+                        2,
+                        ClientRequest::ChatCommand {
+                            chat_id,
+                            command: Command::LoadFileChanges {
+                                request_id: 1,
+                                after: None,
+                            },
+                        },
+                    )
+                });
+                let summary = chat::FileChangesSummary {
+                    request_id: 1,
+                    ..Default::default()
+                };
+                pending
+                    .recv_timeout(crate::test_timing::EVENTUALLY)
+                    .expect("the helper should serve file queries while the transcript waits")
+                    .send(json!(chat::FileChangeReply::Files(summary.clone())))
+                    .unwrap();
+                assert!(matches!(
+                    files.join().unwrap().unwrap().0,
+                    ServerResponse::ChatFileChanges { chat_id: id, summary: reply }
+                        if id == chat_id && reply == summary
+                ));
+                assert!(!read.is_finished());
             }
             reply
                 .send(ServerResponse::ChatSnapshot {
@@ -910,6 +951,126 @@ fn chat_read_releases_admission_while_retained_presentation_waits() {
                 ));
             }
         });
+    }
+}
+
+#[test]
+fn retained_cache_reads_release_admission_and_require_the_visible_attachment() {
+    use crate::host::client::process_request;
+
+    if isolated_chat_case("CAGENTS_CHAT_CACHE_READ_PREFLIGHT_CASE") {
+        return;
+    }
+    let (host, chat_id, helper) = retained_read_fixture();
+    let summary = chat::FileChangesSummary {
+        request_id: 1,
+        ..Default::default()
+    };
+    let patches = chat::FileChangePage {
+        request_id: 2,
+        key: chat::FileChangeKey {
+            source: chat::FileChangeSource::Conversation,
+            path: "src/main.rs".into(),
+        },
+        revision: 3,
+        patches: Vec::new(),
+        next: None,
+        error: None,
+    };
+    let copy = chat::TextCopyPage {
+        source: chat::TextCopySource {
+            cache: uuid::Uuid::new_v4(),
+            scope: chat::TextCopyScope::Conversation,
+            token: 1,
+            revision: 1,
+            bytes: 4,
+        },
+        offset: 0,
+        text: "text".into(),
+        done: true,
+    };
+
+    let reads = [
+        (
+            Command::LoadFileChanges {
+                request_id: summary.request_id,
+                after: None,
+            },
+            "file_query",
+            json!(chat::FileChangeReply::Files(summary.clone())),
+            ServerResponse::ChatFileChanges { chat_id, summary },
+        ),
+        (
+            Command::LoadFileChangePatches {
+                request_id: patches.request_id,
+                key: patches.key.clone(),
+                cursor: None,
+                revision: patches.revision,
+            },
+            "file_query",
+            json!(chat::FileChangeReply::Patches(patches.clone())),
+            ServerResponse::ChatFileChangePatches {
+                chat_id,
+                page: patches,
+            },
+        ),
+        (
+            Command::ReadTextCopy {
+                source: copy.source.clone(),
+                offset: copy.offset,
+            },
+            "text_copy",
+            json!(copy),
+            ServerResponse::ChatTextCopy {
+                chat_id,
+                page: copy,
+            },
+        ),
+    ];
+    for (command, method, answer, expected) in reads {
+        for visible in [true, false] {
+            let pending = helper.hold_next_json(method);
+            thread::scope(|scope| {
+                let read = scope.spawn(|| {
+                    process_request(
+                        &host,
+                        1,
+                        ClientRequest::ChatCommand {
+                            chat_id,
+                            command: command.clone(),
+                        },
+                    )
+                });
+                let reply = pending
+                    .recv_timeout(crate::test_timing::EVENTUALLY)
+                    .expect("the retained helper should receive the cache request");
+                assert_shutdown_preflight_admitted(&host);
+                assert!(!read.is_finished());
+                if !visible {
+                    process_request(&host, 1, ClientRequest::ChatVisibility { chat_id, visible })
+                        .unwrap();
+                }
+                reply.send(answer.clone()).unwrap();
+                let response = read.join().unwrap();
+                if visible {
+                    assert_eq!(json!(response.unwrap().0), json!(expected));
+                } else {
+                    let failure =
+                        response.expect_err("a hidden subscriber should receive no cached data");
+                    assert_eq!(failure.code, ProtocolErrorCode::InvalidRequest);
+                    assert!(failure.message.contains("attachment changed"));
+                }
+            });
+        }
+        process_request(
+            &host,
+            1,
+            ClientRequest::ChatVisibility {
+                chat_id,
+                visible: true,
+            },
+        )
+        .unwrap();
     }
 }
 
