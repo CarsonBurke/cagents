@@ -516,8 +516,9 @@ impl Actor {
                     "Codex interruption/close was not confirmed within 30 seconds ({interrupt_error}); backend work may still be active. Inspect exact provider session before recovery"
                 ));
             }
+            let mut idle_close_granted = false;
             if !flushing && !close_sent && !peer_closed {
-                self.drain_commands(closing.is_some())?;
+                idle_close_granted = self.drain_commands(closing.is_some())?;
                 if let Some(super::QueuedWrite { bytes, .. }) = self.pending.pop_front() {
                     self.queued -= bytes.len();
                     let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
@@ -637,6 +638,9 @@ impl Actor {
                 self.dirty = false;
                 self.last_present = Instant::now();
                 (self.notify)(super::Update::Presentation);
+            }
+            if idle_close_granted {
+                continue;
             }
             let timeout = if read_again
                 || (!flushing && (!self.pending.is_empty() || !self.incoming.is_empty()))
