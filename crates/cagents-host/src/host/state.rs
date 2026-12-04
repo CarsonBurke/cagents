@@ -7,11 +7,13 @@ mod retention;
 pub(super) use retention::Retirement;
 mod setup_restore;
 mod subscriptions;
+mod transcript;
 pub(super) use presentation::snapshot as client_snapshot;
+#[cfg(test)]
+use std::fs;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
-    fs,
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -21,13 +23,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subscriptions::Subscriptions;
+pub(super) use transcript::{DescriptorProjection, resolve_current_transcript};
 
 #[cfg(test)]
 use crate::workspace_model::WorkspaceModel;
 use crate::{
     model::{
         CardId, HostSessionProof, TerminalContinuity, TerminalExit, TerminalId, TerminalSession,
-        TranscriptMetadata,
     },
     terminal::{RenderSnapshot, TerminalConfig, TerminalEvent, TerminalHandle, TerminalSendError},
     terminal_ipc::{
@@ -1415,17 +1417,25 @@ impl HostState {
     /// recognise and discard its own work. One descriptor serves the whole
     /// fan-out: a recipient cannot be attached to a terminal that was created
     /// by someone else a moment ago.
-    pub(crate) fn announce_created(&self, creator: ClientId, terminal_id: TerminalId) {
-        let Ok(terminal) = self.descriptor_as(false, terminal_id) else {
+    pub(super) fn announce_created(host: &SharedHost, creator: ClientId, terminal_id: TerminalId) {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.watchers.iter().all(|&watcher| watcher == creator) {
+            return;
+        }
+        let Some((state, transcript)) = resolve_current_transcript(host, state, terminal_id) else {
             return;
         };
-        for client_id in &self.watchers {
+        let Ok(mut terminal) = state.descriptor_as(false, terminal_id) else {
+            return;
+        };
+        terminal.transcript = transcript;
+        for client_id in &state.watchers {
             if *client_id == creator {
                 continue;
             }
-            if let Some(delivery) = self.clients.get(client_id) {
+            if let Some(delivery) = state.clients.get(client_id) {
                 let _ = delivery.push(Outbound::broadcast(
-                    &self.proof,
+                    &state.proof,
                     ServerMessage::TerminalCreated {
                         terminal: terminal.clone(),
                     },
@@ -1792,6 +1802,8 @@ impl HostState {
         )
     }
 
+    /// In-memory descriptor for ownership and continuity checks. Wire replies
+    /// resolve transcript file metadata separately.
     pub(crate) fn descriptor(
         &self,
         client_id: ClientId,
@@ -1901,9 +1913,7 @@ impl HostState {
             .terminals
             .get(&terminal_id)
             .ok_or_else(|| not_found(terminal_id))?;
-        Ok(self
-            .capture_terminal(record, attached, record.handle.is_completed())
-            .resolve_transcript())
+        Ok(self.project_terminal(record, attached, record.handle.is_completed()))
     }
 
     fn capture_terminal(
@@ -1911,7 +1921,19 @@ impl HostState {
         record: &TerminalRecord,
         attached: bool,
         completed: bool,
-    ) -> inventory::Projection {
+    ) -> DescriptorProjection {
+        DescriptorProjection::new(
+            self.project_terminal(record, attached, completed),
+            &record.handle,
+        )
+    }
+
+    fn project_terminal(
+        &self,
+        record: &TerminalRecord,
+        attached: bool,
+        completed: bool,
+    ) -> TerminalDescriptor {
         let mut session = record.session.clone();
         session.continuity = if !completed && attached {
             TerminalContinuity::Live {
@@ -1935,7 +1957,7 @@ impl HostState {
                     .cloned(),
             }
         };
-        let descriptor = TerminalDescriptor {
+        TerminalDescriptor {
             screen_lost_after_crash: record.screen_lost_after_crash,
             session,
             activity: record.handle.activity(),
@@ -1953,10 +1975,6 @@ impl HostState {
             upgrade_relaunches: Vec::new(),
             lineage: record.lineage,
             title: record.display_title.clone(),
-        };
-        inventory::Projection {
-            descriptor,
-            location: record.handle.transcript_location(),
         }
     }
 
@@ -2320,7 +2338,7 @@ impl HostState {
     ) -> Result<TerminalDescriptor, ProtocolError> {
         let id = session.id;
         let instance = handle.execution_instance();
-        let descriptor = self.install_startup_parent(
+        self.install_startup_parent(
             Some(client_id),
             session,
             handle,
@@ -2328,6 +2346,7 @@ impl HostState {
             execution_recipe,
             execution_environment,
         )?;
+        let descriptor = self.descriptor(client_id, id)?;
         self.published_terminal_workers.observe(id, instance);
         self.rearm_output(client_id, id);
         self.publish_worker(client_id, id);
@@ -2344,7 +2363,7 @@ impl HostState {
         initially_visible: bool,
         execution_recipe: Option<crate::model::LaunchRecipe>,
         execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
-    ) -> Result<TerminalDescriptor, ProtocolError> {
+    ) -> Result<(), ProtocolError> {
         let terminal_id = session.id;
         self.cancel_spawn(terminal_id);
         if self.shutting_down {
@@ -2389,7 +2408,7 @@ impl HostState {
             courier.wake();
         }
         let Some(client_id) = subscriber else {
-            return self.descriptor_as(false, terminal_id);
+            return Ok(());
         };
         let visibility = if initially_visible {
             TerminalVisibility::Visible
@@ -2398,7 +2417,7 @@ impl HostState {
         };
         self.subscriptions
             .attach(client_id, terminal_id, visibility);
-        self.descriptor(client_id, terminal_id)
+        Ok(())
     }
 
     fn attached_terminal(
@@ -6426,7 +6445,8 @@ fn start_terminal_view_owned_reserved(
         };
         if let Some(handle) = repair {
             let descriptor =
-                publish_installed_terminal(shared, subscriber, session.id, &handle, &options)?;
+                publish_installed_terminal(shared, subscriber, session.id, &handle, &options)?
+                    .resolve_transcript();
             return Ok((descriptor, handle));
         }
     }
@@ -6626,7 +6646,8 @@ fn start_terminal_view_owned_reserved(
             drop(retry_admission);
             drop(registry);
             let descriptor =
-                publish_installed_terminal(shared, subscriber, terminal_id, &handle, &options)?;
+                publish_installed_terminal(shared, subscriber, terminal_id, &handle, &options)?
+                    .resolve_transcript();
             return Ok((descriptor, handle));
         }
         if let Some(reservation) = &reservation {
@@ -6642,7 +6663,11 @@ fn start_terminal_view_owned_reserved(
                 }
                 let descriptor = state.attach(client_id, terminal_id)?;
                 let handle = state.terminals[&terminal_id].handle.clone();
-                return Ok((descriptor, handle));
+                let descriptor = DescriptorProjection::new(descriptor, &handle);
+                drop(state);
+                drop(retry_admission);
+                drop(registry);
+                return Ok((descriptor.resolve_transcript(), handle));
             }
             if !reservation.accepts(&session) {
                 return Err(ProtocolError::new(
@@ -7086,7 +7111,10 @@ fn start_terminal_view_owned_reserved(
                 .as_mut()
                 .expect("the installed update owns this terminal reservation");
             update.promotions.insert(terminal_id, promotion);
-            return Ok((state.descriptor(0, terminal_id)?, redraw_handle));
+            let descriptor =
+                DescriptorProjection::new(state.descriptor(0, terminal_id)?, &redraw_handle);
+            drop(state);
+            return Ok((descriptor.resolve_transcript(), redraw_handle));
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -7101,7 +7129,10 @@ fn start_terminal_view_owned_reserved(
         // The exact holder committed adoption. SQL is only needed to publish
         // its new binding; it cannot grant or revoke this worker's custody.
         state.settle_startup_custody(&terminal_id);
-        return Ok((state.descriptor(0, terminal_id)?, redraw_handle));
+        let descriptor =
+            DescriptorProjection::new(state.descriptor(0, terminal_id)?, &redraw_handle);
+        drop(state);
+        return Ok((descriptor.resolve_transcript(), redraw_handle));
     }
 
     let descriptor = match publish_installed_terminal(
@@ -7111,7 +7142,7 @@ fn start_terminal_view_owned_reserved(
         &handle,
         &options,
     ) {
-        Ok(descriptor) => descriptor,
+        Ok(descriptor) => descriptor.resolve_transcript(),
         Err(error) => {
             // Starting has effects even when SQL refuses publication. Keep this
             // exact parent for inspect/explicit Close and an idempotent repair.
@@ -7128,7 +7159,7 @@ fn publish_installed_terminal(
     id: TerminalId,
     expected: &TerminalHandle,
     options: &TerminalSpawnOptions,
-) -> Result<TerminalDescriptor, ProtocolError> {
+) -> Result<DescriptorProjection, ProtocolError> {
     let writer = super::workspace::writer(shared);
     #[cfg(test)]
     let writer = writer.ok();
@@ -7239,7 +7270,8 @@ fn publish_installed_terminal(
         state.rearm_output(client, id);
         state.publish_worker(client, id);
     }
-    let descriptor = state.descriptor(client.unwrap_or(0), id)?;
+    let descriptor =
+        DescriptorProjection::new(state.descriptor(client.unwrap_or(0), id)?, expected);
     for (edit, receipt) in edges {
         state.announce_model_edit(0, receipt.sequence, &edit, &receipt.effects);
     }
@@ -7948,33 +7980,6 @@ fn record_event_from(
             event: wire_event,
         }
     });
-}
-
-fn transcript_metadata(
-    path: Option<&std::path::Path>,
-    location: Option<crate::model::TranscriptLocationReceipt>,
-) -> Option<TranscriptMetadata> {
-    let path = path?;
-    let metadata = fs::metadata(path).ok()?;
-    let updated_at_unix_ms = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default();
-    Some(TranscriptMetadata {
-        path: path.to_owned(),
-        byte_len: metadata.len(),
-        // The existing worker flushes on orderly close but does not fsync each
-        // output batch. Zero is the only crash-durability claim the host can
-        // make without changing that worker's persistence contract.
-        durable_offset: 0,
-        updated_at_unix_ms,
-        // Original writer identity evidence, not pathname availability. The
-        // UI validates it against freshly opened descriptors when probing and
-        // activating; listing terminals never mints a replacement receipt.
-        location,
-    })
 }
 
 fn unix_time_ms() -> i64 {

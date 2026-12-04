@@ -646,6 +646,9 @@ fn oversized_resume_returns_a_correlated_refusal_without_replay() {
     use crate::{model::LaunchRecipe, terminal::RenderStreamFixture};
 
     let (proof, host) = panic_test_host("wire-resume-budget");
+    let directory = tempfile::tempdir().unwrap();
+    let transcript = directory.path().join("terminal.log");
+    std::fs::write(&transcript, "previous output").unwrap();
     let recipe = LaunchRecipe {
         environment: (0..8)
             .map(|index| (format!("FIXTURE_VALUE_{index}"), "x".repeat(127 * 1024)))
@@ -662,7 +665,8 @@ fn oversized_resume_returns_a_correlated_refusal_without_replay() {
             state
                 .finish_spawn(
                     1,
-                    TerminalDescriptor::relaunchable(id, recipe.clone(), None).session,
+                    TerminalDescriptor::relaunchable(id, recipe.clone(), Some(transcript.clone()))
+                        .session,
                     RenderStreamFixture::new(|_| {}).handle,
                     false,
                 )
@@ -680,6 +684,12 @@ fn oversized_resume_returns_a_correlated_refusal_without_replay() {
     let (resumed, _) =
         prepare_resume(&host, 3, cursors[..8].to_vec(), &proof, 7, PROTOCOL_VERSION).unwrap();
     assert_eq!(resumed.len(), 8);
+    assert!(resumed.iter().all(|terminal| {
+        terminal
+            .transcript
+            .as_ref()
+            .is_some_and(|metadata| metadata.path == transcript && metadata.byte_len == 15)
+    }));
     disconnect_client(&host, 3);
 
     let (mut stream, peer) = UnixStream::pair().unwrap();
@@ -4081,6 +4091,16 @@ fn a_live_event_follows_the_attach_reply_and_its_replay() {
 
     let (proof, host) = panic_test_host("attach-replay-order");
     let (terminal_id, _fixture) = replay_terminal(&host);
+    let directory = tempfile::tempdir().unwrap();
+    let transcript = directory.path().join("terminal.log");
+    std::fs::write(&transcript, "replayed output").unwrap();
+    host.lock()
+        .unwrap()
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .session
+        .transcript_path = Some(transcript.clone());
     crate::host::state::record_event(
         &Arc::downgrade(&host),
         terminal_id,
@@ -4125,8 +4145,13 @@ fn a_live_event_follows_the_attach_reply_and_its_replay() {
                 response: ServerResponse::Connected { .. },
             } => "connected".into(),
             ServerMessage::Response {
-                response: ServerResponse::Attached { .. },
-            } => "attached".into(),
+                response: ServerResponse::Attached { terminal },
+            } => {
+                let metadata = terminal.transcript.unwrap();
+                assert_eq!(metadata.path, transcript);
+                assert_eq!(metadata.byte_len, 15);
+                "attached".into()
+            }
             ServerMessage::Event {
                 terminal_id: id,
                 sequence,

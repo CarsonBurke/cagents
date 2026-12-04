@@ -1,33 +1,15 @@
 //! Terminal inventory for listing clients. Keep the exact transcript receipt
 //! with the descriptor, then read its file and size the page outside HostState.
 
-use super::{ClientId, HostState, SharedHost, TerminalId, transcript_metadata};
-use crate::{
-    model::TranscriptLocationReceipt,
-    terminal_ipc::{
-        ProtocolError, ProtocolErrorCode, TERMINAL_INVENTORY_CHANGED, TerminalDescriptor,
-    },
+use super::{ClientId, DescriptorProjection, HostState, SharedHost, TerminalId};
+use crate::terminal_ipc::{
+    ProtocolError, ProtocolErrorCode, TERMINAL_INVENTORY_CHANGED, TerminalDescriptor,
 };
 use std::ops::Bound::{Excluded, Unbounded};
 
 /// Cap work under a single guard even for a page of many small descriptors.
 /// A whole inventory of long recipes need not be cloned to fill one page.
 const CAPTURE_BATCH: usize = 32;
-
-pub(super) struct Projection {
-    pub(super) descriptor: TerminalDescriptor,
-    pub(super) location: Option<TranscriptLocationReceipt>,
-}
-
-impl Projection {
-    pub(super) fn resolve_transcript(mut self) -> TerminalDescriptor {
-        self.descriptor.transcript = transcript_metadata(
-            self.descriptor.session.transcript_path.as_deref(),
-            self.location,
-        );
-        self.descriptor
-    }
-}
 
 #[derive(PartialEq, Eq)]
 struct Version {
@@ -99,7 +81,7 @@ pub(in crate::host) fn list(host: &SharedHost, client: ClientId) -> Vec<Terminal
     };
     captured
         .into_iter()
-        .map(Projection::resolve_transcript)
+        .map(DescriptorProjection::resolve_transcript)
         .collect()
 }
 
@@ -109,7 +91,7 @@ fn capture_batch(
     after: Option<TerminalId>,
     version: &Version,
     budget: usize,
-) -> (Vec<Projection>, bool) {
+) -> (Vec<DescriptorProjection>, bool) {
     let mut following = state
         .terminals
         .range((after.map_or(Unbounded, Excluded), Unbounded));
