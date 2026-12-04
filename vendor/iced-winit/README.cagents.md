@@ -65,6 +65,21 @@ is scaled by the window's current scale factor on every event, so it follows the
 window between outputs. Remove this backport when the pinned dependency honors
 tiled edges.
 
+The resize border no longer consumes pointer motion. The pinned shell consumed
+every motion that moved the pointer onto the border, along it to another edge,
+or off it, so the application's pointer stayed where it was before that motion.
+When a motion leaving the border came to rest on content, that content showed
+no hover until the pointer moved again. Now only the left-button or touch press
+that starts a resize is consumed, and every motion reaches the application.
+While the pointer is on the border, the window keeps the border's cursor rather
+than the widgets'; once the pointer leaves it for content, the widgets' cursor
+is shown again. Entering the window places the pointer without a motion, so an
+entry counts as one: the pointer can come in over the border, and an
+interactive resize hands it back on the edge it dragged. Leaving the window
+changes nothing, so a pointer that comes back where it left keeps its cursor.
+The tests in `drag_resize.rs` drive the border with winit's own events. Remove
+this backport when the pinned dependency passes border motion through.
+
 Accessibility nodes can stay in the tree while hidden, as a wrapper's clipped
 content does: an offscreen workspace pane, or the lines a folded message cuts.
 A native Focus request now reaches the widget focus operation only when its
