@@ -3456,7 +3456,7 @@ impl Runtime {
         let provider = self.session.launch.provider.label();
         let tooltip: Cow<'_, str> = match self.send_now_standing(count) {
             Some(SendNowStanding::Stopping) => {
-                format!("Waiting for {provider} to stop this turn.").into()
+                format!("Send {it} once {provider} stops this turn.").into()
             }
             Some(SendNowStanding::Declined) => format!(
                 "{provider} couldn't take {it} early, so {they} in the queue. You can try again \
@@ -3467,7 +3467,8 @@ impl Runtime {
                 format!("Asking {provider} to take {it} now…").into()
             }
             Some(SendNowStanding::AfterCompaction) => format!(
-                "{} for {provider} to finish compacting the conversation.",
+                "{} for {provider} to finish compacting the conversation.\n\
+                 Stop can send {it} sooner by canceling the turn and discarding the unfinished summary.",
                 if count == 1 { "It waits" } else { "They wait" }
             )
             .into(),
@@ -5954,7 +5955,7 @@ impl Runtime {
             && self.compaction_holds_queue()
         {
             let tooltip = tooltip.note("Cancels compaction and discards the unfinished summary.");
-            if self.send_now_count() > 0 {
+            if self.snapshot.send_now.is_some() {
                 tooltip.note("Queued messages may go sooner if Claude can continue without compacting again.")
             } else {
                 tooltip

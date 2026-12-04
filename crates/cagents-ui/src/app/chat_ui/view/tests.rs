@@ -12763,6 +12763,39 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     );
 }
 
+#[test]
+fn stop_mentions_earlier_delivery_only_after_send_now_is_pressed() {
+    use iced::advanced::Layout;
+
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.compacting = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "First".into())];
+
+    for send_now in [None, Some(chat::SendNow::Delivering)] {
+        Arc::make_mut(&mut runtime.snapshot).send_now = send_now;
+        let mut stop = runtime.stop_control(true);
+        let (tree, node) = laid_out(&mut stop, &renderer, iced::Size::new(400.0, 200.0));
+        let accessible = stop.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let stop = a11y_nodes(&accessible)
+            .find(|node| node.node().label() == Some("Cancel active turn"))
+            .expect("Stop can cancel the compacting turn");
+        let description = stop.node().description().unwrap();
+        assert!(description.contains("discards the unfinished summary"));
+        assert_eq!(
+            description.contains("Queued messages may go sooner"),
+            send_now.is_some()
+        );
+    }
+}
+
 /// An agent started, a step, a thought and a report are each a line of the
 /// timeline by the one rule, so the space between any two of them is the
 /// one gap between lines, the same gap a group of steps puts between its
@@ -13729,7 +13762,8 @@ fn a_disabled_send_now_says_why_on_hover() {
         started_at: None,
     })];
     snapshot.send_now = Some(chat::SendNow::Delivering);
-    let reason = "It waits for Claude Code to finish compacting the conversation.";
+    let reason = "It waits for Claude Code to finish compacting the conversation.\n\
+                  Stop can send it sooner by canceling the turn and discarding the unfinished summary.";
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(900.0, 400.0);
     let mut element = runtime.queue_view().unwrap();
@@ -13848,6 +13882,22 @@ fn a_disabled_send_now_says_why_on_hover() {
         runtime.conversation_status_base(false).1,
         chat::TURN_STOPPING
     );
+    {
+        let mut element = runtime.send_now_control().unwrap();
+        let (tree, node) = laid_out(&mut element, &renderer, size);
+        let accessible =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let send_now = a11y_nodes(&accessible)
+            .find(|node| node.node().label() == Some("Send the queued message now"))
+            .unwrap();
+        assert!(send_now.node().is_disabled());
+        assert_eq!(
+            send_now.node().description(),
+            Some("Send it once Claude Code stops this turn.")
+        );
+    }
 
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.compacting = false;
