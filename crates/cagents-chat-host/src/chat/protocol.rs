@@ -778,6 +778,9 @@ pub trait Adapter: Send {
     }
     /// Releases an unprepared successor reservation while retaining its input.
     fn defer_queued_turn(&mut self) {}
+    /// A local send step: first the new queue listing, then the prompt's
+    /// transcript items and turn-start state. The actor commits those items
+    /// together before publishing the step or releasing its writes.
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
         Err("Provider has no queued turn to prepare".into())
     }
