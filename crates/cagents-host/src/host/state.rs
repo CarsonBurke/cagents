@@ -1,3 +1,4 @@
+pub(super) mod inventory;
 #[cfg(all(test, target_os = "linux"))]
 mod paired_upgrade_tests;
 mod presentation;
@@ -83,12 +84,6 @@ pub(crate) type SharedHost = Arc<HostLock>;
 thread_local! {
     pub(super) static AFTER_SPAWN_RESERVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
-}
-
-struct TerminalListCursor {
-    after: TerminalId,
-    generation: u64,
-    completed: Vec<TerminalId>,
 }
 
 pub(crate) struct TerminalRecord {
@@ -405,7 +400,7 @@ pub(crate) struct HostState {
     /// Its terminal may be the final startup owner blocking ordinary exit.
     custody_replies: BTreeSet<ClientId>,
     pub(super) inventory_generation: u64,
-    terminal_list_cursors: BTreeMap<ClientId, TerminalListCursor>,
+    terminal_list_cursors: BTreeMap<ClientId, inventory::Cursor>,
 
     pub(super) tally_updates: Arc<tokio::sync::Notify>,
     published_terminal_workers: removal::PublishedWorkers,
@@ -1797,97 +1792,6 @@ impl HostState {
         )
     }
 
-    /// One ownership-consistent list per connection. Keep only the last ID
-    /// and the worker completion observations, independent of recipe sizes.
-    pub(super) fn next_terminal_page(
-        &mut self,
-        client: ClientId,
-        after: Option<TerminalId>,
-        budget: usize,
-    ) -> Result<(Vec<TerminalDescriptor>, bool), ProtocolError> {
-        let previous = self.terminal_list_cursors.remove(&client);
-        let completed = self.completed_terminal_ids();
-        let generation = self.inventory_generation;
-        let changed = || {
-            ProtocolError::new(
-                ProtocolErrorCode::NotAdmitted,
-                crate::terminal_ipc::TERMINAL_INVENTORY_CHANGED,
-                true,
-            )
-        };
-        if let Some(after) = after
-            && !previous.is_some_and(|previous| {
-                previous.after == after
-                    && previous.generation == generation
-                    && previous.completed == completed
-            })
-        {
-            return Err(changed());
-        }
-
-        let (page, complete) = self.list_page(client, after, budget, &completed);
-        // Workers release process ownership without taking HostState. Check
-        // both around projection and against the preceding page.
-        if completed != self.completed_terminal_ids() {
-            return Err(changed());
-        }
-        if !complete {
-            self.terminal_list_cursors.insert(
-                client,
-                TerminalListCursor {
-                    after: page.last().expect("a partial page is nonempty").session.id,
-                    generation,
-                    completed,
-                },
-            );
-        }
-        Ok((page, complete))
-    }
-
-    fn completed_terminal_ids(&self) -> Vec<TerminalId> {
-        self.terminals
-            .iter()
-            .filter(|(_, terminal)| terminal.handle.is_completed())
-            .map(|(&id, _)| id)
-            .collect()
-    }
-
-    /// The descriptors after `after`, in identity order, until their encoding
-    /// would pass `budget` bytes, and whether the page ends the inventory. A
-    /// page always holds at least one descriptor when any follows `after`.
-    fn list_page(
-        &self,
-        client_id: ClientId,
-        after: Option<TerminalId>,
-        budget: usize,
-        completed: &[TerminalId],
-    ) -> (Vec<TerminalDescriptor>, bool) {
-        let following = match after {
-            Some(after) => self
-                .terminals
-                .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded)),
-            None => self.terminals.range(..),
-        };
-        let mut page = Vec::new();
-        let mut used = 0;
-        for (&terminal_id, record) in following {
-            let descriptor = self.project_terminal(
-                record,
-                self.subscriptions.attached(client_id, terminal_id),
-                completed.binary_search(&terminal_id).is_ok(),
-            );
-            // A descriptor that cannot be measured cannot be encoded either;
-            // charging it the whole budget gives it a page of its own.
-            let size = postcard::experimental::serialized_size(&descriptor).unwrap_or(budget);
-            if !page.is_empty() && used + size > budget {
-                return (page, false);
-            }
-            used += size;
-            page.push(descriptor);
-        }
-        (page, true)
-    }
-
     pub(crate) fn descriptor(
         &self,
         client_id: ClientId,
@@ -1997,15 +1901,17 @@ impl HostState {
             .terminals
             .get(&terminal_id)
             .ok_or_else(|| not_found(terminal_id))?;
-        Ok(self.project_terminal(record, attached, record.handle.is_completed()))
+        Ok(self
+            .capture_terminal(record, attached, record.handle.is_completed())
+            .resolve_transcript())
     }
 
-    fn project_terminal(
+    fn capture_terminal(
         &self,
         record: &TerminalRecord,
         attached: bool,
         completed: bool,
-    ) -> TerminalDescriptor {
+    ) -> inventory::Projection {
         let mut session = record.session.clone();
         session.continuity = if !completed && attached {
             TerminalContinuity::Live {
@@ -2029,7 +1935,7 @@ impl HostState {
                     .cloned(),
             }
         };
-        TerminalDescriptor {
+        let descriptor = TerminalDescriptor {
             screen_lost_after_crash: record.screen_lost_after_crash,
             session,
             activity: record.handle.activity(),
@@ -2042,14 +1948,15 @@ impl HostState {
                 .map(|(sequence, _)| *sequence)
                 .unwrap_or_else(|| record.event_sequence.saturating_add(1)),
             attached,
-            transcript: transcript_metadata(
-                record.session.transcript_path.as_deref(),
-                record.handle.transcript_location(),
-            ),
+            transcript: None,
             upgrade_sources: Vec::new(),
             upgrade_relaunches: Vec::new(),
             lineage: record.lineage,
             title: record.display_title.clone(),
+        };
+        inventory::Projection {
+            descriptor,
+            location: record.handle.transcript_location(),
         }
     }
 

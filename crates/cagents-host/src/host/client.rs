@@ -2664,10 +2664,7 @@ fn process_admitted_request(
             false,
         )),
         ClientRequest::List => {
-            let terminals = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .list(client_id);
+            let terminals = super::state::inventory::list(host, client_id);
             Ok((
                 listed_in_one_reply(terminals, LIST_REPLY_LIMIT)?,
                 Vec::new(),
@@ -2675,10 +2672,8 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::ListPage { after } => {
-            let (terminals, complete) = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .next_terminal_page(client_id, after, LIST_PAGE_BYTES)?;
+            let (terminals, complete) =
+                super::state::inventory::next_page(host, client_id, after, LIST_PAGE_BYTES)?;
             Ok((
                 ServerResponse::ListedPage {
                     terminals,
