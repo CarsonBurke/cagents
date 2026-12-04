@@ -3182,6 +3182,9 @@ impl Cagents {
         // Most projections change no row, so most take none.
         let mut changed_rows = Vec::new();
         let mut row_counts = Vec::new();
+        // Where each session is open, which names an untitled agent on the
+        // Work board.
+        let mut places = HashMap::new();
         for (position, project) in self.sidebar_model.projects.iter().enumerate() {
             // One primary-branch lookup and placeholder per project refresh,
             // regardless of how many unnamed channels it contains.
@@ -3220,12 +3223,25 @@ impl Cagents {
                 let mut has_panes = false;
                 let mut members = sidebar::ChannelMembers::default();
                 let mut notification_preview: Option<&super::notification_ui::Preview> = None;
-                for id in &channel.cards {
+                let mut session_channel_title = None;
+                for (pane, id) in channel.cards.iter().enumerate() {
                     // A visiting utility pane is not what the channel holds.
                     let Some(card) = cards.get(id) else {
                         continue;
                     };
                     has_panes = true;
+                    // Focus also takes the first channel in durable order.
+                    if let Some(session) = super::notification_ui::card_session(card) {
+                        places
+                            .entry(session)
+                            .or_insert_with(|| crate::work_ui::SessionPlace {
+                                channel: Arc::clone(
+                                    session_channel_title
+                                        .get_or_insert_with(|| Arc::from(title.as_ref())),
+                                ),
+                                position: pane,
+                            });
+                    }
                     if allow_previews && state.has_card_update(*id) {
                         let session = match &card.kind {
                             CardKind::Chat(session) => Some(session.id),
@@ -3379,6 +3395,7 @@ impl Cagents {
                 row_counts.push((position, index));
             }
         }
+        self.work_ui.place_sessions(places);
         if changed_rows.is_empty() && row_counts.is_empty() {
             return;
         }
@@ -4290,6 +4307,53 @@ pub(in crate::app) mod tests {
             super::super::project_ui::removed_existence("closed");
         app.refresh_sidebar_channels();
         assert!(!app.sidebar_model.projects[0].channels[0].has_panes);
+    }
+
+    /// The Work board names an untitled agent by the channel it is open in,
+    /// as the sidebar names that channel, and follows a rename and a close.
+    #[test]
+    fn the_work_board_learns_which_channel_each_session_is_open_in() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let project = ProjectId::new();
+        let shell = app.durable.cards[0].id;
+        let session = super::super::notification_ui::card_session(&app.durable.cards[0]).unwrap();
+        let channel = ChannelId::new();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(ProjectChannel {
+                title_source: Default::default(),
+                id: channel,
+                project_id: project,
+                title: "Investigation".into(),
+                ordinal: 0,
+                shared: false,
+                cards: vec![shell],
+                focused: Some(shell),
+                checkout: None,
+            });
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "project".into(),
+            "/repo".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        let place = |app: &super::super::Cagents| {
+            app.work_ui
+                .place_of(session)
+                .map(|place| (place.channel.clone(), place.position))
+        };
+
+        app.refresh_sidebar_channels();
+        assert_eq!(place(&app), Some(("Investigation".into(), 0)));
+        Arc::make_mut(&mut app.durable).channels[0].title = "Login fix".into();
+        app.refresh_sidebar_channels();
+        assert_eq!(place(&app), Some(("Login fix".into(), 0)));
+        Arc::make_mut(&mut app.durable).cards[0].existence =
+            super::super::project_ui::removed_existence("closed");
+        app.refresh_sidebar_channels();
+        assert_eq!(place(&app), None);
     }
 
     /// The row counts who is at work in the channel: each live

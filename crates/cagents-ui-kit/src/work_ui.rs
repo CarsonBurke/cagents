@@ -5,7 +5,12 @@
 //! The daemon owns the board and pushes each changed one; this state only
 //! filters and presents it. A pin is shown at once and confirmed by the next
 //! board, so a card moves the moment it is moved.
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use cosmic::{
     Element, Theme,
@@ -311,6 +316,16 @@ pub struct State {
     /// The last refresh or pin that failed.
     error: Option<String>,
     now_unix_ms: u64,
+    /// Where this window shows each session, which names an untitled one.
+    places: HashMap<TerminalId, SessionPlace>,
+}
+
+/// Where a window shows a session: the channel it is open in, and its
+/// pane's position among the channel's panes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPlace {
+    pub channel: Arc<str>,
+    pub position: usize,
 }
 
 impl State {
@@ -714,6 +729,71 @@ impl State {
             },
             column,
         }
+    }
+
+    /// Records where this window shows each session, so an untitled agent is
+    /// named by its channel rather than only by its provider.
+    pub fn place_sessions(&mut self, places: HashMap<TerminalId, SessionPlace>) {
+        self.places = places;
+    }
+
+    /// Where this window shows `session`, as last recorded.
+    pub fn place_of(&self, session: TerminalId) -> Option<&SessionPlace> {
+        self.places.get(&session)
+    }
+
+    /// Names untitled sessions by provider and channel, omitting a channel
+    /// that repeats the card's branch. Number namesakes in pane order and
+    /// skip labels already used as session titles.
+    fn untitled_session_names<'a>(&'a self, item: &'a Item) -> HashMap<TerminalId, Cow<'a, str>> {
+        let titles: HashSet<_> = item
+            .sessions
+            .iter()
+            .filter_map(|session| session.title.as_deref())
+            .collect();
+        let mut untitled: Vec<_> = item
+            .sessions
+            .iter()
+            .filter(|session| session.title.is_none())
+            .map(|session| {
+                let place = self.place_of(session.id);
+                let channel = place
+                    .map(|place| place.channel.as_ref())
+                    .filter(|channel| item.branch.as_deref() != Some(*channel));
+                let position = place.map_or(usize::MAX, |place| place.position);
+                ((session_label(session), channel), position, session.id)
+            })
+            .collect();
+        untitled.sort_unstable();
+        let mut labels = HashMap::with_capacity(untitled.len());
+        for group in untitled.chunk_by(|left, right| left.0 == right.0) {
+            let ((name, channel), _, first) = group[0];
+            if group.len() == 1 {
+                let label = match channel {
+                    Some(channel) => Cow::Owned(format!("{name} in {channel}")),
+                    None => Cow::Borrowed(name),
+                };
+                if !titles.contains(label.as_ref()) {
+                    labels.insert(first, label);
+                    continue;
+                }
+            }
+            let mut ordinal = 0;
+            for &(_, _, id) in group {
+                let label = loop {
+                    ordinal += 1;
+                    let candidate = match channel {
+                        Some(channel) => format!("{name} {ordinal} in {channel}"),
+                        None => format!("{name} {ordinal}"),
+                    };
+                    if !titles.contains(candidate.as_str()) {
+                        break candidate;
+                    }
+                };
+                labels.insert(id, Cow::Owned(label));
+            }
+        }
+        labels
     }
 
     /// Shows each card's pull request as the newest read the window has seen.
@@ -1560,9 +1640,10 @@ impl State {
             crate::sidebar::MembersGround::Row,
             crate::sidebar::RowInk::Full,
         )?;
+        let names = self.untitled_session_names(item);
         let lead = format!(
             "Focus {}, {}",
-            session_label(first),
+            name_of(&names, first),
             session_state(first.state)
         );
         // Every session is a hover away, the most urgent first, within what
@@ -1573,7 +1654,7 @@ impl State {
             .map(|session| {
                 format!(
                     "{}: {}",
-                    session_label(session),
+                    name_of(&names, session),
                     session_state(session.state)
                 )
             })
@@ -1610,12 +1691,13 @@ impl State {
             let mut items: Vec<Element<'a, Action>> = Vec::new();
             // Getting to an agent that waits comes first.
             let urgent = urgent_sessions(item);
+            let names = self.untitled_session_names(item);
             for session in urgent.iter().take(MENU_AGENTS) {
                 let icon = session.provider.map_or_else(
                     || Icon::Terminal.handle(),
                     crate::ui_controls::provider_icon,
                 );
-                let label = format!("Focus {}", session_label(session));
+                let label = format!("Focus {}", name_of(&names, session));
                 let state = session_state(session.state);
                 items.push(owned(
                     MenuTarget::Session(session.id),
@@ -1995,7 +2077,17 @@ fn urgent_sessions(item: &Item) -> Vec<&crate::work::Session> {
     sessions
 }
 
-/// What names a session: its title, else its provider.
+/// The title or the label assigned to an untitled session.
+fn name_of<'a>(
+    names: &'a HashMap<TerminalId, Cow<'a, str>>,
+    session: &'a crate::work::Session,
+) -> &'a str {
+    names
+        .get(&session.id)
+        .map_or_else(|| session_label(session), Cow::as_ref)
+}
+
+/// What a session calls itself: its title, else its provider.
 fn session_label(session: &crate::work::Session) -> &str {
     session.title.as_deref().unwrap_or_else(|| {
         session
@@ -3916,6 +4008,130 @@ mod tests {
                 .iter()
                 .any(|name| name.starts_with("Focus Run the tests, Waiting for your permission; ")),
             "{names:?}"
+        );
+    }
+
+    /// Untitled agents are told apart by the channel the window shows them
+    /// in, and namesakes in one channel, or in none, are numbered in their
+    /// panes' order. A titled session keeps its title.
+    #[test]
+    fn untitled_agents_are_named_by_their_channel_and_numbered_among_namesakes() {
+        use crate::agent::Provider;
+        let mut state = State::default();
+        let mut card = item("feat/search", "atlas");
+        card.column = Column::Active;
+        card.sessions = vec![
+            session(1, Some(Provider::Claude), ActivityState::Working),
+            session(2, Some(Provider::Claude), ActivityState::Question),
+            session(3, Some(Provider::Codex), ActivityState::Idle),
+            session(4, Some(Provider::Claude), ActivityState::Idle),
+            session(5, Some(Provider::Claude), ActivityState::Idle),
+            session(6, None, ActivityState::Unknown),
+            session(7, Some(Provider::Claude), ActivityState::Idle),
+        ];
+        card.sessions[6].title = Some("Run the tests".into());
+        let place = |channel: &str, position| SessionPlace {
+            channel: channel.into(),
+            position,
+        };
+        state.place_sessions(HashMap::from([
+            (terminal(1), place("Release notes", 2)),
+            (terminal(2), place("Release notes", 0)),
+            (terminal(3), place("Release notes", 1)),
+            (terminal(6), place("Release notes", 3)),
+            (terminal(7), place("Release notes", 4)),
+        ]));
+        connected(&mut state, 1, board(vec![card.clone()]));
+        assert_eq!(
+            state.untitled_session_names(&card),
+            HashMap::from([
+                (terminal(1), "Claude Code 2 in Release notes".into()),
+                (terminal(2), "Claude Code 1 in Release notes".into()),
+                (terminal(3), "Codex in Release notes".into()),
+                // Open in no channel of this window.
+                (terminal(4), "Claude Code 1".into()),
+                (terminal(5), "Claude Code 2".into()),
+                (terminal(6), "Terminal in Release notes".into()),
+            ])
+        );
+        // The mark focuses the one asking, by that name.
+        let (_, names) = card_words(&state, &card);
+        assert!(
+            names.iter().any(|name| name
+                .starts_with("Focus Claude Code 1 in Release notes, Waiting for your answer")),
+            "{names:?}"
+        );
+        // Alone in its channel, an agent needs no number.
+        card.sessions.truncate(1);
+        assert_eq!(
+            state.untitled_session_names(&card),
+            HashMap::from([(terminal(1), "Claude Code in Release notes".into())])
+        );
+        // A channel named after the card's branch would only repeat the
+        // card, so its agents are numbered with those open in no channel.
+        card.sessions = vec![
+            session(1, Some(Provider::Claude), ActivityState::Working),
+            session(2, Some(Provider::Claude), ActivityState::Idle),
+            session(3, Some(Provider::Claude), ActivityState::Idle),
+        ];
+        state.place_sessions(HashMap::from([
+            (terminal(1), place("feat/search", 1)),
+            (terminal(2), place("feat/search", 0)),
+        ]));
+        assert_eq!(
+            state.untitled_session_names(&card),
+            HashMap::from([
+                (terminal(1), "Claude Code 2".into()),
+                (terminal(2), "Claude Code 1".into()),
+                (terminal(3), "Claude Code 3".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn untitled_agents_skip_names_used_as_session_titles() {
+        let mut state = State::default();
+        let mut card = item("feat/search", "atlas");
+        card.sessions = (1..=7)
+            .map(|id| {
+                session(
+                    id,
+                    Some(crate::agent::Provider::Claude),
+                    ActivityState::Idle,
+                )
+            })
+            .collect();
+        for (session, title) in card.sessions[2..].iter_mut().zip([
+            "Claude Code",
+            "Claude Code 1",
+            "Claude Code 1",
+            "Claude Code in Release notes",
+            "Claude Code 1 in Release notes",
+        ]) {
+            session.title = Some(title.into());
+        }
+        state.place_sessions(HashMap::from([(
+            terminal(2),
+            SessionPlace {
+                channel: "Release notes".into(),
+                position: 0,
+            },
+        )]));
+        let names = state.untitled_session_names(&card);
+        assert_eq!(
+            card.sessions
+                .iter()
+                .map(|session| name_of(&names, session))
+                .collect::<Vec<_>>(),
+            [
+                "Claude Code 2",
+                "Claude Code 2 in Release notes",
+                "Claude Code",
+                "Claude Code 1",
+                "Claude Code 1",
+                "Claude Code in Release notes",
+                "Claude Code 1 in Release notes",
+            ]
         );
     }
 
