@@ -1555,7 +1555,7 @@ pub fn update<'a, Message: Clone + 'static>(
     drag_threshold: f32,
     always_active: bool,
 ) {
-    let update_cache = |state, value| {
+    let update_cache = |state: &mut State, value: &Value| {
         replace_paragraph(
             state,
             layout,
