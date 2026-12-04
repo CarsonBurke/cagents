@@ -522,7 +522,9 @@ pub(super) struct State {
     pub deferred_default: Option<(Scope, PathBuf)>,
     pub defaults: Revisioned<HashMap<CardId, TerminalSession>>,
     default_requests: HashSet<CardId>,
-    /// Scopes whose local aliases cannot yet adopt their canonical panes.
+    /// Saved checkout channels waiting for a row from the registry.
+    pub(super) awaiting_saved_checkouts: HashSet<Scope>,
+    /// Scopes waiting for channel publication or canonical pane adoption.
     pub blocked: HashSet<Scope>,
     /// Cards fenced from shared projection and publication, keeping their
     /// local presentation and saved evidence: managed panes that fail their
@@ -554,6 +556,10 @@ struct DeferredViewConflict {
 }
 
 impl State {
+    pub(super) fn reset_blocked_scopes(&mut self) {
+        self.blocked.clone_from(&self.awaiting_saved_checkouts);
+    }
+
     /// Whether an empty local strip means `scope` is empty rather than not
     /// yet loaded: its shared panes have been admitted, or the registry
     /// refused its seed and this window keeps the scope's panes locally.
@@ -760,6 +766,7 @@ impl State {
             deferred_default,
             defaults,
             default_requests,
+            awaiting_saved_checkouts,
             blocked,
             quarantined,
             detached_closes,
@@ -813,6 +820,7 @@ impl State {
             deferred_default: deferred_default.clone(),
             defaults: defaults.clone(),
             default_requests: default_requests.clone(),
+            awaiting_saved_checkouts: awaiting_saved_checkouts.clone(),
             blocked: blocked.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
@@ -4435,7 +4443,7 @@ impl Cagents {
         selected: Option<&HashSet<Scope>>,
         topology: &ViewScopeTopology<'_>,
     ) {
-        self.shared_views.blocked.clear();
+        self.shared_views.reset_blocked_scopes();
         let display_index = views::ManagedDisplayIndex::new(&self.workspace_model);
         let fenced_before = std::mem::replace(
             &mut self.shared_views.quarantined,

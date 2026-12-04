@@ -6882,36 +6882,131 @@ fn a_window_joining_with_an_unshared_channel_keeps_and_publishes_it() {
     );
 }
 
-/// A channel introduced after its worktree was removed keeps the saved checkout
-/// for recovery. An existing directory that is no longer a worktree falls back
-/// to the main checkout.
 #[test]
-fn an_unshared_channel_keeps_its_removed_checkout_when_published() {
+fn saved_checkouts_publish_absent_worktrees_and_confirmed_main_checkouts() {
+    let checkout = git_checkout().expect("git initializes a temporary repository");
+    let main_checkout = checkout.path().canonicalize().unwrap();
+    let repository = main_checkout.join(".git");
     let (mut app, project, _) = app_with_project();
-    let directory = tempfile::tempdir().unwrap();
+    app.sidebar_model.projects[0].repository = repository.clone();
     let removed = ChannelId::new();
-    let broken = ChannelId::new();
-    let removed_checkout = directory.path().join("removed-worktree");
+    let main = ChannelId::new();
+    let removed_checkout = main_checkout.join("removed-worktree");
     let mut gone = local(removed, project, "gone", 0);
     gone.checkout = Some(removed_checkout.clone());
-    let mut plain = local(broken, project, "plain directory", 1);
-    plain.checkout = Some(directory.path().to_path_buf());
+    let mut primary = local(main, project, "main checkout", 1);
+    primary.checkout = Some(main_checkout);
     Arc::make_mut(&mut app.durable)
         .channels
-        .extend([gone, plain]);
+        .extend([gone, primary]);
     let published = intercept_publishes(&mut app);
+    let mut replacement = registry(Vec::new());
+    replacement.projects.push(held_project(&repository));
 
-    let _ = app.apply_workspace_model_update(connected(registry(Vec::new())));
+    drop(app.apply_workspace_model_update(connected(replacement)));
 
     let created = drain(&published)
         .into_iter()
-        .filter_map(|edit| match edit {
-            ModelEdit::CreateChannel { id, checkout, .. } => Some((id, checkout)),
-            _ => None,
-        })
-        .collect::<HashMap<_, _>>();
-    assert_eq!(created.get(&removed), Some(&Some(removed_checkout)));
-    assert_eq!(created.get(&broken), Some(&None));
+        .filter(|edit| matches!(edit, ModelEdit::CreateChannel { .. }))
+        .collect::<Vec<_>>();
+    let mut missing_row = shared(removed, &repository, "gone", 1);
+    missing_row.checkout = Some(removed_checkout);
+    let main_row = shared(main, &repository, "main checkout", 2);
+    assert_eq!(
+        created,
+        [
+            create_channel_edit(&missing_row),
+            create_channel_edit(&main_row)
+        ]
+    );
+
+    for row in [missing_row, main_row] {
+        let receipt = published_channel(&app, &row);
+        drop(app.apply_workspace_model_update(receipt));
+        let saved = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == row.id)
+            .unwrap();
+        assert!(saved.shared);
+        assert_eq!(saved.checkout, row.checkout);
+    }
+}
+
+#[test]
+fn a_saved_channel_waits_for_its_checkout_and_then_shares_its_panes() {
+    use crate::workspace_model::views::Scope;
+
+    let main = git_checkout().expect("git initializes the project's repository");
+    let repository = main.path().canonicalize().unwrap().join(".git");
+    let foreign = git_checkout().expect("git initializes a foreign repository");
+    let checkout = foreign.path().canonicalize().unwrap();
+    let (mut app, project, _) = app_with_project();
+    app.sidebar_model.projects[0].repository = repository.clone();
+    let id = ChannelId::new();
+    let scope = Scope::Channel(id);
+    let pane = app.durable.cards[0].id;
+    let mut channel = local(id, project, "feature", 4);
+    channel.checkout = Some(checkout.clone());
+    channel.shared = true;
+    channel.cards = vec![pane];
+    channel.focused = Some(pane);
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.channels.push(channel);
+    durable.active_channel = Some(id);
+    durable.workspace_model_identity = Some(uuid::Uuid::new_v4());
+    let published = intercept_publishes(&mut app);
+    let mut replacement = registry(Vec::new());
+    replacement.projects.push(held_project(&repository));
+
+    drop(app.apply_workspace_model_update(connected(replacement)));
+
+    let edits = drain(&published);
+    assert!(
+        !edits
+            .iter()
+            .any(|edit| matches!(edit, ModelEdit::CreateChannel { .. }))
+    );
+    let seeds_channel = |edit: &ModelEdit| matches!(edit, ModelEdit::SeedView { scope: seeded, .. } if seeded == &scope);
+    assert!(!edits.iter().any(seeds_channel));
+    let kept = &app.durable.channels[0];
+    assert!(!kept.shared);
+    assert_eq!(kept.checkout.as_ref(), Some(&checkout));
+    assert_eq!(kept.cards, [pane]);
+    assert_eq!(app.durable.active_channel, Some(id));
+
+    // Freeing the path makes it a valid absent checkout. The next repository
+    // reconciliation can publish it without requiring a registry restart.
+    foreign.close().unwrap();
+    drop(app.reconcile_workspace_model_for_repository(&repository));
+    let mut row = shared(id, &repository, "feature", 1);
+    row.checkout = Some(checkout);
+    let edits = drain(&published);
+    assert!(edits.contains(&create_channel_edit(&row)));
+    assert!(!edits.iter().any(seeds_channel));
+
+    let receipt = published_channel(&app, &row);
+    drop(app.apply_workspace_model_update(receipt));
+    assert!(drain(&published).iter().any(|edit| matches!(edit,
+        ModelEdit::SeedView { scope: seeded, panes, .. }
+            if seeded == &scope && panes.iter().any(|saved| saved.id == pane))));
+    let shared = &app.durable.channels[0];
+    assert!(shared.shared);
+    assert_eq!(shared.checkout, row.checkout);
+    assert_eq!(shared.cards, [pane]);
+}
+
+fn published_channel(app: &Cagents, row: &ModelChannel) -> ModelUpdate {
+    published(
+        create_channel_edit(row).into(),
+        EditReceipt {
+            identity: app.workspace_model.identity,
+            sequence: app.workspace_model.sequence + 1,
+            effects: channel_effect(row.clone()),
+        },
+        vec![],
+    )
 }
 
 /// Once this window has recorded that the registry holds a channel, the

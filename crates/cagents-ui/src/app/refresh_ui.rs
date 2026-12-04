@@ -623,7 +623,12 @@ impl Cagents {
     fn reconciliation_refresh_needed(&self) -> bool {
         self.document_tone_stale
             || !self.pending_terminal_handoffs.is_empty()
-            || !self.shared_views.blocked.is_empty()
+            || self
+                .shared_views
+                .blocked
+                .difference(&self.shared_views.awaiting_saved_checkouts)
+                .next()
+                .is_some()
             || self.cards.iter().any(|(&card, runtime)| {
                 self.workspace.visibility(card) == Some(VisibilityClass::Visible)
                     && matches!(

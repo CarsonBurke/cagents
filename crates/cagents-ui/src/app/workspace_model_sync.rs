@@ -3705,6 +3705,7 @@ impl Cagents {
         // share.
         // Each project is opened at most once in a pass, before its channels.
         if !self.workspace_write_held() {
+            self.shared_views.awaiting_saved_checkouts.clear();
             let mut opened = HashSet::new();
             if repositories.is_none()
                 && std::mem::take(&mut self.shared_views.unintroduced_projects)
@@ -3720,7 +3721,7 @@ impl Cagents {
         // projection. A stale sibling pane is fenced by itself: it must not
         // defer an unrelated fresh actor's admission to the same scope.
         let display_index = crate::workspace_model::views::ManagedDisplayIndex::new(&model);
-        self.shared_views.blocked.clear();
+        self.shared_views.reset_blocked_scopes();
         self.shared_views.quarantined =
             super::shared_views::quarantined_managed_panes(&model, &model.views, &display_index);
         let mut new_managed_panes = Vec::new();
@@ -4747,22 +4748,36 @@ impl Cagents {
         let title = channel.title.clone();
         let title_source = channel.title_source;
         let checkout = channel.checkout.clone();
+        if checkout.is_some() {
+            // The daemon validates again. Wait for its channel row before
+            // seeding panes: a seed for a nonexistent scope is a no-op.
+            self.shared_views
+                .awaiting_saved_checkouts
+                .insert(crate::workspace_model::views::Scope::Channel(id));
+        }
         let project_id = channel.project_id;
         let Some(project) = self.sidebar_model.project(project_id) else {
             return;
         };
         let repository = project.repository.clone();
-        // Keep removed worktrees recorded when introducing a saved channel.
-        // A checkout that now belongs to another repository cannot be used.
-        let checkout = checkout.and_then(|checkout| {
-            let repository = crate::workspace_model::canonical_repository(&repository).ok()?;
-            crate::workspace_model::canonical_channel_checkout(&repository, &checkout)
-                .ok()
-                .flatten()
-        });
         if self.project_ui.closed.contains(&repository) {
             return;
         }
+        let checkout = if let Some(checkout) = checkout {
+            let validated = canonical_repository(&repository).and_then(|repository| {
+                crate::workspace_model::canonical_channel_checkout(&repository, &checkout)
+            });
+            match validated {
+                Ok(checkout) => checkout,
+                Err(error) => {
+                    // Keep the saved path so a later reconciliation can retry.
+                    tracing::debug!(channel = %id, %error, "Deferred publication of a saved channel");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         if !holds_project(model, &repository, &project.name, project.kind)
             && opened.insert(repository.clone())
         {
