@@ -646,6 +646,9 @@ fn oversized_resume_returns_a_correlated_refusal_without_replay() {
     use crate::{model::LaunchRecipe, terminal::RenderStreamFixture};
 
     let (proof, host) = panic_test_host("wire-resume-budget");
+    let directory = tempfile::tempdir().unwrap();
+    let transcript = directory.path().join("terminal.log");
+    std::fs::write(&transcript, "previous output").unwrap();
     let recipe = LaunchRecipe {
         environment: (0..8)
             .map(|index| (format!("FIXTURE_VALUE_{index}"), "x".repeat(127 * 1024)))
@@ -662,7 +665,8 @@ fn oversized_resume_returns_a_correlated_refusal_without_replay() {
             state
                 .finish_spawn(
                     1,
-                    TerminalDescriptor::relaunchable(id, recipe.clone(), None).session,
+                    TerminalDescriptor::relaunchable(id, recipe.clone(), Some(transcript.clone()))
+                        .session,
                     RenderStreamFixture::new(|_| {}).handle,
                     false,
                 )
@@ -680,6 +684,12 @@ fn oversized_resume_returns_a_correlated_refusal_without_replay() {
     let (resumed, _) =
         prepare_resume(&host, 3, cursors[..8].to_vec(), &proof, 7, PROTOCOL_VERSION).unwrap();
     assert_eq!(resumed.len(), 8);
+    assert!(resumed.iter().all(|terminal| {
+        terminal
+            .transcript
+            .as_ref()
+            .is_some_and(|metadata| metadata.path == transcript && metadata.byte_len == 15)
+    }));
     disconnect_client(&host, 3);
 
     let (mut stream, peer) = UnixStream::pair().unwrap();
@@ -4081,6 +4091,16 @@ fn a_live_event_follows_the_attach_reply_and_its_replay() {
 
     let (proof, host) = panic_test_host("attach-replay-order");
     let (terminal_id, _fixture) = replay_terminal(&host);
+    let directory = tempfile::tempdir().unwrap();
+    let transcript = directory.path().join("terminal.log");
+    std::fs::write(&transcript, "replayed output").unwrap();
+    host.lock()
+        .unwrap()
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .session
+        .transcript_path = Some(transcript.clone());
     crate::host::state::record_event(
         &Arc::downgrade(&host),
         terminal_id,
@@ -4125,8 +4145,13 @@ fn a_live_event_follows_the_attach_reply_and_its_replay() {
                 response: ServerResponse::Connected { .. },
             } => "connected".into(),
             ServerMessage::Response {
-                response: ServerResponse::Attached { .. },
-            } => "attached".into(),
+                response: ServerResponse::Attached { terminal },
+            } => {
+                let metadata = terminal.transcript.unwrap();
+                assert_eq!(metadata.path, transcript);
+                assert_eq!(metadata.byte_len, 15);
+                "attached".into()
+            }
             ServerMessage::Event {
                 terminal_id: id,
                 sequence,
@@ -5087,6 +5112,7 @@ fn the_resident_census_names_the_inherited_transcript_during_spawn() {
 
 #[test]
 fn paging_rejects_an_ownership_move_behind_the_cursor() {
+    use super::super::state::inventory::next_page;
     use crate::{
         model::LaunchRecipe,
         terminal::{RenderStreamFixture, TerminalEvent},
@@ -5109,27 +5135,26 @@ fn paging_rejects_an_ownership_move_behind_the_cursor() {
                 .finish_spawn(1, source, terminal.handle.clone(), false)
                 .unwrap();
         }
-        let (page, complete) = state.next_terminal_page(1, None, 1).unwrap();
-        assert!(!complete);
-        assert_eq!(page[0].session.id, low);
-        assert!(page[0].session.resume_hint.is_none());
     }
+    let (page, complete) = next_page(&host, 1, None, 1).unwrap();
+    assert!(!complete);
+    assert_eq!(page[0].session.id, low);
+    assert!(page[0].session.resume_hint.is_none());
 
     let host_ref = Arc::downgrade(&host);
     for (id, hint) in [(low, Some("conversation".into())), (high, None)] {
         super::super::state::record_event(&host_ref, id, TerminalEvent::ResumeHintChanged(hint));
     }
-    let mut state = host.lock().unwrap();
-    let refusal = state.next_terminal_page(1, Some(low), 1).unwrap_err();
+    let refusal = next_page(&host, 1, Some(low), 1).unwrap_err();
     assert_eq!(
         refusal.message,
         crate::terminal_ipc::TERMINAL_INVENTORY_CHANGED
     );
     assert!(refusal.retryable);
-    let (page, complete) = state.next_terminal_page(1, None, 1).unwrap();
+    let (page, complete) = next_page(&host, 1, None, 1).unwrap();
     assert!(!complete);
     assert_eq!(page[0].session.resume_hint.as_deref(), Some("conversation"));
-    let (page, complete) = state.next_terminal_page(1, Some(low), 1).unwrap();
+    let (page, complete) = next_page(&host, 1, Some(low), 1).unwrap();
     assert!(complete);
     assert_eq!(page[0].session.id, high);
     assert!(page[0].session.resume_hint.is_none());
@@ -5137,6 +5162,7 @@ fn paging_rejects_an_ownership_move_behind_the_cursor() {
 
 #[test]
 fn listing_pages_the_inventory_and_refuses_a_whole_reply_that_cannot_fit() {
+    use super::super::state::inventory::next_page;
     use crate::model::{BootId, HostIncarnation, HostSessionId, TerminalContinuity};
 
     let directory = tempfile::tempdir().unwrap();
@@ -5209,11 +5235,7 @@ fn listing_pages_the_inventory_and_refuses_a_whole_reply_that_cannot_fit() {
     let mut pages = Vec::new();
     let mut after = None;
     loop {
-        let (page, complete) = host
-            .lock()
-            .unwrap()
-            .next_terminal_page(1, after, budget)
-            .unwrap();
+        let (page, complete) = next_page(&host, 1, after, budget).unwrap();
         after = page.last().map(|terminal| terminal.session.id);
         pages.push(page);
         if complete {
@@ -5223,16 +5245,11 @@ fn listing_pages_the_inventory_and_refuses_a_whole_reply_that_cannot_fit() {
     assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 1]);
     assert_eq!(ids(&pages.concat()), ids(&whole));
     // A descriptor larger than the budget still has a page of its own.
-    let (page, complete) = host.lock().unwrap().next_terminal_page(1, None, 1).unwrap();
+    let (page, complete) = next_page(&host, 1, None, 1).unwrap();
     assert_eq!((ids(&page), complete), (vec![whole[0].session.id], false));
     // A cursor other than the one the daemon just returned cannot continue.
     let last = whole.last().map(|terminal| terminal.session.id);
-    assert!(
-        host.lock()
-            .unwrap()
-            .next_terminal_page(1, last, budget)
-            .is_err()
-    );
+    assert!(next_page(&host, 1, last, budget).is_err());
 
     // An older CLI still gets the whole inventory in one reply while it fits,
     // and a refusal it can read once it would not.

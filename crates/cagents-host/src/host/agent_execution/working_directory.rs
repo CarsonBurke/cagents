@@ -10,7 +10,7 @@
 
 use super::SharedRegistry;
 use crate::{
-    agent_execution::{Agent, DirectoryIdentity, Origin},
+    agent_execution::{Agent, DirectoryIdentity, HostedSession, Origin},
     host::automations::target::Identity as AutomationDirectoryIdentity,
     model::AgentId,
     workspace_model::ModelProject,
@@ -167,6 +167,58 @@ impl Opened {
             }
         }
     }
+}
+
+/// Takes responsibility for the directory held through dispatch. A new
+/// acceptance or automation firing already approved an exact directory, so
+/// verify its name and pin it before use. A restarted provider records a
+/// newly judged identity only after it has started there.
+pub(super) fn for_dispatch(
+    registry: &SharedRegistry,
+    agent: &Agent,
+    approved: Option<Arc<File>>,
+) -> Result<Option<Opened>, String> {
+    let path = &agent.spec.target.directory;
+    if let Some(directory) = approved {
+        let exact = identity(&directory)?;
+        reopen(path, exact)?;
+        if matches!(agent.origin, Origin::Automation { .. }) {
+            let identity = AutomationDirectoryIdentity::capture(&directory)
+                .map_err(|error| error.to_string())?;
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pin_automation_agent_directory(agent.id, &identity)?;
+        } else {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pin_agent_directory(agent.id, exact)?;
+        }
+        return Ok(Some(Opened {
+            directory,
+            judged: None,
+        }));
+    }
+
+    let recorded = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_directory(agent.id)?;
+    if !matches!(agent.session, Some(HostedSession::Chat(_))) {
+        return open_for_start(registry, agent).map(Some);
+    }
+
+    // An already running provider keeps its recorded directory. For a
+    // legacy attachment without that record, the next start will pin one.
+    recorded
+        .map(|recorded| {
+            Ok(Opened {
+                directory: reopen(path, recorded)?,
+                judged: None,
+            })
+        })
+        .transpose()
 }
 
 /// Opens `agent`'s directory to start a provider in it. The record names the
