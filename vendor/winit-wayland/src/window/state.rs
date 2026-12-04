@@ -66,6 +66,8 @@ pub struct WindowState {
     /// The last received configure.
     pub last_configure: Option<WindowConfigure>,
 
+    pub(crate) keyboard_layout: Option<crate::KeyboardLayout>,
+
     /// The pointers observed on the window.
     pub pointers: Vec<Weak<ThemedPointer<WinitPointerData>>>,
 
@@ -220,6 +222,7 @@ impl WindowState {
             has_pending_move: None,
             text_input_state: None,
             last_configure: None,
+            keyboard_layout: None,
             max_surface_size: None,
             min_surface_size: MIN_WINDOW_SIZE,
             pointer_constraints,

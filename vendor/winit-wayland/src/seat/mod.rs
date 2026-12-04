@@ -19,7 +19,7 @@ use winit_core::keyboard::ModifiersState;
 
 use crate::state::WinitState;
 
-mod keyboard;
+pub(crate) mod keyboard;
 mod pointer;
 mod text_input;
 mod touch;
@@ -259,7 +259,8 @@ impl WinitState {
             let mut window = window.lock().unwrap();
             let had_focus = window.has_focus();
             window.remove_seat_focus(seat);
-            if had_focus != window.has_focus() {
+            if had_focus && !window.has_focus() {
+                window.keyboard_layout = None;
                 self.events_sink.push_window_event(WindowEvent::Focused(false), *window_id);
             }
         }

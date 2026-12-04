@@ -536,6 +536,8 @@ impl Cagents {
                 feedback: self.settings_feedback.as_ref(),
                 invalid: &self.settings_invalid,
                 pressed_key: self.palette.pressed_key_filter(),
+                active_layout: self.keyboard_layout.as_deref(),
+                conflict_layout: self.shortcut_conflict_layout,
                 device: crate::device::selected().map(|device| device.name.as_str()),
                 accounts: self.default_account_choices(),
                 providers: crate::account::Account::REPORTED
@@ -556,6 +558,7 @@ fn message(action: cagents_ui_settings::Action) -> Message {
     match action {
         Action::SelectSettingsCategory(category) => Message::SelectSettingsCategory(category),
         Action::SettingsSearchChanged(query) => Message::SettingsSearchChanged(query),
+        Action::SelectConflictLayout(layout) => Message::SelectConflictLayout(layout),
         Action::SettingsChanged { field, value } => Message::SettingsChanged { field, value },
         Action::SettingsDraftChanged { field, value } => {
             Message::SettingsDraftChanged { field, value }
@@ -583,6 +586,47 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::FilterByKey => Message::Palette(palette_ui::Action::FilterKey),
         Action::RecordShortcut(field) => Message::Palette(palette_ui::Action::Record(field)),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_conflict_preview_keeps_tracking_the_main_windows_layout() {
+    use cagents_ui_settings::{Action, ConflictLayout};
+    use iced::core::keyboard::{Layout, LayoutKey};
+    use keyboard::key::{Code, Physical};
+
+    let mut app = super::tests::context_inspector_test_app(false);
+    let main = window::Id::unique();
+    app.core.set_main_window_id(Some(main));
+    let layout = |base, shifted| -> Option<Layout> {
+        Some(Arc::from([LayoutKey {
+            physical: Physical::Code(Code::Digit6),
+            base: Some(base),
+            shifted: Some(shifted),
+        }]))
+    };
+    let us = layout('6', '^');
+    drop(app.update(Message::KeyboardLayoutChanged(main, us.clone())));
+    drop(app.update(message(Action::SelectConflictLayout(
+        ConflictLayout::French,
+    ))));
+    assert_eq!(app.shortcut_conflict_layout, ConflictLayout::French);
+    assert_eq!(app.settings_category, SettingsCategory::Keyboard);
+    assert_eq!(app.settings_search, "conflicts");
+
+    let french = layout('-', '6');
+    drop(app.update(Message::KeyboardLayoutChanged(
+        window::Id::unique(),
+        french.clone(),
+    )));
+    assert_eq!(app.keyboard_layout, us);
+    drop(app.update(Message::KeyboardLayoutChanged(main, french.clone())));
+    assert_eq!(app.keyboard_layout, french);
+    assert_eq!(app.shortcut_conflict_layout, ConflictLayout::French);
+
+    drop(app.update(message(Action::SettingsSearchChanged(String::new()))));
+    assert_eq!(app.shortcut_conflict_layout, ConflictLayout::Active);
+    assert_eq!(app.keyboard_layout, french);
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -14238,6 +14238,7 @@ dependencies = [
  "wayland-protocols-plasma",
  "winit-common",
  "winit-core",
+ "xkbcommon-dl",
 ]
 
 [[package]]

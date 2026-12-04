@@ -3429,6 +3429,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         // keystroke aimed at the dialog must not edit a setting behind it.
         | Message::SelectSettingsCategory(_)
         | Message::SettingsSearchChanged(_)
+        | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
@@ -3559,6 +3560,7 @@ fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::CancelDialog
                 | Message::SelectSettingsCategory(_)
                 | Message::SettingsSearchChanged(_)
+                | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
@@ -4252,6 +4254,8 @@ pub enum Message {
     ContextInspector(InspectorAction),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
+    SelectConflictLayout(cagents_ui_settings::ConflictLayout),
+    KeyboardLayoutChanged(window::Id, Option<iced::core::keyboard::Layout>),
     SettingsChanged {
         field: SettingsField,
         value: String,
@@ -5166,6 +5170,8 @@ pub struct Cagents {
     context_sections: context_sections::Sections,
     settings_category: SettingsCategory,
     settings_search: String,
+    shortcut_conflict_layout: cagents_ui_settings::ConflictLayout,
+    keyboard_layout: Option<iced::core::keyboard::Layout>,
     tab_history: crate::tab_history::TabHistory<CardId>,
     workspace_history: crate::tab_history::TabHistory<WorkspaceDestination>,
     workspace_cycle_modifiers: keyboard::Modifiers,
@@ -17053,6 +17059,8 @@ impl Application for Cagents {
                 }),
             settings_category: SettingsCategory::Appearance,
             settings_search: String::new(),
+            shortcut_conflict_layout: cagents_ui_settings::ConflictLayout::Active,
+            keyboard_layout: None,
             tab_history: crate::tab_history::TabHistory::default(),
             workspace_history,
             workspace_cycle_modifiers: keyboard::Modifiers::empty(),
@@ -17294,6 +17302,9 @@ impl Application for Cagents {
                     event,
                     captured: matches!(status, event::Status::Captured),
                 }),
+                iced::Event::Window(window::Event::KeyboardLayoutChanged(layout)) => {
+                    Some(Message::KeyboardLayoutChanged(event_window, layout))
+                }
                 iced::Event::Window(window::Event::Rescaled(scale_factor)) => Some(
                     Message::WindowScaleFactorChanged(event_window, scale_factor),
                 ),
@@ -19518,6 +19529,15 @@ impl Cagents {
                 operation,
                 result,
             } => self.browser_factory_probed(generation, operation, result),
+            Message::KeyboardLayoutChanged(window, layout) => {
+                if self.core.main_window_id() == Some(window) && self.keyboard_layout != layout {
+                    // Settings can remain visible while another pane has focus.
+                    self.keyboard_layout = layout;
+                } else {
+                    projection = Projection::Unchanged;
+                }
+                Task::none()
+            }
             Message::WindowScaleFactorChanged(window, scale_factor) => {
                 if self.core.main_window_id() == Some(window)
                     && scale_factor.is_finite()
@@ -20263,12 +20283,21 @@ impl Cagents {
             Message::SelectSettingsCategory(category) => {
                 self.palette.clear_pressed_key_filter();
                 self.settings_search.clear();
+                self.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_category = category;
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
+                self.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_search = query;
+                crate::settings_widgets::reveal_content_start()
+            }
+            Message::SelectConflictLayout(layout) => {
+                self.palette.clear_pressed_key_filter();
+                self.settings_category = SettingsCategory::Keyboard;
+                self.shortcut_conflict_layout = layout;
+                self.settings_search = "conflicts".into();
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),

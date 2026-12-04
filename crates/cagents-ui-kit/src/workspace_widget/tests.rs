@@ -1946,62 +1946,72 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
         &release("!", modifiers)
     ));
     let control = keyboard::Modifiers::CTRL;
-    for (focused, events) in [
-        (
-            FocusedPane::Chat,
-            vec![
-                (press.clone(), true),
-                // Shift was released first, but the card never received this key down.
-                (key_press("1", Code::Digit1, control, true), true),
-                (release("1", control), true),
-                (key_press("1", Code::Digit1, control, false), false),
-                // Shift was added after the key down. The card still needs the key up.
-                (release("!", modifiers), false),
-            ],
-        ),
-        (
-            FocusedPane::Other,
-            vec![(press.clone(), false), (release("!", modifiers), false)],
-        ),
-        (
-            FocusedPane::Terminal,
-            vec![(press, false), (release("!", modifiers), false)],
-        ),
+    for physical in [
+        Physical::Code(Code::Digit1),
+        Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
     ] {
-        let mut element: Element<'_, Option<CardId>> = WorkspaceSurface::new(
-            Element::new(KeyProbe(card)),
-            &shortcuts,
-            focused,
-            400.0,
-            |_| None,
-        )
-        .into();
-        let mut tree = Tree::new(&element);
-        let viewport = Rectangle::with_size(Size::new(400.0, 300.0));
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(viewport.size(), viewport.size()),
-        );
-        for (event, captured) in events {
-            let mut messages = Vec::new();
-            let mut shell = Shell::new(&mut messages);
-            element.as_widget_mut().update(
+        for (focused, events) in [
+            (
+                FocusedPane::Chat,
+                vec![
+                    (press.clone(), true),
+                    // Shift was released first, but the card never received this key down.
+                    (key_press("1", Code::Digit1, control, true), true),
+                    (release("1", control), true),
+                    (key_press("1", Code::Digit1, control, false), false),
+                    // Shift was added after the key down. The card still needs the key up.
+                    (release("!", modifiers), false),
+                ],
+            ),
+            (
+                FocusedPane::Other,
+                vec![(press.clone(), false), (release("!", modifiers), false)],
+            ),
+            (
+                FocusedPane::Terminal,
+                vec![(press.clone(), false), (release("!", modifiers), false)],
+            ),
+        ] {
+            let mut element: Element<'_, Option<CardId>> = WorkspaceSurface::new(
+                Element::new(KeyProbe(card)),
+                &shortcuts,
+                focused,
+                400.0,
+                |_| None,
+            )
+            .into();
+            let mut tree = Tree::new(&element);
+            let viewport = Rectangle::with_size(Size::new(400.0, 300.0));
+            let node = element.as_widget_mut().layout(
                 &mut tree,
-                &Event::Keyboard(event.clone()),
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
                 &renderer,
-                &mut clipboard::Null,
-                &mut shell,
-                &viewport,
+                &layout::Limits::new(viewport.size(), viewport.size()),
             );
-            assert_eq!(shell.is_event_captured(), captured, "{focused:?} {event:?}");
-            assert_eq!(
-                messages.contains(&Some(card)),
-                !captured,
-                "{focused:?} {event:?}"
-            );
+            for (mut event, captured) in events {
+                match &mut event {
+                    keyboard::Event::KeyPressed { physical_key, .. }
+                    | keyboard::Event::KeyReleased { physical_key, .. } => *physical_key = physical,
+                    keyboard::Event::ModifiersChanged(_) => unreachable!(),
+                }
+                let mut messages = Vec::new();
+                let mut shell = Shell::new(&mut messages);
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Keyboard(event.clone()),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut shell,
+                    &viewport,
+                );
+                assert_eq!(shell.is_event_captured(), captured, "{focused:?} {event:?}");
+                assert_eq!(
+                    messages.contains(&Some(card)),
+                    !captured,
+                    "{focused:?} {event:?}"
+                );
+            }
         }
     }
 }

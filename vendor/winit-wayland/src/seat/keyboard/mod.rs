@@ -1,6 +1,6 @@
 //! The keyboard input handling.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use calloop::timer::{TimeoutAction, Timer};
@@ -11,9 +11,9 @@ use sctk::reexports::client::protocol::wl_keyboard::{
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use tracing::warn;
-use winit_common::xkb::Context;
+use winit_common::xkb::{Context, XkbState, raw_keycode_to_physicalkey};
 use winit_core::event::{ElementState, WindowEvent};
-use winit_core::keyboard::ModifiersState;
+use winit_core::keyboard::{ModifiersState, PhysicalKey};
 
 use crate::WindowId;
 use crate::event_loop::sink::EventSink;
@@ -44,20 +44,31 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
         };
 
         match event {
-            WlKeyboardEvent::Keymap { format, fd, size } => match format {
-                WEnum::Value(format) => match format {
-                    WlKeymapFormat::NoKeymap => {
-                        warn!("non-xkb compatible keymap")
+            WlKeyboardEvent::Keymap { format, fd, size } => {
+                keyboard_state.layout = match format {
+                    WEnum::Value(WlKeymapFormat::NoKeymap) => {
+                        warn!("non-xkb compatible keymap");
+                        None
                     },
-                    WlKeymapFormat::XkbV1 => {
-                        let context = &mut keyboard_state.xkb_context;
-                        context.set_keymap_from_fd(fd, size as usize);
+                    WEnum::Value(WlKeymapFormat::XkbV1) => {
+                        keyboard_state.xkb_context.set_keymap_from_fd(fd, size as usize);
+                        keyboard_layout(&mut keyboard_state.xkb_context, keyboard_state.group)
                     },
-                    _ => unreachable!(),
-                },
-                WEnum::Unknown(value) => {
-                    warn!("unknown keymap format 0x{:x}", value)
-                },
+                    WEnum::Value(_) => unreachable!(),
+                    WEnum::Unknown(value) => {
+                        warn!("unknown keymap format 0x{:x}", value);
+                        None
+                    },
+                };
+                if let Some(window_id) = *data.window_id.lock().unwrap() {
+                    if let Some(window) = state.windows.get_mut().get(&window_id) {
+                        window.lock().unwrap().keyboard_layout = keyboard_state.layout.clone();
+                    }
+                    state.events_sink.push_window_event(
+                        WindowEvent::ModifiersChanged(seat_state.modifiers.into()),
+                        window_id,
+                    );
+                }
             },
             WlKeyboardEvent::Enter { surface, .. } => {
                 let window_id = crate::make_wid(&surface);
@@ -68,6 +79,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                         let mut window = window.lock().unwrap();
                         let was_unfocused = !window.has_focus();
                         window.add_seat_focus(data.seat.id());
+                        window.keyboard_layout = keyboard_state.layout.clone();
                         was_unfocused
                     },
                     None => return,
@@ -237,6 +249,12 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
 
                 xkb_state.update_modifiers(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 seat_state.modifiers = xkb_state.modifiers().into();
+                if keyboard_state.group != group {
+                    keyboard_state.group = group;
+                    if keyboard_state.layout.is_some() {
+                        keyboard_state.layout = keyboard_layout(xkb_context, group);
+                    }
+                }
 
                 // HACK: part of the workaround from `WlKeyboardEvent::Enter`.
                 let window_id = match *data.window_id.lock().unwrap() {
@@ -247,6 +265,9 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     },
                 };
 
+                if let Some(window) = state.windows.get_mut().get(&window_id) {
+                    window.lock().unwrap().keyboard_layout = keyboard_state.layout.clone();
+                }
                 state.events_sink.push_window_event(
                     WindowEvent::ModifiersChanged(seat_state.modifiers.into()),
                     window_id,
@@ -271,6 +292,44 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
     }
 }
 
+/// Printable base and Shift characters in the active XKB group.
+pub type KeyboardLayout = Arc<[(PhysicalKey, Option<char>, Option<char>)]>;
+
+fn keyboard_layout(context: &mut Context, group: u32) -> Option<KeyboardLayout> {
+    let keymap = context.keymap_mut()?;
+    let xkb = xkbcommon_dl::xkbcommon_handle();
+    let (first, last, shift) = unsafe {
+        (
+            (xkb.xkb_keymap_min_keycode)(keymap.as_ptr()),
+            (xkb.xkb_keymap_max_keycode)(keymap.as_ptr()),
+            (xkb.xkb_keymap_mod_get_index)(
+                keymap.as_ptr(),
+                xkbcommon_dl::XKB_MOD_NAME_SHIFT.as_ptr().cast(),
+            ),
+        )
+    };
+    let shift_mask = 1u32.checked_shl(shift)?;
+    let mut base = XkbState::new_wayland(keymap)?;
+    let mut shifted = XkbState::new_wayland(keymap)?;
+    base.update_modifiers(0, 0, 0, 0, 0, group);
+    shifted.update_modifiers(shift_mask, 0, 0, 0, 0, group);
+    let character = |state: &mut XkbState, code| {
+        let keysym = state.get_one_sym_raw(code);
+        char::from_u32(unsafe { (xkb.xkb_keysym_to_utf32)(keysym) })
+            .filter(|character| !character.is_control())
+    };
+    Some(
+        (first..=last)
+            .filter_map(|code| {
+                let physical = raw_keycode_to_physicalkey(code);
+                let base = character(&mut base, code);
+                let shifted = character(&mut shifted, code);
+                (base.is_some() || shifted.is_some()).then_some((physical, base, shifted))
+            })
+            .collect(),
+    )
+}
+
 /// The state of the keyboard on the current seat.
 #[derive(Debug)]
 pub struct KeyboardState {
@@ -282,6 +341,9 @@ pub struct KeyboardState {
 
     /// The state of the keyboard.
     pub xkb_context: Context,
+
+    group: u32,
+    layout: Option<KeyboardLayout>,
 
     /// The information about the repeat rate obtained from the compositor.
     pub repeat_info: RepeatInfo,
@@ -299,6 +361,8 @@ impl KeyboardState {
             keyboard,
             loop_handle,
             xkb_context: Context::new().unwrap(),
+            group: 0,
+            layout: None,
             repeat_info: RepeatInfo::default(),
             repeat_token: None,
             current_repeat: None,

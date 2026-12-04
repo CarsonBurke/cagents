@@ -1390,8 +1390,8 @@ fn parse_key(token: &str) -> Option<ShownKey> {
     } else {
         let mut characters = token.chars();
         match (characters.next(), characters.next()) {
-            (Some(character), None) if character.is_ascii_graphic() => {
-                ShortcutKey::Character(character.to_ascii_lowercase())
+            (Some(character), None) => {
+                ShortcutKey::Character(normalize_shortcut_character(character)?)
             }
             _ => return None,
         }
@@ -1486,7 +1486,9 @@ impl ShownKey {
     pub fn name(self, platform: ShortcutPlatform) -> &'static str {
         let mac = platform == ShortcutPlatform::MacOs;
         match self {
-            Self::Bound(ShortcutKey::Character(character)) => character_name(character),
+            Self::Bound(ShortcutKey::Character(character)) => {
+                character_name(character).unwrap_or("?")
+            }
             Self::Bound(ShortcutKey::ArrowLeft) => "←",
             Self::Bound(ShortcutKey::ArrowRight) => "→",
             Self::Bound(ShortcutKey::ArrowUp) => "↑",
@@ -1517,14 +1519,33 @@ const FUNCTION_KEYS: [&str; 12] = [
     "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
 ];
 
-/// A printable ASCII key as its key cap prints it: letters in capitals.
-fn character_name(character: char) -> &'static str {
-    const PRINTABLE: &str =
-        "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`{|}~";
-    let character = character.to_ascii_uppercase();
-    PRINTABLE
-        .find(character)
-        .map_or("?", |index| &PRINTABLE[index..index + character.len_utf8()])
+// The printable characters used by the standard US and French AZERTY
+// layouts. Keep recording, matching and key-cap labels in the same grammar.
+const SHORTCUT_CHARACTERS: &str =
+    "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`{|}~ÀÇÈÉÙ§°£µ²";
+
+/// The canonical character stored in a binding, if it can be bound.
+pub fn normalize_shortcut_character(character: char) -> Option<char> {
+    if character.is_ascii_graphic() {
+        return Some(character.to_ascii_lowercase());
+    }
+    let cap = character_name(character)?;
+    cap.chars().next()?.to_lowercase().next()
+}
+
+/// A printable key as its key cap prints it: letters in capitals.
+fn character_name(character: char) -> Option<&'static str> {
+    // Some symbols (such as µ) have an uppercase letter in Unicode.
+    let index = SHORTCUT_CHARACTERS.find(character).or_else(|| {
+        let mut upper = character.to_uppercase();
+        let first = upper.next()?;
+        upper
+            .next()
+            .is_none()
+            .then(|| SHORTCUT_CHARACTERS.find(first))?
+    })?;
+    let tail = &SHORTCUT_CHARACTERS[index..];
+    tail.get(..tail.chars().next()?.len_utf8())
 }
 
 /// Canonical keys for searching bindings accepted with aliases, whitespace or
@@ -1541,7 +1562,9 @@ pub fn shortcut_search_keywords(value: &str) -> String {
             parts.push(match binding.key {
                 ShortcutKey::Character(',') => "Comma".into(),
                 ShortcutKey::Character('+') => "Plus".into(),
-                ShortcutKey::Character(character) => character.to_ascii_uppercase().to_string(),
+                ShortcutKey::Character(character) => {
+                    character_name(character).unwrap_or("?").into()
+                }
                 ShortcutKey::ArrowLeft => "Left".into(),
                 ShortcutKey::ArrowRight => "Right".into(),
                 ShortcutKey::ArrowUp => "Up".into(),
@@ -4536,6 +4559,26 @@ mod tests {
             theme.secondary(false),
         ]
         .into_iter()
+    }
+
+    #[test]
+    fn azerty_shortcut_symbols_round_trip_through_labels_and_search() {
+        for (input, canonical, cap) in [
+            ('Ù', 'ù', "Ù"),
+            ('é', 'é', "É"),
+            ('§', '§', "§"),
+            ('°', '°', "°"),
+            ('£', '£', "£"),
+            ('µ', 'µ', "µ"),
+        ] {
+            let input = format!("Ctrl+Shift+{input}");
+            let binding = parse_shortcut(&input).unwrap();
+            assert_eq!(binding.key, ShortcutKey::Character(canonical));
+            let label = ShownChord::from(binding).label(ShortcutPlatform::Linux);
+            assert_eq!(label, format!("Ctrl+Shift+{cap}"));
+            assert_eq!(parse_shortcut(&label), Ok(binding));
+            assert!(shortcut_search_keywords(&input).ends_with(cap));
+        }
     }
 
     /// Attention is yellow in the stock themes, amber on a light one, seen on

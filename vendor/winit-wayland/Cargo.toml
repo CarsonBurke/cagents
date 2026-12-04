@@ -37,3 +37,4 @@ wayland-backend = { version = "0.3.10", default-features = false, features = ["c
 wayland-client = "0.31.10"
 wayland-protocols = { version = "0.32.8", features = ["staging"] }
 wayland-protocols-plasma = { version = "0.3.8", features = ["client"] }
+xkbcommon-dl = "0.4.2"
