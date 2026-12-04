@@ -4824,10 +4824,6 @@ fn sparse_child_discovery_keeps_the_last_observation_until_codex_confirms_state(
     ] {
         let mut parent = adapter();
         let id = "older-child";
-        parent.listed_unloaded.insert(
-            id.into(),
-            UnloadedChild::listed(Some("thread-exact"), ToolStatus::Running),
-        );
         let mut listed = Step::default();
         parent
             .discover_child_as(
@@ -4940,10 +4936,6 @@ fn paging_a_recorded_collaboration_cannot_replace_a_newer_catalog_observation() 
     for recorded in ["running", "completed"] {
         let mut parent = adapter();
         let mut listed = Step::default();
-        parent.listed_unloaded.insert(
-            "older".into(),
-            UnloadedChild::listed(Some("thread-exact"), ToolStatus::Running),
-        );
         parent
             .discover_child_as(
                 "older",
