@@ -18,33 +18,43 @@ use cosmic::{
     widget::{self, markdown},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::ready,
-    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
+    mem::{size_of, size_of_val},
+    sync::{Arc, LazyLock, Mutex, Weak},
+    time::{Duration, Instant},
 };
 
-use iced::futures::{Stream, StreamExt};
+use iced::futures::{Stream, StreamExt, stream};
 
-use crate::{design, settings::EditorSyntaxTheme};
+use crate::{design, diff_view::SnippetHighlighter, settings::EditorSyntaxTheme};
+
+mod cache;
 
 /// The longest fence highlighted; a longer one is drawn plain.
 const HIGHLIGHT_LIMIT: usize = 64 * 1024;
+const INLINE_BYTES: usize = 4 * 1024;
+const INLINE_FENCES: usize = 8;
+const INLINE_LINE_BYTES: usize = 512;
+/// Check between lines because syntect parses each line as a unit.
+const INLINE_TIME: Duration = Duration::from_millis(4);
+/// Reserve one worker for compact previews and cold hovers.
+const INTERACTIVE_BYTES: usize = 24 * 1024;
+const INTERACTIVE_FENCES: usize = 32;
 
 /// Every highlighted fence of some Markdown, in both palettes of one syntax
 /// theme.
 #[derive(Debug, Default)]
 pub struct Fences {
     pending: Option<Arc<Job>>,
+    cache: Option<cache::Owner>,
     theme: Option<EditorSyntaxTheme>,
     /// The ground each palette needs instead of the sunken surface, if any.
     papers: [Option<Paper>; 2],
-    blocks: HashMap<BlockId, Highlight>,
-    by_content: HashMap<blake3::Hash, Highlight>,
+    blocks: HashMap<BlockId, blake3::Hash>,
     /// Pin the strings whose addresses key `blocks` for as long as it exists.
     documents: Vec<Arc<[markdown::Item]>>,
 }
-
-type Highlight = Arc<OnceLock<Fence>>;
 
 /// Identity within a published parse. Each eligible block has its own nonempty
 /// info string, including when it has an empty body or duplicates another block.
@@ -59,41 +69,103 @@ impl BlockId {
 
 #[derive(Debug)]
 struct Source {
+    key: blake3::Hash,
     language: Box<str>,
     code: Box<str>,
-    output: Highlight,
 }
 
 #[derive(Debug)]
 struct Job {
+    cache: cache::Id,
     theme: EditorSyntaxTheme,
     sources: Mutex<Vec<Source>>,
 }
 
 // A queued request retains no source or spans after its owner is dropped.
-type Jobs = (
-    async_channel::Sender<Weak<Job>>,
-    async_channel::Receiver<Weak<Job>>,
-);
-static JOBS: LazyLock<Jobs> = LazyLock::new(async_channel::unbounded);
+struct Queue {
+    send: async_channel::Sender<Weak<Job>>,
+    receive: async_channel::Receiver<Weak<Job>>,
+    slot: Arc<tokio::sync::Semaphore>,
+}
 
-/// Redraw when prepared highlights become available. The owner and its worker
-/// share slots belonging to one parse and syntax theme, so a redraw after an
-/// edit, theme change, or close cannot install any obsolete highlighting.
+impl Default for Queue {
+    fn default() -> Self {
+        let (send, receive) = async_channel::unbounded();
+        Self {
+            send,
+            receive,
+            slot: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+}
+
+impl Queue {
+    fn updates(
+        &self,
+        run: impl Fn(Weak<Job>) -> bool + Clone + Send + 'static,
+    ) -> impl Stream<Item = ()> + Send + 'static {
+        let slot = self.slot.clone();
+        self.receive
+            .clone()
+            .filter(|job| ready(job.strong_count() != 0))
+            .then(move |job| {
+                let slot = slot.clone();
+                let run = run.clone();
+                async move {
+                    let permit = slot.acquire_owned().await.expect("queue stays open");
+                    if job.strong_count() == 0 {
+                        return false;
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        run(job)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, "Markdown syntax worker failed");
+                        false
+                    })
+                }
+            })
+            .filter_map(|published| ready(published.then_some(())))
+    }
+}
+
+#[derive(Default)]
+struct Scheduler {
+    interactive: Queue,
+    bulk: Queue,
+}
+
+impl Scheduler {
+    fn submit(&self, job: &Arc<Job>, interactive: bool) {
+        let queue = if interactive {
+            &self.interactive
+        } else {
+            &self.bulk
+        };
+        queue
+            .send
+            .try_send(Arc::downgrade(job))
+            .expect("unbounded queue");
+    }
+
+    fn updates(
+        &self,
+        run: impl Fn(Weak<Job>) -> bool + Clone + Send + 'static,
+    ) -> impl Stream<Item = ()> + Send + 'static {
+        stream::select(
+            self.interactive.updates(run.clone()),
+            self.bulk.updates(run),
+        )
+    }
+}
+
+static JOBS: LazyLock<Scheduler> = LazyLock::new(Scheduler::default);
+
+/// Redraw after a live parse receives prepared highlights.
 pub fn updates() -> impl Stream<Item = ()> + Send + 'static {
-    JOBS.1
-        .clone()
-        .filter(|job| ready(job.strong_count() != 0))
-        .map(|job| async move {
-            tokio::task::spawn_blocking(move || Job::run(job))
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "Markdown syntax worker failed");
-                    false
-                })
-        })
-        .buffer_unordered(2)
-        .filter_map(|published| ready(published.then_some(())))
+    JOBS.updates(Job::run)
 }
 
 impl Job {
@@ -101,6 +173,7 @@ impl Job {
         let Some(job) = owner.upgrade() else {
             return false;
         };
+        let cache = job.cache;
         let theme = job.theme;
         let sources = std::mem::take(&mut *job.sources.lock().expect("no work under lock"));
         drop(job);
@@ -109,18 +182,26 @@ impl Job {
             return false;
         }
         let _syntax = crate::diff_view::syntax_lease();
+        let mut published = false;
         for Source {
+            key,
             language,
             code,
-            output,
         } in sources
         {
-            let Some(fence) = Fence::highlight(&language, &code, theme, current) else {
+            if !current() {
+                return false;
+            }
+            let syntax = SnippetHighlighter::new(&language, theme);
+            let Some(fence) = Fence::highlight(&code, syntax, current, Some(&language)) else {
                 return false;
             };
-            let _ = output.set(fence);
+            if !cache.insert(key, fence) {
+                break;
+            }
+            published = true;
         }
-        current()
+        published && current()
     }
 }
 
@@ -157,21 +238,30 @@ struct Fence([Box<[Span<'static>]>; 2]);
 impl Fences {
     /// Makes these the fences of `documents` in `theme`.
     ///
-    /// Reuses settled highlights in the same theme and queues the remaining
-    /// fences. Each view can find a block by its identity in this parse.
+    /// Reuses settled highlights in the same theme. A little warm syntax
+    /// work can finish inline, and the worker handles the rest.
     pub fn sync<'a>(
         &mut self,
         theme: EditorSyntaxTheme,
         documents: impl IntoIterator<Item = &'a Arc<[markdown::Item]>>,
     ) {
+        self.sync_with(theme, documents, &JOBS);
+    }
+
+    fn sync_with<'a>(
+        &mut self,
+        theme: EditorSyntaxTheme,
+        documents: impl IntoIterator<Item = &'a Arc<[markdown::Item]>>,
+        scheduler: &Scheduler,
+    ) {
         self.pending = None;
         self.blocks.clear();
         self.documents.clear();
-        let mut previous = std::mem::take(&mut self.by_content);
-        if self.theme.replace(theme) != Some(theme) {
-            previous.clear();
+        let same_theme = self.theme.replace(theme) == Some(theme);
+        if !same_theme {
             self.papers = [false, true].map(|dark| Paper::of(theme, dark));
         }
+        let mut seen = HashSet::new();
         let mut sources = Vec::new();
         for items in documents {
             let before = self.blocks.len();
@@ -185,38 +275,63 @@ impl Fences {
                     return;
                 };
                 let key = content_key(language, code);
-                let highlight = self.by_content.entry(key).or_insert_with(|| {
-                    if let Some(highlight) =
-                        previous.remove(&key).filter(|slot| slot.get().is_some())
-                    {
-                        return highlight;
-                    }
-                    let output = Highlight::default();
-                    sources.push(Source {
-                        language: language.into(),
-                        code: code.into(),
-                        output: output.clone(),
-                    });
-                    output
-                });
-                self.blocks.insert(BlockId::of(info), highlight.clone());
+                if seen.insert(key) {
+                    sources.push((key, language, code));
+                }
+                self.blocks.insert(BlockId::of(info), key);
             });
             if self.blocks.len() != before {
                 self.documents.push(items.clone());
             }
         }
-        if !sources.is_empty() {
-            let job = Arc::new(Job {
-                theme,
-                sources: Mutex::new(sources),
-            });
-            self.pending = Some(job.clone());
-            // The receiver lives for the duration of the application.
-            if !cfg!(test) {
-                JOBS.0
-                    .try_send(Arc::downgrade(&job))
-                    .expect("unbounded queue");
+        if sources.is_empty() {
+            self.cache = None;
+            return;
+        }
+
+        let cache =
+            cache::Owner::replace(self.cache.as_ref(), |key| same_theme && seen.contains(key));
+        sources.retain(|(key, ..)| cache.get(key).is_none());
+        let bytes = sources
+            .iter()
+            .map(|(_, language, code)| language.len() + code.len())
+            .sum::<usize>();
+        let inline = bytes <= INLINE_BYTES && sources.len() <= INLINE_FENCES;
+        let deadline = Instant::now() + INLINE_TIME;
+        let id = cache.id();
+        let mut queued = Vec::new();
+        let mut queued_bytes = 0;
+        for (key, language, code) in sources {
+            if inline
+                && Instant::now() < deadline
+                && code.lines().all(|line| line.len() <= INLINE_LINE_BYTES)
+                && let Some(syntax) = SnippetHighlighter::try_warm(language, theme)
+                && let Some(fence) =
+                    Fence::highlight(code, syntax, || Instant::now() < deadline, None)
+            {
+                if !id.insert(key, fence) {
+                    break;
+                }
+                continue;
             }
+            queued_bytes += language.len() + code.len();
+            queued.push(Source {
+                key,
+                language: language.into(),
+                code: code.into(),
+            });
+        }
+        self.cache = Some(cache);
+        if !queued.is_empty() {
+            let interactive =
+                queued_bytes <= INTERACTIVE_BYTES && queued.len() <= INTERACTIVE_FENCES;
+            let job = Arc::new(Job {
+                cache: id,
+                theme,
+                sources: Mutex::new(queued),
+            });
+            scheduler.submit(&job, interactive);
+            self.pending = Some(job);
         }
     }
 
@@ -231,6 +346,20 @@ impl Fences {
         self.blocks.len()
     }
 
+    /// How many indexed blocks can already draw their palettes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn highlighted_blocks(&self) -> usize {
+        self.blocks
+            .values()
+            .filter(|key| {
+                self.cache
+                    .as_ref()
+                    .and_then(|cache| cache.get(key))
+                    .is_some()
+            })
+            .count()
+    }
+
     #[cfg(test)]
     fn finish(&self) {
         if let Some(job) = &self.pending {
@@ -243,6 +372,10 @@ impl Fences {
         self.theme
     }
 
+    pub(crate) fn was_evicted(&self) -> bool {
+        self.cache.as_ref().is_some_and(cache::Owner::was_evicted)
+    }
+
     /// Draws a fence from the given parsed Markdown item. For a highlighting
     /// lookup, pass the original info string borrowed from the item.
     pub fn view<'a, Message: 'a>(
@@ -252,27 +385,61 @@ impl Fences {
         code: &'a str,
     ) -> Element<'a, Message> {
         let palette = usize::from(cosmic::theme::is_dark());
-        let spans = self.highlight(language).map(|fence| &fence.0[palette][..]);
+        let spans = self
+            .highlight(language)
+            .map(|fence| VisibleSpans { fence, palette });
         code_block(settings, spans, code, self.papers[palette])
     }
 
-    fn highlight(&self, info: Option<&str>) -> Option<&Fence> {
-        self.blocks.get(&BlockId::of(info?))?.get()
+    fn highlight(&self, info: Option<&str>) -> Option<Arc<Fence>> {
+        self.cache
+            .as_ref()?
+            .get(self.blocks.get(&BlockId::of(info?))?)
+    }
+}
+
+/// The widget holds its palette for this frame even if a worker evicts the
+/// cache entry. Iced accepts the shared spans without copying their text.
+struct VisibleSpans {
+    fence: Arc<Fence>,
+    palette: usize,
+}
+
+impl<'a> AsRef<[Span<'a>]> for VisibleSpans {
+    fn as_ref(&self) -> &[Span<'a>] {
+        &self.fence.0[self.palette]
     }
 }
 
 impl Fence {
-    /// `code` highlighted in both of `theme`'s palettes, unless superseded.
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .0
+                .iter()
+                .map(|spans| {
+                    size_of_val(spans.as_ref())
+                        + spans
+                            .iter()
+                            .map(|span| match &span.text {
+                                std::borrow::Cow::Owned(text) => text.capacity(),
+                                std::borrow::Cow::Borrowed(_) => 0,
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
+    /// Both palettes for `code`, while the caller's work is still current.
     fn highlight(
-        language: &str,
         code: &str,
-        theme: EditorSyntaxTheme,
+        mut highlighter: SnippetHighlighter,
         current: impl Fn() -> bool,
+        remember: Option<&str>,
     ) -> Option<Self> {
         if !current() {
             return None;
         }
-        let mut highlighter = crate::diff_view::SnippetHighlighter::new(language, theme);
         let mut palettes: [Vec<Span<'static>>; 2] = Default::default();
         for (index, line) in body(code).split_inclusive('\n').enumerate() {
             if !current() {
@@ -293,6 +460,12 @@ impl Fence {
                         .map(Span::to_static),
                 );
             }
+        }
+        if !current() {
+            return None;
+        }
+        if let Some(language) = remember {
+            highlighter.remember_syntax(language);
         }
         Some(Self(palettes.map(Vec::into_boxed_slice)))
     }
@@ -336,7 +509,7 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
 /// scrolling sideways rather than wrapping.
 fn code_block<'a, Message: 'a>(
     settings: markdown::Settings,
-    spans: Option<&'a [Span<'a>]>,
+    spans: Option<VisibleSpans>,
     code: &'a str,
     paper: Option<Paper>,
 ) -> Element<'a, Message> {
@@ -436,11 +609,7 @@ fn content_key(language: &str, code: &str) -> blake3::Hash {
 mod tests {
     use super::*;
 
-    fn fence_at<'a>(
-        fences: &'a Fences,
-        items: &[markdown::Item],
-        index: usize,
-    ) -> Option<&'a Fence> {
+    fn fence_at(fences: &Fences, items: &[markdown::Item], index: usize) -> Option<Arc<Fence>> {
         let mut result = None;
         let mut current = 0;
         code_blocks(items, &mut |info, _| {
@@ -476,8 +645,8 @@ mod tests {
                     || (design::sunken(&theme), theme.current_container().on.into()),
                     |paper| (paper.background, paper.ink),
                 );
-                for fence in fences.blocks.values() {
-                    let fence = fence.get().expect("worker finished this fence");
+                for key in fences.blocks.values() {
+                    let fence = fences.cache.as_ref().unwrap().get(key).unwrap();
                     for span in fence.0[usize::from(dark)].iter() {
                         if span.text.trim().is_empty() {
                             continue;
@@ -510,37 +679,34 @@ mod tests {
             "```rust\n{kept}```\n\n- item\n\n  ```sh\n  echo listed\n  ```\n\n> ```py\n> quoted = 1\n> ```\n\n```\nno language\n```\n"
         ));
         fences.sync(EditorSyntaxTheme::Auto, [&before]);
-        assert!(
-            fence_at(&fences, &before, 0).is_none(),
-            "initial view can draw plain code"
-        );
         fences.finish();
         assert_eq!(
             fences.blocks.len(),
             3,
             "a fence naming no language is drawn plain"
         );
-        let first = fence_at(&fences, &before, 0).unwrap().0[0].as_ptr();
+        let first = fence_at(&fences, &before, 0).unwrap();
         assert!(fence_at(&fences, &before, 1).is_some());
         assert!(fence_at(&fences, &before, 2).is_some());
         assert!(fence_at(&fences, &before, 3).is_none());
 
+        let new_code = "echo new\n".repeat(INLINE_BYTES / 8);
         let after = parse(&format!(
-            "# Edited\n\n```sh\necho new\n```\n\n```rust,ignore\n{kept}```\n\n```rust\n{kept}```\n"
+            "# Edited\n\n```sh\n{new_code}```\n\n```rust,ignore\n{kept}```\n\n```rust\n{kept}```\n"
         ));
         fences.sync(EditorSyntaxTheme::Auto, [&after]);
         assert_eq!(
-            fences.by_content.len(),
+            fences.blocks.values().collect::<HashSet<_>>().len(),
             2,
             "old fences are dropped and repeated code shares one highlight"
         );
         assert!(fence_at(&fences, &before, 0).is_none());
         assert!(fence_at(&fences, &after, 0).is_none());
         for index in [1, 2] {
-            assert_eq!(
-                fence_at(&fences, &after, index).unwrap().0[0].as_ptr(),
-                first
-            );
+            assert!(Arc::ptr_eq(
+                &fence_at(&fences, &after, index).unwrap(),
+                &first
+            ));
         }
         let superseded = Arc::downgrade(fences.pending.as_ref().unwrap());
 
@@ -594,7 +760,101 @@ mod tests {
         let mut fences = Fences::default();
         fences.sync(EditorSyntaxTheme::Auto, [&items]);
         assert!(fences.blocks.is_empty());
-        assert!(fences.by_content.is_empty());
+        assert!(fences.cache.is_none());
         assert!(fences.pending.is_none());
+    }
+
+    fn queued_document(scheduler: &Scheduler, lines: usize) -> Fences {
+        let items = parse(&format!(
+            "```rust\n{}```\n",
+            "let number = 42;\n".repeat(lines)
+        ));
+        let mut fences = Fences::default();
+        fences.sync_with(EditorSyntaxTheme::Auto, [&items], scheduler);
+        assert!(fences.pending.is_some());
+        assert_eq!(fences.highlighted_blocks(), 0);
+        fences
+    }
+
+    #[tokio::test]
+    async fn background_updates_skip_dropped_owners_and_reserve_a_slot_for_short_jobs() {
+        const WAIT: Duration = Duration::from_secs(10);
+        let scheduler = Scheduler::default();
+        let dropped = queued_document(&scheduler, 1_600);
+        let dropped_id = dropped.cache.as_ref().unwrap().id();
+        drop(dropped);
+        let first_bulk = queued_document(&scheduler, 1_600);
+        let first_id = first_bulk.cache.as_ref().unwrap().id();
+        let second_bulk = queued_document(&scheduler, 1_600);
+        let second_id = second_bulk.cache.as_ref().unwrap().id();
+        let (started, starts) = async_channel::unbounded();
+        let (release_bulk, bulk_released) = crossbeam_channel::bounded(1);
+        let (release_short, short_released) = crossbeam_channel::bounded(1);
+        let (published, publications) = async_channel::unbounded();
+        let updates = scheduler.updates(move |job| {
+            let id = job.upgrade().unwrap().cache;
+            started.try_send(id).unwrap();
+            if id == first_id {
+                bulk_released.recv_timeout(WAIT).unwrap();
+            } else if id != second_id && id != dropped_id {
+                short_released.recv_timeout(WAIT).unwrap();
+            }
+            Job::run(job)
+        });
+        let drive = tokio::spawn(async move {
+            let mut updates = std::pin::pin!(updates);
+            while updates.next().await.is_some() {
+                published.try_send(()).unwrap();
+            }
+        });
+
+        assert_eq!(
+            tokio::time::timeout(WAIT, starts.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            first_id
+        );
+        let short = queued_document(&scheduler, 320);
+        let short_id = short.cache.as_ref().unwrap().id();
+        assert_eq!(
+            tokio::time::timeout(WAIT, starts.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            short_id
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), starts.recv())
+                .await
+                .is_err()
+        );
+        release_short.send(()).unwrap();
+        tokio::time::timeout(WAIT, publications.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(short.highlighted_blocks(), 1);
+        assert_eq!(first_bulk.highlighted_blocks(), 0);
+        assert_eq!(second_bulk.highlighted_blocks(), 0);
+
+        release_bulk.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(WAIT, starts.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            second_id
+        );
+        for _ in 0..2 {
+            tokio::time::timeout(WAIT, publications.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(first_bulk.highlighted_blocks(), 1);
+        assert_eq!(second_bulk.highlighted_blocks(), 1);
+        assert!(publications.try_recv().is_err());
+        drive.abort();
     }
 }

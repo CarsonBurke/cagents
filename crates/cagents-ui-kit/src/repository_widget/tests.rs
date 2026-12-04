@@ -12702,3 +12702,34 @@ fn the_preview_highlights_its_fences_in_the_editor_syntax_theme() {
         Some(crate::settings::EditorSyntaxTheme::Mocha)
     );
 }
+
+#[test]
+fn rehover_reuses_one_compact_markdown_response_and_releases_a_larger_one() {
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(CardId::new(), "lib.rs");
+    const SIGNATURE: &str = "```rust\nfn hovered() -> usize\n```\n";
+    runtime.set_editor_hover(Some(SIGNATURE), None);
+    let compact = Arc::downgrade(&runtime.language.hover);
+    assert_eq!(runtime.language.hover_items().len(), 1);
+
+    runtime.dismiss_editor_results();
+    assert!(runtime.language.hover_items().is_empty());
+    assert_eq!(runtime.language.hover_fences.len(), 1);
+    runtime.set_editor_hover(Some(SIGNATURE), None);
+    assert!(Arc::ptr_eq(
+        &runtime.language.hover,
+        &compact.upgrade().unwrap()
+    ));
+
+    let notes = "Detailed signature notes. ";
+    let large = format!(
+        "{SIGNATURE}\n{}",
+        notes.repeat(HOVER_CACHE_BYTES.div_ceil(notes.len()))
+    );
+    runtime.set_editor_hover(Some(&large), None);
+    let large_items = Arc::downgrade(&runtime.language.hover);
+    runtime.dismiss_editor_results();
+    assert!(runtime.language.hover_items().is_empty());
+    assert!(large_items.upgrade().is_none());
+    assert!(compact.upgrade().is_none());
+    assert_eq!(runtime.language.hover_fences.len(), 0);
+}

@@ -185,12 +185,12 @@ impl DiscussionState {
     /// Highlights the fences of the comments and of the comment being
     /// written in `theme`, unless they already are.
     pub(super) fn restyle(&mut self, theme: crate::settings::EditorSyntaxTheme) {
-        if self.fences.theme() != Some(theme) {
+        if self.fences.theme() != Some(theme) || self.fences.was_evicted() {
             self.fences.sync(theme, self.markdown.values());
         }
         if let Some(composer) = &mut self.composer
             && composer.preview
-            && composer.fences.theme() != Some(theme)
+            && (composer.fences.theme() != Some(theme) || composer.fences.was_evicted())
         {
             composer.fences.sync(theme, [&composer.markdown]);
         }
