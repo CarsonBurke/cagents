@@ -5,6 +5,7 @@
 //! pull request only as precisely as the transcript does, and resolving a
 //! number or a branch to a pull request is the forge poller's job.
 
+use crate::chat::coordination::shell;
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 use serde::{Deserialize, Serialize};
 
@@ -129,12 +130,7 @@ fn key_reference(key: &PullRequestKey) -> Reference {
 /// `None` while it runs or when the provider does not say.
 pub fn command(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
     let mut signals = Vec::new();
-    script(command, output, succeeded, 0, &mut signals);
-    // Any pull request URL in the command itself, such as `curl` or
-    // `gh api` against one, at least names it.
-    for key in pull_request_urls(command) {
-        signals.push(signal(key_reference(&key), Relation::Mentioned));
-    }
+    script(command, output, succeeded, true, 0, &mut signals);
     dedupe(signals)
 }
 
@@ -142,28 +138,37 @@ fn script(
     command: &str,
     output: &str,
     succeeded: Option<bool>,
+    owns_result: bool,
     depth: u8,
     signals: &mut Vec<Signal>,
 ) {
-    let mut directory: Option<String> = None;
-    for words in simple_commands(command) {
-        let words = strip_assignments(&words);
+    let Some((commands, final_status)) = shell::commands_without_stdin(command) else {
+        return;
+    };
+    let mut directory = None;
+    let last = commands.len().saturating_sub(1);
+    for (index, simple) in commands.into_iter().enumerate() {
+        let words = strip_assignments(&simple.argv);
+        let owns_result = owns_result && final_status && index == last;
+        if let Some(inner) = shell::script(&words) {
+            if depth < 2 {
+                // A directory change inside the wrapper cannot change ours.
+                script(inner, output, succeeded, owns_result, depth + 1, signals);
+            }
+            continue;
+        }
+        for word in &simple.argv {
+            for key in pull_request_urls(word) {
+                signals.push(signal(key_reference(&key), Relation::Mentioned));
+            }
+        }
         let Some((program, rest)) = words.split_first() else {
             continue;
         };
         match program_name(program) {
             "cd" => directory = rest.first().cloned(),
             "git" => git(rest, output, succeeded, &directory, signals),
-            "gh" => gh(rest, output, succeeded, &directory, signals),
-            // Codex runs every command as `bash -lc '…'`.
-            "bash" | "sh" | "zsh" | "dash" if depth < 2 => {
-                if let Some(at) = rest.iter().position(|arg| {
-                    arg.starts_with('-') && !arg.starts_with("--") && arg.ends_with('c')
-                }) && let Some(inner) = rest.get(at + 1)
-                {
-                    script(inner, output, succeeded, depth + 1, signals);
-                }
-            }
+            "gh" => gh(rest, output, succeeded, owns_result, &directory, signals),
             _ => {}
         }
     }
@@ -337,101 +342,6 @@ fn strip_assignments(words: &[String]) -> Vec<String> {
         words = strip_assignments(&words);
     }
     words
-}
-
-/// Split shell text into simple commands of words. Quotes and backslashes
-/// are honoured; separators, pipes and redirections end a word. This reads
-/// what a command plainly says, not everything a shell could make of it.
-fn simple_commands(text: &str) -> Vec<Vec<String>> {
-    let mut commands = Vec::new();
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut chars = text.chars().peekable();
-    let finish_word = |word: &mut String, in_word: &mut bool, words: &mut Vec<String>| {
-        if *in_word {
-            words.push(std::mem::take(word));
-            *in_word = false;
-        }
-    };
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                in_word = true;
-                for c in chars.by_ref() {
-                    if c == '\'' {
-                        break;
-                    }
-                    word.push(c);
-                }
-            }
-            '"' => {
-                in_word = true;
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => break,
-                        '\\' => {
-                            if let Some(next) = chars.next() {
-                                word.push(next);
-                            }
-                        }
-                        c => word.push(c),
-                    }
-                }
-            }
-            '\\' => {
-                if let Some(next) = chars.next()
-                    && next != '\n'
-                {
-                    in_word = true;
-                    word.push(next);
-                }
-            }
-            ';' | '&' | '|' | '\n' | '(' | ')' => {
-                finish_word(&mut word, &mut in_word, &mut words);
-                if !words.is_empty() {
-                    commands.push(std::mem::take(&mut words));
-                }
-            }
-            '>' | '<' => {
-                // A redirection's target is not an argument, and neither is
-                // the descriptor number in front of it, as in `2>&1`.
-                if in_word && !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit()) {
-                    word.clear();
-                    in_word = false;
-                }
-                finish_word(&mut word, &mut in_word, &mut words);
-                while chars.peek().is_some_and(|c| matches!(c, '>' | '&' | '<')) {
-                    chars.next();
-                }
-                while chars.peek().is_some_and(|c| *c == ' ' || *c == '\t') {
-                    chars.next();
-                }
-                while chars
-                    .peek()
-                    .is_some_and(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|'))
-                {
-                    chars.next();
-                }
-            }
-            '#' if !in_word => {
-                // A comment runs to the end of the line.
-                while chars.peek().is_some_and(|c| *c != '\n') {
-                    chars.next();
-                }
-            }
-            c if c.is_whitespace() => finish_word(&mut word, &mut in_word, &mut words),
-            c => {
-                in_word = true;
-                word.push(c);
-            }
-        }
-    }
-    finish_word(&mut word, &mut in_word, &mut words);
-    if !words.is_empty() {
-        commands.push(words);
-    }
-    commands
 }
 
 fn git(
@@ -753,11 +663,13 @@ fn gh(
     args: &[String],
     output: &str,
     succeeded: Option<bool>,
+    owns_result: bool,
     directory: &Option<String>,
     signals: &mut Vec<Signal>,
 ) {
     let mut repository = None;
     let mut positionals = Vec::new();
+    let mut creates = true;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if let Some(value) = arg
@@ -768,6 +680,12 @@ fn gh(
         } else if arg == "-R" || arg == "--repo" {
             repository = iter.next().and_then(|value| repository_selector(value));
         } else if arg.starts_with('-') {
+            if matches!(
+                arg.as_str(),
+                "--dry-run" | "--dry-run=true" | "--web" | "--web=true" | "-w" | "--help" | "-h"
+            ) {
+                creates = false;
+            }
             // Flags whose value would otherwise read as the selector. The
             // subcommand precedes its flags.
             if !arg.contains('=') && takes_value(positionals.get(1).copied(), arg) {
@@ -786,19 +704,32 @@ fn gh(
     let selector = positionals.get(2).copied();
     let relation = match subcommand {
         "create" | "new" => {
-            if succeeded == Some(false) && !output.contains("already exists") {
+            if !owns_result || !creates {
                 return;
             }
-            let existing = output.contains("already exists");
-            // gh prints the pull request last; the rest of the output may be
-            // another command's, sharing this one's in a script.
-            if let Some(key) = pull_request_urls(output).pop() {
-                let relation = if existing {
-                    Relation::Pushed
-                } else {
-                    Relation::Created
-                };
-                signals.push(signal(key_reference(&key), relation));
+            // gh prints the URL on its own line, including when it reports
+            // that the branch already has a pull request.
+            let mut lines = output
+                .lines()
+                .rev()
+                .map(str::trim)
+                .filter(|line| !line.is_empty());
+            if let Some(key) = lines
+                .next()
+                .and_then(|line| PullRequestKey::from_url(line).ok())
+                && repository
+                    .as_ref()
+                    .is_none_or(|repo| repo.same_repository(&key.repository))
+            {
+                let existing = lines.next().is_some_and(|line| {
+                    line.starts_with("a pull request for branch ")
+                        && line.ends_with(" already exists:")
+                });
+                if existing {
+                    signals.push(signal(key_reference(&key), Relation::Pushed));
+                } else if succeeded != Some(false) {
+                    signals.push(signal(key_reference(&key), Relation::Created));
+                }
             }
             return;
         }

@@ -97,6 +97,88 @@ fn only_the_url_create_prints_last_is_created_and_a_failed_create_creates_nothin
 }
 
 #[test]
+fn heredoc_bodies_are_data_and_a_later_create_can_still_be_read() {
+    let script = "cat >pr.md <<'PR BODY' 3<<-END\n\
+        Don't parse this apostrophe or these lines:\n\
+        gh pr merge 7\n\
+        https://github.com/o/r/pull/8\n\
+        PR BODY\n\
+        \tgh pr create --fill\n\
+        \tEND\n\
+        gh pr create --body-file pr.md\n";
+    let output = "https://github.com/o/r/pull/42\n";
+    assert_eq!(
+        of(&command(script, output, Some(true))),
+        vec![(key("o", "r", 42), Relation::Created)]
+    );
+    assert!(command(script, output, Some(false)).is_empty());
+    let wrapped = format!("/bin/bash -lc {}", shell_quote(script));
+    assert_eq!(
+        command(&wrapped, output, Some(true)),
+        command(script, output, Some(true))
+    );
+}
+
+#[test]
+fn here_strings_and_heredocs_inside_substitutions_are_distinct() {
+    let script = "gh pr create --body \"$(cat <<'EOF'\n\
+        Don't parse ) gh pr merge 7\n\
+        https://github.com/o/r/pull/8\n\
+        EOF\n\
+        )\" <<< unused";
+    assert_eq!(
+        of(&command(
+            script,
+            "https://github.com/o/r/pull/42",
+            Some(true)
+        )),
+        vec![(key("o", "r", 42), Relation::Created)]
+    );
+}
+
+#[test]
+fn another_commands_success_and_output_do_not_credit_a_create() {
+    for script in [
+        "gh pr create --fill || gh pr view 7 --json url",
+        "gh pr create --fill; gh pr view 7 --json url",
+        "gh pr create --fill | tee result",
+        "gh pr create --fill &",
+        "true ||\n gh pr create --fill",
+        "gh pr view 7 && gh pr create --fill > result",
+        "gh pr view 7 && gh pr create --fill 1>&-",
+        "gh pr view 7; gh pr create --fill 2>&-; result=$?",
+        "gh pr view 7; gh pr create --fill 2>&-; < result",
+    ] {
+        let signals = command(script, "https://github.com/o/r/pull/7", Some(true));
+        assert!(
+            signals
+                .iter()
+                .all(|signal| signal.relation != Relation::Created),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn a_dry_run_does_not_create_the_pull_request_its_body_names() {
+    let signals = command(
+        "gh pr create --dry-run --body 'See this pull request'",
+        "Would create pull request\nhttps://github.com/o/r/pull/9\n",
+        Some(true),
+    );
+    assert!(signals.is_empty());
+}
+
+#[test]
+fn escaped_newlines_in_unquoted_heredocs_join_before_delimiter_matching() {
+    let script = "cat <<EOF\nprefix\\\nEOF\ngh pr merge 7\nEOF\ngh pr view 8";
+    assert_eq!(
+        of(&command(script, "", Some(true))),
+        vec![(Reference::Number(8), Relation::Mentioned)]
+    );
+}
+
+#[test]
 fn gh_flags_with_and_without_values_keep_the_selector() {
     assert_eq!(
         of(&command("gh pr checks --fail-fast 12", "", Some(true))),

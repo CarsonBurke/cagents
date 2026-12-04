@@ -59,7 +59,11 @@ fn a_claude_command_is_read_with_its_result() {
         Format::Claude,
         false,
         &[
-            claude_call("t1", "Bash", json!({"command": "gh pr create --fill"})),
+            claude_call(
+                "t1",
+                "Bash",
+                json!({"command": "cat > pr.md <<'BODY'\nDon't run the example below.\ngh pr view 8\nhttps://github.com/o/r/pull/9\nBODY\ngh pr create --body-file pr.md"}),
+            ),
             json!({"type": "user", "message": {"content": "Please open #7 too"}}),
             claude_result(
                 "t1",
