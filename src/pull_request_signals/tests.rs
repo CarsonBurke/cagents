@@ -97,6 +97,68 @@ fn only_the_url_create_prints_last_is_created_and_a_failed_create_creates_nothin
 }
 
 #[test]
+fn creation_can_be_read_through_cat_a_browser_open_or_a_subshell() {
+    for script in [
+        "gh pr create --fill | cat",
+        "cd /work/app && gh pr create --fill |\n /bin/cat",
+        "gh pr create --fill && gh pr view --web",
+        "(cd /work/app && gh pr create --fill)",
+    ] {
+        let url = "https://github.com/o/r/pull/42";
+        assert!(
+            of(&command(script, url, Some(true))).contains(&(key("o", "r", 42), Relation::Created)),
+            "{script}"
+        );
+        assert!(
+            !of(&command(script, url, Some(false)))
+                .contains(&(key("o", "r", 42), Relation::Created)),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn provider_trailers_do_not_hide_a_created_pull_request_or_mask_a_failure() {
+    let script = "gh pr create --fill";
+    let output = "https://github.com/o/r/pull/42\n\
+                  Process exited with code 0\n\
+                  Wall time: 0.2 seconds\n\
+                  Original token count: 12\n\
+                  <system-reminder>Example: https://github.com/o/r/pull/50\n\
+                  </system-reminder>\n";
+    assert_eq!(
+        of(&command(script, output, None)),
+        vec![(key("o", "r", 42), Relation::Created)]
+    );
+    let failed = output.replace("code 0", "code 1");
+    assert!(command(script, &failed, None).is_empty());
+    assert!(
+        command(
+            script,
+            "https://github.com/o/r/pull/42\nfailed to create pull request",
+            Some(true),
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_command_that_cannot_be_lexed_preserves_explicit_mentions() {
+    let signals = command(
+        "gh pr create --body 'Broken quote for https://github.com/o/r/pull/41",
+        "https://github.com/o/r/pull/42\nExit code: 1",
+        Some(false),
+    );
+    assert_eq!(
+        of(&signals),
+        vec![
+            (key("o", "r", 41), Relation::Mentioned),
+            (key("o", "r", 42), Relation::Mentioned),
+        ]
+    );
+}
+
+#[test]
 fn heredoc_bodies_are_data_and_a_later_create_can_still_be_read() {
     let script = "cat >pr.md <<'PR BODY' 3<<-END\n\
         Don't parse this apostrophe or these lines:\n\
@@ -142,8 +204,13 @@ fn another_commands_success_and_output_do_not_credit_a_create() {
         "gh pr create --fill || gh pr view 7 --json url",
         "gh pr create --fill; gh pr view 7 --json url",
         "gh pr create --fill | tee result",
+        "gh pr view 7 --jq .url && gh pr create --fill | cat",
+        "gh pr create --fill | cat <result",
         "gh pr create --fill &",
         "true ||\n gh pr create --fill",
+        "true || (cd /work/app && gh pr create --fill)",
+        "(gh pr create --fill) &",
+        "gh pr view 7 --jq .url && ! (gh pr create --fill)",
         "gh pr view 7 && gh pr create --fill > result",
         "gh pr view 7 && gh pr create --fill 1>&-",
         "gh pr view 7; gh pr create --fill 2>&-; result=$?",

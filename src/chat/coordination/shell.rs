@@ -23,6 +23,16 @@ pub(crate) struct Simple {
     /// Whether it runs only if the command before it failed, as after `||`,
     /// so the line does not say that it ran.
     pub(crate) guarded: bool,
+    /// How this command can pass its result to the next one.
+    pub(crate) next_result: NextResult,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum NextResult {
+    #[default]
+    None,
+    Pipe,
+    OnSuccess,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -109,6 +119,9 @@ fn simple_commands(line: &str, depth: usize, capture_stdin: bool) -> Option<(Vec
     let mut final_status = false;
     let mut tokens = tokens.into_iter();
     let mut redirected_output = false;
+    // The result of a command inside an optional subshell does not establish
+    // that the subshell ran, even when an inner command followed `&&`.
+    let mut groups = Vec::new();
     let finish = |current: &mut Simple, simples: &mut Vec<Simple>| {
         let simple = std::mem::take(current);
         if !simple.argv.is_empty() {
@@ -133,6 +146,9 @@ fn simple_commands(line: &str, depth: usize, capture_stdin: bool) -> Option<(Vec
                 };
                 redirected_output |= stdout;
                 match operator {
+                    _ if !capture_stdin && operator.starts_with('<') => {
+                        current.stdin = Stdin::Unknown;
+                    }
                     _ if !capture_stdin => {}
                     "<<" | "<<-" => {
                         // `lex` gives every heredoc operator a body.
@@ -147,11 +163,20 @@ fn simple_commands(line: &str, depth: usize, capture_stdin: bool) -> Option<(Vec
             Token::Separator("\n")
                 if !has_command && (current.stdin == Stdin::Pipe || current.guarded) => {}
             Token::Separator(separator) => {
+                let guarded = current.guarded || groups.last().copied().unwrap_or(false);
                 if has_command {
-                    final_status = !current.argv.is_empty()
-                        && !current.guarded
-                        && !redirected_output
-                        && matches!(separator, ";" | "\n");
+                    let reports = !current.argv.is_empty() && !guarded && !redirected_output;
+                    final_status = reports && matches!(separator, ";" | "\n" | ")");
+                    if reports {
+                        current.next_result = match separator {
+                            "|" => NextResult::Pipe,
+                            "&&" => NextResult::OnSuccess,
+                            _ => NextResult::None,
+                        };
+                    }
+                } else if matches!(separator, "&" | "|" | "||" | "&&") {
+                    // An operator after `)` can still hide the group's result.
+                    final_status = false;
                 }
                 finish(&mut current, &mut simples);
                 assignments = true;
@@ -160,6 +185,11 @@ fn simple_commands(line: &str, depth: usize, capture_stdin: bool) -> Option<(Vec
                 match separator {
                     "|" => current.stdin = Stdin::Pipe,
                     "||" => current.guarded = true,
+                    "(" => {
+                        groups.push(guarded);
+                        final_status = false;
+                    }
+                    ")" if groups.pop().is_none() => final_status = false,
                     _ => {}
                 }
             }
@@ -169,9 +199,10 @@ fn simple_commands(line: &str, depth: usize, capture_stdin: bool) -> Option<(Vec
         final_status = !current.argv.is_empty() && !current.guarded && !redirected_output;
     }
     finish(&mut current, &mut simples);
-    if simples
-        .iter()
-        .any(|simple| RESERVED.contains(&simple.argv[0].as_str()))
+    if !groups.is_empty()
+        || simples
+            .iter()
+            .any(|simple| simple.argv[0] == "!" || RESERVED.contains(&simple.argv[0].as_str()))
     {
         final_status = false;
     }

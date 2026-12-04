@@ -143,13 +143,25 @@ fn script(
     signals: &mut Vec<Signal>,
 ) {
     let Some((commands, final_status)) = shell::commands_without_stdin(command) else {
+        // There is no reliable command boundary. Explicit addresses still
+        // name work, but do not establish which operation ran.
+        for key in pull_request_urls(command)
+            .into_iter()
+            .chain(pull_request_urls(before_provider_trailer(output).0))
+        {
+            signals.push(signal(key_reference(&key), Relation::Mentioned));
+        }
         return;
     };
     let mut directory = None;
-    let last = commands.len().saturating_sub(1);
+    let result_source = if owns_result && final_status {
+        result_source(&commands)
+    } else {
+        None
+    };
     for (index, simple) in commands.into_iter().enumerate() {
         let words = strip_assignments(&simple.argv);
-        let owns_result = owns_result && final_status && index == last;
+        let owns_result = result_source == Some(index);
         if let Some(inner) = shell::script(&words) {
             if depth < 2 {
                 // A directory change inside the wrapper cannot change ours.
@@ -172,6 +184,40 @@ fn script(
             _ => {}
         }
     }
+}
+
+/// The final command normally supplies the result. A plain `cat` can expose
+/// its input unchanged, and `gh pr view --web` opens a browser without
+/// printing a competing PR URL.
+fn result_source(commands: &[shell::Simple]) -> Option<usize> {
+    use shell::{NextResult, Stdin};
+
+    let (last, earlier) = commands.split_last()?;
+    if let Some((previous, prefix)) = earlier.split_last() {
+        let passed_through = match (previous.next_result, last.argv.as_slice()) {
+            (NextResult::Pipe, [cat]) => {
+                program_name(cat) == "cat"
+                    && last.stdin == Stdin::Pipe
+                    // `cat` can succeed after a failed create. A preceding
+                    // command could supply the only URL in the combined log.
+                    && prefix.iter().all(|command| {
+                        command.argv.first().is_some_and(|word| word == "cd")
+                            && command.next_result == NextResult::OnSuccess
+                    })
+            }
+            (NextResult::OnSuccess, [gh, pr, view, web]) => {
+                program_name(gh) == "gh"
+                    && pr == "pr"
+                    && view == "view"
+                    && matches!(web.as_str(), "--web" | "--web=true" | "-w")
+            }
+            _ => false,
+        };
+        if passed_through {
+            return Some(prefix.len());
+        }
+    }
+    Some(earlier.len())
 }
 
 /// What a shell command or tool call among a conversation's items points
@@ -709,6 +755,7 @@ fn gh(
             }
             // gh prints the URL on its own line, including when it reports
             // that the branch already has a pull request.
+            let (output, reported_failure) = before_provider_trailer(output);
             let mut lines = output
                 .lines()
                 .rev()
@@ -727,7 +774,7 @@ fn gh(
                 });
                 if existing {
                     signals.push(signal(key_reference(&key), Relation::Pushed));
-                } else if succeeded != Some(false) {
+                } else if succeeded != Some(false) && !reported_failure {
                     signals.push(signal(key_reference(&key), Relation::Created));
                 }
             }
@@ -757,6 +804,59 @@ fn gh(
         },
     };
     signals.push(signal(reference, relation));
+}
+
+/// Transcript providers can append execution metadata after stdout. Only
+/// recognized framing may follow the standalone URL printed by `gh`.
+fn before_provider_trailer(mut output: &str) -> (&str, bool) {
+    let mut failed = false;
+    loop {
+        output = output.trim_end();
+        if let Some(body) = [
+            ("\n<usage>", "</usage>"),
+            ("\n<system-reminder>", "</system-reminder>"),
+        ]
+        .into_iter()
+        .find_map(|(open, close)| {
+            output
+                .strip_suffix(close)?
+                .rsplit_once(open)
+                .map(|(body, _)| body)
+        }) {
+            output = body;
+            continue;
+        }
+        let Some((body, line)) = output.rsplit_once('\n') else {
+            break;
+        };
+        let line = line.trim();
+        if let Some(code) = line
+            .strip_prefix("Process exited with code ")
+            .or_else(|| line.strip_prefix("Exit code: "))
+            .and_then(|code| code.trim().parse::<i32>().ok())
+        {
+            failed |= code != 0;
+        } else if !provider_output_counter(line) {
+            break;
+        }
+        output = body;
+    }
+    (output, failed)
+}
+
+fn provider_output_counter(line: &str) -> bool {
+    if let Some(time) = line.strip_prefix("Wall time: ") {
+        return time
+            .strip_suffix(" seconds")
+            .or_else(|| time.strip_suffix("s"))
+            .is_some_and(|time| {
+                time.parse::<f64>()
+                    .is_ok_and(|time| time.is_finite() && time >= 0.0)
+            });
+    }
+    line.strip_prefix("Original token count: ")
+        .or_else(|| line.strip_prefix("Total output lines: "))
+        .is_some_and(|count| count.parse::<u64>().is_ok())
 }
 
 /// `gh -R` accepts `OWNER/REPO` or `HOST/OWNER/REPO`.
