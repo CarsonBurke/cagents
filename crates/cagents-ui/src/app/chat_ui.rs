@@ -14298,9 +14298,9 @@ impl Cagents {
         upgrade_admission: Option<chat::Session>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
     ) -> Task<Message> {
-        if self.shared_views.reopening.is_some() {
+        let Some(admission) = self.workspace_write_admission() else {
             return Task::none();
-        }
+        };
         // A fenced pane's saved session is unconfirmed: reconnecting or
         // resuming it could act for an agent that is no longer this pane's.
         if self.shared_views.quarantined.contains(&card) {
@@ -14337,7 +14337,6 @@ impl Cagents {
                 runtime.freeze_resume_source();
             }
         }
-        let selection = None;
         let initially_visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
         self.chat_ui.completed_queues.remove(&card);
         let target = self.chat_ui.next_target(card);
@@ -14374,22 +14373,16 @@ impl Cagents {
                                 let _ = sender.try_send((target, wake));
                             }
                         };
-                        match upgrade_admission {
-                            Some(canonical) => ClientHandle::connect_upgrade_with_intent(
-                                session, canonical, intent, wake,
-                            ),
-                            None => match pane_start {
-                                Some(pane) => ClientHandle::connect_in_pane(pane, session, wake),
-                                None => ClientHandle::connect(
-                                    session,
-                                    intent,
-                                    source,
-                                    terminate_source,
-                                    selection,
-                                    wake,
-                                ),
-                            },
-                        }
+                        Self::connect_chat_actor(
+                            admission,
+                            session,
+                            intent,
+                            source,
+                            terminate_source,
+                            upgrade_admission,
+                            pane_start,
+                            wake,
+                        )
                         .map(|handle| {
                             // Background restorations must not queue full bodies
                             // in Ready messages while the UI processes other panes.
@@ -14415,6 +14408,26 @@ impl Cagents {
             })
         })
     }
+
+    fn connect_chat_actor(
+        _admission: super::workspace_model_sync::WorkspaceWriteAdmission,
+        session: chat::Session,
+        intent: chat::Intent,
+        source: Option<HostSessionProof>,
+        terminate_source: bool,
+        upgrade_admission: Option<chat::Session>,
+        pane_start: Option<crate::terminal_ipc::PaneChatStart>,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<ClientHandle, chat::StartFailure> {
+        if let Some(canonical) = upgrade_admission {
+            ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
+        } else if let Some(pane) = pane_start {
+            ClientHandle::connect_in_pane(pane, session, wake)
+        } else {
+            ClientHandle::connect(session, intent, source, terminate_source, None, wake)
+        }
+    }
+
     pub(super) fn acknowledge_chat_updates(&mut self, card: CardId) -> Task<Message> {
         self.acknowledge_chat_updates_inner(card, true)
     }

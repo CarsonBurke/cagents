@@ -128,8 +128,8 @@ impl From<ModelEdit> for ModelRequest {
     }
 }
 
-/// Issued for one synchronous update after checking the workspace hold.
-/// Receipts and tasks acquire their own admission when they return.
+/// Issued after checking the workspace hold for an edit or actor dispatch.
+/// A receipt acquires fresh admission before it schedules additional work.
 pub(super) struct WorkspaceWriteAdmission(());
 
 pub(super) struct ModelPublisher(async_channel::Sender<ModelRequest>);
