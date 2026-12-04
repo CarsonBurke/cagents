@@ -11836,6 +11836,83 @@ cargo clean
 ```
 ";
 
+async fn context_menu_paste_reply(
+    runtime: &mut RepositoryRuntime,
+    card: CardId,
+    before_reply: impl FnOnce(&mut RepositoryRuntime),
+) -> RepositoryAction {
+    use iced::futures::StreamExt;
+    use iced::runtime::{Action, clipboard, task};
+
+    let task = runtime.update(RepositoryAction::Clipboard {
+        card,
+        op: ClipboardOp::Paste,
+    });
+    let mut stream = task::into_stream(task).expect("paste starts a clipboard task");
+    let Some(Action::Clipboard(clipboard::Action::Read { channel, .. })) = stream.next().await
+    else {
+        panic!("paste requests clipboard text");
+    };
+    before_reply(runtime);
+    channel.send(Some("pasted ".into())).unwrap();
+    let Some(Action::Output(reply)) = stream.next().await else {
+        panic!("the clipboard read produces a paste reply");
+    };
+    reply
+}
+
+#[tokio::test]
+async fn context_menu_paste_updates_the_current_buffer() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "first\n");
+    drop(runtime.take_lsp_intents());
+    move_to_start(&mut runtime, card);
+
+    let reply = context_menu_paste_reply(&mut runtime, card, |_| {}).await;
+    drop(runtime.update(reply));
+    assert_eq!(runtime.editor_text().as_deref(), Some("pasted first\n"));
+
+    drop(runtime.update(RepositoryAction::Undo { card }));
+    assert_eq!(runtime.editor_text().as_deref(), Some("first\n"));
+}
+
+#[tokio::test]
+async fn context_menu_paste_drops_a_reply_after_the_buffer_is_replaced() {
+    fn open(runtime: &mut RepositoryRuntime, card: CardId, path: &str, text: &str) {
+        drop(runtime.update(RepositoryAction::OpenFile {
+            card,
+            path: path.into(),
+        }));
+        drop(runtime.update(RepositoryAction::FileLoaded {
+            identity: runtime.current_identity(card, path.into()),
+            result: Ok(LoadedFile {
+                source: path.into(),
+                content: FileContent::Editable {
+                    text: text.into(),
+                    content_hash: blake3::hash(text.as_bytes()),
+                    markdown: false,
+                },
+            }),
+        }));
+        assert_eq!(runtime.editor_text().as_deref(), Some(text));
+    }
+
+    // The path check alone would let a late reply edit the re-opened source.
+    for (path, text) in [("other.txt", "second\n"), ("notes.txt", "first\n")] {
+        let card = CardId::new();
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "first\n");
+        let reply = context_menu_paste_reply(&mut runtime, card, |runtime| {
+            open(runtime, card, "other.txt", "second\n");
+            if path == "notes.txt" {
+                open(runtime, card, path, text);
+            }
+        })
+        .await;
+        drop(runtime.update(reply));
+        assert_eq!(runtime.editor_text().as_deref(), Some(text), "{path}");
+    }
+}
+
 fn paste(runtime: &mut RepositoryRuntime, card: CardId, text: &str) {
     drop(runtime.update(RepositoryAction::EditorAction {
         card,
