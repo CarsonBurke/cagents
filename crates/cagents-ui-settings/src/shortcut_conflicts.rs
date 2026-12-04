@@ -97,6 +97,9 @@ pub(crate) fn warnings(
             &preview_keys
         }
     };
+    if keys.is_empty() {
+        return warnings;
+    }
     let mut by_modifiers: [Vec<&DraftShortcut>; 16] = std::array::from_fn(|_| Vec::new());
     for shortcut in shortcuts {
         let binding = shortcut.binding;
@@ -134,7 +137,9 @@ pub(crate) fn warnings(
             }
             let key = |character: Option<char>| {
                 character.map_or(keyboard::Key::Unidentified, |character| {
-                    keyboard::Key::Character((&*character.encode_utf8(&mut [0; 4])).into())
+                    let mut buffer = [0; 4];
+                    let encoded: &str = character.encode_utf8(&mut buffer);
+                    keyboard::Key::Character(encoded.into())
                 })
             };
             let event = keyboard::Event::KeyPressed {

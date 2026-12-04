@@ -19531,10 +19531,8 @@ impl Cagents {
             } => self.browser_factory_probed(generation, operation, result),
             Message::KeyboardLayoutChanged(window, layout) => {
                 if self.core.main_window_id() == Some(window) && self.keyboard_layout != layout {
+                    // Settings can remain visible while another pane has focus.
                     self.keyboard_layout = layout;
-                    if !self.settings_pane_focused {
-                        projection = Projection::Unchanged;
-                    }
                 } else {
                     projection = Projection::Unchanged;
                 }
