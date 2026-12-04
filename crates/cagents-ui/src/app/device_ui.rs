@@ -434,6 +434,9 @@ pub(super) struct State {
     choosing: bool,
     /// A chosen project's key and folder, entered once its checkouts load.
     entering: Option<ProjectEntry>,
+    /// The selected folder can identify the main checkout of a separate Git
+    /// directory even when the window has since gone somewhere else.
+    checkout_hints: HashMap<PathBuf, PathBuf>,
     held_project_discovery: Option<HeldProjectDiscovery>,
     /// Repositories whose initial device read has been scheduled.
     pub(super) repositories_read: HashSet<PathBuf>,
@@ -583,7 +586,6 @@ impl LostProbe {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectEntryKind {
     Choose,
-    Browse,
     CreatedWorktree,
 }
 
@@ -591,7 +593,9 @@ struct ProjectEntry {
     repository: PathBuf,
     path: PathBuf,
     kind: ProjectEntryKind,
-    held_registry: Option<uuid::Uuid>,
+    generation: u64,
+    deferred: bool,
+    registry: uuid::Uuid,
 }
 
 struct HeldProjectDiscovery {
@@ -680,6 +684,7 @@ impl Default for State {
                 .collect(),
             choosing: false,
             entering: None,
+            checkout_hints: HashMap::new(),
             held_project_discovery: None,
             repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
@@ -917,12 +922,8 @@ impl Cagents {
             .unwrap_or_default();
         let checkout_hint = self
             .device_ui
-            .entering
-            .as_ref()
-            .filter(|entry| {
-                entry.repository == repository && entry.kind != ProjectEntryKind::CreatedWorktree
-            })
-            .map(|entry| &entry.path)
+            .checkout_hints
+            .get(&repository)
             .or_else(|| project.and_then(|project| project.device_primary.as_ref()))
             .filter(|path| kind == ProjectKind::Git && **path != repository)
             .cloned();
@@ -977,6 +978,7 @@ impl Cagents {
             self.device_ui.probe.forget(project_id);
             return Task::none();
         };
+        self.device_ui.checkout_hints.remove(&project.repository);
         if self.project_ui.closed.contains(&project.repository) {
             self.device_ui.probe.forget(project_id);
             if self
@@ -1115,20 +1117,15 @@ impl Cagents {
     /// folder opens in its channel, with a pane when the channel is new.
     fn enter_chosen_device_project(&mut self) -> Task<Message> {
         if self.workspace_write_held() {
-            if let Some(entry) = self.device_ui.entering.as_mut() {
-                entry
-                    .held_registry
-                    .get_or_insert(self.workspace_model.identity);
-            }
             return Task::none();
         }
         let Some(entry) = &self.device_ui.entering else {
             return Task::none();
         };
-        if entry
-            .held_registry
-            .is_some_and(|registry| registry != self.workspace_model.identity)
-        {
+        if entry.deferred {
+            return Task::none();
+        }
+        if entry.registry != self.workspace_model.identity {
             self.device_ui.entering = None;
             self.status = Some(TransientNotice::warning(
                 "The workspace changed. Open the project again.",
@@ -1150,12 +1147,16 @@ impl Cagents {
                 entry.path.starts_with(&worktree.path)
             }
         });
-        let Some(entry) = self.device_ui.entering.take() else {
-            return Task::none();
-        };
-        if entry.kind == ProjectEntryKind::Browse {
+        if self.navigation_completion_blocked() || self.device_project_entry_held() {
+            // Inventory is already installed. Replay only the entry, which
+            // must still belong to this choice and use the current rows.
+            let entry = self.device_ui.entering.as_mut().unwrap();
+            entry.deferred = true;
+            self.deferred_navigation
+                .push_back(Message::EnterDeviceProject(entry.generation));
             return Task::none();
         }
+        let entry = self.device_ui.entering.take().unwrap();
         if !checkout_available {
             self.status = Some(TransientNotice::warning(
                 if entry.kind == ProjectEntryKind::CreatedWorktree {
@@ -1171,6 +1172,48 @@ impl Cagents {
         }
         self.open_checkout(entry.path, true, DurableChange::Content)
             .1
+    }
+
+    pub(super) fn device_project_entry_held(&self) -> bool {
+        self.workspace_write_held()
+            || self.update_prepared
+            || self.chrome_ui.is_open()
+            || self.palette.is_open()
+    }
+
+    pub(super) fn resume_device_project_entry(&mut self, generation: u64) -> Task<Message> {
+        let Some(entry) = self
+            .device_ui
+            .entering
+            .as_mut()
+            .filter(|entry| entry.deferred && entry.generation == generation)
+        else {
+            return Task::none();
+        };
+        entry.deferred = false;
+        self.enter_chosen_device_project()
+    }
+
+    pub(super) fn cancel_device_project_entry(&mut self) {
+        if let Some(entry) = self.device_ui.entering.take()
+            && entry.deferred
+        {
+            self.deferred_navigation.retain(|message| {
+                !matches!(message, Message::EnterDeviceProject(generation) if *generation == entry.generation)
+            });
+        }
+    }
+
+    pub(super) fn cancel_device_project_entry_for(&mut self, repository: &Path) {
+        self.device_ui.checkout_hints.remove(repository);
+        if self
+            .device_ui
+            .entering
+            .as_ref()
+            .is_some_and(|entry| entry.repository == repository)
+        {
+            self.cancel_device_project_entry();
+        }
     }
 
     pub(super) fn resume_device_workspace_open(&mut self) -> Task<Message> {
@@ -1761,7 +1804,7 @@ impl Cagents {
                 self.device_ui.entries.clear();
                 // Start at home, not inside whatever was browsed or opened last.
                 self.device_ui.path.clear();
-                self.device_ui.entering = None;
+                self.cancel_device_project_entry();
                 let task = self.update_device(Action::Open);
                 // Set after Open, which starts every other use as browsing.
                 self.device_ui.choosing = self.device_ui.open;
@@ -2103,13 +2146,14 @@ impl Cagents {
                         self.status =
                             Some(TransientNotice::success("Worktree created on the device."));
                         if self.sidebar_model.project(source.project_id).is_some() {
+                            self.cancel_device_project_entry();
                             self.device_ui.entering = Some(ProjectEntry {
                                 repository: source.repository.clone(),
                                 path,
                                 kind: ProjectEntryKind::CreatedWorktree,
-                                held_registry: self
-                                    .workspace_write_held()
-                                    .then_some(self.workspace_model.identity),
+                                generation,
+                                deferred: false,
+                                registry: self.workspace_model.identity,
                             });
                             return self.repository_load_task(
                                 source.repository,
@@ -2178,13 +2222,15 @@ impl Cagents {
                             kind,
                         };
                         self.publish_model_edit(edit);
-                        let reload = self
+                        let project = self
                             .sidebar_model
                             .projects
                             .iter_mut()
-                            .find(|project| {
-                                project.repository == key
-                                    && kind == ProjectKind::Git
+                            .find(|project| project.repository == key);
+                        let awaiting_project = project.is_none();
+                        let reload = project
+                            .filter(|project| {
+                                kind == ProjectKind::Git
                                     && (project.device_primary.is_none()
                                         || !project.worktrees.iter().any(|row| row.path == path))
                             })
@@ -2192,24 +2238,30 @@ impl Cagents {
                                 project.reloading = true;
                                 project.id
                             });
-                        self.device_ui.entering = Some(ProjectEntry {
+                        if kind == ProjectKind::Git && (awaiting_project || reload.is_some()) {
+                            self.device_ui
+                                .checkout_hints
+                                .insert(key.clone(), path.clone());
+                        }
+                        self.cancel_device_project_entry();
+                        self.device_ui.entering = chose.then_some(ProjectEntry {
                             repository: key.clone(),
                             path,
-                            kind: if chose {
-                                ProjectEntryKind::Choose
-                            } else {
-                                ProjectEntryKind::Browse
-                            },
-                            held_registry: None,
+                            kind: ProjectEntryKind::Choose,
+                            generation,
+                            deferred: false,
+                            registry: self.workspace_model.identity,
                         });
+                        if chose {
+                            self.device_ui.open = false;
+                            self.device_ui.notice = None;
+                        }
                         let loaded = if let Some(project) = reload {
                             self.repository_load_task(key, Some(project), false)
                         } else {
                             self.enter_chosen_device_project()
                         };
                         if chose {
-                            self.device_ui.open = false;
-                            self.device_ui.notice = None;
                             return loaded;
                         }
                         let browse_path = queued_browse
@@ -3461,6 +3513,26 @@ fn sentence(reason: &str) -> String {
 mod tests {
     use super::*;
     use crate::agent::Provider;
+
+    fn dismiss_modal_releasing_device_entry(app: &mut Cagents) -> Message {
+        use iced::futures::{FutureExt, StreamExt};
+
+        let mut stream = iced::runtime::task::into_stream(app.update(Message::CancelDialog))
+            .expect("dismissal should release the device entry");
+        loop {
+            let action = stream
+                .next()
+                .now_or_never()
+                .flatten()
+                .expect("the released entry should be ready immediately");
+            if let iced::runtime::Action::Output(cosmic::Action::App(
+                message @ Message::EnterDeviceProject(_),
+            )) = action
+            {
+                return message;
+            }
+        }
+    }
 
     #[test]
     fn an_unsaved_automation_blocks_switching_but_can_open_another_window() {
@@ -5756,7 +5828,7 @@ mod tests {
         })
         .unwrap();
         crate::device::select(Some("chooser-test")).unwrap();
-        let mut app = super::super::tests::context_inspector_test_app(false);
+        let mut app = super::super::tests::context_inspector_test_app(true);
         // Open repository is a project chooser on the device.
         drop(app.update(Message::OpenRepository));
         assert!(app.device_ui.open);
@@ -5835,8 +5907,12 @@ mod tests {
             ),
             "demo"
         );
-        // Once the device lists its checkouts, the window enters the one
-        // holding the chosen folder, with a pane, as a local open does.
+        // The chooser is gone, so another dialog can own the window by the
+        // time the inventory arrives.
+        drop(app.update(Message::Device(Action::Configure)));
+        let previous_workspace = app.active_workspace.clone();
+        let previous_focus = app.workspace.focused();
+        let previous_card_count = app.durable.cards.len();
         let main = PathBuf::from("/srv/device-only/demo");
         let project_id = ProjectId::new();
         *app.sidebar_model.projects = vec![SidebarProject::new(
@@ -5848,10 +5924,10 @@ mod tests {
             Vec::new(),
         )];
         app.repository_generations.insert(project_id, 1);
-        drop(app.device_project_loaded(
+        drop(app.update(Message::DeviceProjectLoaded {
             project_id,
-            1,
-            Ok(crate::device_service::Navigation {
+            generation: 1,
+            result: Ok(crate::device_service::Navigation {
                 repository: key.clone(),
                 worktrees: vec![crate::device_service::NavigationWorktree {
                     path: main.clone(),
@@ -5859,7 +5935,29 @@ mod tests {
                     ..Default::default()
                 }],
             }),
+        }));
+        let project = app.sidebar_model.project(project_id).unwrap();
+        assert_eq!(project.worktrees[0].path, main);
+        assert!(!project.reloading);
+        assert!(app.device_ui.open && app.device_ui.configure);
+        assert_eq!(app.active_workspace, previous_workspace);
+        assert_eq!(app.workspace.focused(), previous_focus);
+        assert_eq!(app.durable.cards.len(), previous_card_count);
+        assert!(matches!(
+            app.deferred_navigation.front(),
+            Some(Message::EnterDeviceProject(entry)) if *entry == generation
         ));
+
+        let released = dismiss_modal_releasing_device_entry(&mut app);
+        assert!(!app.modal_is_open());
+        assert!(app.deferred_navigation.is_empty());
+        // Another dialog can open after release but before the event is handled.
+        drop(app.update(Message::Device(Action::Configure)));
+        drop(app.update(released));
+        assert_eq!(app.workspace.focused(), previous_focus);
+        let released = dismiss_modal_releasing_device_entry(&mut app);
+        assert!(app.deferred_navigation.is_empty());
+        drop(app.update(released));
         assert!(app.device_ui.entering.is_none());
         assert_eq!(app.active_workspace.as_deref(), Some(main.as_path()));
         let focused = app.durable.focused.expect("the entered project has a pane");
@@ -5874,6 +5972,7 @@ mod tests {
         );
         // A later reload enters nothing again.
         let cards = app.durable.cards.len();
+        drop(app.update(Message::EnterDeviceProject(generation)));
         app.repository_generations.insert(project_id, 2);
         drop(app.device_project_loaded(
             project_id,
@@ -5914,6 +6013,76 @@ mod tests {
         }));
         assert!(app.device_ui.open);
         assert!(!app.device_ui.choosing);
+    }
+
+    #[test]
+    fn device_project_entry_yields_to_later_pane_navigation() {
+        for inventory_already_arrived in [false, true] {
+            let mut app = super::super::tests::context_inspector_test_app(true);
+            let focus = app.workspace.focused().unwrap();
+            let project_id = ProjectId::new();
+            let path = PathBuf::from("/device/project");
+            let repository = path.join(".git");
+            *app.sidebar_model.projects = vec![SidebarProject::new(
+                project_id,
+                RepositoryId(project_id.as_uuid()),
+                "project".into(),
+                repository.clone(),
+                Vec::new(),
+                Vec::new(),
+            )];
+            app.device_ui.entering = Some(ProjectEntry {
+                repository: repository.clone(),
+                path: path.clone(),
+                kind: ProjectEntryKind::Choose,
+                generation: 7,
+                deferred: false,
+                registry: app.workspace_model.identity,
+            });
+            app.device_ui
+                .checkout_hints
+                .insert(repository.clone(), path.clone());
+            app.repository_generations.insert(project_id, 1);
+            let loaded = Message::DeviceProjectLoaded {
+                project_id,
+                generation: 1,
+                result: Ok(crate::device_service::Navigation {
+                    repository,
+                    worktrees: vec![crate::device_service::NavigationWorktree {
+                        path: path.clone(),
+                        ..Default::default()
+                    }],
+                }),
+            };
+            let released = if inventory_already_arrived {
+                drop(app.update(Message::Device(Action::Configure)));
+                drop(app.update(loaded.clone()));
+                // A click the modal refuses leaves the pending entry alone.
+                drop(app.update(Message::FocusCard(focus)));
+                assert!(app.device_ui.entering.is_some());
+                let released = dismiss_modal_releasing_device_entry(&mut app);
+                assert!(app.deferred_navigation.is_empty());
+                Some(released)
+            } else {
+                None
+            };
+            drop(app.update(Message::FocusCard(focus)));
+            if let Some(released) = released {
+                drop(app.update(released));
+            } else {
+                assert_eq!(
+                    app.device_ui.checkout_hints.get(&path.join(".git")),
+                    Some(&path)
+                );
+                drop(app.update(loaded));
+            }
+            assert!(app.device_ui.entering.is_none());
+            assert_eq!(app.workspace.focused(), Some(focus));
+            assert_eq!(
+                app.sidebar_model.project(project_id).unwrap().worktrees[0].path,
+                path
+            );
+        }
     }
 
     /// Escape returns the keyboard to the device control that opened its
