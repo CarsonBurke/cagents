@@ -3360,6 +3360,23 @@ fn nonblocking(fd: &impl AsRawFd) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Once the provider exits, drain only what is already buffered. A descendant
+/// can keep the pipe open or continue writing after the provider is gone.
+fn limit_to_buffered_pipe_bytes(
+    pipe: &mut std::io::Take<impl Read + AsRawFd>,
+) -> std::io::Result<()> {
+    if pipe.limit() != 0 {
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: FIONREAD writes the readable byte count into this int.
+        if unsafe { libc::ioctl(pipe.get_ref().as_raw_fd(), libc::FIONREAD, &raw mut bytes) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        pipe.set_limit(bytes as u64);
+    }
+    Ok(())
+}
+
 struct Actor {
     launch_account_scope: Option<crate::account::scope::LaunchAccountScope>,
     launch_context: Option<Arc<super::protocol::ExecutionContext>>,
@@ -3797,26 +3814,19 @@ impl Actor {
         Ok(())
     }
     fn run(&mut self, initial: Step) -> Result<(), String> {
-        let mut stdin = self
-            .child
-            .as_mut()
-            .ok_or("Provider process unavailable")?
+        let child = self.child.as_mut().ok_or("Provider process unavailable")?;
+        let exit_fd = child.identity.exit_readiness().as_raw_fd();
+        let mut stdin = child
             .child
             .stdin
             .take()
             .ok_or("Provider stdin unavailable")?;
-        let mut stdout = self
-            .child
-            .as_mut()
-            .ok_or("Provider process unavailable")?
+        let stdout = child
             .child
             .stdout
             .take()
             .ok_or("Provider stdout unavailable")?;
-        let mut stderr = self
-            .child
-            .as_mut()
-            .ok_or("Provider process unavailable")?
+        let stderr = child
             .child
             .stderr
             .take()
@@ -3832,9 +3842,10 @@ impl Actor {
             .try_clone_to_owned()
             .ok()
             .map(std::fs::File::from);
+        let mut stdout = stdout.take(u64::MAX);
+        let mut stderr = stderr.take(u64::MAX);
         self.step(initial)?;
-        let mut stdout_eof = false;
-        let mut stderr_eof = false;
+        let mut provider_exited = false;
         // A provider that exits closes its stdin before its exit is observable.
         // Keep the write error only as a fallback: the exit explains the failure.
         let mut stdin_closed: Option<String> = None;
@@ -3849,7 +3860,7 @@ impl Actor {
         let mut startup_progress = self.started;
         let mut metadata_changed = false;
         loop {
-            if self.stop.load(Ordering::Acquire) {
+            if !provider_exited && self.stop.load(Ordering::Acquire) {
                 if closing.is_none() {
                     closing = Some(Instant::now());
                 }
@@ -3903,7 +3914,7 @@ impl Actor {
                     ));
                 }
             }
-            self.drain_commands(closing.is_some())?;
+            self.drain_commands(provider_exited || closing.is_some())?;
             // Parse every frame that already arrived. Gating this on an empty stdin
             // queue froze streaming for a whole turn against any provider that reads
             // stdin only between turns, then killed the session by blaming its
@@ -3996,7 +4007,8 @@ impl Actor {
                 return Err("Provider stdout frame exceeds 32 MiB".into());
             }
             if !frames_ready
-                && !stdout_eof
+                && !provider_exited
+                && stdout.limit() != 0
                 && closing.is_none()
                 && let Some(event) = self
                     .login_probe
@@ -4011,7 +4023,7 @@ impl Actor {
                 self.refresh_metadata(std::mem::take(&mut metadata_changed))?;
             }
             // Only a genuinely incomplete line is on the framing deadline.
-            if frames_ready || self.output.is_empty() {
+            if provider_exited || frames_ready || self.output.is_empty() {
                 partial_started = None;
             } else {
                 let since = partial_started.get_or_insert_with(Instant::now);
@@ -4022,17 +4034,24 @@ impl Actor {
                     ));
                 }
             }
-            // A parsing budget can leave complete lines queued even after
-            // the pipe closes. Keep fair poll passes until those drain. Input
-            // the provider stopped reading no longer holds the actor open.
-            if stdout_eof && (self.pending.is_empty() || stdin_closed.is_some()) && !frames_ready {
+            // Apply complete frames before settling. If only stdout closed,
+            // preserve the grace period for a provider that is still exiting.
+            let output_ended = if provider_exited {
+                stdout.limit() == 0 && stderr.limit() == 0
+            } else {
+                stdout.limit() == 0 && (self.pending.is_empty() || stdin_closed.is_some())
+            };
+            if output_ended && !frames_ready {
                 if !self.output.is_empty() {
                     return Err(with_ignored_output(
                         "Provider ended with an incomplete JSON line",
                         &last_ignored,
                     ));
                 }
-                self.output_read = true;
+                // A courier can retry only with physical EOF. Exhausting the
+                // snapshot alone does not prove every writer closed.
+                self.output_read =
+                    !provider_exited || matches!(stdout.get_mut().read(&mut [0]), Ok(0));
                 if let Some(status) = self
                     .child
                     .as_mut()
@@ -4041,7 +4060,10 @@ impl Actor {
                     .map_err(|error| error.to_string())?
                 {
                     if status.success() {
-                        if closing.is_none() && self.adapter.initialization_pending() {
+                        if closing.is_none()
+                            && !self.stop.load(Ordering::Acquire)
+                            && self.adapter.initialization_pending()
+                        {
                             return Err(with_ignored_output(
                                 "Provider exited before completing initialization",
                                 &last_ignored,
@@ -4050,12 +4072,12 @@ impl Actor {
                         // A clean exit still lost any input it never read,
                         // unless all it left unread was the adapter's own
                         // requests for display data.
-                        return match stdin_closed {
-                            Some(error) if self.pending.iter().any(|write| !write.expendable) => {
-                                Err(error)
-                            }
-                            _ => Ok(()),
-                        };
+                        if self.pending.iter().any(|write| !write.expendable) {
+                            return Err(stdin_closed.unwrap_or_else(|| {
+                                "Provider exited before accepting queued input".into()
+                            }));
+                        }
+                        return Ok(());
                     }
                     let report = exit_report(
                         self.child.as_ref().ok_or("Provider process unavailable")?,
@@ -4068,7 +4090,8 @@ impl Actor {
                     &last_ignored,
                 ));
             }
-            if (!self.first_frame || self.adapter.initialization_pending())
+            if !provider_exited
+                && (!self.first_frame || self.adapter.initialization_pending())
                 && self
                     .startup
                     .expired(self.started, startup_progress, Instant::now())
@@ -4082,17 +4105,19 @@ impl Actor {
                     &last_ignored,
                 ));
             }
-            if self
-                .write_started
-                .is_some_and(|at| at.elapsed() > IO_TIMEOUT)
+            if !provider_exited
+                && self
+                    .write_started
+                    .is_some_and(|at| at.elapsed() > IO_TIMEOUT)
             {
                 return Err(
                     stdin_closed.unwrap_or_else(|| "Provider stdin stalled for 30 seconds".into())
                 );
             }
             if !self.stop.load(Ordering::Acquire)
+                && !provider_exited
                 && stdin_closed.is_none()
-                && !stdout_eof
+                && stdout.limit() != 0
                 && !frames_ready
                 && self.pending.is_empty()
                 && self.visible.load(Ordering::Acquire)
@@ -4114,7 +4139,8 @@ impl Actor {
                 (self.notify)(Update::Presentation);
             }
             self.publish_resident_metadata();
-            let timeout = if frames_ready
+            let timeout = if provider_exited
+                || frames_ready
                 || (self.queued <= QUEUE_BACKPRESSURE && !self.incoming.is_empty())
             {
                 0
@@ -4138,21 +4164,25 @@ impl Actor {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: if stdout_eof || self.output.len() > FRAME_LIMIT {
+                    fd: if provider_exited || stdout.limit() == 0 {
                         -1
                     } else {
-                        stdout.as_raw_fd()
+                        stdout.get_ref().as_raw_fd()
                     },
                     events: libc::POLLIN,
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: if stderr_eof { -1 } else { stderr.as_raw_fd() },
+                    fd: if provider_exited || stderr.limit() == 0 {
+                        -1
+                    } else {
+                        stderr.get_ref().as_raw_fd()
+                    },
                     events: libc::POLLIN,
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: if self.pending.is_empty() || stdin_closed.is_some() {
+                    fd: if provider_exited || self.pending.is_empty() || stdin_closed.is_some() {
                         -1
                     } else {
                         stdin.as_raw_fd()
@@ -4162,6 +4192,11 @@ impl Actor {
                 },
                 first,
                 second,
+                libc::pollfd {
+                    fd: if provider_exited { -1 } else { exit_fd },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
                 #[cfg(target_os = "macos")]
                 libc::pollfd {
                     fd: self
@@ -4187,7 +4222,7 @@ impl Actor {
             }
             let mut buffer = [0u8; 8192];
             #[cfg(target_os = "macos")]
-            if fds[6].revents != 0
+            if fds[7].revents != 0
                 && let Some(tracker) = self
                     .child
                     .as_mut()
@@ -4197,11 +4232,23 @@ impl Actor {
                 // transport can continue, with teardown proof unavailable.
                 let _ = tracker.observe();
             }
+            if fds[6].revents != 0 {
+                provider_exited = true;
+                // The bounded drain replaces the late read used for a
+                // provider we close ourselves. An inherited writer can stay
+                // open without providing the EOF proof that read looks for.
+                self.stdout_reserve = None;
+                limit_to_buffered_pipe_bytes(&mut stdout)
+                    .map_err(|error| format!("Provider stdout: {error}"))?;
+                limit_to_buffered_pipe_bytes(&mut stderr)
+                    .map_err(|error| format!("Provider stderr: {error}"))?;
+            }
             if fds[0].revents != 0 {
                 while self.wake.read(&mut buffer).is_ok_and(|n| n != 0) {}
             }
             self.report_command_stops();
-            if fds[3].revents != 0
+            if !provider_exited
+                && fds[3].revents != 0
                 && let Some(QueuedWrite { bytes: line, .. }) = self.pending.front()
             {
                 match stdin.write(&line[self.offset..]) {
@@ -4224,8 +4271,8 @@ impl Actor {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     // The provider closed its input, ordinarily by exiting.
-                    // Drain its output to EOF so its exit status, and any
-                    // final frames, explain the failure instead of EPIPE.
+                    // Its exit status and any final frames explain the
+                    // failure instead of EPIPE.
                     // Nobody waits on the adapter's own requests for display
                     // data, so they no longer hold the actor busy either.
                     Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
@@ -4235,23 +4282,23 @@ impl Actor {
                     Err(e) => return Err(format!("Provider stdin: {e}")),
                 }
             }
-            if fds[1].revents != 0 {
+            if fds[1].revents != 0 || (provider_exited && stdout.limit() != 0) {
                 let available = buffer.len().min(FRAME_LIMIT + 1 - self.output.len());
                 match stdout.read(&mut buffer[..available]) {
-                    Ok(0) => stdout_eof = true,
+                    Ok(0) => stdout.set_limit(0),
                     Ok(n) => {
                         reserve_frame(&mut self.output, n)?;
                         self.output.extend_from_slice(&buffer[..n]);
                         // Output often announces a command: move it soon.
                         self.poke_scope();
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) if !provider_exited && e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(format!("Provider stdout: {e}")),
                 }
             }
-            if fds[2].revents != 0 {
+            if fds[2].revents != 0 || (provider_exited && stderr.limit() != 0) {
                 match stderr.read(&mut buffer) {
-                    Ok(0) => stderr_eof = true,
+                    Ok(0) => stderr.set_limit(0),
                     Ok(n) => {
                         self.poke_scope();
                         for byte in &buffer[..n] {
@@ -4261,7 +4308,7 @@ impl Actor {
                             self.stderr.push_back(*byte);
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) if !provider_exited && e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(format!("Provider stderr: {e}")),
                 }
             }
