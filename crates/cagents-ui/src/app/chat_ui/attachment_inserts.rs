@@ -5,6 +5,10 @@ use cagents_ui_composer::admission::{self, Admission, Cleanup, InputId, Mutation
 use super::*;
 
 const SEND_AGAIN: &str = "Your message is kept. Send it again when it is ready.";
+const ATTACHMENT_WORKERS_BUSY: &str =
+    "Two attachments are already loading. Wait for them before attaching more.";
+const PASTED_WITHOUT_IMAGES: &str =
+    "Two attachments are already loading. Pasted the text without its images.";
 
 /// Copied images and any size their owning backend could attest, in paste
 /// order. Unknown sizes are still checked by the provider at send time.
@@ -400,15 +404,13 @@ impl Runtime {
     ) -> Option<(attachment_draft::Ticket, attachment_draft::Lease)> {
         let worker = attachment_draft::admit();
         if worker.is_none() {
-            self.note_attempt(
-                "Two attachments are already loading. Wait for them before attaching more.",
-            );
+            self.note_attempt(ATTACHMENT_WORKERS_BUSY);
         }
         worker
     }
 
     pub(super) fn begin_clipboard_input(&mut self) -> Option<Work<draft_input::Clipboard>> {
-        let (worker, lease) = self.acquire_attachment_worker()?;
+        let (worker, lease) = attachment_draft::admit()?;
         let started = self
             .attachment_inserts
             .admission
@@ -421,6 +423,18 @@ impl Runtime {
             worker,
             input: started.ticket,
         })
+    }
+
+    fn begin_plain_paste(&mut self) -> draft_input::Ticket<draft_input::Text> {
+        let started = self
+            .attachment_inserts
+            .admission
+            .paste_text(self.composer.selection_span());
+        self.cleanup_attachment_input(draft_input::Cleanup {
+            cancelled: Vec::new(),
+            retry: started.retry,
+        });
+        started.ticket
     }
 
     pub(super) fn begin_attachment_choice(&mut self) -> Option<Work<draft_input::Chooser>> {
@@ -625,6 +639,14 @@ impl Runtime {
             self.report_attachment_error(error);
         }
     }
+
+    fn keep_draft_after_attachment_failure(&mut self) {
+        let admission = &mut self.attachment_inserts.admission;
+        if admission.has_pending_send() {
+            admission.cancel_send();
+            self.renew_standing(composer_note::Standing::SendAgain, SEND_AGAIN);
+        }
+    }
 }
 
 impl Cagents {
@@ -651,25 +673,31 @@ impl Cagents {
             let room = runtime
                 .attachment_capacity()
                 .saturating_sub(runtime.attachments.len());
-            items.retain(|item| {
-                let Item::File(path) = item else { return true };
-                !runtime
-                    .attachments
-                    .iter()
-                    .any(|attachment| attachment.path == *path)
-            });
-            let candidate = |path: &Path| {
-                room > 0
-                    && path.to_str().is_some()
+            let candidate = move |path: &Path| {
+                // A trailing slash identifies a directory without probing the
+                // filesystem. A source may also give us a slashless path.
+                path.to_str().is_some_and(|name| !name.ends_with('/'))
                     && (!rules.images_only || chat::is_image_path(path))
             };
-            if items
-                .iter()
-                .any(|item| matches!(item, Item::File(path) if candidate(path)))
+            items.retain(|item| {
+                let Item::File(path) = item else { return true };
+                !candidate(path)
+                    || !runtime
+                        .attachments
+                        .iter()
+                        .any(|attachment| attachment.path == *path)
+            });
+            if room > 0
+                && items
+                    .iter()
+                    .any(|item| matches!(item, Item::File(path) if candidate(path)))
             {
                 if let Some((worker, lease)) = attachment_draft::admit() {
                     let job = runtime.begin_dropped_attachments(worker, lease);
-                    let items = std::mem::take(items);
+                    let fallback = dropped.insertion(Spelling::Plain);
+                    let Dropped::Items(items) = dropped else {
+                        unreachable!("only URI lists stage dropped files");
+                    };
                     let staged = staging_task(job.input.id(), move |progress| async move {
                         let worker = job.worker.clone();
                         let prepared = images::run_staging(move || {
@@ -679,7 +707,9 @@ impl Cagents {
                                 worker
                                     .check()
                                     .map_err(clipboard_image::StagingError::Refused)?;
-                                if let Item::File(path) = &item {
+                                if let Item::File(path) = &item
+                                    && candidate(path)
+                                {
                                     if files.iter().any(|(file, _)| file == path) {
                                         continue;
                                     }
@@ -699,8 +729,8 @@ impl Cagents {
                         .await
                         .map_err(clipboard_image::StagingError::Failed)
                         .and_then(|result| result);
-                        let (insertion, result) = prepared
-                            .unwrap_or_else(|error| (file_drop::Insertion::default(), Err(error)));
+                        let (insertion, result) =
+                            prepared.unwrap_or_else(|error| (fallback, Err(error)));
                         Message::ChatUi(Action::DropPrepared(
                             job,
                             provider,
@@ -710,9 +740,7 @@ impl Cagents {
                     });
                     return Task::batch([staged, focus]);
                 }
-                busy = Some(
-                    "Two attachments are already loading. Dropped files were inserted as paths; wait before attaching more.",
-                );
+                busy = Some("Two attachments are already loading. This drop was inserted as text.");
             }
         }
 
@@ -786,11 +814,7 @@ impl Cagents {
             }
             Err(error) => {
                 // Keep the drop's prose, but do not send a partial message.
-                let admission = &mut runtime.attachment_inserts.admission;
-                if admission.has_pending_send() {
-                    admission.cancel_send();
-                    runtime.renew_standing(composer_note::Standing::SendAgain, SEND_AGAIN);
-                }
+                runtime.keep_draft_after_attachment_failure();
                 (Vec::new(), Some(error))
             }
         };
@@ -823,7 +847,8 @@ impl Cagents {
             return Task::none();
         };
         let Some(job) = runtime.begin_clipboard_input() else {
-            return Task::none();
+            let input = runtime.begin_plain_paste();
+            return self.finish_plain_paste(input, Some(&text));
         };
         let draft_input::ClipboardReply::ReadText(input) = runtime
             .attachment_inserts
@@ -854,12 +879,13 @@ impl Cagents {
         let rules = chat::AttachmentRules::for_provider(runtime.session.launch.provider);
         if carried.is_empty() || rules.max_image_bytes == u64::MAX {
             return self.finish_text_paste(
-                job,
+                job.input,
                 &text,
                 CarriedImages {
                     images: carried,
                     sizes: Vec::new(),
                 },
+                &[],
             );
         }
         cosmic::task::future(async move {
@@ -883,33 +909,65 @@ impl Cagents {
 
     fn finish_text_paste(
         &mut self,
-        job: Work<draft_input::Text>,
+        input: draft_input::Ticket<draft_input::Text>,
         text: &str,
         carried: CarriedImages,
+        skipped: &[Attachment],
     ) -> Task<Message> {
-        let target = job.target();
+        let target = input.id().target().into();
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
         if !runtime
             .attachment_inserts
             .admission
-            .staging_contains(job.input.id())
+            .staging_contains(input.id())
         {
             return Task::none();
         }
         let ready = runtime.settle_attachment_insert(
-            draft_input::Receipt::Text(job.input),
+            draft_input::Receipt::Text(input),
             text,
             Vec::new(),
             carried,
         );
+        if skipped.iter().any(|image| {
+            !runtime
+                .attachments
+                .iter()
+                .any(|held| held.reference == image.reference)
+        }) {
+            runtime.keep_draft_after_attachment_failure();
+            runtime.note_attempt(PASTED_WITHOUT_IMAGES);
+        }
         let files = if text.is_empty() {
             Task::none()
         } else {
             self.refresh_file_suggestions(target)
         };
         Task::batch([files, self.resume_attachment_send(target, ready)])
+    }
+
+    fn finish_plain_paste(
+        &mut self,
+        input: draft_input::Ticket<draft_input::Text>,
+        text: Option<&str>,
+    ) -> Task<Message> {
+        let Some(text) = text else {
+            if let Some(runtime) = self.chat_runtime_mut(input.id().target().into()) {
+                runtime.fail_attachment_insert(
+                    draft_input::Receipt::Text(input),
+                    clipboard_image::StagingError::Refused(ATTACHMENT_WORKERS_BUSY.into()),
+                );
+            }
+            return Task::none();
+        };
+        let skipped = self
+            .chat_ui
+            .copied_images
+            .as_ref()
+            .map_or_else(Vec::new, |copied| copied.carried(text).to_vec());
+        self.finish_text_paste(input, text, CarriedImages::default(), &skipped)
     }
 
     fn stage_chat_attachments(
@@ -1056,7 +1114,13 @@ impl Cagents {
                     return Task::none();
                 };
                 let Some(job) = runtime.begin_clipboard_input() else {
-                    return Task::none();
+                    let input = runtime.begin_plain_paste();
+                    return iced::clipboard::read().map(move |text| {
+                        cosmic::Action::App(Message::ChatUi(Action::PastedPlainText(
+                            input.clone(),
+                            text,
+                        )))
+                    });
                 };
                 return iced::clipboard::read_data::<clipboard_image::Image>().map(move |image| {
                     cosmic::Action::App(Message::ChatUi(Action::PastedImage(job.clone(), image)))
@@ -1137,7 +1201,10 @@ impl Cagents {
                 return self.prepare_carried_paste(job, Arc::new(text), carried);
             }
             Action::CarriedPastePrepared(job, text, carried) => {
-                return self.finish_text_paste(job, &text, carried);
+                return self.finish_text_paste(job.input, &text, carried, &[]);
+            }
+            Action::PastedPlainText(input, text) => {
+                return self.finish_plain_paste(input, text.as_deref());
             }
             Action::PasteRefused(job, refusal) => {
                 let target = job.target();
@@ -1364,6 +1431,165 @@ mod tests {
     use super::*;
     use cosmic::iced::futures::StreamExt;
     use std::time::Duration;
+
+    #[test]
+    fn menu_and_keyboard_pastes_keep_text_while_both_attachment_workers_are_busy() {
+        let _admission = attachment_draft::test_admission();
+        chat::attachment_assets::with_test_image(|image| {
+            let token = image.reference.as_ref().unwrap().token();
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let other = draft_chat_for_provider(&mut app, Provider::Codex);
+            let other_target = chat_runtime(&app, other).target;
+            let busy = app.chat_runtime_mut(other_target).unwrap();
+            let first = busy.begin_attachment_insert();
+            let second = busy.begin_attachment_insert();
+            let card = draft_chat_for_provider(&mut app, Provider::Claude);
+            let target = chat_runtime(&app, card).target;
+            app.chat_ui.copied_images = draft_images::Copied::of(token.clone(), &[image]);
+
+            drop(app.update(Message::ChatUi(Action::Composer(
+                target,
+                text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(token.clone()))),
+            ))));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), token);
+            assert_eq!(runtime.composer_note(), Some(PASTED_WITHOUT_IMAGES));
+            assert!(runtime.attachments.is_empty());
+
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            for text in [" ordinary text ", token.as_str()] {
+                let task = app.update(Message::ChatUi(Action::Paste(target)));
+                if text == token {
+                    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+                    assert!(
+                        chat_runtime(&app, card)
+                            .attachment_inserts
+                            .admission
+                            .has_pending_send()
+                    );
+                }
+                let message = executor.block_on(async {
+                    let mut output = iced::runtime::task::into_stream(task).unwrap();
+                    let Some(iced::runtime::Action::Clipboard(
+                        iced::runtime::clipboard::Action::Read { channel, .. },
+                    )) = output.next().await
+                    else {
+                        panic!("keyboard paste must read text when the workers are occupied");
+                    };
+                    channel.send(Some(text.to_owned())).unwrap();
+                    let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                        output.next().await
+                    else {
+                        panic!("clipboard read did not produce a paste");
+                    };
+                    message
+                });
+                drop(app.update(message));
+                let runtime = chat_runtime(&app, card);
+                assert!(runtime.attachments.is_empty());
+                assert_eq!(runtime.attachment_inserts.count(), 0);
+                assert!(!runtime.attachment_inserts.admission.has_pending_send());
+                assert!(runtime.queued.is_none());
+                assert_eq!(
+                    runtime.composer_note(),
+                    (text == token).then_some(PASTED_WITHOUT_IMAGES)
+                );
+            }
+            assert_eq!(
+                chat_runtime(&app, card).composer.text(),
+                format!("{token} ordinary text {token}")
+            );
+            assert!(first.active() && second.active());
+            assert_eq!(chat_runtime(&app, other).attachment_inserts.count(), 2);
+        });
+    }
+
+    #[test]
+    fn a_failed_drop_worker_keeps_paths_and_urls_in_the_draft() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("drop-worker-failed"));
+        let target = chat_runtime(&app, card).target;
+        Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+            .capabilities
+            .attachments = true;
+        write(&mut app, card, "read ");
+        let task = app.handle_attachment_drop(
+            target,
+            file_drop::Payload::new(
+                "text/uri-list".into(),
+                b"file:///fixture/notes.txt\nhttps://example.invalid/source\n".to_vec(),
+            ),
+            |_, _| panic!("fixture staging worker failed"),
+        );
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(
+            chat_runtime(&app, card)
+                .attachment_inserts
+                .admission
+                .has_pending_send()
+        );
+        let message = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut output = iced::runtime::task::into_stream(task).unwrap();
+                while let Some(event) = output.next().await {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::ChatUi(Action::DropPrepared(..)),
+                    )) = event
+                    {
+                        return message;
+                    }
+                }
+                panic!("the failed worker did not answer");
+            });
+        drop(app.update(message));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer.text(),
+            "read /fixture/notes.txt https://example.invalid/source "
+        );
+        assert!(
+            runtime
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Image processing failed")
+        );
+        assert!(runtime.attachments.is_empty());
+        assert!(runtime.commands.is_idle());
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+    }
+
+    #[test]
+    fn a_directory_uri_is_text_with_or_without_an_available_attachment_worker() {
+        let _admission = attachment_draft::test_admission();
+        // A directory can even have an image extension.
+        let folder = "file:///fixture/folder.png/";
+        for busy in [false, true] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = draft_chat_for_provider(&mut app, Provider::Claude);
+            let target = chat_runtime(&app, card).target;
+            if busy {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.begin_attachment_insert();
+                runtime.begin_attachment_insert();
+            }
+            drop(app.handle_attachment_drop(
+                target,
+                file_drop::Payload::new("text/uri-list".into(), folder.as_bytes().to_vec()),
+                |_, _| panic!("a directory URI needs no metadata"),
+            ));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), "/fixture/folder.png/ ");
+            assert_eq!(runtime.attachment_inserts.count(), if busy { 2 } else { 0 });
+            assert_eq!(runtime.composer_note(), None);
+            assert!(runtime.attachments.is_empty());
+        }
+    }
 
     #[test]
     fn delayed_drop_metadata_leaves_the_composer_responsive_and_preserves_send_or_cancel() {

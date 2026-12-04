@@ -553,6 +553,7 @@ pub enum Action {
         Option<clipboard_image::Image>,
     ),
     PastedText(attachment_inserts::Work<draft_input::Text>, Option<String>),
+    PastedPlainText(draft_input::Ticket<draft_input::Text>, Option<String>),
     CarriedPastePrepared(
         attachment_inserts::Work<draft_input::Text>,
         Arc<String>,
@@ -1198,6 +1199,7 @@ impl Action {
             Self::Paste(..) => "Paste",
             Self::PastedImage(..) => "PastedImage",
             Self::PastedText(..) => "PastedText",
+            Self::PastedPlainText(..) => "PastedPlainText",
             Self::CarriedPastePrepared(..) => "CarriedPastePrepared",
             Self::PasteRefused(..) => "PasteRefused",
             Self::ImageSaved(..) => "ImageSaved",
@@ -1412,6 +1414,7 @@ impl Action {
                 | Self::Attached(..)
                 | Self::PastedImage(..)
                 | Self::PastedText(..)
+                | Self::PastedPlainText(..)
                 | Self::CarriedPastePrepared(..)
                 | Self::PasteRefused(..)
                 | Self::DictationUpdate(..)
@@ -16716,6 +16719,7 @@ impl Cagents {
             Action::PastedText(job, ..)
             | Action::CarriedPastePrepared(job, ..)
             | Action::PasteRefused(job, ..) => Some(job.target()),
+            Action::PastedPlainText(input, ..) => Some(input.id().target().into()),
             Action::ImageSaved(job, ..) => Some(job.target()),
             Action::AttachmentsPrepared(job, ..) | Action::DropPrepared(job, ..) => {
                 Some(job.target())
@@ -19167,6 +19171,7 @@ impl Cagents {
             action @ (Action::Paste(..)
             | Action::PastedImage(..)
             | Action::PastedText(..)
+            | Action::PastedPlainText(..)
             | Action::CarriedPastePrepared(..)
             | Action::PasteRefused(..)
             | Action::ImageSaved(..)

@@ -97,7 +97,7 @@ struct Insertion<Lease> {
     caret: Cursor,
     // Dropping this revokes the application-owned worker lease. Its worker
     // ticket still keeps the shared pool's permit until work really ends.
-    _lease: Lease,
+    _lease: Option<Lease>,
 }
 
 struct Choosing<Lease> {
@@ -353,7 +353,7 @@ impl<Lease> Admission<Lease> {
             id,
             insertion: Some(Insertion {
                 caret,
-                _lease: lease,
+                _lease: Some(lease),
             }),
         });
         Some(Started {
@@ -389,14 +389,19 @@ impl<Lease> Admission<Lease> {
     }
 
     pub fn paste(&mut self, caret: Cursor, lease: Lease) -> Started<Clipboard> {
-        self.start(caret, lease, Stage::Clipboard)
+        self.start(caret, Some(lease), Stage::Clipboard)
+    }
+
+    /// Text can keep its insertion point even while all image workers are busy.
+    pub fn paste_text(&mut self, caret: Cursor) -> Started<Text> {
+        self.start(caret, None, Stage::Text)
     }
 
     pub fn drop_files(&mut self, caret: Cursor, lease: Lease) -> Started<Files> {
-        self.start(caret, lease, Stage::Files)
+        self.start(caret, Some(lease), Stage::Files)
     }
 
-    fn start<P>(&mut self, caret: Cursor, lease: Lease, stage: Stage) -> Started<P> {
+    fn start<P>(&mut self, caret: Cursor, lease: Option<Lease>, stage: Stage) -> Started<P> {
         let id = self.next_id();
         self.staging.push(InFlight {
             id,
@@ -676,7 +681,10 @@ impl<Lease> Admission<Lease> {
 
     pub fn pending_chooser(&self) -> Option<(Ticket<Chooser>, &Lease)> {
         let chooser = self.chooser.as_ref()?;
-        Some((Ticket::new(chooser.id), &chooser.insertion.as_ref()?._lease))
+        Some((
+            Ticket::new(chooser.id),
+            chooser.insertion.as_ref()?._lease.as_ref()?,
+        ))
     }
 
     pub fn pending_files(&self) -> Option<(Ticket<Files>, &Lease)> {
@@ -697,6 +705,6 @@ impl<Lease> Admission<Lease> {
             .iter()
             .rev()
             .find(|input| input.stage == stage)?;
-        Some((Ticket::new(input.id), &input.insertion._lease))
+        Some((Ticket::new(input.id), input.insertion._lease.as_ref()?))
     }
 }
