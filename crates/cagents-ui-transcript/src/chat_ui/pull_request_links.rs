@@ -65,6 +65,7 @@ use crate::work::ConversationPullRequests;
 use crate::work::PullRequestState;
 use cosmic::iced;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     sync::{Arc, Weak},
@@ -1040,30 +1041,36 @@ impl Labels {
     /// `acme/tools#20 …` from another repository, or the reference alone
     /// while its title is unknown.
     pub fn label(&self, key: &PullRequestKey) -> Label {
-        self.label_titled(key, true)
+        self.label_for(key, None)
     }
 
-    /// How a reference to `key` by number reads: as the author wrote it,
-    /// `#20` or `acme/tools#20`, with the state glyph and the title in its
-    /// tip. The author chose the number as a word of their sentence, and
-    /// GitHub too shows a reference as its number; a title set inside the
-    /// sentence would rewrite it.
-    pub(crate) fn reference_label(&self, key: &PullRequestKey) -> Label {
-        self.label_titled(key, false)
+    /// Keep the written reference and show its title in the tip. Add the
+    /// repository name when a bare reference resolves outside the chat's.
+    pub(crate) fn reference_label(&self, key: &PullRequestKey, written: &str) -> Label {
+        self.label_for(key, Some(written))
     }
 
-    fn label_titled(&self, key: &PullRequestKey, titled: bool) -> Label {
+    fn reference_text<'a>(&self, key: &PullRequestKey, written: &'a str) -> Cow<'a, str> {
+        if written.starts_with('#') && self.repository.as_ref() != Some(&Id::of(key).repository) {
+            Cow::Owned(qualified_number(key))
+        } else {
+            Cow::Borrowed(written)
+        }
+    }
+
+    fn label_for(&self, key: &PullRequestKey, reference: Option<&str>) -> Label {
         let id = Id::of(key);
-        let mut text = if self.repository.as_ref() == Some(&id.repository) {
+        let number = if self.repository.as_ref() == Some(&id.repository) {
             format!("#{}", key.number)
         } else {
-            format!(
-                "{}/{}#{}",
-                key.repository.owner, key.repository.name, key.number
-            )
+            qualified_number(key)
         };
         let fact = self.fact(&id);
-        let mut summary = text.clone();
+        let mut text = reference
+            .filter(|written| !written.starts_with('#'))
+            .unwrap_or(&number)
+            .to_owned();
+        let mut summary = number;
         if let Some(title) = fact.map(|fact| fact.title.split_whitespace().collect::<Vec<_>>())
             && !title.is_empty()
         {
@@ -1072,7 +1079,7 @@ impl Labels {
         }
         let mut rest = String::new();
         if let Some(title) = fact
-            .filter(|_| titled)
+            .filter(|_| reference.is_none())
             .map(|fact| shortened(fact.title, TITLE_CHARACTERS))
             .filter(|title| !title.is_empty())
         {
@@ -1090,6 +1097,13 @@ impl Labels {
             summary,
         }
     }
+}
+
+fn qualified_number(key: &PullRequestKey) -> String {
+    format!(
+        "{}/{}#{}",
+        key.repository.owner, key.repository.name, key.number
+    )
 }
 
 /// `text` with a [`WORD_JOINER`] wherever a line could otherwise break inside
@@ -1202,9 +1216,8 @@ fn source_echo(
 
 /// `text` as Find should read it: each address of a pull request, and each
 /// reference to one the window knows, as the label it shows, so a search for
-/// a title or `#20` reaches a message whose source only holds the address,
-/// and one for `#20` a message that wrote `acme/widgets#20`. `None` when
-/// nothing in `text` reads otherwise than written.
+/// a title or `#20` reaches a message whose source only holds the address.
+/// `None` when nothing in `text` reads otherwise than written.
 pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
     if !text.contains("/pull/") && (labels.knows_none() || !text.contains('#')) {
         return None;
@@ -1232,8 +1245,8 @@ pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
                     None => read.push_str(&text[at..range.start]),
                 }
                 let end = source_echo(text, range.end, &key, labels, &scope).unwrap_or(range.end);
-                let label = labels.reference_label(&key).text;
-                relabelled |= label != text[range.start..end];
+                let label = labels.reference_text(&key, &text[range.clone()]);
+                relabelled |= label.as_ref() != &text[range.start..end];
                 read.push_str(&label);
                 at = end;
             } else {
@@ -2403,7 +2416,7 @@ mod tests {
         assert_eq!(
             &*plain,
             "Fixed by \u{2007}\u{2007}#20, see (\u{2007}\u{2007}#21) and \
-             \u{2007}\u{2007}#9; #30 and #99 are issues."
+             \u{2007}\u{2007}Acme/\u{2060}Widgets#9; #30 and #99 are issues."
         );
         let style = crate::design::markdown_settings(
             &cosmic::Theme::dark(),
@@ -2421,7 +2434,7 @@ mod tests {
         assert_eq!(linked(OPEN), "\u{2007}\u{2007}#20");
         assert_eq!(
             linked("https://github.com/acme/widgets/pull/9"),
-            "\u{2007}\u{2007}#9"
+            "\u{2007}\u{2007}Acme/\u{2060}Widgets#9"
         );
         // Neither unknown number is a link: it may be an issue.
         assert!(spans.iter().all(|span| {
@@ -2454,9 +2467,12 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_to_the_chats_own_repository_reads_by_number() {
+    fn a_qualified_reference_to_the_chats_own_repository_keeps_its_spelling() {
         let text = paragraph("Landed as Acme/Widgets#21.");
-        assert_eq!(&*text.plain(), "Landed as \u{2007}\u{2007}#21.");
+        assert_eq!(
+            &*text.plain(),
+            "Landed as \u{2007}\u{2007}Acme/\u{2060}Widgets#21."
+        );
         assert_eq!(
             copied(&text, 0..text.plain().len()),
             "Landed as Acme/Widgets#21."
@@ -2502,7 +2518,7 @@ mod tests {
             ("Fixed by #20.", ".".to_owned()),
             (
                 "Fixed by #20, after Acme/Widgets#21.",
-                format!(", after {OWN_21}."),
+                ", after \u{2007}\u{2007}Acme/\u{2060}Widgets#21.".to_owned(),
             ),
             (
                 "Fixed by #20, after https://github.com/acme/widgets/pull/21.",
@@ -2643,7 +2659,7 @@ mod tests {
                 "Acme/Widgets#20 is it: #20 retries.",
                 with_elsewhere(Some(Some("Drop the author filter")))
             ),
-            format!("{OWN_20} is it: {OWN_20} retries.")
+            format!("\u{2007}\u{2007}Acme/\u{2060}Widgets#20 is it: {OWN_20} retries.")
         );
     }
 
@@ -3044,6 +3060,24 @@ mod tests {
     }
 
     #[test]
+    fn streaming_in_an_open_fence_keeps_the_count_and_reads_repository_hints() {
+        let mut body = String::from("Root cause #1.\n\n```sh\n");
+        let mut content = super::super::markdown::Content::parse_labelled(&body, Arc::default());
+        assert!(!content.rescope(&body, true));
+
+        let inside = "#2 is a comment\n# octo/stats#20 is the upstream PR\n";
+        body.push_str(inside);
+        assert!(!content.rescope(&body, true));
+        assert_eq!(content.scope().counted, 0);
+        assert_eq!(content.scope().numbering(20).count(), 1);
+        content.push_str(inside);
+
+        body.push_str("```\n\nRoot cause #2.");
+        assert!(!content.rescope(&body, true));
+        assert_eq!(content.scope().counted, 2);
+    }
+
+    #[test]
     fn a_bare_number_relabels_when_what_it_may_mean_elsewhere_changes() {
         let bare = Named::Reference(Reference {
             repository: None,
@@ -3067,7 +3101,7 @@ mod tests {
         // Find reads it as shown.
         assert_eq!(
             rendition("As #20 says.", &known_there).as_deref(),
-            Some("As octo/\u{2060}stats#20 says.")
+            Some("As octo/stats#20 says.")
         );
         assert_eq!(
             rendition("octo/stats#5, then #20.", &unnamed).as_deref(),
@@ -3131,14 +3165,11 @@ mod tests {
             paragraphs,
             [
                 "Root cause #2 (calibration): mixing drops it.",
-                "Root cause #1 (coverage bias): see \u{2007}\u{2007}#20 and \u{2007}\u{2007}#21.",
+                "Root cause #1 (coverage bias): see \u{2007}\u{2007}#20 and \u{2007}\u{2007}acme/\u{2060}widgets#21.",
                 "Root cause #3 (swap guard): fine.",
             ]
         );
-        assert_eq!(
-            rendition(source, &labels()).as_deref(),
-            Some(source.replace("acme/widgets#21", "#21").as_str())
-        );
+        assert_eq!(rendition(source, &labels()), None);
         // A `#2` with no `#1` before it in the count is a pull request.
         assert_eq!(
             &*shown("Fixed by #2 and #3.", labels()),
@@ -3165,6 +3196,23 @@ mod tests {
         // While a reply streams, a `#2` that may yet grow counts already.
         assert_eq!(Scope::of("Root cause #1, then #2", true).counted, 2);
         assert_eq!(Scope::of("Root cause #1, then #23", true).counted, 0);
+        assert_eq!(
+            &*shown("Merged PRs #1 and #2; use `#3` as a placeholder.", labels()),
+            "Merged PRs \u{2007}\u{2007}#1 and \u{2007}\u{2007}#2; use #3 as a placeholder."
+        );
+        assert_eq!(
+            &*shown("See #1; format this as `#2`.", labels()),
+            "See \u{2007}\u{2007}#1; format this as #2."
+        );
+        assert_eq!(
+            &*shown("See #1 and [step #2](https://example.com).", labels()),
+            "See \u{2007}\u{2007}#1 and step #2."
+        );
+        let start = "See #1.\n\nUse `#2 as a placeholder in this example";
+        let mut content =
+            super::super::markdown::Content::parse_labelled(start, Arc::new(labels()));
+        assert!(!content.rescope(start, true));
+        assert!(content.rescope(&format!("{start}`."), true));
     }
 
     #[test]
@@ -3179,13 +3227,21 @@ mod tests {
                 "#20",
             ),
             ("See ", format!("{OPEN} (#20)"), ".", &*titled),
-            ("See ", format!("acme/widgets#20 ({OPEN})"), ".", "#20"),
+            (
+                "See ",
+                format!("acme/widgets#20 ({OPEN})"),
+                ".",
+                "acme/widgets#20",
+            ),
         ] {
             let source = format!("{before}{twice}{after}");
             let text = paragraph(&source);
             assert_eq!(
                 &*text.plain(),
-                format!("{before}{GLYPH_SPACE}{label}{after}"),
+                format!(
+                    "{before}{GLYPH_SPACE}{}{after}",
+                    label.replace('/', "/\u{2060}")
+                ),
                 "{source}"
             );
             assert_eq!(copied(&text, 0..text.plain().len()), source);
@@ -3385,34 +3441,24 @@ mod tests {
     }
 
     #[test]
-    fn find_reads_a_known_reference_as_its_label() {
+    fn find_keeps_references_as_written_and_matches_expanded_addresses() {
         let labels = fixture();
-        assert_eq!(
-            rendition(REFERENCES, &labels).as_deref(),
-            Some("Fixed by #20, see (#21) and #9; #30 and #99 are issues.")
-        );
-        // Emphasis delimiters are not part of the words beside it.
-        assert_eq!(
-            rendition("Merged in **acme/widgets#21**.", &labels).as_deref(),
-            Some("Merged in **#21**.")
-        );
         for source in [
+            REFERENCES,
+            "Merged in **acme/widgets#21**.",
             "Run `git log --grep #20`.",
             "Not #20abc or abc#20.",
             "Unknown #30.",
             "## Heading",
+            "See [PR #20](https://example.com/notes).",
+            "See \\#20 and acme/widgets#21.",
         ] {
             assert_eq!(rendition(source, &labels), None, "{source}");
         }
         assert_eq!(rendition("Fixed by #20.", &Labels::default()), None);
-        // A link's own words show as written; an escaped `#` does not.
         assert_eq!(
-            rendition("See [PR #20](https://example.com/notes).", &labels),
-            None
-        );
-        assert_eq!(
-            rendition("See \\#20 and acme/widgets#21.", &labels).as_deref(),
-            Some("See \\#20 and #21.")
+            rendition(OPEN, &labels).as_deref(),
+            Some("#20\u{a0}Retry stalled daemon handshakes")
         );
         // An `owner/repo` holding an `h`, which an address would start with.
         let mut list = fixture_list();
@@ -3422,9 +3468,6 @@ mod tests {
             3,
             Some(("Hub sync", PullRequestState::Open, false)),
         ));
-        assert_eq!(
-            rendition("See hashi/hub#3.", &fixture::of(&list)).as_deref(),
-            Some("See hashi/\u{2060}hub#3.")
-        );
+        assert_eq!(rendition("See hashi/hub#3.", &fixture::of(&list)), None);
     }
 }

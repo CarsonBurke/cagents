@@ -156,19 +156,30 @@ impl Content {
     /// on to name the repository an earlier `#N` was in, so the caller must
     /// parse `body` again.
     pub fn rescope(&mut self, body: &str, growing: bool) -> bool {
-        // What a growing message appends changes its scope only when it, or
-        // the words it ends, can name a repository; a finished message is
-        // read whole, which also catches a body that was not appended to.
+        // Appended Markdown delimiters can also turn an earlier number into
+        // code or link text. A finished message is always read whole.
         let scoped = std::mem::replace(&mut self.scoped, body.len());
-        if growing
-            && scoped != 0
-            && scoped <= body.len()
-            && body.is_char_boundary(scoped)
-            && !body[pull_request_links::rescan_from(body, scoped)..].contains(['#', '/'])
-        {
-            return false;
-        }
-        let scope = pull_request_links::Scope::of(body, growing);
+        let scope = if let Some(appended) = body.get(scoped..).filter(|_| growing && scoped != 0) {
+            let inside_fence = self.open_fence.clone().is_some_and(|mut fence| {
+                !appended.contains(['\r', '\0']) && !fence.advance(appended)
+            });
+            let has_reference =
+                body[pull_request_links::rescan_from(body, scoped)..].contains(['#', '/']);
+            let changes_markup = !inside_fence
+                && appended.contains(['`', '[', ']', ')', ':', '>', '~'])
+                && body.contains("#1")
+                && body.contains("#2");
+            if !has_reference && !changes_markup {
+                return false;
+            }
+            if inside_fence {
+                self.state.scope.extend_open_fence(body)
+            } else {
+                pull_request_links::Scope::of(body, true)
+            }
+        } else {
+            pull_request_links::Scope::of(body, growing)
+        };
         if *self.state.scope == scope {
             return false;
         }
@@ -1393,11 +1404,7 @@ struct State {
 }
 
 fn markdown_options() -> pulldown_cmark::Options {
-    pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
-        | pulldown_cmark::Options::ENABLE_TABLES
-        | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
-        | pulldown_cmark::Options::ENABLE_TASKLISTS
+    crate::pull_request_signals::scope::MARKDOWN_OPTIONS
 }
 
 fn read_definitions(
@@ -1717,7 +1724,7 @@ fn labelled(
                 }
                 let end = echoed(range.end, &key, run.attributes).unwrap_or(range.end);
                 let copy = Uri::from(&text[range.start..end]);
-                let label = labels.reference_label(&key);
+                let label = labels.reference_label(&key, &text[range]);
                 shown.label(&label, address, run.attributes, copy);
                 from = end;
             }

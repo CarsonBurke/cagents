@@ -455,6 +455,46 @@ fn a_count_of_the_messages_own_points_names_no_pull_request() {
 }
 
 #[test]
+fn code_and_link_text_do_not_supply_ordinals_for_genuine_references() {
+    for text in [
+        "See #1; format the example as `#2`.",
+        "See #1.\n\n```sh\n#2 is a comment\n```",
+        "See #1 and [step #2](https://example.com).",
+    ] {
+        assert!(
+            of(&prose(text)).contains(&(bare(1, &[]), Relation::Mentioned)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn prose_keeps_explicit_pull_request_mentions() {
+    assert_eq!(
+        of(&prose("Merged PRs #1, #2, and #3.")),
+        [1, 2, 3].map(|number| (bare(number, &[]), Relation::Mentioned))
+    );
+    assert_eq!(
+        of(&prose(
+            "Root cause #1, root cause #2, then #3. Fixed by PR #3."
+        )),
+        [(bare(3, &[]), Relation::Mentioned)]
+    );
+    assert_eq!(
+        of(&prose(
+            "Root cause #1 and #2 (https://github.com/acme/tools/pull/2)."
+        )),
+        [
+            (key("acme", "tools", 2), Relation::Mentioned),
+            (
+                numbered_bare(2, &[("acme", "tools")], true),
+                Relation::Mentioned
+            ),
+        ]
+    );
+}
+
+#[test]
 fn a_hash_number_after_a_multibyte_character_is_read_without_panicking() {
     // A dash, accent or ideograph right before `#` is outside any token.
     let text = "Four PRs are finished (#1084–#1090).\n\
