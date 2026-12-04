@@ -1,14 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use cosmic::iced::wgpu::Backends;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 
 /// Wakes AMD render nodes while the daemon and workspace start. RADV can open
 /// any of them during adapter discovery, which blocks on runtime resume.
 /// Drop the returned sender when the first window opens or startup fails.
-pub fn start() -> Option<mpsc::Sender<()>> {
+pub fn start() -> Option<Sender<()>> {
     let iced_backend = std::env::var("ICED_BACKEND").ok();
     if !prefers_vulkan(iced_backend.as_deref(), Backends::from_env())
         || [
@@ -24,13 +24,13 @@ pub fn start() -> Option<mpsc::Sender<()>> {
         return None;
     }
 
-    let (pending, stop) = mpsc::channel();
+    let (pending, stop) = crossbeam_channel::bounded(0);
     let worker = std::thread::Builder::new()
         .name("gpu-wake".into())
-        .spawn(|| {
+        .spawn(move || {
             let nodes =
                 autosuspending_amdgpu_nodes(Path::new("/sys/class/drm"), Path::new("/dev/dri"));
-            prepare_until_window_opens(nodes, stop, open_node);
+            prepare_nodes(nodes, stop, open_node);
         });
     if let Err(error) = worker {
         tracing::debug!(%error, "Could not start GPU resume");
@@ -42,37 +42,45 @@ pub fn start() -> Option<mpsc::Sender<()>> {
 struct RenderNode {
     path: PathBuf,
     refresh_every: Option<Duration>,
-    next_open: Instant,
 }
 
-fn prepare_until_window_opens(
+fn prepare_nodes(
     mut nodes: Vec<RenderNode>,
-    stop: mpsc::Receiver<()>,
+    stop: Receiver<()>,
+    open: impl FnMut(&Path) -> std::io::Result<()> + Clone + Send + 'static,
+) {
+    let Some(last) = nodes.pop() else {
+        return;
+    };
+    // A driver can spend seconds resuming one node. Its open must not
+    // consume the refresh interval of another node.
+    for node in nodes {
+        let node_stop = stop.clone();
+        let open = open.clone();
+        let worker = std::thread::Builder::new()
+            .name("gpu-wake-node".into())
+            .spawn(move || prepare_node(node, node_stop, open));
+        if let Err(error) = worker {
+            tracing::debug!(%error, "Could not start a render node worker");
+        }
+    }
+    prepare_node(last, stop, open);
+}
+
+fn prepare_node(
+    node: RenderNode,
+    stop: Receiver<()>,
     mut open: impl FnMut(&Path) -> std::io::Result<()>,
 ) {
-    while let Some(deadline) = nodes.iter().map(|node| node.next_open).min() {
-        if stop.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            != Err(mpsc::RecvTimeoutError::Timeout)
-        {
+    while stop.try_recv() == Err(TryRecvError::Empty) {
+        // The driver puts its runtime PM reference before open returns.
+        // Refresh the deadline with another open when restore runs long.
+        let (Ok(()), Some(interval)) = (open(&node.path), node.refresh_every) else {
+            break;
+        };
+        if stop.recv_timeout(interval) != Err(RecvTimeoutError::Timeout) {
             break;
         }
-        nodes.retain_mut(|node| {
-            if node.next_open > Instant::now() {
-                return true;
-            }
-            if stop.try_recv() != Err(mpsc::TryRecvError::Empty) {
-                return false;
-            }
-
-            // The driver puts its runtime PM reference before open returns.
-            // Refresh the deadline with another open when restore runs long.
-            if let (Ok(()), Some(interval)) = (open(&node.path), node.refresh_every) {
-                node.next_open = Instant::now() + interval;
-                true
-            } else {
-                false
-            }
-        });
     }
 }
 
@@ -146,7 +154,6 @@ fn autosuspending_amdgpu_nodes(sysfs: &Path, devices: &Path) -> Vec<RenderNode> 
             Some(RenderNode {
                 path: devices.join(name),
                 refresh_every,
-                next_open: Instant::now(),
             })
         })
         .collect()
@@ -238,27 +245,79 @@ mod tests {
 
     #[test]
     fn refreshes_successful_nodes_until_the_window_opens() {
-        let (pending, stop) = mpsc::channel();
+        let (pending, stop) = crossbeam_channel::bounded(0);
         let mut pending = Some(pending);
-        let nodes = ["missing", "one-shot", "refresh"].map(|name| RenderNode {
-            path: name.into(),
-            refresh_every: (name != "one-shot").then_some(Duration::ZERO),
-            next_open: Instant::now(),
-        });
-        let mut opened = Vec::new();
-        prepare_until_window_opens(nodes.into(), stop, |node| {
-            opened.push(node.to_path_buf());
-            if opened.len() == 4 {
+        let node = RenderNode {
+            path: "refresh".into(),
+            refresh_every: Some(Duration::ZERO),
+        };
+        let mut opened = 0;
+        prepare_node(node, stop, |_| {
+            opened += 1;
+            if opened == 2 {
                 drop(pending.take());
-            }
-            if node == Path::new("missing") {
-                return Err(std::io::ErrorKind::NotFound.into());
             }
             Ok(())
         });
-        assert_eq!(
-            opened,
-            ["missing", "one-shot", "refresh", "refresh"].map(PathBuf::from)
-        );
+        assert_eq!(opened, 2);
+    }
+
+    #[test]
+    fn failed_and_one_shot_opens_do_not_repeat() {
+        let (_pending, stop) = crossbeam_channel::bounded(0);
+        for (refresh_every, outcome) in [
+            (Some(Duration::ZERO), Err(std::io::ErrorKind::NotFound)),
+            (None, Ok(())),
+        ] {
+            let node = RenderNode {
+                path: "render".into(),
+                refresh_every,
+            };
+            let mut opened = 0;
+            prepare_node(node, stop.clone(), |_| {
+                opened += 1;
+                assert_eq!(opened, 1);
+                outcome.map_err(std::io::Error::from)
+            });
+            assert_eq!(opened, 1);
+        }
+    }
+
+    #[test]
+    fn an_open_blocked_on_one_node_does_not_delay_another_nodes_refresh() {
+        let (pending, stop) = crossbeam_channel::bounded(0);
+        let (release, blocked) = crossbeam_channel::bounded::<()>(0);
+        let (slow_opened, slow_started) = crossbeam_channel::bounded(0);
+        let (fast_opened, fast_progress) = crossbeam_channel::bounded(0);
+        let nodes = [
+            RenderNode {
+                path: "slow".into(),
+                refresh_every: None,
+            },
+            RenderNode {
+                path: "fast".into(),
+                refresh_every: Some(Duration::from_millis(1)),
+            },
+        ];
+        let worker = std::thread::spawn(move || {
+            prepare_nodes(nodes.into(), stop, move |node| {
+                if node == Path::new("slow") {
+                    let _ = slow_opened.send(());
+                    let _ = blocked.recv();
+                } else {
+                    let _ = fast_opened.send(());
+                }
+                Ok(())
+            });
+        });
+
+        let timeout = Duration::from_secs(5);
+        slow_started.recv_timeout(timeout).unwrap();
+        fast_progress.recv_timeout(timeout).unwrap();
+        fast_progress.recv_timeout(timeout).unwrap();
+        drop(pending);
+        drop(release);
+        drop(fast_progress);
+        worker.join().unwrap();
     }
 }
