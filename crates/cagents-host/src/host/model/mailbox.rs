@@ -35,6 +35,10 @@ fn store_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
+fn row_constraint(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+}
+
 pub(crate) use crate::agent_execution::MESSAGE_RUN_KEY;
 const _: () = assert!(
     const_str_eq(MESSAGE_RUN_KEY, "cagents-message:"),
@@ -756,6 +760,7 @@ impl Registry {
     ) -> Result<(), AcceptanceError> {
         self.try_claim_write(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut failed_row = None;
             {
                 let sql = match outcome {
                     ClaimOutcome::KeepDelivered => {
@@ -770,10 +775,20 @@ impl Registry {
                 };
                 let mut update = tx.prepare_cached(sql)?;
                 for id in &claim.ids {
-                    update.execute(params![id.to_string(), claim.token.as_slice()])?;
+                    match update.execute(params![id.to_string(), claim.token.as_slice()]) {
+                        Ok(_) => {}
+                        // Keep valid rows settled even when one message keeps
+                        // failing. Retrying the claim only touches rows that
+                        // still carry its token.
+                        Err(error) if row_constraint(&error) && !tx.is_autocommit() => {
+                            failed_row.get_or_insert(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
-            tx.commit()
+            tx.commit()?;
+            failed_row.map_or(Ok(()), Err)
         })
     }
 
@@ -792,9 +807,7 @@ impl Registry {
         self.try_claim_write(|db| {
             match db.execute(&format!("{RESET} WHERE {ORPHANED}"), [epoch]) {
                 Ok(_) => return Ok(()),
-                Err(error)
-                    if error.sqlite_error_code()
-                        == Some(rusqlite::ErrorCode::ConstraintViolation) => {}
+                Err(error) if row_constraint(&error) => {}
                 Err(error) => return Err(error),
             }
 
@@ -809,10 +822,7 @@ impl Registry {
             for rowid in rows {
                 match reset.execute(params![epoch, rowid]) {
                     Ok(_) => {}
-                    Err(error)
-                        if error.sqlite_error_code()
-                            == Some(rusqlite::ErrorCode::ConstraintViolation) =>
-                    {
+                    Err(error) if row_constraint(&error) => {
                         failure.get_or_insert(error);
                     }
                     Err(error) => return Err(error),
@@ -2009,6 +2019,68 @@ mod tests {
             .settle_conversation_claim(&newer, ClaimOutcome::ReturnPending)
             .unwrap();
         assert_eq!(waiting(&registry, 18), [first.id, third.id]);
+    }
+
+    #[test]
+    fn a_failed_claim_row_does_not_hold_other_messages_in_the_same_prompt() {
+        for (outcome, settled) in [
+            (ClaimOutcome::KeepDelivered, State::Delivered),
+            (ClaimOutcome::ReturnPending, State::Pending),
+        ] {
+            let (mut registry, _directory) = registry();
+            let session = TerminalId::new();
+            let recipient = party(Lineage(session));
+            let blocked = message(Party::user(), recipient.clone(), 1);
+            let sibling = message(Party::user(), recipient, 2);
+            for entry in [&blocked, &sibling] {
+                registry.post_message(entry).unwrap();
+            }
+            let courier = uuid::Uuid::new_v4();
+            let claim = registry
+                .deliver_messages(&[blocked.id, sibling.id], session, 3, courier)
+                .unwrap();
+            registry
+                .db
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fail_settlement BEFORE UPDATE OF delivery_claim ON messages
+                     WHEN OLD.id = '{}' AND NEW.delivery_claim IS NULL
+                     BEGIN SELECT RAISE(ABORT, 'fixture blocked settlement'); END;",
+                    blocked.id,
+                ))
+                .unwrap();
+
+            assert!(registry.settle_conversation_claim(&claim, outcome).is_err());
+            let stored_claim = |registry: &Registry, id: MessageId| {
+                registry
+                    .db
+                    .query_row(
+                        "SELECT delivery_claim FROM messages WHERE id = ?1",
+                        [id.to_string()],
+                        |row| row.get::<_, Option<Vec<u8>>>(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(
+                stored_claim(&registry, blocked.id),
+                Some(claim.token.to_vec())
+            );
+            assert_eq!(stored_claim(&registry, sibling.id), None);
+            assert_eq!(
+                registry.message(sibling.id).unwrap().unwrap().state,
+                settled
+            );
+
+            registry
+                .db
+                .execute_batch("DROP TRIGGER fail_settlement")
+                .unwrap();
+            registry.settle_conversation_claim(&claim, outcome).unwrap();
+            assert_eq!(stored_claim(&registry, blocked.id), None);
+            assert_eq!(
+                registry.message(blocked.id).unwrap().unwrap().state,
+                settled
+            );
+        }
     }
 
     #[test]
