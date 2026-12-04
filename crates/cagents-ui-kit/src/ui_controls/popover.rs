@@ -1430,6 +1430,17 @@ pub struct MenuItem<'a, Message> {
     divider: bool,
 }
 
+impl<'a, Message: 'a> MenuItem<'a, Message> {
+    /// Transforms the message when the row is activated.
+    pub fn map<Other: 'a>(self, map: impl Fn(Message) -> Other + 'a) -> MenuItem<'a, Other> {
+        MenuItem {
+            element: self.element.map(map),
+            width: self.width,
+            divider: self.divider,
+        }
+    }
+}
+
 /// A [`popover_menu`] row: `label`, with `hint` (such as the gesture or chord
 /// that does the same) at its trailing edge, pressed for `on_press`, or
 /// dimmed and inert without it. It is the native menu's own row.

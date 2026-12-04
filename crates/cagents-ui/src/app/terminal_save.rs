@@ -416,6 +416,7 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                chat_ui::invalidate_copy_intent();
                 iced::clipboard::write(format!(
                     "Terminal save failed\nPane: {card}\nTerminal: {terminal}\n{}",
                     entry.failure.error.diagnostics

@@ -148,6 +148,7 @@ enum ObservedInput {
     Paste(String),
     Input(Vec<u8>),
     Key(crate::terminal::KeyInput),
+    Copy(uuid::Uuid),
 }
 
 pub(super) struct Peer {
@@ -159,6 +160,8 @@ pub(super) struct Peer {
     sequence: u64,
     reject_next_paste: Arc<AtomicBool>,
     reject_next_key: Arc<std::sync::Mutex<Option<ProtocolError>>>,
+    reject_next_copy: Arc<AtomicBool>,
+    reject_next_search: Arc<AtomicBool>,
     observed: crossbeam_channel::Receiver<ObservedInput>,
 }
 impl Peer {
@@ -179,6 +182,10 @@ impl Peer {
         let reject_paste = Arc::clone(&reject_next_paste);
         let reject_next_key = Arc::new(std::sync::Mutex::new(None));
         let reject_key = Arc::clone(&reject_next_key);
+        let reject_next_copy = Arc::new(AtomicBool::new(false));
+        let reject_copy = Arc::clone(&reject_next_copy);
+        let reject_next_search = Arc::new(AtomicBool::new(false));
+        let reject_search = Arc::clone(&reject_next_search);
         let (observe, observed) = crossbeam_channel::unbounded();
         let worker = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -239,6 +246,9 @@ impl Peer {
                     ClientRequest::Paste { text, .. } => Some(ObservedInput::Paste(text.clone())),
                     ClientRequest::Input { bytes, .. } => Some(ObservedInput::Input(bytes.clone())),
                     ClientRequest::Key { input, .. } => Some(ObservedInput::Key(input.clone())),
+                    ClientRequest::CopyTerminalSelection { request, .. } => {
+                        Some(ObservedInput::Copy(*request))
+                    }
                     _ => None,
                 };
                 let message = if !connected {
@@ -262,12 +272,20 @@ impl Peer {
                     && let Some(error) = reject_key.lock().unwrap().take()
                 {
                     ServerMessage::Error(error)
-                } else if matches!(request.request, ClientRequest::CopyTerminalSelection { .. }) {
-                    // Control errors carry the request ID. The hosted client
-                    // restores the exact pending operation before UI delivery.
+                } else if matches!(request.request, ClientRequest::CopyTerminalSelection { .. })
+                    && reject_copy.swap(false, Ordering::Relaxed)
+                {
                     ServerMessage::Error(ProtocolError::new(
                         ProtocolErrorCode::InvalidRequest,
                         "fixture copy refused",
+                        false,
+                    ))
+                } else if matches!(request.request, ClientRequest::SearchTerminal { .. })
+                    && reject_search.swap(false, Ordering::Relaxed)
+                {
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::InvalidRequest,
+                        "fixture search refused",
                         false,
                     ))
                 } else {
@@ -304,6 +322,8 @@ impl Peer {
             sequence: 0,
             reject_next_paste,
             reject_next_key,
+            reject_next_copy,
+            reject_next_search,
             observed,
         };
         peer.handle
@@ -737,24 +757,192 @@ fn closed_terminal_lookup_reflects_card_and_session_changes_before_rebuild() {
     assert!(app.closed_terminal_elsewhere(other, replacement));
 }
 
-#[test]
-fn clipboard_reply_is_delivered_even_when_no_metadata_changed() {
-    use cosmic::iced::futures::StreamExt;
-    let (mut app, card, mut peer) = fixture();
-    let request = uuid::Uuid::new_v4();
-    app.terminal_find.entry(card).or_default().pending_copy = Some(request);
+fn copy_range() -> crate::terminal::SearchMatch {
+    crate::terminal::SearchMatch {
+        start_row: 0,
+        start_column: 0,
+        end_row: 0,
+        end_column: 1,
+    }
+}
+
+fn click_copy_menu(app: &mut Cagents, card: CardId) {
+    use iced::runtime::{UserInterface, user_interface::Cache};
+    use iced::{Event, Point, Size, mouse};
+
+    drop(
+        app.update(Message::TerminalFind(terminal_ui::Action::Context(
+            card,
+            Point::ORIGIN,
+            Some(copy_range()),
+            None,
+        ))),
+    );
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        crate::ui_controls::menu_rows(app.terminal_menu(card).unwrap()),
+        Size::new(500.0, 500.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    ui.update(
+        &[
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(Point::new(20.0, 18.0)),
+        &mut renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    drop(ui);
+    let [copy] = messages.try_into().expect("one action from the Copy row");
+    drop(app.update(copy));
+}
+
+fn receive_copy_request(peer: &Peer) -> uuid::Uuid {
+    for _ in 0..2 {
+        match peer.observed.recv_timeout(Duration::from_secs(3)).unwrap() {
+            ObservedInput::Copy(request) => return request,
+            ObservedInput::Connect => {}
+            other => panic!("expected Copy request, received {other:?}"),
+        }
+    }
+    panic!("missing Copy request")
+}
+
+fn reply_to_copy(
+    app: &mut Cagents,
+    card: CardId,
+    peer: &mut Peer,
+    request: uuid::Uuid,
+) -> Task<Message> {
     let generation = peer.publish(Some(WireTerminalEvent::ClipboardText {
         request,
-        text: "copied output".into(),
+        text: "terminal output".into(),
     }));
-    let task = app.update(Message::TerminalWake { card, generation });
+    app.update(Message::TerminalWake { card, generation })
+}
+
+fn clipboard_effects(task: Task<Message>) -> Vec<iced::runtime::clipboard::Action> {
+    use cosmic::iced::futures::StreamExt;
+    let Some(effects) = iced::runtime::task::into_stream(task) else {
+        return Vec::new();
+    };
+    cosmic::iced::futures::executor::block_on(
+        effects
+            .filter_map(|effect| {
+                std::future::ready(match effect {
+                    iced::runtime::Action::Clipboard(action) => Some(action),
+                    _ => None,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn apply_clipboard_effects(effects: Vec<iced::runtime::clipboard::Action>) -> Vec<String> {
+    use iced::runtime::clipboard::Action;
+    effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Action::Write { contents, .. } => Some(contents),
+            Action::WriteIf {
+                contents,
+                is_current,
+            } => is_current().then_some(contents),
+            _ => None,
+        })
+        .collect()
+}
+
+fn clipboard_writes(task: Task<Message>) -> Vec<String> {
+    apply_clipboard_effects(clipboard_effects(task))
+}
+
+#[test]
+fn terminal_menu_copy_cannot_overwrite_a_newer_pane_copy() {
+    use cagents_ui_transcript::chat_ui::text_copy::{Intent, isolated_context};
+    let _context = isolated_context();
+    for reply_before_newer_copy in [false, true] {
+        let (mut app, card, mut peer) = fixture();
+        let older = Intent::begin();
+        click_copy_menu(&mut app, card);
+        assert!(
+            !older.is_current(),
+            "the menu copy entered clipboard order before its reply"
+        );
+        let request = receive_copy_request(&peer);
+        reset();
+        let waiting_write = reply_before_newer_copy
+            .then(|| clipboard_effects(reply_to_copy(&mut app, card, &mut peer, request)));
+        let newer = app.update(Message::ChatUi(chat_ui::Action::CopyLiteral(
+            "from another pane".into(),
+        )));
+        assert_eq!(clipboard_writes(newer), ["from another pane"]);
+
+        let reply = waiting_write.unwrap_or_else(|| {
+            clipboard_effects(reply_to_copy(&mut app, card, &mut peer, request))
+        });
+        assert!(apply_clipboard_effects(reply).is_empty());
+        assert!(app.terminal_find[&card].pending_copy.is_none());
+    }
+}
+
+#[test]
+fn captured_terminal_copy_key_does_not_cancel_its_own_reply() {
+    use cagents_ui_transcript::chat_ui::text_copy::isolated_context;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+    use iced::{Event, Size, mouse};
+
+    let _context = isolated_context();
+    let (mut app, card, mut peer) = fixture();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        TerminalWidget::new(peer.handle.clone())
+            .model_focused(true)
+            .select_all_request(1)
+            .on_copy(move |range| terminal_ui::copy_selection(card, range)),
+        Size::new(500.0, 500.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let event = keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("c".into()),
+        modified_key: keyboard::Key::Character("C".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+        location: keyboard::Location::Standard,
+        modifiers: if cfg!(target_os = "macos") {
+            keyboard::Modifiers::LOGO
+        } else {
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT
+        },
+        text: None,
+        repeat: false,
+    };
+    let mut messages = Vec::new();
+    let (_, statuses) = ui.update(
+        &[Event::Keyboard(event.clone())],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    assert_eq!(statuses, [iced::event::Status::Captured]);
+    let [copy] = messages.try_into().expect("one terminal copy from the key");
+    drop(app.update(copy));
+    let request = receive_copy_request(&peer);
+    app.refresh_ui.focused = false;
+    drop(app.update(Message::KeyEvent {
+        event,
+        captured: true,
+    }));
+    reset();
+    let task = reply_to_copy(&mut app, card, &mut peer, request);
     assert_eq!(counts(), (0, 0));
-    assert_eq!(app.terminal_find[&card].pending_copy, None);
-    let mut stream = iced::runtime::task::into_stream(task).expect("copy task retained");
-    let action = cosmic::iced::futures::executor::block_on(stream.next()).unwrap();
-    assert!(matches!(action, iced::runtime::Action::Clipboard(
-        iced::runtime::clipboard::Action::Write { contents, .. }
-    ) if contents == "copied output"));
+    assert_eq!(clipboard_writes(task), ["terminal output"]);
+    assert!(app.terminal_find[&card].pending_copy.is_none());
 }
 
 #[tokio::test]
@@ -823,29 +1011,11 @@ fn root_exit_keeps_the_live_descendant_surface_and_controls() {
     assert_eq!((counts(), CHROME_SYNCS.get()), ((0, 0), 1));
 }
 
-#[test]
-fn terminal_control_failure_reports_a_notice_and_clears_pending_copy() {
-    let (mut app, card, peer) = fixture();
-    let request = uuid::Uuid::new_v4();
-    app.terminal_find.entry(card).or_default().pending_copy = Some(request);
-    peer.handle
-        .copy_selection(
-            request,
-            crate::terminal::SearchMatch {
-                start_row: 0,
-                start_column: 0,
-                end_row: 0,
-                end_column: 1,
-            },
-        )
-        .unwrap();
+fn deliver_control_failure(app: &mut Cagents, card: CardId, peer: &Peer, expected: &str) {
     let events = peer.handle.events();
     let deadline = Instant::now() + Duration::from_secs(3);
     while events.is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "actual failed Copy request reply"
-        );
+        assert!(Instant::now() < deadline, "hosted control failure");
         thread::sleep(Duration::from_millis(1));
     }
     drop(app.update(Message::TerminalWake {
@@ -853,17 +1023,64 @@ fn terminal_control_failure_reports_a_notice_and_clears_pending_copy() {
         generation: peer.handle.generation(),
     }));
     assert_eq!(counts(), (1, 1));
-    assert_eq!(app.terminal_find[&card].pending_copy, None);
     assert!(
         app.notices
             .entries
             .iter()
-            .any(|notice| notice.notice.message == "fixture copy refused")
+            .any(|notice| notice.notice.message == expected)
     );
     assert!(matches!(
         app.cards.get(&card),
         Some(CardRuntime::Terminal(_))
     ));
+}
+
+#[test]
+fn terminal_search_failure_leaves_copy_pending() {
+    use cagents_ui_transcript::chat_ui::text_copy::isolated_context;
+    let _context = isolated_context();
+    for worker_failure in [false, true] {
+        let (mut app, card, mut peer) = fixture();
+        click_copy_menu(&mut app, card);
+        let request = receive_copy_request(&peer);
+        peer.reject_next_search
+            .store(!worker_failure, Ordering::Relaxed);
+        drop(app.update(Message::TerminalFind(terminal_ui::Action::Query(
+            card,
+            "needle".into(),
+        ))));
+        if worker_failure {
+            peer.publish(Some(WireTerminalEvent::Error {
+                operation: "search terminal".into(),
+                message: "fixture search refused".into(),
+            }));
+        }
+        reset();
+        deliver_control_failure(&mut app, card, &peer, "fixture search refused");
+        assert_eq!(
+            clipboard_writes(reply_to_copy(&mut app, card, &mut peer, request)),
+            ["terminal output"]
+        );
+    }
+}
+
+#[test]
+fn an_earlier_copy_failure_cannot_discard_a_newer_copy_request() {
+    use cagents_ui_transcript::chat_ui::text_copy::isolated_context;
+    let _context = isolated_context();
+    let (mut app, card, mut peer) = fixture();
+    peer.reject_next_copy.store(true, Ordering::Relaxed);
+    click_copy_menu(&mut app, card);
+    let earlier = receive_copy_request(&peer);
+    click_copy_menu(&mut app, card);
+    let newer = receive_copy_request(&peer);
+    reset();
+    deliver_control_failure(&mut app, card, &peer, "fixture copy refused");
+    assert!(clipboard_writes(reply_to_copy(&mut app, card, &mut peer, earlier)).is_empty());
+    assert_eq!(
+        clipboard_writes(reply_to_copy(&mut app, card, &mut peer, newer)),
+        ["terminal output"]
+    );
 }
 
 #[test]

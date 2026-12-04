@@ -86,7 +86,7 @@ pub fn compatible(captured: &chat::TextCopySource, current: &chat::TextCopySourc
 /// All production UI surfaces share one clipboard intent context. An
 /// [`Intent`] owns its context, so polling its task never depends on
 /// thread-local state.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Context(Arc<AtomicU64>);
 
 impl Context {
@@ -117,7 +117,7 @@ pub fn invalidate() {
 /// A copy whose clipboard contents are produced later, off the UI thread.
 /// Starting one supersedes older copies, and any newer copy (including a
 /// widget's own selection copy) supersedes it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Intent {
     context: Context,
     intent: u64,
@@ -133,6 +133,12 @@ impl Intent {
     /// Whether no copy has started since this one.
     pub fn is_current(&self) -> bool {
         self.context.is_current(self.intent)
+    }
+
+    /// Writes already resolved text if this is still the newest copy when
+    /// the windowing shell writes to the clipboard.
+    pub fn write_literal<Message: Send + 'static>(self, text: String) -> Task<Message> {
+        iced::runtime::clipboard::write_if(text, move || self.is_current()).map(cosmic::Action::App)
     }
 
     /// Writes `contents`, if this is still the newest copy when the effect is

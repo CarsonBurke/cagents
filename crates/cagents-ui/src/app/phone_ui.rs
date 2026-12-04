@@ -505,7 +505,10 @@ impl Cagents {
                     Err,
                 )
             }
-            Action::Copy(text) => iced::clipboard::write(text).map(cosmic::Action::App),
+            Action::Copy(text) => {
+                chat_ui::invalidate_copy_intent();
+                iced::clipboard::write(text).map(cosmic::Action::App)
+            }
         }
     }
 
