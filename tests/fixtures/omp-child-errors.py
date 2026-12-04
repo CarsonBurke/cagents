@@ -31,6 +31,7 @@ marked fixture home. It writes nothing.
 import json
 from base64 import b64encode
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -228,7 +229,7 @@ class Peer:
             return
         self.background_reply(request, user if scenario == "yield-before-result" else None)
 
-    def background_reply(self, request, hold):
+    def background_reply(self, request, hold, *, switched=False):
         self.send({"type": "agent_start"})
         self.clock += 1
         text = "The background file scan is still working." if hold else "The background file scan finished."
@@ -244,6 +245,10 @@ class Peer:
             self.send({"type": "prompt_result", "id": request["id"], "status": "error",
                        "agentInvoked": True, "sessionSettled": False,
                        "error": {"message": "The prompt reached its cost cap."}})
+            if switched:
+                # Keep the new turn active long enough to observe the notice
+                # before the pane's next completion replaces it.
+                time.sleep(3)
             self.send({"type": "agent_end", "isTerminal": True, "messages": [background]})
 
     def finish(self, user, reply, *, announce_retry=False):
@@ -329,9 +334,6 @@ class Peer:
             self.answer(request, {"level": request.get("level", "events")})
         elif kind == "get_state":
             self.answer(request, self.state())
-            if self.switched_prompt is not None:
-                prompt, self.switched_prompt = self.switched_prompt, None
-                self.background_reply(prompt, None)
         elif kind == "get_available_models":
             self.answer(request, {"models": [self.state()["model"]]})
         elif kind == "get_available_commands":
@@ -340,6 +342,11 @@ class Peer:
             self.answer(request, {"tokens": {"input": 0, "output": 0}})
         elif kind == "get_messages_page":
             self.history_page(request)
+            # History is requested only after the app accepts the new session.
+            # An older get_state can still be queued when the switch occurs.
+            if self.switched_prompt is not None:
+                prompt, self.switched_prompt = self.switched_prompt, None
+                self.background_reply(prompt, None, switched=True)
         elif kind == "get_subagents":
             if self.large_history:
                 self.answer(request, {"subagents": []})
