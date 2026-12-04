@@ -2403,20 +2403,36 @@ impl Cagents {
     /// Asks the service to prepare the conversation the pane `card` is
     /// reopening, for its current attempt.
     fn prepare_reopening(&mut self, card: CardId) -> Task<Message> {
-        self.prepare_reopening_at(card, || {
-            let socket = crate::terminal::ipc::daemon_socket_path()?;
-            let local = (!crate::device::is_remote())
-                .then(crate::daemon::RuntimePaths::discover)
-                .and_then(Result::ok)
-                .filter(|paths| paths.socket == socket);
-            Ok((socket, local))
-        })
+        self.prepare_reopening_at(
+            card,
+            || {
+                let socket = crate::terminal::ipc::daemon_socket_path()?;
+                let local = (!crate::device::is_remote())
+                    .then(crate::daemon::RuntimePaths::discover)
+                    .and_then(Result::ok)
+                    .filter(|paths| paths.socket == socket);
+                Ok((socket, local))
+            },
+            |socket| {
+                let ready = crate::terminal::connect_ready_daemon_for_explicit_action()
+                    .map_err(|error| error.to_string())?;
+                if ready.socket.as_path() != socket {
+                    return Err(
+                        "The selected service changed while reopening this conversation".into(),
+                    );
+                }
+                Ok(ready.client)
+            },
+        )
     }
 
     fn prepare_reopening_at(
         &mut self,
         card: CardId,
         locate: impl FnOnce() -> std::io::Result<(PathBuf, Option<crate::daemon::RuntimePaths>)>
+        + Send
+        + 'static,
+        connect_local: impl FnOnce(&Path) -> Result<crate::control::ControlClient, String>
         + Send
         + 'static,
     ) -> Task<Message> {
@@ -2449,24 +2465,40 @@ impl Cagents {
                             && !crate::daemon::HostLease::is_held(paths)
                                 .map_err(|error| error.to_string())?
                         {
-                            // With no listening socket or inventory owner,
-                            // this daemon's anonymous archive is already
-                            // gone. The ordinary successor may start it.
-                            return Ok((None, Ok(None)));
+                            let boot = crate::daemon::read_boot_id()
+                                .map_err(|error| error.to_string())?;
+                            if source.proof.as_ref().is_some_and(|proof| proof.boot_id == boot) {
+                                // Ask the successor for the old receipt before
+                                // starting another provider execution.
+                                connect_local(&socket)?
+                            } else {
+                                return Ok((None, Ok(None)));
+                            }
+                        } else {
+                            return Err(crate::control::ControlError::Connect(error).to_string());
                         }
-                        return Err(crate::control::ControlError::Connect(error).to_string());
                     }
                     Err(error) => return Err(error.to_string()),
                 };
                 let source_id = source.id;
                 let completed = if !source.native_continuity.retains_provider()
-                    && source.proof.as_ref() == Some(client.proof())
+                    && source.proof.as_ref().is_some_and(|proof| {
+                        proof.is_complete() && proof.boot_id == client.proof().boot_id
+                    })
                 {
                     // A failed read from the owner is not evidence of an
                     // empty queue. Leave this history row available to Retry.
-                    client
-                        .read_exited_chat_queue(source.clone())
-                        .map_err(|error| error.to_string())?
+                    match client.read_exited_chat_queue(source.clone()) {
+                        Ok(queue) => queue,
+                        // An older, still-running daemon rejects a previous
+                        // incarnation's descriptor before it can look for a receipt.
+                        Err(crate::control::ControlError::Remote {
+                            code: crate::terminal::ipc::ProtocolErrorCode::ProofMismatch,
+                            retryable: false,
+                            ..
+                        }) if source.proof.as_ref() != Some(client.proof()) => None,
+                        Err(error) => return Err(error.to_string()),
+                    }
                 } else {
                     None
                 };
@@ -5209,9 +5241,11 @@ mod tests {
             let (card, _) = reopening(&app);
             assert!(app.resume_ui.reopening[&card].direct_history);
 
-            let task = app.prepare_reopening_at(card, move || {
-                Ok((paths.socket.clone(), local.then_some(paths)))
-            });
+            let task = app.prepare_reopening_at(
+                card,
+                move || Ok((paths.socket.clone(), local.then_some(paths))),
+                |_| panic!("a different boot cannot have a local receipt"),
+            );
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -5242,6 +5276,136 @@ mod tests {
                 assert!(app.reopen_failed(card), "{case}");
                 assert!(!app.chat_start_began(card), "{case}");
             }
+        }
+    }
+
+    #[test]
+    fn direct_history_reads_the_exact_receipt_from_a_same_boot_successor() {
+        use crate::terminal::ipc::{
+            ClientEnvelope, ClientRequest, ExitedQueuePage, PROTOCOL_VERSION, ProtocolError,
+            ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse, read_frame,
+            write_frame,
+        };
+        use std::os::unix::net::UnixStream;
+
+        for legacy in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let paths = crate::daemon::RuntimePaths {
+                directory: directory.path().into(),
+                socket: directory.path().join("daemon.sock"),
+                lock: directory.path().join("cagentsd.lock"),
+            };
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let mut entry = saved(directory.path());
+            let boot = crate::daemon::read_boot_id().unwrap();
+            entry.session.proof.as_mut().unwrap().boot_id = boot.clone();
+            let source = entry.session.clone();
+            let (writer, _) =
+                SessionRuntime::open(directory.path().join("history.sqlite3"), boot.clone())
+                    .unwrap();
+            app.session = Some(writer);
+            drop(app.resume_saved_conversation(entry));
+            let (card, _) = reopening(&app);
+
+            let (window, mut daemon) = UnixStream::pair().unwrap();
+            daemon
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let queue = exited_queue([chat::QueuedMessage::new(
+                "held".into(),
+                "Unsent text".into(),
+            )]);
+            let bytes = postcard::to_stdvec(&*queue).unwrap();
+            let peer = std::thread::spawn(move || {
+                let proof = crate::model::HostSessionProof {
+                    host_session_id: "successor".into(),
+                    boot_id: boot,
+                    host_incarnation: "new-incarnation".into(),
+                };
+                let response = |id, message| ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(id),
+                    proof: proof.clone(),
+                    message,
+                };
+                let hello: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+                assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+                write_frame(
+                    &mut daemon,
+                    &response(
+                        hello.request_id,
+                        ServerMessage::Response {
+                            response: ServerResponse::Connected {
+                                proof: proof.clone(),
+                                resumed: vec![],
+                            },
+                        },
+                    ),
+                )
+                .unwrap();
+                let request: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+                assert_eq!(request.proof.as_ref(), Some(&proof));
+                assert_eq!(
+                    request.request,
+                    ClientRequest::ChatReadExitedQueue {
+                        source: source.clone(),
+                        execution: None,
+                    }
+                );
+                let reply = if legacy {
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::ProofMismatch,
+                        "old owner's proof",
+                        false,
+                    ))
+                } else {
+                    ServerMessage::Response {
+                        response: ServerResponse::ChatExitedQueue {
+                            source: source.id,
+                            queued: Some(ExitedQueuePage {
+                                receipt: uuid::Uuid::new_v4(),
+                                total: bytes.len() as u32,
+                                offset: 0,
+                                bytes,
+                            }),
+                        },
+                    }
+                };
+                write_frame(&mut daemon, &response(request.request_id, reply)).unwrap();
+            });
+            let socket = paths.socket.clone();
+            let task = app.prepare_reopening_at(
+                card,
+                move || Ok((paths.socket.clone(), Some(paths))),
+                move |expected_socket| {
+                    assert_eq!(expected_socket, socket.as_path());
+                    crate::control::ControlClient::from_stream(window).map_err(|e| e.to_string())
+                },
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut output = iced::runtime::task::into_stream(task).unwrap();
+            let message = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), output.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+            let iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(
+                Action::Prepared(preparing, _, result, recovered),
+            ))) = message
+            else {
+                panic!("expected History preparation");
+            };
+            assert_eq!(preparing, card);
+            assert!(result.unwrap().is_some());
+            assert_eq!(
+                recovered.map(|receipt| receipt.receipt().clone()),
+                (!legacy).then_some((*queue).clone())
+            );
+            peer.join().unwrap();
         }
     }
 

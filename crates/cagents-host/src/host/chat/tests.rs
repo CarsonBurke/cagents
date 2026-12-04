@@ -191,22 +191,7 @@ fn close_archives_an_acp_queue_published_during_teardown_and_retries_storage_fai
     let provider = directory.path().join("agy");
     fs::write(
         &provider,
-        r#"#!/bin/sh
-while IFS= read -r frame; do
-    case "$frame" in
-        *'"method":"initialize"'*)
-            printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}' ;;
-        *'"method":"session/new"'*)
-            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ended-acp-conversation"}}' ;;
-        *'"method":"session/prompt"'*)
-            [ ! -f received-prompt ] || exit 10
-            : > received-prompt ;;
-        *'"method":"session/cancel"'*)
-            : > received-close
-            exit 0 ;;
-    esac
-done
-"#,
+        include_str!("../../../../../tests/fixtures/exited-acp-queue.sh"),
     )
     .unwrap();
     fs::set_permissions(&provider, PermissionsExt::from_mode(0o700)).unwrap();
@@ -265,6 +250,13 @@ done
     // Refuse publication of the archive on the first attempt. This is the
     // isolated child's own runtime directory, never the user's running daemon.
     let runtime = crate::daemon::RuntimePaths::discover().unwrap().directory;
+    {
+        let mut state = host.lock().unwrap();
+        state.exited_queue_archive = Arc::new(queue_transfer::Archive::new(
+            &runtime,
+            state.proof().boot_id.clone(),
+        ));
+    }
     let saved = runtime.with_extension("archive-test-saved");
     let had_runtime = runtime.exists();
     if had_runtime {

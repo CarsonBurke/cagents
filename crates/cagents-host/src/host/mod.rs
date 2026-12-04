@@ -1397,6 +1397,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             |dirs| dirs.data_dir().to_path_buf(),
         );
     let mut state = HostState::new(proof);
+    state.exited_queue_archive = Arc::new(chat::queue_transfer::Archive::new(
+        &paths.directory,
+        state.proof().boot_id.clone(),
+    ));
     #[cfg(not(target_os = "linux"))]
     let managed_candidate = false;
     #[cfg(target_os = "linux")]

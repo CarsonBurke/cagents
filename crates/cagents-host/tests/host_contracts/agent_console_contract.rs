@@ -1014,6 +1014,166 @@ fn chat_delivery_survives_daemon_restart() {
     );
 }
 
+#[test]
+fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
+    use cagents::{
+        agent::Provider,
+        chat::{Command, Launch, PromptMode},
+        control::ControlClient,
+        model::{LaunchRecipe, TerminalId},
+    };
+
+    let mut fixture = Fixture::with_programs(|root| {
+        Fixture::install_program(
+            root,
+            "agy",
+            include_str!("../../../../tests/fixtures/exited-acp-queue.sh"),
+        );
+    });
+    let project = fixture.root.path().join("project");
+    let socket = fixture.socket_path();
+    let mut wire = ChatWire::connect(&socket);
+    let chat_id = TerminalId::new();
+    let ServerResponse::ChatAttached { session, .. } = wire.request(ClientRequest::ChatStart {
+        session: Session {
+            id: chat_id,
+            launch: Launch {
+                provider: Provider::Antigravity,
+                recipe: LaunchRecipe {
+                    program: fixture.root.path().join("bin/agy").to_str().unwrap().into(),
+                    arguments: Vec::new(),
+                    working_directory: project.clone(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        },
+        source: None,
+        terminate_source: false,
+        execution_environment: Default::default(),
+    }) else {
+        panic!("expected the direct fixture chat");
+    };
+    wire.attach_visible(session.clone());
+    let snapshot = |wire: &mut ChatWire| {
+        let ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } = wire.request(ClientRequest::ChatRead {
+            chat_id,
+            after_generation: None,
+        })
+        else {
+            panic!("missing direct fixture snapshot");
+        };
+        snapshot
+    };
+    let wait = |ready: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "direct fixture did not advance");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&mut || snapshot(&mut wire).ready);
+    let send = |wire: &mut ChatWire, mode, text| {
+        assert!(matches!(
+            wire.request(ClientRequest::ChatCommand {
+                chat_id,
+                command: Command::Prompt {
+                    text,
+                    attachments: Vec::new(),
+                    mode
+                },
+            }),
+            ServerResponse::Accepted
+        ));
+    };
+    send(
+        &mut wire,
+        PromptMode::Send,
+        "Start a turn that will stay open".into(),
+    );
+    wait(&mut || project.join("received-prompt").is_file());
+    let text = "Unsent input held during the active turn. ".repeat(1024);
+    send(&mut wire, PromptMode::Queue, text.clone());
+    let [queued] = &snapshot(&mut wire).queued_messages[..] else {
+        panic!("expected one held prompt");
+    };
+    let id = queued.id.clone();
+    let ServerResponse::ChatClosed {
+        chat_id: closed,
+        snapshot,
+    } = wire.request(ClientRequest::ChatClose { chat_id })
+    else {
+        panic!("direct fixture chat did not close");
+    };
+    assert_eq!(closed, chat_id);
+    assert!(
+        wire.try_request(ClientRequest::ChatRead {
+            chat_id,
+            after_generation: None
+        })
+        .is_err()
+    );
+    let mut current = session.clone();
+    current.launch.session_id = snapshot.session_id.clone();
+    current.native_continuity = snapshot.native_continuity.clone();
+
+    // The old record has been removed and the window has never read its queue.
+    drop(wire);
+    fixture.restart_daemon();
+    let mut reader = ControlClient::connect(&socket).unwrap();
+    let predecessor = session.proof.as_ref().unwrap();
+    assert_ne!(reader.proof(), predecessor);
+    assert_eq!(reader.proof().boot_id, predecessor.boot_id);
+    let mut different = current.clone();
+    different
+        .launch
+        .recipe
+        .arguments
+        .push("another launch".into());
+    assert!(
+        reader
+            .read_exited_chat_queue(different.clone())
+            .unwrap()
+            .is_none()
+    );
+    reader
+        .commit_exited_chat_queue(different, vec![id.clone()])
+        .unwrap();
+    reader
+        .commit_exited_chat_queue(current.clone(), vec!["another-input".into()])
+        .unwrap();
+    for source in [session, current.clone()] {
+        let receipt = reader.read_exited_chat_queue(source).unwrap().unwrap();
+        let [recovered] = &receipt.messages[..] else {
+            panic!("expected one recovered prompt");
+        };
+        assert_eq!(recovered.id, id);
+        assert_eq!(recovered.text, text);
+    }
+    reader
+        .commit_exited_chat_queue(current.clone(), vec![id.clone()])
+        .unwrap();
+    drop(reader);
+    fixture.restart_daemon();
+    let mut reader = ControlClient::connect(&socket).unwrap();
+    assert!(
+        reader
+            .read_exited_chat_queue(current.clone())
+            .unwrap()
+            .is_none()
+    );
+    reader.commit_exited_chat_queue(current, vec![id]).unwrap();
+}
+
 /// A confirmed update stops an agent's turn, and its daemon is killed
 /// before the provider says the turn stopped. The next daemon hears it from
 /// the retained provider and carries the turn on as the same run once the
