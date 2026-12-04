@@ -13,6 +13,10 @@
 use super::*;
 use std::sync::Weak;
 
+mod page;
+use page::Page;
+pub(super) use page::{FenceContext, Scan as FenceCheckpoint};
+
 /// The largest message read whole. Every message presented costs the view
 /// work for each of its blocks on every frame; the store's window bounds that
 /// work, so a message read whole may add at most another window's worth.
@@ -71,6 +75,7 @@ struct Span {
     key: Key,
     start: usize,
     end: usize,
+    fence: Option<FenceContext>,
 }
 
 struct Merged {
@@ -79,17 +84,47 @@ struct Merged {
     item: Arc<chat::Item>,
 }
 
-#[derive(Default)]
-struct Page {
-    cuts: HashMap<usize, Option<usize>>,
-    rows: HashMap<PageSlice, Arc<chat::Item>>,
+/// Presentation context for a row starting inside a fenced block. Its source
+/// remains the verbatim byte slice, including when copied or extended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Fence {
+    marker: u8,
+    length: usize,
+    indent: u8,
+    language: [u8; 32],
+    language_len: u8,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-struct PageSlice {
-    parts: Vec<usize>,
-    skip: usize,
-    stop: usize,
+impl Fence {
+    fn write_opener(self, text: &mut String) {
+        text.extend(std::iter::repeat_n(' ', self.indent as usize));
+        text.extend(std::iter::repeat_n(char::from(self.marker), self.length));
+        if let Ok(language) = std::str::from_utf8(&self.language[..self.language_len as usize]) {
+            text.push_str(language);
+        }
+        text.push('\n');
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Seam {
+    Paragraph,
+    Forced,
+}
+
+/// Geometry and parser context owned by the presented snapshot, including
+/// while its raw parts and preparation caches are evicted.
+#[derive(Default)]
+pub(super) struct Layout {
+    pub(super) middle: Option<usize>,
+    pub(super) continuations: HashMap<usize, Seam>,
+    pub(super) fences: HashMap<usize, FenceContext>,
+}
+
+struct Prefix {
+    source: chat::TextCopySource,
+    checkpoint: Option<FenceCheckpoint>,
+    attempts: u32,
 }
 
 #[derive(Default)]
@@ -97,10 +132,11 @@ pub(super) struct State {
     hydrated: HashMap<Key, Hydrated>,
     failures: HashMap<Key, u32>,
     request: Option<(chat::TextCopySource, u32)>,
+    prefix_request: Option<(chat::TextCopySource, u32)>,
+    prefix_result: Option<Prefix>,
     merged: HashMap<String, Merged>,
     page: Page,
-    /// The presented row containing the store's paging pivot.
-    middle: Option<usize>,
+    layout: Arc<Layout>,
     /// Spans of presented items that are still alive, by item address.
     spans: HashMap<usize, (Weak<chat::Item>, Span)>,
     /// The last publication projected, the state it was projected under, and
@@ -125,114 +161,6 @@ fn text(item: &chat::Item) -> Option<(&str, bool, chat::Phase)> {
             phase,
         } => Some((text, *thinking, *phase)),
         _ => None,
-    }
-}
-
-/// A blank line ends a paragraph, including when it contains indentation or
-/// uses CRLF. The first line of a storage part can be a partial line.
-fn last_paragraph_end(body: &str) -> Option<usize> {
-    let mut newlines = memchr::memrchr_iter(b'\n', body.as_bytes());
-    let mut end = newlines.next()?;
-    for start in newlines {
-        if body.as_bytes()[start + 1..end]
-            .iter()
-            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
-        {
-            let tail = &body[end + 1..];
-            // A fence may still be open here, even if it closes in the next
-            // part. Keep this part together when we see a fence marker or
-            // when the tail could continue HTML, a list, an indented block,
-            // or a reference defined before the blank line.
-            let line = tail.lines().next().unwrap_or_default();
-            return (!body.contains("```")
-                && !body.contains("~~~")
-                && !tail.contains('<')
-                && !body[..end].contains("]:")
-                && !line.starts_with([' ', '\t', '>', '-', '+', '*'])
-                && !line
-                    .trim_start_matches(|ch: char| ch.is_ascii_digit())
-                    .starts_with(['.', ')']))
-            .then_some(end + 1);
-        }
-        end = start;
-    }
-    None
-}
-
-impl Page {
-    /// Use the last complete separator in each part and carry its unfinished
-    /// paragraph into the next row. Parts without a separator stay together.
-    /// A row keeps the ID of the part it starts at (before borrowing its
-    /// predecessor's tail), and overlapping windows reuse the same rows.
-    fn rows(
-        &mut self,
-        previous: &mut Self,
-        parts: &[Arc<chat::Item>],
-    ) -> Vec<(usize, Arc<chat::Item>)> {
-        let mut rows = Vec::with_capacity(parts.len());
-        let mut first = 0;
-        let mut skip = 0;
-        for (index, part) in parts.iter().enumerate() {
-            let (body, thinking, phase) = text(part).expect("a run holds only text");
-            let stop = if index + 1 == parts.len() {
-                body.len()
-            } else {
-                let address = Arc::as_ptr(part) as usize;
-                let cut = previous
-                    .cuts
-                    .remove(&address)
-                    .unwrap_or_else(|| last_paragraph_end(body));
-                self.cuts.insert(address, cut);
-                let Some(cut) = cut else { continue };
-                cut
-            };
-            let anchor = &parts[if skip == 0 { first } else { first + 1 }];
-            if first == index && skip == 0 && stop == body.len() {
-                rows.push((index, part.clone()));
-            } else {
-                let inputs = &parts[first..=index];
-                let slice = PageSlice {
-                    parts: inputs
-                        .iter()
-                        .map(|part| Arc::as_ptr(part) as usize)
-                        .collect(),
-                    skip,
-                    stop,
-                };
-                let row = previous.rows.remove(&slice).unwrap_or_else(|| {
-                    let mut joined = String::new();
-                    for (offset, part) in inputs.iter().enumerate() {
-                        let (body, ..) = text(part).expect("a run holds only text");
-                        let start = if offset == 0 { skip } else { 0 };
-                        let end = if offset + 1 == inputs.len() {
-                            stop
-                        } else {
-                            body.len()
-                        };
-                        joined.push_str(&body[start..end]);
-                    }
-                    Arc::new(chat::Item {
-                        id: anchor.id.clone(),
-                        role: anchor.role,
-                        at: anchor.at,
-                        started_at: anchor.started_at,
-                        content: ItemContent::Text {
-                            text: joined,
-                            thinking,
-                            phase,
-                        },
-                    })
-                });
-                self.rows.insert(slice, row.clone());
-                rows.push((index, row));
-            }
-            (first, skip) = if stop == body.len() {
-                (index + 1, 0)
-            } else {
-                (index, stop)
-            };
-        }
-        rows
     }
 }
 
@@ -359,6 +287,7 @@ impl State {
                     && old.key == new.key
                     && old.start == new.start
                     && old.end <= new.end
+                    && old.fence == new.fence
             }
             _ => false,
         }
@@ -371,7 +300,10 @@ impl State {
     pub(super) fn supersedes(&self, previous: &Arc<chat::Item>, current: &Arc<chat::Item>) -> bool {
         match (self.span(previous), self.span(current)) {
             (Some(old), Some(new)) => {
-                old.item == new.item && old.key == new.key && old.end <= new.end
+                old.item == new.item
+                    && old.key == new.key
+                    && old.end <= new.end
+                    && old.fence == new.fence
             }
             _ => false,
         }
@@ -393,12 +325,13 @@ impl State {
         let mut projected_sources = Vec::with_capacity(sources.len());
         let mut merged = HashMap::new();
         let mut page = Page::default();
+        let mut prefix_request = None;
         let mut wanted = Vec::new();
         let mut needed = HashSet::new();
         let mut spans = Vec::new();
         let mut changed = false;
         let raw_middle = raw.items.len() / 2;
-        let mut middle = None;
+        let mut layout = Layout::default();
         let mut index = 0;
         while index < raw.items.len() {
             let source = aligned_sources.and_then(|sources| sources[index].as_ref());
@@ -436,18 +369,57 @@ impl State {
                 (hydrated, readable && !exhausted)
             });
             if let Some(run) = &run
-                && run.start > 0
-                && run.parts.len() > 1
+                && (run.start > 0
+                    || source.is_some_and(|source| source.bytes as usize > READ_BYTES))
                 && run.end - run.start <= preparation::SOURCE_BYTES
                 && matches!(&hydrated, Some((None, false)))
             {
                 let raw_parts = &raw.items[run.parts.clone()];
+                let prefix = source
+                    .filter(|_| run.start != 0 && run.start <= READ_BYTES)
+                    .map(|source| chat::TextCopySource {
+                        bytes: run.start as u64,
+                        ..source.clone()
+                    });
+                let initial = prefix.as_ref().and_then(|prefix| {
+                    if self.page.knows(key.as_ref(), run.start) {
+                        return None;
+                    }
+                    let previous = self
+                        .prefix_result
+                        .as_ref()
+                        .filter(|read| &read.source == prefix);
+                    if let Some(checkpoint) = previous.and_then(|read| read.checkpoint) {
+                        return Some(checkpoint);
+                    }
+                    let attempts = previous.map_or(0, |read| read.attempts);
+                    if attempts < ATTEMPTS {
+                        prefix_request.get_or_insert_with(|| (prefix.clone(), attempts));
+                    }
+                    None
+                });
                 let mut at = run.start;
-                for (offset, (last, item)) in
-                    page.rows(&mut self.page, raw_parts).into_iter().enumerate()
+                for (
+                    offset,
+                    page::Row {
+                        last,
+                        item,
+                        fence,
+                        seam,
+                    },
+                ) in page
+                    .rows(&mut self.page, raw_parts, key.as_ref(), run.start, initial)
+                    .into_iter()
+                    .enumerate()
                 {
                     if index + last >= raw_middle {
-                        middle.get_or_insert(items.len());
+                        layout.middle.get_or_insert(items.len());
+                    }
+                    if let Some(seam) = seam {
+                        layout.continuations.insert(items.len(), seam);
+                    }
+                    if let Some(fence) = fence {
+                        layout.fences.insert(items.len(), fence);
                     }
                     let end = at + text(&item).expect("a page holds only text").0.len();
                     if let Some(key) = &key {
@@ -458,6 +430,7 @@ impl State {
                                 key: key.clone(),
                                 start: at,
                                 end,
+                                fence,
                             },
                         ));
                     }
@@ -497,7 +470,7 @@ impl State {
             let Some((run, (hydrated, _))) = run else {
                 for (offset, item) in raw.items[index..unjoined].iter().enumerate() {
                     if index + offset >= raw_middle {
-                        middle.get_or_insert(items.len());
+                        layout.middle.get_or_insert(items.len());
                     }
                     let key = aligned_sources
                         .and_then(|sources| sources[index + offset].as_ref())
@@ -513,6 +486,7 @@ impl State {
                                 key,
                                 start,
                                 end,
+                                fence: None,
                             },
                         ));
                     }
@@ -568,6 +542,7 @@ impl State {
                         key: key.clone(),
                         start,
                         end,
+                        fence: None,
                     },
                 ));
             }
@@ -580,7 +555,7 @@ impl State {
                 },
             );
             if run.parts.end > raw_middle {
-                middle.get_or_insert(items.len());
+                layout.middle.get_or_insert(items.len());
             }
             items.push(item);
             if aligned {
@@ -591,7 +566,8 @@ impl State {
         }
         self.merged = merged;
         self.page = page;
-        self.middle = middle;
+        self.prefix_request = prefix_request;
+        self.layout = Arc::new(layout);
         self.spans.retain(|_, (item, _)| item.strong_count() > 0);
         for (item, span) in spans {
             self.record(&item, span);
@@ -695,8 +671,30 @@ impl State {
         self.last.as_ref().map(|(raw, ..)| raw.clone())
     }
 
-    pub(super) fn middle(&self) -> Option<usize> {
-        self.middle
+    pub(super) fn layout(&self) -> Arc<Layout> {
+        self.layout.clone()
+    }
+
+    pub(super) fn complete_prefix(
+        &mut self,
+        source: chat::TextCopySource,
+        checkpoint: Option<FenceCheckpoint>,
+    ) -> bool {
+        let Some((_, attempt)) = self
+            .prefix_request
+            .as_ref()
+            .filter(|(requested, _)| requested == &source)
+        else {
+            return false;
+        };
+        self.prefix_result = Some(Prefix {
+            source,
+            checkpoint,
+            attempts: attempt + 1,
+        });
+        self.prefix_request = None;
+        self.epoch = self.epoch.wrapping_add(1);
+        true
     }
 
     /// Drops every body this state holds: a hidden pane keeps none.
@@ -712,6 +710,7 @@ pub(super) struct Read {
     handle: Arc<ClientHandle>,
     source: chat::TextCopySource,
     attempt: u32,
+    prefix: bool,
     /// Not part of the read's identity.
     slots: Arc<tokio::sync::Semaphore>,
 }
@@ -721,6 +720,7 @@ impl PartialEq for Read {
             && Arc::ptr_eq(&self.handle, &other.handle)
             && self.source == other.source
             && self.attempt == other.attempt
+            && self.prefix == other.prefix
     }
 }
 impl Eq for Read {}
@@ -734,11 +734,22 @@ impl std::hash::Hash for Read {
         self.source.revision.hash(state);
         self.source.bytes.hash(state);
         self.attempt.hash(state);
+        self.prefix.hash(state);
     }
 }
 
 pub(super) fn subscriptions(runtime: &Runtime) -> Option<Subscription<Message>> {
-    let (source, attempt) = runtime.logical_prose.request()?;
+    let (source, attempt, prefix) = runtime
+        .logical_prose
+        .request()
+        .map(|(source, attempt)| (source, attempt, false))
+        .or_else(|| {
+            runtime
+                .logical_prose
+                .prefix_request
+                .as_ref()
+                .map(|(source, attempt)| (source, *attempt, true))
+        })?;
     let handle = runtime.handle()?.clone();
     Some(Subscription::run_with(
         Read {
@@ -746,6 +757,7 @@ pub(super) fn subscriptions(runtime: &Runtime) -> Option<Subscription<Message>> 
             handle,
             source: source.clone(),
             attempt,
+            prefix,
             slots: read_slots(),
         },
         read,
@@ -763,6 +775,25 @@ fn read(read: &Read) -> std::pin::Pin<Box<dyn iced::futures::Stream<Item = Messa
         // The slot stays taken until the blocking read returns, even when a
         // hidden pane drops this subscription first.
         let slot = read.slots.clone().acquire_owned().await;
+        if read.prefix {
+            let checkpoint = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                let bytes = source.bytes as usize;
+                handle
+                    .copy_text(source)
+                    .ok()
+                    .filter(|text| text.len() == bytes)
+                    .map(|text| FenceCheckpoint::from_prefix(&text))
+            })
+            .await
+            .ok()
+            .flatten();
+            return Message::ChatUi(Action::LogicalProsePrefix(
+                read.target,
+                read.source,
+                checkpoint,
+            ));
+        }
         let result = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             handle.copy_text(source)
@@ -1256,28 +1287,47 @@ mod tests {
     fn a_message_larger_than_a_window_is_paged_not_read_whole() {
         let message = "word ".repeat((READ_BYTES + PART) / 5);
         let count = message.len().div_ceil(PART);
-        // The window holds one unbroken paragraph, which needs one row even
-        // though it takes several storage parts.
+        // A single unbroken paragraph must still yield bounded rows.
         let tail = snapshot(
             parts("answer", &message, count - 4..count),
             Some(source(message.len())),
         );
         let mut state = State::default();
         let projected = state.project(tail.clone());
-        assert_eq!(projected.items.len(), 1);
+        assert_eq!(projected.items.len(), 2);
         assert_eq!(projected.items[0].id, tail.items[0].id);
-        assert_eq!(state.middle(), Some(0));
-        assert_eq!(body(&projected.items[0]), &message[(count - 4) * PART..]);
+        assert_eq!(state.layout().middle, Some(0));
+        assert_eq!(
+            projected
+                .items
+                .iter()
+                .map(|item| body(item))
+                .collect::<String>(),
+            &message[(count - 4) * PART..]
+        );
+        assert!(
+            projected
+                .items
+                .iter()
+                .all(|item| body(item).len() <= page::ROW_BYTES)
+        );
         assert_eq!(
             projected.text_copy_sources.conversation,
-            [Some(source(message.len()))]
+            vec![Some(source(message.len())); 2]
         );
         assert!(state.request().is_none());
-        // A window holding its start joins what it holds.
+        // The cap also applies when the window holds the start.
         let head = snapshot(parts("answer", &message, 0..4), Some(source(message.len())));
         let projected = state.project(head);
-        assert_eq!(projected.items.len(), 1);
-        assert_eq!(body(&projected.items[0]), &message[..4 * PART]);
+        assert_eq!(projected.items.len(), 2);
+        assert_eq!(
+            projected
+                .items
+                .iter()
+                .map(|item| body(item))
+                .collect::<String>(),
+            &message[..4 * PART]
+        );
         assert!(state.request().is_none());
     }
 
@@ -1298,15 +1348,9 @@ mod tests {
         let source = source(READ_BYTES + PART);
         let raw = |window| snapshot(parts("answer", &message, window), Some(source.clone()));
         let first = raw(1..5);
-        let next = Arc::new(Snapshot {
-            items: first.items[1..]
-                .iter()
-                .cloned()
-                .chain(parts("answer", &message, 5..6))
-                .collect(),
-            text_copy_sources: raw(2..6).text_copy_sources.clone(),
-            ..Snapshot::default()
-        });
+        // The daemon may republish the raw parts instead of retaining their
+        // Arc addresses. Immutable source ranges still identify the rows.
+        let next = raw(2..6);
         let mut state = State::default();
         let before = state.project(first.clone());
         let after = state.project(next);
@@ -1349,12 +1393,165 @@ mod tests {
                 Some(source(READ_BYTES + PART)),
             );
             let projected = State::default().project(page);
-            assert_eq!(projected.items.len(), 1);
-            let parsed = markdown::Content::parse(body(&projected.items[0]));
-            assert!(matches!(parsed.items(), [markdown::Item::Paragraph(_),
-                markdown::Item::CodeBlock { code, .. }, markdown::Item::Paragraph(_)]
-                if code.as_ref() == "first()\n\nlast()\n"));
+            assert_eq!(
+                projected
+                    .items
+                    .iter()
+                    .map(|item| body(item))
+                    .collect::<String>(),
+                &message[PART..]
+            );
+            assert!(projected.items.iter().any(|item| {
+                let parsed = markdown::Content::parse(body(item));
+                parsed.items().iter().any(|block| {
+                    matches!(block, markdown::Item::CodeBlock { code, .. }
+                    if code.as_ref() == "first()\n\nlast()\n")
+                })
+            }));
         }
+    }
+
+    #[test]
+    fn a_long_fence_keeps_its_context_at_forced_breaks_and_on_the_overlapping_page() {
+        let prefix = "Before.\n\n   ~~~~rust\n";
+        let message = format!(
+            "{prefix}{}   ~~~~\n\nAfter the code.\n",
+            "    keep_this();\n\n".repeat(PART / 3)
+        );
+        let copy = source(READ_BYTES + message.len());
+        let mut state = State::default();
+        let first = state.project(snapshot(
+            parts("answer", &message, 0..5),
+            Some(copy.clone()),
+        ));
+        assert!(
+            first
+                .items
+                .iter()
+                .all(|item| body(item).len() <= page::ROW_BYTES)
+        );
+        assert!(
+            !state.layout().fences.is_empty(),
+            "at least one forced cut needs its opener"
+        );
+
+        let page = state.project(snapshot(
+            parts("answer", &message, 3..usize::MAX),
+            Some(copy.clone()),
+        ));
+        assert!(
+            state.layout().fences.contains_key(&0),
+            "the overlap proves the starting fence"
+        );
+        let layout = state.layout();
+        let visible = page
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let body = body(item);
+                markdown::Content::parse(
+                    &layout
+                        .fences
+                        .get(&index)
+                        .map_or_else(|| body.to_owned(), |fence| fence.add_opener(body)),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(visible.iter().any(|row| row.items().iter().any(|block| {
+            matches!(block, markdown::Item::Paragraph(text) if text.plain().contains("After the code."))
+        })));
+        assert_eq!(
+            page.items.iter().map(|item| body(item)).collect::<String>(),
+            &message[3 * PART..]
+        );
+        assert!(
+            page.text_copy_sources
+                .conversation
+                .iter()
+                .all(|source| source.as_ref() == Some(&copy))
+        );
+    }
+
+    #[test]
+    fn paging_pivot_counts_parts_in_messages_merged_before_the_middle() {
+        let long = "a".repeat(3 * PART);
+        let mut raw = Snapshot::default();
+        raw.items.extend(parts("joined", &long, 0..3));
+        raw.items
+            .extend((3..9).map(|index| text_item(&index.to_string(), "short")));
+        raw.text_copy_sources.conversation = vec![Some(source(long.len())); 3];
+        raw.text_copy_sources.conversation.resize(9, None);
+        let mut state = State::default();
+        let projected = state.project(Arc::new(raw));
+        let layout = state.layout();
+        assert_eq!(projected.items.len(), 7);
+        assert_eq!(layout.middle, Some(2));
+        assert_eq!(projected.items[layout.middle.unwrap()].id, "4");
+        state.release();
+        assert_eq!(
+            layout.middle,
+            Some(2),
+            "the presented window retains its pivot"
+        );
+    }
+
+    #[test]
+    fn a_cold_window_can_recover_the_fence_that_opened_in_its_missing_prefix() {
+        let opener = "```rust\n";
+        let prefix = format!("{opener}{}\n", "x".repeat(PART - opener.len() - 1));
+        let message = format!("{prefix}More code.\n\n```\n\nAfter the fence.\n");
+        let copy = source(READ_BYTES + PART);
+        let raw = snapshot(parts("answer", &message, 1..2), Some(copy));
+        let mut state = State::default();
+        state.project(raw.clone());
+        let (request, attempt) = state.prefix_request.clone().unwrap();
+        assert_eq!(request.bytes as usize, PART);
+        assert_eq!(attempt, 0);
+        assert!(state.complete_prefix(request, Some(FenceCheckpoint::from_prefix(&prefix))));
+        let projected = state.project(raw);
+        let body = body(&projected.items[0]);
+        assert_eq!(body, &message[PART..]);
+        let layout = state.layout();
+        let parsed = markdown::Content::parse(&layout.fences[&0].add_opener(body));
+        assert!(
+            matches!(parsed.items(), [markdown::Item::CodeBlock { language: Some(language), .. }, markdown::Item::Paragraph(text)]
+            if language == "rust" && text.plain().contains("After the fence."))
+        );
+        assert!(state.prefix_request.is_none());
+    }
+
+    #[test]
+    fn the_row_cap_does_not_cut_a_fence_delimiter_across_storage_parts() {
+        let message = format!(
+            "{}\n```rust\nkept();\n```\n\nAfter.\n",
+            "x".repeat(page::ROW_BYTES - 3)
+        );
+        let raw = snapshot(
+            parts("answer", &message, 0..4),
+            Some(source(READ_BYTES + PART)),
+        );
+        let projected = State::default().project(raw);
+        assert_eq!(projected.items.len(), 2);
+        assert!(
+            projected
+                .items
+                .iter()
+                .all(|item| body(item).len() <= page::ROW_BYTES)
+        );
+        assert_eq!(
+            projected
+                .items
+                .iter()
+                .map(|item| body(item))
+                .collect::<String>(),
+            message
+        );
+        let parsed = markdown::Content::parse(body(&projected.items[1]));
+        assert!(
+            matches!(parsed.items(), [markdown::Item::CodeBlock { code, .. }, markdown::Item::Paragraph(_)]
+            if code.as_ref() == "kept();\n")
+        );
     }
 
     #[test]

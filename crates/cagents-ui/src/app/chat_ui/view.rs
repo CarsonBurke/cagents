@@ -411,6 +411,8 @@ enum Rhythm {
     Line,
     /// Something read as a whole: an answer, narration, an image.
     Block,
+    /// The next group of paragraphs in the same logical message.
+    Continuation(logical_prose::Seam),
     /// What sets itself apart: the message that opens an exchange, or a part
     /// of the transcript of its own, such as a failure or the closing line.
     Opening,
@@ -423,6 +425,10 @@ impl Rhythm {
         match (self, next) {
             (_, Rhythm::Opening) => step::GAP_L,
             (Rhythm::Line, Rhythm::Line) => step::GAP_XS,
+            (Rhythm::Block | Rhythm::Continuation(_), Rhythm::Continuation(seam)) => match seam {
+                logical_prose::Seam::Paragraph => space::S,
+                logical_prose::Seam::Forced => 0.0,
+            },
             _ => step::GAP_M,
         }
     }
@@ -4654,10 +4660,7 @@ impl Runtime {
                             // A presented row may span several of the store's
                             // parts. Prefetch around the row containing its pivot.
                             pivot: (!snapshot.items.is_empty()).then(|| scroll::Pivot {
-                                index: self
-                                    .logical_prose
-                                    .middle()
-                                    .unwrap_or(snapshot.items.len() / 2),
+                                index: self.prose_layout.middle.unwrap_or(snapshot.items.len() / 2),
                                 items: snapshot.items.len(),
                             }),
                             unloaded,
@@ -7239,7 +7242,7 @@ impl Runtime {
                     aliases.push(scroll::item_id(&item.id));
                     let footer = match (part, cached) {
                         (TurnPart::Prose(_), Some(cached)) => {
-                            self.prose_action_footer(item, cached, placed.slot)
+                            self.prose_action_footer(placed.index, item, cached, placed.slot)
                         }
                         _ => 0.0,
                     };
@@ -7273,7 +7276,14 @@ impl Runtime {
                 TurnPart::Gallery { .. } => Rhythm::Block,
                 TurnPart::Prose(prose) => {
                     let placed = &turn.prose[prose];
-                    Rhythm::of(&items[placed.index], placed.slot, false)
+                    self.prose_layout
+                        .continuations
+                        .get(&placed.index)
+                        .filter(|_| placed.slot != turn::Slot::Thinking)
+                        .map_or_else(
+                            || Rhythm::of(&items[placed.index], placed.slot, false),
+                            |seam| Rhythm::Continuation(*seam),
+                        )
                 }
             };
             let estimate = match (part, item) {
@@ -7646,6 +7656,8 @@ impl Runtime {
             TurnPart::Card(prose) | TurnPart::Prose(prose) => {
                 2u8.hash(&mut hasher);
                 let placed = &turn.prose[prose];
+                self.prose_continues(placed.index, placed.slot)
+                    .hash(&mut hasher);
                 self.hash_turn_item(placed.index, cached, Some(placed.slot), now, &mut hasher)
             }
             TurnPart::Gallery { .. } => {
@@ -7818,9 +7830,25 @@ impl Runtime {
         true
     }
 
+    /// Whether the next row continues this message's displayed prose.
+    fn prose_continues(&self, index: usize, slot: turn::Slot) -> bool {
+        self.selected_subagent.is_none()
+            && slot != turn::Slot::Thinking
+            && self.prose_layout.continuations.contains_key(&(index + 1))
+    }
+
     /// The room a prose row leaves under it for its hover actions. A
     /// coordination row carries its actions in its context menu instead.
-    fn prose_action_footer(&self, item: &chat::Item, cached: &CachedItem, slot: turn::Slot) -> f32 {
+    fn prose_action_footer(
+        &self,
+        index: usize,
+        item: &chat::Item,
+        cached: &CachedItem,
+        slot: turn::Slot,
+    ) -> f32 {
+        if self.prose_continues(index, slot) {
+            return 0.0;
+        }
         if slot == turn::Slot::Thinking
             && !(self.row_expanded(item)
                 && cached
@@ -9231,15 +9259,34 @@ impl Runtime {
         #[cfg(test)]
         TEXT_VIEWS.with(|built| built.set(built.get() + 1));
         let target = self.target;
+        let prose_actions = |body| {
+            let actions = self.message_copy(item);
+            let pinned = self.row_copy_note_shown(item);
+            if self.prose_continues(index, slot) {
+                // Keep Copy on every visible portion of a long answer. Its
+                // hover controls take no space between its paragraphs.
+                super::hover::over_pinned(
+                    body,
+                    widget::container(actions)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::End)
+                        .align_y(Alignment::End),
+                    pinned,
+                )
+            } else {
+                message_actions(body, actions, Alignment::Start, pinned)
+            }
+        };
         if slot == turn::Slot::Commentary {
             // Notes written between steps recede, so the answer the turn
             // ends with is what stands out.
-            return widget::container(message_actions(
-                prose::view(cached, settings, self.target, self.find.as_deref()),
-                self.message_copy(item),
-                Alignment::Start,
-                self.row_copy_note_shown(item),
-            ))
+            return widget::container(prose_actions(prose::view(
+                cached,
+                settings,
+                self.target,
+                self.find.as_deref(),
+            )))
             .max_width(design::READABLE_MEASURE)
             .width(Length::Fill)
             .class(cosmic::theme::Container::custom(|theme| {
@@ -9351,12 +9398,12 @@ impl Runtime {
         // The answer is bare prose on the pane's own surface. Wrapping it in
         // a panel would put a frame around the one thing the reader came for,
         // and would make it look like just another block.
-        widget::container(message_actions(
-            prose::view(cached, settings, self.target, self.find.as_deref()),
-            self.message_copy(item),
-            Alignment::Start,
-            self.row_copy_note_shown(item),
-        ))
+        widget::container(prose_actions(prose::view(
+            cached,
+            settings,
+            self.target,
+            self.find.as_deref(),
+        )))
         .max_width(design::READABLE_MEASURE)
         .width(Length::Fill)
         .into()
