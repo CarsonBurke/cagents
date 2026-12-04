@@ -647,7 +647,7 @@ impl Page {
         source.is_some_and(|key| self.checkpoints.contains_key(&(key.clone(), at)))
     }
 
-    pub(super) fn install_prefix(&mut self, key: Key, at: usize, scanned: PrefixScan) {
+    pub(super) fn install_prefix(&mut self, key: &Key, at: usize, scanned: PrefixScan) {
         self.checkpoints
             .insert((key.clone(), at), scanned.checkpoint);
         self.scans.extend(

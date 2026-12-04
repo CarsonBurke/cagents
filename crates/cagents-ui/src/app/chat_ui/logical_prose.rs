@@ -752,7 +752,7 @@ impl State {
         };
         let at = source.bytes as usize;
         if let Some(scanned) = scanned {
-            self.page.install_prefix(key, at, scanned);
+            self.page.install_prefix(&key, at, scanned);
             self.prefix_failures.remove(&(key, at));
         } else {
             self.prefix_failures.insert((key, at), request.attempt + 1);
@@ -1203,7 +1203,7 @@ mod tests {
             state.project(raw.clone());
         }
         assert!(state.request().is_none());
-        // Once none will, the loaded text is divided at paragraph ends.
+        // Once the full read is exhausted, ask for prefix context instead.
         let exhausted = state.project(raw.clone());
         assert_eq!(
             exhausted
