@@ -78,6 +78,9 @@ const LIVE_SESSION: Duration = Duration::from_secs(2 * SESSION_SAMPLE.as_secs())
 const LIVE_EDIT: Duration = Duration::from_secs(2 * IDLE_POLL.as_secs());
 /// How often an agent's work in one worktree is written down.
 const SESSION_STAMP: Duration = Duration::from_secs(60);
+/// Checkpoint an open checkout's forge activity in case the daemon exits
+/// before the scanner sees it close.
+const FORGE_ACTIVITY_STAMP: Duration = Duration::from_secs(60 * 60);
 const PROJECT_RETRY: Duration = Duration::from_secs(30);
 const SETTINGS_REFRESH: Duration = Duration::from_secs(30);
 /// A project counts as being read for this long after a request, or after a
@@ -246,6 +249,8 @@ struct Tracked {
     hints: Arc<scan::ForgeHints>,
     forge: Forge,
     snapshot: Option<Arc<forge::Snapshot>>,
+    forge_snapshot_dirty: bool,
+    last_forge_activity_write: Option<Instant>,
     /// Polls begun, and the latest of them that completed.
     polls_started: u64,
     polls: u64,
@@ -300,6 +305,8 @@ impl Tracked {
             hints: Arc::default(),
             forge: Forge::Pending,
             snapshot: None,
+            forge_snapshot_dirty: false,
+            last_forge_activity_write: None,
             polls_started: 0,
             polls: 0,
             poll_requested: false,
@@ -442,6 +449,7 @@ impl Tracked {
     fn restore_snapshot(&mut self, synced_at_unix_ms: u64, snapshot: forge::Snapshot) {
         self.hints = Arc::new(snapshot.hints());
         self.snapshot = Some(Arc::new(snapshot));
+        self.last_forge_activity_write = Some(Instant::now());
         self.forge = Forge::Synced {
             at_unix_ms: synced_at_unix_ms,
             error: None,
@@ -1912,7 +1920,7 @@ impl Handle {
             if self.0.cancellation.is_cancelled() {
                 break;
             }
-            let (mut memory, previous_snapshot) = {
+            let (mut memory, previous_snapshot, snapshot_dirty, last_activity_write) = {
                 let mut shared = self.shared();
                 let listings = shared.listings.clone();
                 let Some(tracked) = shared
@@ -1931,23 +1939,26 @@ impl Handle {
                 (
                     std::mem::replace(&mut tracked.memory, forge::Memory::with_listings(listings)),
                     tracked.snapshot.clone(),
+                    tracked.forge_snapshot_dirty,
+                    tracked.last_forge_activity_write,
                 )
             };
             let outcome = poll(&target, &mut memory, freshness, &self.0.cancellation);
             let synced_at = now_unix_ms();
-            // A listing is written when it changes, not every poll; until the
-            // first poll after a restart its age reads as when it last did.
-            let synced = matches!(&outcome, forge::Outcome::Synced(_));
             let listing_changed = matches!(
                 &outcome,
                 forge::Outcome::Synced(snapshot) if previous_snapshot.as_deref() != Some(snapshot)
             );
+            let snapshot_dirty = snapshot_dirty || listing_changed;
             let serialized = match &outcome {
-                forge::Outcome::Synced(snapshot) if listing_changed => {
-                    serde_json::to_string(snapshot).ok()
-                }
+                forge::Outcome::Synced(snapshot) if snapshot_dirty => serde_json::to_string(snapshot)
+                    .inspect_err(|error| tracing::warn!(%error, "the Work board forge snapshot could not be serialized"))
+                    .ok(),
                 _ => None,
             };
+            let stamp_activity = matches!(&outcome, forge::Outcome::Synced(_))
+                && !snapshot_dirty
+                && last_activity_write.is_none_or(|at| at.elapsed() >= FORGE_ACTIVITY_STAMP);
             let mut shared = self.shared();
             let watching = shared.watching;
             // A project closed, or closed and reopened, while it was polled.
@@ -1959,6 +1970,7 @@ impl Handle {
                 continue;
             };
             tracked.memory = memory;
+            tracked.forge_snapshot_dirty = snapshot_dirty;
             tracked.polls = sequence;
             tracked.last_poll = Some(Instant::now());
             if freshness == forge::Freshness::Fresh {
@@ -1990,29 +2002,16 @@ impl Handle {
                     _ => previous_forge != tracked.forge,
                 };
             let recovered = listing_recovered(&previous_forge, &tracked.forge);
-            if synced {
-                // Lock the store before releasing the checked project ID.
-                // The scanner's pruning takes the locks in the same order.
-                self.store(|store| {
-                    drop(shared);
-                    if let Some(serialized) = serialized {
-                        store.save_forge_snapshot(&target.repository, synced_at, &serialized)
-                    } else {
-                        store.mark_forge_snapshots_active(
-                            std::iter::once(target.repository.as_path()),
-                            synced_at,
-                        )
-                    }
-                });
-            } else {
-                drop(shared);
-            }
+            drop(shared);
             self.changed();
             if recovered {
                 self.listing_recovered();
             }
             if projection_changed {
                 self.projection_changed();
+            }
+            if serialized.is_some() || stamp_activity {
+                self.persist_forge_poll(&target.repository, id, synced_at, serialized.as_deref());
             }
         }
 
@@ -2080,6 +2079,43 @@ impl Handle {
             .min()
             .unwrap_or(Duration::from_secs(60))
             .clamp(Duration::from_secs(1), Duration::from_secs(30 * 60))
+    }
+
+    fn persist_forge_poll(
+        &self,
+        repository: &Path,
+        id: ProjectId,
+        synced_at: u64,
+        serialized: Option<&str>,
+    ) {
+        let saved = self.store(|store| {
+            // Recheck after waiting for the store. A close that happens
+            // after this check stamps and prunes under the same store lock.
+            let still_open = self
+                .shared()
+                .projects
+                .get(repository)
+                .is_some_and(|tracked| tracked.id == id);
+            if !still_open {
+                return Ok(false);
+            }
+            if let Some(serialized) = serialized {
+                store.save_forge_snapshot(repository, synced_at, serialized)?;
+            } else {
+                store.mark_forge_snapshots_active(std::iter::once(repository), synced_at)?;
+            }
+            Ok(true)
+        });
+        if saved == Some(true)
+            && let Some(tracked) = self
+                .shared()
+                .projects
+                .get_mut(repository)
+                .filter(|tracked| tracked.id == id)
+        {
+            tracked.forge_snapshot_dirty = false;
+            tracked.last_forge_activity_write = Some(Instant::now());
+        }
     }
 }
 
@@ -2157,30 +2193,31 @@ impl Scanner {
                     return false;
                 }
             };
-        let active: BTreeSet<_> = projects
-            .iter()
-            .map(|project| project.repository.as_path())
+        let mut active: BTreeSet<_> = projects
+            .into_iter()
+            .map(|project| project.repository)
             .collect();
         let mut closed = Vec::new();
         shared.projects.retain(|repository, _| {
-            let open = active.contains(repository.as_path());
+            let open = active.contains(repository);
             if !open {
                 closed.push(repository.clone());
             }
             open
         });
+        drop(shared);
         handle.store(|store| {
-            // Order pruning and activity updates with polls for the checked
-            // project set. SQLite runs after board readers can proceed.
-            drop(shared);
+            // A board read can track a project while the scanner waits for
+            // the store. Protect those projects from eviction too.
+            active.extend(handle.shared().projects.keys().cloned());
             store.mark_forge_snapshots_active(
                 active
                     .iter()
-                    .copied()
+                    .map(PathBuf::as_path)
                     .chain(closed.iter().map(PathBuf::as_path)),
                 now_unix_ms(),
             )?;
-            store.prune_forge_snapshots(active.into_iter())
+            store.prune_forge_snapshots(active.iter().map(PathBuf::as_path))
         });
         // A request may already have adopted a new name or project. The
         // committed change still needs to reach the board and conversations.

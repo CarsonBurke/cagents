@@ -1601,6 +1601,138 @@ fn a_watch_arriving_after_a_pass_takes_its_watches_preserves_lookups() {
 }
 
 #[test]
+fn unchanged_forge_poll_replay() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("work.sqlite3");
+    let store = super::super::store::Store::open(&database).unwrap();
+    let work = Handle::load(std::sync::Weak::new(), Some(store), 7);
+    let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
+    let audit = rusqlite::Connection::open(&database).unwrap();
+    audit
+        .execute_batch(
+            "CREATE TABLE activity_updates (recorded INTEGER);
+             CREATE TRIGGER count_activity AFTER UPDATE OF last_used_at_unix_ms ON forge
+             BEGIN INSERT INTO activity_updates VALUES (1); END;",
+        )
+        .unwrap();
+    for number in 0..14 {
+        let repository = directory.path().join(format!("repo-{number}"));
+        work.shared().track(&repository, "repo", 0, None).local = Some(Arc::default());
+    }
+    let mut tickets = super::super::tickets::Memory::default();
+    let mut poll_wave = || {
+        for tracked in work.shared().projects.values_mut() {
+            tracked.poll_requested = true;
+        }
+        let mut polls = 0;
+        work.forge_tick(&mut tickets, |_, _, _, _| {
+            polls += 1;
+            forge::Outcome::Synced((*snapshot).clone())
+        });
+        assert_eq!(polls, 14);
+    };
+    poll_wave();
+    let started = Instant::now();
+    for _ in 0..2 {
+        // Unchanged polls observed in distinct wall-clock milliseconds.
+        std::thread::sleep(Duration::from_millis(2));
+        poll_wave();
+    }
+    let updates: u32 = audit
+        .query_row("SELECT count(*) FROM activity_updates", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    writeln!(
+        std::io::stderr(),
+        "unchanged forge replay: {updates} activity updates over 28 polls ({:?})",
+        started.elapsed(),
+    )
+    .unwrap();
+    assert_eq!(updates, 0);
+    let repository = directory.path().join("repo-0");
+    let previous = work
+        .store(|store| store.forge_snapshot(&repository))
+        .unwrap();
+    work.shared()
+        .projects
+        .get_mut(&repository)
+        .unwrap()
+        .last_forge_activity_write = Some(Instant::now() - super::super::FORGE_ACTIVITY_STAMP);
+    poll_wave();
+    assert_eq!(
+        audit
+            .query_row("SELECT count(*) FROM activity_updates", [], |row| row
+                .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        work.store(|store| store.forge_snapshot(&repository))
+            .unwrap(),
+        previous
+    );
+}
+
+#[test]
+fn a_changed_poll_publishes_while_the_store_is_busy_and_rechecks_the_checkout() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("repo");
+    let mut store =
+        super::super::store::Store::open(&directory.path().join("work.sqlite3")).unwrap();
+    let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
+    let json = serde_json::to_string(snapshot.as_ref()).unwrap();
+    store.save_forge_snapshot(&repository, 1, &json).unwrap();
+    let work = Handle::load(std::sync::Weak::new(), Some(store), 7);
+    work.shared()
+        .track(&repository, "repo", 0, Some((1, (*snapshot).clone())))
+        .local = Some(Arc::default());
+    let mut changed = (*snapshot).clone();
+    changed.pull_requests.clear();
+    let result = std::thread::scope(|scope| {
+        let store = work.0.store.lock().unwrap();
+        scope.spawn(|| {
+            work.forge_tick(
+                &mut super::super::tickets::Memory::default(),
+                |_, _, _, _| forge::Outcome::Synced(changed.clone()),
+            );
+        });
+        let (reopened, done) = std::sync::mpsc::channel();
+        let work = &work;
+        let repository = &repository;
+        scope.spawn(move || {
+            let (mut shared, timeout) = work
+                .0
+                .updated
+                .wait_timeout_while(work.shared(), Duration::from_secs(5), |shared| {
+                    shared.projects[repository].polls == 0
+                })
+                .unwrap();
+            assert!(!timeout.timed_out(), "poll facts were not published");
+            assert!(
+                shared.projects[repository]
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .pull_requests
+                    .is_empty()
+            );
+            shared.track(repository, "repo", 1, Some((1, (*snapshot).clone())));
+            reopened.send(()).unwrap();
+        });
+        let result = done.recv_timeout(Duration::from_secs(5));
+        drop(store);
+        result
+    });
+    assert_eq!(result, Ok(()), "the store held up a board reader");
+    assert_eq!(
+        work.store(|store| store.forge_snapshot(&repository))
+            .unwrap(),
+        Some((1, json))
+    );
+}
+
+#[test]
 fn a_poll_from_before_a_close_does_not_overwrite_a_reopened_checkout() {
     use crate::{host::model::Registry, workspace_model::ModelEdit};
 
