@@ -4177,6 +4177,7 @@ pub const TURN_INTERRUPTED: &str = "Turn interrupted";
 /// older client offering Send now to a turn that cannot take it.
 pub const TURN_STOPPING: &str = "Stopping";
 
+/// The status while Claude Code compacts the conversation.
 pub const CLAUDE_COMPACTING: &str = "Claude is compacting the conversation";
 
 /// Where the person stopped a turn: a quiet marker in the timeline, in place

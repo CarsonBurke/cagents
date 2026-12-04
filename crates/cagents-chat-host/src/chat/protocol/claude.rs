@@ -7686,8 +7686,6 @@ fn compaction_item(id: String, body: String) -> Item {
 
 const COMPACTED: &str = "Context compacted";
 
-/// The status while Claude Code compacts the conversation, by itself or
-/// for `/compact`.
 /// The status once Claude Code says a compaction failed, until the turn
 /// goes on to something else.
 const COMPACTION_FAILED: &str = "Claude couldn't compact the conversation";
