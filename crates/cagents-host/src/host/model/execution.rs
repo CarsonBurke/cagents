@@ -2240,15 +2240,7 @@ impl Registry {
     }
 
     pub(crate) fn agent_run(&self, id: RunId) -> Result<Run, String> {
-        let record: String = self
-            .db
-            .query_row(
-                "SELECT record FROM agent_runs WHERE id = ?1",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        decode(&record)
+        read_agent_run(&self.db, id)
     }
 
     pub(crate) fn agent(&self, id: AgentId) -> Result<Agent, String> {
@@ -3570,6 +3562,7 @@ impl Registry {
     /// goes on after the update as the same run where it can
     /// ([`continues_after_update`]); the run is then back in its agent's
     /// queue rather than finished.
+    #[cfg(test)]
     pub(crate) fn report_agent_run(
         &mut self,
         id: RunId,
@@ -3578,6 +3571,39 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Run, String> {
         self.advance_agent_run(id, revision, update, now_ms, Settler::Provider)
+    }
+
+    /// Record a daemon-local observation under the same writer transaction
+    /// that checks its binding. A retired or superseded observation is safe
+    /// to acknowledge. A failed transaction is left with the caller to retry.
+    pub(in crate::host) fn record_native_agent_run(
+        &mut self,
+        source: &crate::chat::Session,
+        id: RunId,
+        update: &Update,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let run = read_agent_run(&tx, id)?;
+        let agent = read_agent(&tx, run.agent)?;
+        if run.state.is_terminal()
+            || agent.closed
+            || !matches!(&agent.session, Some(HostedSession::Chat(bound))
+                if crate::agent_execution::same_chat_process(bound, source))
+            || awaits_continuation(&tx, id)?
+        {
+            return Ok(false);
+        }
+        if let Err(reason) = validate_run_update(&run, update) {
+            tracing::warn!(%id, reason, "provider observation does not match the run");
+            return Ok(false);
+        }
+        apply_run_update(&tx, run, update.clone(), now_ms, Settler::Provider)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     /// Cancels `run` as its agent closes. Unlike its dispatcher, the close
@@ -3674,14 +3700,7 @@ fn advance_agent_run_in(
     now_ms: u64,
     settler: Settler,
 ) -> Result<Run, String> {
-    let record: String = tx
-        .query_row(
-            "SELECT record FROM agent_runs WHERE id = ?1",
-            [id.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    let mut run: Run = decode(&record)?;
+    let run = read_agent_run(tx, id)?;
     if run.revision != revision || run.state.is_terminal() {
         return Err("The agent run has already advanced or finished".into());
     }
@@ -3692,27 +3711,63 @@ fn advance_agent_run_in(
     if settler == Settler::Provider && awaits_continuation(tx, id)? {
         return Ok(run);
     }
+    validate_run_update(&run, &update)?;
+    apply_run_update(tx, run, update, now_ms, settler)
+}
+
+fn read_agent_run(db: &Connection, id: RunId) -> Result<Run, String> {
+    let record: String = db
+        .query_row(
+            "SELECT record FROM agent_runs WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    decode(&record)
+}
+
+fn validate_run_update(run: &Run, update: &Update) -> Result<(), &'static str> {
     match update {
         Update::Started { provider_key } => {
             if run.state != State::Accepted || provider_key.is_empty() || provider_key.len() > 1024
             {
-                return Err("The provider start does not match an accepted run".into());
+                return Err("The provider start does not match an accepted run");
             }
+        }
+        Update::Waiting if run.state == State::Running => {}
+        Update::Resumed if run.state == State::Waiting => {}
+        Update::Finished { state, .. } if state.is_terminal() => {
+            // A continuation keeps the old turn's key but can succeed only
+            // once its provider has reported starting the new turn.
+            if *state == State::Succeeded
+                && (run.provider_key.is_none() || run.state == State::Accepted)
+            {
+                return Err("An unconfirmed provider turn cannot succeed");
+            }
+        }
+        _ => return Err("The provider update does not match the agent run state"),
+    }
+    Ok(())
+}
+
+fn apply_run_update(
+    tx: &Transaction<'_>,
+    mut run: Run,
+    update: Update,
+    now_ms: u64,
+    settler: Settler,
+) -> Result<Run, String> {
+    let id = run.id;
+    match update {
+        Update::Started { provider_key } => {
             run.provider_key = Some(provider_key);
             // A run carrying on the turn an update stopped began then.
             run.started_ms.get_or_insert(now_ms);
             run.state = State::Running;
         }
-        Update::Waiting if run.state == State::Running => run.state = State::Waiting,
-        Update::Resumed if run.state == State::Waiting => run.state = State::Running,
-        Update::Finished { state, mut result } if state.is_terminal() => {
-            // A run carrying on an update's stopped turn keeps that turn's
-            // key, but succeeds only once its continuation started.
-            if state == State::Succeeded
-                && (run.provider_key.is_none() || run.state == State::Accepted)
-            {
-                return Err("An unconfirmed provider turn cannot succeed".into());
-            }
+        Update::Waiting => run.state = State::Waiting,
+        Update::Resumed => run.state = State::Running,
+        Update::Finished { state, mut result } => {
             let suspension = update_suspension(tx, id)?;
             let carrying_on = run.state == State::Accepted && resumes_after_update(tx, id)?;
             let forgone = continuation_forgone(tx, id)?;
@@ -3815,7 +3870,6 @@ fn advance_agent_run_in(
             run.state = state;
             run.finished_ms = Some(now_ms);
         }
-        _ => return Err("The provider update does not match the agent run state".into()),
     }
     run.revision = run
         .revision

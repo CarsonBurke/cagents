@@ -2235,13 +2235,19 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state
                 .chats
                 .values()
-                .map(|record| (record.session.clone(), record.handle.clone()))
+                .map(|record| {
+                    (
+                        record.session.clone(),
+                        record.handle.clone(),
+                        record.execution_instance,
+                    )
+                })
                 .collect::<Vec<_>>(),
             state.has_committed_upgrade(),
         )
     };
     let mut result = state::finish_upgrade(host);
-    for (session, chat) in chats {
+    for (session, chat, instance) in chats {
         #[cfg(target_os = "linux")]
         let mut workspace_commit_deferred = false;
         #[cfg(not(target_os = "linux"))]
@@ -2253,29 +2259,28 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             chat.preserve_for_restart()
         } else {
             chat.decide_detached_work(agent_execution::detached_work_on_close(host, session.id));
-            chat.close().and_then(|()| {
-                if !upgrading {
-                    // Closing the provider leaves its retained helper alive
-                    // until final outcomes are durably committed and ACKed.
-                    // Preserve that ownership on failure, before retiring the
-                    // delegated session record below. A paired CLI view closes
-                    // first, with the proof its resume requires.
-                    chat::retained_actor::close_paired_view(host, session.id)?;
-                    #[cfg(target_os = "linux")]
-                    {
-                        workspace_commit_deferred =
-                            chat::retained_actor::defer_proved_shutdown(host, &chat, &session)?;
-                    }
-                    if workspace_commit_deferred {
-                        Ok(())
-                    } else {
-                        chat::retained_actor::finish_close(host, &chat, &session)
-                    }
-                } else {
-                    Ok(())
-                }
-            })
-        };
+            chat.close()
+        }
+        .and_then(|()| {
+            agent_execution::flush_observations(host, session.id, instance)?;
+            if upgrading {
+                return Ok(());
+            }
+            // Closing the provider leaves its retained helper alive until
+            // final outcomes are durably committed and ACKed. A paired CLI
+            // view closes first, with the proof its resume requires.
+            chat::retained_actor::close_paired_view(host, session.id)?;
+            #[cfg(target_os = "linux")]
+            {
+                workspace_commit_deferred =
+                    chat::retained_actor::defer_proved_shutdown(host, &chat, &session)?;
+            }
+            if workspace_commit_deferred {
+                Ok(())
+            } else {
+                chat::retained_actor::finish_close(host, &chat, &session)
+            }
+        });
         match closed {
             Ok(()) if !upgrading => {
                 {

@@ -6001,6 +6001,10 @@ fn archive_completed_queue(
     if handle.actor_identity().is_some() || handle.is_read_only_history() {
         return Ok(());
     }
+    // A completed local writer can still have a run outcome awaiting the
+    // registry. Keep the exact resident until its final evidence commits.
+    super::agent_execution::flush_observations(host, original.id, execution)
+        .map_err(retryable_unavailable)?;
     let archive = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         Arc::clone(&state.exited_queue_archive)
