@@ -502,12 +502,19 @@ for line in sys.stdin:
         expires_at: None,
         usable: true,
         unused_limit_hold: None,
+        restriction: None,
         claude_usage: None,
     });
     previous.resets.push(super::super::UsageReset {
         id: "held-for-unused-limits".into(),
         usable: false,
         unused_limit_hold: Some(super::super::resets::UnusedLimitHold::Held),
+        ..previous.resets[0].clone()
+    });
+    previous.resets.push(super::super::UsageReset {
+        id: "provider-paused".into(),
+        usable: false,
+        restriction: Some(super::super::resets::ResetRestriction::Paused),
         ..previous.resets[0].clone()
     });
     for (cache_name, switched) in [("same-login-cache", false), ("changed-login-cache", true)] {
@@ -537,15 +544,21 @@ for line in sys.stdin:
             assert!(
                 snapshot.resets.iter().all(|reset| !matches!(
                     reset.id.as_str(),
-                    "previous-login" | "held-for-unused-limits"
+                    "previous-login" | "held-for-unused-limits" | "provider-paused"
                 )),
                 "another login's reset counts must not be attributed to this login"
             );
         } else {
-            assert_eq!(snapshot.resets.len(), 2);
+            assert_eq!(snapshot.resets.len(), 3);
             assert!(
                 snapshot.resets.iter().all(|reset| !reset.usable),
                 "failed inventory must disable the old action"
+            );
+            assert!(
+                snapshot
+                    .resets
+                    .iter()
+                    .all(|reset| reset.restriction.is_none())
             );
             let update = super::super::claude::parse_rate_limit_event(
                 &json!({"rateLimitType":"seven_day","utilization":1.0}),

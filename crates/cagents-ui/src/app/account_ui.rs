@@ -2481,14 +2481,15 @@ fn account_gauge(
                 );
                 let row = TipRow::new(label, group.count.to_string());
                 let expiry = account::resets::inventory_expiry(&group, now_seconds);
-                if account::resets::inventory_usable(&group) {
-                    row.detail_maybe(expiry)
-                } else {
-                    let detail = expiry.map_or_else(
-                        || "not usable now".to_owned(),
-                        |expiry| format!("not usable now · {expiry}"),
-                    );
-                    row.detail(detail).secondary()
+                match group.availability.qualifier(now_seconds) {
+                    None => row.detail_maybe(expiry),
+                    Some(qualifier) => {
+                        let detail = match expiry {
+                            Some(expiry) => format!("{qualifier} · {expiry}"),
+                            None => qualifier.into_owned(),
+                        };
+                        row.detail(detail).secondary()
+                    }
                 }
             }),
     );
@@ -9188,6 +9189,7 @@ mod tests {
             expires_at: None,
             usable: true,
             unused_limit_hold: None,
+            restriction: None,
             claude_usage: None,
         }];
         let gauge =
@@ -9213,10 +9215,10 @@ mod tests {
     }
 
     #[test]
-    fn the_account_gauge_gives_the_expiry_of_a_paused_reset() {
+    fn the_account_gauge_says_why_a_reset_cannot_be_spent_and_when_it_expires() {
         let now = unix_seconds(NOW);
         let mut usage = snapshot(vec![window(0.5, Some(now + 3_600))], NOW);
-        usage.resets = vec![account::resets::UsageReset {
+        let paused = account::resets::UsageReset {
             id: "paused".into(),
             kind: account::resets::ResetKind::Granted,
             scopes: vec![account::resets::ResetScope::AccountWeekly],
@@ -9224,14 +9226,30 @@ mod tests {
             expires_at: Some(now + 7200),
             usable: false,
             unused_limit_hold: None,
+            restriction: Some(account::resets::ResetRestriction::Paused),
             claude_usage: None,
-        }];
+        };
+        let held = account::resets::UsageReset {
+            id: "held".into(),
+            scopes: vec![account::resets::ResetScope::Model("Fable".into())],
+            available_count: 2,
+            expires_at: None,
+            unused_limit_hold: Some(account::resets::UnusedLimitHold::Held),
+            restriction: None,
+            ..paused.clone()
+        };
+        usage.resets = vec![paused, held];
         let gauge =
             account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
         let text = gauge.text();
         assert!(
             text.lines()
-                .any(|line| line.starts_with("Weekly reset: 1, not usable now · expires ")),
+                .any(|line| line.starts_with("Weekly reset: 1, paused by Claude · expires ")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line == "Fable resets: 2, nothing to refill yet"),
             "{text}"
         );
     }

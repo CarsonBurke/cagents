@@ -1,4 +1,5 @@
 //! Reset inventory and explicit reset attempts, shared by the CLI and UI.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,14 @@ pub enum UnusedLimitHold {
     },
 }
 
+/// A provider restriction observed in a complete usage snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ResetRestriction {
+    Paused,
+    StartsAt(i64),
+    RequiresLimit,
+}
+
 /// Claude can report different usage in a grant and in the account windows.
 /// Keep the grant's own evidence and each live observation that updated it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,11 +148,13 @@ pub struct UsageReset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unused_limit_hold: Option<UnusedLimitHold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restriction: Option<ResetRestriction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_usage: Option<ClaudeResetUsage>,
 }
 
-/// Account-info RPC retains its fixed postcard fields. The local hold is
-/// needed only in snapshots, which the cache and probe RPC encode as JSON.
+/// Account-info RPC retains its fixed postcard fields. The cache and probe
+/// RPC encode the additional reset metadata as JSON.
 #[derive(Serialize, Deserialize)]
 #[serde(rename = "UsageReset")]
 struct UsageResetWire<Id, Scopes> {
@@ -186,6 +197,7 @@ impl<'de> Deserialize<'de> for UsageReset {
             expires_at: wire.expires_at,
             usable: wire.usable,
             unused_limit_hold: None,
+            restriction: None,
             claude_usage: None,
         })
     }
@@ -367,30 +379,97 @@ fn scope_label(scopes: &[ResetScope]) -> String {
         .join(" + ")
 }
 
-/// One scope/usability group, retaining the earliest reported expiry.
+/// Whether a reset can be spent now and, when it can't, the reason the
+/// snapshot can name. Ordered as inventory lists groups of one scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResetAvailability {
+    Usable,
+    /// The provider offers it, but every limit it clears is unused, so
+    /// spending it would refill nothing. Claude holds such grants.
+    NothingToRefill,
+    /// cagents can't tell which limits it clears, so it never spends it.
+    UnknownScope,
+    Restricted(ResetRestriction),
+    /// The snapshot has no current explanation for the unavailable reset.
+    NotUsable,
+}
+
+impl ResetAvailability {
+    fn of(reset: &UsageReset, now_secs: i64) -> Self {
+        if reset.scopes.is_empty() {
+            Self::UnknownScope
+        } else if reset.is_available(now_secs) {
+            Self::Usable
+        } else if let Some(restriction) = reset.restriction {
+            match restriction {
+                ResetRestriction::StartsAt(start) if start <= now_secs => Self::NotUsable,
+                _ => Self::Restricted(restriction),
+            }
+        } else if reset.unused_limit_hold == Some(UnusedLimitHold::Held) {
+            Self::NothingToRefill
+        } else {
+            Self::NotUsable
+        }
+    }
+
+    /// The words inventory copy appends to a reset that can't be spent.
+    pub fn qualifier(self, now_secs: i64) -> Option<Cow<'static, str>> {
+        Some(Cow::Borrowed(match self {
+            Self::Usable => return None,
+            Self::NothingToRefill => "nothing to refill yet",
+            Self::UnknownScope => "can't be used from cagents",
+            Self::Restricted(ResetRestriction::Paused) => "paused by Claude",
+            Self::Restricted(ResetRestriction::StartsAt(at)) => {
+                return Some(Cow::Owned(format!(
+                    "starts {}",
+                    super::format_local_moment(at, now_secs)
+                )));
+            }
+            Self::Restricted(ResetRestriction::RequiresLimit) => "requires reaching a limit",
+            Self::NotUsable => "not usable now",
+        }))
+    }
+}
+
+/// One scope/availability group, retaining the earliest reported expiry.
 /// This display model is shared by the UI and human CLI outputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventoryGroup {
     pub scopes: Vec<ResetScope>,
     pub label: String,
     pub count: u64,
-    pub usable_now: bool,
+    pub availability: ResetAvailability,
     pub next_expiry: Option<i64>,
     pub unknown_expiry: bool,
 }
 
-/// Keep paused or held grants separate from grants usable now, without
-/// merging their counts into a misleading spendable total.
+impl InventoryGroup {
+    pub fn usable_now(&self) -> bool {
+        self.availability == ResetAvailability::Usable
+    }
+}
+
+/// Keep held, paused and unrecognized grants apart from grants usable now
+/// and from each other, without merging their counts into a misleading
+/// spendable total.
 pub fn inventory_groups(resets: &[UsageReset], now_secs: i64) -> Vec<InventoryGroup> {
+    inventory_groups_by(resets, now_secs, ResetAvailability::of)
+}
+
+fn inventory_groups_by(
+    resets: &[UsageReset],
+    now_secs: i64,
+    classify: impl Fn(&UsageReset, i64) -> ResetAvailability,
+) -> Vec<InventoryGroup> {
     let mut groups: Vec<InventoryGroup> = Vec::new();
     for reset in resets.iter().filter(|reset| {
         reset.available_count > 0 && reset.expires_at.is_none_or(|at| at > now_secs)
     }) {
         let scopes = ordered_scopes(&reset.scopes);
-        let usable_now = reset.is_available(now_secs);
+        let availability = classify(reset, now_secs);
         if let Some(group) = groups
             .iter_mut()
-            .find(|group| group.scopes == scopes && group.usable_now == usable_now)
+            .find(|group| group.scopes == scopes && group.availability == availability)
         {
             group.count = group.count.saturating_add(reset.available_count);
             group.next_expiry = group.next_expiry.into_iter().chain(reset.expires_at).min();
@@ -404,7 +483,7 @@ pub fn inventory_groups(resets: &[UsageReset], now_secs: i64) -> Vec<InventoryGr
                 },
                 scopes,
                 count: reset.available_count,
-                usable_now,
+                availability,
                 next_expiry: reset.expires_at,
                 unknown_expiry: reset.expires_at.is_none(),
             });
@@ -413,7 +492,7 @@ pub fn inventory_groups(resets: &[UsageReset], now_secs: i64) -> Vec<InventoryGr
     groups.sort_by(|left, right| {
         left.label
             .cmp(&right.label)
-            .then_with(|| right.usable_now.cmp(&left.usable_now))
+            .then_with(|| left.availability.cmp(&right.availability))
     });
     groups
 }
@@ -426,11 +505,6 @@ pub fn inventory_scope(scopes: &[ResetScope]) -> String {
         [] => "Unknown scope".into(),
         _ => scope_label(scopes),
     }
-}
-
-/// Whether a group can be spent now: one with no known scope cannot.
-pub fn inventory_usable(group: &InventoryGroup) -> bool {
-    group.usable_now && !group.scopes.is_empty()
 }
 
 /// When a group's first reset expires, as `expires Jan 1`, `first expires
@@ -450,33 +524,54 @@ pub fn inventory_expiry(group: &InventoryGroup, now_secs: i64) -> Option<String>
     ))
 }
 
-/// Scope-first inventory copy. Only non-spendable groups carry a qualifier;
-/// the chosen action, rather than repeated “available” labels, names a spend.
-pub fn inventory_caption(scopes: &[ResetScope], count: u64, usable_now: bool) -> String {
+/// Scope-first inventory copy. Only non-spendable groups carry a qualifier,
+/// which says why; the chosen action, rather than repeated “available”
+/// labels, names a spend.
+fn inventory_caption(
+    scopes: &[ResetScope],
+    count: u64,
+    availability: ResetAvailability,
+    now_secs: i64,
+) -> String {
     let plural = if count == 1 { "" } else { "s" };
     let scope = inventory_scope(scopes);
-    let availability = if usable_now && !scopes.is_empty() {
-        ""
-    } else {
-        " · not usable now"
-    };
-    format!("{count} {scope} reset{plural}{availability}")
+    let qualifier = availability
+        .qualifier(now_secs)
+        .map(|qualifier| format!(" · {qualifier}"))
+        .unwrap_or_default();
+    format!("{count} {scope} reset{plural}{qualifier}")
 }
 
-/// Full grant lines, including expiry wording, identical across account UI
-/// surfaces, CLI usage, and the refreshed CLI reset result.
+/// Full grant lines for the native account and chat views.
 pub fn inventory_lines(resets: &[UsageReset], now_secs: i64) -> Vec<String> {
     inventory_groups(resets, now_secs)
         .into_iter()
-        .map(|group| {
-            let mut line = inventory_caption(&group.scopes, group.count, group.usable_now);
-            if let Some(expiry) = inventory_expiry(&group, now_secs) {
-                line.push_str(" · ");
-                line.push_str(&expiry);
-            }
-            line
-        })
+        .map(|group| inventory_line(group, now_secs))
         .collect()
+}
+
+/// Preserve CLI wording and grouping across account-info and reset replies,
+/// which carry different snapshot metadata.
+pub fn cli_inventory_lines(resets: &[UsageReset], now_secs: i64) -> Vec<String> {
+    inventory_groups_by(resets, now_secs, |reset, now| {
+        if reset.is_available(now) {
+            ResetAvailability::Usable
+        } else {
+            ResetAvailability::NotUsable
+        }
+    })
+    .into_iter()
+    .map(|group| inventory_line(group, now_secs))
+    .collect()
+}
+
+fn inventory_line(group: InventoryGroup, now_secs: i64) -> String {
+    let mut line = inventory_caption(&group.scopes, group.count, group.availability, now_secs);
+    if let Some(expiry) = inventory_expiry(&group, now_secs) {
+        line.push_str(" · ");
+        line.push_str(&expiry);
+    }
+    line
 }
 
 impl UsageSnapshot {
@@ -692,6 +787,7 @@ mod tests {
             expires_at: Some(100),
             usable: true,
             unused_limit_hold: None,
+            restriction: None,
             claude_usage: None,
         };
         let held = UsageReset {
@@ -703,6 +799,11 @@ mod tests {
         };
         let mut observed = held.clone();
         observed.update_claude_usage([("weekly_scoped:Fable", 10, false)].into_iter(), &[], 10);
+        let paused = UsageReset {
+            usable: false,
+            restriction: Some(ResetRestriction::Paused),
+            ..offered.clone()
+        };
         #[derive(Deserialize)]
         struct LegacyJsonReset {
             usable: bool,
@@ -712,7 +813,18 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&observed).unwrap()).unwrap();
         assert!(!legacy.usable);
         assert_eq!(legacy.unused_limit_hold, Some(UnusedLimitHold::Held));
-        let current = vec![held, observed, offered];
+        let paused_json = serde_json::to_value(&paused).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UsageReset>(paused_json).unwrap(),
+            paused
+        );
+        let old_json = serde_json::to_value(&offered).unwrap();
+        assert!(old_json.get("restriction").is_none());
+        assert_eq!(
+            serde_json::from_value::<UsageReset>(old_json).unwrap(),
+            offered
+        );
+        let current = vec![held, observed, offered, paused];
         let previous: Vec<_> = current
             .iter()
             .map(|reset| PreviousReset {
@@ -733,6 +845,7 @@ mod tests {
                 .into_iter()
                 .map(|reset| UsageReset {
                     unused_limit_hold: None,
+                    restriction: None,
                     claude_usage: None,
                     ..reset
                 })
@@ -878,6 +991,7 @@ mod tests {
             expires_at: Some(200),
             usable: true,
             unused_limit_hold: None,
+            restriction: None,
             claude_usage: None,
         };
         assert!(reset.is_available(199));
@@ -927,6 +1041,7 @@ mod tests {
                 expires_at: None,
                 usable: true,
                 unused_limit_hold: None,
+                restriction: None,
                 claude_usage: None,
             };
             assert_eq!(
@@ -940,24 +1055,111 @@ mod tests {
     #[test]
     fn inventory_copy_distinguishes_reset_grants_from_limit_windows_and_unusable_grants() {
         assert_eq!(
-            inventory_caption(&[ResetScope::Model("Fable".into())], 2, true),
+            inventory_caption(
+                &[ResetScope::Model("Fable".into())],
+                2,
+                ResetAvailability::Usable,
+                0,
+            ),
             "2 Fable resets"
         );
         assert_eq!(
             inventory_caption(
                 &[ResetScope::AccountSession, ResetScope::AccountWeekly],
                 1,
-                true
+                ResetAvailability::Usable,
+                0,
             ),
             "1 Session + Weekly reset"
         );
         assert_eq!(
-            inventory_caption(&[ResetScope::Model("Fable".into())], 9, false),
+            inventory_caption(
+                &[ResetScope::Model("Fable".into())],
+                9,
+                ResetAvailability::NotUsable,
+                0,
+            ),
             "9 Fable resets · not usable now"
         );
         assert_eq!(
-            inventory_caption(&[], 1, true),
-            "1 Unknown scope reset · not usable now"
+            inventory_caption(&[], 1, ResetAvailability::UnknownScope, 0),
+            "1 Unknown scope reset · can't be used from cagents"
+        );
+    }
+
+    #[test]
+    fn inventory_names_why_each_reset_cannot_be_spent() {
+        let usable = UsageReset {
+            id: "fable".into(),
+            kind: ResetKind::Granted,
+            scopes: vec![ResetScope::Model("Fable".into())],
+            available_count: 1,
+            expires_at: None,
+            usable: true,
+            unused_limit_hold: None,
+            restriction: None,
+            claude_usage: None,
+        };
+        // Claude holds a grant while every limit it clears is unused.
+        let mut held = UsageReset {
+            id: "held".into(),
+            available_count: 2,
+            ..usable.clone()
+        };
+        held.update_claude_usage([("weekly_scoped:Fable", 10, false)].into_iter(), &[], 10);
+        // A grant the provider withholds without a known reason.
+        let withheld = UsageReset {
+            id: "withheld".into(),
+            available_count: 3,
+            usable: false,
+            ..usable.clone()
+        };
+        let unknown = UsageReset {
+            id: "unknown".into(),
+            scopes: Vec::new(),
+            ..usable.clone()
+        };
+        // A usage observation can make the grant spendable again.
+        let released = UsageReset {
+            id: "released".into(),
+            available_count: 4,
+            unused_limit_hold: Some(UnusedLimitHold::Released {
+                window_key: "weekly_scoped:Fable".into(),
+                observed_at: 10,
+            }),
+            ..usable.clone()
+        };
+        for (reset, availability) in [
+            (&usable, ResetAvailability::Usable),
+            (&held, ResetAvailability::NothingToRefill),
+            (&withheld, ResetAvailability::NotUsable),
+            (&unknown, ResetAvailability::UnknownScope),
+            (&released, ResetAvailability::Usable),
+        ] {
+            assert_eq!(
+                ResetAvailability::of(reset, 0),
+                availability,
+                "{}",
+                reset.id
+            );
+        }
+        let grants = [withheld, unknown, held, usable, released];
+        assert_eq!(
+            inventory_lines(&grants, 0),
+            [
+                "5 Fable resets",
+                "2 Fable resets · nothing to refill yet",
+                "3 Fable resets · not usable now",
+                "1 Unknown scope reset · can't be used from cagents",
+            ]
+        );
+        assert_eq!(
+            cli_inventory_lines(&grants, 0),
+            [
+                "5 Fable resets",
+                "5 Fable resets · not usable now",
+                "1 Unknown scope reset · not usable now",
+            ]
         );
     }
 }

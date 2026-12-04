@@ -340,6 +340,7 @@ pub fn parse_usage(response: &Value, observed_at: u64) -> UsageSnapshot {
 /// Inventory from the private usage endpoint. Only the provider's explicit
 /// `clears` list authorizes clearing a window; display labels never do.
 pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
+    use super::resets::ResetRestriction;
     use super::{ResetKind, ResetScope, UsageReset};
     let mut resets = Vec::new();
     let program = &body["cedar_ember"];
@@ -402,13 +403,27 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
         let refills_usage = used_windows
             .as_ref()
             .is_none_or(|windows| !windows.is_empty());
-        let offered = valid_times
-            && program["eligible"].as_bool() == Some(true)
+        let eligible = valid_times && program["eligible"].as_bool() == Some(true);
+        let paused = grant["paused"].as_bool() == Some(true);
+        let future_start = starts.filter(|&start| start > now_secs as i64);
+        let requires_limit = grant["use_requires_limit"].as_bool();
+        let at_limit = program["at_limit"].as_bool();
+        let offered = eligible
             && grant["usable_now"].as_bool() == Some(true)
-            && grant["paused"].as_bool() != Some(true)
-            && starts.is_none_or(|start| start <= now_secs as i64)
-            && (!grant["use_requires_limit"].as_bool().unwrap_or(true)
-                || program["at_limit"].as_bool() == Some(true));
+            && !paused
+            && future_start.is_none()
+            && (!requires_limit.unwrap_or(true) || at_limit == Some(true));
+        let restriction = if !eligible {
+            None
+        } else if paused {
+            Some(ResetRestriction::Paused)
+        } else if let Some(start) = future_start {
+            Some(ResetRestriction::StartsAt(start))
+        } else if requires_limit == Some(true) && at_limit == Some(false) {
+            Some(ResetRestriction::RequiresLimit)
+        } else {
+            None
+        };
         resets.push(UsageReset {
             id: format!("cedar_ember/{id}"),
             kind: ResetKind::Granted,
@@ -417,6 +432,7 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
             expires_at,
             usable: offered && refills_usage,
             unused_limit_hold: (offered && !refills_usage).then_some(UnusedLimitHold::Held),
+            restriction,
             claude_usage: used_windows
                 .filter(|_| offered)
                 .map(|windows| ClaudeResetUsage {
@@ -436,6 +452,7 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
             expires_at: session["weekly_resets_at"].as_str().and_then(parse_rfc3339),
             usable: available && session["eligible"].as_bool() == Some(true),
             unused_limit_hold: None,
+            restriction: None,
             claude_usage: None,
         });
     }
@@ -2137,8 +2154,43 @@ mod reset_tests {
     }
 
     #[test]
+    fn reset_start_dates_stay_separate_and_do_not_enable_a_cached_grant() {
+        use super::super::{format_local_moment, resets::inventory_lines};
+
+        let now = parse_rfc3339("2027-01-01T00:00:00Z").unwrap();
+        let soon = "2027-01-02T00:00:00Z";
+        let later = "2027-01-03T00:00:00Z";
+        let grant = |id, starts_at| {
+            json!({"id":id,"resets_left":1,"clears":["seven_day"],"starts_at":starts_at,
+                   "usable_now":false,"use_requires_limit":false})
+        };
+        let body = json!({"cedar_ember":{"eligible":true,"grants":[
+            grant("later", later), grant("soon", soon), grant("unknown", "invalid")
+        ]}});
+        let resets = parse_resets(&body, now as u64);
+        let soon = parse_rfc3339(soon).unwrap();
+        let later = parse_rfc3339(later).unwrap();
+        assert_eq!(
+            inventory_lines(&resets, now),
+            [
+                format!("1 Weekly reset · starts {}", format_local_moment(soon, now)),
+                format!(
+                    "1 Weekly reset · starts {}",
+                    format_local_moment(later, now)
+                ),
+                "1 Weekly reset · not usable now".into(),
+            ]
+        );
+        assert!(resets.iter().all(|reset| !reset.is_available(later)));
+        assert_eq!(
+            inventory_lines(&resets, later),
+            ["3 Weekly resets · not usable now"]
+        );
+    }
+
+    #[test]
     fn live_usage_lifts_only_the_hold_for_unused_limits_it_updates() {
-        use super::super::LiveReport;
+        use super::super::{LiveReport, resets::inventory_lines};
 
         let now = 1_000;
         let mut usage = parse_usage(
@@ -2162,6 +2214,14 @@ mod reset_tests {
         );
         assert_eq!(usage.resets.len(), 3);
         assert!(usage.resets.iter().all(|reset| !reset.is_available(1)));
+        assert_eq!(
+            inventory_lines(&usage.resets, 1),
+            [
+                "1 Fable reset · nothing to refill yet",
+                "1 Fable reset · paused by Claude",
+                "1 Fable reset · requires reaching a limit",
+            ]
+        );
         let stored = serde_json::to_value(&usage).unwrap();
         usage = serde_json::from_value(stored).unwrap();
         let mut delayed = usage.clone();
@@ -2180,6 +2240,14 @@ mod reset_tests {
         assert!(update("seven_day_overage_included", 0.01).apply(&mut usage, now + 3, now + 3));
         assert!(usage.resets[0].is_available(1));
         assert!(usage.resets[1..].iter().all(|reset| !reset.is_available(1)));
+        assert_eq!(
+            inventory_lines(&usage.resets, 1),
+            [
+                "1 Fable reset",
+                "1 Fable reset · paused by Claude",
+                "1 Fable reset · requires reaching a limit",
+            ]
+        );
         assert!(!update("seven_day_overage_included", 0.0).apply(&mut usage, now + 2, now + 3));
         assert!(usage.resets[0].is_available(1));
         assert_eq!(usage.windows[1].used, 0.01);
