@@ -14,9 +14,31 @@ pub(super) enum Activity {
     /// Taking over or returning an agent's browser page, or opening its
     /// page's popup beside it.
     ControlBrowser,
+    ViewCommands,
+    ChangeCommands,
+    RunCommands,
 }
 
 impl Activity {
+    pub(super) fn command(request: &crate::commands::Request) -> Self {
+        use crate::commands::Request;
+        match request {
+            Request::Run(_) | Request::ConfirmRun { .. } => Self::RunCommands,
+            Request::Create { .. }
+            | Request::Edit { .. }
+            | Request::Remove { .. }
+            | Request::ResolveProposal { .. } => Self::ChangeCommands,
+            Request::List { .. }
+            | Request::Show { .. }
+            | Request::History { .. }
+            | Request::Proposals { .. }
+            | Request::Proposal { .. }
+            | Request::ShowRun { .. }
+            | Request::Find { .. }
+            | Request::PendingRunConfirmations { .. } => Self::ViewCommands,
+        }
+    }
+
     pub(super) fn automation(request: &Request) -> Self {
         match request {
             Request::List { .. }
@@ -47,6 +69,9 @@ impl Activity {
             Self::ViewWork => "view Work",
             Self::PinWork => "change Work",
             Self::ControlBrowser => "hand over browser pages",
+            Self::ViewCommands => "view saved commands",
+            Self::ChangeCommands => "change saved commands",
+            Self::RunCommands => "run saved commands",
         }
     }
 
@@ -105,7 +130,10 @@ impl Failure {
                 Activity::ViewAutomations
                 | Activity::ChangeAutomations
                 | Activity::ViewLifecycle
-                | Activity::ControlBrowser => error.reason(),
+                | Activity::ControlBrowser
+                | Activity::ViewCommands
+                | Activity::ChangeCommands
+                | Activity::RunCommands => error.reason(),
                 _ => error.to_string(),
             };
             Self {

@@ -21,6 +21,10 @@ pub enum Action {
     /// The pending automation requests of this project changed, or of any
     /// project while the window was not watching.
     AutomationRequestsChanged(Option<std::path::PathBuf>),
+    /// The saved commands changed, or the window started watching them.
+    CommandsChanged,
+    /// The commands agents asked to save changed.
+    CommandRequestsChanged,
     OpenNotice(NoticeActivation),
     HostBound(HostSessionProof),
     LifecycleResolved {
@@ -433,9 +437,15 @@ fn observe(
         .send_blocking(Action::Snapshot(snapshot))
         .map_err(|error| error.to_string())?;
     // Changes made before watching were not pushed to this window.
-    sender
-        .send_blocking(Action::AutomationRequestsChanged(None))
-        .map_err(|error| error.to_string())?;
+    for action in [
+        Action::AutomationRequestsChanged(None),
+        Action::CommandsChanged,
+        Action::CommandRequestsChanged,
+    ] {
+        sender
+            .send_blocking(action)
+            .map_err(|error| error.to_string())?;
+    }
     while !sender.is_closed() {
         let action = match client
             .next_notification()
@@ -450,9 +460,10 @@ fn observe(
             Update::AutomationProposalsChanged(repository) => {
                 Action::AutomationRequestsChanged(Some(repository))
             }
-            Update::CommandsChanged
-            | Update::CommandProposalsChanged
-            | Update::CommandRunConfirmation(_) => continue,
+            Update::CommandsChanged => Action::CommandsChanged,
+            Update::CommandProposalsChanged => Action::CommandRequestsChanged,
+            // Browser runs that need consent are not offered in windows yet.
+            Update::CommandRunConfirmation(_) => continue,
         };
         sender
             .send_blocking(action)
@@ -1112,11 +1123,16 @@ impl Cagents {
                 }
                 // Reading a historical receipt is not run attention retirement
                 // or a claim that this system condition still holds now.
+                self.commands_hidden();
                 let open = self.open_utility_card(CardKind::Automations);
                 Task::batch([open, self.activate_main_window(None)])
             }
             Action::AutomationRequestsChanged(repository) => {
                 self.automation_requests_changed(repository.as_deref())
+            }
+            Action::CommandsChanged => self.update_commands(super::command_ui::Action::Changed),
+            Action::CommandRequestsChanged => {
+                self.update_commands(super::command_ui::Action::ProposalsChanged)
             }
             Action::Snapshot(snapshot) => {
                 self.notification_ui.snapshot_host = self.notification_ui.host.clone();
@@ -1286,6 +1302,7 @@ impl Cagents {
                     ));
                     return self.activate_main_window(None);
                 }
+                self.commands_hidden();
                 let open = self.open_utility_card(CardKind::Automations);
                 let read = self.update_automation_ui(crate::automation_ui::Action::InspectRun(run));
                 Task::batch([open, read, self.activate_main_window(None)])

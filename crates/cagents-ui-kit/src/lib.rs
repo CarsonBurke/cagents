@@ -24,6 +24,7 @@ use cagents_window_store as persistence;
 pub mod automation_ui;
 pub mod capability;
 pub mod code_fence;
+pub mod command_ui;
 #[doc(hidden)]
 pub mod desktop_cursor_blink;
 pub mod dialog_ui;

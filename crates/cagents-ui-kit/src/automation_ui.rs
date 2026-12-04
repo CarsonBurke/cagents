@@ -121,6 +121,8 @@ pub enum Action {
     InspectRun(crate::model::RunId),
     CancelRun,
     OpenSession,
+    /// Shows the pane's Commands view, which the application draws.
+    ShowCommands,
     Received {
         sequence: u64,
         result: std::sync::Arc<Result<Response, String>>,
@@ -775,6 +777,8 @@ pub struct State {
     archived_accounts: Vec<AccountChoice>,
     /// Providers turned off in the settings, which the editor does not offer.
     turned_off: BTreeSet<Provider>,
+    /// The commands agents asked to save, counted on the Commands tab.
+    command_requests: usize,
 }
 
 impl State {
@@ -1300,7 +1304,16 @@ impl State {
         }
     }
 
+    /// How many commands agents asked to save are waiting for approval.
+    pub fn set_command_requests(&mut self, count: usize) {
+        self.command_requests = count;
+    }
+
     pub fn update(&mut self, action: Action) -> Option<Effect> {
+        // The application answers it before this view sees it.
+        if matches!(action, Action::ShowCommands) {
+            return None;
+        }
         if self.lifecycle_notice.is_some() {
             // This surface is historical only. Retained callbacks from the
             // previous editor cannot mutate or open a different run behind it.
@@ -2121,6 +2134,24 @@ impl State {
     fn view_tabs(&self, busy: bool) -> Vec<crate::ui_controls::ViewTab<'static, Action>> {
         let current = self.section();
         let root = self.section_root();
+        let requests = self.command_requests;
+        let commands = crate::ui_controls::ViewTab {
+            label: "Commands".into(),
+            description: if requests > 0 {
+                format!("Show saved commands, {requests} waiting for approval").into()
+            } else {
+                "Show saved commands".into()
+            },
+            count: (requests > 0).then(|| {
+                (
+                    requests.to_string().into(),
+                    crate::ui_controls::CountTone::Warning,
+                )
+            }),
+            selected: false,
+            id: None,
+            on_press: (!busy).then_some(Action::ShowCommands),
+        };
         Section::ALL
             .into_iter()
             .map(|section| {
@@ -2145,6 +2176,7 @@ impl State {
                     },
                 }
             })
+            .chain(std::iter::once(commands))
             .collect()
     }
 

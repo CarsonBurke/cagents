@@ -39,6 +39,12 @@ impl Cagents {
                 starting: "Loading worktrees…",
                 unavailable: "Worktrees unavailable",
             },
+            Some(CardKind::Automations) if self.commands.shown() => CardLabels {
+                type_label: "Commands",
+                icon: Icon::Command,
+                starting: "Loading commands…",
+                unavailable: "Commands unavailable",
+            },
             _ => card_kind_labels(kind),
         }
     }
