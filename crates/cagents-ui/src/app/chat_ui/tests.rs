@@ -7475,11 +7475,16 @@ fn selected_presentation_admits_only_current_child_and_prunes_old_backing() {
         })
         .collect();
     handle.publish_snapshot_for_test(snapshot.clone());
-    app.chat_runtime_mut(target).unwrap().refresh();
-    let runtime = chat_runtime(&app, card);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    // Switching tabs cancels unfinished preparation. Measure reuse of the
+    // completed parent presentation so its revision belongs to a prepared row.
+    preparation::drain_fixture(runtime);
     assert!(runtime.child_cache.is_empty());
     assert_eq!(runtime.cache.len(), 1);
-    let parent_revision = runtime.cache[&parent.id].revision;
+    let cached_parent = &runtime.cache[&parent.id];
+    assert!(!cached_parent.preparing && !cached_parent.placeholder);
+    let parent_revision = cached_parent.revision;
     let raw = runtime.snapshot.clone();
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child-0".into()))));
     drop(app.handle_chat_ui(Action::Toggle(target, tool.id.clone().into())));
