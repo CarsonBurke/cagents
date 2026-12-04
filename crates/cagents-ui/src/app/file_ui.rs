@@ -21,10 +21,9 @@ fn home_file(relative: &str) -> Result<DocumentLink, String> {
     let home = directories::UserDirs::new()
         .map(|dirs| dirs.home_dir().to_owned())
         .ok_or_else(|| format!("Cannot open ~/{relative}: no home folder is set."))?;
-    Ok(DocumentLink::Local {
-        path: home.join(relative),
-        fragment: None,
-    })
+    // Resolved as a relative link, so `%20` and `#heading` read as they do
+    // in any other file link.
+    document_link::resolve(&home.join(".link"), relative)
 }
 
 impl Cagents {
@@ -667,14 +666,14 @@ mod tests {
         let click = Action::OpenDocumentFrom(
             target,
             Some(directory.path().join(".chat")),
-            "~/.config/app/settings.toml:3".into(),
+            "~/.config/app/my%20settings.toml:3".into(),
         );
         let task = app.handle_chat_ui(click);
         settle(&mut app, task).await;
         let home = directories::UserDirs::new().unwrap().home_dir().to_owned();
         assert_eq!(
             *opened.lock().unwrap(),
-            [Url::from_file_path(home.join(".config/app/settings.toml")).unwrap()]
+            [Url::from_file_path(home.join(".config/app/my settings.toml")).unwrap()]
         );
     }
 
