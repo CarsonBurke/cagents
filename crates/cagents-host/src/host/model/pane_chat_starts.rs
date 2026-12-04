@@ -198,7 +198,7 @@ impl Registry {
 
     /// A raw start may come from Start a new conversation, which keeps the
     /// stopped chat's allocation ID. The saved draft authorizes taking over
-    /// only an empty binding or an unstarted preparation.
+    /// an empty binding or a quiescent allocation the pane no longer shows.
     pub(in crate::host) fn admit_pane_chat_allocation(
         &mut self,
         session: &Session,
@@ -222,7 +222,10 @@ impl Registry {
                 binding.admit_fresh(&tx, session, live)?
             }
         } else {
-            true
+            match views::store::saved_chat_pane(&tx, allocation)?.map(|pane| pane.kind) {
+                Some(CardKind::Chat(saved)) if saved.is_unstarted() => same_draft(&saved, session),
+                _ => true,
+            }
         };
         if !allowed && prepared == Some(false) {
             refuse_prepared_resume(&tx, allocation)?;
@@ -463,19 +466,20 @@ impl AllocationBinding {
     ) -> Result<bool, String> {
         if !requested.is_unstarted()
             || !matches!(views::store::saved_pane(tx, self.pane)?.map(|pane| pane.kind),
-                Some(CardKind::Chat(saved)) if saved == *requested)
+                Some(CardKind::Chat(saved)) if same_draft(&saved, requested))
         {
             return Ok(false);
         }
         if !self.current.as_uuid().is_nil() {
-            if prepared_resume(tx, self.current)? != Some(false)
-                || in_succession(self.current)
-                || live(self.current)
-                || retained_owner(self.current)?
-            {
+            // Older registries recorded typed successors without a preparation
+            // receipt. The exact published draft can take the pane from those
+            // successors too, once no owner can still run.
+            if in_succession(self.current) || live(self.current) || retained_owner(self.current)? {
                 return Ok(false);
             }
-            refuse_prepared_resume(tx, self.current)?;
+            if prepared_resume(tx, self.current)? == Some(false) {
+                refuse_prepared_resume(tx, self.current)?;
+            }
         }
         tx.execute(
             "UPDATE pane_chat_starts SET current_allocation=?2 WHERE pane=?1",
@@ -494,7 +498,7 @@ impl AllocationBinding {
             {
                 if chat.id == self.current
                     && chat.is_unstarted()
-                    && requested.is_some_and(|session| session.is_unstarted() && *session != chat)
+                    && requested.is_some_and(|session| !same_draft(&chat, session))
                 {
                     return Ok(false);
                 }
@@ -516,6 +520,13 @@ impl AllocationBinding {
         // allocation it succeeded.
         Ok(allocation_binding(db, shown)? == Some(self))
     }
+}
+
+fn same_draft(saved: &Session, requested: &Session) -> bool {
+    crate::workspace_model::views::same_source_kind(
+        &CardKind::Chat(saved.clone()),
+        &CardKind::Chat(requested.clone()),
+    )
 }
 
 fn resume_source_pane(db: &Connection, source: &Session) -> Result<Option<CardId>, String> {

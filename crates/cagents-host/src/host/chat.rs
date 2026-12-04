@@ -2788,6 +2788,11 @@ fn start_publishing(
     }
     // Reserve before provider/account initialization. Pending owners recovered above
     // use their own exact reservation through restore.
+    if pane.is_none() {
+        // A request that has already lost its pane should not stop an idle
+        // provider to make room. Recheck after reserving to fence a concurrent edit.
+        pane_start::reject_stale_prepared_resume(host, session.id)?;
+    }
     let mut admission = capacity::Reservation::new_with_source(
         host,
         &session,
@@ -5913,7 +5918,7 @@ fn prepare_resume(
     source: Session,
     queue: Option<&mut Option<chat::ExitedQueue>>,
 ) -> Result<Session, ProtocolError> {
-    pane_start::validate_resume_source(host, source.id)?;
+    pane_start::reject_stale_prepared_resume(host, source.id)?;
     if let Some(session) = floor_history::prepare_resume(host, &source)? {
         return Ok(session);
     }

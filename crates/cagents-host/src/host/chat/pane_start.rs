@@ -159,7 +159,7 @@ pub(super) fn validate_known_allocation(
     Ok(())
 }
 
-pub(super) fn validate_resume_source(
+pub(super) fn reject_stale_prepared_resume(
     host: &SharedHost,
     source: TerminalId,
 ) -> Result<(), ProtocolError> {
@@ -537,6 +537,15 @@ pub(in crate::host) fn validate_edit(
         let Some(source) = source else {
             continue;
         };
+        if crate::host::model::is_saved_resume_source(&source)
+            && matches!(&pane.kind, CardKind::Chat(desired) if desired.is_unstarted())
+        {
+            let resident =
+                resident_owner(&host.lock().unwrap_or_else(|p| p.into_inner()), source.id);
+            if resident || has_native_owner(&source)? {
+                return Err(error(PANE_EDIT_BUSY));
+            }
+        }
         // A proved conversation follows the existing explicit resume, account
         // switch and terminal handoff contracts. This fence owns only startup.
         if !explicitly_claimed && !source.is_unstarted() {
@@ -1736,27 +1745,122 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn a_raw_start_cannot_overwrite_a_newer_choice_for_its_current_draft() {
+    fn raw_fresh_start_reclaims_a_typed_resume_after_a_schema_43_round_trip() {
         let fixture = Fixture::new();
-        let source = &fixture.request.source;
-        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
-        assert!(
-            writer
-                .lock()
-                .unwrap()
-                .bind_pane_chat_start(fixture.request.card, None, source)
-                .unwrap()
-        );
-        let chosen = with_account(source, "another-account");
-        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, source, &chosen)).unwrap();
+        let stopped = stopped_omp_pane(&fixture);
+        let prepared = {
+            let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+            assert!(
+                writer
+                    .lock()
+                    .unwrap()
+                    .bind_pane_chat_start(fixture.request.card, None, &stopped,)
+                    .unwrap()
+            );
+            prepare_omp_resume(&fixture.host, &stopped).unwrap()
+        };
+        let mut proof = fixture.host.lock().unwrap().proof().clone();
+        proof.host_incarnation = HostIncarnation::new("replacement");
+        let path = fixture._directory.path().join("model.sqlite3");
+        assert_eq!(Registry::downgrade_at(&path, 43).unwrap(), Some(44));
+        let mut replacement = HostState::new(proof);
+        replacement.install_model(Registry::at(&path).unwrap());
+        replacement.register_client(1);
+        replacement.register_client(2);
+        let host = Arc::new(HostLock::new(replacement));
+        assert_eq!(binding(&host, fixture.request.card).current, prepared.id);
 
+        let fresh = stopped.fresh_start().unwrap();
+        crate::host::workspace::edit(&host, 1, update(&fixture, &stopped, &fresh)).unwrap();
         assert_eq!(
-            validate_known_allocation(&fixture.host, source)
+            start_omp_fixture(&host, prepared.clone())
                 .unwrap_err()
                 .message,
             REPLACED
         );
-        assert!(validate_known_allocation(&fixture.host, &chosen).is_ok());
+        let started = start_omp_fixture(&host, fresh).unwrap();
+        assert_eq!(binding(&host, fixture.request.card).current, started.id);
+        assert_eq!(
+            start_omp_fixture(&host, prepared).unwrap_err().message,
+            REPLACED
+        );
+        close_omp_fixture(&host, &started);
+    }
+
+    #[test]
+    fn a_stale_prepared_start_is_refused_before_capacity_admission() {
+        let fixture = Fixture::new();
+        let stopped = stopped_omp_pane(&fixture);
+        let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+        let fresh = stopped.fresh_start().unwrap();
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &stopped, &fresh)).unwrap();
+
+        fixture.host.lock().unwrap().native_chat_capacity = 1;
+        let _occupied = capacity::Reservation::new(&fixture.host, &fixture.candidate()).unwrap();
+        assert_eq!(
+            start_omp_fixture(&fixture.host, fresh).unwrap_err().code,
+            ProtocolErrorCode::ChatCapacity
+        );
+        assert_eq!(
+            start_omp_fixture(&fixture.host, prepared)
+                .unwrap_err()
+                .message,
+            REPLACED
+        );
+    }
+
+    #[test]
+    fn a_raw_start_cannot_overwrite_a_newer_choice_for_its_current_draft() {
+        let fixture = Fixture::new();
+        let source = &fixture.request.source;
+        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+        let chosen = with_account(source, "another-account");
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, source, &chosen)).unwrap();
+
+        for bound in [false, true] {
+            if bound {
+                assert!(
+                    writer
+                        .lock()
+                        .unwrap()
+                        .bind_pane_chat_start(fixture.request.card, None, source)
+                        .unwrap()
+                );
+            }
+            assert_eq!(
+                validate_known_allocation(&fixture.host, source)
+                    .unwrap_err()
+                    .message,
+                REPLACED
+            );
+            assert!(validate_known_allocation(&fixture.host, &chosen).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_fresh_edit_and_an_old_raw_start_cannot_both_win_on_the_same_id() {
+        let fixture = Fixture::new();
+        let stopped = stopped_omp_pane(&fixture);
+        let fresh = stopped.fresh_start().unwrap();
+        let edit = update(&fixture, &stopped, &fresh);
+        let starting = capacity::Reservation::new(&fixture.host, &stopped).unwrap();
+        validate_known_allocation(&fixture.host, &stopped).unwrap();
+        assert_eq!(
+            crate::host::workspace::edit(&fixture.host, 1, edit.clone())
+                .unwrap_err()
+                .message,
+            PANE_EDIT_BUSY
+        );
+        drop(starting);
+        crate::host::workspace::edit(&fixture.host, 1, edit).unwrap();
+        assert_eq!(
+            start_omp_fixture(&fixture.host, stopped)
+                .unwrap_err()
+                .message,
+            REPLACED
+        );
+        let started = start_omp_fixture(&fixture.host, fresh).unwrap();
+        close_omp_fixture(&fixture.host, &started);
     }
 
     #[test]
