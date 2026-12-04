@@ -23,7 +23,7 @@ type Callback = Box<dyn FnOnce(ReadResult) + Send>;
 
 /// Holds a slot from submission through completion, including requests still in
 /// the queue.
-pub(crate) struct ReadReply {
+pub struct ReadReply {
     callback: Option<Callback>,
     pending_reads: Arc<AtomicUsize>,
 }

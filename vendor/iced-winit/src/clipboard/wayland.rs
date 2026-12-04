@@ -9,7 +9,10 @@ use smithay_clipboard::{
     text::Text,
 };
 use window_clipboard::mime::{self, ClipboardData};
-use winit::{raw_window_handle::RawDisplayHandle, window::Window};
+use winit::{
+    raw_window_handle::{HasDisplayHandle, RawDisplayHandle},
+    window::Window,
+};
 
 use super::{ControlSender, Kind, ReadResult, report_error};
 
