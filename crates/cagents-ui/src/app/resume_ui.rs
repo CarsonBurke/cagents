@@ -107,7 +107,8 @@ pub(super) struct State {
     queue_queries: HashMap<CardId, u64>,
     pub(super) error: Option<String>,
     limit: usize,
-    selected: usize,
+    /// The row the reader chose. With no choice, highlight the best match.
+    selected: Option<usize>,
     /// What earlier openings read, so reopening reads only what changed.
     cache: Arc<catalog::Cache>,
     indexer: Option<iced::task::Handle>,
@@ -119,19 +120,41 @@ pub(super) struct State {
     restore_keyboard_nav: Option<bool>,
 }
 
+struct Selection {
+    card: CardId,
+    listed_identity: Option<Identity>,
+}
+
 impl State {
-    fn selected_row(&self) -> Option<&Row> {
+    fn row_at(&self, index: usize) -> Option<&Row> {
         self.visible
-            .get(self.selected)
+            .get(index)
             .and_then(|&index| self.rows.get(index))
     }
 
+    fn selected_index(&self) -> usize {
+        self.selected.unwrap_or_default()
+    }
+
+    fn selected_row(&self) -> Option<&Row> {
+        self.row_at(self.selected_index())
+    }
+
     /// Capture the choice before changing the rows that `visible` indexes.
-    /// At the top of the list, keep following the best match.
-    fn selection_to_keep(&self) -> Option<CardId> {
-        self.selected_row()
-            .filter(|_| self.selected > 0)
-            .map(|row| row.card)
+    fn selection_to_keep(&self) -> Option<Selection> {
+        let row = self.row_at(self.selected?)?;
+        // A listed row can be folded into a saved row with a different card.
+        let listed_identity = match &row.source {
+            Source::Listed { seed, id } => self
+                .seed_homes
+                .get(*seed)
+                .map(|(_, home)| (row.provider, Some(id.clone()), home.clone())),
+            _ => None,
+        };
+        Some(Selection {
+            card: row.card,
+            listed_identity,
+        })
     }
 }
 
@@ -996,11 +1019,12 @@ impl Cagents {
             return None;
         }
         let state = &mut self.resume_ui;
+        let selected = state.selected_index();
         let target = match key {
-            Named::ArrowDown => state.selected + 1,
-            Named::ArrowUp => state.selected.saturating_sub(1),
-            Named::PageDown => state.selected + PAGE_STEP,
-            Named::PageUp => state.selected.saturating_sub(PAGE_STEP),
+            Named::ArrowDown => selected + 1,
+            Named::ArrowUp => selected.saturating_sub(1),
+            Named::PageDown => selected + PAGE_STEP,
+            Named::PageUp => selected.saturating_sub(PAGE_STEP),
             _ => return None,
         };
         // Moving past the last row listed lists more, as "Show more" does,
@@ -1008,7 +1032,12 @@ impl Cagents {
         if target >= state.limit {
             state.limit = (target + 1).next_multiple_of(PAGE);
         }
-        state.selected = target.min(state.visible.len().min(state.limit).saturating_sub(1));
+        state.selected = state
+            .visible
+            .len()
+            .min(state.limit)
+            .checked_sub(1)
+            .map(|last| target.min(last));
         Some(self.reveal_resume_selection())
     }
 
@@ -1032,7 +1061,7 @@ impl Cagents {
 
     fn reveal_resume_selection(&self) -> Task<Message> {
         iced::advanced::widget::operate(RevealSelection {
-            selected: self.resume_ui.selected,
+            selected: self.resume_ui.selected_index(),
         })
         .map(cosmic::Action::App)
     }
@@ -1208,7 +1237,7 @@ impl Cagents {
         state.error = None;
         state.indexing = Some((0, 0));
         state.limit = PAGE;
-        state.selected = 0;
+        state.selected = None;
         let generation = state.generation;
         let cache = state.cache.clone();
         state.cancel = Arc::default();
@@ -1382,12 +1411,8 @@ impl Cagents {
             Action::Point(index, card) => {
                 // Only the row drawn there: the matches may have changed since.
                 let state = &mut self.resume_ui;
-                if state
-                    .visible
-                    .get(index)
-                    .is_some_and(|&row| state.rows[row].card == card)
-                {
-                    state.selected = index;
+                if state.row_at(index).is_some_and(|row| row.card == card) {
+                    state.selected = Some(index);
                 }
                 Task::none()
             }
@@ -1877,7 +1902,7 @@ impl Cagents {
     }
 
     /// Orders and filters the rows again, restoring a choice made before the change.
-    fn resume_rows_changed(&mut self, selected: Option<CardId>) {
+    fn resume_rows_changed(&mut self, selected: Option<Selection>) {
         let state = &mut self.resume_ui;
         // Stable, so rows already listed keep their order among equals.
         state
@@ -1886,16 +1911,19 @@ impl Cagents {
         let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
         state.visible = visible;
         state.counts = counts;
-        state.selected = selected
-            .and_then(|card| {
-                state
-                    .visible
-                    .iter()
-                    .position(|&index| state.rows[index].card == card)
-            })
-            .unwrap_or(0);
+        state.selected = selected.and_then(|selection| {
+            let visible_rows = || state.visible.iter().map(|&index| &state.rows[index]);
+            visible_rows()
+                .position(|row| row.card == selection.card)
+                .or_else(|| {
+                    let identity = selection.listed_identity.as_ref()?;
+                    visible_rows().position(|row| row.identity.as_ref() == Some(identity))
+                })
+        });
         // Newer rows landing above it never page the selection out of view.
-        state.limit = state.limit.max((state.selected + 1).next_multiple_of(PAGE));
+        state.limit = state
+            .limit
+            .max((state.selected_index() + 1).next_multiple_of(PAGE));
     }
 
     /// The agents being asked for their conversations, named for the header.
@@ -1939,7 +1967,7 @@ impl Cagents {
     fn refilter_resume(&mut self) {
         let state = &mut self.resume_ui;
         state.limit = PAGE;
-        state.selected = 0;
+        state.selected = None;
         let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
         state.visible = visible;
         state.counts = counts;
@@ -3057,6 +3085,7 @@ impl Cagents {
         // reopening needs.
         state.rows = Vec::new();
         state.visible = Vec::new();
+        state.selected = None;
         state.seeds = Arc::from([]);
         state.seed_accounts = Vec::new();
     }
@@ -3259,7 +3288,7 @@ impl Cagents {
                 .width(Length::Fill)
                 .height(Length::Fixed(ROW_HEIGHT))
                 .class(cosmic::theme::Button::ListItem([8.0; 4]))
-                .selected(index == state.selected)
+                .selected(index == state.selected_index())
                 .on_press_maybe(
                     self.resume_row_admitted(row)
                         .then_some(Message::ResumeConversation(Action::Resume(row.card))),
@@ -5541,10 +5570,7 @@ mod tests {
                 },
             ));
         };
-        let selected = |app: &Cagents| {
-            let state = &app.resume_ui;
-            state.rows[state.visible[state.selected]].card
-        };
+        let selected = |app: &Cagents| app.resume_ui.selected_row().unwrap().card;
         arrive(&mut app, 2);
         assert_ne!(selected(&app), older.card, "the newest is first");
         let _ = app.resume_key_event(&keyboard::Event::KeyPressed {
@@ -5572,7 +5598,7 @@ mod tests {
         ));
         assert_eq!(selected(&app), older.card);
         assert!(
-            app.resume_ui.selected >= PAGE && app.resume_ui.selected < app.resume_ui.limit,
+            (PAGE..app.resume_ui.limit).contains(&app.resume_ui.selected_index()),
             "a page of newer rows leaves it listed"
         );
     }
@@ -5611,19 +5637,27 @@ mod tests {
         for _ in 0..PAGE / PAGE_STEP {
             press(&mut app, Named::PageDown);
         }
-        assert_eq!(app.resume_ui.selected, PAGE / PAGE_STEP * PAGE_STEP);
-        while app.resume_ui.selected < PAGE - 1 {
+        assert_eq!(app.resume_ui.selected_index(), PAGE / PAGE_STEP * PAGE_STEP);
+        while app.resume_ui.selected_index() < PAGE - 1 {
             press(&mut app, Named::ArrowDown);
         }
         press(&mut app, Named::ArrowDown);
-        assert_eq!(app.resume_ui.selected, PAGE, "the next page is listed");
+        assert_eq!(
+            app.resume_ui.selected_index(),
+            PAGE,
+            "the next page is listed"
+        );
         assert!(app.resume_ui.limit > PAGE);
         for _ in 0..10 {
             press(&mut app, Named::PageDown);
         }
-        assert_eq!(app.resume_ui.selected, PAGE + 19, "and stops at the last");
+        assert_eq!(
+            app.resume_ui.selected_index(),
+            PAGE + 19,
+            "and stops at the last"
+        );
         press(&mut app, Named::PageUp);
-        assert_eq!(app.resume_ui.selected, PAGE + 19 - PAGE_STEP);
+        assert_eq!(app.resume_ui.selected_index(), PAGE + 19 - PAGE_STEP);
     }
 
     /// `/resume` lists conversations to go to, so the one it was typed in,
@@ -5989,6 +6023,7 @@ mod tests {
         state.generation += 1;
         state.rows.clear();
         state.visible.clear();
+        state.selected = None;
         state.asking.clear();
         state.seed_homes.clear();
         state.hidden = None;
@@ -6064,6 +6099,66 @@ mod tests {
         };
         assert_eq!(session.launch.provider, Provider::Claude);
         assert_eq!(session.launch.session_id, other.session.launch.session_id);
+    }
+
+    #[test]
+    fn refresh_keeps_the_first_conversation_chosen_with_the_keyboard() {
+        use keyboard::key::Named::{ArrowDown, ArrowUp};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut listing, other) = picker_with_stale_listing(directory.path());
+        let newer = listing.remove(0);
+        listened(&mut app, Some(listing.clone()), &[]);
+        assert_eq!(app.resume_ui.row_at(0).unwrap().card, other.card);
+        press(&mut app, ArrowDown);
+        press(&mut app, ArrowUp);
+
+        listing.push(newer);
+        listened(&mut app, Some(listing), &[]);
+
+        assert_eq!(app.resume_ui.row_at(0).unwrap().title, "Newest");
+        assert_eq!(app.resume_ui.selected_row().unwrap().card, other.card);
+        let _ = app.update_resume(Action::Submit);
+        assert!(!app.resume_ui.open);
+        let opened = app.card_state(app.workspace.focused().unwrap()).unwrap();
+        let CardKind::Chat(session) = &opened.kind else {
+            panic!("submitting opens a conversation");
+        };
+        assert_eq!(session.launch.session_id, other.session.launch.session_id);
+    }
+
+    #[test]
+    fn refresh_keeps_the_pointed_conversation_when_it_is_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut listing, _) = picker_with_stale_listing(directory.path());
+        let listed_card = app.resume_ui.row_at(0).unwrap().card;
+        let _ = app.update_resume(Action::Point(0, listed_card));
+
+        listing.push(conversation(LATER, directory.path(), "Later", 50));
+        listened(&mut app, Some(listing), &[]);
+
+        assert_eq!(app.resume_ui.row_at(0).unwrap().title, "Later");
+        assert_eq!(app.resume_ui.selected_row().unwrap().card, listed_card);
+
+        let seed = app.resume_ui.seeds[0].clone();
+        let mut session = seed.clone();
+        session.launch.session_id = Some(OUTSIDE.into());
+        let entry = SavedConversation {
+            card: CardId::new(),
+            title: "Saved conversation".into(),
+            session,
+            open: false,
+            updated_at_unix_ms: 40,
+        };
+        let generation = app.resume_ui.generation;
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::saved(vec![entry.clone()], vec![seed]),
+        ));
+
+        assert!(app.resume_ui.rows.iter().all(|row| row.card != listed_card));
+        assert_eq!(app.resume_ui.row_at(0).unwrap().title, "Later");
+        assert_eq!(app.resume_ui.selected_row().unwrap().card, entry.card);
     }
 
     #[test]
@@ -6375,11 +6470,7 @@ mod tests {
                 ((rect.y0 + rect.y1) / 2.0) as f32,
             )
         };
-        let selected = |app: &Cagents| {
-            app.resume_ui.rows[app.resume_ui.visible[app.resume_ui.selected]]
-                .title
-                .clone()
-        };
+        let selected = |app: &Cagents| app.resume_ui.selected_row().unwrap().title.clone();
         // The pointer crossing rows reaches only the picker, so no update
         // it makes rebuilds the workspace's projection.
         let projections = crate::app::terminal_output_tests::projections();
