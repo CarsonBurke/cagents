@@ -4350,6 +4350,9 @@ pub(super) struct Runtime {
     /// rather than follow its newest items: by a seek, which holds it, and
     /// until a refresh, which follows them again.
     window_held: bool,
+    /// Last item in the live window when a scroll moved the reader off its end
+    /// while the command lane was busy.
+    deferred_hold: Option<u64>,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,
@@ -5768,6 +5771,7 @@ impl Runtime {
     fn retarget(&mut self, target: Target) {
         if self.target != target {
             self.reopening_queue_source = None;
+            self.deferred_hold = None;
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -5959,6 +5963,7 @@ impl Runtime {
             history_estimate: Default::default(),
             sought: None,
             window_held: false,
+            deferred_hold: None,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
@@ -5995,6 +6000,7 @@ impl Runtime {
         self.history_estimate.take();
         self.sought = None;
         self.window_held = false;
+        self.deferred_hold = None;
         self.observed_scroll.borrow_mut().clear();
         self.scroll_memory.clear();
         self.selection_document.get_mut().clear();
@@ -6740,6 +6746,16 @@ impl Runtime {
             .copied()
             .unwrap_or(self.scroll)
     }
+
+    fn needs_latest_history(&self) -> bool {
+        self.snapshot.has_later
+            || self.window_held
+            || self.snapshot.history_loading
+            || self
+                .page_request
+                .is_some_and(|(page, _)| page == view::Page::Earlier)
+    }
+
     fn item_expanded(&self, id: &str) -> bool {
         match &self.selected_subagent {
             Some(child) => self
@@ -8219,6 +8235,7 @@ impl Runtime {
     pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
         if !visible {
             self.file_suggestions.clear();
+            self.deferred_hold = None;
             // A strip that is no longer drawn hears no pointer leave it, so
             // the hold the pointer took on it ends here instead.
             self.child_strip_hold = None;
@@ -11383,6 +11400,9 @@ impl Cagents {
                 return Some(self.handle_chat_action(Action::Latest(target)));
             }
             Named::Home | Named::End => {
+                if *key == Named::End && runtime.selected_subagent.is_none() {
+                    runtime.deferred_hold = None;
+                }
                 let edge = if *key == Named::Home {
                     scroll::Edge::Start
                 } else {
@@ -16086,6 +16106,17 @@ impl Cagents {
         {
             return Task::none();
         }
+        if let Some(index) = runtime.deferred_hold.take()
+            && matches!(
+                runtime.deferred_page,
+                None | Some(HistoryNavigation::EarlierEdge)
+            )
+            && !runtime.window_held
+            && !runtime.snapshot.has_later
+            && !runtime.parent_scroll().at_bottom()
+        {
+            return self.chat_send(target, Command::Seek { index }, false);
+        }
         let page = match runtime.deferred_page.take() {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
@@ -16123,22 +16154,13 @@ impl Cagents {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
-            HistoryNavigation::Latest
-                if runtime.snapshot.has_later
-                    || runtime.window_held
-                    || runtime.snapshot.history_loading
-                    || runtime
-                        .page_request
-                        .is_some_and(|(page, _)| page == view::Page::Earlier) =>
-            {
-                self.chat_send_step(
-                    target,
-                    Command::Refresh,
-                    Carrying::Nothing,
-                    None,
-                    LatestReader::Preserve,
-                )
-            }
+            HistoryNavigation::Latest if runtime.needs_latest_history() => self.chat_send_step(
+                target,
+                Command::Refresh,
+                Carrying::Nothing,
+                None,
+                LatestReader::Preserve,
+            ),
             // Home since: the reader waits at the start instead.
             HistoryNavigation::Latest
                 if runtime.scroll_memory.edge(None) != Some(scroll::Edge::Start) =>
@@ -16187,6 +16209,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.deferred_hold = None;
         match sought {
             view::Sought::Cached { index, at } => self.seek_history(target, index, Some(at)),
             // The provider hands history over a page at a time, back from
@@ -16372,6 +16395,9 @@ impl Cagents {
             Command::Seek { .. } => runtime.window_held = true,
             Command::Refresh => runtime.window_held = false,
             _ => {}
+        }
+        if pending.page.is_some() || pending.seeks() {
+            runtime.deferred_hold = None;
         }
         if let Some(page) = pending.page {
             if page == view::Page::Latest {
@@ -19848,6 +19874,7 @@ impl Cagents {
                     if runtime.selected_subagent.is_some() {
                         return Task::none();
                     }
+                    runtime.deferred_hold = None;
                     if runtime
                         .commands
                         .iter()
@@ -20237,6 +20264,7 @@ impl Cagents {
                     return Task::batch([
                         self.queued_step_finished(target, step, pending.first_prompt, result),
                         self.next_chat_command(target),
+                        self.resume_history_navigation(target),
                     ]);
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -20496,7 +20524,11 @@ impl Cagents {
                 }
                 // A conversation still working reports again when it stops,
                 // and its report settles the message then.
-                return Task::batch([self.next_chat_command(target), self.dispatch_queued(target)]);
+                return Task::batch([
+                    self.next_chat_command(target),
+                    self.dispatch_queued(target),
+                    self.resume_history_navigation(target),
+                ]);
             }
             Action::Toggle(target, row) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -20782,6 +20814,7 @@ impl Cagents {
                     runtime.find_navigation.cancel_all();
                     runtime.child_picker = None;
                     if selected != runtime.selected_subagent {
+                        runtime.deferred_hold = None;
                         runtime.restore_find_disclosures();
                         runtime.find_matches.clear();
                         runtime.find_index = 0;
@@ -21130,6 +21163,7 @@ impl Cagents {
                 };
                 runtime.find_navigation.cancel();
                 if runtime.selected_subagent.is_none() {
+                    runtime.deferred_hold = None;
                     runtime.scroll_memory.cancel_landing();
                     runtime.sought = None;
                     runtime.deferred_page = None;
@@ -21157,13 +21191,7 @@ impl Cagents {
                             .scroll_memory
                             .request_edge(None, scroll::Edge::Latest);
                     }
-                    if runtime.snapshot.has_later
-                        || runtime.window_held
-                        || runtime.snapshot.history_loading
-                        || runtime
-                            .page_request
-                            .is_some_and(|(page, _)| page == view::Page::Earlier)
-                    {
+                    if runtime.needs_latest_history() {
                         return self.chat_send(target, Command::Refresh, false);
                     }
                     runtime.unseen_activity = false;
@@ -21787,8 +21815,11 @@ impl Cagents {
                     return Task::none();
                 }
                 runtime.scroll = scroll;
-                if scroll.at_bottom() && !runtime.snapshot.has_later {
-                    runtime.unseen_activity = false;
+                if scroll.at_bottom() {
+                    runtime.deferred_hold = None;
+                    if !runtime.snapshot.has_later {
+                        runtime.unseen_activity = false;
+                    }
                 }
                 let sought = runtime.history_index(scroll);
                 if sought.is_none() {
@@ -21826,17 +21857,30 @@ impl Cagents {
                 }
                 let mut hold = Task::none();
                 if !runtime.window_held
+                    && runtime.visible.load(Ordering::Relaxed)
                     && direction.is_some()
                     && !scroll.at_bottom()
                     && !runtime.snapshot.has_later
-                    && runtime.commands.is_idle()
-                    && runtime.queued.is_none()
                     && !runtime.disconnected
-                    && let Some(index) = (runtime.snapshot.history.before
-                        + runtime.window_items().count() as u64)
-                        .checked_sub(1)
                 {
-                    hold = self.chat_send(target, Command::Seek { index }, false);
+                    // The live window already has what Latest would fetch.
+                    // This gesture supersedes its deferred snap to the end.
+                    if runtime.deferred_page == Some(HistoryNavigation::Latest)
+                        && !runtime.needs_latest_history()
+                    {
+                        runtime.deferred_page = None;
+                    }
+                    if runtime.deferred_hold.is_none() {
+                        runtime.deferred_hold = (runtime.window_items().count() as u64)
+                            .checked_sub(1)
+                            .map(|offset| runtime.snapshot.history.before + offset);
+                    }
+                    if runtime.commands.is_idle()
+                        && runtime.queued.is_none()
+                        && let Some(index) = runtime.deferred_hold.take()
+                    {
+                        hold = self.chat_send(target, Command::Seek { index }, false);
+                    }
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return hold;
