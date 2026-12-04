@@ -909,11 +909,26 @@ impl Cagents {
     /// Sending `target`'s draft while it dictates: it stops listening if it
     /// still is, and sends once the last words are in. `None` when it is not
     /// dictating, and the draft goes now.
+    ///
+    /// A draft that can't go now says why at once, rather than only once
+    /// the last words are in; they still land in the draft, which is kept,
+    /// and the send is tried then, saying again why if it still can't go.
     pub(super) fn dictation_send(
         &mut self,
         target: Target,
         mode: PromptMode,
     ) -> Option<Task<Message>> {
+        if !self
+            .chat_runtime(target)?
+            .dictation
+            .as_ref()
+            .is_some_and(Pane::is_session)
+        {
+            return None;
+        }
+        if let Some(refusal) = self.composer_send_refusal(target) {
+            self.chat_runtime_mut(target)?.note_attempt(refusal);
+        }
         let session = match &mut self.chat_runtime_mut(target)?.dictation {
             Some(Pane::Session(session)) => session,
             _ => return None,
@@ -2014,6 +2029,29 @@ mod tests {
         hear(&mut app, final_text("world"));
         hear(&mut app, stopped(SESSION));
         assert_eq!(draft(&app, card), "");
+    }
+
+    /// Enter while dictating into a draft that can't go now says why at
+    /// once. The last words still land in the draft, which is kept unsent,
+    /// and the reason is still there after them.
+    #[test]
+    fn sending_a_draft_that_cannot_go_while_dictating_says_why_and_keeps_the_words() {
+        let (mut app, card, target) = dictating("Hello", 5);
+        app.chat_runtime_mut(target).unwrap().disconnected = true;
+        let said = |app: &Cagents| {
+            super::super::tests::chat_runtime(app, card)
+                .composer_note()
+                .is_some_and(|note| note.starts_with("Press Reconnect above, then send."))
+        };
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(said(&app));
+        hear(&mut app, final_text("world"));
+        hear(&mut app, stopped(SESSION));
+        let runtime = super::super::tests::chat_runtime(&app, card);
+        assert_eq!(draft(&app, card), "Hello world");
+        assert!(runtime.dictation.is_none());
+        assert!(runtime.commands.is_idle());
+        assert!(said(&app), "{:?}", runtime.composer_note());
     }
 
     /// A helper that never says a stopped session ended does not leave the

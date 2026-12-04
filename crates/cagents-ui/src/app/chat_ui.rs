@@ -21,6 +21,12 @@ use std::sync::{
 };
 
 pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace";
+/// What a conversation's controls say while the shared workspace holds
+/// what they start or change back.
+const WORKSPACE_HOLDS_START: &str =
+    "This conversation can start once the shared workspace is ready. Try again then.";
+const WORKSPACE_HOLDS_CHANGE: &str =
+    "This draft can change once the shared workspace is ready. Try again then.";
 /// What Enter and Send say while the shared workspace holds a first
 /// message back.
 const WORKSPACE_REFUSAL: &str = "The conversation can start once the shared workspace is ready. Try sending then; your message is kept.";
@@ -10376,7 +10382,7 @@ impl Cagents {
 
     fn new_chat_on_available_account(&mut self, target: Target) -> Task<Message> {
         if (self.pane_is_shared(target.card) || self.draft_start_scope(target.card).is_some())
-            && self.refuse_workspace_write()
+            && self.refuse_chat_workspace_write(target.card)
         {
             return Task::none();
         }
@@ -10418,7 +10424,8 @@ impl Cagents {
                 }
             })
             .unwrap_or_else(|| ANTIGRAVITY_ASK.into());
-        if self.refuse_in_deleting_worktree(&directory) {
+        if let Some(reason) = self.deleting_worktree_reason(&directory) {
+            self.say_in_chat(target.card, reason);
             return Task::none();
         }
         let mut session = match fresh_chat_session(
@@ -10430,7 +10437,7 @@ impl Cagents {
         ) {
             Ok(session) => session,
             Err(error) => {
-                self.status = Some(TransientNotice::error(error));
+                self.say_in_chat(target.card, error);
                 return Task::none();
             }
         };
@@ -13409,6 +13416,40 @@ impl Cagents {
         self.workspace_write_held() || self.chat_has_reopening_attachment(card)
     }
 
+    /// Says `note` in `card`'s chat pane, at its composer, where the person
+    /// pressed what it answers. A card with no chat pane here says it in
+    /// the status bar.
+    fn say_in_chat(&mut self, card: CardId, note: impl Into<String>) {
+        let note = note.into();
+        match self.cards.get_mut(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.note_attempt(note),
+            _ => self.status = Some(TransientNotice::warning(note)),
+        }
+    }
+
+    /// Whether the project or worktree `card` works in is being removed,
+    /// which starts nothing there; its chat pane says so.
+    fn refuse_chat_for_deleting_card(&mut self, card: CardId) -> bool {
+        let Some(reason) = self.deleting_card_reason(card) else {
+            return false;
+        };
+        self.say_in_chat(
+            card,
+            format!("{reason} This conversation can't start there."),
+        );
+        true
+    }
+
+    /// Whether the shared workspace is still loading, which holds `card`'s
+    /// change back; its chat pane says so.
+    fn refuse_chat_workspace_write(&mut self, card: CardId) -> bool {
+        if !self.workspace_write_held() {
+            return false;
+        }
+        self.say_in_chat(card, WORKSPACE_HOLDS_CHANGE);
+        true
+    }
+
     fn chat_submit_workspace_hold(&mut self, action: &Action) -> bool {
         let target = match action {
             Action::Submit(target, _)
@@ -14266,9 +14307,10 @@ impl Cagents {
         // A fenced pane's saved session is unconfirmed: reconnecting or
         // resuming it could act for an agent that is no longer this pane's.
         if self.shared_views.quarantined.contains(&card) {
-            self.status = Some(TransientNotice::warning(
+            self.say_in_chat(
+                card,
                 "This pane can't reconnect because cagents can't confirm its saved session. Close it instead.",
-            ));
+            );
             return Task::none();
         }
         let initial_session = upgrade_admission
@@ -14778,7 +14820,7 @@ impl Cagents {
             || self
                 .card_state(target.card)
                 .is_none_or(|state| !state.existence.is_open())
-            || self.refuse_for_deleting_card(target.card)
+            || self.refuse_chat_for_deleting_card(target.card)
         {
             return Task::none();
         }
@@ -16717,7 +16759,7 @@ impl Cagents {
         if let Some(card) = action.starts_session()
             && self.workspace_holds_chat_start(card)
         {
-            self.status = Some(TransientNotice::warning(WAITING_FOR_WORKSPACE));
+            self.say_in_chat(card, WORKSPACE_HOLDS_START);
             return Task::none();
         }
         if self.chat_submit_workspace_hold(&action) {
@@ -16738,7 +16780,7 @@ impl Cagents {
                 .chat_runtime_mut(target)
                 .is_some_and(|runtime| runtime.is_draft())
         {
-            self.refuse_workspace_write();
+            self.refuse_chat_workspace_write(target.card);
             return Task::none();
         }
         let focus = if let Action::Switch(card) = &action {
@@ -16775,7 +16817,7 @@ impl Cagents {
         if let Some(card) = action.starts_session()
             && (self.chat_awaiting_admission(card)
                 || self.chat_closed_elsewhere(card)
-                || self.refuse_for_deleting_card(card))
+                || self.refuse_chat_for_deleting_card(card))
         {
             return Task::none();
         }

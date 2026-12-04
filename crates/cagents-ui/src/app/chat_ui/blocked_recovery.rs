@@ -778,10 +778,11 @@ impl Cagents {
             || self.holds_reopen(target.card)
             || self.shared_views.quarantined.contains(&target.card)
         {
-            self.status = Some(TransientNotice::warning(WAITING_FOR_WORKSPACE));
+            self.say_in_chat(target.card, WORKSPACE_HOLDS_START);
             return Task::none();
         }
-        if self.refuse_for_deleting_card(target.card) {
+        // The pane says why as the conversation's error.
+        if self.deleting_card_reason(target.card).is_some() {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                 runtime.disconnected = true;
                 runtime.error = Some("Restart cancelled: the worktree was being deleted.".into());
