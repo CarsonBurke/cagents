@@ -749,7 +749,8 @@ fn collect_runtime_directory(
         }
     }
     if let Err(error) = service::attempt("saved transcript cleanup", || {
-        chat::protocol::prune_saved_transcripts().map_err(|error| error.to_string())
+        crate::chat::protocol::prune_saved_transcripts(|| chat::hosted_transcript_launches(&host))
+            .map_err(|error| error.to_string())
     }) {
         tracing::warn!(%error, "saved transcripts were not pruned");
     }

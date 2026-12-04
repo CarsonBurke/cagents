@@ -17379,8 +17379,28 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
             .all(|call| call.parent.as_deref() != Some("other"))
     );
 
+    saved::remember_claude(
+        &saved,
+        SESSION,
+        &saved::Source::claude(config.clone(), cwd.clone()),
+    );
+    let now = std::time::SystemTime::now();
+    let old = now - Duration::from_secs(100 * 24 * 60 * 60);
+    let blocked_directory = saved.join(saved::BLOCKED_CALLS).join(SESSION);
+    for entry in std::fs::read_dir(&blocked_directory).unwrap() {
+        std::fs::File::open(entry.unwrap().path())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    saved::retention::collect_fixture(&saved, now).unwrap();
     let history = History::open(&config, &cwd, SESSION, Some(&saved)).unwrap();
     assert_eq!(history.blocked_calls, calls.iter().cloned().collect());
+    let reopened = std::fs::metadata(blocked_directory.join(".accessed"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(reopened > old);
     let mut adapter = Claude {
         history: Some(history),
         history_only: true,

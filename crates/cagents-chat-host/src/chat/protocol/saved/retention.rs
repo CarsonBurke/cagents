@@ -1,20 +1,20 @@
 //! Keep a conversation's supplemental facts together. A collection pass
-//! removes sessions whose facts and provider location are 90 days old, or a
-//! day old if their recorded provider session is gone. The oldest remaining
-//! sessions go first, to a target of 128 MiB and 16,384 storage entries per
-//! instance. The budget counts both allocated and apparent file size.
+//! lets confirmed provider transcripts keep their facts until storage pressure.
+//! Missing sessions are eligible after a day, and inconclusive or unrecorded
+//! sessions after 90 days. Reopening renews that window. The budget counts
+//! both allocated and apparent file size, and collection skips hosted chats.
 use super::{
-    BLOCKED_CALLS, Metadata, QUESTIONS, Root, SOURCE, STOP_MARKERS, Source, data_root, fs_safety,
-    io_error, lock, lock_name, locks, private_file, read_source, require_owned, root, same_inode,
-    system_relative,
+    ACCESSED, BLOCKED_CALLS, Metadata, QUESTIONS, Root, SOURCE, STOP_MARKERS, Source, data_root,
+    fs_safety, io_error, lock, lock_name, locks, private_file, read_source, require_owned, root,
+    same_inode, system_relative,
 };
+use crate::{agent::claude::TranscriptPresence, chat::Launch};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     io,
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -24,41 +24,68 @@ const BUDGET: Usage = Usage {
     bytes: 128 * 1024 * 1024,
     entries: 16_384,
 };
-const WRITE_BATCH: u64 = 16 * 1024 * 1024;
-static WRITES: AtomicU64 = AtomicU64::new(0);
-
-/// Request a pass after a batch of new records, including from retained actor
-/// processes. The daemon also sweeps on startup and on its maintenance timer.
-pub(super) fn record_written(path: &Path, bytes: u64) {
-    if cfg!(test) || crate::test_binary::is_test_binary() {
-        return;
-    }
-    let charge = bytes.max(32 * 1024);
-    let previous = WRITES
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
-            Some((total + charge) % WRITE_BATCH)
-        })
-        .expect("write accounting always accepts the update");
-    if previous + charge >= WRITE_BATCH {
-        let path = path.to_owned();
-        if let Err(error) = std::thread::Builder::new()
-            .name("cagents-saved-transcripts".into())
-            .spawn(move || {
-                if let Err(error) = prune(&path, SystemTime::now(), BUDGET) {
-                    tracing::warn!(%error, "Could not prune saved transcripts");
-                }
-            })
-        {
-            tracing::warn!(%error, "Could not schedule saved transcript pruning");
-        }
-    }
-}
-
-pub(in crate::chat::protocol) fn collect() -> io::Result<()> {
+pub(in crate::chat::protocol) fn collect(
+    hosted: impl FnOnce() -> Option<Vec<Launch>>,
+) -> io::Result<()> {
     if let Some(path) = root() {
-        prune(&path, SystemTime::now(), BUDGET)?;
+        prune(&path, SystemTime::now(), BUDGET, || {
+            Some(HostedScopes::from_launches(&path, &hosted()?))
+        })?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct HostedScopes {
+    claude: HashSet<String>,
+    antigravity: HashSet<String>,
+    antigravity_sessions: HashSet<uuid::Uuid>,
+    antigravity_home_unknown: bool,
+}
+
+impl HostedScopes {
+    fn from_launches(path: &Path, launches: &[Launch]) -> Self {
+        let mut hosted = Self::default();
+        for launch in launches {
+            let Some(session) = &launch.session_id else {
+                continue;
+            };
+            match launch.provider {
+                crate::agent::Provider::Claude => {
+                    hosted.claude.insert(session.clone());
+                }
+                crate::agent::Provider::Antigravity => {
+                    if let Ok(id) = uuid::Uuid::try_parse(session) {
+                        hosted.antigravity_sessions.insert(id);
+                    }
+                    if let Some(scope) = super::super::acp::hosted_transcript_scope(path, launch) {
+                        hosted.antigravity.insert(scope);
+                    } else {
+                        // An unavailable account cannot identify its older,
+                        // hashed records. Defer Antigravity until it is available.
+                        hosted.antigravity_home_unknown = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        hosted
+    }
+
+    fn contains(&self, conversation: &Conversation) -> bool {
+        match conversation.provider {
+            Provider::Claude => self.claude.contains(&conversation.name),
+            Provider::Antigravity => {
+                self.antigravity.contains(&conversation.name)
+                    || conversation.scopes.iter().any(|scope| match &scope.source {
+                        Some(Source::Antigravity { session, .. }) => {
+                            self.antigravity_sessions.contains(session)
+                        }
+                        _ => self.antigravity_home_unknown,
+                    })
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -110,33 +137,49 @@ impl Provider {
         }
     }
 
-    fn source_missing(self, system: &Root, name: &str, source: &Source) -> bool {
-        match (self, source) {
-            (Self::Claude, Source::Claude { config, cwd }) => {
-                system_relative(config).is_ok_and(|config| {
-                    crate::agent::claude::transcript_missing_beneath(system, &config, cwd, name)
-                })
-            }
-            (
-                Self::Antigravity,
-                Source::Antigravity {
-                    home,
-                    inode,
-                    session,
-                },
-            ) => system_relative(home).is_ok_and(|home| {
-                match fs_safety::metadata_beneath(system, &home) {
-                    Err(error) => error.is_not_found(),
-                    Ok(metadata) if metadata.is_dir() && metadata.ino() != *inode => true,
-                    Ok(metadata) if metadata.is_dir() => {
-                        let path = home.join("conversations").join(format!("{session}.db"));
-                        fs_safety::metadata_beneath(system, &path)
-                            .is_err_and(|error| error.is_not_found())
-                    }
-                    Ok(_) => false,
+    fn source_presence(self, system: &Root, name: &str, source: &Source) -> TranscriptPresence {
+        use TranscriptPresence::{Missing, Present, Unknown};
+
+        let home = match (self, source) {
+            (Self::Claude, Source::Claude { config, .. }) => config,
+            (Self::Antigravity, Source::Antigravity { home, .. }) => home,
+            _ => return Unknown,
+        };
+        let Ok(home) = system_relative(home) else {
+            return Unknown;
+        };
+        let Ok(home) = fs_safety::open_directory_beneath(system, &home) else {
+            return Unknown;
+        };
+        match source {
+            Source::Claude { cwd, inode, .. } => {
+                let presence = crate::agent::claude::transcript_presence(&home, cwd, name);
+                // An unmounted directory can leave another inode at the same
+                // path. Its files can establish presence, but not absence.
+                if presence == Missing
+                    && !home
+                        .metadata()
+                        .is_ok_and(|metadata| Some(metadata.ino()) == *inode)
+                {
+                    Unknown
+                } else {
+                    presence
                 }
-            }),
-            _ => false,
+            }
+            Source::Antigravity { inode, session, .. } => {
+                if !home
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.ino() == *inode)
+                {
+                    return Unknown;
+                }
+                let path = Path::new("conversations").join(format!("{session}.db"));
+                match fs_safety::metadata_beneath(&home, &path) {
+                    Ok(metadata) if metadata.is_file() => Present,
+                    Err(error) if error.is_not_found() => Missing,
+                    _ => Unknown,
+                }
+            }
         }
     }
 }
@@ -159,17 +202,23 @@ struct Conversation {
 impl Conversation {
     fn expired(&self, system: &Root, now: SystemTime) -> bool {
         let age = now.duration_since(self.latest).unwrap_or_default();
-        age >= MAX_AGE || (age >= ORPHAN_GRACE && (!self.has_facts || self.source_missing(system)))
-    }
-
-    fn source_missing(&self, system: &Root) -> bool {
-        let mut sources = self
-            .scopes
-            .iter()
-            .filter_map(|scope| scope.source.as_ref())
-            .peekable();
-        sources.peek().is_some()
-            && sources.all(|source| self.provider.source_missing(system, &self.name, source))
+        if age < ORPHAN_GRACE {
+            return false;
+        }
+        if !self.has_facts {
+            return true;
+        }
+        use TranscriptPresence::{Missing, Present, Unknown};
+        let mut presence = None;
+        for source in self.scopes.iter().filter_map(|scope| scope.source.as_ref()) {
+            match self.provider.source_presence(system, &self.name, source) {
+                Present => return false,
+                Unknown => presence = Some(Unknown),
+                Missing if presence.is_none() => presence = Some(Missing),
+                Missing => {}
+            }
+        }
+        presence == Some(Missing) || age >= MAX_AGE
     }
 
     fn evict(&self, root: &Root, locks: &Root, now: SystemTime) -> io::Result<bool> {
@@ -228,22 +277,34 @@ impl Conversation {
             names.extend(source);
             ready.push((kind, scope, names));
         }
-        for (kind, scope, names) in ready {
-            for name in names {
-                fs_safety::unlink_within(&scope, &name).map_err(io_error)?;
-            }
+        let mut removed = 0;
+        let result = (|| {
+            for (kind, scope, names) in ready {
+                for name in names {
+                    fs_safety::unlink_within(&scope, &name).map_err(io_error)?;
+                    removed += 1;
+                }
 
-            // The parent entry might have been replaced outside our locking
-            // protocol. Unlink facts through the pinned scope and only remove
-            // its empty directory if it is still the one named by the parent.
-            let name = Path::new(&self.name);
-            let held = scope.metadata()?;
-            if fs_safety::metadata_beneath(&kind, name).is_ok_and(|named| same_inode(&named, &held))
-            {
-                // Unknown entries are left alone, including nested directories.
-                let _ = fs_safety::remove_directory_within(&kind, name.as_os_str());
+                // Remove the empty directory only if it is still the one
+                // named by its parent. Unknown children remain in place.
+                let name = Path::new(&self.name);
+                let held = scope.metadata()?;
+                if fs_safety::metadata_beneath(&kind, name)
+                    .is_ok_and(|named| same_inode(&named, &held))
+                    && !fs_safety::any_entry_within(&scope, |_| true).map_err(io_error)?
+                {
+                    fs_safety::remove_directory_within(&kind, name.as_os_str())
+                        .map_err(io_error)?;
+                }
             }
+            Ok::<_, io::Error>(())
+        })();
+        if let Err(error) = &result
+            && removed > 0
+        {
+            tracing::warn!(removed, %error, "Saved transcript eviction was partial");
         }
+        result?;
         Ok(true)
     }
 }
@@ -315,7 +376,7 @@ fn old_temp(metadata: &Metadata, now: SystemTime) -> bool {
 }
 
 fn managed_file(name: &OsStr) -> bool {
-    name == SOURCE || fact_name(name) || temp_name(name)
+    matches!(name.to_str(), Some(SOURCE | ACCESSED)) || fact_name(name) || temp_name(name)
 }
 
 fn private_metadata(scope: &Root, name: &OsStr) -> Option<Metadata> {
@@ -343,7 +404,7 @@ fn inventory(
             usage.add_entry(&file);
             let is_fact = fact_name(name);
             conversation.has_facts |= is_fact;
-            if (is_fact || name == SOURCE)
+            if (is_fact || name == SOURCE || name == ACCESSED)
                 && let Ok(modified) = file.modified()
             {
                 latest = Some(latest.unwrap_or(modified).max(modified));
@@ -383,7 +444,12 @@ fn inventory(
     Ok(())
 }
 
-fn prune(path: &Path, now: SystemTime, budget: Usage) -> io::Result<()> {
+fn prune(
+    path: &Path,
+    now: SystemTime,
+    budget: Usage,
+    hosted: impl FnOnce() -> Option<HostedScopes>,
+) -> io::Result<()> {
     let root = match data_root(path, false) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
@@ -427,10 +493,18 @@ fn prune(path: &Path, now: SystemTime, budget: Usage) -> io::Result<()> {
         .map_err(io_error)?;
     }
 
+    // Take the daemon's roster after the filesystem walk, close to eviction.
+    let Some(hosted) = hosted() else {
+        return Ok(());
+    };
     let mut usage = Usage::default();
     let mut retained = Vec::new();
     for conversation in conversations.into_values() {
         if conversation.scopes.is_empty() {
+            continue;
+        }
+        if hosted.contains(&conversation) {
+            usage.add(conversation.usage);
             continue;
         }
         if conversation.expired(&system, now) && evict(&conversation, &root, &locks, now) {
@@ -468,6 +542,11 @@ fn evict(conversation: &Conversation, root: &Root, locks: &Root, now: SystemTime
             false
         }
     }
+}
+
+#[cfg(test)]
+pub(in crate::chat::protocol) fn collect_fixture(path: &Path, now: SystemTime) -> io::Result<()> {
+    prune(path, now, BUDGET, || Some(HostedScopes::default()))
 }
 
 #[cfg(test)]

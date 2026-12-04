@@ -241,7 +241,7 @@ fn create_inner(
             Some(((config, cwd), _)) => (config.clone(), cwd.clone()),
             None => History::locate(launch, &session_id).ok()?,
         };
-        Some(saved::Source::Claude { config, cwd })
+        Some(saved::Source::claude(config, cwd))
     });
     let (history, history_error) = match transcript
         .map(|((config, cwd), id)| History::open(&config, &cwd, id, saved_root.as_deref()))
@@ -11013,10 +11013,7 @@ impl History {
             saved::remember_claude(
                 root,
                 id,
-                &saved::Source::Claude {
-                    config: config.to_owned(),
-                    cwd: cwd.to_owned(),
-                },
+                &saved::Source::claude(config.to_owned(), cwd.to_owned()),
             );
         }
         Ok(history)

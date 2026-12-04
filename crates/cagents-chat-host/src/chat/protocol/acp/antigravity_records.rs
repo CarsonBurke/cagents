@@ -119,7 +119,7 @@ impl Records {
         }))
     }
 
-    fn scope(&self, session: &str) -> Option<String> {
+    pub(super) fn scope(&self, session: &str) -> Option<String> {
         self.permission_scope(session).ok().flatten()
     }
 

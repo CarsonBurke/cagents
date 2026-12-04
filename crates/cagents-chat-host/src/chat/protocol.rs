@@ -17,8 +17,10 @@ mod saved;
 mod terminal_output;
 
 /// Collect instance-local transcript facts during daemon storage maintenance.
-pub fn prune_saved_transcripts() -> std::io::Result<()> {
-    saved::retention::collect()
+pub fn prune_saved_transcripts(
+    hosted: impl FnOnce() -> Option<Vec<Launch>>,
+) -> std::io::Result<()> {
+    saved::retention::collect(hosted)
 }
 
 /// The step that shows context a hook added for the model, whichever

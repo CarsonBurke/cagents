@@ -11,6 +11,7 @@ use std::{
         unix::fs::MetadataExt,
     },
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 pub(super) mod retention;
@@ -20,6 +21,8 @@ pub(super) const STOP_MARKERS: &str = "claude-stop-markers";
 pub(super) const QUESTIONS: &str = "antigravity-question-records";
 
 const SOURCE: &str = ".provider";
+const ACCESSED: &str = ".accessed";
+const ACCESS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MAX_SOURCE_BYTES: u64 = 16 * 1024;
 /// Bound the work of opening a conversation even before the first collection.
 const MAX_FACTS: usize = 1024;
@@ -39,12 +42,26 @@ pub(super) enum Source {
     Claude {
         config: PathBuf,
         cwd: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inode: Option<u64>,
     },
     Antigravity {
         home: PathBuf,
         inode: u64,
         session: uuid::Uuid,
     },
+}
+
+impl Source {
+    pub(super) fn claude(config: PathBuf, cwd: PathBuf) -> Self {
+        let inode = (|| {
+            let system = Root::open(Path::new("/")).ok()?;
+            let relative = system_relative(&config).ok()?;
+            let home = fs_safety::open_directory_beneath(&system, &relative).ok()?;
+            Some(home.metadata().ok()?.ino())
+        })();
+        Self::Claude { config, cwd, inode }
+    }
 }
 
 pub(super) fn root() -> Option<PathBuf> {
@@ -127,7 +144,7 @@ fn lock_name(session: &str) -> String {
 
 struct Scope {
     directory: Root,
-    _lock: Option<crate::instance::OwnedLock>,
+    lock: Option<crate::instance::OwnedLock>,
 }
 
 impl Scope {
@@ -160,10 +177,7 @@ impl Scope {
         }
         .map_err(io_error)?;
         require_owned(&directory)?;
-        Ok(Self {
-            directory,
-            _lock: lock,
-        })
+        Ok(Self { directory, lock })
     }
 }
 
@@ -231,12 +245,7 @@ fn write<T: Fact>(
     if !replace && fs_safety::metadata_beneath(directory, Path::new(&name)).is_ok() {
         return Ok(());
     }
-    let published = publish(directory, OsStr::new(&name), &bytes, replace)?;
-    drop(scope);
-    if published && !replace {
-        retention::record_written(root, bytes.len() as u64);
-    }
-    Ok(())
+    publish(directory, OsStr::new(&name), &bytes, replace).map(drop)
 }
 
 /// Refresh the source after successful Claude history loading, including when
@@ -267,6 +276,28 @@ fn remember(directory: &Root, source: &Source) {
 
 fn read_source(directory: &Root) -> Option<Source> {
     serde_json::from_slice(&read_bytes(directory, OsStr::new(SOURCE), MAX_SOURCE_BYTES).ok()?).ok()
+}
+
+fn renew_loaded<T: Fact>(scope: &Scope) {
+    if scope.lock.is_none() || !matches!(T::KIND, BLOCKED_CALLS | STOP_MARKERS | QUESTIONS) {
+        return;
+    }
+    let path = Path::new(ACCESSED);
+    let now = SystemTime::now();
+    if fs_safety::metadata_beneath(&scope.directory, path)
+        .ok()
+        .filter(private_file)
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age < ACCESS_INTERVAL)
+    {
+        return;
+    }
+    // Atomic replacement also changes the scope's directory stamp, so a
+    // collector that inventoried the scope before this read defers eviction.
+    if let Err(error) = publish(&scope.directory, path.as_os_str(), b"", true) {
+        tracing::debug!(%error, "Could not renew saved transcript retention");
+    }
 }
 
 fn publish(directory: &Root, name: &OsStr, bytes: &[u8], replace: bool) -> io::Result<bool> {
@@ -337,6 +368,9 @@ pub(super) fn load<T: Fact>(root: &Path, session: &str) -> io::Result<Vec<T>> {
             Err(error) => tracing::warn!(%error, "Cannot read a saved {}", T::LABEL),
         }
     }
+    if !facts.is_empty() {
+        renew_loaded::<T>(&scope);
+    }
     Ok(facts)
 }
 
@@ -348,7 +382,11 @@ pub(super) fn find<T: Fact>(root: &Path, session: &str, identity: &str) -> io::R
     };
     match read(&scope.directory, OsStr::new(&file_name(identity))) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        result => result.map(Some),
+        Ok(fact) => {
+            renew_loaded::<T>(&scope);
+            Ok(Some(fact))
+        }
+        Err(error) => Err(error),
     }
 }
 

@@ -103,6 +103,75 @@ pub(super) struct Record {
     pub(super) returning_terminal: bool,
 }
 
+/// Take a snapshot of provider identities before doing provider filesystem
+/// probes. Paging readers, reserved starts and closing actors still use facts.
+pub(super) fn hosted_transcript_launches(host: &SharedHost) -> Option<Vec<chat::Launch>> {
+    let state = host.lock().unwrap_or_else(|poison| poison.into_inner());
+    if state.shutting_down || state.startup_state() != crate::terminal_ipc::StartupState::Ready {
+        return None;
+    }
+    let supported =
+        |launch: &chat::Launch| matches!(launch.provider, Provider::Claude | Provider::Antigravity);
+    let mut hosted = Vec::new();
+    for record in state
+        .chats
+        .values()
+        .filter(|record| supported(&record.session.launch))
+    {
+        let launch = &record.session.launch;
+        let current = record.handle.session_id();
+        let home = (launch.provider == Provider::Antigravity)
+            .then(|| record.handle.recovery_environment().remove("HOME"));
+        for session in [
+            launch.session_id.as_ref(),
+            current
+                .as_ref()
+                .filter(|id| Some(*id) != launch.session_id.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let mut launch = launch.clone();
+            launch.session_id = Some(session.clone());
+            // Resolve Antigravity's hashed scope from the home the adapter
+            // actually started with, including a daemon-selected account.
+            if let Some(home) = &home {
+                launch.recipe.unset_environment.remove("HOME");
+                if let Some(home) = home {
+                    launch
+                        .recipe
+                        .environment
+                        .insert("HOME".into(), home.clone());
+                } else {
+                    launch.recipe.environment.remove("HOME");
+                }
+            }
+            hosted.push(launch);
+        }
+    }
+    hosted.extend(
+        state
+            .chat_spawning
+            .values()
+            .map(|session| &session.launch)
+            .chain(
+                state
+                    .native_actor_startups
+                    .values()
+                    .flat_map(|startup| [&startup.source.launch, &startup.requested.launch]),
+            )
+            .chain(
+                state
+                    .native_closing
+                    .values()
+                    .flat_map(|close| [&close.source().launch, &close.named().launch]),
+            )
+            .filter(|launch| launch.session_id.is_some() && supported(launch))
+            .cloned(),
+    );
+    Some(hosted)
+}
+
 impl Record {
     /// Whether this attachment still runs a provider. A history reader stays
     /// resident to page saved text without running one.
