@@ -1082,13 +1082,13 @@ impl PreparedWorktreeRemoval {
             .list_worktrees(&self.root, &cancellation)
             .map_err(|error| error.to_string())?;
         crate::repository::refuse_nested_worktrees(path, &records)?;
-        if time_left() < DEVICE_GIT_TIMEOUT {
-            return Err(too_late.into());
-        }
         let command = remove_worktree_command(&self.root, path);
         // Git will remove by path. Recheck after reading its registrations,
         // which can still point to the same admin dir after a checkout swap.
         self.ensure_directories_current()?;
+        if time_left() < DEVICE_GIT_TIMEOUT {
+            return Err(too_late.into());
+        }
         let output = run(command)?;
         head.retired_with_directory();
         String::from_utf8(output.stdout)
