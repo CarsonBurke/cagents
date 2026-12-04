@@ -507,8 +507,7 @@ class TheBuildsEnvironment(BuildHostFixture):
         result = self.run_host("count", env=env)
         memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         # /proc/meminfo's total is a little below the physical pages'.
-        # Two extra shares follow the host's own.
-        self.assertIn(int(result.stdout), range(4, max(2, memory * 3 // 4 // 2**32) + 3))
+        self.assertIn(int(result.stdout), range(4, max(2, memory * 3 // 4 // 2**32) + build_host.EXTRA_SHARES + 1))
 
 
 class ExtraShares(BuildHostFixture):
@@ -679,8 +678,8 @@ class ExtraShares(BuildHostFixture):
                 self.write(stat, "file 1\n")
                 self.assertFalse(build_host.memory_allows(8 * self.GiB, str(stat)))
 
-    def test_the_host_has_two_extra_shares_unless_its_share_count_is_configured(self):
-        for env, extra in (({}, 2), ({"CAGENTS_BUILD_SLOTS": "1"}, 0),
+    def test_the_host_has_six_extra_shares_unless_its_share_count_is_configured(self):
+        for env, extra in (({}, 6), ({"CAGENTS_BUILD_SLOTS": "1"}, 0),
                            ({"CAGENTS_BUILD_SLOTS": "1", "CAGENTS_BUILD_EXTRA_SHARES": "3"}, 3)):
             with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env, clear=True):
                 self.assertEqual(build_host.extra_share_count(), extra)
@@ -693,6 +692,32 @@ class ExtraShares(BuildHostFixture):
         result = self.run_host("build", "--", "true", env=self.env | {"CAGENTS_BUILD_EXTRA_SHARES": "x"})
         self.assertEqual(result.returncode, 2)
         self.assertIn("CAGENTS_BUILD_EXTRA_SHARES must be a whole number", result.stderr)
+
+
+class YieldingBuild(BuildHostFixture):
+    def test_background_build_does_not_queue_for_a_share(self):
+        for index in range(self.slots):
+            self.hold(self.share(index))
+        result = self.run_host("cargo", "--", str(self.cargo), "check",
+                               env=self.env | {"CAGENTS_BUILD_YIELD": "1"})
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertIn("deferring background build", result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.is_locked(f"{self.lock}.queue"))
+
+    def test_background_build_gives_up_its_shares_for_a_waiter(self):
+        background = self.start("build", "--shares", str(self.slots), "--",
+                                str(self.cargo), "background", env=self.env | {
+                                    "CAGENTS_BUILD_YIELD": "1", "FIXTURE_HOLD": "background",
+                                })
+        self.wait_for(lambda: self.started("background"), "the background command")
+        foreground = self.held_build("foreground", 1)
+        self.assert_waiting_for_share(foreground)
+        status, _, errors = self.finish(background)
+        self.assertEqual(status, 124, errors)
+        self.assertIn("yielding build memory shares", errors)
+        self.wait_for(lambda: self.started("foreground"), "the foreground command")
+        self.assertEqual(self.finish(foreground, "foreground")[0], 0)
 
 
 class CargoPhases(BuildHostFixture):

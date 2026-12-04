@@ -129,6 +129,7 @@ TEST_PASS_COOLDOWN = 60 * 60
 # status, such as the disk guard's refusal or a kill, says nothing about the
 # commit, so it leaves no verdict and the lane is tested again.
 CODE_FAILURE = 101
+DEFERRED = 124
 # Match the diagnostic from src/test_fixture.rs and the enclosing libtest
 # failure output. Cargo summarizes the failing targets after --no-fail-fast.
 FIXTURE_REFUSAL = re.compile(
@@ -213,6 +214,7 @@ def prune_evidence(directory, state):
     protected = {state.get(key) for key in ("checked", "last_good", "compiled", "built",
                                            "tested", "tests_last_good", "tests_pending")}
     protected.update([pending.get("sha"), bisecting.get("after"), *bisecting.get("commits", [])])
+    protected.update(state.get(key, {}).get("sha") for key in ("background_checks", "background_tests"))
     cutoff = now - LOG_RETENTION_SECONDS
     expire_files(directory / "logs", LOG_NAME, cutoff, protected)
     # Published verdicts are durable release decisions. Sweep interrupted writes
@@ -358,17 +360,17 @@ def checkout_commit(repository, sha):
     return checkout
 
 
-def check_commit(repository, directory, sha, lanes):
+def check_commit(repository, directory, sha, lanes, completed=None):
     """Checks out `sha` in the sentinel's worktree and checks each of `lanes`
     the commit has; returns their exit statuses and warning counts."""
     checkout = checkout_commit(repository, sha)
     (directory / "logs").mkdir(exist_ok=True)
-    statuses = {}
-    warnings = {}
+    statuses, warnings = completed if completed is not None else ({}, {})
     packages = workspace_packages(checkout)
-    # No priority bypass, held lease, or local compilation override.
-    environment = dict(os.environ, CAGENTS_BUILD_REMOTE="fw16")
+    environment = background_environment()
     for lane in lanes:
+        if lane in statuses:
+            continue
         log = directory / "logs" / f"{sha}-{lane}.log"
         warnings_log = directory / "logs" / f"{sha}-{lane}-warnings.log"
         if lane == ISOLATION:
@@ -401,6 +403,8 @@ def check_commit(repository, directory, sha, lanes):
                        *present(LANES[lane], packages), *opt_ins(lane, checkout)]
         print(f"main-build-sentinel: {sha} {lane}", flush=True)
         statuses[lane], warnings[lane] = check_lane(command, checkout, environment, log, warnings_log, packages)
+        if statuses[lane] == DEFERRED:
+            break
     return statuses, warnings
 
 
@@ -417,6 +421,8 @@ def bisect(repository, directory, state):
         while bounds["bad"] - bounds["good"] > 1:
             middle = (bounds["good"] + bounds["bad"]) // 2
             statuses, warnings = check_commit(repository, directory, commits[middle], [lane])
+            if DEFERRED in statuses.values():
+                return
             fails = failed_lanes({"lanes": statuses, "warnings": warnings})
             bounds["bad" if fails else "good"] = middle
             save(path, state)
@@ -527,12 +533,13 @@ def keep_main_build(repository, directory, state):
             print(f"main-build-sentinel: {sha} native-evidence build", flush=True)
             # This cache is optional. Leave the next tick a chance to check
             # main even when all build slots are busy.
-            environment = os.environ.copy()
-            environment.setdefault("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", "120")
+            environment = background_environment(admission_seconds=120)
             with (directory / "logs" / f"{sha}-evidence.log").open("w") as log:
                 built = subprocess.run([str(tool), "--task", str(EVIDENCE_TASK), "build", "before", str(checkout)],
                                        cwd=checkout, env=environment, stdout=log,
                                        stderr=subprocess.STDOUT).returncode
+            if built == DEFERRED:
+                return
             staging = builds / f".{sha}.new"
             try:
                 if built == 0:
@@ -576,11 +583,22 @@ def test_command(lane, packages=None, checkout=None):
             *present(TEST_LANES[lane], packages, exclude=exclude)]
 
 
-def test_environment(lane):
-    environment = {name: value for name, value in os.environ.items()
+def background_environment(admission_seconds=10):
+    environment = dict(os.environ, CAGENTS_BUILD_REMOTE="fw16", CAGENTS_BUILD_YIELD="1")
+    # The sentinel normally runs on fw16, but an offloaded invocation must
+    # also give up promptly when all checkout slots are held.
+    environment.setdefault("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", str(admission_seconds))
+    return environment
+
+
+def test_environment(lane, background):
+    source = background_environment() if background else os.environ
+    environment = {name: value for name, value in source.items()
                    if not TEST_ENVIRONMENT_IGNORED.match(name)}
-    # No priority bypass, held lease, or local compilation override.
     environment["CAGENTS_BUILD_REMOTE"] = "fw16"
+    if not background:
+        environment.pop("CAGENTS_BUILD_YIELD", None)
+        environment.pop("CAGENTS_BUILD_IDLE", None)
     if lane in TEST_THREADS:
         environment["RUST_TEST_THREADS"] = TEST_THREADS[lane]
     return environment
@@ -656,19 +674,20 @@ def stray_git_markers(log, markers, repository):
     return []
 
 
-def test_commit(repository, directory, state, sha):
+def test_commit(repository, directory, state, sha, background=False):
     """Runs each test lane the commit has, in the sentinel's worktree, and
     returns the verdict: passed only when every lane's tests ran and passed.
     It is recorded unless a lane failed for a reason outside the code.
     Persists the marker deferral count under the caller's state lock."""
     checkout = checkout_commit(repository, sha)
     (directory / "logs").mkdir(exist_ok=True)
-    lanes = {}
+    progress = state.get("background_tests", {}) if background else {}
+    lanes = dict(progress.get("passed", {})) if progress.get("sha") == sha else {}
     packages = workspace_packages(checkout)
     # Take a baseline before any lane can create a marker another lane sees.
     markers_before = enclosing_git_markers(os.environ, repository)
     for lane in TEST_LANES:
-        if lane in TEST_LANE_MANIFESTS and not (checkout / TEST_LANE_MANIFESTS[lane]).exists():
+        if lane in lanes or (lane in TEST_LANE_MANIFESTS and not (checkout / TEST_LANE_MANIFESTS[lane]).exists()):
             continue
         print(f"main-build-sentinel: {sha} test {lane}", flush=True)
         started = time.monotonic()
@@ -676,9 +695,11 @@ def test_commit(repository, directory, state, sha):
         path = directory / "logs" / f"{sha}-test-{lane}.log"
         with path.open("w") as log:
             status = subprocess.run([str(checkout / command[0]), *command[1:]], cwd=checkout,
-                                    env=test_environment(lane), stdout=log,
+                                    env=test_environment(lane, background), stdout=log,
                                     stderr=subprocess.STDOUT).returncode
         lanes[lane] = {"status": status, "seconds": round(time.monotonic() - started), "command": command}
+        if background and status == DEFERRED:
+            break
         if status == CODE_FAILURE:
             markers_after = enclosing_git_markers(os.environ, repository)
             markers = stray_git_markers(path, {
@@ -700,6 +721,14 @@ def test_commit(repository, directory, state, sha):
     marker_lanes = {lane for lane, entry in lanes.items() if entry.get("stray_git_markers")}
     failed_lanes = {lane for lane, entry in lanes.items() if entry["status"] == CODE_FAILURE}
     state_path = directory / "state.json"
+    if background:
+        if any(entry["status"] == DEFERRED for entry in lanes.values()):
+            state["background_tests"] = {"sha": sha, "passed": {
+                lane: entry for lane, entry in lanes.items() if entry["status"] == 0}}
+            save(state_path, state)
+            verdict["deferred"] = True
+        elif state.pop("background_tests", None) is not None:
+            save(state_path, state)
     if not outside and marker_lanes and marker_lanes == failed_lanes:
         markers = {marker: list(markers_before[marker]) for entry in lanes.values()
                    for marker in entry.get("stray_git_markers", [])}
@@ -807,10 +836,22 @@ def report_tests(directory, state, verdict):
 
 
 def test_main(repository, directory, state):
-    """Test the newest checked commit once, if it compiled, and queue its report."""
+    """Resume a yielded pass, or test the newest commit once it has compiled."""
     path = directory / "state.json"
     sha = state.get("checked")
-    if state.get("tests_pending") or not sha or state.get("compiled") != sha:
+    if state.get("tests_pending") or not sha:
+        return
+    partial = state.get("background_tests", {}).get("sha")
+    if partial and partial != sha:
+        ancestor = subprocess.run(["git", "-C", str(repository), "merge-base",
+                                   "--is-ancestor", partial, sha]).returncode
+        if ancestor == 0:
+            sha = partial
+        else:
+            del state["background_tests"]
+            save(path, state)
+            partial = None
+    if sha != partial and state.get("compiled") != sha:
         return
     tested = state.get("tested")
     verdict = read_verdict(directory, sha)
@@ -829,7 +870,12 @@ def test_main(repository, directory, state):
                     finished = previous.get("finished")
                     if type(finished) in (int, float) and now - TEST_PASS_COOLDOWN < finished <= now:
                         return
-        verdict = test_commit(repository, directory, state, sha)
+        verdict = test_commit(repository, directory, state, sha, background=True)
+    if verdict.get("deferred"):
+        return
+    if state.get("background_tests", {}).get("sha") == sha:
+        # An explicit release request may have published the verdict already.
+        del state["background_tests"]
     if verdict.get("outside_code"):
         # Not the code's verdict; tested again after a pause.
         state["tests_retry_after"] = time.time() + 1800
@@ -953,7 +999,8 @@ def tick_locked(repository, directory, github_repository):
         if time.time() < state.get("retry_after", 0):
             return
         # The timestamp also bounds restart/manual invocations and failed Git fetches.
-        busy = state.get("pending") or state.get("bisect") or state.get("tests_pending")
+        busy = (state.get("pending") or state.get("bisect") or state.get("tests_pending")
+                or state.get("background_checks"))
         if time.time() - state.get("last_fetch", 0) < 120 and not busy:
             return
         if not busy:
@@ -984,7 +1031,20 @@ def tick_locked(repository, directory, github_repository):
                     state["queue"] = state["queue"][-1:]
                     save(path, state)
                 sha = state["queue"][0]
-                statuses, warnings = check_commit(repository, directory, sha, CHECKS)
+                progress = state.get("background_checks", {})
+                completed = ((progress["lanes"], progress["warnings"])
+                             if progress.get("sha") == sha else None)
+                statuses, warnings = (check_commit(repository, directory, sha, CHECKS, completed)
+                                      if completed else check_commit(repository, directory, sha, CHECKS))
+                if DEFERRED in statuses.values():
+                    deferred = [lane for lane, status in statuses.items() if status == DEFERRED]
+                    for lane in deferred:
+                        del statuses[lane]
+                        warnings.pop(lane, None)
+                    state["background_checks"] = {"sha": sha, "lanes": statuses, "warnings": warnings}
+                    save(path, state)
+                    return
+                state.pop("background_checks", None)
                 state["pending"] = {"sha": sha, "lanes": statuses, "warnings": warnings}
                 save(path, state)
             state["retry_after"] = time.time() + 120

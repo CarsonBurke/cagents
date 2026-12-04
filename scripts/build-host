@@ -78,7 +78,7 @@ Environment:
                        Shares beyond those, taken only while MemAvailable,
                        less 8 GiB, and the build slice's room hold the
                        build's shares and the extra shares others hold, and
-                       memory pressure is low (default 2, or 0 when
+                       memory pressure is low (default 6, or 0 when
                        CAGENTS_BUILD_SLOTS is set)
   CAGENTS_BUILD_PROC   Where meminfo and pressure/memory are read, for tests
                        (default /proc)
@@ -91,6 +91,9 @@ Environment:
                        scope has CPU time only when nothing else wants it,
                        the lowest IO weight, and Cargo jobs of its own
                        rather than the shared jobserver's
+  CAGENTS_BUILD_YIELD=1 Lower the build's priority and exit 124 if shares
+                       aren't immediately available or a foreground build
+                       starts waiting for them
 """
 HERE = os.path.dirname(os.path.realpath(__file__))
 LEASE_PHASES = os.environ.get("CAGENTS_BUILD_LEASE_PHASES")
@@ -112,7 +115,10 @@ SHARE = 4 * 2**30
 # at most EXTRA_PRESSURE percent too. Otherwise the build waits in line as for
 # any share. MemoryHigh, which the extra shares overcommit, throttles builds
 # whose peaks coincide after all.
-EXTRA_SHARES = 2
+# fw16 had 27.8 GiB available with all ten shares held in 58 of 60 samples.
+# Leave its eight unconditional shares alone. Let the headroom checks cap
+# admission within fourteen shares while the jobserver still bounds CPU jobs.
+EXTRA_SHARES = 6
 EXTRA_FLOOR = 8 * 2**30
 EXTRA_PRESSURE = 1.0
 # Builds go in systemd's background.slice, whose CPUWeight of 30 is below the
@@ -861,10 +867,40 @@ IDLE_SETTING = "CAGENTS_BUILD_IDLE"
 # A dash would nest it in another slice.
 IDLE_SLICE = "cagentsidle.slice"
 IDLE_SLICE_SETTINGS = ("CPUWeight=idle", "IOWeight=1")
+YIELD_SETTING = "CAGENTS_BUILD_YIELD"
+YIELD_AFTER = 1.0
 
 
 def idle():
-    return os.environ.get(IDLE_SETTING) == "1"
+    return os.environ.get(IDLE_SETTING) == "1" or yielding()
+
+
+def yielding():
+    return os.environ.get(YIELD_SETTING) == "1"
+
+
+def background_command(command):
+    if shutil.which("ionice"):
+        command = ["ionice", "-c", "3", *command]
+    return ["nice", "-n", "10", *command]
+
+
+@contextlib.contextmanager
+def watch_queue(enabled):
+    if not enabled:
+        yield None
+        return
+    with open_lock(f"{lock_path()}.queue") as queue:
+        yield queue
+
+
+def queue_contended(queue):
+    try:
+        fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(queue, fcntl.LOCK_UN)
+    return False
 
 
 class Interrupted(Exception):
@@ -873,7 +909,7 @@ class Interrupted(Exception):
         self.number = number
 
 
-def run(command, environment, scoped, group=True, capture=False, idle=False):
+def run(command, environment, scoped, group=True, capture=False, idle=False, queue=None):
     """Runs `command` to its end, in a scope of the build slice when
     `scoped`, and returns its status, with its standard output when
     `capture`. A signal to this process interrupts it: first as a Ctrl-C
@@ -925,6 +961,8 @@ def run(command, environment, scoped, group=True, capture=False, idle=False):
             interrupted.append((number, time.monotonic()))
 
     previous = {number: signal.signal(number, forward) for number in SIGNALS}
+    contended_since = None
+    yielded_at = None
     try:
         stopped = False
         while True:
@@ -933,7 +971,18 @@ def run(command, environment, scoped, group=True, capture=False, idle=False):
                 break
             except subprocess.TimeoutExpired:
                 pass
-            if interrupted and not stopped and time.monotonic() - interrupted[0][1] >= 5:
+            now = time.monotonic()
+            if queue is not None and not interrupted and yielded_at is None:
+                if not queue_contended(queue):
+                    contended_since = None
+                elif contended_since is None:
+                    contended_since = now
+                elif now - contended_since >= YIELD_AFTER:
+                    say("yielding build memory shares to a waiting build")
+                    signal_command(signal.SIGINT)
+                    yielded_at = now
+            stop_at = interrupted[0][1] if interrupted else yielded_at
+            if stop_at is not None and not stopped and now - stop_at >= 5:
                 stopped = True
                 if scoped:
                     systemctl("stop", unit)
@@ -942,14 +991,16 @@ def run(command, environment, scoped, group=True, capture=False, idle=False):
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
-    if interrupted:
+    if interrupted or yielded_at is not None:
         # What the command left behind, such as a background job, which
         # ignores Ctrl-C, ends with it.
         if scoped:
             systemctl("stop", unit)
         else:
             signal_command(signal.SIGKILL)
-        raise Interrupted(interrupted[0][0])
+        if interrupted:
+            raise Interrupted(interrupted[0][0])
+        status = 124
     if capture:
         reader.join()
         return status, output[0] if output else b""
@@ -1173,7 +1224,7 @@ class Build:
         A build that can be `probed` and whose shares are not free at once is
         probed first, and waits for them only if it compiles."""
         if probed and self.shares and os.environ.get("CAGENTS_BUILD_PROBE") != "0" \
-                and os.access(PROBE_WRAPPER, os.X_OK):
+                and os.access(PROBE_WRAPPER, os.X_OK) and not yielding():
             try:
                 with self.admitted(queue_up=False):
                     return steps()
@@ -1191,6 +1242,8 @@ class Build:
                         else:
                             self.probe.show()
                             self.mark("share_wait_ms", 0)
+                            if result in (0, None):
+                                self.mark("probe_fresh", True)
                             return result
                         finally:
                             self.probe = None
@@ -1199,6 +1252,7 @@ class Build:
 
     @contextlib.contextmanager
     def admitted(self, queue_up=True):
+        queue_up = queue_up and not yielding()
         started = time.monotonic()
         acquired = False
         try:
@@ -1231,6 +1285,11 @@ class Build:
                         trimmer.close()
                     if self.jobserver:
                         self.jobserver.close()
+        except Busy:
+            if not yielding():
+                raise
+            say("deferring background build until memory shares are free")
+            raise SystemExit(124)
         except Expired:
             say("build admission timed out")
             raise SystemExit(124)
@@ -1248,9 +1307,11 @@ class Build:
         if self.probe:
             return self.probe.run(command, build_environment(environment, None), capture)
         auth = self.jobserver.auth if self.jobserver else None
-        with self.measure(self.build_event):
+        if yielding():
+            command = background_command(command)
+        with self.measure(self.build_event), watch_queue(yielding() and self.shares) as queue:
             return run(command, build_environment(environment, auth), self.scoped,
-                       group=not self.nested, capture=capture, idle=idle())
+                       group=not self.nested, capture=capture, idle=idle(), queue=queue)
 
 
 def separate(arguments):
@@ -1393,6 +1454,8 @@ def cargo_command(build, cargo, arguments):
     command = [cargo, *arguments]
     if tests:
         command = under_test_limit(command)
+    if yielding():
+        command = background_command(command)
     if LEASE_PHASES:
         os.environ.pop("CAGENTS_BUILD_LEASE_PHASES", None)
     build.mark("run_started_ns", time.monotonic_ns())

@@ -92,6 +92,8 @@ def valid(event, values):
         return type(value) is int and 0 <= value < 2**63
     if event == "status":
         return type(value) is int and -255 <= value <= 255
+    if event == "probe_fresh":
+        return value is True
     return False
 
 

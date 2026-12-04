@@ -50,6 +50,8 @@ if sys.argv[1] == 'test':
         out.write(json.dumps([sha, lane, os.environ.get('CAGENTS_BUILD_REMOTE'),
                               os.environ.get('RUST_TEST_THREADS'),
                               os.environ.get('CAGENTS_TEST_FIXTURE')]) + '\\n')
+    if os.environ.get('CAGENTS_BUILD_YIELD') == '1' and os.environ.get('SENTINEL_YIELD_TEST') == lane:
+        sys.exit(124)
     if Path('litter-' + lane).exists():
         Path('left-by-a-test').write_text('')
     if Path('refused-' + lane).exists():
@@ -123,6 +125,8 @@ lane = max((name for name, value in json.loads(os.environ['SENTINEL_LANES']).ite
 sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 with open(os.environ['SENTINEL_CALLS'], 'a') as out:
     out.write(json.dumps([sha, lane, sys.argv[1:], os.environ.get('CAGENTS_BUILD_REMOTE')]) + '\\n')
+if os.environ.get('CAGENTS_BUILD_YIELD') == '1' and os.environ.get('SENTINEL_YIELD_CHECK') == lane:
+    sys.exit(124)
 def diagnostic(package_id, level, text):
     print(json.dumps({'reason': 'compiler-message', 'package_id': package_id,
                       'message': {'level': level, 'message': text,
@@ -503,6 +507,45 @@ if Path('warning-' + lane).exists():
         checks = [entry[:2] for entry in self.recorded()[before:] if len(entry) == 4]
         self.assertEqual(checks, [[tip, lane] for lane in sentinel.LANES])
         self.assertFalse(any(entry[:2] == ["issue", "comment"] for entry in self.recorded()))
+
+    def test_a_yielded_check_resumes_the_same_tip_without_checking_completed_lanes(self):
+        with patch.dict(os.environ, SENTINEL_YIELD_CHECK="host"):
+            self.tick()
+        path = self.state / "state.json"
+        state = json.loads(path.read_text())
+        self.assertNotIn("checked", state)
+        self.assertEqual(state["background_checks"]["lanes"], {"cli": 0})
+        self.assertFalse((self.state / "issue.md").exists())
+
+        self.commit("another merge")
+        self.now += 120
+        self.tick()
+        state = json.loads(path.read_text())
+        self.assertEqual(state["last_good"], self.first)
+        self.assertNotIn("background_checks", state)
+        checks = [entry[:2] for entry in self.recorded() if len(entry) == 4]
+        self.assertEqual(checks, [[self.first, "cli"], [self.first, "host"],
+                                  *[[self.first, lane] for lane in list(sentinel.LANES)[1:]]])
+
+    def test_an_automatic_test_pass_resumes_and_an_exact_request_runs_at_normal_priority(self):
+        with patch.dict(os.environ, SENTINEL_YIELD_TEST="host"):
+            self.tick()
+        path = self.state / "state.json"
+        state = json.loads(path.read_text())
+        self.assertEqual(set(state["background_tests"]["passed"]), {"cli"})
+        self.assertIsNone(sentinel.read_verdict(self.state, self.first))
+
+        tip = self.commit("release wants this commit")
+        self.now += 120
+        self.tick()
+        state = json.loads(path.read_text())
+        self.assertEqual(state["checked"], tip)
+        self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+        self.assertEqual([entry[1] for entry in self.recorded_tests()],
+                         ["cli", "host", *list(sentinel.TEST_LANES)[1:]])
+
+        with patch.dict(os.environ, CAGENTS_BUILD_YIELD="1", SENTINEL_YIELD_TEST="host"):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, tip)["passed"])
 
     def test_an_interrupted_bisection_resumes_without_checking_again_what_it_checked(self):
         self.tick()
