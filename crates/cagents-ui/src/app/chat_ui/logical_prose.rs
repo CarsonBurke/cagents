@@ -139,13 +139,13 @@ fn last_paragraph_end(body: &str) -> Option<usize> {
             .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
         {
             let tail = &body[end + 1..];
-            // The last blank line might still be inside a block. Keep the
-            // part together when its tail could close a fence or HTML block,
-            // continue a list or indented block, or use a link definition
-            // from before the blank line.
+            // A fence may still be open here, even if it closes in the next
+            // part. Keep this part together when we see a fence marker or
+            // when the tail could continue HTML, a list, an indented block,
+            // or a reference defined before the blank line.
             let line = tail.lines().next().unwrap_or_default();
-            return (!tail.contains("```")
-                && !tail.contains("~~~")
+            return (!body.contains("```")
+                && !body.contains("~~~")
                 && !tail.contains('<')
                 && !body[..end].contains("]:")
                 && !line.starts_with([' ', '\t', '>', '-', '+', '*'])
@@ -1341,20 +1341,20 @@ mod tests {
     #[test]
     fn a_blank_line_inside_a_fence_does_not_cut_the_block() {
         let fence = "\n\n```python\nfirst()\n\nlast()\n```\n";
-        let message = format!(
-            "{}{fence}Next paragraph.\n\n",
-            "x".repeat(2 * PART - fence.len())
-        );
-        let page = snapshot(
-            parts("answer", &message, 1..3),
-            Some(source(READ_BYTES + PART)),
-        );
-        let projected = State::default().project(page);
-        assert_eq!(projected.items.len(), 1);
-        let parsed = markdown::Content::parse(body(&projected.items[0]));
-        assert!(matches!(parsed.items(), [markdown::Item::Paragraph(_),
-            markdown::Item::CodeBlock { code, .. }, markdown::Item::Paragraph(_)]
-            if code.as_ref() == "first()\n\nlast()\n"));
+        let closing = fence.rfind("\n```").unwrap();
+        for cut in [closing, fence.len()] {
+            let message = format!("{}{fence}Next paragraph.\n\n", "x".repeat(2 * PART - cut));
+            let page = snapshot(
+                parts("answer", &message, 1..3),
+                Some(source(READ_BYTES + PART)),
+            );
+            let projected = State::default().project(page);
+            assert_eq!(projected.items.len(), 1);
+            let parsed = markdown::Content::parse(body(&projected.items[0]));
+            assert!(matches!(parsed.items(), [markdown::Item::Paragraph(_),
+                markdown::Item::CodeBlock { code, .. }, markdown::Item::Paragraph(_)]
+                if code.as_ref() == "first()\n\nlast()\n"));
+        }
     }
 
     #[test]
