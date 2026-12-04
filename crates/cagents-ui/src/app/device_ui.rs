@@ -968,7 +968,24 @@ impl Cagents {
                 return Task::none();
             }
         };
-        project.device_primary = navigation.worktrees.first().map(|row| row.path.clone());
+        let primary = navigation.worktrees.first();
+        project.device_primary = primary.map(|row| row.path.clone());
+        // Git can report the common directory or its parent (for `.git`)
+        // when it cannot locate the main checkout. Keep any name we learned
+        // earlier until the device returns a different checkout location.
+        let name = primary
+            .filter(|row| {
+                project.kind == ProjectKind::Git
+                    && !row.bare
+                    && !crate::workspace_model::main_checkout_location(
+                        &project.repository,
+                        &row.path,
+                    )
+            })
+            .and_then(|row| row.path.file_name())
+            .map(std::ffi::OsStr::to_string_lossy)
+            .filter(|name| name != &project.name)
+            .map(std::borrow::Cow::into_owned);
         let records = navigation
             .worktrees
             .into_iter()
@@ -1014,6 +1031,31 @@ impl Cagents {
             .collect();
         project.unreachable = None;
         project.reloading = false;
+        if let Some(name) = name {
+            project.set_name(name);
+            if let Some(session) = &self.session {
+                session.save_project(ProjectState {
+                    id: project_id,
+                    generation: 0,
+                    name: project.name.clone(),
+                    repository: project.repository.clone(),
+                    kind: project.kind,
+                    existence: Existence::Open,
+                });
+            }
+            if self
+                .workspace_model
+                .project(&project.repository)
+                .is_none_or(|shared| shared.name != project.name)
+            {
+                let edit = crate::workspace_model::ModelEdit::OpenProject {
+                    repository: project.repository.clone(),
+                    name: project.name.clone(),
+                    kind: project.kind,
+                };
+                self.publish_model_edit(edit);
+            }
+        }
         self.device_ui.disconnected.remove(&project_id);
         // The device answered: any project still lost is read now.
         self.device_ui.probe.recovered(project_id, Instant::now());
@@ -1847,7 +1889,20 @@ impl Cagents {
                     }
                     Ok(Reply::Project { path, key, kind }) => {
                         let chose = std::mem::take(&mut self.device_ui.choosing);
-                        let name = project_name(&key, &path, kind);
+                        let fallback = project_name(&key, &path, kind);
+                        let name = self
+                            .sidebar_model
+                            .projects
+                            .iter()
+                            .find(|project| project.repository == key && project.name != fallback)
+                            .map(|project| &project.name)
+                            .or_else(|| {
+                                self.workspace_model
+                                    .project(&key)
+                                    .map(|project| &project.name)
+                            })
+                            .cloned()
+                            .unwrap_or(fallback);
                         self.device_ui.path = path.display().to_string();
                         self.device_ui.notice =
                             Some(format!("Project opened on device: {}", path.display()));
@@ -3490,6 +3545,83 @@ mod tests {
             sidebar::SidebarFilter::Attention
         );
         assert!(!navigation.device_ui.open);
+    }
+
+    #[test]
+    fn separate_git_directory_device_project_uses_main_checkout_name() {
+        use crate::device_service::{Navigation, NavigationWorktree};
+        use crate::workspace_model::ModelEdit;
+
+        let main = Path::new("/device/primary");
+        let linked = Path::new("/device/topic");
+        for key in ["/device/git-metadata", "/device/git-metadata/.git"] {
+            let repository = PathBuf::from(key);
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let (publisher, requests) = workspace_model_sync::test_model_channel();
+            app.workspace_model_tx = publisher;
+            let id = ProjectId::new();
+            app.sidebar_model.projects.push(SidebarProject::new(
+                id,
+                RepositoryId(id.as_uuid()),
+                "git-metadata".into(),
+                repository.clone(),
+                Vec::new(),
+                Vec::new(),
+            ));
+            let navigation = |primary: &Path| Navigation {
+                repository: repository.clone(),
+                worktrees: [primary, linked]
+                    .map(|path| NavigationWorktree {
+                        path: path.to_owned(),
+                        ..Default::default()
+                    })
+                    .into(),
+            };
+
+            app.repository_generations.insert(id, 2);
+            drop(app.device_project_loaded(id, 1, Ok(navigation(main))));
+            assert_eq!(app.sidebar_model.project(id).unwrap().name, "git-metadata");
+            assert!(requests.try_recv().is_err());
+
+            drop(app.device_project_loaded(id, 2, Ok(navigation(main))));
+            let project = app.sidebar_model.project(id).unwrap();
+            assert_eq!(project.name, "primary");
+            assert_eq!(project.repository, repository);
+            assert!(project.is_primary_worktree(main));
+            assert_eq!(
+                requests.try_recv().unwrap(),
+                ModelEdit::OpenProject {
+                    repository: repository.clone(),
+                    name: "primary".into(),
+                    kind: ProjectKind::Git,
+                }
+            );
+
+            app.repository_generations.insert(id, 3);
+            let unresolved = crate::workspace_model::primary_checkout(&repository);
+            drop(app.device_project_loaded(id, 3, Ok(navigation(unresolved))));
+            assert_eq!(app.sidebar_model.project(id).unwrap().name, "primary");
+            assert!(requests.try_recv().is_err());
+
+            drop(app.update_device(Action::Path(linked.display().to_string())));
+            drop(app.update_device(Action::OpenProject));
+            drop(app.update_device(Action::Loaded {
+                generation: app.device_ui.generation,
+                result: Ok(Reply::Project {
+                    path: linked.to_owned(),
+                    key: repository.clone(),
+                    kind: ProjectKind::Git,
+                }),
+            }));
+            assert_eq!(
+                requests.try_recv().unwrap(),
+                ModelEdit::ReopenProject {
+                    repository,
+                    name: "primary".into(),
+                    kind: ProjectKind::Git,
+                }
+            );
+        }
     }
 
     #[test]
