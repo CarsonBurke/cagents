@@ -3971,3 +3971,141 @@ fn a_panes_editor_takes_undo_and_redo_before_the_workspace_reopens_a_pane() {
         );
     }
 }
+
+/// Alt+Tab and Alt+Shift+Tab step through the workspace switcher from a
+/// focused terminal without typing into it: each Tab, its repeats and its
+/// release stay with the workspace, so the terminal sees only Alt and Shift
+/// going down and up, which type nothing.
+///
+/// The keys arrive here already read. A Tab read with the wrong keymap, as
+/// Escape, is no chord, and would reach the terminal as any other key does.
+#[test]
+fn the_workspace_switcher_chord_never_reaches_a_focused_terminal() {
+    use cosmic::iced::advanced::{clipboard, renderer::Headless};
+    use keyboard::key::{Code, Named, Physical};
+
+    /// Answers every key event it is given with that event.
+    struct Terminal;
+
+    impl Widget<Option<keyboard::Event>, Theme, Renderer> for Terminal {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+        fn layout(
+            &mut self,
+            _tree: &mut Tree,
+            _renderer: &Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            layout::Node::new(limits.max())
+        }
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut Renderer,
+            _theme: &Theme,
+            _style: &renderer::Style,
+            _layout: Layout<'_>,
+            _cursor: mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+        fn update(
+            &mut self,
+            _tree: &mut Tree,
+            event: &Event,
+            _layout: Layout<'_>,
+            _cursor: mouse::Cursor,
+            _renderer: &Renderer,
+            _clipboard: &mut dyn Clipboard,
+            shell: &mut Shell<'_, Option<keyboard::Event>>,
+            _viewport: &Rectangle,
+        ) {
+            if let Event::Keyboard(event) = event {
+                shell.publish(Some(event.clone()));
+            }
+        }
+    }
+
+    let renderer = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(Renderer::new(
+            cosmic::iced::Font::default(),
+            cosmic::iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+    let shortcuts = linux_shortcuts();
+    let mut element: Element<'_, Option<keyboard::Event>> = WorkspaceSurface::new(
+        Element::new(Terminal),
+        &shortcuts,
+        FocusedPane::Terminal,
+        400.0,
+        |_| None,
+    )
+    .into();
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(400.0, 300.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(viewport.size(), viewport.size()),
+    );
+
+    let alt = keyboard::Modifiers::ALT;
+    let alt_shift = alt | keyboard::Modifiers::SHIFT;
+    let release = |named, code, modifiers| keyboard::Event::KeyReleased {
+        key: keyboard::Key::Named(named),
+        modified_key: keyboard::Key::Named(named),
+        physical_key: Physical::Code(code),
+        location: keyboard::Location::Standard,
+        modifiers,
+    };
+    let held = [
+        named_key_press(Named::Alt, Code::AltLeft, alt, false),
+        named_key_press(Named::Tab, Code::Tab, alt, false),
+        named_key_press(Named::Tab, Code::Tab, alt, true),
+        release(Named::Tab, Code::Tab, alt),
+        named_key_press(Named::Shift, Code::ShiftLeft, alt_shift, false),
+        named_key_press(Named::Tab, Code::Tab, alt_shift, false),
+        release(Named::Tab, Code::Tab, alt_shift),
+        release(Named::Shift, Code::ShiftLeft, alt),
+        release(Named::Alt, Code::AltLeft, keyboard::Modifiers::empty()),
+    ];
+    let mut reached = Vec::new();
+    for event in held {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(event),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        reached.extend(messages.into_iter().flatten());
+    }
+    let keys: Vec<_> = reached
+        .iter()
+        .map(|event| match event {
+            keyboard::Event::KeyPressed { key, .. } => ("press", key.clone()),
+            keyboard::Event::KeyReleased { key, .. } => ("release", key.clone()),
+            other => panic!("{other:?} reached the terminal"),
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("press", keyboard::Key::Named(Named::Alt)),
+            ("press", keyboard::Key::Named(Named::Shift)),
+            ("release", keyboard::Key::Named(Named::Shift)),
+            ("release", keyboard::Key::Named(Named::Alt)),
+        ],
+        "only the modifiers reach the terminal"
+    );
+}
