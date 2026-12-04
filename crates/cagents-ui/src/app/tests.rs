@@ -9821,7 +9821,7 @@ fn editor_find_key(backwards: bool) -> KeyPress {
 }
 
 #[test]
-fn editor_find_keys_navigate_only_when_uncaptured() {
+fn editor_find_respects_configured_f3_shortcuts() {
     for (backwards, chord, first, second) in [(false, "F3", 1, 2), (true, "Shift+F3", 2, 1)] {
         let mut app = context_inspector_test_app(true);
         let card = app.workspace.focused().unwrap();
@@ -9839,9 +9839,10 @@ fn editor_find_keys_navigate_only_when_uncaptured() {
         assert_eq!(position(&app), Some((0, 3)));
 
         let key = || editor_find_key(backwards);
-        drop(app.update(key().message(false)));
+        // A focused Find field captures both the initial press and repeats.
+        drop(app.update(key().message(true)));
         assert_eq!(position(&app), Some((first, 3)), "{chord}");
-        drop(app.update(key().repeat(true).message(false)));
+        drop(app.update(key().repeat(true).message(true)));
         assert_eq!(position(&app), Some((second, 3)), "held {chord}");
 
         app.settings.keyboard_shortcuts.command_palette = settings::parse_chords(chord);
