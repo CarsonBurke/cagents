@@ -6,7 +6,10 @@
 //! thread, because a redraw must not wait on a daemon that may not be running.
 
 use super::*;
-use super::{shared_views::SavedCheckoutWait, terminal_adoption::InventoryObservation};
+use super::{
+    shared_views::{CheckoutRefusal, SavedCheckoutWait},
+    terminal_adoption::InventoryObservation,
+};
 use crate::control::{ControlClient, ControlError, ModelEdge, WindowObservation, WindowWatch};
 use crate::model::{ChannelId, ProjectChannel};
 use crate::workspace_model::{
@@ -2801,8 +2804,15 @@ impl Cagents {
                     return Task::none();
                 }
                 self.shared_views.awaiting_saved_checkouts.remove(&scope);
-                self.shared_views.refuse_saved_checkout(scope, retry, false);
                 tracing::debug!(%channel, %error, "Deferred publication of a saved channel");
+                self.shared_views.refuse_saved_checkout(
+                    scope,
+                    retry,
+                    CheckoutRefusal::Failed {
+                        error,
+                        present: false,
+                    },
+                );
                 self.reconcile_shared_views()
             }
             ModelUpdate::ViewRefused {
@@ -3777,13 +3787,17 @@ impl Cagents {
                 .retain(|scope, _| still_unshared(scope));
             self.shared_views
                 .refused_saved_checkouts
-                .retain(still_unshared);
+                .retain(|scope, _| still_unshared(scope));
             self.shared_views
                 .saved_checkout_retry_failures
                 .retain(still_unshared);
-            self.shared_views
-                .occupied_saved_checkouts
-                .retain(still_unshared);
+            let refused = &self.shared_views.refused_saved_checkouts;
+            self.channel_ui.checkout_details_open.retain(|id| {
+                matches!(
+                    refused.get(&crate::workspace_model::views::Scope::Channel(*id)),
+                    Some(CheckoutRefusal::Failed { .. })
+                )
+            });
         }
         if !self.workspace_write_held() {
             let mut opened = HashSet::new();
@@ -4845,7 +4859,12 @@ impl Cagents {
         }
         let project_id = channel.project_id;
         let Some(project) = self.sidebar_model.project(project_id) else {
-            if checkout.is_some() && !self.shared_views.refused_saved_checkouts.contains(&scope) {
+            if checkout.is_some()
+                && !self
+                    .shared_views
+                    .refused_saved_checkouts
+                    .contains_key(&scope)
+            {
                 self.shared_views
                     .awaiting_saved_checkouts
                     .insert(scope, SavedCheckoutWait::Project);
@@ -4857,24 +4876,43 @@ impl Cagents {
         if self.project_ui.closed.contains(&repository) {
             return;
         }
-        if self.shared_views.refused_saved_checkouts.contains(&scope)
+        if self
+            .shared_views
+            .refused_saved_checkouts
+            .contains_key(&scope)
             && !repositories.is_some_and(|paths| paths.contains(&repository.as_path()))
         {
             return;
         }
         let saved_checkout_attempt = checkout.is_some().then(uuid::Uuid::new_v4);
         let checkout = if let Some(checkout) = checkout {
-            let validated = canonical_repository(&repository).and_then(|repository| {
-                crate::workspace_model::canonical_channel_checkout(&repository, &checkout)
-            });
+            // A missing worktree validates, so what fails at its path is
+            // something else in its place, unless it still claims to be this
+            // worktree. A repository or a path that cannot be read is
+            // explained by its error instead.
+            let validated = canonical_repository(&repository)
+                .map_err(|error| CheckoutRefusal::Failed {
+                    error,
+                    present: false,
+                })
+                .and_then(|repository| {
+                    crate::workspace_model::canonical_channel_checkout(&repository, &checkout)
+                        .map_err(|error| {
+                            let present = std::fs::symlink_metadata(&checkout).is_ok();
+                            if present && !claims_worktree(&repository, &checkout) {
+                                CheckoutRefusal::Occupied
+                            } else {
+                                CheckoutRefusal::Failed { error, present }
+                            }
+                        })
+                });
             match validated {
                 Ok(checkout) => checkout,
-                Err(error) => {
+                Err(refusal) => {
                     // Keep the saved path so a later reconciliation can retry.
-                    // A missing worktree validates, so what refuses here is a
-                    // folder at its path that is not one of the project's.
-                    self.shared_views.refuse_saved_checkout(scope, retry, true);
-                    tracing::debug!(channel = %id, %error, "Deferred publication of a saved channel");
+                    tracing::debug!(channel = %id, ?refusal, "Deferred publication of a saved channel");
+                    self.shared_views
+                        .refuse_saved_checkout(scope, retry, refusal);
                     return;
                 }
             }
@@ -4911,7 +4949,14 @@ impl Cagents {
                         .awaiting_saved_checkouts
                         .insert(scope, SavedCheckoutWait::Publication { attempt, retry });
                 } else {
-                    self.shared_views.refuse_saved_checkout(scope, retry, false);
+                    self.shared_views.refuse_saved_checkout(
+                        scope,
+                        retry,
+                        CheckoutRefusal::Failed {
+                            error: "the workspace service's request queue is closed".into(),
+                            present: false,
+                        },
+                    );
                 }
             }
         }
@@ -5097,6 +5142,26 @@ impl Cagents {
         }
         true
     }
+}
+
+/// Whether `checkout` still claims to be one of `repository`'s linked
+/// worktrees, though the two no longer name each other: its `.git` file points
+/// into the repository's worktrees, or it has a `.git` the repository still
+/// records. A folder with no `.git` claims nothing, whatever Git remembers of
+/// a worktree once there.
+fn claims_worktree(repository: &Path, checkout: &Path) -> bool {
+    let marker = checkout.join(".git");
+    if std::fs::symlink_metadata(&marker).is_err() {
+        return false;
+    }
+    crate::workspace_model::registered_linked_worktree(repository, checkout).is_some()
+        || std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|text| {
+                let gitdir = text.lines().next()?.strip_prefix("gitdir: ")?.trim_end();
+                Some(checkout.join(gitdir))
+            })
+            .is_some_and(|gitdir| gitdir.starts_with(repository.join("worktrees")))
 }
 
 /// Inspect model edits in fixtures without coupling their assertions to local

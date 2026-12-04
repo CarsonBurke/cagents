@@ -7040,10 +7040,10 @@ fn a_saved_channel_waits_for_its_checkout_and_then_shares_its_panes() {
         super::super::channel_ui::missing_checkout::Absence::Occupied
     );
     assert!(!held.recreatable());
-    assert!(
-        held.notice()
-            .starts_with("Another folder is where the worktree")
-    );
+    assert!(held.notice().starts_with("This channel isn't shared: "));
+    let reason = format!(" is a different folder, not the {} worktree.", held.label());
+    assert!(held.notice().ends_with(&reason));
+    assert_eq!(held.detail, None);
 
     assert!(
         !app.shared_views
@@ -7062,13 +7062,17 @@ fn a_saved_channel_waits_for_its_checkout_and_then_shares_its_panes() {
             .saved_checkout_retry_failures
             .contains(&scope)
     );
-    // A retry that fails again says so, rather than leaving the banner as it was.
-    assert!(
-        app.missing_checkout(id)
-            .expect("still held")
-            .notice()
-            .starts_with("Sharing failed again. Another folder")
-    );
+    // The retry shows as in progress for a moment, though it answered at once.
+    assert!(app.missing_checkout(id).expect("still held").retrying);
+    drop(app.update(Message::MissingCheckout(
+        super::super::channel_ui::missing_checkout::Action::RetryShown(id),
+    )));
+    // A retry that fails again says so, and why, rather than leaving the
+    // banner as it was.
+    let blocked = app.missing_checkout(id).expect("still held");
+    assert!(!blocked.retrying);
+    assert!(blocked.notice().starts_with("Still blocked: "));
+    assert!(blocked.notice().ends_with(&reason));
     assert!(
         !drain(&published)
             .iter()
@@ -7100,6 +7104,60 @@ fn a_saved_channel_waits_for_its_checkout_and_then_shares_its_panes() {
     );
     assert_eq!(shared.checkout, row.checkout);
     assert_eq!(shared.cards, [pane]);
+}
+
+/// A folder that still claims to be the project's worktree is not "a
+/// different folder": its link is broken, and the window says it couldn't be
+/// confirmed instead, with Git's reason under Details.
+#[test]
+fn only_a_folder_that_does_not_claim_the_worktree_counts_as_occupying_it() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let repository = root.join("main/.git");
+    let administrative = repository.join("worktrees/reporting");
+    std::fs::create_dir_all(&administrative).unwrap();
+    let checkout = root.join("reporting");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        administrative.join("gitdir"),
+        format!("{}\n", checkout.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(
+        checkout.join(".git"),
+        format!("gitdir: {}\n", administrative.display()),
+    )
+    .unwrap();
+    assert!(super::claims_worktree(&repository, &checkout));
+
+    // Git forgot it, but the folder still names this repository.
+    std::fs::remove_dir_all(&administrative).unwrap();
+    assert!(super::claims_worktree(&repository, &checkout));
+
+    let plain = root.join("notes");
+    std::fs::create_dir_all(&plain).unwrap();
+    assert!(!super::claims_worktree(&repository, &plain));
+
+    // A plain folder put where a worktree was deleted claims nothing, though
+    // Git still records the worktree there until it prunes it.
+    std::fs::create_dir_all(&administrative).unwrap();
+    std::fs::write(
+        administrative.join("gitdir"),
+        format!("{}\n", checkout.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::remove_file(checkout.join(".git")).unwrap();
+    std::fs::write(checkout.join("notes.md"), "Draft figures\n").unwrap();
+    assert!(!super::claims_worktree(&repository, &checkout));
+
+    let foreign = root.join("foreign");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(
+        foreign.join(".git"),
+        "gitdir: /elsewhere/.git/worktrees/foreign\n",
+    )
+    .unwrap();
+    assert!(!super::claims_worktree(&repository, &foreign));
 }
 
 #[test]
@@ -7167,6 +7225,8 @@ fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
 
     drop(app.retry_saved_checkout_sharing(id));
     let pending = app.shared_views.awaiting_saved_checkouts[&scope];
+    // A retry waiting on the daemon shows as in progress until it answers.
+    assert!(app.missing_checkout(id).expect("still held").retrying);
     drop(app.apply_workspace_model_update(refusal));
     assert_eq!(app.shared_views.awaiting_saved_checkouts[&scope], pending);
     assert!(
@@ -7197,6 +7257,14 @@ fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
             .saved_checkout_retry_failures
             .contains(&scope)
     );
+    // The daemon's reason is kept for the banner's details.
+    let held = app.missing_checkout(id).expect("still held");
+    assert!(!held.retrying);
+    assert_eq!(
+        held.detail.as_deref(),
+        Some("The saved checkout is still unavailable")
+    );
+    assert!(held.notice().starts_with("Still blocked: "));
 }
 
 fn published_channel(app: &Cagents, row: &ModelChannel) -> ModelUpdate {

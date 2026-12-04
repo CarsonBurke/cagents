@@ -628,7 +628,10 @@ impl Cagents {
                     .shared_views
                     .awaiting_saved_checkouts
                     .contains_key(scope)
-                    && !self.shared_views.refused_saved_checkouts.contains(scope)
+                    && !self
+                        .shared_views
+                        .refused_saved_checkouts
+                        .contains_key(scope)
             })
             || self.cards.iter().any(|(&card, runtime)| {
                 self.workspace.visibility(card) == Some(VisibilityClass::Visible)

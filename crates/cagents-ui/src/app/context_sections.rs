@@ -648,7 +648,11 @@ impl Cagents {
         // device's panels show the device, not this work.
         let named_beneath = open && owner && readable && view == WorkspaceView::SourceControl;
         let header = (!named_beneath && !crate::device::is_remote())
-            .then(|| scope.header().map(|(icon, label)| (icon, label.to_owned())))
+            .then(|| {
+                scope
+                    .header()
+                    .map(|(icon, label)| (icon, label.into_owned()))
+            })
             .flatten();
         Pane {
             section: Section::Workspace,
@@ -779,22 +783,7 @@ impl Cagents {
         &self,
         missing: &super::channel_ui::missing_checkout::Missing,
     ) -> Element<'_, Message> {
-        use super::channel_ui::missing_checkout::Absence;
-        let label = missing.label();
-        let (heading, caption) = match missing.absence {
-            Absence::Removed => (
-                format!("{label} was removed"),
-                "Its changes and files show here again once the worktree is recreated.",
-            ),
-            Absence::Occupied => (
-                format!("Another folder is where {label} was"),
-                "Its changes and files show here again once the worktree is back in its place and the channel is shared.",
-            ),
-            Absence::Unverified => (
-                format!("{label} couldn't be confirmed"),
-                "Its changes and files show here again once the channel is shared.",
-            ),
-        };
+        let (heading, caption) = missing.explanation();
         let mut body = vec![
             design::heading(heading)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)

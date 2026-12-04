@@ -7,6 +7,7 @@
 //! window says so while the channel is shown, and offers the two ways out:
 //! make the worktree again where it was, or delete the channel.
 use super::*;
+use crate::app::shared_views::{CheckoutRefusal, SavedCheckoutWait};
 use crate::app::worktree_dialog::WorktreeDraft;
 use crate::app::worktree_ui::listed_worktree;
 
@@ -16,6 +17,10 @@ pub enum Action {
     Recreate(ChannelId),
     /// Rechecks the saved checkout before offering the channel to the registry.
     RetrySharing(ChannelId),
+    /// Ends the moment a retry shows as in progress.
+    RetryShown(ChannelId),
+    /// Shows or hides why sharing failed, in technical terms.
+    ToggleDetails(ChannelId),
     /// Deletes the channel, closing its panes, once confirmed.
     Close(ChannelId),
 }
@@ -29,8 +34,9 @@ pub(in crate::app) enum Absence {
     /// Another folder is at its saved path, so it cannot be made there and
     /// the channel is held in this window until that folder moves.
     Occupied,
-    /// The worktree is listed, but the daemon would not confirm it, so the
-    /// channel is held in this window until a retry succeeds.
+    /// The worktree is listed, or its folder still claims to be it, but it
+    /// couldn't be confirmed, so the channel is held in this window until a
+    /// retry succeeds.
     Unverified,
 }
 
@@ -50,8 +56,19 @@ pub(in crate::app) struct Missing {
     pub(in crate::app) refused: bool,
     /// Whether the person's last Retry sharing failed too.
     pub(in crate::app) retry_failed: bool,
+    /// Whether a Retry sharing is in progress, or was chosen a moment ago.
+    pub(in crate::app) retrying: bool,
+    /// Why the checkout couldn't be confirmed, in technical terms, when no
+    /// plainer explanation covers it.
+    pub(in crate::app) detail: Option<String>,
     label: String,
 }
+
+/// The most of a path the banner shows before eliding its middle.
+const SHORT_PATH_CHARS: usize = 40;
+
+/// How long a retry shows as in progress, at least.
+const RETRY_FEEDBACK: std::time::Duration = std::time::Duration::from_millis(700);
 
 impl Missing {
     /// What the worktree is called: its branch, else its folder's name.
@@ -65,30 +82,58 @@ impl Missing {
         self.absence == Absence::Removed
     }
 
-    /// What the window says about it, in the banner over the panes.
+    /// What the window says about it, in the banner over the panes: one
+    /// sentence naming the folder and why the channel isn't shared.
     pub(in crate::app) fn notice(&self) -> String {
         let label = self.label();
-        let project = &self.project;
-        let explained = match self.absence {
-            Absence::Removed if !self.held() => {
-                return format!(
-                    "The worktree {label} was removed. New terminals open in {project}'s main checkout."
-                );
-            }
-            Absence::Removed => format!(
-                "The worktree {label} was removed, so this channel is only in this window. New terminals open in {project}'s main checkout. Recreate the worktree, then choose Retry sharing."
-            ),
-            Absence::Occupied => format!(
-                "Another folder is where the worktree {label} was, so this channel is only in this window. New terminals open in {project}'s main checkout. Move that folder or put the worktree back there, then choose Retry sharing."
-            ),
-            Absence::Unverified => format!(
-                "The worktree {label} couldn't be confirmed, so this channel is only in this window. New terminals open in {project}'s main checkout. Choose Retry sharing to try again."
-            ),
+        let path = short_path(&self.path);
+        if !self.held() {
+            return format!(
+                "The {label} worktree at {path} was removed. New terminals open in {}'s main checkout.",
+                self.project
+            );
+        }
+        let reason = match self.absence {
+            Absence::Removed => format!("the {label} worktree at {path} was removed"),
+            Absence::Occupied => format!("{path} is a different folder, not the {label} worktree"),
+            Absence::Unverified => format!("the {label} worktree at {path} couldn't be confirmed"),
         };
-        if self.retry_failed {
-            format!("Sharing failed again. {explained}")
+        // A retry under way shows on its button; the text keeps saying what
+        // was last found until the retry answers.
+        let lead = if self.retry_failed {
+            "Still blocked"
         } else {
-            explained
+            "This channel isn't shared"
+        };
+        format!("{lead}: {reason}.")
+    }
+
+    /// What the inspector says in place of the worktree's changes: a heading
+    /// and what to do about it.
+    pub(in crate::app) fn explanation(&self) -> (String, String) {
+        let label = self.label();
+        let project = &self.project;
+        let meanwhile = format!("Until then, new terminals open in {project}'s main checkout.");
+        match self.absence {
+            Absence::Removed if !self.held() => (
+                format!("{label} was removed"),
+                "Its changes and files show here again once the worktree is recreated.".to_owned(),
+            ),
+            Absence::Removed => (
+                format!("{label} was removed"),
+                format!("Recreate the worktree, then choose Retry sharing. {meanwhile}"),
+            ),
+            Absence::Occupied => (
+                format!("A different folder is where {label} was"),
+                format!(
+                    "Move {} elsewhere, then choose Retry sharing. {meanwhile}",
+                    crate::ui_controls::display_path(&self.path)
+                ),
+            ),
+            Absence::Unverified => (
+                format!("{label} couldn't be confirmed"),
+                format!("Choose Retry sharing to check it again. {meanwhile}"),
+            ),
         }
     }
 
@@ -96,6 +141,32 @@ impl Missing {
     fn held(&self) -> bool {
         self.refused
     }
+}
+
+/// `path` with the home directory as `~`, its middle elided to keep it short
+/// while the folder's own name and its nearest parents stay.
+fn short_path(path: &Path) -> String {
+    let full = crate::ui_controls::display_path(path);
+    if full.chars().count() <= SHORT_PATH_CHARS {
+        return full.into_owned();
+    }
+    let mut parts = full.split('/');
+    let head = parts.next().unwrap_or_default();
+    let rest = parts.collect::<Vec<_>>();
+    let mut length = head.chars().count() + "/…".chars().count();
+    let mut kept = 0;
+    for part in rest.iter().rev() {
+        let added = part.chars().count() + 1;
+        if kept > 0 && length + added > SHORT_PATH_CHARS {
+            break;
+        }
+        length += added;
+        kept += 1;
+    }
+    if kept == rest.len() {
+        return full.into_owned();
+    }
+    format!("{head}/…/{}", rest[rest.len() - kept..].join("/"))
 }
 
 fn label(branch: Option<&str>, path: &Path) -> String {
@@ -114,7 +185,7 @@ impl Cagents {
     pub(in crate::app) fn checkout_sharing_refused(&self, id: ChannelId) -> bool {
         self.shared_views
             .refused_saved_checkouts
-            .contains(&crate::workspace_model::views::Scope::Channel(id))
+            .contains_key(&crate::workspace_model::views::Scope::Channel(id))
     }
 
     /// Records the branch of each worktree `project_id` lists, for the
@@ -146,7 +217,8 @@ impl Cagents {
         let project = self.sidebar_model.project(channel.project_id)?;
         let scope = crate::workspace_model::views::Scope::Channel(id);
         // A held channel says so whatever its project's listing shows.
-        let refused = self.shared_views.refused_saved_checkouts.contains(&scope);
+        let refusal = self.shared_views.refused_saved_checkouts.get(&scope);
+        let refused = refusal.is_some();
         // A reload keeps the last listing until the new one lands, and that
         // listing still answers: the notice must not lapse for a refresh.
         if !refused
@@ -157,9 +229,10 @@ impl Cagents {
             return None;
         }
         let listed = listed_worktree(project, &self.known_worktree_roots, path).is_some();
-        let absence = if refused && self.shared_views.occupied_saved_checkouts.contains(&scope) {
+        let present = matches!(refusal, Some(CheckoutRefusal::Failed { present: true, .. }));
+        let absence = if refusal == Some(&CheckoutRefusal::Occupied) {
             Absence::Occupied
-        } else if listed && refused {
+        } else if (listed || present) && refused {
             Absence::Unverified
         } else if listed {
             return None;
@@ -181,6 +254,15 @@ impl Cagents {
                 .shared_views
                 .saved_checkout_retry_failures
                 .contains(&scope),
+            retrying: self.channel_ui.retrying_checkouts.contains(&id)
+                || matches!(
+                    self.shared_views.awaiting_saved_checkouts.get(&scope),
+                    Some(SavedCheckoutWait::Publication { retry: true, .. })
+                ),
+            detail: match refusal {
+                Some(CheckoutRefusal::Failed { error, .. }) => Some(error.clone()),
+                _ => None,
+            },
         })
     }
 
@@ -245,7 +327,25 @@ impl Cagents {
             Action::Close(id) => self.update(Message::Sidebar(SidebarAction::DeleteChannel {
                 channel_id: id,
             })),
-            Action::RetrySharing(id) => self.retry_saved_checkout_sharing(id),
+            Action::RetrySharing(id) => {
+                self.channel_ui.retrying_checkouts.insert(id);
+                let retry = self.retry_saved_checkout_sharing(id);
+                let shown = cosmic::task::future(async move {
+                    tokio::time::sleep(RETRY_FEEDBACK).await;
+                    Message::MissingCheckout(Action::RetryShown(id))
+                });
+                Task::batch([retry, shown])
+            }
+            Action::RetryShown(id) => {
+                self.channel_ui.retrying_checkouts.remove(&id);
+                Task::none()
+            }
+            Action::ToggleDetails(id) => {
+                if !self.channel_ui.checkout_details_open.remove(&id) {
+                    self.channel_ui.checkout_details_open.insert(id);
+                }
+                Task::none()
+            }
         }
     }
 
@@ -276,19 +376,48 @@ impl Cagents {
             ));
         }
         if refused {
-            let in_flight = self
-                .shared_views
-                .awaiting_saved_checkouts
-                .contains_key(&crate::workspace_model::views::Scope::Channel(id));
+            // Any publication under way, the person's or a reload's, answers
+            // for this channel before another retry could.
+            let publishing = matches!(
+                self.shared_views
+                    .awaiting_saved_checkouts
+                    .get(&crate::workspace_model::views::Scope::Channel(id)),
+                Some(SavedCheckoutWait::Publication { .. })
+            );
             actions.push(
-                widget::button::text("Retry sharing")
-                    .id(widget::Id::new("missing-checkout.retry-sharing"))
-                    .class(notice_surface_button(severity))
-                    .on_press_maybe(
-                        (enabled && !in_flight)
-                            .then_some(Message::MissingCheckout(Action::RetrySharing(id))),
-                    )
-                    .into(),
+                widget::button::text(if missing.retrying {
+                    "Retrying…"
+                } else {
+                    "Retry sharing"
+                })
+                .id(widget::Id::new("missing-checkout.retry-sharing"))
+                .class(notice_surface_button(severity))
+                .on_press_maybe(
+                    (enabled && !missing.retrying && !publishing)
+                        .then_some(Message::MissingCheckout(Action::RetrySharing(id))),
+                )
+                .into(),
+            );
+        }
+        let details_open = self.channel_ui.checkout_details_open.contains(&id);
+        if missing.detail.is_some() {
+            actions.push(
+                widget::button::text(if details_open {
+                    "Hide details"
+                } else {
+                    "Details"
+                })
+                .id(widget::Id::new("missing-checkout.details"))
+                .name(if details_open {
+                    "Hide why sharing failed"
+                } else {
+                    "Show why sharing failed"
+                })
+                .class(notice_surface_button(severity))
+                .on_press_maybe(
+                    enabled.then_some(Message::MissingCheckout(Action::ToggleDetails(id))),
+                )
+                .into(),
             );
         }
         actions.push(
@@ -299,7 +428,11 @@ impl Cagents {
                 .on_press_maybe(enabled.then_some(Message::MissingCheckout(Action::Close(id))))
                 .into(),
         );
-        notice_surface(
+        let footer = missing
+            .detail
+            .filter(|_| details_open)
+            .map(|detail| notice_surface_details(severity, detail));
+        notice_surface_with_footer(
             severity,
             design::body(text).width(Length::Fill).into(),
             Some(
@@ -309,9 +442,118 @@ impl Cagents {
                     .wrap()
                     .into(),
             ),
+            footer,
             // Its own padding rather than the bars' fixed row: beside the
             // panes it may be narrow enough to wrap.
             false,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home() -> PathBuf {
+        directories::UserDirs::new()
+            .expect("tests run with a home directory")
+            .home_dir()
+            .to_owned()
+    }
+
+    fn missing(absence: Absence, refused: bool) -> Missing {
+        let path = home().join(".local/state/cagents-fixture/atlas/reporting");
+        Missing {
+            channel: ChannelId::new(),
+            project_id: ProjectId::new(),
+            project: "Atlas".to_owned(),
+            repository: home().join("atlas/.git"),
+            label: label(Some("reporting"), &path),
+            path,
+            branch: Some("reporting".to_owned()),
+            absence,
+            refused,
+            retry_failed: false,
+            retrying: false,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn a_short_path_names_home_and_keeps_the_folder_when_eliding_the_middle() {
+        assert_eq!(
+            short_path(&home().join("atlas/reporting")),
+            "~/atlas/reporting"
+        );
+        assert_eq!(
+            short_path(&home().join(".local/state/cev/pr6325-absence/fixture/reporting")),
+            "~/…/cev/pr6325-absence/fixture/reporting"
+        );
+        assert_eq!(
+            short_path(Path::new(
+                "/srv/checkouts/a-very-long-folder-name/nested/deeper/reporting"
+            )),
+            "/…/nested/deeper/reporting"
+        );
+        // A name too long to keep anything else still shows whole.
+        let long = "a".repeat(SHORT_PATH_CHARS + 5);
+        assert_eq!(
+            short_path(&home().join("projects").join(&long)),
+            format!("~/…/{long}")
+        );
+    }
+
+    #[test]
+    fn an_occupied_checkout_names_the_folder_in_one_sentence() {
+        let mut held = missing(Absence::Occupied, true);
+        assert_eq!(
+            held.notice(),
+            "This channel isn't shared: ~/…/cagents-fixture/atlas/reporting is a different folder, not the reporting worktree."
+        );
+        let (heading, caption) = held.explanation();
+        assert_eq!(heading, "A different folder is where reporting was");
+        assert_eq!(
+            caption,
+            "Move ~/.local/state/cagents-fixture/atlas/reporting elsewhere, then choose Retry sharing. Until then, new terminals open in Atlas's main checkout."
+        );
+
+        // A failed retry says it is still blocked, and why.
+        held.retry_failed = true;
+        assert_eq!(
+            held.notice(),
+            "Still blocked: ~/…/cagents-fixture/atlas/reporting is a different folder, not the reporting worktree."
+        );
+    }
+
+    #[test]
+    fn removed_and_unverified_checkouts_explain_themselves_the_same_way() {
+        let removed = missing(Absence::Removed, false);
+        assert_eq!(
+            removed.notice(),
+            "The reporting worktree at ~/…/cagents-fixture/atlas/reporting was removed. New terminals open in Atlas's main checkout."
+        );
+        assert_eq!(removed.explanation().0, "reporting was removed");
+
+        let mut held = missing(Absence::Removed, true);
+        held.retry_failed = true;
+        assert_eq!(
+            held.notice(),
+            "Still blocked: the reporting worktree at ~/…/cagents-fixture/atlas/reporting was removed."
+        );
+        assert!(
+            held.explanation()
+                .1
+                .starts_with("Recreate the worktree, then choose Retry sharing.")
+        );
+
+        let unverified = missing(Absence::Unverified, true);
+        assert_eq!(
+            unverified.notice(),
+            "This channel isn't shared: the reporting worktree at ~/…/cagents-fixture/atlas/reporting couldn't be confirmed."
+        );
+        assert_eq!(
+            unverified.explanation().0,
+            "reporting couldn't be confirmed"
+        );
     }
 }
