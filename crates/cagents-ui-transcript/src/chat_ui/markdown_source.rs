@@ -339,7 +339,8 @@ impl Blocks {
         let (item, content) = list_prefix(&text[quoted..]);
         let content = quoted + content;
         let column = content - quoted + indentation(&text[content..]);
-        let opener = fence_opener(text[content..].trim_start());
+        let trimmed = text[content..].trim_start();
+        let opener = fence_opener(trimmed);
         // The list items of a quote are not followed: their columns are
         // counted from the quote's marker, and the quote ends with them.
         if quote == 0 {
@@ -373,18 +374,20 @@ impl Blocks {
             out.push_str(ending);
             return Read::Final;
         }
-        self.blank = false;
         if !continues(text) {
             self.span = 0;
         }
         let prose = Prose {
             complete,
             open: beyond.open,
+            block_start: (self.blank && trimmed.starts_with('<'))
+                .then_some(text.len() - trimmed.len()),
             // A heading is one line, and a table's cells are read apart, so
             // a code span left open in either does not run on.
-            following: (!text[content..].trim_start().starts_with('#') && !text.contains('|'))
+            following: (!trimmed.starts_with('#') && !text.contains('|'))
                 .then_some(beyond.following),
         };
+        self.blank = false;
         let read = if let Some(rest) = text.strip_prefix("---")
             && rest.trim().is_empty()
         {
@@ -547,6 +550,7 @@ fn outdented(line: &str) -> &str {
 struct Prose<'a> {
     complete: bool,
     open: bool,
+    block_start: Option<usize>,
     /// The lines after this one, where a code span it leaves open could run
     /// on into them.
     following: Option<&'a str>,
@@ -611,10 +615,15 @@ fn inline(text: &str, span: &mut usize, prose: Prose<'_>, out: &mut String) -> R
                 if let Scan::Whole(length) = link {
                     at += length;
                 } else if let Scan::Whole(length) = line_break {
-                    // The one tag the parser honours, in the one spelling it
-                    // knows.
                     out.push_str(&text[copied..at]);
-                    out.push_str("<br>");
+                    // A standalone <br> at a block start would make the parser
+                    // treat the following lines as HTML. An entity decodes to
+                    // the same newline in the rendered text.
+                    out.push_str(if prose.block_start == Some(at) {
+                        "&#10;"
+                    } else {
+                        "<br>"
+                    });
                     at += length;
                     copied = at;
                 } else if !prose.complete
@@ -813,6 +822,7 @@ mod tests {
             "before\n\n    indented\n    more\n\nafter",
             "```rust\nlet text = \"α\";\n```\nend",
             "`one\ntwo` <br /> end",
+            "<BR />\nfollowing text",
         ] {
             for end in (0..=body.len()).filter(|end| body.is_char_boundary(*end)) {
                 let mut source = Source::default();
@@ -905,16 +915,21 @@ mod tests {
                 "one<br>two<br/>three<BR />four\n",
                 "one<br>two<br>three<br>four\n",
             ),
+            ("  <BR />\nfollowing text\n", "  &#10;\nfollowing text\n"),
+            ("> <br>\n> following text\n", "> &#10;\n> following text\n"),
+            ("- <br>\n  following text\n", "- &#10;\n  following text\n"),
             // Autolinks and bracketed destinations are links, not tags.
             (
                 "See <https://example.com/a?b=c> and <me@example.com>.\n",
                 "See <https://example.com/a?b=c> and <me@example.com>.\n",
             ),
             ("[docs](<my file.md>)\n", "[docs](<my file.md>)\n"),
+            ("[docs](\n<br>\n)\n", "[docs](\n<br>\n)\n"),
             (
                 "[ref]: <https://example.com>\n",
                 "[ref]: <https://example.com>\n",
             ),
+            ("[ref]:\n  <br>\n", "[ref]:\n  <br>\n"),
             ("<not a link>\n", "\\<not a link>\n"),
             (
                 "<mailto:me@example.com> <file:///tmp/a> <a.b+c@d-e.example>\n",

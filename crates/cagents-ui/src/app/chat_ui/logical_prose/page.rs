@@ -801,6 +801,32 @@ mod tests {
     }
 
     #[test]
+    fn a_line_break_at_a_forced_cut_keeps_the_following_text_visible() {
+        use super::super::{markdown, markdown_source};
+
+        let opener = "<pre> blocks keep whitespace.\n";
+        let first = format!(
+            "{opener}{}",
+            "x".repeat(TRANSCRIPT_PART_BYTES - opener.len())
+        );
+        let second = "x".repeat(TRANSCRIPT_PART_BYTES);
+        let third = format!("{}\n", "x".repeat(TRANSCRIPT_PART_BYTES - 1));
+        let after_break = "This text follows a line break.";
+        let tail = format!("<BR />\n{after_break}\n");
+        let rendered = rows(&[&first, &second, &third, &tail]);
+        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered[1], tail);
+        let markdown_source::Step::Append(source) =
+            markdown_source::Source::default().advance(&rendered[1], false)
+        else {
+            panic!("a new row starts with an empty parser");
+        };
+        let parsed = markdown::Content::parse(&source);
+        assert!(matches!(parsed.items(), [markdown::Item::Paragraph(text)]
+            if text.plain().starts_with('\n') && text.plain().contains(after_break)));
+    }
+
+    #[test]
     fn a_split_delimiter_requires_the_same_marker_and_enough_characters() {
         let start = Part::scan("Paragraph.\r\n\r\n   ``", Scan::default());
         assert!(matches!(
