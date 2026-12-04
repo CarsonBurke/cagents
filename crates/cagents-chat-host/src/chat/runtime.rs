@@ -2647,9 +2647,13 @@ impl LocalHandle {
         self.close_inner(false)
     }
 
-    fn close_inner(&self, preserving: bool) -> Result<(), String> {
+    fn request_stop(&self) {
         self.0.stop.store(true, Ordering::Release);
         self.wake();
+    }
+
+    fn close_inner(&self, preserving: bool) -> Result<(), String> {
+        self.request_stop();
         // Serialize explicit closes through the join. A protocol failure is
         // still useful diagnostic history, but it must not prevent retiring an
         // actor whose process teardown has subsequently completed.
@@ -2857,8 +2861,7 @@ impl super::protocol::LaunchCleanup for LocalHandle {
         if self.0.detached_work.get() == Some(DetachedWork::Spare) {
             return Err("Launch cleanup requires an exact detached-work stop".into());
         }
-        self.0.stop.store(true, Ordering::Release);
-        self.wake();
+        self.request_stop();
         let deadline = Instant::now() + IO_TIMEOUT + super::TERMINATE_GRACE;
         while !self.is_completed()
             && !self.0.worker.try_lock().is_ok_and(|worker| {
@@ -5071,8 +5074,22 @@ impl Actor {
     }
 
     fn stage_queued_turn(&mut self) -> Result<(), String> {
-        if let Some(scope) = &self.launch_account_scope {
+        if let Some(scope) = &self.launch_account_scope
+            && !self.stop.load(Ordering::Acquire)
+        {
             scope.revalidate()?;
+        }
+        // Admission follows the predecessor's settlement. A close that
+        // wins here leaves the queue held. An admitted turn continues
+        // through normal writes and interruption, including partial frames.
+        if self.stop.load(Ordering::Acquire) {
+            self.adapter.defer_queued_turn();
+            self.apply(Event::Status {
+                busy: false,
+                detail: "Ready".into(),
+            });
+            self.publish_activity();
+            return Ok(());
         }
         let mut next = self.adapter.prepare_queued_turn()?;
         let pending_len = self.pending.len();

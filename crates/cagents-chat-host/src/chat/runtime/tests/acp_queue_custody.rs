@@ -24,6 +24,7 @@ const REPLY: &str = "The first prompt completed.";
 enum SuccessorRefusal {
     MovedWorktree,
     ReadOnlyStore,
+    CloseDuringSettlement,
 }
 
 #[test]
@@ -34,6 +35,11 @@ fn a_moved_acp_worktree_preserves_completed_run_and_unsent_queue() {
 #[test]
 fn an_acp_projection_failure_preserves_completed_run_and_unsent_queue() {
     assert_successor_refusal(SuccessorRefusal::ReadOnlyStore);
+}
+
+#[test]
+fn closing_acp_during_settlement_preserves_completed_run_and_unsent_queue() {
+    assert_successor_refusal(SuccessorRefusal::CloseDuringSettlement);
 }
 
 fn assert_successor_refusal(refusal: SuccessorRefusal) {
@@ -87,6 +93,7 @@ fn assert_successor_refusal(refusal: SuccessorRefusal) {
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let (send, receive) = crossbeam_channel::unbounded();
+    let (release_settlement, settlement_released) = crossbeam_channel::bounded(1);
     let store_fault = Arc::new(OnceLock::<Arc<Mutex<Store>>>::new());
     let notify_store = store_fault.clone();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
@@ -104,7 +111,16 @@ fn assert_successor_refusal(refusal: SuccessorRefusal) {
                     .read_only_for_test()
                     .unwrap();
             }
+            let closing = matches!(refusal, SuccessorRefusal::CloseDuringSettlement)
+                && matches!(&update, RunUpdate::Finished { .. });
             let _ = send.send((run, update));
+            if closing {
+                // Hold the actor inside predecessor delivery, before it can
+                // consider the queued successor or return to poll.
+                settlement_released
+                    .recv_timeout(crate::test_timing::EVENTUALLY)
+                    .unwrap();
+            }
         }
     })
     .unwrap();
@@ -172,6 +188,13 @@ fn assert_successor_refusal(refusal: SuccessorRefusal) {
     let (completed_run, completed) = receive
         .recv_timeout(crate::test_timing::EVENTUALLY)
         .unwrap();
+    if matches!(refusal, SuccessorRefusal::CloseDuringSettlement) {
+        handle.request_stop();
+        release_settlement.send(()).unwrap();
+    } else {
+        // Let the refusal happen before close, which can also hold the queue.
+        until(&handle, |snapshot| snapshot.exited);
+    }
     handle.close().unwrap();
     assert!(handle.is_completed());
     if matches!(refusal, SuccessorRefusal::ReadOnlyStore) {
@@ -209,4 +232,10 @@ fn assert_successor_refusal(refusal: SuccessorRefusal) {
         "expected the original run’s successful result and full queued input, got {completed:?} and {} recovery entries (exact {exact_queue})",
         recovered.as_ref().map_or(0, |queue| queue.len())
     );
+    if matches!(refusal, SuccessorRefusal::CloseDuringSettlement) {
+        assert_eq!(handle.failure(), None);
+        let closed = handle.snapshot(None).unwrap();
+        assert_eq!(closed.turn_generation, snapshot.turn_generation);
+        assert_eq!(closed.queued_messages, snapshot.queued_messages);
+    }
 }

@@ -776,6 +776,8 @@ pub trait Adapter: Send {
     fn queued_turn_pending(&self) -> bool {
         false
     }
+    /// Releases an unprepared successor reservation while retaining its input.
+    fn defer_queued_turn(&mut self) {}
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
         Err("Provider has no queued turn to prepare".into())
     }
