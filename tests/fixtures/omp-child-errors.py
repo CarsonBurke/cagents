@@ -17,6 +17,8 @@ leaves out; a copy holding that line holds the whole original. The prompt
 `full-child-history` fills its live buffer before sending the saved transcript.
 `hold-for-update` keeps a turn active until the client aborts it.
 `yield-before-result` emits a background reply before the original prompt result.
+`late-failed-result` fails that prompt while the background reply succeeds.
+`late-failed-result-after-switch` moves the background reply to a new conversation.
 `fixture-omp-stale-roster` in the fixture's .config replays a roster reply
 that arrives after its detached worker has finished.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
@@ -97,6 +99,8 @@ class Peer:
         self.delay_child_history = False
         self.held_turn = None
         self.yielded_prompt = False
+        self.switched_prompt = None
+        self.switched = False
         self.history = [
             message("user", 1, "Start both offline workers."),
             message("assistant", 2, "Both workers failed. Their diagnostics are in their tabs."),
@@ -150,6 +154,8 @@ class Peer:
             "thinkingLevel": "off",
             "contextUsage": {"tokens": 0, "contextWindow": 200000},
         }
+        if self.switched:
+            state["sessionName"] = "OMP switched conversation"
         if self.yielded_prompt:
             state["isSettled"] = self.held_turn is None
         return state
@@ -191,8 +197,8 @@ class Peer:
         if prompt == "hold-for-update":
             self.held_turn = user
             return
-        if prompt == "yield-before-result":
-            self.yield_before_result(request, user)
+        if prompt in {"yield-before-result", "late-failed-result", "late-failed-result-after-switch"}:
+            self.yield_before_result(request, user, prompt)
             return
         announce_retry = prompt in {"retry-cannot-start", "full-child-history"} and self.retry_status is None
         if announce_retry:
@@ -206,22 +212,39 @@ class Peer:
         self.send({"type": "message_start", "message": reply})
         self.send({"type": "message_end", "message": reply})
 
-    def yield_before_result(self, request, user):
+    def yield_before_result(self, request, user, scenario):
         self.yielded_prompt = True
         reply = message("assistant", self.clock, "The requested review is complete.")
         reply["usage"] = {"input": 11, "output": 3}
         self.emit_reply(reply)
         self.send({"type": "agent_end", "isTerminal": False, "yielded": True,
                    "awaitingAsyncWork": True, "messages": [user, reply]})
+        if scenario == "late-failed-result-after-switch":
+            self.session = str(uuid.uuid4())
+            self.history = []
+            self.switched = True
+            self.switched_prompt = request
+            self.send({"type": "queue_update"})
+            return
+        self.background_reply(request, user if scenario == "yield-before-result" else None)
+
+    def background_reply(self, request, hold):
         self.send({"type": "agent_start"})
         self.clock += 1
-        background = message("assistant", self.clock, "The background file scan is still working.")
+        text = "The background file scan is still working." if hold else "The background file scan finished."
+        background = message("assistant", self.clock, text)
         background["usage"] = {"input": 97, "output": 61}
         self.emit_reply(background)
         self.clock += 1
-        self.held_turn = user
-        self.send({"type": "prompt_result", "id": request["id"], "status": "completed",
-                   "agentInvoked": True, "sessionSettled": False})
+        if hold:
+            self.held_turn = hold
+            self.send({"type": "prompt_result", "id": request["id"], "status": "completed",
+                       "agentInvoked": True, "sessionSettled": False})
+        else:
+            self.send({"type": "prompt_result", "id": request["id"], "status": "error",
+                       "agentInvoked": True, "sessionSettled": False,
+                       "error": {"message": "The prompt reached its cost cap."}})
+            self.send({"type": "agent_end", "isTerminal": True, "messages": [background]})
 
     def finish(self, user, reply, *, announce_retry=False):
         self.emit_reply(reply)
@@ -306,6 +329,9 @@ class Peer:
             self.answer(request, {"level": request.get("level", "events")})
         elif kind == "get_state":
             self.answer(request, self.state())
+            if self.switched_prompt is not None:
+                prompt, self.switched_prompt = self.switched_prompt, None
+                self.background_reply(prompt, None)
         elif kind == "get_available_models":
             self.answer(request, {"models": [self.state()["model"]]})
         elif kind == "get_available_commands":
