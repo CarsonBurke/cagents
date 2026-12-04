@@ -694,14 +694,18 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn a_new_composer_mention_recovers_after_git_init() {
+    #[test]
+    fn a_new_composer_mention_recovers_after_git_init() {
         use chat_ui::test_support::coded_key;
         use chat_ui::tests::{
             chat_runtime_mut, composer_key_messages, draft_chat_in, visible_text,
         };
         use iced::keyboard::key::{Code, Named};
 
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let checkout = directory.path();
         std::fs::write(checkout.join("file.txt"), "untracked").unwrap();
@@ -710,7 +714,8 @@ mod tests {
         let runtime = chat_runtime_mut(&mut app, card);
         runtime.set_visible(true).unwrap();
         let target = runtime.target;
-        let first = file_reply(app.handle_chat_ui(type_character(target, '@'))).await;
+        let first = executor
+            .block_on(async { file_reply(app.handle_chat_ui(type_character(target, '@'))).await });
         drop(app.handle_chat_ui(first));
         let reason = "File suggestions need a Git repository".to_owned();
         assert!(visible_text(&app, card).contains(&reason));
@@ -737,7 +742,8 @@ mod tests {
 
         git(checkout, &["init"]);
         drop(app.handle_chat_ui(type_character(target, ' ')));
-        let recovered = file_reply(app.handle_chat_ui(type_character(target, '@'))).await;
+        let recovered = executor
+            .block_on(async { file_reply(app.handle_chat_ui(type_character(target, '@'))).await });
         drop(app.handle_chat_ui(recovered));
         let text = visible_text(&app, card);
         assert!(text.contains(&"file.txt".to_owned()));
