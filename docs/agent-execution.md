@@ -167,6 +167,14 @@ Waiting commands use exit code **0** for success, **3** for timeout, **4** for f
 
 A run moves from `Accepted` to `Running`, may enter `Waiting`, and finishes as `Succeeded`, `Failed`, `Cancelled`, or `Interrupted`. Waiting returns promptly so a caller can route the approval/question to a person. It is not successful completion. The result contains provider-correlated text, usage, an optional diagnostic, and an explicit truncation flag. Text is bounded to 1 MiB; diagnostics to 16 KiB. Terminal output is never scraped to infer completion.
 
+Managed Oh My Pi runs of custom and MCP slash commands require an Oh My Pi
+version that reports a result for each prompt. Older versions such as 18.2.9
+can run these commands directly from the chat composer. If an older version
+accepts a managed slash command without confirming that it started an agent
+turn, the run can finish as `Interrupted` once Oh My Pi goes idle without a
+result. Wait for the command's result or start a new Oh My Pi agent before
+sending more managed work.
+
 Acceptance and its dispatch claim commit to the daemon's SQLite registry with `synchronous=FULL` before spawning a provider or submitting a prompt. An identical request with the same caller and idempotency key returns the original IDs; it does not send the prompt again. Reusing a key for different content fails. Because each commit waits on the disk, the CLI allows the daemon 30 seconds to answer a submission, rather than the 5 seconds it allows ordinary requests. The CLI generates a key when `--idempotency-key` is omitted and retries once with it, on a new connection, when the daemon's answer is lost. A submission that still fails reports its key in the error; retry by hand with the identical request and that key.
 
 If a daemon restart loses proof of an accepted prompt's outcome, the run becomes
