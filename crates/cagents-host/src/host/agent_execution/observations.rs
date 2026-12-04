@@ -282,6 +282,44 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
     result
 }
 
+fn retry(host: &SharedHost) {
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let pending = &mut state.native_execution_observations;
+    if pending.retrying || pending.queues.is_empty() {
+        return;
+    }
+    let host = Arc::downgrade(host);
+    match service::periodic("cagents-native-execution-observations", RETRY, move || {
+        let Some(host) = host.upgrade() else {
+            return service::Next::Stop;
+        };
+        let sources = {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let shutting_down = state.shutting_down;
+            let pending = &mut state.native_execution_observations;
+            if shutting_down || pending.queues.is_empty() {
+                pending.retrying = false;
+                return service::Next::Stop;
+            }
+            let at = Instant::now();
+            pending
+                .queues
+                .iter()
+                .filter_map(|(&source, queue)| queue.ready(at).then_some(source))
+                .collect::<Vec<_>>()
+        };
+        for source in sources {
+            // drain reports and schedules failed writes with the head still
+            // locked to its registry transaction.
+            let _ = drain(&host, source);
+        }
+        service::Next::Continue
+    }) {
+        Ok(_) => pending.retrying = true,
+        Err(error) => tracing::error!(%error, "cannot start native execution observation retries"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,43 +395,5 @@ mod tests {
         let deadline = recovered_again + RETRY;
         assert!(queue.ready(deadline));
         assert_eq!(queue.failed(deadline, true), RetryDecision::Complete);
-    }
-}
-
-fn retry(host: &SharedHost) {
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let pending = &mut state.native_execution_observations;
-    if pending.retrying || pending.queues.is_empty() {
-        return;
-    }
-    let host = Arc::downgrade(host);
-    match service::periodic("cagents-native-execution-observations", RETRY, move || {
-        let Some(host) = host.upgrade() else {
-            return service::Next::Stop;
-        };
-        let sources = {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let shutting_down = state.shutting_down;
-            let pending = &mut state.native_execution_observations;
-            if shutting_down || pending.queues.is_empty() {
-                pending.retrying = false;
-                return service::Next::Stop;
-            }
-            let at = Instant::now();
-            pending
-                .queues
-                .iter()
-                .filter_map(|(&source, queue)| queue.ready(at).then_some(source))
-                .collect::<Vec<_>>()
-        };
-        for source in sources {
-            // drain reports and schedules failed writes with the head still
-            // locked to its registry transaction.
-            let _ = drain(&host, source);
-        }
-        service::Next::Continue
-    }) {
-        Ok(_) => pending.retrying = true,
-        Err(error) => tracing::error!(%error, "cannot start native execution observation retries"),
     }
 }

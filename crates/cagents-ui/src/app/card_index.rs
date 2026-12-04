@@ -5,7 +5,7 @@ use crate::model::{CardId, CardKind, Cards, TerminalId};
 use super::reconciliation_timing::{Stage, measure};
 
 /// Positions in the saved card list, and closed cards grouped by terminal.
-/// Workspace snapshots share the revision until the card list is written.
+/// Workspace snapshots share the revision while the index keys agree.
 #[derive(Default)]
 pub(super) struct CardIndex {
     revision: Option<u64>,
@@ -45,12 +45,12 @@ impl CardIndex {
                     .or_insert(ClosedSources::One(card.id));
             }
         }
-        self.revision = Some(cards.revision());
+        self.revision = Some(cards.structural_revision());
         true
     }
 
     pub(super) fn is_current(&self, cards: &Cards) -> bool {
-        self.revision == Some(cards.revision())
+        self.revision == Some(cards.structural_revision())
     }
 
     pub(super) fn position(&self, cards: &Cards, id: CardId) -> Option<usize> {

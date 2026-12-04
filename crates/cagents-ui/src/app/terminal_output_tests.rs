@@ -638,6 +638,14 @@ fn metadata_edits_keep_saved_card_lookups_current() {
     durable.focused = durable.focused.is_none().then_some(card);
     durable.card_scopes.insert(card, PathBuf::from("/moved"));
     assert!(!Arc::ptr_eq(&app.durable, &saved));
+    let state = app.card_state_mut(card).unwrap();
+    state.title = "Renamed shell".into();
+    let CardKind::Terminal(session) = &mut state.kind else {
+        panic!("the fixture card is a terminal");
+    };
+    session.resume_hint = Some("A newly observed resume hint".into());
+    assert_ne!(app.durable.cards.revision(), saved.cards.revision());
+    assert!(app.card_indices.is_current(&app.durable.cards));
     assert!(app.closed_terminal_elsewhere(card, terminal));
     assert!(!app.closed_terminal_elsewhere(closed, terminal));
     assert!(!app.closed_terminal_elsewhere(card, TerminalId::new()));
@@ -662,6 +670,7 @@ fn stale_card_positions_follow_insertions_moves_and_removals() {
     Arc::make_mut(&mut app.durable).cards.insert(0, first);
     assert_eq!(app.card_index(inserted), Some(0));
     assert_eq!(app.card_index(card), Some(1));
+    assert!(CARD_LOOKUP_SCANS.get() > 0, "a miss in a stale index scans");
     app.index_cards();
     assert_eq!(CARD_INDEXES.get(), 1);
 
@@ -702,7 +711,9 @@ fn closed_terminal_lookup_reflects_card_and_session_changes_before_rebuild() {
         );
     };
     assert!(!app.card_indices.is_current(&app.durable.cards));
+    reset();
     found(&app);
+    assert!(CARD_LOOKUP_SCANS.get() > 0, "a stale closed lookup scans");
     app.index_cards();
     assert!(app.card_indices.is_current(&app.durable.cards));
     found(&app);
