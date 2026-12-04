@@ -13,7 +13,7 @@
 mod x11;
 
 use std::sync::Mutex;
-use std::{any::Any, borrow::Cow};
+use std::{any::Any, borrow::Cow, cell::Cell};
 
 use crate::Control;
 
@@ -29,6 +29,24 @@ use window_clipboard::{
     dnd::DndProvider,
     mime::{self, ClipboardData, ClipboardStoreData},
 };
+
+thread_local! {
+    static WIDGET_WRITE_OBSERVER: Cell<Option<fn()>> = const { Cell::new(None) };
+}
+
+/// Observes writes to the standard clipboard made directly by widgets on
+/// this UI thread. Clipboard tasks and primary selection writes are separate.
+pub fn set_widget_clipboard_write_observer(observer: Option<fn()>) {
+    WIDGET_WRITE_OBSERVER.set(observer);
+}
+
+fn notify_widget_write(kind: Kind) {
+    if kind == Kind::Standard
+        && let Some(observer) = WIDGET_WRITE_OBSERVER.get()
+    {
+        observer();
+    }
+}
 
 /// A buffer for short-term storage and transfer within and between
 /// applications.
@@ -429,6 +447,7 @@ impl crate::core::Clipboard for Clipboard {
     }
 
     fn write(&mut self, kind: Kind, contents: String) {
+        notify_widget_write(kind);
         match (&mut self.state, kind) {
             (State::Connected { clipboard, .. }, Kind::Standard) => {
                 _ = clipboard.write(contents)
@@ -455,6 +474,7 @@ impl crate::core::Clipboard for Clipboard {
             Box<dyn Send + Sync + 'static + mime::AsMimeTypes>,
         >,
     ) {
+        notify_widget_write(kind);
         match (&mut self.state, kind) {
             (State::Connected { clipboard, .. }, Kind::Standard) => {
                 _ = clipboard.write_data(contents)

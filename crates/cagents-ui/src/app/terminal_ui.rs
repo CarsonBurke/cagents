@@ -1,4 +1,5 @@
 use super::*;
+use cagents_ui_transcript::chat_ui::text_copy::Intent;
 
 /// The multiline paste question's answers.
 const PASTE_CANCEL: &str = "terminal-paste-cancel";
@@ -23,13 +24,27 @@ pub enum Action {
     /// Escape closed the menu: the keyboard goes back to `opener`.
     DismissContext(CardId, widget::Id),
     Copy(CardId, String),
-    CopySelection(CardId, crate::terminal::SearchMatch),
+    CopySelection {
+        card: CardId,
+        selection: crate::terminal::SearchMatch,
+        intent: Intent,
+    },
     PasteClipboard(CardId),
     Paste(CardId, String),
     ConfirmPaste(CardId, bool),
     SelectAll(CardId),
     Clear(CardId),
     Refresh(CardId, u64),
+}
+
+pub(super) fn copy_selection(card: CardId, selection: crate::terminal::SearchMatch) -> Message {
+    // Order the copy at the gesture. A native field can write its contents
+    // within the same event batch, while app messages are still queued.
+    Message::TerminalFind(Action::CopySelection {
+        card,
+        selection,
+        intent: Intent::begin(),
+    })
 }
 
 #[cfg(test)]
@@ -718,11 +733,16 @@ pub(super) struct Find {
     pub focused: bool,
     pub select_all_request: u64,
     pub selection_reset: u64,
-    pub pending_copy: Option<uuid::Uuid>,
+    pub pending_copy: Option<PendingCopy>,
     searched_content: Option<SearchContent>,
     refresh_generation: u64,
     refresh_pending: Option<u64>,
     background_results: bool,
+}
+
+pub(super) struct PendingCopy {
+    pub request: uuid::Uuid,
+    pub intent: Intent,
 }
 
 /// Content changes independently of viewport movement and published frame
@@ -850,7 +870,7 @@ impl Cagents {
             | Action::Focus(card, _)
             | Action::Context(card, ..)
             | Action::Copy(card, _)
-            | Action::CopySelection(card, _)
+            | Action::CopySelection { card, .. }
             | Action::PasteClipboard(card)
             | Action::Paste(card, _)
             | Action::ConfirmPaste(card, _)
@@ -902,16 +922,19 @@ impl Cagents {
                 chat_ui::invalidate_copy_intent();
                 return iced::clipboard::write(text).map(cosmic::Action::App);
             }
-            Action::CopySelection(_, selection) => {
+            Action::CopySelection {
+                selection, intent, ..
+            } => {
                 self.terminal_context = None;
                 let request = uuid::Uuid::new_v4();
-                find.pending_copy = Some(request);
                 if let Err(error) = handle.copy_selection(request, selection) {
+                    find.pending_copy = None;
                     return cosmic::task::message(Message::TerminalError {
                         card,
                         message: error.to_string(),
                     });
                 }
+                find.pending_copy = Some(PendingCopy { request, intent });
                 return Task::none();
             }
             Action::PasteClipboard(_) => {
@@ -1193,13 +1216,8 @@ impl Cagents {
             .filter(|context| context.card == card)?;
         let command = |label, action| menu_item(label, None, Some(Message::TerminalFind(action)));
         let mut items = vec![
-            menu_item(
-                "Copy",
-                None,
-                context
-                    .selection
-                    .map(|selection| Message::TerminalFind(Action::CopySelection(card, selection))),
-            ),
+            menu_item("Copy", None, context.selection)
+                .map(move |selection| copy_selection(card, selection)),
             command("Paste", Action::PasteClipboard(card)),
             command("Select all", Action::SelectAll(card)),
             command("Clear scrollback", Action::Clear(card)),

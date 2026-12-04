@@ -10100,23 +10100,6 @@ impl Cagents {
         if let Some(task) = self.window_overlay_type_ahead(&event) {
             return (task, Projection::Full);
         }
-        // A held chord copies once, so its repeats must not cancel the
-        // copy its first press started.
-        if let keyboard::Event::KeyPressed {
-            key,
-            physical_key,
-            modifiers,
-            repeat: false,
-            ..
-        } = &event
-            && modifiers.command()
-            && matches!(
-                crate::interaction::latin_key(key, *physical_key),
-                Some('c' | 'x')
-            )
-        {
-            chat_ui::invalidate_copy_intent();
-        }
         if let Some(task) = self.automation_approval_key(&event, captured) {
             return (task, Projection::Full);
         }
@@ -11383,14 +11366,11 @@ impl Cagents {
                     }
                 }
                 TerminalEvent::ClipboardText { request, text } => {
-                    if let Some(find) = self.terminal_find.get_mut(&card)
-                        && find.pending_copy == Some(request)
+                    if let Some(pending) = self.terminal_find.get_mut(&card).and_then(|find| {
+                        find.pending_copy.take_if(|pending| pending.request == request)
+                    }) && !text.trim().is_empty()
                     {
-                        find.pending_copy = None;
-                        if !text.trim().is_empty() {
-                            chat_ui::invalidate_copy_intent();
-                            clipboard_task = iced::clipboard::write(text).map(cosmic::Action::App);
-                        }
+                        clipboard_task = pending.intent.write_literal(text);
                     }
                 }
                 TerminalEvent::SearchResults {
@@ -11485,9 +11465,8 @@ impl Cagents {
                             | "copy terminal selection"
                             | "search terminal"
                     ) {
-                        if let Some(find) = self.terminal_find.get_mut(&card) {
-                            find.pending_copy = None;
-                        }
+                        // Control errors carry no clipboard request ID. Even a
+                        // copy error may belong to an earlier selection.
                         self.status = Some(TransientNotice::error(message));
                         continue;
                     }
@@ -12176,9 +12155,7 @@ impl Cagents {
                         .on_paste(move |text| {
                             Message::TerminalFind(terminal_ui::Action::Paste(id, text))
                         })
-                        .on_copy(move |range| {
-                            Message::TerminalFind(terminal_ui::Action::CopySelection(id, range))
-                        })
+                        .on_copy(move |range| terminal_ui::copy_selection(id, range))
                         .find_matches(find.map(|find| (find.matches.clone(), find.selected)))
                         .working_directory(
                             self.terminal_working_directories
@@ -16647,6 +16624,9 @@ impl Application for Cagents {
     }
 
     fn init(mut core: Core, (activation_rx, startup): Self::Flags) -> (Self, Task<Message>) {
+        cosmic::app::native_clipboard::set_widget_clipboard_write_observer(Some(
+            chat_ui::invalidate_copy_intent,
+        ));
         if let Err(error) = crate::performance::chat_stage::initialize_from_environment() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
                 "Could not enable opt-in chat stage measurements");

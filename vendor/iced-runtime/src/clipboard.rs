@@ -25,6 +25,14 @@ pub enum Action {
         contents: String,
     },
 
+    /// Write to the standard clipboard if the guard permits it at delivery.
+    WriteIf {
+        /// The contents to be written.
+        contents: String,
+        /// The guard evaluated by the windowing shell before writing.
+        is_current: Box<dyn FnOnce() -> bool + Send>,
+    },
+
     /// Write the given contents to the clipboard.
     WriteData(Box<dyn AsMimeTypes + Send + Sync + 'static>, Kind),
 
@@ -50,6 +58,7 @@ impl std::fmt::Debug for Action {
             } => {
                 write!(f, "Action::Write({target:?})")
             }
+            Self::WriteIf { .. } => write!(f, "Action::WriteIf"),
             Self::WriteData(_, target) => {
                 write!(f, "Action::WriteData({target:?})")
             }
@@ -85,6 +94,17 @@ pub fn write<T>(contents: String) -> Task<T> {
     task::effect(crate::Action::Clipboard(Action::Write {
         target: Kind::Standard,
         contents,
+    }))
+}
+
+/// Write the contents if the guard still permits it when the shell writes.
+pub fn write_if<T>(
+    contents: String,
+    is_current: impl FnOnce() -> bool + Send + 'static,
+) -> Task<T> {
+    task::effect(crate::Action::Clipboard(Action::WriteIf {
+        contents,
+        is_current: Box::new(is_current),
     }))
 }
 
