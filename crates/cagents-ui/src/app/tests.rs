@@ -12118,7 +12118,9 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
             agents.known_through(0);
             agents
         },
-        workspace_model_opens: HashSet::new(),
+        shared_repositories_in_flight: HashSet::new(),
+        shared_repository_loads: HashMap::new(),
+        shared_repository_retries: HashSet::new(),
         workspace_model_rx: async_channel::unbounded().1,
         // Unbounded and unread: a fixture publishes into a queue nobody
         // drains, which is what keeps a test off the daemon entirely.

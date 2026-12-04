@@ -6211,6 +6211,131 @@ fn a_fresh_window_adopts_the_shared_folder_kind_without_git_rediscovery() {
 }
 
 #[test]
+fn a_shared_folder_is_adopted_on_refresh_after_its_path_appears() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().canonicalize().unwrap().join("later");
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let mut model = registry(Vec::new());
+    model.projects.push(ModelProject {
+        repository: repository.clone(),
+        name: "later".into(),
+        kind: ProjectKind::Folder,
+        ordinal: 1,
+    });
+    let channel = ChannelId::new();
+    model
+        .channels
+        .push(shared(channel, &repository, "Shared", 1));
+
+    let attempt = app.update(Message::WorkspaceModelObserved(connected(model.clone())));
+    let sequence = app.repository_load_sequence;
+    drop(
+        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
+            model.clone(),
+        ))),
+    );
+    assert_eq!(
+        app.repository_load_sequence, sequence,
+        "only one read owns the path"
+    );
+    let failed = first_message(attempt).expect("the worker checks the missing path");
+    assert!(matches!(
+        &failed,
+        Message::RepositoryLoaded { result: Err(_), .. }
+    ));
+    let notices = app.notices.entries.len();
+    drop(app.update(failed));
+    assert_eq!(
+        app.repository_load_sequence, sequence,
+        "completion waits for refresh"
+    );
+    assert!(app.sidebar_model.projects.is_empty());
+    assert_eq!(
+        app.notices.entries.len(),
+        notices,
+        "passive adoption stays quiet"
+    );
+
+    std::fs::create_dir(&repository).unwrap();
+    let loaded = first_message(
+        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
+            model.clone(),
+        ))),
+    )
+    .expect("refresh retries the same project");
+    assert!(matches!(
+        &loaded,
+        Message::RepositoryLoaded { result: Ok(_), .. }
+    ));
+    drop(app.update(loaded));
+    drop(app.update(Message::RepositoryReconciliationDue));
+    let project = app.sidebar_model.projects.first().unwrap();
+    assert_eq!(project.repository, repository);
+    assert_eq!(project.kind, ProjectKind::Folder);
+    assert_eq!(app.durable.channels[0].id, channel);
+    assert_eq!(app.durable.channels[0].project_id, project.id);
+    assert!(app.durable.cards.is_empty());
+    let sequence = app.repository_load_sequence;
+    drop(app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(model))));
+    assert_eq!(
+        app.repository_load_sequence, sequence,
+        "an installed project needs no second read"
+    );
+    assert_eq!(app.sidebar_model.projects.len(), 1);
+}
+
+#[test]
+fn a_shared_git_project_retries_a_failed_load_on_a_later_refresh() {
+    let Some(checkout) = git_checkout() else {
+        eprintln!("skipping: `git` is not available on PATH");
+        return;
+    };
+    let repository = checkout.path().join(".git").canonicalize().unwrap();
+    let head = repository.join("HEAD");
+    let saved_head = repository.join("HEAD.saved");
+    std::fs::rename(&head, &saved_head).unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let mut model = registry(Vec::new());
+    model.projects.push(ModelProject {
+        repository: repository.clone(),
+        name: "Git project".into(),
+        kind: ProjectKind::Git,
+        ordinal: 1,
+    });
+
+    let failed =
+        first_message(app.update(Message::WorkspaceModelObserved(connected(model.clone()))))
+            .expect("the worker tries the existing directory");
+    let Message::RepositoryLoaded {
+        project_id: failed_id,
+        result: Err(_),
+        ..
+    } = &failed
+    else {
+        panic!("Git discovery must fail while HEAD is missing");
+    };
+    let failed_id = *failed_id;
+    drop(app.update(failed));
+    assert!(app.sidebar_model.projects.is_empty());
+    assert!(!app.repository_generations.contains_key(&failed_id));
+    assert!(!app.github_availability.contains_key(&failed_id));
+    assert!(!app.shared_repositories_in_flight.contains(&repository));
+
+    std::fs::rename(&saved_head, &head).unwrap();
+    let loaded =
+        first_message(app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(model))))
+            .expect("refresh retries after Git discovery failed");
+    assert!(matches!(
+        &loaded,
+        Message::RepositoryLoaded { result: Ok(_), .. }
+    ));
+    drop(app.update(loaded));
+    assert_eq!(app.sidebar_model.projects.len(), 1);
+    assert_eq!(app.sidebar_model.projects[0].repository, repository);
+    assert_eq!(app.sidebar_model.projects[0].kind, ProjectKind::Git);
+}
+
+#[test]
 fn an_adopted_project_is_a_sidebar_row_and_takes_neither_a_card_nor_the_place() {
     let Some(checkout) = git_checkout() else {
         eprintln!("skipping: `git` is not available on PATH");

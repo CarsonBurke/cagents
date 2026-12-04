@@ -361,6 +361,8 @@ pub(super) struct State {
     /// A chosen project's key and folder, entered once its checkouts load.
     entering: Option<ProjectEntry>,
     held_project_discovery: Option<HeldProjectDiscovery>,
+    /// Repositories whose initial device read has been scheduled.
+    pub(super) repositories_read: HashSet<PathBuf>,
     /// Projects whose last read lost the connection to the device. Unlike a
     /// checkout that cannot be read, these are read again by `probe`, so
     /// they come back by themselves within seconds of the connection.
@@ -595,6 +597,7 @@ impl Default for State {
             choosing: false,
             entering: None,
             held_project_discovery: None,
+            repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
         }
@@ -812,7 +815,7 @@ impl Cagents {
         kind: Option<ProjectKind>,
         retry_budget: Duration,
     ) -> Task<Message> {
-        self.workspace_model_opens.insert(repository.clone());
+        self.device_ui.repositories_read.insert(repository.clone());
         self.refresh_ui.schedule_remote_started(project_id);
         self.device_ui.probe.reading(project_id, Instant::now());
         let cancellation = CancellationToken::new();
