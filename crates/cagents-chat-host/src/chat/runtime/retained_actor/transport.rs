@@ -5,6 +5,7 @@ use super::journal::Journal;
 use super::journal::{ContinuityLoss, InputIdentity, InputReceipt, InputState, OutboxEntry};
 use super::{MAX_FRAME, deadline_io, final_snapshot, journal};
 use crate::{
+    agent_execution::mailbox::{Recognizer, RetainedRecognition, Seal},
     chat::{
         self, Command, Snapshot,
         protocol::{ExecutionContext, ProcessSpec, TransportSpec},
@@ -367,9 +368,44 @@ struct Startup {
     working_directory: PathBuf,
     directory_fd: Option<RawFd>,
     directory_identity: Option<crate::agent_execution::DirectoryIdentity>,
-    mailbox_recognition: Option<crate::agent_execution::mailbox::RetainedRecognition>,
+    mailbox_recognition: Option<StartupRecognition>,
+    #[serde(default)]
+    mailbox_batches: usize,
     provider_directory_observed: bool,
     recovery_environment: BTreeMap<String, String>,
+}
+
+/// The startup payload can change independently of the resident protocol.
+/// Before executable pinning, a running daemon could launch the newly
+/// installed helper and send just the key, followed by its receipt batches.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StartupRecognition {
+    Scoped {
+        receipt_lookup_v2: RetainedRecognition,
+    },
+    Legacy([u8; 32]),
+}
+
+impl StartupRecognition {
+    fn into_recognizer(
+        self,
+        control: &UnixStream,
+        legacy_batches: usize,
+    ) -> Result<Recognizer, String> {
+        match self {
+            Self::Scoped { receipt_lookup_v2 } => Ok(receipt_lookup_v2.into_recognizer()),
+            Self::Legacy(key) => {
+                // The old daemon finishes writing these before reading our
+                // reply. Drain them without building an in-memory receipt map.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                for _ in 0..legacy_batches {
+                    deadline_io::receive_bytes_until(control, deadline)?;
+                }
+                Ok(Seal::new(key).recognizer())
+            }
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct Invocation {
@@ -1345,10 +1381,12 @@ impl RemoteActor {
                 .map(|context| context.directory_identity())
                 .transpose()?
                 .flatten(),
-            mailbox_recognition: spec
-                .messages
-                .as_ref()
-                .map(|recognizer| recognizer.delegate_to_retained_owner()),
+            mailbox_recognition: spec.messages.as_ref().map(|recognizer| {
+                StartupRecognition::Scoped {
+                    receipt_lookup_v2: recognizer.delegate_to_retained_owner(),
+                }
+            }),
+            mailbox_batches: 0,
             provider_directory_observed: observed,
             recovery_environment,
         };
@@ -3655,7 +3693,9 @@ impl Server {
         spec.execution = Some(Arc::new(execution));
         spec.messages = startup
             .mailbox_recognition
-            .map(|recognition| Arc::new(recognition.into_recognizer()));
+            .map(|recognition| recognition.into_recognizer(control, startup.mailbox_batches))
+            .transpose()?
+            .map(Arc::new);
         let recognizes_legacy_mail = spec.messages.is_some();
         let recognizes_recorded_mail = spec
             .messages

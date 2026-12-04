@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn pre_pinning_startup_drains_old_receipts_and_keeps_legacy_seals() {
+    use crate::agent_execution::mailbox::{FrameEvidence, FramedPrompt, Message, Party, State};
+
+    let source = fixture_source();
+    let (_, adapter) = chat::protocol::create(&source.launch).unwrap();
+    let key = [17u8; 32];
+    let startup = json!({
+        "protocol": 2,
+        "source": source,
+        "program": "claude",
+        "arguments": [],
+        "prepared_identity": adapter.prepared_launch_identity().unwrap(),
+        "environment": {},
+        "working_directory": "/",
+        "directory_fd": null,
+        "directory_identity": null,
+        "mailbox_recognition": key,
+        "mailbox_recipients": [crate::model::TerminalId::new()],
+        "mailbox_batches": 2,
+        "provider_directory_observed": false,
+        "recovery_environment": {},
+    });
+    let (helper, daemon) = UnixStream::pair().unwrap();
+    let batch = [FrameEvidence {
+        digest: [23; 32],
+        lengths: vec![16],
+    }];
+    send(&daemon, &startup, TIMEOUT).unwrap();
+    send(&daemon, &batch, TIMEOUT).unwrap();
+    send(&daemon, &batch, TIMEOUT).unwrap();
+    send(&daemon, &"next request", TIMEOUT).unwrap();
+
+    let startup: Startup = receive(&helper, TIMEOUT).unwrap();
+    assert_eq!(startup.protocol, PROTOCOL);
+    let recognition = startup
+        .mailbox_recognition
+        .unwrap()
+        .into_recognizer(&helper, startup.mailbox_batches)
+        .unwrap();
+    assert!(!recognition.has_delivery_lookup());
+    let message = Message {
+        id: crate::model::MessageId::new(),
+        from: Party::user(),
+        to: Party::user(),
+        reply_to: None,
+        body: "legacy delivery".into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: 0,
+    };
+    let prompt = |text| chat::Item {
+        id: "courier".into(),
+        role: chat::Role::User,
+        content: chat::ItemContent::Text {
+            text,
+            thinking: false,
+            phase: Default::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let sealed = Seal::new(key).seal(&message, 0);
+    assert!(recognition.recognized(&prompt(sealed)).is_some());
+    let recorded = FramedPrompt::batch([&message], 0);
+    assert!(recognition.recognized(&prompt(recorded.text)).is_none());
+    assert_eq!(receive::<String>(&helper, TIMEOUT).unwrap(), "next request");
+}
+
+#[test]
 fn an_outcome_cannot_use_a_resident_marker_from_before_its_publication() {
     let actor = RemoteActor::fixture();
     {
@@ -120,6 +189,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
             directory_fd: None,
             directory_identity: None,
             mailbox_recognition: None,
+            mailbox_batches: 0,
             provider_directory_observed: false,
             recovery_environment: BTreeMap::new(),
         }
@@ -333,6 +403,7 @@ while IFS= read -r frame; do :; done
         directory_fd: None,
         directory_identity: None,
         mailbox_recognition: None,
+        mailbox_batches: 0,
         provider_directory_observed: false,
         recovery_environment: BTreeMap::new(),
     };
