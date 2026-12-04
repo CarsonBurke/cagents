@@ -343,7 +343,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 Call::RunCommand {
                     command_id: command(),
                     revision: 2,
-                    subject: subject(),
+                    subject: Some(subject()),
                     input: Some("Check the migration".into()),
                     idempotency_key: "1f649977-05c0-4dc7-95be-e20a21620dcb".into(),
                 },
