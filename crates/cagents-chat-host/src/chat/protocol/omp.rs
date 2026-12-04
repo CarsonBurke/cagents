@@ -215,7 +215,6 @@ struct DirectPrompt {
     id: String,
     session: Option<String>,
     start: DirectStart,
-    slash_command: bool,
     abort_request: Option<String>,
 }
 
@@ -635,18 +634,13 @@ impl Call {
     }
 }
 impl Omp {
-    fn accept_direct_prompt(&mut self, id: &str, invoked: Option<bool>, step: &mut Step) {
+    fn accept_direct_prompt(&mut self, id: &str, step: &mut Step) {
         let Some(prompt) = self.direct_prompt.as_mut().filter(|prompt| prompt.id == id) else {
             return;
         };
         match prompt.start {
             DirectStart::Submitted => prompt.start = DirectStart::Accepted,
             DirectStart::Observed => self.release_direct_prompt(),
-            DirectStart::EndedBeforeAcceptance if prompt.slash_command && invoked != Some(true) => {
-                // A local extension can acknowledge before its handler finishes.
-                // Idle says nothing about its still-pending receipt.
-                prompt.start = DirectStart::Accepted;
-            }
             DirectStart::EndedBeforeAcceptance => {
                 // The ended turn itself lacks request identity. The exact ACK
                 // can now ask whether this legacy conversation is idle.
@@ -1904,7 +1898,6 @@ impl Adapter for Omp {
                         id: text(&request, "id").into(),
                         session: self.session_id.clone(),
                         start: DirectStart::Submitted,
-                        slash_command: text(&request, "message").trim_start().starts_with('/'),
                         abort_request: None,
                     });
                     self.activity.set_reserved(true);
@@ -2162,9 +2155,8 @@ impl Adapter for Omp {
                     return Ok(step);
                 }
                 let data = &frame["data"];
-                let invoked = data["agentInvoked"].as_bool();
-                if command == "prompt" && invoked != Some(false) {
-                    self.accept_direct_prompt(text(&frame, "id"), invoked, &mut step);
+                if command == "prompt" && data["agentInvoked"].as_bool() != Some(false) {
+                    self.accept_direct_prompt(text(&frame, "id"), &mut step);
                 }
                 if command == "prompt"
                     && let Some(execution) = self.execution.as_mut().filter(|execution| {
@@ -2198,6 +2190,13 @@ impl Adapter for Omp {
                             .take_if(|execution| execution.request == request)
                         {
                             step.execution_without_usage = Some(execution.run);
+                            if execution.slash_receipt_pending {
+                                // Stop doesn't prove the slash command's handler
+                                // ended. Keep an unrelated loop's reply out of
+                                // this run and hold managed sends for its receipt.
+                                execution.discard_capture(None, &mut step);
+                                self.unresolved_legacy_slash = Some(execution.request.clone());
+                            }
                             execution.finish(
                                 crate::notifications::Kind::Cancelled,
                                 false,
@@ -6294,50 +6293,59 @@ mod tests {
     }
 
     #[test]
-    fn an_earlier_loop_does_not_release_a_local_commands_pending_receipt() {
+    fn stopping_a_pending_slash_command_holds_managed_sends_for_its_receipt() {
         use crate::{agent_execution::ProviderEvent, notifications::Kind};
         let mut adapter = Omp {
             ready: true,
             started: true,
             session_id: Some("session".into()),
+            async_slash_commands: Some(HashMap::from([(
+                "slow-extension".to_owned(),
+                AsyncSlashCommand::Extension,
+            )])),
             ..Omp::default()
+        };
+        let prompt = |text: &str| Command::Prompt {
+            text: text.into(),
+            attachments: vec![],
+            mode: PromptMode::Send,
         };
         let run = RunId::new();
         let send = adapter
-            .command_for_run(
-                run,
-                Command::Prompt {
-                    text: "/slow-extension".into(),
-                    attachments: vec![],
-                    mode: PromptMode::Send,
-                },
-            )
+            .command_for_run(run, prompt("/slow-extension"))
             .unwrap();
         let id = &send.writes[0]["id"];
-        adapter.receive(json!({"type":"agent_start"})).unwrap();
-        adapter.receive(json!({"type":"agent_end"})).unwrap();
         adapter
             .receive(json!({"type":"response","command":"prompt","id":id,"success":true}))
             .unwrap();
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        let stopped = adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
 
-        let probe = adapter.request("get_state");
-        let idle = adapter.receive(state_reply(&probe, "session")).unwrap();
-        assert!(adapter.activity.is_busy());
-        assert!(!idle.events.iter().any(|event| matches!(
-            event,
-            Event::Execution { .. } | Event::Status { busy: false, .. }
-        )));
-
-        let receipt = adapter
-            .receive(json!({"type":"prompt_result","id":id,"agentInvoked":false}))
-            .unwrap();
-        assert!(receipt.events.contains(&Event::Execution {
+        assert!(stopped.events.contains(&Event::Execution {
             run,
             event: ProviderEvent::Finished {
-                outcome: Kind::Succeeded
+                outcome: Kind::Cancelled
             },
         }));
+        assert!(matches!(
+            &stopped.execution_capture,
+            Some(ExecutionCapture::Discard { run: actual, .. }) if *actual == run
+        ));
         assert!(!adapter.activity.is_busy());
+        assert!(
+            adapter
+                .command_for_run(RunId::new(), prompt("Next"))
+                .is_err()
+        );
+
+        adapter
+            .receive(json!({"type":"prompt_result","id":id,"agentInvoked":false}))
+            .unwrap();
+        assert!(
+            adapter
+                .command_for_run(RunId::new(), prompt("Next"))
+                .is_ok()
+        );
     }
 
     #[test]
