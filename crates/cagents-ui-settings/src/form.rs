@@ -160,11 +160,12 @@ pub enum SettingsField {
     ShortcutFilterAttention,
     ShortcutOpenProject,
     ShortcutToggleCheckouts,
+    ShortcutRunCommand,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 43] = [
+    pub const SHORTCUTS: [Self; 44] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -208,6 +209,7 @@ impl SettingsField {
         Self::ShortcutFilterAttention,
         Self::ShortcutOpenProject,
         Self::ShortcutToggleCheckouts,
+        Self::ShortcutRunCommand,
     ];
 
     /// The label the settings pane shows for this setting, which is also
@@ -262,6 +264,7 @@ impl SettingsField {
             Self::ShortcutFilterAttention => "Show projects needing attention",
             Self::ShortcutOpenProject => "New project",
             Self::ShortcutToggleCheckouts => "Show or hide checkouts",
+            Self::ShortcutRunCommand => "Run a command",
             Self::ShortcutToggleInspector => "Toggle inspector",
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",
@@ -393,6 +396,7 @@ impl SettingsField {
             | Self::ShortcutFilterAttention
             | Self::ShortcutOpenProject
             | Self::ShortcutToggleCheckouts
+            | Self::ShortcutRunCommand
             | Self::ShortcutToggleInspector
             | Self::ShortcutOpenSettings
             | Self::ShortcutOpenWorktrees
@@ -456,6 +460,7 @@ pub(crate) struct ShortcutDraft {
     filter_attention: String,
     open_project: String,
     toggle_checkouts: String,
+    run_command: String,
     toggle_inspector: String,
     open_settings: String,
     open_worktrees: String,
@@ -504,6 +509,7 @@ impl ShortcutDraft {
             filter_attention: settings::format_chords(&shortcuts.filter_attention),
             open_project: settings::format_chords(&shortcuts.open_project),
             toggle_checkouts: settings::format_chords(&shortcuts.toggle_checkouts),
+            run_command: settings::format_chords(&shortcuts.run_command),
             toggle_inspector: settings::format_chords(&shortcuts.toggle_inspector),
             open_settings: settings::format_chords(&shortcuts.open_settings),
             open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
@@ -857,6 +863,7 @@ impl SettingsDraft {
             SettingsField::ShortcutToggleCheckouts => {
                 self.keyboard_shortcuts.toggle_checkouts = value
             }
+            SettingsField::ShortcutRunCommand => self.keyboard_shortcuts.run_command = value,
             SettingsField::ShortcutToggleInspector => {
                 self.keyboard_shortcuts.toggle_inspector = value
             }
@@ -974,6 +981,10 @@ pub fn settings_update(
         }
         SettingsField::ShortcutToggleCheckouts => {
             next.keyboard_shortcuts.toggle_checkouts = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutRunCommand => {
+            next.keyboard_shortcuts.run_command = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutChatModel => {
@@ -1584,6 +1595,7 @@ impl SettingsField {
             Self::ShortcutFilterAttention => Some(Command::FilterAttention),
             Self::ShortcutOpenProject => Some(Command::OpenProject),
             Self::ShortcutToggleCheckouts => Some(Command::ToggleCheckouts),
+            Self::ShortcutRunCommand => Some(Command::RunSavedCommand),
             Self::ShortcutToggleInspector => Some(Command::ToggleInspector),
             Self::ShortcutOpenSettings => Some(Command::OpenSettings),
             Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
@@ -1661,6 +1673,7 @@ impl ShortcutDraft {
             (Command::FilterAttention, self.filter_attention.as_str()),
             (Command::OpenProject, self.open_project.as_str()),
             (Command::ToggleCheckouts, self.toggle_checkouts.as_str()),
+            (Command::RunSavedCommand, self.run_command.as_str()),
             (Command::ToggleInspector, self.toggle_inspector.as_str()),
             (Command::OpenSettings, self.open_settings.as_str()),
             (Command::OpenWorktrees, self.open_worktrees.as_str()),
