@@ -1518,6 +1518,7 @@ impl Cagents {
             Action::ChooseProject => {
                 self.device_ui.panel = Panel::Files;
                 self.device_ui.file = None;
+                self.device_ui.entries.clear();
                 // Start at home, not inside whatever was browsed or opened last.
                 self.device_ui.path.clear();
                 self.device_ui.entering = None;
@@ -1764,9 +1765,18 @@ impl Cagents {
                 self.device_ui.busy = false;
                 let pending = self.device_ui.pending.take();
                 let mut read = self.device_ui.directory_read.take().unwrap_or_default();
-                if let Some(path) = read.queued_browse.take() {
-                    // The queued folder replaces this result, including any error.
-                    return self.start_device_list(path.into(), read);
+                let queued_browse = read.queued_browse.take();
+                if !matches!(result, Ok(Reply::Project { .. }))
+                    && let Some(path) = queued_browse
+                {
+                    // A file link belongs to the directory read this browse supersedes.
+                    self.device_ui.linked_file = None;
+                    self.device_ui.linked_fragment = None;
+                    let task = self.start_device_list(path.into(), read);
+                    if let (Some(Operation::Discover { .. }), Err(error)) = (pending, result) {
+                        self.device_ui.notice = Some(error);
+                    }
+                    return task;
                 }
                 match result {
                     Err(error) => {
@@ -1905,12 +1915,14 @@ impl Cagents {
                     Ok(Reply::Project { path, key, kind }) => {
                         let chose = std::mem::take(&mut self.device_ui.choosing);
                         let name = project_name(&key, &path, kind);
-                        self.device_ui.path = path.display().to_string();
-                        self.device_ui.notice =
-                            Some(format!("Project opened on device: {}", path.display()));
+                        if !read.path_edited && queued_browse.is_none() {
+                            self.device_ui.path = path.display().to_string();
+                        }
                         self.device_ui.directory = path.clone();
-                        self.device_ui.pathspec.clear();
-                        self.device_ui.pathspec_auto = true;
+                        if !read.pathspec_edited {
+                            self.device_ui.pathspec.clear();
+                            self.device_ui.pathspec_auto = true;
+                        }
                         if !chose {
                             // A chosen project's checkout becomes active as it is entered.
                             self.active_workspace = Some(path.clone());
@@ -1960,7 +1972,9 @@ impl Cagents {
                             self.device_ui.notice = None;
                             return loaded;
                         }
-                        return Task::batch([loaded, self.update_device(Action::Browse)]);
+                        let browse_path = queued_browse
+                            .map_or_else(|| self.device_ui.directory.clone(), PathBuf::from);
+                        return Task::batch([loaded, self.start_device_list(browse_path, read)]);
                     }
                     Ok(_) => self.device_ui.notice = Some("Unexpected device response".into()),
                 }
@@ -1997,6 +2011,10 @@ impl Cagents {
         }
         match operation {
             Operation::List { path } => self.start_device_list(path, DirectoryRead::default()),
+            Operation::Discover { .. } if !self.device_ui.choosing => {
+                self.device_ui.directory_read = Some(DirectoryRead::default());
+                self.start_device_operation(operation)
+            }
             operation => self.start_device_operation(operation),
         }
     }
@@ -2370,10 +2388,16 @@ impl Cagents {
                 ),
                 crate::ui_controls::field::text("Directory", &state.path)
                     .on_input(|value| Message::Device(Action::Path(value)))
-                    .on_submit_maybe((!state.busy).then_some(|_| Message::Device(Action::Browse)))
+                    .on_submit_maybe(
+                        state
+                            .can_browse()
+                            .then_some(|_| Message::Device(Action::Browse)),
+                    )
                     .width(Length::Fill)
                     .into(),
-                icon(Icon::Refresh, "Browse directory", Action::Browse, true),
+                crate::ui_controls::icon_button(Icon::Refresh, "Browse directory")
+                    .on_press_maybe(state.can_browse().then_some(action(Action::Browse)))
+                    .into(),
                 icon(
                     Icon::OpenFolder,
                     self.workspace_write_hold_reason()
@@ -2408,7 +2432,9 @@ impl Cagents {
         if let Some(notice) = &state.notice {
             rows.push(design::caption(notice).into());
         }
-        if state.busy {
+        if let Some(path) = state.queued_browse() {
+            rows.push(design::caption(format!("Waiting to go to {path}…")).into());
+        } else if state.busy {
             rows.push(design::caption("Connecting…").into());
         }
         rows.push(design::horizontal_rule());
@@ -2834,11 +2860,7 @@ impl Cagents {
         if let Some(notice) = &state.notice {
             rows.push(design::caption(notice).into());
         }
-        if let Some(path) = state
-            .directory_read
-            .as_ref()
-            .and_then(|read| read.queued_browse.as_deref())
-        {
+        if let Some(path) = state.queued_browse() {
             rows.push(design::caption(format!("Waiting to go to {path}…")).into());
         } else if state.busy {
             rows.push(design::caption("Loading…").into());
@@ -2969,7 +2991,11 @@ impl State {
     }
 
     fn can_browse(&self) -> bool {
-        !self.busy || (self.choosing && self.directory_read.is_some())
+        !self.busy || self.directory_read.is_some()
+    }
+
+    fn queued_browse(&self) -> Option<&str> {
+        self.directory_read.as_ref()?.queued_browse.as_deref()
     }
     /// A read can be abandoned; a write or Git change must be seen through.
     pub(super) fn can_close(&self) -> bool {
@@ -3661,6 +3687,7 @@ mod tests {
             app.device_ui.output = "old Git output".into();
             drop(app.update_device(Action::Path("/remote/other".into())));
             drop(app.update_device(Action::OpenProject));
+            drop(app.update_device(Action::Path("/remote/draft".into())));
             drop(app.update_device(Action::Loaded {
                 generation: app.device_ui.generation,
                 result: Ok(Reply::Project {
@@ -3670,6 +3697,7 @@ mod tests {
                 }),
             }));
             assert_eq!(app.device_ui.directory, Path::new("/remote/other"));
+            assert_eq!(app.device_ui.path, "/remote/draft");
             assert!(app.device_ui.file.is_none());
             assert!(app.device_ui.entries.is_empty());
             assert!(app.device_ui.output.is_empty());
@@ -3693,6 +3721,7 @@ mod tests {
                 generation: app.device_ui.generation,
                 result,
             }));
+            assert_eq!(app.device_ui.path, "/remote/draft");
             if succeeds {
                 assert_eq!(app.device_ui.entries[0].name, "new-file");
             } else {
@@ -3705,6 +3734,57 @@ mod tests {
                         .contains("Cannot list")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn browsing_while_opening_a_project_runs_after_discovery() {
+        for succeeds in [true, false] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            app.device_ui.open = true;
+            drop(app.update_device(Action::Path("/remote/project".into())));
+            drop(app.update_device(Action::OpenProject));
+            let generation = app.device_ui.generation;
+            assert!(app.device_ui.can_browse());
+            drop(app.update_device(Action::Path("/remote/queued".into())));
+            drop(app.update_device(Action::Browse));
+            assert_eq!(app.device_ui.generation, generation);
+
+            let result = if succeeds {
+                Ok(Reply::Project {
+                    path: "/remote/project".into(),
+                    key: "/remote/project/.git".into(),
+                    kind: ProjectKind::Git,
+                })
+            } else {
+                Err("Not a project folder".into())
+            };
+            drop(app.update_device(Action::Loaded { generation, result }));
+            if succeeds {
+                assert_eq!(
+                    app.active_workspace.as_deref(),
+                    Some(Path::new("/remote/project"))
+                );
+            } else {
+                assert_eq!(
+                    app.device_ui.notice.as_deref(),
+                    Some("Not a project folder")
+                );
+            }
+            assert!(
+                matches!(&app.device_ui.pending, Some(Operation::List { path })
+                if path == Path::new("/remote/queued"))
+            );
+            assert_eq!(app.device_ui.path, "/remote/queued");
+            drop(app.update_device(Action::Loaded {
+                generation: app.device_ui.generation,
+                result: Ok(Reply::Directory {
+                    path: "/remote/queued".into(),
+                    entries: Vec::new(),
+                }),
+            }));
+            assert_eq!(app.device_ui.directory, Path::new("/remote/queued"));
+            assert!(!app.device_ui.busy);
         }
     }
 
@@ -3763,6 +3843,30 @@ mod tests {
         assert!(app.device_ui.linked_file.is_none());
         assert!(app.device_ui.linked_fragment.is_none());
         assert!(!app.device_ui.dirty());
+    }
+
+    #[test]
+    fn browsing_away_while_a_link_loads_drops_the_linked_file_read() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::OpenFile {
+            path: "/remote/project/src/main.rs".into(),
+            fragment: Some("L2:3".into()),
+        }));
+        drop(app.update_device(Action::Path("/remote/other".into())));
+        drop(app.update_device(Action::Browse));
+        for path in ["/remote/project/src", "/remote/other"] {
+            drop(app.update_device(Action::Loaded {
+                generation: app.device_ui.generation,
+                result: Ok(Reply::Directory {
+                    path: path.into(),
+                    entries: Vec::new(),
+                }),
+            }));
+        }
+        assert_eq!(app.device_ui.directory, Path::new("/remote/other"));
+        assert!(!app.device_ui.busy);
+        assert!(app.device_ui.linked_file.is_none());
+        assert!(app.device_ui.linked_fragment.is_none());
     }
 
     #[test]
@@ -4882,6 +4986,11 @@ mod tests {
         drop(app.update_device(Action::Read("first".into())));
         let generation = app.device_ui.generation;
         drop(app.update_device(Action::Read("second".into())));
+        drop(app.update_device(Action::Path("/remote/other".into())));
+        assert!(!app.device_ui.can_browse());
+        drop(app.update_device(Action::Browse));
+        assert_eq!(app.device_ui.generation, generation);
+        assert!(app.device_ui.queued_browse().is_none());
         assert!(app.device_ui.file.is_none());
         drop(app.update_device(Action::Loaded {
             generation: generation.wrapping_add(1),
@@ -4894,6 +5003,8 @@ mod tests {
         }));
         assert_eq!(app.device_ui.file, Some("first".into()));
         assert_eq!(app.device_ui.original, "first content");
+        assert!(!app.device_ui.busy);
+        assert_eq!(app.device_ui.path, "/remote/other");
         drop(app.update_device(Action::Read("second".into())));
         let generation = app.device_ui.generation;
         drop(app.update_device(Action::Loaded {
@@ -5044,16 +5155,20 @@ mod tests {
     }
 
     #[test]
-    fn chooser_browses_the_latest_submitted_folder_after_the_home_read_settles() {
-        for home_result in [
-            Ok(Reply::Directory {
-                path: "/remote/home".into(),
-                entries: Vec::new(),
-            }),
-            Err("Home unavailable".into()),
+    fn chooser_and_files_browse_the_latest_submitted_folder_after_a_directory_read() {
+        for (open, first_result) in [
+            (Action::ChooseProject, Err("Home unavailable".into())),
+            (
+                Action::Open,
+                Ok(Reply::Directory {
+                    path: "/remote/home".into(),
+                    entries: Vec::new(),
+                }),
+            ),
         ] {
             let mut app = super::super::tests::context_inspector_test_app(false);
-            drop(app.update_device(Action::ChooseProject));
+            drop(app.update_device(open));
+            assert!(app.device_ui.can_browse());
             let home_generation = app.device_ui.generation;
             for path in ["/remote/first", "/remote/second/"] {
                 drop(app.update_device(Action::Path(path.into())));
@@ -5063,7 +5178,7 @@ mod tests {
             drop(app.update_device(Action::Path("/remote/third".into())));
             drop(app.update_device(Action::Loaded {
                 generation: home_generation,
-                result: home_result,
+                result: first_result,
             }));
             let browse_generation = app.device_ui.generation;
             assert_ne!(browse_generation, home_generation);
@@ -5085,6 +5200,64 @@ mod tests {
             assert_eq!(app.device_ui.path, "/remote/third");
             assert!(!app.device_ui.busy);
         }
+    }
+
+    #[test]
+    fn reopening_the_chooser_clears_old_folders_during_home_and_queued_reads() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::ChooseProject));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/old".into(),
+                entries: vec![crate::device_service::Entry {
+                    name: "old-folder".into(),
+                    directory: true,
+                    symlink: false,
+                }],
+            }),
+        }));
+        drop(app.update_device(Action::Close));
+        drop(app.update_device(Action::ChooseProject));
+        assert!(app.device_ui.entries.is_empty());
+        drop(app.update_device(Action::Path("/remote/new".into())));
+        drop(app.update_device(Action::Browse));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/home".into(),
+                entries: vec![crate::device_service::Entry {
+                    name: "home-folder".into(),
+                    directory: true,
+                    symlink: false,
+                }],
+            }),
+        }));
+        assert!(app.device_ui.busy);
+        assert!(app.device_ui.entries.is_empty());
+    }
+
+    #[test]
+    fn submitting_the_folder_already_loading_drops_the_queued_browse() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_device(Action::ChooseProject));
+        let generation = app.device_ui.generation;
+        let loading = app.device_ui.path.clone();
+        drop(app.update_device(Action::Path("/remote/queued".into())));
+        drop(app.update_device(Action::Browse));
+        assert_eq!(app.device_ui.queued_browse(), Some("/remote/queued"));
+        drop(app.update_device(Action::Path(loading)));
+        drop(app.update_device(Action::Browse));
+        drop(app.update_device(Action::Loaded {
+            generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/loading".into(),
+                entries: Vec::new(),
+            }),
+        }));
+        assert_eq!(app.device_ui.generation, generation);
+        assert_eq!(app.device_ui.path, "/remote/loading");
+        assert!(!app.device_ui.busy);
     }
 
     #[test]
