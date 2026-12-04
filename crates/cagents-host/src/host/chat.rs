@@ -1,4 +1,7 @@
-use super::state::{ClientId, HostLock, HostState, SharedHost};
+use super::{
+    control_gate::Shared,
+    state::{ClientId, HostLock, HostState, SharedHost},
+};
 #[cfg(test)]
 mod account_isolation_tests;
 #[cfg(test)]
@@ -5645,6 +5648,7 @@ pub(super) fn read_presentation(
     client: ClientId,
     chat_id: crate::model::TerminalId,
     after_generation: Option<u64>,
+    shared: Option<Shared<'_>>,
 ) -> Result<crate::terminal_ipc::PreparedResponse, ProtocolError> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(receipt) = state.chat_handoffs.get(&chat_id) {
@@ -5670,6 +5674,9 @@ pub(super) fn read_presentation(
     }
     let handle = record.handle.clone();
     drop(state);
+    // Presentation reads leave daemon custody unchanged. A slow retained
+    // reply must let shutdown and upgrade take exclusive admission.
+    drop(shared);
     // The owner asks for another read after a failure it may recover from;
     // until then the reader shows the failure.
     let response = handle
@@ -6588,7 +6595,7 @@ fn process_inner(
         ClientRequest::ChatRead {
             chat_id,
             after_generation,
-        } => read_presentation(host, client, chat_id, after_generation)?
+        } => read_presentation(host, client, chat_id, after_generation, None)?
             .decode()
             .map_err(unavailable),
         ClientRequest::ChatReturnTerminal { chat_id } => {

@@ -80,10 +80,9 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(120);
 /// `TIMEOUT`, so a slow helper is not kept from serving state meanwhile.
 const OVERDUE_RETRY: Duration = Duration::from_secs(60);
 /// How long one read for a person looking at the chat may take, including
-/// any retries: the transcript, or the changed files panel. The daemon holds
-/// its control gate, and the chat's connection, while it waits, so a read
-/// takes no longer than any other request; a read that misses it is asked
-/// for again instead (see [`PRESENTATION_RETRY`]).
+/// any retries: the transcript, or the changed files panel. The chat's
+/// connection waits for the reply. A timed-out transcript read schedules
+/// another attempt (see [`PRESENTATION_RETRY`]).
 const READ_WAIT: Duration = TIMEOUT;
 /// How long the helper may go without answering for its state before the
 /// reader is asked to read, so a reader showing what the helper last
