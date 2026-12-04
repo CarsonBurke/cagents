@@ -102,6 +102,20 @@ conversation shows that answer's end; scroll up within it and back down to
 check that the end stays loaded and the conversation's newest lines are still
 there.
 
+To check bare fences and tables in the same long answer, seed a second chat
+in that project:
+
+```sh
+scripts/native-evidence env python3 "$PWD/tests/fixtures/claude-long-history.py" \
+    "$CAGENTS_EVIDENCE_TASK/fixture/project" --turns 129 --final-bytes 7900000 \
+    --bare-fences --tag bare --title "Bare fenced report"
+```
+
+The tag gives this chat its own saved session. Resume **Bare fenced report**
+at the end of the conversation, then page back through the answer. The code
+comments should stay inside code blocks, and the report tables should keep
+their column headings.
+
 Omit `--tool-bytes` for ordinary completed prose. `--scale 64` increases the
 paragraph count enough to exercise provider history paging with prose alone.
 `--untitled` leaves out the conversation's name and `--first-prompt TEXT`
