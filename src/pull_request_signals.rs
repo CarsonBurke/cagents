@@ -260,7 +260,9 @@ pub fn tool(name: &str, input: &str, output: &str) -> Vec<Signal> {
 
 /// Prose the user or an agent wrote, or a report delivered to the
 /// conversation. Fenced and inline code are skipped for `#N`, where a number
-/// is as likely a colour or a line as a pull request; URLs count anywhere.
+/// is as likely a colour or a line as a pull request, and so is a count of
+/// the message's own points (see [`scope::Scope::counts`]); URLs count
+/// anywhere.
 pub fn prose(text: &str) -> Vec<Signal> {
     let mut signals = pull_request_urls(text)
         .into_iter()
@@ -274,6 +276,10 @@ pub fn prose(text: &str) -> Vec<Signal> {
         .any(|signal| matches!(signal.reference, Reference::Number(_)))
     {
         let scope = scope::Scope::of(text, false);
+        // A count of the message's own points names no pull request.
+        signals.retain(
+            |signal| !matches!(signal.reference, Reference::Number(number) if scope.counts(number)),
+        );
         // Only whether every repository counted is the chat's own matters,
         // which two that differ already answer.
         let first_two = |repositories: &mut dyn Iterator<Item = &scope::Qualifier>| {

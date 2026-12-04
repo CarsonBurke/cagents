@@ -2,6 +2,7 @@
 //! the same way wherever a message is read: by the chat, to label a
 //! reference, and by the daemon, to list the pull request it names.
 
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 /// A pull request named by number, as `#20` or `acme/tools#20`: the
@@ -42,26 +43,60 @@ pub struct Scope {
     /// Each pull request or issue named, as an index into `repositories`
     /// and its number, without repeats.
     pub numbered: Vec<(usize, u64)>,
+    /// How far the message counts with bare numbers: `#1`, `#2` … up to
+    /// this one each appear, so they number its own points, as in "Root
+    /// cause #1", rather than name pull requests. See [`Scope::counts`].
+    pub counted: u64,
+    explicit: u64,
 }
+
+/// The transcript's Markdown extensions, shared with the ordinal scan.
+pub const MARKDOWN_OPTIONS: Options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+    .union(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS)
+    .union(Options::ENABLE_TABLES)
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS);
+
+const MARKDOWN_DELIMITERS: &[char] = &['*', '_', '~', '\\'];
 
 impl Scope {
     /// The scope of `text`, a message's whole source. While it is `growing`,
-    /// a name or number that ends the text so far may still grow, so it does
-    /// not count until something follows it.
+    /// a repository name or its number at the end waits for something to
+    /// follow it. A bare number can already be part of a count.
     pub fn of(text: &str, growing: bool) -> Self {
+        Self::scan(text, growing, None)
+    }
+
+    /// Read new repository hints from an append inside a known open code
+    /// fence. The ordinals in the preceding prose cannot change.
+    pub fn extend_open_fence(&self, text: &str) -> Self {
+        Self::scan(text, true, Some((self.counted, self.explicit)))
+    }
+
+    fn scan(text: &str, growing: bool, previous_count: Option<(u64, u64)>) -> Self {
         let mut scope = Self::default();
         // Only a reference by number reads by its scope.
         if !text.contains('#') {
             return scope;
         }
         let settled = |end: usize| !growing || end < text.len();
-        for (range, reference) in references_within(text, 0..text.len(), &['*', '_', '~']) {
-            if let Some(repository) = reference.repository
-                && settled(range.end)
-            {
-                scope.add(repository, Some(reference.number));
+        let mut candidates = 0;
+        for (range, reference) in references_within(text, 0..text.len(), MARKDOWN_DELIMITERS) {
+            match reference.repository {
+                Some(repository) if settled(range.end) => {
+                    scope.add(repository, Some(reference.number));
+                }
+                Some(_) => {}
+                None => candidates |= count_bit(reference.number),
             }
         }
+        (scope.counted, scope.explicit) = previous_count.unwrap_or_else(|| {
+            if candidates & 0b11 == 0b11 {
+                prose_count(text)
+            } else {
+                (0, 0)
+            }
+        });
         for (at, _) in text.match_indices("github.com/") {
             let host_start = text[..at]
                 .char_indices()
@@ -144,6 +179,21 @@ impl Scope {
         }
     }
 
+    /// Whether a bare `#number` counts the message's own points rather than
+    /// naming a pull request: the message has a bare `#1` and `#2`, and this
+    /// is one of them or of the `#3` … that follow without a gap. Writers
+    /// number points, causes, options and steps from `#1`, while pull
+    /// requests that low are in a repository's first days. A number the
+    /// message also names in a repository, as `owner/repo#2` or the pull
+    /// request's address, or explicitly calls a PR, remains a reference.
+    /// The whole message is read, so a list's later numbers count even in
+    /// a paragraph before its `#1`.
+    pub fn counts(&self, number: u64) -> bool {
+        (1..=self.counted).contains(&number)
+            && self.explicit & count_bit(number) == 0
+            && self.numbering(number).next().is_none()
+    }
+
     /// Each repository the message names pull request or issue `number` in.
     pub fn numbering(&self, number: u64) -> impl Iterator<Item = &Qualifier> {
         self.numbered
@@ -160,6 +210,78 @@ impl Scope {
             number,
         })
     }
+}
+
+fn count_bit(number: u64) -> u64 {
+    if (1..=u64::from(u64::BITS)).contains(&number) {
+        1 << (number - 1)
+    } else {
+        0
+    }
+}
+
+/// Count only the parts of Markdown where the reader could see a reference.
+/// Repository hints are collected separately, including commands and URLs
+/// in code. Invoke the parser only when the source could contain a count.
+fn prose_count(text: &str) -> (u64, u64) {
+    let mut bare = 0u64;
+    let mut explicit = 0;
+    let mut literal = 0;
+    for (event, range) in Parser::new_ext(text, MARKDOWN_OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(
+                Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. } | Tag::MetadataBlock(_),
+            ) => {
+                literal += 1;
+            }
+            Event::End(
+                TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image | TagEnd::MetadataBlock(_),
+            ) => {
+                literal -= 1;
+            }
+            Event::Text(_) if literal == 0 => {
+                for (range, reference) in references_within(text, range, MARKDOWN_DELIMITERS) {
+                    let bit = count_bit(reference.number);
+                    if bit == 0 || reference.repository.is_some() {
+                        continue;
+                    }
+                    if named_as_pull_request(text, range.start) {
+                        explicit |= bit;
+                    } else {
+                        bare |= bit;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let run = bare.trailing_ones();
+    (if run >= 2 { run.into() } else { 0 }, explicit)
+}
+
+/// An explicit `PR #1` or a member of `PRs #1, #2 and #3`. Inspect only the
+/// nearby text on this line, so a long list cannot cause quadratic scans.
+fn named_as_pull_request(text: &str, at: usize) -> bool {
+    let before = &text[qualifier_floor(text, at)..at];
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    let mut words = line
+        .rsplit(|ch: char| ch.is_whitespace() || ch == ',')
+        .map(|word| word.trim_matches(MARKDOWN_DELIMITERS))
+        .filter(|word| !word.is_empty());
+    let noun = words.find(|word| {
+        !matches!(*word, "and" | "or" | "&")
+            && !word.strip_prefix('#').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit())
+            })
+    });
+    noun.is_some_and(|word| {
+        word.eq_ignore_ascii_case("pr")
+            || word.eq_ignore_ascii_case("prs")
+            || ((word.eq_ignore_ascii_case("request") || word.eq_ignore_ascii_case("requests"))
+                && words
+                    .next()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("pull")))
+    })
 }
 
 /// Whether the line of `text` before `at` runs `gh`, looking back no

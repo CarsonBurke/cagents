@@ -438,6 +438,63 @@ fn a_bare_number_in_prose_carries_the_repositories_its_message_names() {
 }
 
 #[test]
+fn a_count_of_the_messages_own_points_names_no_pull_request() {
+    let text = "Root cause #1 (offline coverage): see #40.\n\
+        Root cause #2 (calibration), then #3; acme/tools#7 is upstream.";
+    assert_eq!(
+        of(&prose(text)),
+        vec![
+            (key("acme", "tools", 7), Relation::Mentioned),
+            (bare(40, &[("acme", "tools")]), Relation::Mentioned),
+        ]
+    );
+    // Without a `#1`, `#2` and `#3` name pull requests, and so does a `#1`
+    // without a `#2`.
+    assert_eq!(prose("Fixed by #2 and #3.").len(), 2);
+    assert_eq!(prose("Merged #1, then #3.").len(), 2);
+}
+
+#[test]
+fn code_and_link_text_do_not_supply_ordinals_for_genuine_references() {
+    for text in [
+        "See #1; format the example as `#2`.",
+        "See #1.\n\n```sh\n#2 is a comment\n```",
+        "See #1 and [step #2](https://example.com).",
+    ] {
+        assert!(
+            of(&prose(text)).contains(&(bare(1, &[]), Relation::Mentioned)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn prose_keeps_explicit_pull_request_mentions() {
+    assert_eq!(
+        of(&prose("Merged PRs #1, #2, and #3.")),
+        [1, 2, 3].map(|number| (bare(number, &[]), Relation::Mentioned))
+    );
+    assert_eq!(
+        of(&prose(
+            "Root cause #1, root cause #2, then #3. Fixed by PR #3."
+        )),
+        [(bare(3, &[]), Relation::Mentioned)]
+    );
+    assert_eq!(
+        of(&prose(
+            "Root cause #1 and #2 (https://github.com/acme/tools/pull/2)."
+        )),
+        [
+            (key("acme", "tools", 2), Relation::Mentioned),
+            (
+                numbered_bare(2, &[("acme", "tools")], true),
+                Relation::Mentioned
+            ),
+        ]
+    );
+}
+
+#[test]
 fn a_hash_number_after_a_multibyte_character_is_read_without_panicking() {
     // A dash, accent or ideograph right before `#` is outside any token.
     let text = "Four PRs are finished (#1084–#1090).\n\
