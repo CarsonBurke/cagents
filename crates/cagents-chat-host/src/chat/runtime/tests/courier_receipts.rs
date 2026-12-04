@@ -6,6 +6,7 @@ use crate::model::{MessageId, TerminalId};
 use std::{ffi::CString, fs::File, os::unix::ffi::OsStrExt, path::Path};
 
 const ITEM: &str = "courier-echo";
+const TRANSFER_PREVIEW: &str = "Transfer the buffered preview";
 
 fn user_item(id: String, text: String) -> Item {
     Item {
@@ -21,7 +22,19 @@ fn user_item(id: String, text: String) -> Item {
     }
 }
 
-struct EchoPrompt;
+struct EchoPrompt {
+    copies: usize,
+    buffer_preview: bool,
+    preview: Option<crate::chat::notification::Preview>,
+}
+
+fn echo_id(index: usize) -> String {
+    if index == 0 {
+        ITEM.into()
+    } else {
+        format!("{ITEM}-{index}")
+    }
+}
 
 impl Adapter for EchoPrompt {
     fn initialize(&mut self) -> Result<Step, String> {
@@ -52,14 +65,33 @@ impl Adapter for EchoPrompt {
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let text = frame["text"].as_str().ok_or("missing fixture prompt")?;
+        if text == TRANSFER_PREVIEW {
+            return Ok(Step {
+                notification_preview: self.preview.take(),
+                ..Step::default()
+            });
+        }
+        if self.buffer_preview {
+            let mut preview = crate::chat::notification::Preview::default();
+            preview.observe(&Event::Item(user_item(ITEM.into(), text.into())));
+            preview.observe(&Event::TextDelta {
+                id: "buffered-answer".into(),
+                role: Role::Assistant,
+                thinking: false,
+                delta: "Buffered answer.".into(),
+            });
+            self.preview = Some(preview);
+        }
+        let mut events = Vec::with_capacity(self.copies + 1);
+        events.extend(
+            (0..self.copies).map(|index| Event::Item(user_item(echo_id(index), text.into()))),
+        );
+        events.push(Event::Status {
+            busy: false,
+            detail: String::new(),
+        });
         Ok(Step {
-            events: vec![
-                Event::Item(user_item(ITEM.into(), text.into())),
-                Event::Status {
-                    busy: false,
-                    detail: String::new(),
-                },
-            ],
+            events,
             ..Step::default()
         })
     }
@@ -77,6 +109,10 @@ struct Replay {
 
 impl Replay {
     fn new(body: String, messages: usize) -> Self {
+        Self::with_echoes(body, messages, 1, false)
+    }
+
+    fn with_echoes(body: String, messages: usize, copies: usize, buffer_preview: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("frames.sqlite3");
         File::create(&path).unwrap();
@@ -107,7 +143,11 @@ impl Replay {
                 .delegate_to_retained_owner()
                 .into_recognizer(),
         ));
-        let mut adapter = EchoPrompt;
+        let mut adapter = EchoPrompt {
+            copies,
+            buffer_preview,
+            preview: None,
+        };
         let mut initial = adapter.initialize().unwrap();
         let store = preflight(&spec, &mut initial).unwrap();
         let (notify, changed) = crossbeam_channel::unbounded();
@@ -144,13 +184,7 @@ impl Replay {
     }
 
     fn echo_while_locked(&mut self) {
-        self.handle
-            .command(Command::Prompt {
-                text: self.text.clone(),
-                mode: crate::chat::PromptMode::Send,
-                attachments: Vec::new(),
-            })
-            .unwrap();
+        self.send(&self.text);
         let mut ready = libc::pollfd {
             fd: self.actor_lookup.as_raw_fd(),
             events: libc::POLLIN,
@@ -159,6 +193,16 @@ impl Replay {
         // SAFETY: ready names one live inotify descriptor.
         assert_eq!(unsafe { libc::poll(&mut ready, 1, 5_000) }, 1);
         self.actor_lookup.read_exact(&mut [0; 16]).unwrap();
+    }
+
+    fn send(&self, text: &str) {
+        self.handle
+            .command(Command::Prompt {
+                text: text.into(),
+                mode: crate::chat::PromptMode::Send,
+                attachments: Vec::new(),
+            })
+            .unwrap();
     }
 }
 
@@ -260,4 +304,101 @@ fn retries_a_timed_out_receipt_in_place_and_invalidates_raw_copy() {
     assert!(unread.items.iter().any(|item| item.id == ITEM
         && matches!(&item.content,
         ItemContent::Delivery { body: received, summary, .. } if summary.contains("3 messages") && received.matches(&body).count() == 3)));
+}
+
+#[test]
+fn receipt_retry_backs_off_on_stalls_and_resets_on_progress() {
+    let mut retries = ReceiptRetries::default();
+    retries.defer([ITEM.into()]);
+    let first = retries.at.unwrap();
+    let mut now = first;
+    for seconds in [2, 4, 8, 16, 32, 32] {
+        retries.reschedule(now, true);
+        let deadline = now + Duration::from_secs(seconds);
+        assert_eq!(retries.at, Some(deadline));
+        retries.defer(["new-contended-item".into()]);
+        assert_eq!(retries.at, Some(deadline), "new receipts keep the backoff");
+        now = deadline;
+    }
+    retries.reschedule(now, false);
+    assert_eq!(retries.at, Some(now + Duration::from_secs(1)));
+    retries.pending.clear();
+    retries.reschedule(now, false);
+    assert_eq!(retries.at, None);
+}
+
+#[test]
+fn a_receipt_replacement_reports_when_the_store_keeps_the_existing_row() {
+    let mut store = Store::new().unwrap();
+    let mut recognized = user_item(ITEM.into(), String::new());
+    recognized.content = ItemContent::Delivery {
+        kind: crate::chat::DeliveryKind::Message,
+        from: "Release notes".into(),
+        sender: String::new(),
+        summary: String::new(),
+        body: "Release approved.".into(),
+    };
+    assert!(
+        !store
+            .replace_recognized_receipt(recognized.clone())
+            .unwrap()
+    );
+    store
+        .put(user_item(ITEM.into(), "raw".into()), false)
+        .unwrap();
+    assert!(
+        store
+            .replace_recognized_receipt(recognized.clone())
+            .unwrap()
+    );
+    store.window().unwrap();
+    assert!(!store.replace_recognized_receipt(recognized).unwrap());
+    assert!(!store.dirty);
+}
+
+#[test]
+fn buffered_notification_preview_reuses_the_cached_courier_classification() {
+    let fixture = Replay::with_echoes("Release approved.".into(), 1, 1, true);
+    fixture.writer.execute_batch("ROLLBACK").unwrap();
+    fixture.send(&fixture.text);
+    let attributed = until(&fixture.handle, |snapshot| {
+        snapshot
+            .items
+            .iter()
+            .any(|item| item.id == ITEM && matches!(item.content, ItemContent::Delivery { .. }))
+    });
+    let topic = attributed.notification_preview.conversation(None);
+    assert!(topic.starts_with("Message from you"), "{topic}");
+
+    fixture.writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    // A later provider frame transfers the earlier observation. Its topic
+    // must still be attributed even though a second receipt lookup would fail.
+    fixture.send(TRANSFER_PREVIEW);
+    let buffered = until(&fixture.handle, |snapshot| {
+        snapshot
+            .notification_preview
+            .response(None, crate::notifications::Kind::Succeeded)
+            == "Buffered answer."
+    });
+    assert_eq!(buffered.notification_preview.conversation(None), topic);
+}
+
+#[test]
+fn exit_repairs_more_than_one_batch_of_pending_receipts() {
+    let copies = store::WINDOW_ITEMS * 2 + 1;
+    let mut fixture = Replay::with_echoes("Release approved.".into(), 1, copies, false);
+    fixture.echo_while_locked();
+    until(&fixture.handle, |snapshot| {
+        snapshot
+            .items
+            .iter()
+            .any(|item| item.id == echo_id(copies - 1))
+    });
+    fixture.writer.execute_batch("ROLLBACK").unwrap();
+    fixture.handle.close().unwrap();
+    let store = fixture.handle.0.store.lock().unwrap();
+    for index in 0..copies {
+        let id = echo_id(index);
+        assert!(store.recognized_receipt_content(&id).is_some(), "{id}");
+    }
 }
