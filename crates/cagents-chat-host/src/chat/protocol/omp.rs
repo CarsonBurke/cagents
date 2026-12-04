@@ -156,6 +156,8 @@ struct Omp {
     state_request: Option<StateRequest>,
     legacy_continuation: Option<LegacyContinuation>,
     history_request: Option<String>,
+    history_messages: MessageOccurrences,
+    messages: MessageKeys,
     /// The failure that ended the latest exchange across history pages. A live
     /// turn invalidates the outer option so a late page cannot restore an older
     /// turn's error.
@@ -211,7 +213,7 @@ enum LegacyContinuation {
 
 #[derive(Default)]
 struct TurnError {
-    reply: Option<AssistantError>,
+    reply: Option<String>,
     reported: bool,
     stale: bool,
 }
@@ -228,7 +230,7 @@ impl TurnError {
         let message = (outcome == crate::notifications::Kind::Failed)
             .then_some(self.reply.as_ref())
             .flatten()
-            .map(|reply| reply.reason.as_str())
+            .map(String::as_str)
             .or(fallback);
         if let Some(message) = message {
             self.reported = true;
@@ -645,7 +647,7 @@ impl Omp {
             self.finish_child_history(id, &[], Some(frame), step)?;
         } else if let Some(child) = self.child(id) {
             match frame {
-                ChildFrame::Content(event) => child.receive(id, event, false, step)?,
+                ChildFrame::Content(event) => child.receive(id, event, None, false, step)?,
                 ChildFrame::Status(status) => child.settle(id, status, None, step),
             }
         }
@@ -661,36 +663,47 @@ impl Omp {
         let Some(child) = self.children.get_mut(id) else {
             return Ok(());
         };
-        let history_tail = child.history(id, messages, step);
-        let history_timestamp = history_tail.and_then(|message| message["timestamp"].as_u64());
+        let (history_tail, keys) = child.history(id, messages, step);
+        let history_timestamp =
+            history_tail.and_then(|index| messages[index]["timestamp"].as_u64());
         let saved_error = history_tail
             .and(child.pending_error.as_ref())
             .map(|error| error.key.clone());
-        let buffered = self.child_buffer.remove(id).unwrap_or_default();
+        let mut buffered = self.child_buffer.remove(id).unwrap_or_default().frames;
+        buffered.extend(next);
+        let overlaps = child_history_overlaps(messages, &buffered);
         let mut live_timestamp = None;
+        let mut older_than_history = false;
         let mut latest_status = ToolStatus::Running;
-        for frame in buffered.frames.into_iter().chain(next) {
+        for (frame, overlap) in buffered.into_iter().zip(overlaps) {
             match frame {
                 ChildFrame::Content(event) => {
                     if let Some(message) = child_exchange(&event) {
-                        live_timestamp = message["timestamp"].as_u64();
+                        let timestamp = message["timestamp"].as_u64();
+                        // The snapshot may already include a successful retry.
+                        // An overlap identifies the exact saved occurrence, even
+                        // when both replies share the same timestamp.
+                        if let Some((live, history)) = overlap.zip(history_tail) {
+                            older_than_history = live < history;
+                        } else if text(&event, "type") == "message_end"
+                            || timestamp != live_timestamp
+                        {
+                            older_than_history = timestamp
+                                .zip(history_timestamp)
+                                .is_some_and(|(live, history)| live < history);
+                        }
+                        live_timestamp = timestamp;
                     }
-                    // The snapshot may already include a successful retry.
-                    // Replay content without restoring an older diagnostic.
-                    let older_than_history = live_timestamp
-                        .zip(history_timestamp)
-                        .is_some_and(|(live, history)| live < history);
-                    child.receive(id, event, older_than_history, step)?;
+                    let saved_key = overlap.map(|index| keys[index].as_str());
+                    child.receive(id, event, saved_key, older_than_history, step)?;
                 }
                 ChildFrame::Status(status) => {
                     latest_status = status;
                     // Settle a buffered run in stream order, so a restarted
                     // child can retain its earlier failure. Defer a snapshot
                     // reply if it could belong to the newer run instead.
-                    if history_timestamp.is_none()
-                        || live_timestamp
-                            .zip(history_timestamp)
-                            .is_some_and(|(live, history)| live >= history)
+                    if !older_than_history
+                        && (history_timestamp.is_none() || live_timestamp.is_some())
                     {
                         child.settle(id, status, saved_error.as_deref(), step);
                     }
@@ -704,6 +717,7 @@ impl Omp {
         if cursor.is_none() {
             self.history_error = Some(None);
             self.history_opening = Some(None);
+            self.history_messages = MessageOccurrences::default();
         }
         let mut request = self.request("get_messages_page");
         request["limit"] = 100.into();
@@ -713,7 +727,7 @@ impl Omp {
         self.history_request = request["id"].as_str().map(str::to_owned);
         request
     }
-    fn message_items(&mut self, message: &Value) -> Vec<Item> {
+    fn message_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
         let role_name = text(message, "role");
         let role = match role_name {
             "user" => Role::User,
@@ -742,7 +756,6 @@ impl Omp {
                 at: None,
             }];
         }
-        let key = message_key(message);
         if let Some(content) = message["content"].as_str() {
             return vec![Item {
                 id: format!("{key}:0"),
@@ -1451,6 +1464,8 @@ impl Adapter for Omp {
                             self.history_request = None;
                             self.history_error = None;
                             self.history_opening = None;
+                            self.history_messages = MessageOccurrences::default();
+                            self.messages = MessageKeys::default();
                             self.turn_outcome = None;
                             self.failed_prompt = false;
                             self.confirm_session_settled = false;
@@ -1705,9 +1720,10 @@ impl Adapter for Omp {
                             if is_exchange_message(message)
                                 && let Some(error) = &mut self.history_error
                             {
-                                *error = assistant_error(message).map(|reply| reply.reason);
+                                *error = assistant_error_reason(message).map(str::to_owned);
                             }
-                            let items = self.message_items(message);
+                            let key = self.messages.saved(message, &mut self.history_messages);
+                            let items = self.message_items(message, &key);
                             if let Some(opening) = &mut self.history_opening {
                                 for item in &items {
                                     chat::OpeningTitle::observe(opening, item);
@@ -1718,6 +1734,7 @@ impl Adapter for Omp {
                         if let Some(cursor) = cursor.as_str() {
                             step.writes.push(self.history_page(Some(cursor)));
                         } else {
+                            self.history_messages = MessageOccurrences::default();
                             if let Some(opening) = self.history_opening.take() {
                                 if let Some(title) = opening {
                                     step.events.push(Event::OpeningTitle(title));
@@ -1788,10 +1805,13 @@ impl Adapter for Omp {
                         "stop" | "length" => Some(Kind::Succeeded),
                         _ => None,
                     };
-                    self.turn_error.reply = assistant_error(&frame["message"]);
+                    self.turn_error.reply =
+                        assistant_error_reason(&frame["message"]).map(str::to_owned);
                 }
+                let message = &frame["message"];
+                let key = self.messages.live(&frame, message);
                 step.events.extend(
-                    self.message_items(&frame["message"])
+                    self.message_items(message, &key)
                         .into_iter()
                         .map(Event::Item),
                 );
@@ -1799,13 +1819,11 @@ impl Adapter for Omp {
             "message_update" => {
                 let event = &frame["assistantMessageEvent"];
                 let kind = text(event, "type");
+                let message = stream_message(&frame);
                 if matches!(kind, "text_delta" | "thinking_delta") {
+                    let key = self.messages.live(&frame, message);
                     step.events.push(Event::TextDelta {
-                        id: format!(
-                            "{}:{}",
-                            message_key(&frame["message"]),
-                            event["contentIndex"].as_u64().unwrap_or(0)
-                        ),
+                        id: format!("{key}:{}", event["contentIndex"].as_u64().unwrap_or(0)),
                         role: Role::Assistant,
                         thinking: kind == "thinking_delta",
                         delta: text(event, "delta").into(),
@@ -2206,10 +2224,117 @@ enum ChildFrame {
     Status(ToolStatus),
 }
 
+// A child can finish messages while its disk snapshot is in flight. Match
+// buffered message lifecycles backwards to the saved occurrences so their
+// partials cannot add rows or replace the completed snapshot.
+fn child_history_overlaps(messages: &[Value], frames: &[ChildFrame]) -> Vec<Option<usize>> {
+    let mut matches = vec![None; frames.len()];
+    if messages.is_empty() {
+        return matches;
+    }
+    let mut active = HashMap::new();
+    let mut before = messages.len();
+    for (index, (frame, found)) in frames.iter().zip(&mut matches).enumerate().rev() {
+        let ChildFrame::Content(frame) = frame else {
+            continue;
+        };
+        let kind = text(frame, "type");
+        if !matches!(kind, "message_start" | "message_update" | "message_end") {
+            continue;
+        }
+        let message = stream_message(frame);
+        let role = text(message, "role");
+        if role.is_empty() || role == "toolResult" {
+            continue;
+        }
+        if kind == "message_end" {
+            active.remove(role);
+        }
+        let matched = active.entry(role).or_insert_with(|| {
+            if kind == "message_start"
+                || (kind == "message_update" && buffered_message_started(&frames[..index], role))
+            {
+                return None;
+            }
+            let live_id = provider_message_key(message, frame);
+            messages[..before].iter().rposition(|saved| {
+                text(saved, "role") == role
+                    && saved["timestamp"] == message["timestamp"]
+                    && match (provider_message_key(saved, &Value::Null), &live_id) {
+                        (Some(saved), Some(live)) => &saved == live,
+                        _ => {
+                            message.get("content").is_some()
+                                && saved["content"] == message["content"]
+                                && (kind != "message_end"
+                                    || (saved["stopReason"] == message["stopReason"]
+                                        && saved["errorMessage"] == message["errorMessage"]))
+                        }
+                    }
+            })
+        });
+        *found = *matched;
+        if matches!(kind, "message_start" | "message_end")
+            && let Some(index) = *matched
+        {
+            before = before.min(index);
+        }
+        if kind == "message_start" {
+            active.remove(role);
+        }
+    }
+    matches
+}
+
+// A partial with its own start and no end in the buffer is still live. A
+// partial-only subscription can instead echo the already saved snapshot.
+fn buffered_message_started(frames: &[ChildFrame], role: &str) -> bool {
+    frames
+        .iter()
+        .rev()
+        .filter_map(|frame| match frame {
+            ChildFrame::Content(frame) => Some(frame),
+            ChildFrame::Status(_) => None,
+        })
+        .map(|frame| (text(frame, "type"), text(&frame["message"], "role")))
+        .find(|(kind, frame_role)| {
+            matches!(*kind, "message_start" | "message_end") && *frame_role == role
+        })
+        .is_some_and(|(kind, _)| kind == "message_start")
+}
+
 #[derive(Default)]
 struct Child {
     adapter: Omp,
     pending_error: Option<AssistantError>,
+    // A terminal summary can repeat the last message after we reported its
+    // error. Keep its identity without keeping the diagnostic body around.
+    last_exchange: Option<ExchangeIdentity>,
+}
+
+struct ExchangeIdentity {
+    role: Role,
+    timestamp: Option<u64>,
+    provider_key: Option<String>,
+}
+
+impl ExchangeIdentity {
+    fn new(message: &Value, frame: &Value) -> Self {
+        Self {
+            role: if text(message, "role") == "user" {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            timestamp: message["timestamp"].as_u64(),
+            provider_key: provider_message_key(message, frame),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.role == other.role
+            && self.timestamp == other.timestamp
+            && !matches!((&self.provider_key, &other.provider_key), (Some(a), Some(b)) if a != b)
+    }
 }
 
 impl Child {
@@ -2217,69 +2342,107 @@ impl Child {
         &mut self,
         id: &str,
         frame: Value,
+        saved_key: Option<&str>,
         older_than_history: bool,
         step: &mut Step,
     ) -> Result<(), String> {
-        if !older_than_history {
-            if let Some(message) = child_exchange(&frame) {
-                self.pending_error = assistant_error(message);
-            }
-            if text(&frame, "type") == "agent_end" && !agent_continues(&frame) {
-                self.report_error(id, step);
-            }
-        }
         let partial = &frame["assistantMessageEvent"]["partial"];
-        let message = match text(&frame, "type") {
+        let kind = text(&frame, "type");
+        let message = match kind {
             "message_end" => &frame["message"],
             // Replace the item with the authoritative partial. The snapshot
             // may already include the delta this frame describes.
             "message_update" if partial.is_object() => partial,
             // The child transcript uses these boundaries to settle errors.
             // Parent turn status and refresh requests have no child equivalent.
-            "agent_start" | "agent_end" => return Ok(()),
+            "agent_end" => {
+                if !older_than_history && !agent_continues(&frame) {
+                    if let Some(message) = child_exchange(&frame) {
+                        let exchange = ExchangeIdentity::new(message, &Value::Null);
+                        if !self
+                            .last_exchange
+                            .as_ref()
+                            .is_some_and(|last| last.matches(&exchange))
+                        {
+                            let key = self
+                                .adapter
+                                .messages
+                                .occurrences
+                                .next(message, &Value::Null);
+                            self.pending_error = AssistantError::new(message, &key);
+                            self.last_exchange = Some(exchange);
+                        }
+                    }
+                    self.report_error(id, step);
+                }
+                return Ok(());
+            }
+            "agent_start" => return Ok(()),
+            _ if saved_key.is_some() => return Ok(()),
             _ => {
                 let content = self.adapter.receive(frame)?;
                 step.events.extend(chat::child_events(id, content.events));
                 return Ok(());
             }
         };
-        self.append_message(id, message, step);
+        let key = match saved_key {
+            Some(key) => key.to_owned(),
+            None => self.adapter.messages.live(&frame, message),
+        };
+        if !older_than_history && kind == "message_end" && is_exchange_message(message) {
+            self.pending_error = AssistantError::new(message, &key);
+            self.last_exchange = Some(ExchangeIdentity::new(message, &frame));
+        }
+        if saved_key.is_none() {
+            self.append_message(id, message, &key, step);
+        }
         Ok(())
     }
 
-    fn history<'a>(
+    fn history(
         &mut self,
         id: &str,
-        messages: &'a [Value],
+        messages: &[Value],
         step: &mut Step,
-    ) -> Option<&'a Value> {
+    ) -> (Option<usize>, Vec<String>) {
         let mut last_exchange = None;
-        for message in messages {
-            if text(message, "role") == "user" {
-                let error = last_exchange.and_then(assistant_error);
-                step.events.extend(error.map(|error| Event::SubagentItem {
+        let mut last_error = None;
+        let mut history = MessageOccurrences::default();
+        let mut keys = Vec::with_capacity(messages.len());
+        for (index, message) in messages.iter().enumerate() {
+            if text(message, "role") == "user"
+                && let Some(error) = last_error.take()
+            {
+                step.events.push(Event::SubagentItem {
                     id: id.into(),
-                    item: error.into_item(),
-                }));
+                    item: AssistantError::into_item(error),
+                });
             }
+            let key = self.adapter.messages.saved(message, &mut history);
             if is_exchange_message(message) {
-                last_exchange = Some(message);
+                last_exchange = Some(index);
+                last_error = AssistantError::new(message, &key);
             }
-            self.append_message(id, message, step);
+            self.append_message(id, message, &key, step);
+            keys.push(key);
         }
-        let last_exchange = last_exchange?;
-        self.pending_error = assistant_error(last_exchange);
-        Some(last_exchange)
+        if let Some(index) = last_exchange {
+            self.pending_error = last_error;
+            self.last_exchange = Some(ExchangeIdentity::new(&messages[index], &Value::Null));
+        }
+        (last_exchange, keys)
     }
 
-    fn append_message(&mut self, id: &str, message: &Value, step: &mut Step) {
-        step.events
-            .extend(self.adapter.message_items(message).into_iter().map(|item| {
-                Event::SubagentItem {
+    fn append_message(&mut self, id: &str, message: &Value, key: &str, step: &mut Step) {
+        step.events.extend(
+            self.adapter
+                .message_items(message, key)
+                .into_iter()
+                .map(|item| Event::SubagentItem {
                     id: id.into(),
                     item,
-                }
-            }));
+                }),
+        );
     }
 
     fn settle(&mut self, id: &str, status: ToolStatus, saved_error: Option<&str>, step: &mut Step) {
@@ -2328,6 +2491,13 @@ struct AssistantError {
 }
 
 impl AssistantError {
+    fn new(message: &Value, key: &str) -> Option<Self> {
+        assistant_error_reason(message).map(|reason| Self {
+            key: key.into(),
+            reason: reason.into(),
+        })
+    }
+
     fn into_item(self) -> Item {
         let mut item = Item {
             // Buffered live frames can repeat an assistant reply from history.
@@ -2346,28 +2516,150 @@ impl AssistantError {
     }
 }
 
-fn assistant_error(message: &Value) -> Option<AssistantError> {
+fn assistant_error_reason(message: &Value) -> Option<&str> {
     if text(message, "role") != "assistant" || text(message, "stopReason") != "error" {
         return None;
     }
     message["errorMessage"]
         .as_str()
         .filter(|message| !message.trim().is_empty())
-        .map(|reason| AssistantError {
-            key: message_key(message),
-            reason: reason.into(),
-        })
 }
 
-fn message_key(value: &Value) -> String {
-    format!(
-        "{}:{}",
-        text(value, "role"),
-        value
-            .get("timestamp")
-            .map(Value::to_string)
-            .unwrap_or_else(|| "missing".into())
-    )
+fn stream_message(frame: &Value) -> &Value {
+    let partial = &frame["assistantMessageEvent"]["partial"];
+    if partial.is_object() {
+        return partial;
+    }
+    &frame["message"]
+}
+
+#[derive(Default)]
+struct MessageOccurrences(HashMap<String, HashMap<Option<u64>, usize>>);
+
+impl MessageOccurrences {
+    fn count(&mut self, role: &str, timestamp: Option<u64>) -> &mut usize {
+        self.0
+            .entry(role.into())
+            .or_default()
+            .entry(timestamp)
+            .or_default()
+    }
+
+    fn advance(&mut self, role: &str, timestamp: Option<u64>) -> usize {
+        let occurrence = self.count(role, timestamp);
+        *occurrence += 1;
+        *occurrence
+    }
+
+    fn next(&mut self, message: &Value, frame: &Value) -> String {
+        let role = text(message, "role");
+        if role == "toolResult" {
+            return String::new();
+        }
+        let timestamp = message["timestamp"].as_u64();
+        let occurrence = self.advance(role, timestamp);
+        provider_message_key(message, frame)
+            .unwrap_or_else(|| Self::fallback(role, timestamp, occurrence))
+    }
+
+    fn fallback(role: &str, timestamp: Option<u64>, occurrence: usize) -> String {
+        let timestamp = timestamp.map_or_else(|| "missing".into(), |value| value.to_string());
+        if occurrence == 1 {
+            format!("{role}:{timestamp}")
+        } else {
+            format!("{role}:{timestamp}:occurrence:{occurrence}")
+        }
+    }
+}
+
+fn wire_message_id<'a>(message: &'a Value, frame: &'a Value) -> Option<&'a str> {
+    [&frame["messageId"], &message["messageId"], &message["id"]]
+        .into_iter()
+        .find_map(|value| value.as_str().filter(|id| !id.is_empty()))
+}
+
+fn provider_message_key(message: &Value, frame: &Value) -> Option<String> {
+    if let Some(id) = wire_message_id(message, frame) {
+        return Some(format!("message:id:{id}"));
+    }
+    if text(message, "role") == "assistant"
+        && let Some(id) = message["responseId"].as_str().filter(|id| !id.is_empty())
+    {
+        return Some(format!(
+            "message:response:{}:{id}",
+            text(message, "provider")
+        ));
+    }
+    None
+}
+
+#[derive(Default)]
+struct MessageKeys {
+    occurrences: MessageOccurrences,
+    active: HashMap<String, ActiveMessage>,
+}
+
+struct ActiveMessage {
+    key: String,
+    timestamp: Option<u64>,
+    wire_id: Option<String>,
+}
+
+impl MessageKeys {
+    fn saved(&mut self, message: &Value, history: &mut MessageOccurrences) -> String {
+        let role = text(message, "role");
+        if role == "toolResult" {
+            return String::new();
+        }
+        let timestamp = message["timestamp"].as_u64();
+        let count = history.advance(role, timestamp);
+        // Count from the beginning of the snapshot on every replay, and
+        // reserve its occurrences before live messages can follow this page.
+        let live = self.occurrences.count(role, timestamp);
+        *live = (*live).max(count);
+        provider_message_key(message, &Value::Null)
+            .unwrap_or_else(|| MessageOccurrences::fallback(role, timestamp, count))
+    }
+
+    fn live(&mut self, frame: &Value, message: &Value) -> String {
+        let role = text(message, "role");
+        if role == "toolResult" {
+            return String::new();
+        }
+        let kind = text(frame, "type");
+        let timestamp = message["timestamp"].as_u64();
+        let wire_id = wire_message_id(message, frame);
+        if kind != "message_start"
+            && let Some(active) = self.active.get_mut(role)
+            && !matches!((active.timestamp, timestamp), (Some(a), Some(b)) if a != b)
+            && !matches!((active.wire_id.as_deref(), wire_id), (Some(a), Some(b)) if a != b)
+        {
+            // The first frame chooses the row. A response ID may only arrive
+            // once text has already streamed into it.
+            if active.wire_id.is_none() {
+                active.wire_id = wire_id.map(str::to_owned);
+            }
+            active.timestamp = timestamp.or(active.timestamp);
+            if kind == "message_end" {
+                return self.active.remove(role).expect("active message").key;
+            }
+            return active.key.clone();
+        }
+        let occurrence = self.occurrences.advance(role, timestamp);
+        let key = provider_message_key(message, frame)
+            .unwrap_or_else(|| MessageOccurrences::fallback(role, timestamp, occurrence));
+        if kind != "message_end" {
+            self.active.insert(
+                role.into(),
+                ActiveMessage {
+                    key: key.clone(),
+                    timestamp,
+                    wire_id: wire_id.map(str::to_owned),
+                },
+            );
+        }
+        key
+    }
 }
 fn content_text(value: &Value) -> String {
     if let Some(text) = value.as_str() {
@@ -2742,7 +3034,7 @@ mod tests {
             let mut content = vec![json!({"type":"text","text":request["message"]})];
             content.extend(images.iter().cloned());
             let mut history = json!({"role":"user","id":"omp-images","content":content});
-            let restored = adapter.message_items(&history);
+            let restored = adapter.message_items(&history, "user");
             assert!(
                 matches!(&restored[0].content, ItemContent::Text { text: restored, .. } if restored == &text)
             );
@@ -2774,7 +3066,7 @@ mod tests {
                 ])
                 .unwrap()
             ));
-            let legacy = adapter.message_items(&legacy);
+            let legacy = adapter.message_items(&legacy, "user");
             assert!(
                 matches!(&legacy[0].content, ItemContent::Text { text: restored, .. } if restored == &text)
             );
@@ -2790,13 +3082,16 @@ mod tests {
                 json!(message.replace(&a, "\0").replace(&b, &a).replace('\0', &b));
             assert_ne!(swapped["content"][0]["text"], json!(message));
             assert!(
-                adapter.message_items(&swapped).iter().all(|item| !matches!(
-                    &item.content,
-                    ItemContent::Image {
-                        reference: Some(_),
-                        ..
-                    }
-                )),
+                adapter
+                    .message_items(&swapped, "user")
+                    .iter()
+                    .all(|item| !matches!(
+                        &item.content,
+                        ItemContent::Image {
+                            reference: Some(_),
+                            ..
+                        }
+                    )),
                 "a label must name the pixels at its own position"
             );
             // The user's own text may contain the heading; only the last
@@ -2804,7 +3099,7 @@ mod tests {
             let mut quoting = history.clone();
             let quoted = format!("Quote:\nImage inputs (in order):\n[Image 1]: /x.png\n{text}");
             quoting["content"][0]["text"] = json!(format!("{quoted}{}", &message[text.len()..]));
-            let quoting = adapter.message_items(&quoting);
+            let quoting = adapter.message_items(&quoting, "user");
             assert!(
                 matches!(&quoting[0].content, ItemContent::Text { text: restored, .. } if restored == &quoted)
             );
@@ -2822,7 +3117,7 @@ mod tests {
                 2
             );
             history["content"][1]["data"] = json!(STANDARD.encode(b"different image"));
-            let untrusted = adapter.message_items(&history);
+            let untrusted = adapter.message_items(&history, "user");
             assert!(
                 matches!(&untrusted[0].content, ItemContent::Text { text: visible, .. } if visible.ends_with(&message[text.len()..]))
             );
@@ -2834,7 +3129,7 @@ mod tests {
                 }
             )));
             history["content"] = json!(request["message"]);
-            let unavailable = adapter.message_items(&history);
+            let unavailable = adapter.message_items(&history, "user");
             assert_eq!(
                 unavailable.len(),
                 1,
@@ -3289,7 +3584,17 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::SubagentTextDelta { .. }))
         );
-        assert!(hydrated.events.iter().any(|event| matches!(event, Event::SubagentItem { item: Item { content:ItemContent::Text { text, .. }, .. }, .. } if text == "hello world")));
+        let items: Vec<_> = hydrated
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentItem { item, .. } => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(items.as_slice(), [Item { content: ItemContent::Text { text, .. }, .. }] if text == "hello world")
+        );
         let thinking = adapter
             .receive(
                 json!({"type":"thinking_level_changed","thinkingLevel":"low","configured":"auto"}),
@@ -3483,6 +3788,87 @@ mod tests {
                 "success":success,"data":{"messages":messages}
             }))
             .unwrap()
+    }
+
+    #[test]
+    fn buffered_child_failure_at_the_saved_reply_timestamp_stays_superseded() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        let failed = child_reply(3, "error", "Recovered failure");
+        let mut succeeded = child_reply(3, "stop", "");
+        succeeded["content"] = json!([{"type":"text","text":"Recovered reply"}]);
+        child_frame(&mut adapter, json!({"type":"message_end","message":failed}));
+        child_frame(
+            &mut adapter,
+            json!({"type":"agent_end","messages":[failed]}),
+        );
+        child_failed(&mut adapter);
+        let hydrated = child_history_response(&mut adapter, &requested, &[failed, succeeded], true);
+        assert!(child_failure_notices(&hydrated).is_empty());
+        assert!(hydrated.events.iter().any(|event| matches!(event,
+            Event::SubagentItem { item: Item { content: ItemContent::Text { text, .. }, .. }, .. }
+                if text == "Recovered reply"
+        )));
+    }
+
+    #[test]
+    fn child_history_overlap_leaves_an_identical_unfinished_message_live() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        let message = json!({"role":"assistant","timestamp":123,"content":[{"type":"text","text":"Same reply"}]});
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_end","message":message}),
+        );
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_start","message":{"role":"assistant","timestamp":123}}),
+        );
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta",
+                "contentIndex":0,"delta":"Same reply","partial":message}}),
+        );
+        let hydrated = child_history_response(
+            &mut adapter,
+            &requested,
+            std::slice::from_ref(&message),
+            true,
+        );
+        let end = child_frame(
+            &mut adapter,
+            json!({"type":"message_end","message":message}),
+        );
+        let ids: Vec<_> = hydrated
+            .events
+            .iter()
+            .chain(&end.events)
+            .filter_map(|event| match event {
+                Event::SubagentItem { item, .. } => Some(item.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "assistant:123:0",
+                "assistant:123:occurrence:2:0",
+                "assistant:123:occurrence:2:0"
+            ]
+        );
+    }
+
+    #[test]
+    fn child_history_reuses_keys_for_content_seen_before_metadata() {
+        let mut adapter = Omp::default();
+        let message = json!({"role":"assistant","timestamp":123,"content":[{"type":"text","text":"Early reply"}]});
+        let live = child_frame(
+            &mut adapter,
+            json!({"type":"message_end","message":message}),
+        );
+        let requested = child_progress(&mut adapter, "running");
+        let saved = child_history_response(&mut adapter, &requested, &[message], true);
+        assert_eq!(live.events, saved.events);
     }
 
     fn child_retry_cannot_start(adapter: &mut Omp, failed: &Value) {
@@ -6065,6 +6451,165 @@ mod tests {
             text, thinking: false, phase: Phase::Final,
         } if text == "Hello")
         );
+    }
+
+    #[test]
+    fn same_timestamp_messages_survive_live_and_paged_reopen() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        let first = json!({"role":"user","timestamp":123,"content":"First queued prompt"});
+        let second = json!({"role":"user","timestamp":123,"content":"Second queued prompt"});
+        let third = json!({"role":"user","timestamp":123,"content":"Second queued prompt"});
+        let mut live_adapter = Omp::default();
+        let mut live = HistoryHarness::default();
+        for message in [&first, &second, &third] {
+            for kind in ["message_start", "message_end"] {
+                live.apply_step(
+                    live_adapter
+                        .receive(json!({"type":kind,"message":message}))
+                        .unwrap(),
+                );
+            }
+        }
+        let items = live.items();
+        let prompts: Vec<_> = items
+            .iter()
+            .filter_map(|item| match &item.content {
+                ItemContent::Text { text, .. } if item.role == Role::User => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            prompts,
+            [
+                "First queued prompt",
+                "Second queued prompt",
+                "Second queued prompt"
+            ]
+        );
+
+        let mut reopened = Omp::default();
+        let mut saved = HistoryHarness::default();
+        let first_page = reopened.history_page(None);
+        let page = |request: &Value, messages: Value, cursor: Option<&str>| {
+            json!({"type":"response","id":request["id"],"command":"get_messages_page",
+                "success":true,"data":{"messages":messages,"nextCursor":cursor,"totalMessages":3}})
+        };
+        let step = reopened
+            .receive(page(&first_page, json!([first]), Some("next")))
+            .unwrap();
+        let next = step.writes[0].clone();
+        saved.apply_step(step);
+        saved.apply_step(
+            reopened
+                .receive(page(&next, json!([second, third]), None))
+                .unwrap(),
+        );
+        live.assert_matches(&mut saved);
+
+        // A resumed turn can emit another message at that same timestamp.
+        saved.apply_step(
+            reopened
+                .receive(json!({"type":"message_end","message":{
+                    "role":"user","timestamp":123,"content":"Queued after reopening"
+                }}))
+                .unwrap(),
+        );
+        assert_eq!(saved.items().len(), 4);
+    }
+
+    #[test]
+    fn same_timestamp_assistant_messages_stream_in_their_own_rows() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        let mut adapter = Omp::default();
+        let mut live = HistoryHarness::default();
+        for (index, prefix) in ["First", "Second"].into_iter().enumerate() {
+            let message = json!({"role":"assistant","timestamp":123});
+            let apply = |adapter: &mut Omp, live: &mut HistoryHarness, frame: Value| {
+                live.apply_step(adapter.receive(frame).unwrap());
+            };
+            apply(
+                &mut adapter,
+                &mut live,
+                json!({"type":"message_start","message":message}),
+            );
+            for delta in [prefix, " reply"] {
+                apply(
+                    &mut adapter,
+                    &mut live,
+                    json!({
+                        "type":"message_update","message":message,
+                        "assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":delta}
+                    }),
+                );
+            }
+            let partial = live.items();
+            assert_eq!(partial.len(), index + 1);
+            let text = format!("{prefix} reply");
+            assert!(
+                matches!(&partial[index].content, ItemContent::Text { text: body, .. } if body == &text)
+            );
+            apply(
+                &mut adapter,
+                &mut live,
+                json!({"type":"message_end","message":{
+                    "role":"assistant","timestamp":123,"content":[{"type":"text","text":text}]
+                }}),
+            );
+            let completed = live.items();
+            assert_eq!(completed.len(), index + 1);
+            assert_eq!(completed[index].id, partial[index].id);
+            assert!(
+                matches!(&completed[index].content, ItemContent::Text { text: body, .. } if body == &text)
+            );
+        }
+    }
+
+    #[test]
+    fn provider_message_ids_survive_live_updates_and_history() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        let mut adapter = Omp::default();
+        let mut live = HistoryHarness::default();
+        let first = json!({"role":"assistant","timestamp":123,"provider":"example",
+            "responseId":"reply-one","content":[{"type":"text","text":"First reply"}]});
+        let second = json!({"role":"assistant","timestamp":123,"id":"reply-two",
+            "content":[{"type":"text","text":"Second reply"}]});
+        for frame in [
+            json!({"type":"message_start","message":{"role":"assistant","timestamp":123,
+                "provider":"example","responseId":"reply-one"}}),
+            json!({"type":"message_update","message":{"role":"assistant","timestamp":123},
+                "assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"First reply"}}),
+            json!({"type":"message_end","message":first}),
+            json!({"type":"message_start","messageId":"reply-two","message":{"role":"assistant","timestamp":123}}),
+            json!({"type":"message_end","message":second}),
+        ] {
+            live.apply_step(adapter.receive(frame).unwrap());
+        }
+        let live_items = live.items();
+        assert_eq!(
+            live_items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "message:response:example:reply-one:0",
+                "message:id:reply-two:0"
+            ]
+        );
+
+        let mut reopened = Omp::default();
+        let request = reopened.history_page(None);
+        let mut saved = HistoryHarness::default();
+        saved.apply_step(
+            reopened
+                .receive(json!({"type":"response","id":request["id"],
+            "command":"get_messages_page","success":true,
+            "data":{"messages":[first,second],"nextCursor":null}}))
+                .unwrap(),
+        );
+        live.assert_matches(&mut saved);
     }
 
     #[test]
