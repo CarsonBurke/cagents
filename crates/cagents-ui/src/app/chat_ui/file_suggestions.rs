@@ -11,7 +11,8 @@ use super::completion;
 /// Recheck on composer input so even checkouts without file watches stay
 /// current, while a burst of typing shares one listing.
 const MAX_AGE: Duration = Duration::from_secs(2);
-const RETRY_AFTER: Duration = Duration::from_millis(250);
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The allocation identifies one read, even across leaving and returning to
@@ -91,6 +92,7 @@ struct Listing {
 struct Finished {
     checkout: Arc<PathBuf>,
     refresh_at: Instant,
+    next_retry_delay: Duration,
     listing: Option<Listing>,
 }
 
@@ -156,9 +158,18 @@ impl State {
         let finished = self.finished.get_or_insert(Finished {
             checkout: request.0,
             refresh_at: now,
+            next_retry_delay: INITIAL_RETRY_DELAY,
             listing: None,
         });
-        finished.refresh_at = now + if result.is_ok() { MAX_AGE } else { RETRY_AFTER };
+        let delay = if result.is_ok() {
+            finished.next_retry_delay = INITIAL_RETRY_DELAY;
+            MAX_AGE
+        } else {
+            let delay = finished.next_retry_delay;
+            finished.next_retry_delay = (delay * 2).min(MAX_RETRY_DELAY);
+            delay
+        };
+        finished.refresh_at = now + delay;
         match result {
             Ok(ReadResult::Listed(paths)) => {
                 finished.listing = Some(Listing {
@@ -263,7 +274,7 @@ mod tests {
         assert!(state.begin(checkout, completed).is_none());
 
         git(checkout, &["init"]);
-        let retry = completed + RETRY_AFTER;
+        let retry = completed + INITIAL_RETRY_DELAY;
         let request = state
             .begin(checkout, retry)
             .expect("the failed read can retry");
@@ -271,8 +282,76 @@ mod tests {
         assert!(matches!(&result, Ok(ReadResult::Listed(paths)) if paths.is_empty()));
         let completed = retry + Duration::from_secs(2);
         state.finish(checkout, request, result, completed);
-        assert!(state.begin(checkout, completed + RETRY_AFTER).is_none());
+        assert!(
+            state
+                .begin(checkout, completed + INITIAL_RETRY_DELAY)
+                .is_none()
+        );
         assert!(state.begin(checkout, completed + MAX_AGE).is_some());
+    }
+
+    #[test]
+    fn repeated_failures_double_the_retry_delay_up_to_thirty_seconds() {
+        let checkout = Path::new("/checkout");
+        let mut state = State::default();
+        let mut now = Instant::now();
+        let mut request = state.begin(checkout, now).unwrap();
+
+        for millis in [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+            state.finish(checkout, request, Err("listing failed".into()), now);
+            assert!(state.begin(checkout, now).is_none());
+            assert!(
+                state
+                    .begin(checkout, now + Duration::from_millis(millis - 1))
+                    .is_none()
+            );
+            now += Duration::from_millis(millis);
+            request = state.begin(checkout, now).unwrap();
+        }
+    }
+
+    #[test]
+    fn successful_refresh_resets_the_failure_delay_even_when_paths_are_unchanged() {
+        let checkout = Path::new("/checkout");
+        for recovered in [listed(["new.txt"]), ReadResult::Unchanged] {
+            let mut state = State::default();
+            let mut now = Instant::now();
+            let initial = state.begin(checkout, now).unwrap();
+            state.finish(checkout, initial, Ok(listed(["old.txt"])), now);
+            now += MAX_AGE;
+
+            for delay in [INITIAL_RETRY_DELAY, INITIAL_RETRY_DELAY * 2] {
+                let request = state.begin(checkout, now).unwrap();
+                state.finish(checkout, request, Err("listing failed".into()), now);
+                now += delay;
+            }
+            let request = state.begin(checkout, now).unwrap();
+            state.finish(checkout, request, Ok(recovered), now);
+            assert!(
+                state
+                    .begin(checkout, now + MAX_AGE - Duration::from_millis(1))
+                    .is_none()
+            );
+
+            now += MAX_AGE;
+            let request = state.begin(checkout, now).unwrap();
+            state.finish(checkout, request, Err("listing failed again".into()), now);
+            assert!(state.begin(checkout, now + INITIAL_RETRY_DELAY).is_some());
+        }
+    }
+
+    #[test]
+    fn a_different_checkout_retries_at_the_initial_delay() {
+        let mut state = State::default();
+        let now = Instant::now();
+        let first = Path::new("/checkout");
+        let other = Path::new("/linked-worktree");
+
+        let request = state.begin(first, now).unwrap();
+        state.finish(first, request, Err("listing failed".into()), now);
+        let request = state.begin(other, now).unwrap();
+        state.finish(other, request, Err("listing failed".into()), now);
+        assert!(state.begin(other, now + INITIAL_RETRY_DELAY).is_some());
     }
 
     #[test]
@@ -334,7 +413,7 @@ mod tests {
             before + 2
         );
         assert!(state.begin(checkout, now).is_none());
-        let now = now + RETRY_AFTER;
+        let now = now + INITIAL_RETRY_DELAY;
         let request = state.begin(checkout, now).unwrap();
         state.finish(checkout, request, Ok(listed(["src/lib.rs"])), now);
         assert_eq!(rows(&state, checkout, "src"), ["src/lib.rs"]);
