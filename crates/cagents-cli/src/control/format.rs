@@ -294,14 +294,15 @@ fn qualify_daemon_hint(message: &str, program: impl FnOnce() -> String) -> Cow<'
 }
 
 fn daemon_hint_start(message: &str) -> Option<usize> {
-    const LIST_HINTS: &[&str] = &[
+    const HINT_SUFFIXES: &[&str] = &[
         "; list them with `cagents sessions --all`",
         "; `cagents resume` lists the stopped sessions you can resume",
         "; list them with `cagents ls --channel` or `cagents ls --all`",
         "; list them with `cagents channel list`",
         ", from `cagents channel list`",
+        ". Run `cagents daemon status` to check progress.",
     ];
-    if let Some(reason) = LIST_HINTS
+    if let Some(reason) = HINT_SUFFIXES
         .iter()
         .find_map(|hint| message.strip_suffix(hint))
     {
@@ -479,6 +480,14 @@ mod tests {
         assert_eq!(
             qualify(before),
             "No session or agent matches `cagents sessions --all`; list them with `cagents --device=-desk sessions --all`"
+        );
+        let draining = "The daemon is already shutting down. It is waiting for its session processes to exit. Run `cagents daemon status` to check progress.";
+        assert_eq!(
+            qualify(draining),
+            draining.replace(
+                "`cagents daemon status`",
+                "`cagents --device=-desk daemon status`"
+            )
         );
         let at_maximum = "No room for another chat: the limit is reached.\n\nClose a chat you have finished with, then try again; `cagents chat capacity` lists the open ones. Chats that only show saved history don't count.";
         assert_eq!(
