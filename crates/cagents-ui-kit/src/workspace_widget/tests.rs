@@ -9,6 +9,26 @@ fn linux_shortcuts() -> KeyboardShortcuts {
     KeyboardShortcuts::for_platform(crate::settings::ShortcutPlatform::Linux)
 }
 
+fn is_global_shortcut_chord(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+    shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
+) -> bool {
+    let event = keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key.clone(),
+        physical_key,
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    };
+    crate::tab_history::is_chord(key, modifiers)
+        || global_shortcut_event_descriptor(&event, shortcuts, focused).is_some()
+}
+
 #[test]
 fn unfocused_file_editor_cannot_overwrite_a_finished_primary_selection() {
     use crate::repository_widget::text_editor::{Action, Content, Edit, TextEditor};
@@ -1870,12 +1890,11 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
     };
     // ChatModel appears earlier in the registry, but its new fallback must
     // not displace an action that already matched the physical digit.
-    for focused in [FocusedPane::Chat, FocusedPane::Other] {
+    for focused in [FocusedPane::Chat, FocusedPane::Other, FocusedPane::Terminal] {
         assert_eq!(
             global_shortcut(&press, &shortcuts, focused),
             Some(GlobalShortcut::RenamePane)
         );
-        assert!(is_global_shortcut_press(&press, &shortcuts, focused));
     }
 
     let workspace_symbol = KeyboardShortcuts {
@@ -1885,13 +1904,13 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
     };
     for (focused, action) in [
         (FocusedPane::Other, GlobalShortcut::RenamePane),
+        (FocusedPane::Terminal, GlobalShortcut::RenamePane),
         (FocusedPane::Chat, GlobalShortcut::ChatModel),
     ] {
         assert_eq!(
             global_shortcut(&press, &workspace_symbol, focused),
             Some(action)
         );
-        assert!(is_global_shortcut_press(&press, &workspace_symbol, focused));
     }
 
     shortcuts.rename_pane.clear();
@@ -1903,11 +1922,6 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
         global_shortcut(&press, &shortcuts, FocusedPane::Other),
         None
     );
-    assert!(!is_global_shortcut_press(
-        &press,
-        &shortcuts,
-        FocusedPane::Other
-    ));
 
     let renderer = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1920,22 +1934,39 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
         ))
         .unwrap();
     let card = CardId::new();
-    let release = keyboard::Event::KeyReleased {
+    let release = |symbol: &str, modifiers| keyboard::Event::KeyReleased {
         key: keyboard::Key::Character("1".into()),
-        modified_key: keyboard::Key::Character("!".into()),
+        modified_key: keyboard::Key::Character(symbol.into()),
         physical_key: Physical::Code(Code::Digit1),
         location: keyboard::Location::Standard,
         modifiers,
     };
     assert!(!shortcut_event_matches(
         parse_shortcut("Ctrl+Shift+!").unwrap(),
-        &release
+        &release("!", modifiers)
     ));
-    for (focused, event, captured, delivered) in [
-        (FocusedPane::Chat, press.clone(), true, false),
-        (FocusedPane::Other, press.clone(), false, true),
-        // Adding symbol press support must not introduce release capture.
-        (FocusedPane::Chat, release, false, false),
+    let control = keyboard::Modifiers::CTRL;
+    for (focused, events) in [
+        (
+            FocusedPane::Chat,
+            vec![
+                (press.clone(), true),
+                // Shift was released first, but the card never received this key down.
+                (key_press("1", Code::Digit1, control, true), true),
+                (release("1", control), true),
+                (key_press("1", Code::Digit1, control, false), false),
+                // Shift was added after the key down. The card still needs the key up.
+                (release("!", modifiers), false),
+            ],
+        ),
+        (
+            FocusedPane::Other,
+            vec![(press.clone(), false), (release("!", modifiers), false)],
+        ),
+        (
+            FocusedPane::Terminal,
+            vec![(press, false), (release("!", modifiers), false)],
+        ),
     ] {
         let mut element: Element<'_, Option<CardId>> = WorkspaceSurface::new(
             Element::new(KeyProbe(card)),
@@ -1952,21 +1983,61 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
             &renderer,
             &layout::Limits::new(viewport.size(), viewport.size()),
         );
-        let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &Event::Keyboard(event),
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
-        );
-        assert_eq!(shell.is_event_captured(), captured);
-        assert_eq!(messages.contains(&Some(card)), delivered);
+        for (event, captured) in events {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(event.clone()),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            assert_eq!(shell.is_event_captured(), captured, "{focused:?} {event:?}");
+            assert_eq!(
+                messages.contains(&Some(card)),
+                !captured,
+                "{focused:?} {event:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn azerty_number_row_matches_base_symbol_and_physical_digit_in_scope_order() {
+    use keyboard::key::{Code, Physical};
+
+    let press = keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("&".into()),
+        modified_key: keyboard::Key::Character("1".into()),
+        physical_key: Physical::Code(Code::Digit1),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        text: None,
+        repeat: false,
+    };
+    for chord in ["Ctrl+Shift+&", "Ctrl+Shift+1"] {
+        assert!(shortcut_event_matches_unmodified(
+            parse_shortcut(chord).unwrap(),
+            &press
+        ));
+    }
+    let shortcuts = KeyboardShortcuts {
+        chat_model: vec!["Ctrl+Shift+&".into()],
+        rename_pane: vec!["Ctrl+Shift+1".into()],
+        ..linux_shortcuts()
+    };
+    assert_eq!(
+        global_shortcut(&press, &shortcuts, FocusedPane::Chat),
+        Some(GlobalShortcut::ChatModel)
+    );
+    assert_eq!(
+        global_shortcut(&press, &shortcuts, FocusedPane::Terminal),
+        Some(GlobalShortcut::RenamePane)
+    );
 }
 
 #[test]
@@ -2076,7 +2147,7 @@ fn wheel_scrolls_card_content_without_moving_the_workspace() {
     );
 }
 
-/// A leaf that reports every key press it is shown, as its card.
+/// A leaf that reports every key press or release it is shown, as its card.
 struct KeyProbe(CardId);
 
 impl Widget<Option<CardId>, Theme, Renderer> for KeyProbe {
@@ -2113,7 +2184,12 @@ impl Widget<Option<CardId>, Theme, Renderer> for KeyProbe {
         shell: &mut Shell<'_, Option<CardId>>,
         _viewport: &Rectangle,
     ) {
-        if matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { .. })) {
+        if matches!(
+            event,
+            Event::Keyboard(
+                keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. }
+            )
+        ) {
             shell.publish(Some(self.0));
         }
     }
