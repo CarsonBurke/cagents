@@ -2466,6 +2466,7 @@ fn adapter() -> Codex {
         notification_revision: 0,
         busy: false,
         compaction_starting: false,
+        compacting: false,
         tracked_compaction: None,
         compaction_attribution_lost: false,
         lifecycle_revision: 0,
@@ -8958,16 +8959,23 @@ fn tracked_compaction_reports_codex_refusal_or_turn_failure() {
             )
             .unwrap();
         if starts_compacting {
-            adapter
+            let started = adapter
                 .receive(json!({"method":"item/started","params":{
                     "threadId":"thread-exact","turnId":turn,
                     "item":{"type":"contextCompaction","id":"compaction"}
                 }}))
                 .unwrap();
+            assert!(started.events.contains(&Event::Compacting(true)));
         }
         let failed = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{
             "id":turn,"status":"failed","items":[],"error":{"message":"Context was too large"}
         }}})).unwrap();
+        // A compaction is over with its turn, though Codex never completed
+        // the item; a turn that never started one says nothing of it.
+        assert_eq!(
+            failed.events.contains(&Event::Compacting(false)),
+            starts_compacting
+        );
         if starts_compacting {
             assert_eq!(
                 failed.compaction,
@@ -8980,6 +8988,50 @@ fn tracked_compaction_reports_codex_refusal_or_turn_failure() {
             ));
         }
     }
+}
+
+#[test]
+fn stale_compaction_items_cannot_change_the_current_turns_activity() {
+    let mut adapter = adapter();
+    let start = |id: &str| {
+        json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{
+            "id":id,"status":"inProgress","items":[]
+        }}})
+    };
+    let item = |method: &str, turn: &str| {
+        json!({"method":method,"params":{"threadId":"thread-exact","turnId":turn,
+            "item":{"type":"contextCompaction","id":format!("compaction-{turn}")}
+        }})
+    };
+    adapter.receive(start("old")).unwrap();
+    adapter.receive(item("item/started", "old")).unwrap();
+    assert!(
+        adapter
+            .receive(start("current"))
+            .unwrap()
+            .events
+            .contains(&Event::Compacting(false))
+    );
+    assert!(
+        adapter
+            .receive(item("item/started", "current"))
+            .unwrap()
+            .events
+            .contains(&Event::Compacting(true))
+    );
+    for step in [
+        adapter.receive(start("current")).unwrap(),
+        adapter.receive(item("item/completed", "old")).unwrap(),
+    ] {
+        assert!(!step.events.contains(&Event::Compacting(false)));
+    }
+    assert!(
+        adapter
+            .receive(item("item/completed", "current"))
+            .unwrap()
+            .events
+            .contains(&Event::Compacting(false))
+    );
 }
 
 #[test]

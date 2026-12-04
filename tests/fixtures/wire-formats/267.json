@@ -6971,6 +6971,10 @@
           {
             "Container": "cagents::chat::HistoryExtent"
           }
+        ],
+        [
+          "compacting",
+          "Bool"
         ]
       ]
     },

@@ -382,6 +382,13 @@ impl Omp {
         json!({"id":id,"type":kind})
     }
 
+    /// Whether OMP is compacting the conversation: by itself, as its events
+    /// and state report, or for a compact request, which it answers once the
+    /// compaction is done.
+    fn compacting(&self) -> Event {
+        Event::Compacting(self.activity.is_compacting() || self.compact_request.is_some())
+    }
+
     fn activity_status(&self) -> Event {
         let busy = self.activity.is_busy();
         let detail = if self.activity.is_compacting() {
@@ -1119,7 +1126,10 @@ impl Adapter for Omp {
             Command::Compact if self.compaction_pending() => {
                 return Err("OMP is waiting for a compaction reply".into());
             }
-            Command::Compact => step.writes.push(self.request("compact")),
+            Command::Compact => {
+                step.writes.push(self.request("compact"));
+                step.events.push(self.compacting());
+            }
             Command::ResumeAfterLogin { .. } => return Err("Live login verification is available for Codex chats".into()),
             Command::Refresh => return Ok(self.refresh()),
             Command::ReadTextCopy { .. } =>
@@ -1264,6 +1274,10 @@ impl Adapter for Omp {
                             &mut step,
                         );
                     }
+                    // A refused compaction is over.
+                    if command == "compact" {
+                        step.events.push(self.compacting());
+                    }
                     return Ok(step);
                 }
                 let data = &frame["data"];
@@ -1387,14 +1401,15 @@ impl Adapter for Omp {
                             id: id.into(),
                             title: session_title(&data["sessionName"]),
                         });
-                        step.events.push(if self.ready {
-                            self.activity_status()
+                        if self.ready {
+                            step.events.push(self.activity_status());
                         } else {
-                            Event::Status {
+                            step.events.push(Event::Status {
                                 busy: self.activity.is_busy(),
                                 detail: "Loading conversation".into(),
-                            }
-                        });
+                            });
+                        }
+                        step.events.push(self.compacting());
                         step.events.push(Event::Capabilities(chat::Capabilities {
                             steer: true,
                             queue: data["queuedMessages"]["followUp"].is_array(),
@@ -1593,6 +1608,9 @@ impl Adapter for Omp {
                     }
                     "set_model" | "set_thinking_level" | "compact" => {
                         step = self.refresh();
+                        if command == "compact" {
+                            step.events.push(self.compacting());
+                        }
                         if tracked_compaction {
                             // OMP replies after its manual compaction completes.
                             step.compaction = Some(CompactionOutcome::Completed);
@@ -1768,11 +1786,13 @@ impl Adapter for Omp {
             "auto_compaction_start" => {
                 self.activity.set_compacting(true);
                 step.events.push(self.activity_status());
+                step.events.push(self.compacting());
             }
             "auto_compaction_end" => {
                 self.activity.set_compacting(false);
                 step = self.refresh();
                 step.events.push(self.activity_status());
+                step.events.push(self.compacting());
             }
             "agent_end" if agent_continues(&frame) => {
                 // OMP can yield for maintenance or asynchronous delivery and
@@ -4751,6 +4771,7 @@ mod tests {
             busy: true,
             detail: "Compacting".into(),
         }));
+        assert!(compacting.events.contains(&Event::Compacting(true)));
         let compacted = adapter
             .receive(json!({"type":"auto_compaction_end","aborted":false,"willRetry":false}))
             .unwrap();
@@ -4758,6 +4779,7 @@ mod tests {
             busy: false,
             detail: "Ready".into(),
         }));
+        assert!(compacted.events.contains(&Event::Compacting(false)));
         assert!(
             !compacted
                 .events
@@ -4983,6 +5005,8 @@ mod tests {
         let requested = adapter.command(Command::Compact).unwrap();
         assert_eq!(requested.writes[0]["type"], "compact");
         assert!(adapter.compaction_pending());
+        // OMP answers once it has compacted, so it is compacting until then.
+        assert!(requested.events.contains(&Event::Compacting(true)));
         let stale = adapter
             .receive(json!({
                 "type":"response","id":"another","command":"compact","success":true,
@@ -4995,6 +5019,7 @@ mod tests {
             .unwrap();
         assert!(!adapter.compaction_pending());
         assert!(step.compaction.is_none());
+        assert!(step.events.contains(&Event::Compacting(false)));
         let kinds = step
             .writes
             .iter()
@@ -5006,6 +5031,29 @@ mod tests {
                 "the compacted session's {expected} is never asked for: {kinds:?}"
             );
         }
+    }
+
+    /// A compaction OMP refuses is over, and says so without a status of
+    /// its own.
+    #[test]
+    fn a_refused_compaction_is_over() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Omp::default()
+        };
+        let requested = adapter.command(Command::Compact).unwrap();
+        assert_eq!(requested.events, [Event::Compacting(true)]);
+        let refused = adapter
+            .receive(json!({"type":"response","id":requested.writes[0]["id"],
+                "command":"compact","success":false,"error":"Nothing to compact"}))
+            .unwrap();
+        assert!(refused.events.contains(&Event::Compacting(false)));
+        assert!(
+            !refused
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Status { .. }))
+        );
     }
 
     #[test]

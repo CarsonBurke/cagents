@@ -833,6 +833,7 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
     );
     let started = adapter.receive(compacting(0)).unwrap();
     assert_eq!(shown(&started), Some((true, COMPACTING)));
+    assert_eq!(compaction(&started), [true]);
 
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
@@ -857,6 +858,7 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
     // the request holds until the messages start.
     let ended = adapter.receive(compacted("success")).unwrap();
     assert_eq!(shown(&ended), Some((true, "Claude command queued")));
+    assert_eq!(compaction(&ended), [false]);
     assert!(states(&ended).is_empty());
     for message in [&id, &more] {
         adapter
@@ -868,6 +870,17 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
         .receive(json!({"type":"system","subtype":"status","status":"requesting"}))
         .unwrap();
     assert_eq!(shown(&request), Some((true, WORKING)));
+}
+
+/// What the step says of whether Claude Code is compacting, in order.
+fn compaction(step: &Step) -> Vec<bool> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Compacting(compacting) => Some(*compacting),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Send now pressed just before Claude Code starts compacting: the request
@@ -886,6 +899,7 @@ fn send_now_asked_before_a_compaction_starts_is_answered_during_it() {
     assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
     let started = adapter.receive(compacting(0)).unwrap();
     assert_eq!(shown(&started), Some((true, COMPACTING)));
+    assert_eq!(compaction(&started), [true]);
     assert!(states(&started).is_empty());
     let answered = answer(
         &mut adapter,
@@ -904,6 +918,7 @@ fn a_compaction_that_fails_or_is_stopped_ends_its_status() {
     adapter.receive(compacting(0)).unwrap();
     let failed = adapter.receive(compacted("failed")).unwrap();
     assert_eq!(shown(&failed), Some((true, COMPACTION_FAILED)));
+    assert_eq!(compaction(&failed), [false]);
     let request = adapter
         .receive(json!({"type":"system","subtype":"status","status":"requesting"}))
         .unwrap();
@@ -928,6 +943,7 @@ fn a_compaction_that_fails_or_is_stopped_ends_its_status() {
         Event::Status { detail, .. } if detail == COMPACTING
     )));
     assert!(!adapter.compacting);
+    assert_eq!(compaction(&settled), [false]);
     // A status cleared after the turn has ended changes nothing.
     assert!(
         adapter

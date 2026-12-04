@@ -311,8 +311,9 @@ first compacts the conversation by itself, as Claude Code does when the
 context is over its limit: it reports the `compacting` status and holds until
 `fixture-release.compacted` exists in the config directory (or for five
 minutes). A Send now pressed meanwhile is answered `delivering`, so the queue
-heading reads "goes in at Claude Code's next step" and the status line says
-Claude is compacting. Touching the release file writes the boundary and its
+heading reads "sends after compaction" and the status line says Claude is
+compacting the conversation. Hover over the disabled **Send now** to see why
+the message is waiting. Touching the release file writes the boundary and its
 summary and clears the status; everything queued then starts together. The
 release file stays, so delete it before a later Send now that should compact
 and hold again. The first line of `fixture-compaction` chooses the outcome:

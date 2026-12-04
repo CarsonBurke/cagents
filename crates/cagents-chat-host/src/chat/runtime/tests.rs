@@ -973,6 +973,30 @@ fn send_now_follows_the_provider_and_ends_with_it() {
     assert_eq!(state.send_now, None);
 }
 
+/// Whether the provider is compacting is its to report, and ends with the
+/// conversation or the provider, or a fatal error, whatever it last said.
+#[test]
+fn compaction_follows_the_provider_and_ends_with_it() {
+    let mut state = Snapshot::default();
+    let mut indices = BTreeMap::new();
+    apply_event(&mut state, &mut indices, Event::Compacting(true));
+    assert!(state.compacting);
+    apply_event(&mut state, &mut indices, Event::Compacting(false));
+    assert!(!state.compacting);
+    let reset = Event::Reset {
+        reason: "reset".into(),
+    };
+    let fatal = Event::Error {
+        message: "gone".into(),
+        fatal: true,
+    };
+    for end in [reset, fatal, Event::Exited { code: None }] {
+        apply_event(&mut state, &mut indices, Event::Compacting(true));
+        apply_event(&mut state, &mut indices, end.clone());
+        assert!(!state.compacting, "{end:?}");
+    }
+}
+
 #[test]
 fn identity_only_frames_preserve_a_name_until_actual_session_change_or_reset() {
     let mut state = Snapshot::default();

@@ -2988,6 +2988,12 @@ fn plans_commands_modes_titles_and_usage_are_published() {
         only_write(&step)["params"]["prompt"],
         json!([{"type": "text", "text": "/compact"}])
     );
+    // ACP says nothing of a compaction but the turn that runs it.
+    assert!(step.events.contains(&Event::Compacting(true)));
+    let compacted = acp
+        .receive(reply(only_write(&step), json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(compacted.events.contains(&Event::Compacting(false)));
     let step = acp
         .receive(update(
             &session,
@@ -5508,6 +5514,17 @@ fn tracked_compaction_distinguishes_acp_prompt_completion_from_compaction() {
         }),
     ))
     .unwrap();
+    let manual = acp
+        .command(Command::Slash {
+            command: "/compact".into(),
+        })
+        .unwrap();
+    assert!(manual.events.contains(&Event::Compacting(true)));
+    let done = acp
+        .receive(reply(only_write(&manual), json!({"stopReason":"end_turn"})))
+        .unwrap();
+    assert!(done.events.contains(&Event::Compacting(false)));
+
     let compact = only_write(&acp.tracked_compaction().unwrap()).clone();
     let step = acp
         .receive(reply(&compact, json!({"stopReason":"end_turn"})))
