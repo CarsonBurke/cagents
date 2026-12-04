@@ -1742,7 +1742,7 @@ fn device_project_metadata_creates_durable_sidebar_without_local_filesystem() {
     assert_eq!(row.name, metadata.name);
     let channel = shared(ChannelId::new(), &repository, "Remote work", 0);
     assert!(matches!(
-        app.adopt_shared_channel(&channel, Some(ProjectKind::Git)),
+        app.adopt_shared_channel(&channel, Some(&metadata)),
         Adoption::Applied
     ));
     assert!(
@@ -5859,6 +5859,13 @@ fn git_checkout() -> Option<tempfile::TempDir> {
 /// synthesising the message it produces, which is the one thing that would
 /// hide the flag under test.
 fn first_message(task: Task<Message>) -> Option<Message> {
+    first_matching_message(task, |_| true)
+}
+
+fn first_matching_message(
+    task: Task<Message>,
+    mut matches: impl FnMut(&Message) -> bool,
+) -> Option<Message> {
     use cosmic::iced::futures::StreamExt;
 
     let mut stream = cosmic::iced::runtime::task::into_stream(task)?;
@@ -5871,6 +5878,7 @@ fn first_message(task: Task<Message>) -> Option<Message> {
         .block_on(async move {
             while let Some(action) = stream.next().await {
                 if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) = action
+                    && matches(&message)
                 {
                     return Some(message);
                 }
@@ -6211,10 +6219,13 @@ fn a_fresh_window_adopts_the_shared_folder_kind_without_git_rediscovery() {
 }
 
 #[test]
-fn a_shared_folder_is_adopted_on_refresh_after_its_path_appears() {
+fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     let directory = tempfile::tempdir().unwrap();
     let repository = directory.path().canonicalize().unwrap().join("later");
     let mut app = super::super::tests::context_inspector_test_app(false);
+    let main = window::Id::RESERVED;
+    app.core.set_main_window_id(Some(main));
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, true))));
     let mut model = registry(Vec::new());
     model.projects.push(ModelProject {
         repository: repository.clone(),
@@ -6244,12 +6255,26 @@ fn a_shared_folder_is_adopted_on_refresh_after_its_path_appears() {
         Message::RepositoryLoaded { result: Err(_), .. }
     ));
     let notices = app.notices.entries.len();
+    app.sidebar_model.data_state = SidebarDataState::Error("An earlier picker read failed".into());
     drop(app.update(failed));
     assert_eq!(
         app.repository_load_sequence, sequence,
         "completion waits for refresh"
     );
     assert!(app.sidebar_model.projects.is_empty());
+    let unavailable = &app.sidebar_model.unavailable_projects[0];
+    assert_eq!(app.sidebar_model.data_state, SidebarDataState::Ready);
+    assert_eq!(unavailable.repository, repository);
+    assert_eq!(
+        unavailable.reason,
+        format!("No folder found at {}", repository.display())
+    );
+    assert!(app.durable.channels.is_empty());
+    assert_ne!(
+        app.refresh_subscription().units(),
+        0,
+        "the failed checkout arms the refresh wake even without an available project"
+    );
     assert_eq!(
         app.notices.entries.len(),
         notices,
@@ -6257,12 +6282,22 @@ fn a_shared_folder_is_adopted_on_refresh_after_its_path_appears() {
     );
 
     std::fs::create_dir(&repository).unwrap();
-    let loaded = first_message(
+    drop(
         app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
             model.clone(),
         ))),
+    );
+    assert_eq!(
+        app.repository_load_sequence, sequence,
+        "unchanged model reads respect backoff"
+    );
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
+    app.shared_project_recovery.make_retry_due(&repository);
+    let loaded = first_matching_message(
+        app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, true))),
+        |message| matches!(message, Message::RepositoryLoaded { .. }),
     )
-    .expect("refresh retries the same project");
+    .expect("returning focus retries the shared checkout when due");
     assert!(matches!(
         &loaded,
         Message::RepositoryLoaded { result: Ok(_), .. }
@@ -6272,6 +6307,7 @@ fn a_shared_folder_is_adopted_on_refresh_after_its_path_appears() {
     let project = app.sidebar_model.projects.first().unwrap();
     assert_eq!(project.repository, repository);
     assert_eq!(project.kind, ProjectKind::Folder);
+    assert!(app.sidebar_model.unavailable_projects.is_empty());
     assert_eq!(app.durable.channels[0].id, channel);
     assert_eq!(app.durable.channels[0].project_id, project.id);
     assert!(app.durable.cards.is_empty());
@@ -6285,7 +6321,7 @@ fn a_shared_folder_is_adopted_on_refresh_after_its_path_appears() {
 }
 
 #[test]
-fn a_shared_git_project_retries_a_failed_load_on_a_later_refresh() {
+fn a_shared_git_project_retries_on_a_refresh_tick_without_losing_focus() {
     let Some(checkout) = git_checkout() else {
         eprintln!("skipping: `git` is not available on PATH");
         return;
@@ -6303,9 +6339,8 @@ fn a_shared_git_project_retries_a_failed_load_on_a_later_refresh() {
         ordinal: 1,
     });
 
-    let failed =
-        first_message(app.update(Message::WorkspaceModelObserved(connected(model.clone()))))
-            .expect("the worker tries the existing directory");
+    let failed = first_message(app.update(Message::WorkspaceModelObserved(connected(model))))
+        .expect("the worker tries the existing directory");
     let Message::RepositoryLoaded {
         project_id: failed_id,
         result: Err(_),
@@ -6317,22 +6352,136 @@ fn a_shared_git_project_retries_a_failed_load_on_a_later_refresh() {
     let failed_id = *failed_id;
     drop(app.update(failed));
     assert!(app.sidebar_model.projects.is_empty());
+    assert_eq!(
+        app.sidebar_model.unavailable_projects[0].reason,
+        format!(
+            "Could not read Git metadata for the checkout at {}",
+            checkout.path().canonicalize().unwrap().display()
+        )
+    );
     assert!(!app.repository_generations.contains_key(&failed_id));
     assert!(!app.github_availability.contains_key(&failed_id));
-    assert!(!app.shared_repositories_in_flight.contains(&repository));
+    assert!(app.shared_project_recovery.retry_deadline().is_some());
 
     std::fs::rename(&saved_head, &head).unwrap();
-    let loaded =
-        first_message(app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(model))))
-            .expect("refresh retries after Git discovery failed");
-    assert!(matches!(
-        &loaded,
-        Message::RepositoryLoaded { result: Ok(_), .. }
-    ));
+    app.refresh_ui.focused = true;
+    app.shared_project_recovery.make_retry_due(&repository);
+    let loaded = first_message(app.update(Message::RefreshUi(refresh_ui::Action::Tick)))
+        .expect("the refresh tick retries after Git discovery failed");
+    assert!(
+        matches!(&loaded, Message::RepositoryLoaded { result: Ok(loaded), .. }
+        if matches!(loaded.github, GitHubAvailability::Loading { confirmed: None }))
+    );
     drop(app.update(loaded));
     assert_eq!(app.sidebar_model.projects.len(), 1);
     assert_eq!(app.sidebar_model.projects[0].repository, repository);
     assert_eq!(app.sidebar_model.projects[0].kind, ProjectKind::Git);
+}
+
+#[test]
+fn a_model_project_change_resets_only_its_own_backoff() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let mut model = registry(Vec::new());
+    model.projects.push(ModelProject {
+        repository: root.join("first"),
+        name: "First".into(),
+        kind: ProjectKind::Folder,
+        ordinal: 1,
+    });
+    let failed =
+        first_message(app.update(Message::WorkspaceModelObserved(connected(model.clone()))))
+            .unwrap();
+    drop(app.update(failed));
+    model.sequence += 1;
+    model.projects.push(ModelProject {
+        repository: root.join("second"),
+        name: "Second".into(),
+        kind: ProjectKind::Folder,
+        ordinal: 2,
+    });
+    let failed = first_message(
+        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
+            model.clone(),
+        ))),
+    )
+    .unwrap();
+    drop(app.update(failed));
+    assert_eq!(app.sidebar_model.unavailable_projects.len(), 2);
+
+    let sequence = app.repository_load_sequence;
+    std::fs::create_dir(&model.projects[1].repository).unwrap();
+    model.sequence += 1;
+    model.projects[1].name = "Renamed second".into();
+    let loaded = first_message(
+        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
+            model.clone(),
+        ))),
+    )
+    .unwrap();
+    assert_eq!(app.repository_load_sequence, sequence + 1);
+    drop(app.update(loaded));
+    assert!(
+        app.project_for_repository(&model.projects[1].repository)
+            .is_some()
+    );
+    assert_eq!(app.sidebar_model.unavailable_projects.len(), 1);
+    assert_eq!(
+        app.sidebar_model.unavailable_projects[0].repository,
+        model.projects[0].repository
+    );
+}
+
+#[test]
+fn closing_and_reopening_a_shared_project_fences_its_in_flight_adoption() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().canonicalize().unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let mut model = registry(Vec::new());
+    model.sequence = 1;
+    model.projects.push(ModelProject {
+        repository: repository.clone(),
+        name: "Shared folder".into(),
+        kind: ProjectKind::Folder,
+        ordinal: 1,
+    });
+    let old = first_message(app.update(Message::WorkspaceModelObserved(connected(model.clone()))))
+        .expect("the original load completes but its message remains queued");
+    let Message::RepositoryLoaded {
+        project_id,
+        result: Ok(_),
+        ..
+    } = &old
+    else {
+        panic!("the fixture checkout must load");
+    };
+    let old_id = *project_id;
+    model.sequence = 2;
+    model.projects.clear();
+    model.closed_projects.push(repository.clone());
+    drop(app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(model))));
+    assert!(app.project_ui.closed.contains(&repository));
+    assert!(!app.repository_generations.contains_key(&old_id));
+    assert!(app.shared_project_recovery.retry_deadline().is_none());
+
+    let reopen = observed_project(
+        &app.workspace_model,
+        3,
+        &repository,
+        "Shared folder",
+        ProjectKind::Folder,
+        true,
+    );
+    let new = app.update(Message::WorkspaceModelObserved(reopen));
+    assert!(!app.project_ui.closed.contains(&repository));
+    drop(app.update(old));
+    assert!(app.sidebar_model.projects.is_empty());
+    assert!(app.sidebar_model.unavailable_projects.is_empty());
+    let loaded = first_message(new).expect("reopening starts a new load");
+    drop(app.update(loaded));
+    assert_ne!(app.project_for_repository(&repository), Some(old_id));
+    assert_eq!(app.sidebar_model.projects.len(), 1);
 }
 
 #[test]
@@ -6345,7 +6494,11 @@ fn an_adopted_project_is_a_sidebar_row_and_takes_neither_a_card_nor_the_place() 
     let cards = app.durable.cards.len();
     let focused = app.workspace.focused();
     // The key the CLI and a window both derive: the common Git directory.
-    let repository = canonical_repository(&checkout.path().join(".git")).expect("an absolute key");
+    let repository = checkout
+        .path()
+        .join(".git")
+        .canonicalize()
+        .expect("an absolute key");
     app.workspace_model = WorkspaceModel {
         projects: vec![ModelProject {
             kind: Default::default(),
