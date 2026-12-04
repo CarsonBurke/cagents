@@ -176,6 +176,9 @@ if Path('broken-' + lane).exists():
         terminal_client = self.origin / "crates/cagents-terminal-client/Cargo.toml"
         terminal_client.parent.mkdir(parents=True)
         terminal_client.write_text('[package]\nname = "cagents-terminal-client"\n')
+        work_client = self.origin / "crates/cagents-work-client/Cargo.toml"
+        work_client.parent.mkdir(parents=True)
+        work_client.write_text('[package]\nname = "cagents-work-client"\n')
         terminal_ui = self.origin / "crates/cagents-ui-terminal/Cargo.toml"
         terminal_ui.parent.mkdir(parents=True)
         terminal_ui.write_text('[package]\nname = "cagents-ui-terminal"\n')
@@ -1368,6 +1371,14 @@ class LaneSelectionTests(unittest.TestCase):
             self.assertNotIn(name, sentinel.present(sentinel.LANES["host"], packages))
             self.assertIn(name, sentinel.test_command("ui", packages))
 
+    def test_work_client_checks_with_the_cli_and_application_lanes(self):
+        client = "cagents-work-client"
+        packages = {"cagents", "cagents-cli", "cagents-ui", client}
+        for lane in ("cli", "app", "browser"):
+            self.assertIn(client, sentinel.present(sentinel.LANES[lane], packages))
+        for lane in ("host", "daemon", "ui"):
+            self.assertNotIn(client, sentinel.present(sentinel.LANES[lane], packages))
+
     def test_a_commit_from_before_a_package_was_split_out_checks_without_it(self):
         lane = sentinel.LANES["browser"]
         self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui"}),
@@ -1381,7 +1392,7 @@ class LaneSelectionTests(unittest.TestCase):
                           "--features", "cagents-ui/browser-protocol-fixture"])
         self.assertNotIn("cagents-ui-settings",
                          sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-source-control", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace", "cagents-terminal-client", "cagents-ui-terminal"}),
+        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-work-client", "cagents-git-watch", "cagents-source-control", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace", "cagents-terminal-client", "cagents-ui-terminal"}),
                          lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)

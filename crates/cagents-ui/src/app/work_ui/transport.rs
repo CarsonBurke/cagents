@@ -120,13 +120,17 @@ impl Context {
 mod tests {
     use super::*;
     use crate::{
-        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, TerminalId},
         terminal_ipc::{
             ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
             ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
         },
-        work::{Board, Column, Request, Response, Scope},
+        work::{
+            Board, Column, ConversationPullRequests, ItemKey, Request, Response, Scope,
+            TranscriptCoverage,
+        },
     };
+    use cagents_work_client::{self as work_client, BOARD_TIMEOUT};
     use std::{cell::Cell, os::unix::net::UnixStream, thread, time::Duration};
 
     fn context(scoped: bool, remote: bool, no_start: bool) -> Context {
@@ -297,7 +301,7 @@ mod tests {
             response(&mut peer, &auth, ServerResponse::Accepted);
             let pin = read(&mut peer);
             assert!(
-                matches!(&pin.request, ClientRequest::Work(Request::Pin { scope: Scope::Project(path), item, column: Some(Column::Stale) }) if path == Path::new("/fixture/project") && item == "original-item")
+                matches!(&pin.request, ClientRequest::Work(Request::PinCard { repository, key: ItemKey::Branch(branch), column: Some(Column::Stale) }) if repository == Path::new("/fixture/project") && branch == "original-item")
             );
             assert_eq!(pin.proof.as_ref(), Some(&proof()));
             answer(
@@ -316,13 +320,13 @@ mod tests {
         });
         let mut client =
             captured_client(&context(true, false, false), Purpose::Mutation, stream).unwrap();
-        let failure = client
-            .pin_work_card(
-                "/fixture/project".into(),
-                "original-item".into(),
-                Some(Column::Stale),
-            )
-            .unwrap_err();
+        let failure = work_client::pin_work_card(
+            &mut client,
+            "/fixture/project".into(),
+            ItemKey::Branch("original-item".into()),
+            Some(Column::Stale),
+        )
+        .unwrap_err();
         assert!(failure.to_string().contains("scoped Work pin refused"));
         drop(client);
         server.join().unwrap();
@@ -434,20 +438,148 @@ mod tests {
                 no_start: false,
             };
             let mut client = captured_client(&context, Purpose::Read, stream).unwrap();
-            client.refresh_work_board().unwrap();
+            work_client::refresh_work_board(&mut client).unwrap();
             if !scoped {
-                client
-                    .pin_work_card("/fixture/project".into(), "original-item".into(), None)
-                    .unwrap();
+                work_client::request(
+                    &mut client,
+                    Request::Pin {
+                        scope: Scope::Project("/fixture/project".into()),
+                        item: "original-item".into(),
+                        column: None,
+                    },
+                    BOARD_TIMEOUT,
+                )
+                .unwrap();
             }
-            let (revision, current) = client.watch_work().unwrap();
+            let (revision, current) = work_client::watch_work(&mut client).unwrap();
             assert_eq!(revision, 4);
             assert_eq!(current, board());
             let hangup = client.hangup().unwrap();
             hangup.hang_up();
-            assert!(client.next_work_board(revision).is_err());
+            assert!(work_client::next_work_board(&mut client, revision).is_err());
             drop(client);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn work_watch_keeps_the_newest_early_board_and_skips_stale_pushes() {
+        let (stream, mut peer) = streams();
+        let server = thread::spawn(move || {
+            handshake(&mut peer);
+            let watch = read(&mut peer);
+            assert!(matches!(watch.request, ClientRequest::WatchWork));
+            let push = |peer: &mut UnixStream, message| {
+                write_frame(
+                    peer,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: None,
+                        proof: proof(),
+                        message,
+                    },
+                )
+                .unwrap();
+            };
+            let push_board = |peer: &mut UnixStream, revision, timestamp| {
+                push(
+                    peer,
+                    ServerMessage::WorkBoard {
+                        revision,
+                        board: Box::new(Board {
+                            generated_at_unix_ms: timestamp,
+                            ..board()
+                        }),
+                    },
+                );
+            };
+            push_board(&mut peer, 6, 60);
+            push_board(&mut peer, 5, 50);
+            response(
+                &mut peer,
+                &watch,
+                ServerResponse::Work(Response::Watching {
+                    revision: 4,
+                    board: Box::new(board()),
+                }),
+            );
+            push_board(&mut peer, 6, 61);
+            push_board(&mut peer, 7, 70);
+            push(&mut peer, ServerMessage::HostShuttingDown);
+            push_board(&mut peer, 8, 80);
+        });
+
+        let mut client =
+            captured_client(&context(false, false, false), Purpose::Read, stream).unwrap();
+        let (revision, _) = work_client::watch_work(&mut client).unwrap();
+        assert_eq!(revision, 4);
+        let (revision, early) = work_client::next_work_board(&mut client, revision).unwrap();
+        assert_eq!((revision, early.generated_at_unix_ms), (6, 60));
+        let (revision, live) = work_client::next_work_board(&mut client, revision).unwrap();
+        assert_eq!((revision, live.generated_at_unix_ms), (7, 70));
+        assert!(matches!(
+            work_client::next_work_board(&mut client, revision),
+            Err(crate::control::ControlError::ConnectionClosed)
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn conversation_watch_rejects_a_push_from_a_different_daemon() {
+        let conversation = TerminalId::new();
+        let pull_requests = ConversationPullRequests {
+            generated_at_unix_ms: 100,
+            repository: None,
+            pull_requests: vec![],
+            transcript: TranscriptCoverage::Complete,
+            forge_error: None,
+            worktrees: vec![],
+        };
+        let (stream, mut peer) = streams();
+        let server = thread::spawn(move || {
+            handshake(&mut peer);
+            let watch = read(&mut peer);
+            assert!(matches!(
+                watch.request,
+                ClientRequest::WatchConversationPullRequests { conversation: watched }
+                    if watched == conversation
+            ));
+            response(
+                &mut peer,
+                &watch,
+                ServerResponse::Work(Response::WatchingConversation {
+                    revision: 1,
+                    pull_requests: Box::new(pull_requests.clone()),
+                }),
+            );
+            write_frame(
+                &mut peer,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: None,
+                    proof: HostSessionProof {
+                        host_incarnation: HostIncarnation::new("different-daemon"),
+                        ..proof()
+                    },
+                    message: ServerMessage::ConversationPullRequests {
+                        conversation,
+                        revision: 2,
+                        pull_requests: Box::new(pull_requests),
+                    },
+                },
+            )
+            .unwrap();
+        });
+
+        let mut client =
+            captured_client(&context(false, false, false), Purpose::Read, stream).unwrap();
+        let (revision, _) =
+            work_client::watch_conversation_pull_requests(&mut client, conversation).unwrap();
+        assert_eq!(revision, 1);
+        assert!(matches!(
+            work_client::next_conversation_pull_requests(&mut client, revision),
+            Err(crate::control::ControlError::ProofMismatch)
+        ));
+        server.join().unwrap();
     }
 }

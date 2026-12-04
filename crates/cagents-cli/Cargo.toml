@@ -26,6 +26,7 @@ bench = false
 [dependencies]
 cagents-mobile-api = { path = "../mobile-api" }
 cagents-terminal-client = { path = "../cagents-terminal-client" }
+cagents-work-client = { path = "../cagents-work-client" }
 cagents = { path = "../..", default-features = false }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
