@@ -13265,7 +13265,9 @@ impl Cagents {
 
     pub(super) fn chat_start_pending(&self, card: CardId) -> bool {
         // A first message held for its channel starts once that loads.
-        self.chat_start_in_flight(card) || self.first_send_held(card)
+        self.chat_start_in_flight(card)
+            || self.first_send_held(card)
+            || self.chat_ui.fresh_starts.contains_key(&card)
     }
     /// Whether `card` has a start under way that removing it must wait out.
     /// A reopened conversation still being prepared starts once that ends.
@@ -13415,7 +13417,6 @@ impl Cagents {
     /// its runtime instead.
     pub(super) fn chat_offers_fresh_conversation(&self, card: CardId) -> bool {
         if self.chat_start_pending(card)
-            || self.chat_ui.fresh_starts.contains_key(&card)
             || self.pane_transfer_pending(card)
             || self
                 .card_state(card)

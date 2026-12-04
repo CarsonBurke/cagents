@@ -861,14 +861,12 @@ impl Cagents {
         source: &crate::chat::Session,
         draft: crate::chat::Session,
     ) -> Option<uuid::Uuid> {
-        let Some((view, before)) = self.workspace_model.views.iter().find_map(|view| {
+        let (view, before) = self.workspace_model.views.iter().find_map(|view| {
             view.panes
                 .iter()
                 .find(|pane| pane.id == card)
                 .map(|pane| (view, pane))
-        }) else {
-            return None;
-        };
+        })?;
         if !views::same_source_kind(&before.kind, &CardKind::Chat(source.clone())) {
             return None;
         }
