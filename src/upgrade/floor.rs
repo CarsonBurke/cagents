@@ -20,6 +20,8 @@ pub use rollback::{preserve_for_downgrade, restore_after_downgrade};
 
 /// The durable limit of one source's stopped-pane record.
 pub(crate) const LIMIT: u64 = 8 * 1024 * 1024;
+#[cfg(any(feature = "host", test))]
+const ROLLBACK_DIRECTORY: &str = "rollback-history";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
@@ -55,10 +57,17 @@ struct StoppedQueue {
     queue: Box<serde_json::value::RawValue>,
 }
 
-#[cfg(any(feature = "host", test))]
 impl StoppedQueue {
+    #[cfg(any(feature = "host", test))]
     fn names(&self, source: &Session) -> bool {
         &self.original == source || &self.current == source
+    }
+
+    fn belongs_to(&self, record: &Record) -> bool {
+        self.original.id == self.current.id
+            && self.original.proof.as_ref() == Some(&record.source)
+            && record.chats.contains(&self.current)
+            && record.aliases.contains(&self.original)
     }
 }
 
@@ -169,11 +178,20 @@ impl Record {
     /// Save recovery placeholders only when the ledger has no page for the
     /// same exact source conversation.
     pub fn save_with_page_fallbacks(&self, fallback_pages: &[TerminalId]) -> Result<(), String> {
-        let directory = directory()?;
-        crate::secure_file::prepare_private_directory(&directory).map_err(|e| e.to_string())?;
-        let root = crate::fs_safety::Root::open(&directory).map_err(|e| e.to_string())?;
+        self.save_with_page_fallbacks_at(&directory()?, fallback_pages)?;
+        load().map(|_| ())
+    }
+
+    pub(crate) fn save_with_page_fallbacks_at(
+        &self,
+        directory: &Path,
+        fallback_pages: &[TerminalId],
+    ) -> Result<(), String> {
+        crate::secure_file::prepare_private_directory(directory).map_err(|e| e.to_string())?;
+        let root = crate::fs_safety::Root::open(directory).map_err(|e| e.to_string())?;
         let mut record = self.clone();
-        if let Some(previous) = record_for_source(&record.source)? {
+        let queues = std::mem::take(&mut record.exited_queues);
+        if let Some(previous) = read_source_record(&root, &record.source)? {
             record.absorb(previous, fallback_pages);
         }
         if !record.source.is_complete()
@@ -181,16 +199,18 @@ impl Record {
                 .chats
                 .iter()
                 .any(|chat| chat.proof.as_ref() != Some(&record.source))
-            || record.exited_queues.iter().any(|saved| {
-                !record.chats.contains(&saved.current)
-                    || !record.aliases.contains(&saved.original)
-                    || saved.original.proof.as_ref() != Some(&record.source)
-            })
+            || record
+                .exited_queues
+                .iter()
+                .chain(&queues)
+                .any(|saved| !saved.belongs_to(&record))
         {
             return Err("Stopped update panes have no exact source proof".into());
         }
         record.write_to(&root)?;
-        load().map(|_| ())
+        // A new transfer can replace a companion only after its stopped-pane
+        // evidence is durable. A failed ledger write leaves custody intact.
+        record.write_queues(&root, &queues)
     }
 
     /// Join evidence retained earlier for the same source, as saving does.
@@ -265,6 +285,7 @@ impl Record {
         if let Some(previous) = record_for_source(&record.source)? {
             record.absorb(previous, fallback_pages);
         }
+        record.exited_queues.clear();
         record.identity_size()
     }
 
@@ -299,24 +320,64 @@ impl Record {
     }
 
     fn write_to(&self, root: &crate::fs_safety::Root) -> Result<(), String> {
-        let bytes = self.clone().encode_capture()?;
+        self.write_with(root, Self::encode_capture)
+    }
+
+    fn write_with(
+        &self,
+        root: &crate::fs_safety::Root,
+        encode: impl FnOnce(&mut Self) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        let mut record = self.clone();
+        let queues = std::mem::take(&mut record.exited_queues);
+        let bytes = encode(&mut record)?;
+        // Publish legacy inline queues before replacing the only record
+        // that can recover them. Each companion has its own byte limit.
+        self.write_queues(root, &queues)?;
         self.write_encoded_to(root, &bytes)
+    }
+
+    fn write_queues(
+        &self,
+        root: &crate::fs_safety::Root,
+        queues: &[StoppedQueue],
+    ) -> Result<(), String> {
+        if queues.is_empty() {
+            return Ok(());
+        }
+        let name = self.file_name()?;
+        for queue in queues {
+            let path = queue_path(Path::new(&name), queue.current.id);
+            let bytes = serde_json::to_vec(queue).map_err(|error| error.to_string())?;
+            if bytes.len() as u64 > LIMIT {
+                return Err("Stopped pane queue exceeds its durable limit".into());
+            }
+            write_private(root, path.as_os_str(), &bytes)?;
+        }
+        Ok(())
     }
 
     fn write_encoded_to(&self, root: &crate::fs_safety::Root, bytes: &[u8]) -> Result<(), String> {
         let name = self.file_name()?;
-        let (mut file, temporary) =
-            crate::fs_safety::create_temporary_in(root, 0o600).map_err(|e| e.to_string())?;
-        let result = (|| {
-            file.write_all(bytes).map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-            crate::fs_safety::rename_within(root, &temporary, OsStr::new(&name))
-                .map_err(|e| e.to_string())?;
-            crate::fs_safety::sync_directory(root).map_err(|e| e.to_string())
-        })();
-        let _ = crate::fs_safety::unlink_within(root, &temporary);
-        result
+        write_private(root, OsStr::new(&name), bytes)
     }
+}
+
+fn queue_path(record_path: &Path, id: TerminalId) -> PathBuf {
+    record_path.with_extension(format!("{id}.queue"))
+}
+
+fn write_private(root: &crate::fs_safety::Root, name: &OsStr, bytes: &[u8]) -> Result<(), String> {
+    let (mut file, temporary) =
+        crate::fs_safety::create_temporary_in(root, 0o600).map_err(|e| e.to_string())?;
+    let result = (|| {
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        crate::fs_safety::rename_within(root, &temporary, name).map_err(|e| e.to_string())?;
+        crate::fs_safety::sync_directory(root).map_err(|e| e.to_string())
+    })();
+    let _ = crate::fs_safety::unlink_within(root, &temporary);
+    result
 }
 
 impl Ledger {
@@ -482,7 +543,7 @@ impl Ledger {
 /// keep the source whose recovery is being verified by this startup.
 #[cfg(feature = "host")]
 pub fn prune_unreferenced(
-    referenced: &std::collections::BTreeSet<TerminalId>,
+    referenced: impl FnOnce() -> Result<std::collections::BTreeSet<TerminalId>, String>,
     recovering: Option<&HostSessionProof>,
 ) -> Result<(), String> {
     let paths = crate::daemon::RuntimePaths::discover().ok();
@@ -497,30 +558,92 @@ pub fn prune_unreferenced(
 #[cfg(any(feature = "host", test))]
 fn prune_at(
     directory: &Path,
-    referenced: &std::collections::BTreeSet<TerminalId>,
+    referenced: impl FnOnce() -> Result<std::collections::BTreeSet<TerminalId>, String>,
     mut keep_source: impl FnMut(&HostSessionProof) -> bool,
 ) -> Result<(), String> {
     let Some(root) = open_directory(directory)? else {
         return Ok(());
     };
     let mut removed = false;
-    for path in record_paths(directory)? {
+    // New companions are published after their durable ledger entry. Take
+    // the companion candidates first so a newer ledger can only keep more.
+    let mut unclaimed_queues = queue_files(directory)?;
+    let mut paths = record_paths(directory)?.peekable();
+    let referenced = if paths.peek().is_some() {
+        referenced()?
+    } else {
+        Default::default()
+    };
+    for path in paths {
         let path = path?;
         let mut record = read_record(&root, &path, true)?;
-        if keep_source(&record.source) {
-            continue;
+        if !keep_source(&record.source) {
+            let changed = record.prune_allocations(&referenced);
+            if record.chats.is_empty() && record.terminals.is_empty() {
+                crate::fs_safety::unlink_within(&root, OsStr::new(&record.file_name()?))
+                    .map_err(|error| error.to_string())?;
+                removed = true;
+            } else if changed {
+                record.write_to(&root)?;
+            }
         }
-        let changed = record.prune_allocations(referenced);
-        if record.chats.is_empty() && record.terminals.is_empty() {
-            crate::fs_safety::unlink_within(&root, OsStr::new(&record.file_name()?))
-                .map_err(|error| error.to_string())?;
-            removed = true;
-        } else if changed {
-            record.write_to(&root)?;
+        for chat in &record.chats {
+            unclaimed_queues.remove(&queue_path(&path, chat.id));
         }
     }
     if removed {
         crate::fs_safety::sync_directory(&root).map_err(|error| error.to_string())?;
+    }
+    prune_queue_files(directory, &root, unclaimed_queues)
+}
+
+#[cfg(any(feature = "host", test))]
+fn queue_files(directory: &Path) -> Result<std::collections::HashMap<PathBuf, String>, String> {
+    let mut queues = std::collections::HashMap::new();
+    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        if let Some((source, id)) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".queue"))
+            .and_then(|name| name.split_once('.'))
+            && source.len() == 64
+            && source.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && uuid::Uuid::parse_str(id).is_ok()
+        {
+            queues.insert(entry.path(), source.to_owned());
+        }
+    }
+    Ok(queues)
+}
+
+#[cfg(any(feature = "host", test))]
+fn prune_queue_files(
+    directory: &Path,
+    root: &crate::fs_safety::Root,
+    unclaimed: std::collections::HashMap<PathBuf, String>,
+) -> Result<(), String> {
+    let mut removed = false;
+    for (path, source) in unclaimed {
+        // A rollback backup can still restore the exact pane, even when the
+        // downgraded writer already removed it from the ordinary ledger.
+        if directory
+            .join(ROLLBACK_DIRECTORY)
+            .join(format!("{source}.json"))
+            .try_exists()
+            .map_err(|error| error.to_string())?
+        {
+            continue;
+        }
+        let name = path.file_name().ok_or("Invalid stopped queue file name")?;
+        match crate::fs_safety::unlink_within(root, name) {
+            Ok(()) => removed = true,
+            Err(error) if error.is_not_found() => (),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    if removed {
+        crate::fs_safety::sync_directory(root).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -707,20 +830,9 @@ fn read_record_with_cache(
     snapshots: bool,
     cache: Option<(&mut IndexCache, i64)>,
 ) -> Result<Record, String> {
-    let mut file = crate::fs_safety::open_beneath(
-        root,
-        Path::new(path.file_name().ok_or("Invalid stopped update record")?),
-    )
-    .map_err(|error| error.to_string())?;
-    let metadata = file.metadata().map_err(|error| error.to_string())?;
-    if !metadata.is_file()
-        || metadata.uid() != crate::daemon::current_uid()
-        || metadata.mode() & 0o077 != 0
-        || metadata.nlink() != 1
-        || metadata.len() > LIMIT
-    {
-        return Err("Unsafe stopped update pane record".into());
-    }
+    let Some((file, metadata)) = open_private(root, path)? else {
+        return Err("Stopped update pane record disappeared".into());
+    };
     let stamp = FileStamp::from_metadata(&metadata);
     if !snapshots
         && let Some((cache, _)) = cache.as_ref()
@@ -731,14 +843,7 @@ fn read_record_with_cache(
     }
     #[cfg(test)]
     INDEX_CACHE_MISSES.with(|misses| misses.set(misses.get() + 1));
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > LIMIT {
-        return Err("Stopped update pane record exceeds its limit".into());
-    }
+    let bytes = read_bounded(file)?;
     let record: Record = if snapshots {
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?
     } else {
@@ -767,6 +872,39 @@ fn read_record_with_cache(
         );
     }
     Ok(record)
+}
+
+fn open_private(
+    root: &crate::fs_safety::Root,
+    path: &Path,
+) -> Result<Option<(fs::File, fs::Metadata)>, String> {
+    let name = Path::new(path.file_name().ok_or("Invalid stopped update record")?);
+    let file = match crate::fs_safety::open_beneath(root, name) {
+        Ok(file) => file,
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file()
+        || metadata.uid() != crate::daemon::current_uid()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > LIMIT
+    {
+        return Err("Unsafe stopped update pane record".into());
+    }
+    Ok(Some((file, metadata)))
+}
+
+fn read_bounded(file: fs::File) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Stopped update pane record exceeds its limit".into());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -810,11 +948,21 @@ pub fn record_for_source(source: &HostSessionProof) -> Result<Option<Record>, St
     let Some(root) = open_directory(&directory)? else {
         return Ok(None);
     };
-    let path = directory.join(Record::new(source.clone(), Vec::new(), Vec::new()).file_name()?);
-    if !path.try_exists().map_err(|error| error.to_string())? {
-        return Ok(None);
+    read_source_record(&root, source)
+}
+
+fn read_source_record(
+    root: &crate::fs_safety::Root,
+    source: &HostSessionProof,
+) -> Result<Option<Record>, String> {
+    let name = Record::new(source.clone(), Vec::new(), Vec::new()).file_name()?;
+    let path = Path::new(&name);
+    match crate::fs_safety::metadata_beneath(root, path) {
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => (),
     }
-    let record = read_record(&root, &path, true)?;
+    let record = read_record(root, path, true)?;
     if record.source != *source {
         return Err("Stopped update record changed its source".into());
     }
@@ -841,10 +989,13 @@ pub fn exited_queue(source: &Session) -> Result<Option<ExitedQueue>, String> {
     let Some(proof) = &source.proof else {
         return Ok(None);
     };
-    let Some(record) = record_for_source(proof)? else {
+    let Some(root) = open_directory(&directory()?)? else {
         return Ok(None);
     };
-    record.exited_queue(source)
+    let Some(record) = read_source_record(&root, proof)? else {
+        return Ok(None);
+    };
+    record.exited_queue(&root, source)
 }
 
 #[cfg(test)]
@@ -882,6 +1033,7 @@ mod tests {
     #[test]
     fn the_stopped_pane_keeps_the_exact_exited_queue_through_save_and_prune() {
         let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        crate::secure_file::prepare_private_directory(directory.path()).unwrap();
         let root = crate::fs_safety::Root::open(directory.path()).unwrap();
         let mut original = chat();
         original.launch.session_id = None;
@@ -925,11 +1077,79 @@ mod tests {
         let path = directory.path().join(refreshed.file_name().unwrap());
         let mut saved = read_record(&root, &path, true).unwrap();
         assert!(saved.snapshots[0].snapshot.queued_messages.is_empty());
-        assert_eq!(saved.exited_queue(&original).unwrap(), Some(queue.clone()));
-        assert_eq!(saved.exited_queue(&current).unwrap(), Some(queue));
-        assert_eq!(saved.exited_queue(&display_alias).unwrap(), None);
+        assert_eq!(
+            saved.exited_queue(&root, &original).unwrap(),
+            Some(queue.clone())
+        );
+        assert_eq!(saved.exited_queue(&root, &current).unwrap(), Some(queue));
+        assert_eq!(saved.exited_queue(&root, &display_alias).unwrap(), None);
         assert!(saved.prune_allocations(&Default::default()));
-        assert_eq!(saved.exited_queue(&original).unwrap(), None);
+        assert_eq!(saved.exited_queue(&root, &original).unwrap(), None);
+        let companion = queue_path(&path, original.id);
+        assert!(companion.exists());
+        prune_at(directory.path(), || Ok(Default::default()), |_| false).unwrap();
+        assert!(!companion.exists());
+        fs::write(&companion, b"orphan after rollback").unwrap();
+        prune_at(
+            directory.path(),
+            || panic!("no ledger to inspect"),
+            |_| false,
+        )
+        .unwrap();
+        assert!(!companion.exists());
+    }
+
+    #[test]
+    fn a_legacy_inline_queue_cannot_block_a_later_required_save() {
+        use crate::chat::QueuedMessage;
+
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = crate::fs_safety::Root::open(directory.path()).unwrap();
+        let original = chat();
+        let mut legacy = Record::new(source(), vec![original.clone()], vec![]);
+        legacy
+            .acknowledge_snapshot(&original, Default::default())
+            .unwrap();
+        let queue = ExitedQueue {
+            // The exact text fits the wire page. JSON escapes double its size.
+            messages: (0..96)
+                .map(|id| {
+                    QueuedMessage::new(
+                        format!("held-{id}"),
+                        "\n".repeat(QueuedMessage::PREVIEW_BYTES),
+                    )
+                })
+                .collect(),
+            confirmed_session: original.launch.session_id.clone(),
+            account_scope: None,
+        };
+        assert!(legacy.retain_exited_queue(&original, queue.clone()));
+        let bytes = legacy.encode_capture().unwrap();
+        legacy.write_encoded_to(&root, &bytes).unwrap();
+        assert_eq!(
+            legacy.exited_queue(&root, &original).unwrap(),
+            Some(queue.clone())
+        );
+
+        let later: Vec<_> = (0..96)
+            .map(|_| {
+                let mut pane = chat();
+                pane.launch.recipe.arguments.push("i".repeat(64 * 1024));
+                pane
+            })
+            .collect();
+        let required = Record::new(source(), later.clone(), vec![]);
+        let mut merged = required.clone();
+        merged.absorb(legacy, &[]);
+        assert!(merged.identity_size().unwrap() > LIMIT as usize);
+        required
+            .save_with_page_fallbacks_at(directory.path(), &[])
+            .unwrap();
+
+        let saved = read_source_record(&root, &source()).unwrap().unwrap();
+        assert_eq!(&saved.chats[..later.len()], later.as_slice());
+        assert!(saved.exited_queues.is_empty());
+        assert_eq!(saved.exited_queue(&root, &original).unwrap(), Some(queue));
     }
     #[test]
     fn an_exact_issued_display_alias_can_resolve_only_its_stopped_chat() {
@@ -1188,13 +1408,13 @@ mod tests {
                 .all(|record| record.snapshots.is_empty())
         );
         assert!(serde_json::to_vec(&ledger.records).unwrap().len() < 64 * 1024);
-        prune_at(directory.path(), &Default::default(), |_| true).unwrap();
+        prune_at(directory.path(), || Ok(Default::default()), |_| true).unwrap();
         assert_eq!(
             load_at(directory.path()).unwrap().records.len(),
             3,
             "an installed source keeps its evidence until its windows flush"
         );
-        prune_at(directory.path(), &Default::default(), |_| false).unwrap();
+        prune_at(directory.path(), || Ok(Default::default()), |_| false).unwrap();
         assert!(load_at(directory.path()).unwrap().records.is_empty());
     }
 
@@ -1279,16 +1499,42 @@ impl Record {
     }
 
     #[cfg(any(feature = "host", test))]
-    fn exited_queue(&self, source: &Session) -> Result<Option<ExitedQueue>, String> {
-        self.exited_queues
+    fn exited_queue(
+        &self,
+        root: &crate::fs_safety::Root,
+        source: &Session,
+    ) -> Result<Option<ExitedQueue>, String> {
+        if let Some(saved) = self
+            .exited_queues
             .iter()
-            .find(|saved| {
-                saved.names(source)
-                    && self.chats.contains(&saved.current)
-                    && self.aliases.contains(&saved.original)
-            })
+            .find(|saved| saved.names(source) && saved.belongs_to(self))
+        {
+            return serde_json::from_str(saved.queue.get())
+                .map(Some)
+                .map_err(|error| error.to_string());
+        }
+        self.read_queue_companion(root, source)?
             .map(|saved| serde_json::from_str(saved.queue.get()).map_err(|error| error.to_string()))
             .transpose()
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn read_queue_companion(
+        &self,
+        root: &crate::fs_safety::Root,
+        source: &Session,
+    ) -> Result<Option<StoppedQueue>, String> {
+        if !self.chats.contains(source) && !self.aliases.contains(source) {
+            return Ok(None);
+        }
+        let name = self.file_name()?;
+        let path = queue_path(Path::new(&name), source.id);
+        let Some((file, _)) = open_private(root, &path)? else {
+            return Ok(None);
+        };
+        let saved: StoppedQueue =
+            serde_json::from_slice(&read_bounded(file)?).map_err(|error| error.to_string())?;
+        Ok((saved.names(source) && saved.belongs_to(self)).then_some(saved))
     }
 
     /// A descriptor of a stopped pane captured before the source learned its
