@@ -195,6 +195,7 @@ impl Snapshot {
                 .collect(),
             card_indices: app
                 .card_indices
+                .positions
                 .iter()
                 .map(|(card, index)| (*card, *index))
                 .collect(),
@@ -432,6 +433,7 @@ impl Cagents {
                     )
                     | Message::Repository(
                         RepositoryAction::EditorAction { .. }
+                            | RepositoryAction::ClipboardPasteRead { .. }
                             | RepositoryAction::DiffViewport { .. }
                             | RepositoryAction::PreviewViewport { .. }
                             | RepositoryAction::Language {

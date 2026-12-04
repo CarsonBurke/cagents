@@ -302,10 +302,12 @@ fn assert_successor(successor: Successor) {
         db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
     }
     if let Some(reason) = match successor {
-        Successor::MovedWorktree | Successor::CloseDuringSettlement | Successor::Accepted => None,
+        Successor::MovedWorktree
+        | Successor::CloseDuringSettlement
+        | Successor::BrokenStdin { .. }
+        | Successor::Accepted => None,
         Successor::ReadOnlyStore => Some("readonly"),
         Successor::SecondItem => Some(SECOND_ITEM_FAILURE),
-        Successor::BrokenStdin { .. } => Some("Provider stdin:"),
     } {
         let failure = handle.failure();
         assert!(
@@ -313,6 +315,17 @@ fn assert_successor(successor: Successor) {
                 .as_deref()
                 .is_some_and(|error| error.contains(reason)),
             "expected the successor projection to fail with {reason:?}, got {failure:?}",
+        );
+    }
+    if matches!(successor, Successor::BrokenStdin { .. }) {
+        let failure = handle.failure();
+        // Exit readiness can arrive before the poll pass sees the broken pipe.
+        assert!(
+            failure.as_deref().is_some_and(|error| {
+                error.contains("Provider stdin:")
+                    || error.contains("Provider exited before accepting queued input")
+            }),
+            "expected an incomplete send, got {failure:?}",
         );
     }
     assert!(

@@ -940,14 +940,14 @@ pub fn global_shortcut(
     let keyboard::Event::KeyPressed { repeat, .. } = event else {
         return None;
     };
-    let descriptor = global_shortcut_event_descriptor(event, shortcuts)?;
-    (descriptor.scope.applies_to(focused) && (!*repeat || descriptor.repeatable))
-        .then_some(descriptor.action)
+    let descriptor = global_shortcut_event_descriptor(event, shortcuts, focused)?;
+    (!*repeat || descriptor.repeatable).then_some(descriptor.action)
 }
 
 fn global_shortcut_event_descriptor(
     event: &keyboard::Event,
     shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
 ) -> Option<&'static ShortcutDescriptor> {
     let keyboard::Event::KeyPressed {
         key,
@@ -959,12 +959,13 @@ fn global_shortcut_event_descriptor(
     else {
         return None;
     };
-    // Preserve the existing action precedence across the whole registry before
-    // considering the symbol produced by Shift (for example 1 versus !).
-    global_shortcut_descriptor(key, *physical_key, *modifiers, shortcuts).or_else(|| {
-        (modified_key != key)
-            .then(|| global_shortcut_descriptor(modified_key, *physical_key, *modifiers, shortcuts))
-            .flatten()
+    // Try every eligible base-key binding before considering the symbol
+    // produced by Shift (for example 1 versus !).
+    global_shortcut_descriptor(key, *physical_key, *modifiers, shortcuts, focused).or_else(|| {
+        if modified_key == key {
+            return None;
+        }
+        global_shortcut_descriptor(modified_key, *physical_key, *modifiers, shortcuts, focused)
     })
 }
 
@@ -977,8 +978,7 @@ fn is_global_shortcut_press(
         return false;
     };
     crate::tab_history::is_chord(key, *modifiers)
-        || global_shortcut_event_descriptor(event, shortcuts)
-            .is_some_and(|descriptor| descriptor.scope.applies_to(focused))
+        || global_shortcut_event_descriptor(event, shortcuts, focused).is_some()
 }
 
 /// Whether a chord is withheld from the process inside a card: whether it is
@@ -993,8 +993,7 @@ pub(crate) fn is_global_shortcut_chord(
     focused: FocusedPane,
 ) -> bool {
     crate::tab_history::is_chord(key, modifiers)
-        || global_shortcut_descriptor(key, physical_key, modifiers, shortcuts)
-            .is_some_and(|descriptor| descriptor.scope.applies_to(focused))
+        || global_shortcut_descriptor(key, physical_key, modifiers, shortcuts, focused).is_some()
 }
 
 fn global_shortcut_descriptor(
@@ -1002,14 +1001,17 @@ fn global_shortcut_descriptor(
     physical_key: keyboard::key::Physical,
     modifiers: keyboard::Modifiers,
     shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
 ) -> Option<&'static ShortcutDescriptor> {
     GLOBAL_SHORTCUT_DESCRIPTORS.iter().find(|descriptor| {
-        shortcut_keys(descriptor.action, shortcuts)
-            .iter()
-            .any(|chord| {
-                parse_shortcut(chord)
-                    .is_ok_and(|binding| shortcut_matches(binding, key, physical_key, modifiers))
-            })
+        descriptor.scope.applies_to(focused)
+            && shortcut_keys(descriptor.action, shortcuts)
+                .iter()
+                .any(|chord| {
+                    parse_shortcut(chord).is_ok_and(|binding| {
+                        shortcut_matches(binding, key, physical_key, modifiers)
+                    })
+                })
     })
 }
 

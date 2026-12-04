@@ -7,6 +7,7 @@ mod branch_ui;
 mod browser_import_ui;
 #[cfg(feature = "integrated-browser")]
 mod browser_menu;
+mod card_index;
 #[cfg(test)]
 mod channel_open_workload;
 mod channel_ui;
@@ -69,6 +70,7 @@ mod pull_request_ui;
 mod question_tests;
 #[cfg(test)]
 mod reconcile_oracle;
+mod reconciliation_timing;
 mod refresh_ui;
 mod repository_loaded;
 mod repository_ui;
@@ -4826,17 +4828,7 @@ pub struct Cagents {
     terminal_context: Option<terminal_ui::Context>,
     terminal_paste: Option<(CardId, String)>,
     card_chrome: HashMap<CardId, CardChrome>,
-    card_indices: HashMap<CardId, usize>,
-    /// The closed cards showing each terminal session, from the same
-    /// workspace as `card_indices`, so a lookup by session needs no walk of
-    /// the workspace's whole card history.
-    closed_cards_by_terminal: HashMap<TerminalId, Vec<CardId>>,
-    /// The workspace `card_indices` was built from. Holding it weakly pins
-    /// its allocation, so a changed workspace always has a different address.
-    card_indices_source: std::sync::Weak<WorkspaceState>,
-    /// The workspace `sync_chrome` last dropped departed cards' terminal
-    /// numbers against, pinned as `card_indices_source` is.
-    terminal_ordinals_source: std::sync::Weak<WorkspaceState>,
+    card_indices: card_index::CardIndex,
     navigation_cache: sidebar::NavigationCache,
     /// Where each folder Projects lists sits, for the inspectors' activity
     /// blocks to name a pane's place without scanning every project.
@@ -4940,9 +4932,13 @@ pub struct Cagents {
     workspace_model: workspace_model_sync::WindowModel,
     /// The browser panes agent sessions opened, as this window knows them.
     browser_agents: browser_agents::State,
-    /// Repositories this window has already been asked to open on the shared
-    /// model's behalf. Asking twice would mint a second project on one checkout.
-    workspace_model_opens: HashSet<PathBuf>,
+    /// Shared local checkouts with an adoption load in flight.
+    shared_repositories_in_flight: HashSet<PathBuf>,
+    /// The original model key for each provisional local project ID.
+    shared_repository_loads: HashMap<ProjectId, PathBuf>,
+    /// Unavailable checkouts wait for a full workspace refresh, so settling
+    /// another repository's load does not immediately retry them.
+    shared_repository_retries: HashSet<PathBuf>,
     workspace_model_rx: async_channel::Receiver<workspace_model_sync::ModelUpdate>,
     workspace_model_tx: workspace_model_sync::ModelPublisher,
     activation_rx: async_channel::Receiver<instance::UiActivation>,
@@ -8551,16 +8547,7 @@ impl Cagents {
     }
 
     fn card_index(&self, id: CardId) -> Option<usize> {
-        self.card_indices
-            .get(&id)
-            .copied()
-            .filter(|index| {
-                self.durable
-                    .cards
-                    .get(*index)
-                    .is_some_and(|card| card.id == id)
-            })
-            .or_else(|| self.durable.cards.iter().position(|card| card.id == id))
+        self.card_indices.position(&self.durable.cards, id)
     }
 
     /// Copy-on-write access; callers must confirm a change is needed first, as
@@ -8617,13 +8604,6 @@ impl Cagents {
     fn presence_mut(&mut self, id: CardId) -> Option<&mut PanePresence> {
         self.card_index(id)?;
         Some(self.presence.entry(id).or_default())
-    }
-
-    /// The presence of every card still in the workspace. Runs whenever the
-    /// card index is rebuilt, which is after every change to the card list.
-    fn prune_presence(&mut self) {
-        self.presence
-            .retain(|id, _| self.card_indices.contains_key(id));
     }
 
     /// The terminal a card shows, once the card is not in the middle of
@@ -8702,48 +8682,19 @@ impl Cagents {
         false
     }
 
-    /// Rebuilds `card_indices` when the durable workspace is not the one it was
-    /// built from. Copy-on-write gives every changed workspace a new address,
-    /// and the weak reference keeps the old address from being reused.
     fn index_cards(&mut self) {
-        if self.card_indices_source.as_ptr() == Arc::as_ptr(&self.durable) {
-            return;
+        if self.card_indices.rebuild(&self.durable.cards) {
+            #[cfg(test)]
+            terminal_output_tests::record_card_index();
+            self.presence
+                .retain(|id, _| self.card_indices.positions.contains_key(id));
         }
-        #[cfg(test)]
-        terminal_output_tests::record_card_index();
-        self.card_indices_source = Arc::downgrade(&self.durable);
-        self.card_indices.clear();
-        self.closed_cards_by_terminal.clear();
-        for (index, card) in self.durable.cards.iter().enumerate() {
-            self.card_indices.insert(card.id, index);
-            if !card.existence.is_open()
-                && let CardKind::Terminal(session) = &card.kind
-            {
-                self.closed_cards_by_terminal
-                    .entry(session.id)
-                    .or_default()
-                    .push(card.id);
-            }
-        }
-        self.prune_presence();
     }
 
-    /// Whether a closed card other than `card` shows `terminal`. The index
-    /// answers while it is current; a pass that changed the workspace since
-    /// asks the cards themselves, rather than rebuilding every index once
-    /// per pane it restores.
+    /// Whether a closed card other than `card` shows `terminal`.
     fn closed_terminal_elsewhere(&self, card: CardId, terminal: TerminalId) -> bool {
-        if self.card_indices_source.as_ptr() == Arc::as_ptr(&self.durable) {
-            return self
-                .closed_cards_by_terminal
-                .get(&terminal)
-                .is_some_and(|cards| cards.iter().any(|closed| *closed != card));
-        }
-        self.durable.cards.iter().any(|source| {
-            source.id != card
-                && !source.existence.is_open()
-                && matches!(&source.kind, CardKind::Terminal(session) if session.id == terminal)
-        })
+        self.card_indices
+            .closed_terminal_elsewhere(&self.durable.cards, card, terminal)
     }
 
     /// Rebuilds everything the workspace derives for the sidebar, the panes'
@@ -8809,6 +8760,11 @@ impl Cagents {
     /// window. It visits only cards that wear chrome (`wears_chrome`), so it
     /// costs what the window can show rather than every card it ever held.
     fn sync_chrome(&mut self) -> Task<Message> {
+        self.sync_chrome_with_ordinals(false)
+    }
+
+    fn sync_chrome_with_ordinals(&mut self, force_ordinals: bool) -> Task<Message> {
+        let _timing = reconciliation_timing::measure(reconciliation_timing::Stage::Chrome);
         #[cfg(test)]
         terminal_output_tests::record_chrome();
         self.follow_hovered_tab();
@@ -8817,44 +8773,10 @@ impl Cagents {
         self.terminal_find
             .retain(|card, _| self.cards.contains_key(card));
         self.index_cards();
-        // A moved worktree keeps its pane numbers. Reconcile its new scope's
-        // counter before minting a number, including when insertion precedes
-        // an existing pane in the saved order.
-        if self.durable.cards.iter().any(|card| {
-            matches!(card.kind, CardKind::Terminal(_))
-                && !self.chrome_ui.terminal_ordinals.contains_key(&card.id)
-        }) {
-            for card in &self.durable.cards {
-                if let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id).copied() {
-                    let scope = self
-                        .unchanneled_card_worktree(card)
-                        .unwrap_or_else(|| Path::new(""))
-                        .to_owned();
-                    let next = self
-                        .chrome_ui
-                        .terminal_next_ordinals
-                        .entry(scope)
-                        .or_default();
-                    *next = (*next).max(ordinal);
-                }
-            }
-        }
-        for card in &self.durable.cards {
-            if matches!(card.kind, CardKind::Terminal(_))
-                && !self.chrome_ui.terminal_ordinals.contains_key(&card.id)
-            {
-                let scope = self
-                    .unchanneled_card_worktree(card)
-                    .unwrap_or_else(|| Path::new(""))
-                    .to_owned();
-                let next = self
-                    .chrome_ui
-                    .terminal_next_ordinals
-                    .entry(scope)
-                    .or_default();
-                *next += 1;
-                self.chrome_ui.terminal_ordinals.insert(card.id, *next);
-            }
+        if force_ordinals
+            || self.chrome_ui.terminal_ordinals_revision != Some(self.durable.cards.revision())
+        {
+            self.sync_terminal_ordinals();
         }
         // The first titled channel holding each card, as `card_display_title`
         // finds it, in one pass rather than one channel scan per chat.
@@ -8893,7 +8815,7 @@ impl Cagents {
         // for a card that closed or left the workspace.
         if self.card_chrome.len() != dressed {
             let durable = &self.durable;
-            let indices = &self.card_indices;
+            let indices = &self.card_indices.positions;
             self.card_chrome.retain(|id, _| {
                 indices
                     .get(id)
@@ -8901,18 +8823,56 @@ impl Cagents {
                     .is_some_and(|card| Self::wears_chrome(card, &held_closed))
             });
         }
-        // A closed terminal keeps its number, so the ones opened after it
-        // keep theirs; only a card gone from the durable workspace gives its
-        // number up, and that changes the workspace's address.
-        if self.terminal_ordinals_source.as_ptr() != Arc::as_ptr(&self.durable) {
-            self.terminal_ordinals_source = Arc::downgrade(&self.durable);
-            self.chrome_ui
-                .terminal_ordinals
-                .retain(|id, _| self.card_indices.contains_key(id));
-        }
         // After the titles above, which set the width a renewed hold takes.
         self.refresh_tabs_hold();
         self.sync_window_title()
+    }
+
+    fn sync_terminal_ordinals(&mut self) {
+        if self.durable.cards.iter().any(|card| {
+            matches!(card.kind, CardKind::Terminal(_))
+                && !self.chrome_ui.terminal_ordinals.contains_key(&card.id)
+        }) {
+            // Moved worktrees keep their pane numbers. Seed the counters from
+            // the current scopes before assigning numbers in saved order.
+            for card in &self.durable.cards {
+                if let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id).copied() {
+                    let scope = self
+                        .unchanneled_card_worktree(card)
+                        .unwrap_or_else(|| Path::new(""))
+                        .to_owned();
+                    let next = self
+                        .chrome_ui
+                        .terminal_next_ordinals
+                        .entry(scope)
+                        .or_default();
+                    *next = (*next).max(ordinal);
+                }
+            }
+            for card in &self.durable.cards {
+                if !matches!(card.kind, CardKind::Terminal(_))
+                    || self.chrome_ui.terminal_ordinals.contains_key(&card.id)
+                {
+                    continue;
+                }
+                let scope = self
+                    .unchanneled_card_worktree(card)
+                    .unwrap_or_else(|| Path::new(""))
+                    .to_owned();
+                let next = self
+                    .chrome_ui
+                    .terminal_next_ordinals
+                    .entry(scope)
+                    .or_default();
+                *next += 1;
+                self.chrome_ui.terminal_ordinals.insert(card.id, *next);
+            }
+        }
+        // Closed cards keep their numbers until they leave the saved list.
+        self.chrome_ui
+            .terminal_ordinals
+            .retain(|id, _| self.card_indices.positions.contains_key(id));
+        self.chrome_ui.terminal_ordinals_revision = Some(self.durable.cards.revision());
     }
 
     /// Whether `card` gets chrome, the tab, title and accessible names drawn
@@ -9023,15 +8983,23 @@ impl Cagents {
     fn sync_scoped_chrome(&mut self, cards: &[CardId]) -> Task<Message> {
         self.index_cards();
         let held_closed = self.closed_cards_on_the_strip();
-        // Ordinals require a global counter reconciliation; missing chrome can
-        // also mean this is the first projection after restoration.
-        if cards.iter().any(|id| {
-            self.card_state(*id).is_none_or(|card| {
-                (Self::wears_chrome(card, &held_closed) && !self.card_chrome.contains_key(id))
-                    || (matches!(card.kind, CardKind::Terminal(_))
-                        && !self.chrome_ui.terminal_ordinals.contains_key(id))
-            })
-        }) {
+        // Missing chrome or ordinals can mean this is the first projection
+        // after restoration. Reconcile the full set before assigning numbers.
+        let mut needs_full_chrome = false;
+        for id in cards {
+            let Some(card) = self.card_state(*id) else {
+                needs_full_chrome = true;
+                continue;
+            };
+            if matches!(card.kind, CardKind::Terminal(_))
+                && !self.chrome_ui.terminal_ordinals.contains_key(id)
+            {
+                return self.sync_chrome_with_ordinals(true);
+            }
+            needs_full_chrome |=
+                Self::wears_chrome(card, &held_closed) && !self.card_chrome.contains_key(id);
+        }
+        if needs_full_chrome {
             return self.sync_chrome();
         }
         #[cfg(test)]
@@ -16791,10 +16759,7 @@ impl Application for Cagents {
             terminal_context: None,
             terminal_paste: None,
             card_chrome: HashMap::new(),
-            card_indices: HashMap::new(),
-            closed_cards_by_terminal: HashMap::new(),
-            card_indices_source: std::sync::Weak::new(),
-            terminal_ordinals_source: std::sync::Weak::new(),
+            card_indices: card_index::CardIndex::default(),
             navigation_cache: sidebar::NavigationCache::default(),
             place_index: inspector_activity::PlaceIndex::default(),
             palette: palette_ui::State::default(),
@@ -16830,7 +16795,9 @@ impl Application for Cagents {
             shared_views,
             workspace_model: Default::default(),
             browser_agents,
-            workspace_model_opens: HashSet::new(),
+            shared_repositories_in_flight: HashSet::new(),
+            shared_repository_loads: HashMap::new(),
+            shared_repository_retries: HashSet::new(),
             workspace_model_rx,
             workspace_model_tx,
             activation_rx,

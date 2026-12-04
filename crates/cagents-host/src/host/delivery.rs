@@ -166,29 +166,92 @@ impl Outbound {
         codec: &mut FrameCodec,
         writer: &mut impl io::Write,
     ) -> Result<(), String> {
-        if let Payload::Shared(publication) = &self.payload
+        let result = if let Payload::Shared(publication) = &self.payload
             && self.version == PROTOCOL_VERSION
         {
-            let frame = publication
+            match publication
                 .frame
                 .get_or_init(|| EncodedFrame::new(&self.wire()))
-                .as_ref()
-                .map_err(write_failure)?;
-            return codec
-                .write_preframed(writer, frame)
-                .map_err(|error| write_failure(&error));
-        }
-        match &self.encoded_response {
-            Some(response) => codec.write_encoded_response(
+            {
+                Ok(frame) => codec.write_preframed(writer, frame),
+                Err(error) => return self.write_large_address_map(codec, writer, error),
+            }
+        } else if let Some(response) = &self.encoded_response {
+            codec.write_encoded_response(
                 writer,
                 self.version,
                 self.request_id,
                 &self.proof,
                 response,
-            ),
-            None => codec.write(writer, &self.wire()),
+            )
+        } else {
+            codec.write(writer, &self.wire())
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => self.write_large_address_map(codec, writer, &error),
         }
-        .map_err(|error| write_failure(&error))
+    }
+
+    /// Clients accumulate addresses across messages. Keep a full snapshot in
+    /// the queue and split it at the socket only when its frame would overflow.
+    fn write_large_address_map(
+        &self,
+        codec: &mut FrameCodec,
+        writer: &mut impl io::Write,
+        error: &FrameError,
+    ) -> Result<(), String> {
+        let (
+            FrameError::InvalidLength { maximum, .. },
+            ServerMessage::ChatAgentAddresses { chat_id, addresses },
+        ) = (error, self.message())
+        else {
+            return Err(write_failure(error));
+        };
+
+        use postcard::experimental::serialized_size;
+        let message = |addresses| ServerMessage::ChatAgentAddresses {
+            chat_id: *chat_id,
+            addresses,
+        };
+        let empty = ServerEnvelopeRef {
+            message: &message(Vec::new()),
+            ..self.wire()
+        };
+        // Each frame replaces the empty vector length and appends its entries.
+        let overhead = serialized_size(&empty).expect("serializable address envelope") - 1;
+        let capacity = maximum.saturating_sub(overhead);
+        let mut write_batch = |batch| {
+            codec
+                .write(
+                    writer,
+                    &ServerEnvelopeRef {
+                        message: &message(batch),
+                        ..self.wire()
+                    },
+                )
+                .map_err(|error| write_failure(&error))
+        };
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for address in addresses {
+            let size = serialized_size(address).expect("serializable agent address");
+            if size >= capacity {
+                tracing::warn!(%chat_id, "Provider agent address exceeds IPC frame capacity");
+                continue;
+            }
+            let count = serialized_size(&(batch.len() + 1)).expect("serializable address count");
+            if bytes + size + count > capacity {
+                write_batch(std::mem::take(&mut batch))?;
+                bytes = 0;
+            }
+            batch.push(address.clone());
+            bytes += size;
+        }
+        if !batch.is_empty() {
+            write_batch(batch)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn wire(&self) -> ServerEnvelopeRef<'_> {
@@ -789,6 +852,63 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn oversized_agent_address_maps_reach_subscribers_in_bounded_frames() {
+        use crate::chat::AgentAddress;
+
+        let chat_id = TerminalId::new();
+        let proof = Arc::new(redraw(chat_id, 0).proof);
+        let addresses: Vec<_> = (0..12)
+            .map(|index| AgentAddress {
+                address: format!("a{index:016x}"),
+                subagent: format!("toolu_child_{index:04}"),
+            })
+            .collect();
+        const FRAME_BYTES: usize = 256;
+        let mut all = addresses.clone();
+        all.insert(
+            1,
+            AgentAddress {
+                address: "a".repeat(FRAME_BYTES),
+                subagent: "toolu_oversized".into(),
+            },
+        );
+        let notification = ServerMessage::ChatAgentAddresses {
+            chat_id,
+            addresses: all,
+        };
+        let queues = [DeliveryQueue::new(1, 1), DeliveryQueue::new(2, 1)];
+        publish(&proof, queues.iter(), || notification.clone());
+        // Check the direct path used for late attaches as well as shared
+        // notification delivery.
+        let direct = Outbound::broadcast(&proof, notification);
+        for outbound in [direct, queues[0].pop().unwrap(), queues[1].pop().unwrap()] {
+            let mut codec = FrameCodec::new(FRAME_BYTES);
+            let mut wire = Vec::new();
+            outbound.write(&mut codec, &mut wire).unwrap();
+            let mut wire = wire.as_slice();
+            let mut frames = 0;
+            let mut delivered = Vec::new();
+            while let Some(envelope) = codec.read::<ServerEnvelope>(&mut wire).unwrap() {
+                assert_eq!(envelope.version, PROTOCOL_VERSION);
+                assert_eq!(envelope.proof, *proof);
+                let ServerMessage::ChatAgentAddresses {
+                    chat_id: id,
+                    addresses,
+                } = envelope.message
+                else {
+                    panic!("expected an address map");
+                };
+                assert_eq!(id, chat_id);
+                assert!(!addresses.is_empty());
+                delivered.extend(addresses);
+                frames += 1;
+            }
+            assert!(frames > 1);
+            assert_eq!(delivered, addresses);
+        }
+    }
 
     #[test]
     fn current_writers_share_one_frame_and_older_writers_encode_their_version() {

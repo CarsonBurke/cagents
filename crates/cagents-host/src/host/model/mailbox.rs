@@ -2,9 +2,7 @@
 //! A message is pending until the courier gives it to a live conversation or
 //! its recipient reads it; either settles it once.
 
-mod frames;
-
-pub(crate) use frames::DeliveredFrames;
+pub(crate) use crate::agent_execution::mailbox::DeliveredFrames;
 
 use super::Registry;
 use crate::{
@@ -59,7 +57,7 @@ const fn const_str_eq(a: &str, b: &str) -> bool {
 pub(super) fn return_run_message_in(
     db: &Connection,
     run: crate::model::RunId,
-) -> Result<bool, String> {
+) -> Result<bool, super::ExecutionError> {
     db.execute(
         "UPDATE messages SET state = 'pending', delivered_session = NULL, settled_ms = NULL
          WHERE state = 'delivered' AND id = (
@@ -68,7 +66,7 @@ pub(super) fn return_run_message_in(
         params![run.to_string(), MESSAGE_RUN_KEY],
     )
     .map(|changed| changed == 1)
-    .map_err(|error| error.to_string())
+    .map_err(Into::into)
 }
 
 /// Marks message `?1` read by session `?2` at `?3`. One still pending is
@@ -390,9 +388,10 @@ fn select_messages(
 
 impl Registry {
     pub(crate) fn open_delivered_frames(&self) -> Result<DeliveredFrames, String> {
-        let path = self.path.with_extension("mailbox-frames.sqlite3");
+        let path = std::path::absolute(self.path.with_extension("mailbox-frames.sqlite3"))
+            .map_err(|error| error.to_string())?;
         super::schema::prepare_file(&path)?;
-        DeliveredFrames::open(&path).map_err(|e| e.to_string())
+        DeliveredFrames::open(&path, super::BUSY_TIMEOUT).map_err(|e| e.to_string())
     }
 
     /// The key that seals delivered messages, made when the store was.

@@ -1098,9 +1098,11 @@ struct Claude {
     /// no further one, which the courier delivers after it instead.
     courier_refused_turn: Option<u64>,
     interruption: Option<bool>,
-    /// Recent Stops sent while a peer message was waiting for its next turn,
-    /// including controls already retired by the other attempt's answer.
-    courier_gap_stops: VecDeque<CourierGapStop>,
+    /// Unanswered Stops, including recent controls already retired by a
+    /// result or the other attempt's answer.
+    stop_requests: VecDeque<StopRequest>,
+    /// A Stop in the gap shares its generation with the turn about to start.
+    courier_gap_stop_generation: Option<u64>,
     /// What Claude Code last reported of the turn. The status shows it
     /// unless the turn is being stopped or compacting the conversation, and
     /// goes back to it should Claude Code refuse the Stop or the compaction
@@ -1131,7 +1133,6 @@ struct Claude {
     started_turn: Option<StartedTurn>,
     root_message_starts: VecDeque<[u8; 32]>,
     deferred_attention: HashMap<u64, DeferredAttention>,
-    expired_stop_replies: VecDeque<String>,
     saved_root: Option<PathBuf>,
     turn_carriers: stop_markers::Carriers,
     execution: Option<crate::model::RunId>,
@@ -1785,16 +1786,21 @@ impl Claude {
             self.status(false, detail, step);
         }
     }
-    /// Whether a stop Claude Code records now waits on its answer to the
-    /// person's Stop to say if the stopped turn took a courier message in.
-    fn stop_awaits_courier_answer(&self) -> bool {
-        self.controls
-            .values()
-            .any(|request| interrupt_generation(request) == Some(self.attention_generation))
-            && self
-                .submissions
-                .values()
-                .any(|submission| submission.courier && submission.admitted && !submission.released)
+    /// The admitted peer whose Stop answer can place it before the marker
+    /// Claude Code is recording now.
+    fn peer_awaiting_stop_answer(&self) -> Option<&str> {
+        self.stop_requests.iter().find_map(|stop| {
+            if stop.generation != self.attention_generation
+                || !self.controls.contains_key(&stop.request_id)
+            {
+                return None;
+            }
+            let id = stop.held_message.as_deref()?;
+            self.submissions
+                .get(id)
+                .filter(|submission| submission.admitted && !submission.released)
+                .map(|_| id)
+        })
     }
     /// Shows a held stop's marker without waiting longer for the answer, as
     /// the turn goes idle or the wait runs out. It stays held, so a message
@@ -1830,33 +1836,24 @@ impl Claude {
     /// the turn or being folded into it), so it is not coming later: the
     /// courier counts it delivered rather than wait on a start that may not
     /// be reported, and never gives it again.
-    fn release_courier_steers(
-        &mut self,
-        still_queued: &Value,
-        only: Option<&str>,
-        step: &mut Step,
-    ) {
-        let Some(held) = still_queued.as_array() else {
-            return;
-        };
-        for (id, submission) in &mut self.submissions {
-            if only.is_none_or(|wanted| wanted == id.as_str())
-                && submission.courier
-                && submission.admitted
-                && !submission.released
-                && !held.iter().any(|uuid| uuid.as_str() == Some(id))
-            {
-                submission.released = true;
-                // The turn took it in, so the conversation shows it, and it
-                // no longer counts toward what Claude Code holds.
-                if let Some(items) = submission.deferred.take() {
-                    step.events.extend(items.into_iter().map(Event::Item));
-                }
-                submission.deferred_bytes = 0;
-                self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Unacknowledged(
-                    "Claude Code took the message into the turn that was stopped".into(),
-                )));
+    fn release_courier_steer(&mut self, id: &str, still_queued: &Value, step: &mut Step) {
+        if let Some(submission) = self.submissions.get_mut(id)
+            && submission.courier
+            && submission.admitted
+            && !submission.released
+            && let Some(held) = still_queued.as_array()
+            && !held.iter().any(|uuid| uuid.as_str() == Some(id))
+        {
+            submission.released = true;
+            // The turn took it in, so the conversation shows it, and it
+            // no longer counts toward what Claude Code holds.
+            if let Some(items) = submission.deferred.take() {
+                step.events.extend(items.into_iter().map(Event::Item));
             }
+            submission.deferred_bytes = 0;
+            self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Unacknowledged(
+                "Claude Code took the message into the turn that was stopped".into(),
+            )));
         }
     }
     fn accept_user_prompt(&mut self, id: &str, step: &mut Step) {
@@ -1881,11 +1878,7 @@ impl Claude {
     fn start_turn(&mut self, step: &mut Step) -> &mut StartedTurn {
         self.ended_interrupted = false;
         if self.started_turn.is_none() {
-            if self
-                .courier_gap_stops
-                .iter()
-                .any(|stop| stop.generation == self.attention_generation)
-            {
+            if self.courier_gap_stop_generation.take() == Some(self.attention_generation) {
                 // The previous turn had ended and Claude was holding a peer
                 // message. A Stop sent in that gap belongs to neither turn.
                 self.clear_between_turn_interrupts();
@@ -3124,9 +3117,14 @@ impl Claude {
             if track_refusals {
                 self.settle_stopped_calls(child, step);
             }
-            if child.is_none() && !history && self.stop_awaits_courier_answer() {
+            if child.is_none()
+                && !history
+                && let Some(peer) = self.peer_awaiting_stop_answer()
+            {
                 self.held_stop_notice = Some(HeldStopNotice {
                     marker,
+                    generation: self.attention_generation,
+                    peer: peer.to_owned(),
                     since: Instant::now(),
                     shown: false,
                 });
@@ -5240,16 +5238,10 @@ impl Adapter for Claude {
             .filter(|(_, ended)| ended.deadline <= now)
             .min_by_key(|(_, ended)| ended.deadline)?;
         let mut ended = self.deferred_attention.remove(&generation)?;
-        self.controls.retain(|id, request| {
-            if interrupt_generation(request) != Some(generation) {
-                return true;
-            }
-            self.expired_stop_replies.push_back(id.clone());
-            if self.expired_stop_replies.len() > MAX_PENDING {
-                self.expired_stop_replies.pop_front();
-            }
-            false
-        });
+        // A reply can still settle its original peer, while the expired
+        // outcome is final once its controls are retired.
+        self.controls
+            .retain(|_, request| interrupt_generation(request) != Some(generation));
         // A named abort can arrive in a success envelope. The turn ended
         // early, but only the matching reply can attribute that to Stop.
         ended.outcome = crate::notifications::Kind::Failed;
@@ -5680,20 +5672,30 @@ impl Adapter for Claude {
                 }
                 let mut step =
                     self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
-                if self.awaiting_courier && self.started_turn.is_none() {
-                    let held_message = self
-                        .submissions
+                let in_courier_gap = self.awaiting_courier && self.started_turn.is_none();
+                if in_courier_gap {
+                    self.courier_gap_stop_generation = Some(generation);
+                }
+                let held_message = self
+                    .submissions
+                    .iter()
+                    .find(|(_, submission)| submission.courier && !submission.released)
+                    .map(|(id, _)| id.clone());
+                self.stop_requests.push_back(StopRequest {
+                    request_id: string(&step.writes[0], "request_id").to_owned(),
+                    generation,
+                    in_courier_gap,
+                    held_message,
+                });
+                // Make room for MAX_PENDING recent retired Stops even when
+                // every control slot is occupied. Pending Stops keep their scope.
+                if self.stop_requests.len() > 2 * MAX_PENDING
+                    && let Some(oldest_retired) = self
+                        .stop_requests
                         .iter()
-                        .find(|(_, submission)| submission.courier && !submission.released)
-                        .map(|(id, _)| id.clone());
-                    self.courier_gap_stops.push_back(CourierGapStop {
-                        request_id: string(&step.writes[0], "request_id").to_owned(),
-                        generation,
-                        held_message,
-                    });
-                    if self.courier_gap_stops.len() > MAX_PENDING {
-                        self.courier_gap_stops.pop_front();
-                    }
+                        .position(|stop| !self.controls.contains_key(&stop.request_id))
+                {
+                    self.stop_requests.remove(oldest_retired);
                 }
                 self.interruption = self.busy.then_some(false);
                 // Until the turn ends it takes nothing more: what is written
@@ -6199,73 +6201,54 @@ impl Claude {
             "control_response" => {
                 let response = &frame["response"];
                 let id = required(response, "request_id")?;
-                // This reply belongs to a settled turn. Its queue snapshot
-                // cannot speak for messages held for a newer turn.
-                if self
-                    .expired_stop_replies
+                let request = self.controls.remove(id);
+                if let Some(index) = self
+                    .stop_requests
                     .iter()
-                    .any(|expired| expired == id)
+                    .position(|stop| stop.request_id == id)
+                    && let Some(stop) = self.stop_requests.remove(index)
                 {
-                    return Ok(step);
-                }
-                if let Some(stop) = self.courier_gap_stops.iter().find(|stop| {
-                    stop.request_id == id
-                        && (stop.generation != self.attention_generation
-                            || self.started_turn.is_some())
-                }) {
-                    // The late answer can settle the message held when Stop
-                    // was pressed. The current turn's Stop has its own answer.
-                    if string(response, "subtype") == "success"
-                        && let Some(held) = stop.held_message.clone()
-                    {
-                        self.release_courier_steers(
-                            &response["response"]["still_queued"],
-                            Some(&held),
-                            &mut step,
-                        );
-                        self.settle_awaiting_courier(&mut step);
-                    }
-                    self.controls.remove(id);
-                    return Ok(step);
-                }
-                let Some(request) = self.controls.remove(id) else {
-                    // The turn's end can settle a Stop and forget its
-                    // requests first; the answer still says what Claude Code
-                    // holds.
-                    let still_queued = &response["response"]["still_queued"];
-                    let shown = step.events.len();
-                    if self.awaiting_courier {
-                        self.release_courier_steers(still_queued, None, &mut step);
-                    }
-                    // Only a Stop's answer says what Claude Code holds; a
-                    // late answer to any other request leaves the notice held.
-                    if !still_queued.is_null() {
-                        let moved = step.events.len() > shown;
-                        self.publish_held_stop_notice(&mut step, moved);
-                    }
-                    self.settle_awaiting_courier(&mut step);
-                    return Ok(step);
-                };
-                if let Some(generation) = interrupt_generation(&request) {
+                    let generation = stop.generation;
+                    // A gap Stop can settle its peer after the next turn
+                    // starts, but that turn owns its own outcome and marker.
+                    let pending = request.is_some()
+                        && !(stop.in_courier_gap
+                            && (generation != self.attention_generation
+                                || self.started_turn.is_some()));
+                    let owns_notice = (pending || !stop.in_courier_gap)
+                        && self.held_stop_notice.as_ref().is_some_and(|notice| {
+                            notice.generation == generation
+                                && (stop.held_message.as_ref() == Some(&notice.peer)
+                                    || pending
+                                        && self
+                                            .submissions
+                                            .get(&notice.peer)
+                                            .is_none_or(|submission| submission.released))
+                        });
                     match string(response, "subtype") {
                         "success" => {
-                            self.controls
-                                .retain(|_, other| interrupt_generation(other) != Some(generation));
                             // What the stopped turn took in shows ahead of
                             // the notice that it stopped, whichever of the
                             // answer and the turn's end came first.
                             let shown = step.events.len();
-                            self.release_courier_steers(
-                                &response["response"]["still_queued"],
-                                None,
-                                &mut step,
-                            );
-                            let moved = step.events.len() > shown;
-                            self.publish_held_stop_notice(&mut step, moved);
-                            self.interrupt_accepted(generation, &mut step);
+                            let still_queued = &response["response"]["still_queued"];
+                            if let Some(id) = stop.held_message.as_deref() {
+                                self.release_courier_steer(id, still_queued, &mut step);
+                            }
+                            if owns_notice && (pending || still_queued.is_array()) {
+                                let moved = step.events.len() > shown;
+                                self.publish_held_stop_notice(&mut step, moved);
+                            }
+                            if pending {
+                                self.controls.retain(|_, other| {
+                                    interrupt_generation(other) != Some(generation)
+                                });
+                                self.interrupt_accepted(generation, &mut step);
+                            }
                             self.settle_awaiting_courier(&mut step);
                             return Ok(step);
                         }
+                        _ if !pending => return Ok(step),
                         "error" => {
                             // Either attempt can establish that Stop took. A
                             // refused retry cannot overrule an outstanding one.
@@ -6279,7 +6262,9 @@ impl Claude {
                             // Every Stop was refused, which says nothing of the
                             // message: the stop Claude Code recorded is drawn
                             // where it is.
-                            self.publish_held_stop_notice(&mut step, false);
+                            if owns_notice {
+                                self.publish_held_stop_notice(&mut step, false);
+                            }
                             if let Some(ended) = self.deferred_attention.remove(&generation) {
                                 self.finish_deferred(generation, ended, false, &mut step);
                                 if step.suppress_current_notification {
@@ -6300,6 +6285,9 @@ impl Claude {
                         _ => return Err("Unsupported Claude control response subtype".into()),
                     }
                 }
+                let Some(request) = request else {
+                    return Ok(step);
+                };
                 let send_now = self
                     .send_now_request
                     .as_ref()
@@ -9101,15 +9089,18 @@ const HELD_STOP_NOTICE_WAIT: Duration = Duration::from_millis(1500);
 #[derive(Debug)]
 struct HeldStopNotice {
     marker: Item,
+    generation: u64,
+    peer: String,
     since: Instant,
     /// Shown already, as the turn went idle or the wait ran out: a message
     /// the answer says the stopped turn took in then moves it below that.
     shown: bool,
 }
 
-struct CourierGapStop {
+struct StopRequest {
     request_id: String,
     generation: u64,
+    in_courier_gap: bool,
     held_message: Option<String>,
 }
 

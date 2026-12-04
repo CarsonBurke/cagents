@@ -136,6 +136,7 @@ fn update_fence_interrupts_ordinary_readiness_but_preserves_admission_and_servin
             Duration::from_secs(125),
             Path::new("fixture-daemon"),
             false,
+            reserve_daemon_reaper,
             |_| Command::new("false").spawn(),
         );
         assert!(matches!(
@@ -355,6 +356,46 @@ fn an_unanswered_readiness_handshake_reports_the_daemon_unresponsive() {
 }
 
 #[test]
+fn reaper_allocation_failure_prevents_daemon_launch() {
+    let daemon = Path::new("fixture-daemon");
+    let result = start_daemon_at(
+        Path::new("fixture-daemon.sock"),
+        Duration::from_secs(2),
+        daemon,
+        true,
+        || Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+        |_| panic!("daemon launch requires a reaper"),
+    );
+    assert!(matches!(
+        result,
+        Err(HostedTerminalStartError::LaunchHost { path, source })
+            if path == daemon && source.raw_os_error() == Some(libc::EAGAIN)
+    ));
+}
+
+#[test]
+fn failed_launch_releases_unused_reaper() {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let result = start_daemon_at(
+        Path::new("fixture-daemon.sock"),
+        Duration::from_secs(2),
+        Path::new("fixture-daemon"),
+        false,
+        || Ok(sender),
+        |_| Err(io::Error::from(io::ErrorKind::NotFound)),
+    );
+    assert!(matches!(
+        result,
+        Err(HostedTerminalStartError::LaunchHost { source, .. })
+            if source.kind() == io::ErrorKind::NotFound
+    ));
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+}
+
+#[test]
 fn unavailable_scope_launcher_falls_back_once() {
     for spawn_error in [false, true] {
         let directory = tempfile::tempdir().unwrap();
@@ -366,6 +407,7 @@ fn unavailable_scope_launcher_falls_back_once() {
             Duration::from_secs(2),
             Path::new("fixture-daemon"),
             true,
+            reserve_daemon_reaper,
             |scoped| {
                 attempts.push(scoped);
                 if scoped && spawn_error {
@@ -392,6 +434,7 @@ fn failed_scope_and_direct_launch_stop_after_one_fallback() {
         Duration::from_secs(2),
         Path::new("fixture-daemon"),
         true,
+        reserve_daemon_reaper,
         |scoped| {
             attempts.push(scoped);
             Command::new("false").spawn()
@@ -415,6 +458,7 @@ fn scoped_launch_failure_does_not_replace_a_restoring_daemon() {
         Duration::from_millis(75),
         Path::new("fixture-daemon"),
         true,
+        reserve_daemon_reaper,
         |scoped| {
             attempts.push(scoped);
             Command::new("false").spawn()

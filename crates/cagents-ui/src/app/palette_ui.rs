@@ -1025,7 +1025,7 @@ impl Cagents {
         }
         // Match card_state's validated index preference, including its fallback
         // when a restored index is absent or stale.
-        for (id, index) in &self.card_indices {
+        for (id, index) in &self.card_indices.positions {
             if let Some(card) = self.durable.cards.get(*index).filter(|card| card.id == *id) {
                 cards.insert(*id, card);
             }
