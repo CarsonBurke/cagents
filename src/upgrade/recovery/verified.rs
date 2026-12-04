@@ -454,6 +454,8 @@ pub(super) mod tests {
                     identity: "exact fixture actor".into(),
                     disposition: crate::update::impact::Disposition::Continues,
                     reason: "".into(),
+                    paired_input_pending: false,
+                    input_only_consent: None,
                     interrupted_subagents: vec![],
                 }],
                 blockers: vec![],
@@ -472,6 +474,8 @@ pub(super) mod tests {
                         identity: "exact additional fixture owner".into(),
                         disposition: crate::update::impact::Disposition::Continues,
                         reason: "".into(),
+                        paired_input_pending: false,
+                        input_only_consent: None,
                         interrupted_subagents: vec![],
                     });
             }

@@ -151,6 +151,8 @@ mod tests {
                 identity: "owner".into(),
                 disposition: impact::Disposition::Resumes,
                 reason: "".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             }],
             blockers: Vec::new(),

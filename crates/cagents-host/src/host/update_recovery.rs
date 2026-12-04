@@ -1212,6 +1212,8 @@ mod tests {
                 identity: hash(&serde_json::to_vec(&source).unwrap()),
                 disposition: crate::update::impact::Disposition::Resumes,
                 reason: "".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             }],
             blockers: Vec::new(),

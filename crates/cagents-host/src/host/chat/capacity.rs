@@ -1623,6 +1623,53 @@ mod tests {
     }
 
     #[test]
+    fn update_reviews_a_live_terminal_under_a_history_readers_id() {
+        use crate::model::{LaunchRecipe, TerminalContinuity, TerminalSession};
+        use crate::update::impact::{Policy, SessionKind};
+
+        let host = host();
+        let (directory, source, reader) = history_reader(&host, false);
+        let launch = LaunchRecipe {
+            program: "/bin/sleep".into(),
+            arguments: vec!["60".into()],
+            working_directory: directory.path().into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        crate::host::state::spawn_terminal(
+            &host,
+            71,
+            TerminalSession {
+                id: source.id,
+                launch: launch.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe: launch,
+                    last_exit: None,
+                },
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let terminal = host.lock().unwrap().terminals[&source.id].handle.clone();
+        let review = host
+            .lock()
+            .unwrap()
+            .upgrade_impact(Policy::Interrupt)
+            .unwrap();
+        assert!(!terminal.is_completed());
+        terminal.shutdown().unwrap();
+        reader.close().unwrap();
+        assert_eq!(review.sessions.len(), 1, "{:?}", review.sessions);
+        assert_eq!(review.sessions[0].id, source.id);
+        assert_eq!(review.sessions[0].kind, SessionKind::Terminal);
+    }
+
+    #[test]
     fn pending_recovery_rejects_close_without_stopping_retained_actor() {
         let host = host();
         let (_directory, source, handle) = history_reader(&host, false);
@@ -2137,6 +2184,26 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         );
         process_inner(host, 73, ClientRequest::ChatDetach { chat_id: source.id }).unwrap();
         (directory, source, handle)
+    }
+
+    #[test]
+    fn update_review_blocks_a_pending_return_after_the_provider_stops() {
+        use crate::update::impact::{Disposition, Policy, SessionCause};
+
+        let host = host();
+        let (_directory, source, handle) = completed_writer(&host);
+        assert!(!handle.owns_work());
+        let mut state = host.lock().unwrap();
+        // The replacement failed after the provider closed. The original
+        // record still owns the pending handoff and its retry.
+        state.chats.get_mut(&source.id).unwrap().returning_terminal = true;
+        let review = state.upgrade_impact(Policy::Interrupt).unwrap();
+        assert!(review.blocked());
+        assert_eq!(review.sessions.len(), 1, "{:?}", review.sessions);
+        let chat = &review.sessions[0];
+        assert_eq!(chat.id, source.id);
+        assert_eq!(chat.disposition, Disposition::Blocked);
+        assert_eq!(chat.reason, SessionCause::ReturningToTerminal);
     }
 
     #[test]

@@ -265,6 +265,13 @@ pub struct SessionImpact {
     pub identity: String,
     pub disposition: Disposition,
     pub reason: SessionCause,
+    /// Input can hold the update while the conversation has its own work.
+    #[serde(skip)]
+    pub paired_input_pending: bool,
+    /// Whether this updater's review only approved an input wait for this
+    /// owner. Refreshing activity cannot enlarge that approval.
+    #[serde(skip)]
+    pub input_only_consent: Option<bool>,
     /// Exact background tasks this interruption would stop. An idle wait or
     /// live process carry never authorizes terminating these tasks.
     pub interrupted_subagents: Vec<String>,
@@ -283,26 +290,54 @@ pub struct SessionReview {
     pub warns_about_agent_run: bool,
 }
 
+impl SessionReview {
+    pub fn label(&self) -> &'static str {
+        if self.wait_reason == Some(WaitReason::TerminalInput) {
+            "Waits for input"
+        } else {
+            self.disposition.label()
+        }
+    }
+}
+
 impl SessionImpact {
     pub fn wait_reason(&self) -> Option<WaitReason> {
         match self.disposition {
             Disposition::WaitsForIdle if self.reason == SessionCause::PendingDelivery => {
                 Some(WaitReason::PendingDelivery)
             }
-            Disposition::WaitsForIdle if self.settles_terminal_input() => {
+            Disposition::WaitsForIdle if self.reason == SessionCause::TerminalInputSettling => {
                 Some(WaitReason::TerminalInput)
             }
             Disposition::WaitsForIdle => Some(WaitReason::FinishingTurn),
+            Disposition::Resumes | Disposition::Continues if self.settles_terminal_input() => {
+                Some(WaitReason::TerminalInput)
+            }
             _ => None,
         }
     }
 
-    /// A terminal the update carries, waiting for its input to reach its
-    /// program first.
-    pub(super) fn settles_terminal_input(&self) -> bool {
-        self.kind == SessionKind::Terminal
-            && self.disposition == Disposition::WaitsForIdle
-            && self.reason == SessionCause::TerminalInputSettling
+    /// A standalone terminal or a conversation's paired terminal still
+    /// delivering input to its program.
+    pub fn settles_terminal_input(&self) -> bool {
+        self.disposition != Disposition::Blocked
+            && (self.paired_input_pending
+                || (self.disposition == Disposition::WaitsForIdle
+                    && self.reason == SessionCause::TerminalInputSettling))
+    }
+
+    pub fn waits_for_work(&self) -> bool {
+        self.disposition == Disposition::WaitsForIdle || self.settles_terminal_input()
+    }
+
+    fn input_only_consent(&self) -> bool {
+        self.input_only_consent
+            .unwrap_or_else(|| self.shows_only_input_wait())
+    }
+
+    fn shows_only_input_wait(&self) -> bool {
+        self.kind == SessionKind::NativeChat
+            && self.wait_reason() == Some(WaitReason::TerminalInput)
     }
 
     fn permits_agent_run_warning(&self, observed: &Self, policy: Policy) -> bool {
@@ -336,6 +371,15 @@ impl SessionImpact {
         named: Option<&BTreeMap<String, crate::chat::HeldSubagent>>,
     ) -> SessionReview {
         let wait_reason = self.wait_reason();
+        let input_wait = || {
+            let terminal = match self.kind {
+                SessionKind::Terminal => "this terminal",
+                SessionKind::NativeChat => "this conversation's terminal",
+            };
+            format!(
+                "Input sent to {terminal} hasn't reached its program yet. The update waits so none of it is lost. Cancel the update if the program isn't reading input."
+            )
+        };
         let tasks = self.interrupted_subagents.len();
         let listed = named
             .and_then(|named| {
@@ -366,7 +410,7 @@ impl SessionImpact {
                 if wait_reason == Some(WaitReason::PendingDelivery) {
                     "Messages sent to it are still being delivered; the update waits for them.".into()
                 } else if wait_reason == Some(WaitReason::TerminalInput) {
-                    "Input sent to it hasn't reached its program yet; the update waits so none of it is lost. Cancel the update if its program isn't reading input.".into()
+                    input_wait()
                 } else if self.reason == SessionCause::BackgroundUnstoppable {
                     // Nothing lists these, since the update stops none of
                     // them; the review names every live one it knows.
@@ -430,6 +474,10 @@ impl SessionImpact {
                 QueuedPrompts::ContinuesWithQueue => " stops this agent’s current turn; after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order.",
             });
         }
+        if self.paired_input_pending && self.disposition != Disposition::Blocked {
+            reason.push(' ');
+            reason.push_str(&input_wait());
+        }
         SessionReview {
             id: self.id,
             kind: self.kind,
@@ -443,11 +491,89 @@ impl SessionImpact {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct DaemonImpact {
     pub capability: ShutdownCapability,
     pub policy: Policy,
     pub sessions: Vec<SessionImpact>,
     pub blockers: Vec<String>,
+}
+
+const PAIRED_TERMINAL_IDENTITY_PREFIX: &str = "paired-terminal:";
+
+impl Serialize for DaemonImpact {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Older updaters understand a terminal input wait as its own row.
+        // Keep the native chat row intact so its work and warnings stay visible.
+        if !self
+            .sessions
+            .iter()
+            .any(|session| session.paired_input_pending)
+        {
+            return Self::serialize(self, serializer);
+        }
+        let mut wire = self.clone();
+        wire.sessions.extend(
+            self.sessions
+                .iter()
+                .filter(|session| session.paired_input_pending)
+                .map(|chat| SessionImpact {
+                    id: chat.id,
+                    kind: SessionKind::Terminal,
+                    title: chat.title.clone(),
+                    identity: format!("{PAIRED_TERMINAL_IDENTITY_PREFIX}{}", chat.identity),
+                    disposition: Disposition::WaitsForIdle,
+                    reason: SessionCause::TerminalInputSettling,
+                    paired_input_pending: false,
+                    input_only_consent: None,
+                    interrupted_subagents: Vec::new(),
+                }),
+        );
+        Self::serialize(&wire, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DaemonImpact {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut impact = Self::deserialize(deserializer)?;
+        if !impact.sessions.iter().any(|session| {
+            session.kind == SessionKind::Terminal
+                && session
+                    .identity
+                    .starts_with(PAIRED_TERMINAL_IDENTITY_PREFIX)
+        }) {
+            return Ok(impact);
+        }
+        let native: BTreeMap<_, _> = impact
+            .sessions
+            .iter()
+            .filter(|session| session.kind == SessionKind::NativeChat)
+            .map(|session| (session.id, session.identity.clone()))
+            .collect();
+        let mut paired = BTreeSet::new();
+        impact.sessions.retain(|session| {
+            if session.kind == SessionKind::Terminal
+                && session.settles_terminal_input()
+                && session
+                    .identity
+                    .strip_prefix(PAIRED_TERMINAL_IDENTITY_PREFIX)
+                    .is_some_and(|owner| {
+                        native
+                            .get(&session.id)
+                            .is_some_and(|identity| identity == owner)
+                    })
+            {
+                paired.insert(session.id);
+                return false;
+            }
+            true
+        });
+        for session in &mut impact.sessions {
+            session.paired_input_pending =
+                session.kind == SessionKind::NativeChat && paired.contains(&session.id);
+        }
+        Ok(impact)
+    }
 }
 
 /// When a consent check is made: while the person can still answer the
@@ -473,6 +599,23 @@ impl Disposition {
 }
 
 impl DaemonImpact {
+    fn keep_input_consent(&self, observed: &mut Self, granted: bool) {
+        let approved: BTreeMap<_, _> = self
+            .sessions
+            .iter()
+            .map(|session| ((session.id, session.kind), session))
+            .collect();
+        for current in &mut observed.sessions {
+            if let Some(previous) = approved.get(&(current.id, current.kind))
+                && previous.identity == current.identity
+            {
+                let displayed = current.shows_only_input_wait();
+                let restricted = previous.input_only_consent() || (!granted && displayed);
+                current.input_only_consent = (restricted != displayed).then_some(restricted);
+            }
+        }
+    }
+
     /// Compatibility protocols carry free-form diagnostics. Only known fixed
     /// messages have specific recovery instructions; never echo unknown text.
     pub fn review_notices(&self) -> Vec<String> {
@@ -532,10 +675,7 @@ impl DaemonImpact {
     pub fn ready(&self) -> bool {
         self.blockers.is_empty()
             && self.sessions.iter().all(|session| {
-                !matches!(
-                    session.disposition,
-                    Disposition::Blocked | Disposition::WaitsForIdle
-                )
+                session.disposition != Disposition::Blocked && !session.waits_for_work()
             })
     }
 
@@ -549,11 +689,9 @@ impl DaemonImpact {
                 .iter()
                 .any(SessionImpact::settles_terminal_input)
             && self.sessions.iter().all(|session| {
-                session.settles_terminal_input()
-                    || !matches!(
-                        session.disposition,
-                        Disposition::Blocked | Disposition::WaitsForIdle
-                    )
+                session.disposition != Disposition::Blocked
+                    && (session.disposition != Disposition::WaitsForIdle
+                        || session.wait_reason() == Some(WaitReason::TerminalInput))
             })
     }
 
@@ -699,13 +837,12 @@ impl DaemonImpact {
                         current.disposition,
                         Disposition::Resumes | Disposition::Continues
                     ))
-                // A terminal the update carries can take input
-                // at any time; until its program has it, the
-                // update waits rather than refuse. Waiting stops
-                // nothing, so it needs no new answer.
-                || (previous.kind == SessionKind::Terminal
-                    && previous.disposition == Disposition::Continues
-                    && current.settles_terminal_input())
+                // Input can still be on its way to a terminal. Waiting for
+                // it requires no new answer. If a turn remains afterward,
+                // a review that only showed the input wait cannot stop it.
+                || (previous.disposition != Disposition::Blocked
+                    && current.wait_reason() == Some(WaitReason::TerminalInput)
+                    && current.disposition == Disposition::WaitsForIdle)
                 // The interruption the person chose, once the
                 // background agents it waited for have ended.
                 || (self.policy == Policy::Interrupt
@@ -756,7 +893,12 @@ impl DaemonImpact {
                 Some(format!(
                     "{title} has background tasks beyond those reviewed"
                 ))
-            } else if !permitted_disposition {
+            } else if previous.input_only_consent()
+                && (current.disposition == Disposition::Interrupted
+                    || (self.policy == Policy::Interrupt
+                        && current.reason == SessionCause::BackgroundUnstoppable))
+                || !permitted_disposition
+            {
                 Some(format!(
                     "{title} went from \"{}\" to \"{}\": {}",
                     previous.disposition.label(),
@@ -785,27 +927,27 @@ pub struct Waiting {
     pub terminal: bool,
 }
 
-/// "1 turn still finishing", "2 terminals still delivering input", or
+/// "1 conversation still finishing", "2 terminals still delivering input", or
 /// both, joined: what a confirmed update waits for, counted. `None` when it
 /// waits for nothing.
-pub fn waiting_label(turns: usize, terminals: usize) -> Option<String> {
-    let turns = match turns {
+pub fn waiting_label(conversations: usize, terminals: usize) -> Option<String> {
+    let conversations = match conversations {
         0 => None,
-        1 => Some("1 turn still finishing".to_owned()),
-        count => Some(format!("{count} turns still finishing")),
+        1 => Some("1 conversation still finishing".to_owned()),
+        count => Some(format!("{count} conversations still finishing")),
     };
     let terminals = match terminals {
         0 => None,
         1 => Some("1 terminal still delivering input".to_owned()),
         count => Some(format!("{count} terminals still delivering input")),
     };
-    match (turns, terminals) {
-        (Some(turns), Some(terminals)) => Some(format!("{turns} and {terminals}")),
-        (turns, terminals) => turns.or(terminals),
+    match (conversations, terminals) {
+        (Some(conversations), Some(terminals)) => Some(format!("{conversations} and {terminals}")),
+        (conversations, terminals) => conversations.or(terminals),
     }
 }
 
-/// "1 turn still finishing: Fix login", "4 turns still finishing: A, B, C
+/// "1 conversation still finishing: Fix login", "4 conversations still finishing: A, B, C
 /// and 1 more", for what a confirmed update waits for, in order, counted as
 /// [`waiting_label`] counts it. `None` when there is nothing.
 pub fn finishing_summary<'a>(waiting: impl IntoIterator<Item = &'a Waiting>) -> Option<String> {
@@ -1015,6 +1157,8 @@ pub(super) mod tests {
                 identity: "exact-owned-conversation".into(),
                 disposition: Disposition::WaitsForIdle,
                 reason: "Finishing its turn".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             }],
             blockers: vec![],
@@ -1081,17 +1225,112 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn only_a_terminal_waits_for_its_input() {
-        let mut confirmed = carried_terminal();
-        confirmed.sessions[0].kind = SessionKind::NativeChat;
-        let mut settling = confirmed.clone();
+    fn waiting_for_paired_input_does_not_approve_interrupting_the_conversation() {
+        let mut active = waiting();
+        active.policy = Policy::Interrupt;
+        active.sessions[0].disposition = Disposition::Interrupted;
+        let mut settling = active.clone();
         settling.sessions[0].disposition = Disposition::WaitsForIdle;
         settling.sessions[0].reason = SessionCause::TerminalInputSettling;
-        assert!(!confirmed.preserves_consent(&settling) && !confirmed.covers(&settling));
-        assert!(!settling.settling_terminal_input());
+        assert!(active.preserves_consent(&settling) && active.covers(&settling));
+        assert!(settling.settling_terminal_input());
         assert_eq!(
             settling.sessions[0].wait_reason(),
-            Some(WaitReason::FinishingTurn)
+            Some(WaitReason::TerminalInput)
+        );
+        assert!(!settling.preserves_consent(&active) && !settling.covers(&active));
+        active.sessions[0].disposition = Disposition::Resumes;
+        assert!(settling.preserves_consent(&active) && settling.covers(&active));
+    }
+
+    #[test]
+    fn paired_input_keeps_the_legacy_wire_layout_and_separate_wait_row() {
+        #[derive(Serialize, Deserialize)]
+        struct LegacyImpact {
+            capability: ShutdownCapability,
+            policy: Policy,
+            sessions: Vec<LegacySessionImpact>,
+            blockers: Vec<String>,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        struct LegacySessionImpact {
+            id: TerminalId,
+            kind: SessionKind,
+            title: String,
+            identity: String,
+            disposition: Disposition,
+            reason: String,
+            interrupted_subagents: Vec<String>,
+        }
+
+        let mut impact = waiting();
+        let mut standalone = carried_terminal().sessions.remove(0);
+        standalone.disposition = Disposition::WaitsForIdle;
+        standalone.reason = SessionCause::TerminalInputSettling;
+        impact.sessions.push(standalone);
+        let legacy = LegacyImpact {
+            capability: impact.capability.clone(),
+            policy: impact.policy,
+            sessions: impact
+                .sessions
+                .iter()
+                .map(|session| LegacySessionImpact {
+                    id: session.id,
+                    kind: session.kind,
+                    title: session.title.clone(),
+                    identity: session.identity.clone(),
+                    disposition: session.disposition,
+                    reason: session.reason.to_string(),
+                    interrupted_subagents: session.interrupted_subagents.clone(),
+                })
+                .collect(),
+            blockers: impact.blockers.clone(),
+        };
+        assert_eq!(
+            postcard::to_stdvec(&legacy).unwrap(),
+            postcard::to_stdvec(&impact).unwrap()
+        );
+        assert_eq!(
+            postcard::from_bytes::<DaemonImpact>(&postcard::to_stdvec(&legacy).unwrap()).unwrap(),
+            impact
+        );
+
+        let chat = &mut impact.sessions[0];
+        chat.disposition = Disposition::Interrupted;
+        chat.reason = SessionCause::AgentRunUnconfirmed {
+            queued_prompts: QueuedPrompts::ContinuesWithQueue,
+        };
+        chat.interrupted_subagents = vec!["review-agent".into()];
+        chat.paired_input_pending = true;
+        chat.input_only_consent = Some(true);
+        let wire = postcard::to_stdvec(&impact).unwrap();
+        let legacy: LegacyImpact = postcard::from_bytes(&wire).unwrap();
+        assert_eq!(legacy.sessions.len(), 3);
+        assert_eq!(
+            legacy.sessions[0].disposition,
+            impact.sessions[0].disposition
+        );
+        assert_eq!(
+            legacy.sessions[0].reason,
+            impact.sessions[0].reason.as_str()
+        );
+        assert_eq!(
+            legacy.sessions[0].interrupted_subagents,
+            impact.sessions[0].interrupted_subagents
+        );
+        assert_eq!(legacy.sessions[2].id, impact.sessions[0].id);
+        assert_eq!(legacy.sessions[2].kind, SessionKind::Terminal);
+        assert_eq!(legacy.sessions[2].disposition, Disposition::WaitsForIdle);
+        assert_eq!(legacy.sessions[2].reason, TERMINAL_INPUT_SETTLING);
+        assert_eq!(postcard::to_stdvec(&legacy).unwrap(), wire);
+
+        impact.sessions[0].input_only_consent = None;
+        assert_eq!(postcard::from_bytes::<DaemonImpact>(&wire).unwrap(), impact);
+        let saved = serde_json::to_vec(&impact).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<DaemonImpact>(&saved).unwrap(),
+            impact
         );
     }
 
@@ -1105,7 +1344,7 @@ pub(super) mod tests {
         assert_eq!(finishing_summary(&[]), None);
         assert_eq!(
             finishing_summary(&[item("Fix login", false)]).unwrap(),
-            "1 turn still finishing: Fix login"
+            "1 conversation still finishing: Fix login"
         );
         assert_eq!(
             finishing_summary(&[item("zsh", true)]).unwrap(),
@@ -1119,7 +1358,7 @@ pub(super) mod tests {
                 item("C", false)
             ])
             .unwrap(),
-            "3 turns still finishing and 1 terminal still delivering input: A, B, zsh and 1 more"
+            "3 conversations still finishing and 1 terminal still delivering input: A, B, zsh and 1 more"
         );
         assert_eq!(
             waiting_label(0, 2).unwrap(),
@@ -1810,21 +2049,24 @@ impl Preview {
         self.daemon
             .iter()
             .flat_map(|daemon| &daemon.sessions)
-            .filter(|session| session.disposition == Disposition::WaitsForIdle)
-            .map(|session| Waiting {
-                id: session.id,
-                name: self
-                    .labels
-                    .names
-                    .get(&session.id)
-                    .unwrap_or(&session.title)
-                    .clone(),
-                terminal: session.wait_reason() == Some(WaitReason::TerminalInput),
+            .flat_map(|session| {
+                let conversation = session.disposition == Disposition::WaitsForIdle
+                    && session.wait_reason() != Some(WaitReason::TerminalInput);
+                let terminal = session.settles_terminal_input();
+                let name = self.labels.names.get(&session.id).unwrap_or(&session.title);
+                [(conversation, false), (terminal, true)]
+                    .into_iter()
+                    .filter(|(waiting, _)| *waiting)
+                    .map(move |(_, terminal)| Waiting {
+                        id: session.id,
+                        name: name.clone(),
+                        terminal,
+                    })
             })
             .collect()
     }
 
-    /// What a confirmed update still waits for, at a glance: "2 turns still
+    /// What a confirmed update still waits for, at a glance: "2 conversations still
     /// finishing: Fix login, Audit the parser". `None` once nothing is left.
     pub fn finishing_summary(&self) -> Option<String> {
         finishing_summary(&self.waiting_for_idle())
@@ -1863,6 +2105,13 @@ impl Preview {
             && let Some(daemon) = observed.daemon.take()
         {
             observed.daemon = Some(reviewed.keeping_waits(daemon));
+        }
+        observed
+    }
+
+    pub(super) fn keeping_input_consent(&self, mut observed: Self, granted: bool) -> Self {
+        if let (Some(approved), Some(current)) = (&self.daemon, &mut observed.daemon) {
+            approved.keep_input_consent(current, granted);
         }
         observed
     }
@@ -1914,6 +2163,7 @@ impl Preview {
                 // Keep titles, other source reasons, saved outcomes and notices
                 // so settling work cannot conceal any other change to the review.
                 session.disposition = now.disposition;
+                session.paired_input_pending = now.paired_input_pending;
                 // A wait doesn't approve interruption. For work that will
                 // cross the handoff now, the daemon already rejected a wider warning.
                 // Nor does the wait for background tasks nothing stops, which

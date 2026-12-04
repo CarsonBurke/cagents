@@ -6446,16 +6446,7 @@ impl Worker {
     /// Whether the terminal is doing anything, given whether its family has
     /// `jobs` besides its root. See [`Self::inspect_close`].
     fn active(&self, root: &RootIdentity, jobs: bool, holds_settle: bool) -> Result<bool, String> {
-        let foreground = self
-            .foreground_group()
-            .ok_or("Foreground process group unavailable")?;
-        // Process-only policy deliberately permits terminating shell builtins.
-        // The original executable check still prevents an exec'd agent or
-        // command from inheriting an idle shell's authority.
-        let idle_shell = interactive_shell_launch(&self.launch) && root.original_executable();
-        Ok(jobs
-            || foreground != root.process.group
-            || !idle_shell
+        Ok(self.active_processes(root, jobs)?
             || !self.pending_input.is_empty()
             || !holds_settle && self.pending_input.owes_release()
             || !self.commands.is_empty()
@@ -6469,6 +6460,17 @@ impl Worker {
                 .is_empty())
     }
 
+    fn active_processes(&self, root: &RootIdentity, jobs: bool) -> Result<bool, String> {
+        let foreground = self
+            .foreground_group()
+            .ok_or("Foreground process group unavailable")?;
+        // Process-only policy deliberately permits terminating shell builtins.
+        // The original executable check still prevents an exec'd agent or
+        // command from inheriting an idle shell's authority.
+        let idle_shell = interactive_shell_launch(&self.launch) && root.original_executable();
+        Ok(jobs || foreground != root.process.group || !idle_shell)
+    }
+
     /// What preparing an update would find, read without stopping anything.
     fn preview_upgrade(&mut self, deadline: std::time::Instant) -> Result<UpgradePreview, String> {
         let root = self
@@ -6476,7 +6478,9 @@ impl Worker {
             .as_ref()
             .ok_or("Child identity unavailable")?;
         let family = ObservedFamily::observe(root, deadline)?;
-        let active = self.active(root, family.has_jobs(), true)?;
+        // Input and queued controls settle before the upgrade cut. Review
+        // the processes and their restart requirements independently.
+        let active = self.active_processes(root, family.has_jobs())?;
         let refusal = self
             .checkpointable(active, |agent| family.only_agent_tree(agent))
             .err();

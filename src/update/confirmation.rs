@@ -458,10 +458,8 @@ pub(super) fn wait_approved(
     .map(|(preview, _)| preview)
 }
 
-/// How long a confirmed update, its windows already saving, waits for input
-/// a carried terminal was given after the review to reach its program. The
-/// windows cannot reach that terminal meanwhile, so only its program, reading
-/// by itself, can end the wait.
+/// How long a confirmed update waits for input sent after the review to
+/// reach a terminal's program before closing windows and preparing.
 const INPUT_SETTLING_LIMIT: Duration = Duration::from_secs(30);
 
 fn input_settling_limit() -> Duration {
@@ -472,8 +470,9 @@ fn input_settling_limit() -> Duration {
     }
 }
 
-/// Waits, cancellably and for at most [`INPUT_SETTLING_LIMIT`], until input
-/// carried terminals were given after `reviewed` reaches their programs.
+/// Waits, cancellably and for at most [`INPUT_SETTLING_LIMIT`], while input
+/// is the only thing holding up preparation. Returns a changed observation
+/// to the caller, which still holds the original approval.
 pub(super) fn wait_input_settled(
     state: &Path,
     job: &mut UpdateJob,
@@ -492,15 +491,6 @@ pub(super) fn wait_input_settled(
         observe,
     )
     .map(|(preview, _)| preview)
-}
-
-/// Windows are saving while an update waits for a terminal's input, so a
-/// change its confirmation does not cover cannot be answered again: that
-/// ends the update instead of asking.
-fn changed_while_settling() -> UpdateError {
-    invalid(
-        "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
-    )
 }
 
 /// Why an update was not installed when a carried terminal's input stayed
@@ -652,7 +642,9 @@ impl Review {
             {
                 self.nonce = uuid::Uuid::new_v4().to_string();
             }
-            self.preview = current;
+            self.preview = self
+                .preview
+                .keeping_input_consent(current, self.approval == Approval::Granted);
         } else {
             *self = Self::new(self.policy, current, Approval::Required);
         }
@@ -664,7 +656,7 @@ impl Review {
                 !daemon
                     .sessions
                     .iter()
-                    .any(|session| session.disposition == impact::Disposition::WaitsForIdle)
+                    .any(impact::SessionImpact::waits_for_work)
             })
     }
 }
@@ -678,8 +670,7 @@ pub const DEFAULT_POLICY: impact::Policy = impact::Policy::Interrupt;
 enum Opening {
     Review(impact::Policy),
     Approved(Box<impact::Preview>),
-    /// Approved, with the windows saving: only input still on its way to a
-    /// carried terminal's program holds it back.
+    /// Approved and preparing to close windows. Only terminal input holds it.
     Settling(Box<impact::Preview>),
 }
 
@@ -727,16 +718,15 @@ fn drain_expired(preview: &impact::Preview, limit: Duration, held: bool) -> Upda
             daemon
                 .sessions
                 .iter()
-                .filter(|session| session.disposition == impact::Disposition::WaitsForIdle)
+                .filter(|session| session.waits_for_work())
         })
     };
     let unstoppable =
         waits().any(|session| session.reason == impact::SessionCause::BackgroundUnstoppable);
     // Nothing the update does to a terminal settles its input.
-    let terminals = waits()
-        .filter(|session| session.wait_reason() == Some(impact::WaitReason::TerminalInput))
-        .count();
-    let terminals_only = terminals > 0 && terminals == waits().count();
+    let waiting = preview.waiting_for_idle();
+    let terminals = waiting.iter().filter(|wait| wait.terminal).count();
+    let terminals_only = terminals > 0 && terminals == waiting.len();
     invalid(format!(
         "Update not installed after waiting {waited}; {finishing}. Nothing was interrupted{}. {}",
         if held {
@@ -787,9 +777,6 @@ fn wait_for(
     // again, the lock that holds new turns meanwhile.
     let mut draining: Option<Drain> = None;
     loop {
-        if settling && review.approval == Approval::Required {
-            return Err(changed_while_settling());
-        }
         // Confirming starts the drain; a review that needs answering again
         // ends it, and its own lifetime starts over.
         match (review.approval, draining.is_some()) {
@@ -836,6 +823,15 @@ fn wait_for(
                 // An answer admitted while observing the source belongs to
                 // the published review. Read it before replacing that review.
                 if answered.as_ref() == Some(&path) || !path.try_exists()? {
+                    if settling
+                        && (!review.preview.preserves_consent(&current)
+                            || !current
+                                .daemon
+                                .as_ref()
+                                .is_some_and(impact::DaemonImpact::settling_terminal_input))
+                    {
+                        return Ok((current, draining.unwrap_or_default()));
+                    }
                     review.observe(current);
                     true
                 } else {
@@ -846,9 +842,6 @@ fn wait_for(
             };
             if initial_review {
                 check_window_checkpoint(terminal, &review.preview)?;
-            }
-            if settling && review.approval == Approval::Required {
-                return Err(changed_while_settling());
             }
             if refreshed && review.can_finish_review(&review.preview) {
                 if !terminal && let Some(refused) = refused(&review.preview, false) {
@@ -905,6 +898,7 @@ fn wait_for(
                 }
                 match decision.choice {
                     Choice::Cancel => return Err(closed(&review.preview)),
+                    _ if settling => (),
                     Choice::Confirm => {
                         // A window cannot confirm stopping blocked work:
                         // refuse now rather than wait on idle sessions first.
@@ -928,6 +922,11 @@ fn wait_for(
                                     next,
                                 ),
                         );
+                        let current = if approval == Approval::Granted {
+                            review.preview.keeping_input_consent(current, true)
+                        } else {
+                            current
+                        };
                         review = Review::new(next, current, approval);
                         continue;
                     }
@@ -938,6 +937,11 @@ fn wait_for(
                             &review.preview,
                             &current,
                         ));
+                        let current = if approval == Approval::Granted {
+                            review.preview.keeping_input_consent(current, true)
+                        } else {
+                            current
+                        };
                         review = Review::new(policy, current, approval);
                         continue;
                     }
@@ -1025,10 +1029,10 @@ fn interruption_preserves_review(previous: &impact::Preview, current: &impact::P
                     && item.id == session.id
                     && item.identity == session.identity
                     && match item.disposition {
-                        // A delivery in flight was not shown as interruptible.
-                        // The same owner starting a turn expands that choice.
+                        // A wait for input or message delivery did not show an
+                        // interruptible turn. A turn now requires review.
                         impact::Disposition::Interrupted => {
-                            session.reason != impact::SessionCause::PendingDelivery
+                            session.wait_reason() == Some(impact::WaitReason::FinishingTurn)
                         }
                         impact::Disposition::Resumes | impact::Disposition::Continues => true,
                         // A conversation still receiving queued messages
@@ -1420,6 +1424,8 @@ mod tests {
                 identity: "exact accepted turn".into(),
                 disposition: impact::Disposition::WaitsForIdle,
                 reason: "Finishing its turn".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             }],
         });
@@ -1432,7 +1438,7 @@ mod tests {
         let held = message(true);
         assert!(
             held.contains(
-                "Update not installed after waiting 2 hours; 1 turn still finishing: Working agent. Nothing was interrupted, and work held for the update is sent now."
+                "Update not installed after waiting 2 hours; 1 conversation still finishing: Working agent. Nothing was interrupted, and work held for the update is sent now."
             ),
             "{held}"
         );
@@ -2021,16 +2027,76 @@ mod tests {
     }
 
     #[test]
-    fn a_delivery_becoming_a_turn_requires_new_interruption_consent() {
-        let mut before = working_preview();
-        before.daemon.as_mut().unwrap().sessions[0].reason = impact::SessionCause::PendingDelivery;
-        let mut after = super::super::review::interruption_review(&before);
-        assert!(interruption_preserves_review(&before, &after));
+    fn a_delivery_or_input_wait_does_not_approve_interrupting_a_turn() {
+        for reason in [
+            impact::SessionCause::PendingDelivery,
+            impact::SessionCause::TerminalInputSettling,
+        ] {
+            let mut before = working_preview();
+            before.daemon.as_mut().unwrap().sessions[0].reason = reason;
+            let mut after = super::super::review::interruption_review(&before);
+            assert!(interruption_preserves_review(&before, &after));
 
-        let item = &mut after.daemon.as_mut().unwrap().sessions[0];
-        item.disposition = impact::Disposition::Interrupted;
-        item.reason = "The newly delivered turn can be interrupted".into();
-        assert!(!interruption_preserves_review(&before, &after));
+            let item = &mut after.daemon.as_mut().unwrap().sessions[0];
+            item.disposition = impact::Disposition::Interrupted;
+            item.reason = "The current turn can be interrupted".into();
+            assert!(!interruption_preserves_review(&before, &after));
+        }
+    }
+
+    #[test]
+    fn an_input_only_review_cannot_authorize_a_later_turn_after_input_clears() {
+        use impact::{Disposition, Policy, SessionCause};
+
+        let mut waiting = working_preview();
+        let daemon = waiting.daemon.as_mut().unwrap();
+        daemon.policy = Policy::Interrupt;
+        daemon.sessions[0].disposition = Disposition::Resumes;
+        daemon.sessions[0].paired_input_pending = true;
+        for (disposition, reason) in [
+            (Disposition::Interrupted, "Its turn stops".into()),
+            (
+                Disposition::WaitsForIdle,
+                SessionCause::BackgroundUnstoppable,
+            ),
+        ] {
+            for approval in [Approval::Granted, Approval::Required] {
+                let mut review = Review::new(Policy::Interrupt, waiting.clone(), approval);
+                let initial_nonce = review.nonce.clone();
+                let mut settled = waiting.clone();
+                settled.daemon.as_mut().unwrap().sessions[0].paired_input_pending = false;
+                review.observe(settled.clone());
+                assert_eq!(review.nonce, initial_nonce);
+                let item = &mut settled.daemon.as_mut().unwrap().sessions[0];
+                item.disposition = disposition;
+                item.reason = reason.clone();
+                review.observe(settled);
+                assert_eq!(review.approval, Approval::Required);
+                assert_ne!(review.nonce, initial_nonce);
+            }
+        }
+    }
+
+    #[test]
+    fn a_review_that_gains_input_before_the_user_answers_does_not_approve_a_turn() {
+        use impact::{Disposition, Policy};
+
+        let mut idle = working_preview();
+        let daemon = idle.daemon.as_mut().unwrap();
+        daemon.policy = Policy::Interrupt;
+        daemon.sessions[0].disposition = Disposition::Resumes;
+        let mut review = Review::new(Policy::Interrupt, idle.clone(), Approval::Required);
+        let mut input = idle.clone();
+        input.daemon.as_mut().unwrap().sessions[0].paired_input_pending = true;
+        review.observe(input);
+        let nonce = review.nonce.clone();
+        review.approval = Approval::Granted;
+        review.observe(idle.clone());
+        assert_eq!(review.nonce, nonce);
+        idle.daemon.as_mut().unwrap().sessions[0].disposition = Disposition::Interrupted;
+        review.observe(idle);
+        assert_eq!(review.approval, Approval::Required);
+        assert_ne!(review.nonce, nonce);
     }
 
     #[test]
@@ -2839,6 +2905,8 @@ mod tests {
                 identity: "reviewed exact owner".into(),
                 disposition,
                 reason: "".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             })
             .collect(),

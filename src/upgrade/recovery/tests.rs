@@ -35,6 +35,8 @@ fn reviewed(proof: &HostSessionProof, terminal: TerminalId) -> DaemonImpact {
             identity: "exact-owner".into(),
             disposition: crate::update::impact::Disposition::Resumes,
             reason: "".into(),
+            paired_input_pending: false,
+            input_only_consent: None,
             interrupted_subagents: Vec::new(),
         }],
         blockers: Vec::new(),
@@ -1026,6 +1028,8 @@ fn a_reviewed_conversation_whose_provider_ended_need_not_be_checkpointed() {
         identity: "ended-owner".into(),
         disposition: Disposition::Resumes,
         reason: reason.into(),
+        paired_input_pending: false,
+        input_only_consent: None,
         interrupted_subagents: Vec::new(),
     };
     let check = |preparation: &mut Preparation, row: SessionImpact| {
@@ -1722,6 +1726,8 @@ fn scale_census(
             identity: "0".repeat(64),
             disposition: crate::update::impact::Disposition::Resumes,
             reason: "".into(),
+            paired_input_pending: false,
+            input_only_consent: None,
             interrupted_subagents: Vec::new(),
         });
         captured.push(source.clone(), snapshot).unwrap();
