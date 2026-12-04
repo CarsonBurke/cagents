@@ -191,6 +191,7 @@ fn time_elapsed_on_the_same_boot_confirms_a_long_gap_between_passes() {
         boot: Some((boot.clone(), 2 * ORPHAN_GRACE)),
     };
     assert!(!jumped.allows_age(Some(&previous), Some(jumped.wall)));
+    assert!(!wall(now - MAX_AGE).allows_age(Some(&previous), Some(now)));
     stamp_pass(data.path(), &previous);
     super::prune(
         data.path(),
@@ -580,7 +581,9 @@ fn age_and_quota_skip_hosted_conversations_for_both_providers() {
     stamp_access(&closed, now);
     let launches = [claude, antigravity];
     super::prune(data.path(), wall(now), Usage::default(), None, || {
-        Some(HostedScopes::from_launches(data.path(), &launches))
+        Some(HostedScopes::from_launches(&launches, |launch| {
+            crate::chat::protocol::acp::hosted_transcript_scope(data.path(), launch)
+        }))
     })
     .unwrap();
 

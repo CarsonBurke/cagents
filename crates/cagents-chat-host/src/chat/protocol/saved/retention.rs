@@ -11,6 +11,7 @@ use super::{
 use crate::{agent::claude::TranscriptPresence, chat::Launch};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     io,
@@ -44,14 +45,17 @@ impl PassTime {
     }
 
     fn allows_age(&self, previous: Option<&Self>, newest_file: Option<SystemTime>) -> bool {
-        let far_behind = |time| {
-            self.wall
-                .duration_since(time)
-                .is_ok_and(|age| age > CLOCK_JUMP)
-        };
-        let Some(previous) = previous.filter(|previous| far_behind(previous.wall)) else {
+        let Some(previous) = previous else {
             return true;
         };
+        let Ok(wall) = self.wall.duration_since(previous.wall) else {
+            // Preserve the trusted baseline so correcting this clock later
+            // does not look like a large forward jump.
+            return false;
+        };
+        if wall <= CLOCK_JUMP {
+            return true;
+        }
         // Elapsed time on the same boot can corroborate a long interval,
         // including suspension, independently of filesystem timestamps.
         if let Some(((boot, now), (previous_boot, then))) =
@@ -59,12 +63,13 @@ impl PassTime {
             && boot == previous_boot
             && let Some(uptime) = now.checked_sub(*then)
         {
-            return self
-                .wall
-                .duration_since(previous.wall)
-                .is_ok_and(|wall| wall.saturating_sub(uptime) <= CLOCK_JUMP);
+            return wall.saturating_sub(uptime) <= CLOCK_JUMP;
         }
-        !newest_file.is_some_and(far_behind)
+        !newest_file.is_some_and(|time| {
+            self.wall
+                .duration_since(time)
+                .is_ok_and(|age| age > CLOCK_JUMP)
+        })
     }
 }
 
@@ -73,12 +78,34 @@ pub(in crate::chat::protocol) fn collect(
 ) -> io::Result<()> {
     if let Some(path) = root() {
         let claude = std::env::home_dir().map(|home| home.join(".claude"));
+        let projected = OnceCell::new();
         prune(
             &path,
             PassTime::current(),
             BUDGET,
             claude.as_deref(),
-            || Some(HostedScopes::from_launches(&path, &hosted()?)),
+            || {
+                let launches = hosted()?;
+                // Only the initial roster is resolved on disk, before any
+                // session stripe is held. New Antigravity launches protect
+                // their known UUIDs and defer ambiguous legacy scopes.
+                let known = projected.get_or_init(|| {
+                    launches
+                        .iter()
+                        .filter(|launch| launch.provider == crate::agent::Provider::Antigravity)
+                        .filter_map(|launch| {
+                            let scope = super::super::acp::hosted_transcript_scope(&path, launch)?;
+                            Some((launch.clone(), scope))
+                        })
+                        .collect::<Vec<_>>()
+                });
+                Some(HostedScopes::from_launches(&launches, |launch| {
+                    known
+                        .iter()
+                        .find(|(known, _)| known == launch)
+                        .map(|(_, scope)| scope.clone())
+                }))
+            },
         )?;
     }
     Ok(())
@@ -93,7 +120,10 @@ struct HostedScopes {
 }
 
 impl HostedScopes {
-    fn from_launches(path: &Path, launches: &[Launch]) -> Self {
+    fn from_launches(
+        launches: &[Launch],
+        antigravity_scope: impl Fn(&Launch) -> Option<String>,
+    ) -> Self {
         let mut hosted = Self::default();
         for launch in launches {
             let Some(session) = &launch.session_id else {
@@ -107,7 +137,7 @@ impl HostedScopes {
                     if let Ok(id) = uuid::Uuid::try_parse(session) {
                         hosted.antigravity_sessions.insert(id);
                     }
-                    if let Some(scope) = super::super::acp::hosted_transcript_scope(path, launch) {
+                    if let Some(scope) = antigravity_scope(launch) {
                         hosted.antigravity.insert(scope);
                     } else {
                         // An unavailable account cannot identify its older,
@@ -681,7 +711,7 @@ fn prune(
     let stamp = if allow_age {
         now
     } else {
-        tracing::warn!("Skipping age-based transcript cleanup after a clock jump");
+        tracing::warn!("Skipping age-based transcript cleanup because the clock changed");
         previous.map_or(now, |pass| pass.wall)
     };
     let mut usage = Usage::default();
