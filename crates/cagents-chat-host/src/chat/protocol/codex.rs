@@ -4348,19 +4348,18 @@ impl Codex {
                     }
                     return Ok(step);
                 }
-                if method == "thread/closed" {
-                    let requests = self
-                        .requests
-                        .iter()
-                        .filter(|(_, request)| {
-                            request.frame["params"]["threadId"].as_str() == Some(id)
-                        })
-                        .map(|(id, _)| id.clone())
-                        .collect::<Vec<_>>();
-                    for request in requests {
-                        self.requests.remove(&request);
-                        step.events.push(Event::RequestResolved { id: request });
-                    }
+                if matches!(method, "thread/closed" | "thread/deleted") {
+                    // The parent owns routed requests for its children.
+                    self.requests.retain(|request_id, request| {
+                        if request.frame["params"]["threadId"].as_str() == Some(id) {
+                            step.events.push(Event::RequestResolved {
+                                id: request_id.clone(),
+                            });
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
                 if params["item"]["type"] == "collabAgentToolCall" {
                     for receiver in params["item"]["receiverThreadIds"]

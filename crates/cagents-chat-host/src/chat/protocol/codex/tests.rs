@@ -5430,6 +5430,72 @@ fn child_approvals_resolve_in_parent_and_failed_turns_keep_their_outcome() {
 }
 
 #[test]
+fn child_disconnect_resolves_only_its_pending_requests() {
+    for method in ["thread/closed", "thread/deleted"] {
+        let mut parent = adapter();
+        for thread_id in ["child", "sibling"] {
+            let mut child = adapter();
+            child.thread = Some(thread_id.into());
+            child.is_child = true;
+            parent.children.insert(thread_id.into(), Box::new(child));
+        }
+
+        let approval = |id, thread_id| {
+            json!({
+                "id": id, "method": "item/commandExecution/requestApproval",
+                "params": {"threadId": thread_id, "turnId": "turn", "itemId": "approval",
+                    "command": "echo requested",
+                    "availableDecisions": ["accept", "decline"]}
+            })
+        };
+        for request in [
+            approval(1, "thread-exact"),
+            approval(2, "sibling"),
+            approval(3, "child"),
+            json!({
+                "id": 4, "method": "item/tool/requestUserInput",
+                "params": {"threadId": "child", "turnId": "turn", "itemId": "question",
+                    "questions": [{"id": "scope", "header": "Scope", "question": "Which files?",
+                        "options": [{"label": "One file", "description": "The current file"}]}
+                ]}
+            }),
+        ] {
+            let id = rpc_id(&request["id"]).unwrap();
+            let step = parent.receive(request).unwrap();
+            assert!(
+                step.events
+                    .iter()
+                    .any(|event| matches!(event, Event::Request(request) if request.id == id))
+            );
+        }
+        assert_eq!(parent.requests.len(), 4);
+
+        let step = parent
+            .receive(json!({"method": method, "params": {"threadId": "child"}}))
+            .unwrap();
+        let resolved: Vec<_> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::RequestResolved { id } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resolved, ["3", "4"], "{method}");
+        assert_eq!(
+            parent
+                .requests
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["1", "2"],
+            "{method}"
+        );
+        assert!(step.writes.is_empty(), "{method}");
+    }
+}
+
+#[test]
 fn permission_picker_updates_both_codex_policies() {
     let mut adapter = adapter();
     assert_eq!(
