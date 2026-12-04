@@ -199,6 +199,58 @@ test("issue detail uses dark theme colors and explains run failures", async (t) 
   assert.equal((await panelControl(page, menu, "a", "Open cagents")).href, "cagents://open");
 });
 
+test("a slow start keeps its longer deadline and offers to open cagents on expiry", { timeout: 20_000 }, async (t) => {
+  const app = await launchExtension();
+  t.after(app.close);
+  const { context, page } = app;
+  const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
+  await worker.evaluate(() => {
+    // Keep the real host for listing. Hold the run reply and advance only the
+    // worker's timers so the browser can exercise the timeout without waiting.
+    const timers = new Map();
+    const delays = [];
+    let time = 0;
+    let id = 0;
+    globalThis.setTimeout = (callback, delay) => {
+      timers.set(++id, { callback, at: time + delay });
+      delays.push(delay);
+      return id;
+    };
+    globalThis.clearTimeout = (timer) => timers.delete(timer);
+    const advance = (ms) => {
+      time += ms;
+      for (const [timer, { callback, at }] of timers) {
+        if (at <= time) {
+          timers.delete(timer);
+          callback();
+        }
+      }
+    };
+    let runRequested;
+    const requested = new Promise((resolve) => { runRequested = resolve; });
+    const sendNativeMessage = chrome.runtime.sendNativeMessage.bind(chrome.runtime);
+    chrome.runtime.sendNativeMessage = (host, frame) => {
+      if (frame.op !== "run_command") return sendNativeMessage(host, frame);
+      runRequested();
+      return new Promise(() => {});
+    };
+    globalThis.testDeadlines = { advance, delays, requested };
+  });
+
+  await page.goto(`${github}/cli/cli/issues/10000`);
+  await open(page, 10000).click();
+  await panelControl(page, menu, ".choice", "Triage issue");
+  await page.keyboard.press("Enter");
+  await worker.evaluate(() => globalThis.testDeadlines.requested);
+  assert.deepEqual(await worker.evaluate(() => globalThis.testDeadlines.delays), [10_000, 10_000, 30_000]);
+  await worker.evaluate(() => globalThis.testDeadlines.advance(10_000));
+  await panelControl(page, notices, "[role='status']", 'Starting "Triage issue" on #10000');
+
+  await worker.evaluate(() => globalThis.testDeadlines.advance(20_000));
+  await panelControl(page, notices, "[role='status']", "cagents did not confirm the start. Check cagents before running it again.");
+  assert.equal((await panelControl(page, notices, "a", "Open cagents")).href, "cagents://open");
+});
+
 test("opening a menu explains version mismatch and retries on the next open", async (t) => {
   const app = await launchExtension({ response: "unsupported_api" });
   t.after(app.close);

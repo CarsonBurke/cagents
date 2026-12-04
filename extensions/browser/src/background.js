@@ -2,7 +2,8 @@ const runtime = (globalThis.browser ?? chrome).runtime;
 // The browser registration uses underscores. The cagents browser-host CLI is its executable.
 const nativeHost = "cagents_browser_host";
 const apiVersion = 1;
-const responseTimeoutMs = 10000;
+const responseTimeoutMs = 10_000;
+const runTimeoutMs = 30_000;
 const openApp = "cagents://open";
 const conversationLink = /^cagents:\/\/conversation\/([0-9a-f-]+)$/i;
 
@@ -20,9 +21,13 @@ class HostError extends Error {
 async function sendNative(message) {
   let reply;
   let timer;
+  const startingRun = message.op === "run_command";
   try {
     const deadline = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new HostError("host_timeout")), responseTimeoutMs);
+      timer = setTimeout(
+        () => reject(new HostError(startingRun ? "run_timeout" : "host_timeout")),
+        startingRun ? runTimeoutMs : responseTimeoutMs,
+      );
     });
     reply = await Promise.race([runtime.sendNativeMessage(nativeHost, message), deadline]);
   } catch (error) {
@@ -146,6 +151,11 @@ function describeError(error) {
       return { message: "The browser could not connect to the cagents host." };
     case "host_timeout":
       return { message: "cagents did not respond. Check cagents before trying again." };
+    case "run_timeout":
+      return {
+        message: "cagents did not confirm the start. Check cagents before running it again.",
+        action: { label: "Open cagents", url: openApp },
+      };
     default:
       return { message: "The browser could not complete the cagents request. Try again." };
   }
