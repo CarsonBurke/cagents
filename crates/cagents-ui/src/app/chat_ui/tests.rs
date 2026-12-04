@@ -11828,25 +11828,51 @@ fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
 
 #[test]
 fn idle_send_after_a_turn_starts_explains_why_it_cannot_send() {
-    let (mut app, card, target) = live_app(Some("thread"));
     let draft = "Keep this message for later";
-    write(&mut app, card, draft);
-    let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    republish(&handle, |snapshot| snapshot.busy = true);
-    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
-    assert_send_refusal(target, SendRefusal::ModeUnavailable, draft, || {
-        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    });
-    let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.composer.text().trim_end(), draft);
-    assert!(runtime.commands.is_idle());
-    assert!(runtime.followups.is_empty());
-    assert!(
-        runtime
-            .composer_note()
-            .unwrap()
-            .contains("A turn has started")
-    );
+    for (steer, queue, stopping, guidance) in [
+        (
+            true,
+            true,
+            false,
+            "Steer your message into it or queue it for the next turn.",
+        ),
+        (
+            false,
+            false,
+            false,
+            "Queue your message for the next turn or send it when this one finishes.",
+        ),
+        (
+            true,
+            false,
+            true,
+            "Queue your message for the next turn or send it when this one finishes.",
+        ),
+    ] {
+        let (mut app, card, target) = live_app(Some("thread"));
+        write(&mut app, card, draft);
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        republish(&handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.steer = steer;
+            snapshot.capabilities.queue = queue;
+            if stopping {
+                snapshot.detail = chat::TURN_STOPPING.into();
+            }
+        });
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        assert_send_refusal(target, SendRefusal::ModeUnavailable, draft, || {
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        });
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim_end(), draft);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.followups.is_empty());
+        assert_eq!(
+            runtime.composer_note().unwrap(),
+            format!("A turn is under way. {guidance}"),
+        );
+    }
 }
 
 #[test]
@@ -21537,6 +21563,28 @@ fn a_first_message_waits_for_its_provider_to_be_ready() {
         !handle.is_visible_for_test(),
         "once sent, the hidden card goes quiet again"
     );
+}
+
+#[test]
+fn draft_account_selection_keeps_an_already_queued_first_message() {
+    let (mut app, card, target) = starting_app();
+    let handle = fixture_handle(&app, card, None);
+    handle.replace_snapshot_for_test(Snapshot::default());
+    answer_start(&mut app, target, Ok(handle));
+    let runtime = chat_runtime(&app, card);
+    let target = runtime.target;
+    let account = Account::managed(
+        runtime.session.launch.provider,
+        uuid::Uuid::new_v4(),
+        runtime.session.launch.recipe.working_directory.clone(),
+    );
+    let (reason, note) = app
+        .select_chat_draft_account(target, &account, true)
+        .err()
+        .expect("an already queued message prevents an account change");
+    assert_eq!(reason, SendRefusal::FirstMessagePending);
+    assert_eq!(note, FIRST_MESSAGE_PENDING);
+    assert!(chat_runtime(&app, card).queued.is_some());
 }
 
 /// A ready provider's refusal of the first message is its answer, and

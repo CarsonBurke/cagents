@@ -3993,7 +3993,7 @@ impl Runtime {
             None,
             false,
             false,
-            self.send_refusal(fresh_available),
+            self.send_refusal(fresh_available).map(|(_, note)| note),
             true,
             None,
         )

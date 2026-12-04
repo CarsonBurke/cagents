@@ -291,13 +291,16 @@ impl Runtime {
     /// the words point at the pane's own way on above the composer, as the
     /// pane shows it. `fresh_available`: the card offers Start a new
     /// conversation.
-    pub(super) fn send_refusal(&self, fresh_available: bool) -> Option<String> {
+    pub(super) fn send_refusal(&self, fresh_available: bool) -> Option<(SendRefusal, String)> {
         let provider = self.session.launch.provider.label();
         if self.closed_elsewhere {
-            return Some(CLOSED_ELSEWHERE_REFUSAL.into());
+            return Some((SendRefusal::PaneClosed, CLOSED_ELSEWHERE_REFUSAL.into()));
         }
         if self.queued.is_some() {
-            return Some("Your first message is still being sent. Send this one after it.".into());
+            return Some((
+                SendRefusal::FirstMessagePending,
+                FIRST_MESSAGE_PENDING.into(),
+            ));
         }
         if let Some(reopen) = self.start_blocked {
             // Send is the pane's Send again once the update restore lets go
@@ -306,9 +309,12 @@ impl Runtime {
             if self.update_restore_released() {
                 return None;
             }
-            return Some(format!(
-                "{}. Your message is kept.",
-                reopen.unsendable(fresh_available).placeholder
+            return Some((
+                SendRefusal::ConversationUnavailable,
+                format!(
+                    "{}. Your message is kept.",
+                    reopen.unsendable(fresh_available).placeholder
+                ),
             ));
         }
         if self.is_draft() {
@@ -316,21 +322,28 @@ impl Runtime {
         }
         let stopped = self.disconnected || self.provider_stopped();
         if stopped || self.capacity_refused() {
-            return Some(match self.way_back("send", fresh_available) {
+            let note = match self.way_back("send", fresh_available) {
                 Some(step) => format!("{step} Your message is kept."),
                 None => format!(
                     "{provider} stopped, and this tab can't start it again; the steps above say how to go on. Your message is kept."
                 ),
-            });
+            };
+            return Some((SendRefusal::ConversationUnavailable, note));
         }
         if self.snapshot.read_only_reason.is_some() {
-            return Some(
+            return Some((
+                SendRefusal::ConversationUnavailable,
                 "This conversation is read-only here, so it can't take messages. Your message is kept."
                     .into(),
-            );
+            ));
         }
         self.provider_coming_up().then(|| {
-            format!("{provider} is still starting. Try sending in a moment; your message is kept.")
+            (
+                SendRefusal::Starting,
+                format!(
+                    "{provider} is still starting. Try sending in a moment; your message is kept."
+                ),
+            )
         })
     }
 

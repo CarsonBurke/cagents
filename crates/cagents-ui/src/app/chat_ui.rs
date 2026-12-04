@@ -30,6 +30,11 @@ const WORKSPACE_HOLDS_CHANGE: &str =
 /// What Enter and Send say while the shared workspace holds a first
 /// message back.
 const WORKSPACE_REFUSAL: &str = "The conversation can start once the shared workspace is ready. Try sending then; your message is kept.";
+const STALE_COMPOSER: &str = "The composer has changed. Check your draft and try again.";
+const FIRST_MESSAGE_PENDING: &str =
+    "Your first message is still being sent. Send this one after it.";
+const STARTING_REFUSAL: &str =
+    "This conversation is still starting. Try sending in a moment; your message is kept.";
 
 /// A value the whole application shares, such as an admission queue. Each
 /// libtest thread is its own application, so a concurrent test can neither
@@ -6565,6 +6570,18 @@ impl Runtime {
         self.is_draft() && self.queued.is_none() && !self.choosing_attachments()
     }
 
+    fn draft_start_refusal(&self) -> Option<(SendRefusal, &'static str)> {
+        if self.choosing_attachments() {
+            Some((SendRefusal::FileChooserOpen, CHOOSING_REFUSAL))
+        } else if self.queued.is_some() {
+            Some((SendRefusal::FirstMessagePending, FIRST_MESSAGE_PENDING))
+        } else if !self.is_draft() {
+            Some((SendRefusal::DraftAlreadyStarted, ALREADY_STARTED))
+        } else {
+            None
+        }
+    }
+
     fn inherits_antigravity_permissions(&self) -> bool {
         self.is_draft()
             && self.session.launch.provider == Provider::Antigravity
@@ -10024,9 +10041,19 @@ impl Cagents {
 
     /// Points a draft at account `id` of its own provider.
     fn choose_chat_account(&mut self, target: Target, id: AccountId) -> Task<Message> {
-        self.known_account(&id)
-            .and_then(|account| self.select_chat_draft_account(target, &account, false))
-            .unwrap_or_else(Task::none)
+        let Some(account) = self.known_account(&id) else {
+            return Task::none();
+        };
+        match self.select_chat_draft_account(target, &account, false) {
+            Ok(task) => task,
+            Err((SendRefusal::AccountLaunchSettings, note)) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.note_attempt(note);
+                }
+                Task::none()
+            }
+            Err(_) => Task::none(),
+        }
     }
 
     /// Rebind an unstarted draft while keeping its permission mode and other
@@ -10036,27 +10063,37 @@ impl Cagents {
         target: Target,
         account: &Account,
         automatic: bool,
-    ) -> Option<Task<Message>> {
+    ) -> Result<Task<Message>, (SendRefusal, String)> {
         if self.chat_start_pending(target.card) {
-            return None;
+            return Err((SendRefusal::Starting, STARTING_REFUSAL.into()));
         }
         let recovering = self.chat_ui.removed_accounts.contains(&target.card)
             || self.chat_ui.restorable_accounts.contains_key(&target.card);
-        let runtime = self.chat_runtime_mut(target)?;
+        let runtime = self
+            .chat_runtime_mut(target)
+            .ok_or_else(|| (SendRefusal::StaleComposer, STALE_COMPOSER.into()))?;
         runtime.close_account_picker();
-        if !runtime.choosing()
-            || !runtime.session.is_unstarted()
-            || account.provider != runtime.session.launch.provider
-        {
-            return None;
+        if let Some((reason, note)) = runtime.draft_start_refusal() {
+            return Err((reason, note.into()));
+        }
+        if !runtime.session.is_unstarted() {
+            return Err((SendRefusal::DraftAlreadyStarted, ALREADY_STARTED.into()));
+        }
+        if account.provider != runtime.session.launch.provider {
+            return Err((
+                SendRefusal::AccountProviderMismatch,
+                "That account belongs to a different provider. Choose an account for this draft’s provider and try again.".into(),
+            ));
         }
         let mut session = runtime.session.clone();
         let recipe = &mut session.launch.recipe;
         if let Err(error) = bind_chat_account(recipe, account) {
-            runtime.note_attempt(format!(
-                "Couldn’t change accounts while keeping this draft’s launch settings. Your message wasn’t sent. {error}"
+            return Err((
+                SendRefusal::AccountLaunchSettings,
+                format!(
+                    "Couldn’t change accounts while keeping this draft’s launch settings. {error}"
+                ),
             ));
-            return None;
         }
         // The picker is a pin even when it names the account already in use.
         if automatic {
@@ -10070,9 +10107,11 @@ impl Cagents {
         }
         let changed_home = chat_account_home(&session) != chat_account_home(&runtime.session);
         if automatic && !changed_home {
-            runtime
-                .note_attempt("Couldn’t select the available account. Your message wasn’t sent.");
-            return None;
+            return Err((
+                SendRefusal::AccountUnchanged,
+                "Couldn’t switch to another account. Review the draft’s account and try again."
+                    .into(),
+            ));
         }
         if automatic && account.provider == Provider::Antigravity {
             // Routing is part of this Send. Carry its existing mode to the
@@ -10083,11 +10122,14 @@ impl Cagents {
                 account.provider,
                 mode,
             ) {
-                return None;
+                return Err((
+                    SendRefusal::PermissionModeChanged,
+                    "Review the draft’s permission mode, then try again.".into(),
+                ));
             }
         }
         if session == runtime.session {
-            return Some(Task::none());
+            return Ok(Task::none());
         }
         if account.provider == Provider::Antigravity {
             runtime.cancel_deferred_send();
@@ -10102,7 +10144,7 @@ impl Cagents {
             self.clear_chat_account_recovery(target.card);
         }
         self.replace_chat_conversation(target.card, session);
-        Some(self.load_draft_details(target))
+        Ok(self.load_draft_details(target))
     }
 
     fn clear_chat_account_recovery(&mut self, card: CardId) {
@@ -10666,7 +10708,7 @@ impl Cagents {
         let opening = || {
             if self.chat_awaiting_admission(target.card) {
                 Some(SendRefusal::AwaitingAdmission)
-            } else if self.chat_start_pending(target.card) || runtime.provider_coming_up() {
+            } else if self.chat_start_pending(target.card) {
                 Some(SendRefusal::Starting)
             } else {
                 None
@@ -10676,16 +10718,18 @@ impl Cagents {
             return Some(refusal);
         }
         if let Some(note) = self.account_home_refusal(target.card) {
-            return Some((SendRefusal::AccountUnavailable, note));
+            return Some((SendRefusal::AccountRecoveryRequired, note));
         }
         if runtime.workspace_holds_submission(self.workspace_holds_chat_start(target.card)) {
-            return Some((SendRefusal::WaitingForWorkspace, WORKSPACE_REFUSAL.into()));
+            let reason = if self.shared_views.reopening.is_some() {
+                SendRefusal::WorkspaceReopening
+            } else {
+                SendRefusal::WaitingForWorkspace
+            };
+            return Some((reason, WORKSPACE_REFUSAL.into()));
         }
         runtime
             .send_refusal(self.chat_offers_fresh_conversation(target.card))
-            .map(|note| {
-                (opening().unwrap_or(SendRefusal::ConversationUnavailable), note)
-            })
             .or_else(|| {
                 opening().map(|reason| {
                     (
@@ -10705,20 +10749,24 @@ impl Cagents {
         if !self.antigravity_account_recovery_required(card) || self.chat_retry_blocked(card) {
             return None;
         }
+        Some(self.account_home_recovery_note(card))
+    }
+
+    fn account_home_recovery_note(&self, card: CardId) -> String {
         let home = self.antigravity_recovery_home(card);
         let restorable = self
             .chat_ui
             .restorable_accounts
             .get(&card)
             .filter(|restorable| home.is_none() || restorable.failure.is_none());
-        Some(match restorable {
+        match restorable {
             Some(restorable) if restorable.request.is_some() => {
                 "The account's sign-in is being checked. Try sending in a moment; your message is kept."
                     .into()
             }
             Some(_) => stopped::kept_until(RESTORE_ACCOUNT),
             None => stopped::kept_until(RELINK_HOME),
-        })
+        }
     }
 
     /// The chat runtime `target` names, on screen or parked.
@@ -13488,26 +13536,31 @@ impl Cagents {
         {
             return true;
         }
-        if self
-            .card_state(target.card)
-            .is_none_or(|state| !state.existence.is_open())
-        {
-            let _ = self.decline_send(
-                target,
-                SendRefusal::PaneClosed,
-                "This chat pane is closed. The message was not sent.",
-            );
+        if let Some((reason, note)) = self.chat_send_card_refusal(target.card) {
+            let _ = self.decline_send(target, reason, note);
             return true;
         }
         if self.chat_runtime(target).is_none() {
-            let _ = self.decline_send(
-                target,
-                SendRefusal::StaleComposer,
-                "This chat pane changed before the message could be sent. Check the composer and try again.",
-            );
+            let _ = self.decline_send(target, SendRefusal::StaleComposer, STALE_COMPOSER);
             return true;
         }
         false
+    }
+
+    fn chat_send_card_refusal(&self, card: CardId) -> Option<(SendRefusal, &'static str)> {
+        match self.card_state(card).map(|state| &state.existence) {
+            Some(crate::model::Existence::Open) => None,
+            Some(crate::model::Existence::Closing { .. }) => {
+                Some((SendRefusal::PaneClosing, "The chat pane is closing."))
+            }
+            Some(crate::model::Existence::Closed { .. }) => {
+                Some((SendRefusal::PaneClosed, "The chat pane is closed."))
+            }
+            None => Some((
+                SendRefusal::CardStateMissing,
+                "The chat pane is unavailable.",
+            )),
+        }
     }
 
     fn defer_chat_transition_until_writable(&mut self, target: Target, action: Action) -> bool {
@@ -14854,37 +14907,38 @@ impl Cagents {
     /// The conversation starts under a new identity, so it never meets
     /// anything an earlier start of this card may have left in the daemon.
     fn start_chat_draft(&mut self, target: Target) -> Task<Message> {
-        if self.shared_views.reopening.is_some()
-            || self.chat_start_pending(target.card)
-            || self.antigravity_account_recovery_required(target.card)
-            || self
-                .card_state(target.card)
-                .is_none_or(|state| !state.existence.is_open())
-            || self.refuse_chat_for_deleting_card(target.card)
-        {
-            return Task::none();
+        if self.shared_views.reopening.is_some() {
+            return self.decline_send(target, SendRefusal::WorkspaceReopening, WORKSPACE_REFUSAL);
+        }
+        if self.chat_start_pending(target.card) {
+            let (reason, note) = self
+                .chat_send_refusal(target)
+                .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into()));
+            return self.decline_send(target, reason, note);
+        }
+        if self.antigravity_account_recovery_required(target.card) {
+            let note = self.account_home_recovery_note(target.card);
+            return self.decline_send(target, SendRefusal::AccountRecoveryRequired, note);
+        }
+        if let Some((reason, note)) = self.chat_send_card_refusal(target.card) {
+            return self.decline_send(target, reason, note);
+        }
+        if let Some(reason) = self.deleting_card_reason(target.card) {
+            return self.decline_send(
+                target,
+                SendRefusal::WorkspaceRemoving,
+                format!("{reason} This conversation can't start there."),
+            );
         }
         if self.pane_transfer_pending(target.card) {
             return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
         }
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
-            return Task::none();
+        let runtime = match self.cards.get(&target.card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.target == target => runtime,
+            _ => return self.decline_send(target, SendRefusal::StaleComposer, STALE_COMPOSER),
         };
-        if runtime.target != target {
-            return Task::none();
-        }
-        if runtime.choosing_attachments() {
-            return self.decline_send(target, SendRefusal::FileChooserOpen, CHOOSING_REFUSAL);
-        }
-        if !runtime.is_draft() {
-            return self.decline_send(target, SendRefusal::DraftAlreadyStarted, ALREADY_STARTED);
-        }
-        if runtime.queued.is_some() {
-            return self.decline_send(
-                target,
-                SendRefusal::Starting,
-                "Your first message is still being sent. Send this one after it.",
-            );
+        if let Some((reason, note)) = runtime.draft_start_refusal() {
+            return self.decline_send(target, reason, note);
         }
         let source = runtime.session.clone();
         let stored = match self.card_state(target.card).map(|state| &state.kind) {
@@ -15043,10 +15097,14 @@ impl Cagents {
         note: impl Into<String>,
     ) -> Task<Message> {
         reason.record(target.card, target.generation);
-        if let Some(runtime) = self.chat_card_runtime_mut(target) {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.note_attempt(note);
         } else {
-            self.status = Some(TransientNotice::warning(note));
+            let pane = self.pane_name(target.card);
+            self.status = Some(TransientNotice::warning(format!(
+                "Couldn’t send from {pane}. {}",
+                note.into()
+            )));
         }
         Task::none()
     }
@@ -19252,10 +19310,9 @@ impl Cagents {
                         self.automatic_chat_account(target, mode)
                 {
                     if generation.is_none() {
-                        let Some(changed) = self.select_chat_draft_account(target, &account, true)
-                        else {
-                            SendRefusal::AccountUnavailable.record(target.card, target.generation);
-                            return Task::none();
+                        let changed = match self.select_chat_draft_account(target, &account, true) {
+                            Ok(task) => task,
+                            Err((reason, note)) => return self.decline_send(target, reason, note),
                         };
                         let held_for_update = self.chat_held_for_update(target);
                         if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -19388,9 +19445,15 @@ impl Cagents {
                     PromptMode::Queue if !runtime.snapshot.capabilities.queue => {
                         Some("This conversation can't queue a message right now.")
                     }
-                    PromptMode::Send if runtime.turn_under_way() => Some(
-                        "A turn has started. Choose a send option for the current turn, or wait for it to finish.",
-                    ),
+                    PromptMode::Send if runtime.turn_under_way() => {
+                        // Providers without their own queue can still hold
+                        // a follow-up in this window until the turn ends.
+                        Some(if runtime.submit_modes().contains(&PromptMode::Steer) {
+                            "A turn is under way. Steer your message into it or queue it for the next turn."
+                        } else {
+                            "A turn is under way. Queue your message for the next turn or send it when this one finishes."
+                        })
+                    }
                     _ => None,
                 };
                 if let Some(note) = unavailable {
