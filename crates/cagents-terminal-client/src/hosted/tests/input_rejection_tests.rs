@@ -298,6 +298,91 @@ fn correlated_input_queue_full_keeps_attachment_and_never_replays_input() {
 }
 
 #[test]
+fn clear_scrollback_refusals_and_acceptance_are_correlated_without_detaching() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    for (index, refusal) in [
+        Some(ProtocolErrorCode::QueueFull),
+        Some(ProtocolErrorCode::TerminalInputWorkerClosed),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mock.handle.clear_scrollback().unwrap();
+        let clear = mock.request();
+        assert!(
+            matches!(clear.request, ClientRequest::ClearTerminalScrollback { terminal_id } if terminal_id == mock.session.id)
+        );
+        let queued = mock.handle.take_scrollback_clear_updates();
+        assert!(!queued.accepted);
+        assert!(queued.refusal.is_none());
+        if let Some(code) = refusal {
+            mock.refuse(Some(clear.request_id), code, true);
+        } else {
+            mock.response(clear.request_id, ServerResponse::Accepted);
+        }
+        // A later event on the same socket proves the reply was handled.
+        mock.event(index as u64 + 1, WireTerminalEvent::Bell);
+        assert_eq!(
+            mock.handle
+                .events()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            TerminalEvent::Bell
+        );
+        let updates = mock.handle.take_scrollback_clear_updates();
+        assert_eq!(updates.accepted, refusal.is_none());
+        assert_eq!(
+            updates.refusal.as_deref(),
+            refusal.map(|_| "fixture admission refusal")
+        );
+        assert_eq!(
+            mock.handle.current_attachment().unwrap(),
+            Some(mock.proof.clone())
+        );
+    }
+    mock.handle.input(b"still attached".to_vec()).unwrap();
+    assert!(
+        matches!(mock.request().request, ClientRequest::Input { bytes, .. } if bytes == b"still attached")
+    );
+    mock.no_reconnect();
+    mock.stop();
+}
+
+#[test]
+fn clear_scrollback_keeps_proof_and_connection_failures_on_the_recovery_path() {
+    for code in [
+        ProtocolErrorCode::ProofMismatch,
+        ProtocolErrorCode::QueueFull,
+    ] {
+        let mut mock = MockHost::begin(false);
+        mock.attach();
+        mock.handle.clear_scrollback().unwrap();
+        let request_id = mock.request().request_id;
+        let proof_failure = code == ProtocolErrorCode::ProofMismatch;
+        mock.refuse(proof_failure.then_some(request_id), code, !proof_failure);
+        let operation = if proof_failure {
+            "clear terminal scrollback"
+        } else {
+            "cagents daemon connection"
+        };
+        assert!(
+            matches!(mock.handle.events().recv_timeout(Duration::from_secs(2)).unwrap(), TerminalEvent::Error { operation: actual, .. } if actual == operation)
+        );
+        let updates = mock.handle.take_scrollback_clear_updates();
+        assert!(!updates.accepted);
+        assert!(updates.refusal.is_none());
+        if proof_failure {
+            assert!(mock.handle.current_attachment().is_err());
+        } else {
+            drop(mock.reconnect());
+        }
+        mock.stop();
+    }
+}
+
+#[test]
 fn saturated_event_queue_retains_coalesced_rejection_without_blocking_shutdown_or_stop() {
     let mut mock = MockHost::begin(false);
     mock.attach();

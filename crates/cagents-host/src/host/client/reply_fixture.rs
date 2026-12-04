@@ -1,4 +1,4 @@
-//! One-shot connection loss after a native-evidence operation succeeds.
+//! One-shot daemon replies for native evidence.
 
 use std::{
     fs,
@@ -6,15 +6,17 @@ use std::{
 };
 
 const DROP_RUN_NOW: &str = "drop-automation-run-now-reply";
+#[cfg(feature = "development")]
+const REFUSE_CLEAR_SCROLLBACK: &str = "refuse-clear-scrollback";
 
 fn regular_file(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_file())
 }
 
-fn armed_marker(fixture: &Path, home: &Path, runtime: &Path) -> Option<PathBuf> {
+fn armed_marker(fixture: &Path, home: &Path, runtime: &Path, name: &str) -> Option<PathBuf> {
     let task = fixture.parent()?;
-    let marker = fixture.join(DROP_RUN_NOW);
+    let marker = fixture.join(name);
     (regular_file(&marker)
         && fixture.file_name().is_some_and(|name| name == "fixture")
         && home == fixture.join("home")
@@ -37,16 +39,26 @@ fn claim(marker: &Path) -> bool {
 }
 
 #[cfg(feature = "development")]
+fn fixture_marker(name: &str) -> Option<PathBuf> {
+    let fixture = std::env::var_os("CAGENTS_EVIDENCE_FIXTURE")?;
+    let home = std::env::var_os("HOME")?;
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    armed_marker(
+        Path::new(&fixture),
+        Path::new(&home),
+        Path::new(&runtime),
+        name,
+    )
+}
+
+#[cfg(feature = "development")]
+pub(super) fn refuse_clear_scrollback() -> bool {
+    fixture_marker(REFUSE_CLEAR_SCROLLBACK).is_some_and(|marker| claim(&marker))
+}
+
+#[cfg(feature = "development")]
 pub(super) fn drop_run_now_reply(peer_pid: u32) -> bool {
-    let (Some(fixture), Some(home), Some(runtime)) = (
-        std::env::var_os("CAGENTS_EVIDENCE_FIXTURE"),
-        std::env::var_os("HOME"),
-        std::env::var_os("XDG_RUNTIME_DIR"),
-    ) else {
-        return false;
-    };
-    let Some(marker) = armed_marker(Path::new(&fixture), Path::new(&home), Path::new(&runtime))
-    else {
+    let Some(marker) = fixture_marker(DROP_RUN_NOW) else {
         return false;
     };
     let ui_name = crate::companion::Product::Ui.file_name();
@@ -76,19 +88,19 @@ mod tests {
         let marker = fixture.join(DROP_RUN_NOW);
         fs::write(&marker, []).unwrap();
 
-        assert!(armed_marker(&fixture, &home, &runtime).is_none());
+        assert!(armed_marker(&fixture, &home, &runtime, DROP_RUN_NOW).is_none());
         fs::write(task.join(".native-evidence"), []).unwrap();
         fs::write(task.join(".cagents-fixture-root"), []).unwrap();
-        assert!(armed_marker(&fixture, &task, &runtime).is_none());
-        assert!(armed_marker(&fixture, &home, &task).is_none());
+        assert!(armed_marker(&fixture, &task, &runtime, DROP_RUN_NOW).is_none());
+        assert!(armed_marker(&fixture, &home, &task, DROP_RUN_NOW).is_none());
         assert_eq!(
-            armed_marker(&fixture, &home, &runtime),
+            armed_marker(&fixture, &home, &runtime, DROP_RUN_NOW),
             Some(marker.clone())
         );
         assert!(claim(&marker));
         assert!(!claim(&marker));
 
         std::os::unix::fs::symlink(task.join(".native-evidence"), &marker).unwrap();
-        assert!(armed_marker(&fixture, &home, &runtime).is_none());
+        assert!(armed_marker(&fixture, &home, &runtime, DROP_RUN_NOW).is_none());
     }
 }

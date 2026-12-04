@@ -3084,6 +3084,10 @@ fn process_admitted_request(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .history_handle(client_id, terminal_id)?;
+            #[cfg(feature = "development")]
+            if reply_fixture::refuse_clear_scrollback() {
+                return Err(send_error(crate::terminal::TerminalSendError::Full));
+            }
             handle.clear_scrollback().map_err(send_error)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
