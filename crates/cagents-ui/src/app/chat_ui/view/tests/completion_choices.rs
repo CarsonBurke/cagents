@@ -20,7 +20,14 @@ fn fixture(text: &str, column: usize, enter_sends: bool) -> (Cagents, Target) {
     let (mut app, target, _) = mounted_chat(&[]);
     app.settings.chat_enter_sends = enter_sends;
     let runtime = app.chat_runtime_mut(target).unwrap();
-    runtime.files = Some(Arc::new(vec![FILE.to_owned()]));
+    let checkout = &runtime.session.launch.recipe.working_directory;
+    let request = runtime
+        .file_suggestions
+        .begin(checkout, std::time::Instant::now())
+        .unwrap();
+    runtime
+        .file_suggestions
+        .finish(checkout, request, Ok(Arc::new([FILE.to_owned()])));
     Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
         name: "review".into(),
         invocation: "$review".into(),
