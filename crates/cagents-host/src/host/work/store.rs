@@ -13,7 +13,10 @@ use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection}
 
 use crate::work::Column;
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 1;
+/// Previously shipped for the additive forge column. Normalize it to v1
+/// so older daemons can still open the store.
+const FORGE_ACTIVITY_SCHEMA_VERSION: i32 = 2;
 /// Keep a warm snapshot for recently active checkouts that might reopen.
 pub(super) const INACTIVE_FORGE_SNAPSHOTS: i64 = 64;
 
@@ -36,7 +39,7 @@ mod schema {
             repository -> Binary,
             synced_at_unix_ms -> BigInt,
             snapshot -> Text,
-            last_active_at_unix_ms -> BigInt,
+            last_used_at_unix_ms -> BigInt,
         }
     }
     diesel::table! {
@@ -63,6 +66,17 @@ pub(super) struct Ticket {
 struct SchemaVersion {
     #[diesel(sql_type = diesel::sql_types::Integer)]
     user_version: i32,
+}
+
+fn has_forge_column(connection: &mut SqliteConnection, name: &str) -> QueryResult<bool> {
+    use diesel::sql_types::{Bool, Text};
+
+    diesel::select(
+        diesel::dsl::sql::<Bool>("EXISTS (SELECT 1 FROM pragma_table_info('forge') WHERE name = ")
+            .bind::<Text, _>(name)
+            .sql(")"),
+    )
+    .get_result(connection)
 }
 
 pub(super) struct Store(SqliteConnection);
@@ -102,7 +116,7 @@ impl Store {
         };
         let version = schema_version(&mut connection).map_err(failed)?;
         let newer = || failed("it was created by a newer cagents version");
-        if version > SCHEMA_VERSION {
+        if version > FORGE_ACTIVITY_SCHEMA_VERSION {
             return Err(newer());
         }
         // Losing the last write to a power cut costs at most one pin or one
@@ -114,11 +128,13 @@ impl Store {
                  PRAGMA synchronous=NORMAL;",
             )
             .map_err(failed)?;
-        if version < SCHEMA_VERSION {
+        if version != SCHEMA_VERSION
+            || !has_forge_column(&mut connection, "last_used_at_unix_ms").map_err(failed)?
+        {
             let supported = connection
             .immediate_transaction(|connection| {
                 let version = schema_version(connection)?;
-                if version > SCHEMA_VERSION {
+                if version > FORGE_ACTIVITY_SCHEMA_VERSION {
                     return Ok::<_, diesel::result::Error>(false);
                 }
                 if version < SCHEMA_VERSION {
@@ -133,10 +149,29 @@ impl Store {
                              snapshot TEXT NOT NULL);
                          CREATE TABLE IF NOT EXISTS tickets (
                              reference TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL,
-                             url TEXT NOT NULL);
-                         ALTER TABLE forge ADD COLUMN last_active_at_unix_ms INTEGER NOT NULL DEFAULT 0;
-                         UPDATE forge SET last_active_at_unix_ms = synced_at_unix_ms;",
+                             url TEXT NOT NULL);",
                     )?;
+                }
+                let has_used = has_forge_column(connection, "last_used_at_unix_ms")?;
+                let has_legacy = has_forge_column(connection, "last_active_at_unix_ms")?;
+                // Leave the v2 column name free for the v2 daemon's migration.
+                // An intervening v2 run may have stamped its own column again.
+                match (has_used, has_legacy) {
+                    (false, false) => connection.batch_execute(
+                        "ALTER TABLE forge ADD COLUMN last_used_at_unix_ms INTEGER NOT NULL DEFAULT 0;
+                         UPDATE forge SET last_used_at_unix_ms = synced_at_unix_ms;",
+                    )?,
+                    (false, true) => connection.batch_execute(
+                        "ALTER TABLE forge RENAME COLUMN last_active_at_unix_ms TO last_used_at_unix_ms;",
+                    )?,
+                    (true, true) => connection.batch_execute(
+                        "UPDATE forge SET last_used_at_unix_ms = last_active_at_unix_ms
+                         WHERE last_active_at_unix_ms > last_used_at_unix_ms;
+                         ALTER TABLE forge DROP COLUMN last_active_at_unix_ms;",
+                    )?,
+                    (true, false) => {}
+                }
+                if version != SCHEMA_VERSION {
                     connection.batch_execute(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
                 }
                 Ok(true)
@@ -278,7 +313,12 @@ impl Store {
             .filter(repository.ne_all(active.map(bytes)))
             .select(repository)
             .order((
-                inactive.field(forge::last_active_at_unix_ms).desc(),
+                // A downgraded daemon can write a listing without stamping
+                // activity. Its listing timestamp still counts as activity.
+                diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                    "max(inactive_forge.last_used_at_unix_ms, inactive_forge.synced_at_unix_ms)",
+                )
+                .desc(),
                 repository.asc(),
             ))
             .limit(i64::MAX)
@@ -295,8 +335,8 @@ impl Store {
         at_unix_ms: u64,
     ) -> Result<(), String> {
         diesel::update(forge::table.filter(forge::repository.eq_any(repositories.map(bytes))))
-            .filter(forge::last_active_at_unix_ms.lt(stored(at_unix_ms)))
-            .set(forge::last_active_at_unix_ms.eq(stored(at_unix_ms)))
+            .filter(forge::last_used_at_unix_ms.lt(stored(at_unix_ms)))
+            .set(forge::last_used_at_unix_ms.eq(stored(at_unix_ms)))
             .execute(&mut self.0)
             .map(drop)
             .map_err(failed)
@@ -313,15 +353,15 @@ impl Store {
                 forge::repository.eq(bytes(repository)),
                 forge::synced_at_unix_ms.eq(stored(synced_at_unix_ms)),
                 forge::snapshot.eq(snapshot),
-                forge::last_active_at_unix_ms.eq(stored(synced_at_unix_ms)),
+                forge::last_used_at_unix_ms.eq(stored(synced_at_unix_ms)),
             ))
             .on_conflict(forge::repository)
             .do_update()
             .set((
                 forge::synced_at_unix_ms.eq(stored(synced_at_unix_ms)),
                 forge::snapshot.eq(snapshot),
-                forge::last_active_at_unix_ms.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                    "max(forge.last_active_at_unix_ms, excluded.last_active_at_unix_ms)",
+                forge::last_used_at_unix_ms.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                    "max(forge.last_used_at_unix_ms, excluded.last_used_at_unix_ms)",
                 )),
             ))
             .execute(&mut self.0)
@@ -537,10 +577,92 @@ mod tests {
         );
         let activity = forge::table
             .find(bytes(repository))
-            .select(forge::last_active_at_unix_ms)
+            .select(forge::last_used_at_unix_ms)
             .first::<i64>(&mut store.0)
             .unwrap();
         assert_eq!(activity, 7);
+        let version = diesel::sql_query("PRAGMA user_version")
+            .get_result::<SchemaVersion>(&mut store.0)
+            .unwrap();
+        assert_eq!(version.user_version, 1);
+        drop(store);
+        assert!(Store::open(&file).is_ok());
+    }
+
+    #[test]
+    fn v2_becomes_writable_by_an_older_daemon_and_its_listings_stay_recent() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("work.sqlite3");
+        let mut store = Store::open(&file).unwrap();
+        let v2 = Path::new("/v2");
+        store.save_forge_snapshot(v2, 1, "{}").unwrap();
+        store
+            .mark_forge_snapshots_active(std::iter::once(v2), 30)
+            .unwrap();
+        store
+            .0
+            .batch_execute(
+                "ALTER TABLE forge RENAME COLUMN last_used_at_unix_ms TO last_active_at_unix_ms;
+                 PRAGMA user_version=2;",
+            )
+            .unwrap();
+        drop(store);
+
+        drop(Store::open(&file).unwrap());
+        let legacy = rusqlite::Connection::open(&file).unwrap();
+        let version: i32 = legacy
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        // These writes use the columns known to the v1 daemon.
+        legacy
+            .execute_batch(
+                "INSERT INTO forge (repository, synced_at_unix_ms, snapshot)
+                 VALUES (CAST('/downgraded' AS BLOB), 20, '{}');
+             INSERT INTO pins VALUES (CAST('/v2' AS BLOB), 'branch:feature', 'in_review');
+             INSERT INTO session_activity VALUES (CAST('/v2' AS BLOB), 11);",
+            )
+            .unwrap();
+        // The v2 daemon runs this migration when it opens a v1 database.
+        legacy
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE forge ADD COLUMN last_active_at_unix_ms INTEGER NOT NULL DEFAULT 0;
+                 UPDATE forge SET last_active_at_unix_ms = synced_at_unix_ms;
+                 PRAGMA user_version=2;
+                 COMMIT;
+                 UPDATE forge SET last_active_at_unix_ms = 40
+                     WHERE repository = CAST('/downgraded' AS BLOB);",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let mut store = Store::open(&file).unwrap();
+        let activity = |store: &mut Store, repository| {
+            forge::table
+                .find(bytes(repository))
+                .select(forge::last_used_at_unix_ms)
+                .first::<i64>(&mut store.0)
+                .unwrap()
+        };
+        assert_eq!(activity(&mut store, v2), 30);
+        assert_eq!(activity(&mut store, Path::new("/downgraded")), 40);
+        assert!(!has_forge_column(&mut store.0, "last_active_at_unix_ms").unwrap());
+        for ordinal in 0..INACTIVE_FORGE_SNAPSHOTS {
+            let older = PathBuf::from(format!("/older/{ordinal:02}"));
+            store.save_forge_snapshot(&older, 10, "{}").unwrap();
+        }
+        store.prune_forge_snapshots(std::iter::empty()).unwrap();
+        assert_eq!(store.forge_snapshot(v2).unwrap(), Some((1, "{}".into())));
+        assert_eq!(
+            store.forge_snapshot(Path::new("/downgraded")).unwrap(),
+            Some((20, "{}".into()))
+        );
+        assert_eq!(store.session_activity().unwrap()[v2], 11);
+        assert_eq!(
+            store.pins().unwrap()[&(v2.into(), "branch:feature".into())],
+            Column::InReview
+        );
     }
 
     #[test]
