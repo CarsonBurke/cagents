@@ -68,6 +68,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use thiserror::Error;
@@ -1838,6 +1839,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
     let mut ordinary_cleanup = None;
     let mut ordinary_cleanup_finished = false;
+    let mut cleanup_retries = OwnerCleanupRetries::default();
     let mut sealed_deliveries = None;
     let mut lifecycle = lifecycle::Lifecycle::new();
     tracing::info!(
@@ -1944,7 +1946,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
         if let Some(drain) = &ordinary_exit_drain {
-            let mut retry_cleanup = false;
             if let Some(receive) = &ordinary_cleanup {
                 match std::sync::mpsc::Receiver::try_recv(receive) {
                     Ok((finished, result)) => {
@@ -1959,13 +1960,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         // The attempt ended without proof. Reconcile current
                         // custody through the same gates as the first attempt.
                         ordinary_cleanup = None;
-                        retry_cleanup = true;
-                        runtime_error = Some(io::Error::other("Ordinary owner cleanup stopped"));
+                        let error = io::Error::other("Ordinary owner cleanup stopped");
+                        cleanup_retries.record_failure(&host, &error);
+                        runtime_error = Some(error);
                     }
                 }
             }
             if !ordinary_cleanup_finished
                 && ordinary_cleanup.is_none()
+                && cleanup_retries.ready(Instant::now())
                 && !host
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1979,12 +1982,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         let _wake = WakeOnOwnerCleanupExit;
                         // During unwind, disconnect before waking the listener.
                         let result_sender = send;
-                        if retry_cleanup {
-                            // Bound repeated failures without parking the listener.
-                            thread::sleep(std::time::Duration::from_millis(100));
-                        }
                         #[cfg(all(test, target_os = "linux"))]
-                        exit_drain_tests::unwind_owner_cleanup_once();
+                        exit_drain_tests::owner_cleanup_tests::unwind_before_owner_cleanup();
                         chat::retained_actor::settle_startups_for_exit(&owner);
                         let mut error = None;
                         let finished = finish_shutdown_owners(&owner, &mut error, false);
@@ -1992,9 +1991,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     }) {
                     Ok(_) => ordinary_cleanup = Some(receive),
                     Err(error) => {
+                        cleanup_retries.record_failure(&host, &error);
                         runtime_error = Some(error);
-                        thread::sleep(std::time::Duration::from_millis(100));
-                        continue;
                     }
                 }
             }
@@ -2037,11 +2035,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
 
         let waiting_for_control = exit_requested && ordinary_exit_drain.is_none();
-        let deadline = if waiting_for_control {
+        let lifecycle_deadline = if waiting_for_control {
             None
         } else {
             lifecycle.maintain(&host, client_capacity.active.load(Ordering::Acquire) != 0)
         };
+        let deadline = lifecycle_deadline
+            .into_iter()
+            .chain(cleanup_retries.retry_at)
+            .min();
         if !exit_requested
             && host
                 .lock()
@@ -2065,8 +2067,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         ) {
             Ok(()) => None,
             // Nothing is pending. Park until a peer connects, a client thread
-            // exits, a holder exits, a signal arrives, or a real retention/development
-            // idle deadline expires. There is no periodic polling timer.
+            // exits, a holder exits, a signal arrives, or a scheduled deadline
+            // expires. There is no periodic polling timer.
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let holders = if waiting_for_control {
                     &[]
@@ -2147,6 +2149,40 @@ enum OrdinaryExit {
     WaitingForControl,
     CommittedUpgrade,
     Draining(crate::daemon::child_reaper::ExitDrain),
+}
+
+#[derive(Default)]
+struct OwnerCleanupRetries {
+    failed_attempts: u8,
+    retry_at: Option<Instant>,
+}
+
+impl OwnerCleanupRetries {
+    const BACKOFF: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(400)];
+    const MAX_FAILURES: u8 = Self::BACKOFF.len() as u8 + 1;
+
+    fn ready(&mut self, now: Instant) -> bool {
+        if self.retry_at.is_some_and(|retry_at| now < retry_at) {
+            return false;
+        }
+        // A custody blocker may still prevent the retry. Its own wake will
+        // bring us back, so don't keep the expired deadline armed.
+        self.retry_at = None;
+        self.failed_attempts < Self::MAX_FAILURES
+    }
+
+    fn record_failure(&mut self, host: &SharedHost, error: &io::Error) {
+        self.failed_attempts += 1;
+        if let Some(delay) = Self::BACKOFF.get(usize::from(self.failed_attempts - 1)) {
+            tracing::error!(%error, failed_attempts = self.failed_attempts, "Ordinary owner cleanup attempt failed; scheduling retry");
+            self.retry_at = Some(Instant::now() + *delay);
+        } else {
+            host.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .fail_ordinary_exit_cleanup(self.failed_attempts);
+            tracing::error!(%error, failed_attempts = self.failed_attempts, "Ordinary owner cleanup failed; retaining daemon and lease because cleanup is unconfirmed");
+        }
+    }
 }
 
 struct WakeOnOwnerCleanupExit;
@@ -2231,11 +2267,11 @@ fn finish_shutdown_owners(
 fn finish_terminal_shutdown(
     handles: &[crate::terminal::TerminalHandle],
 ) -> Vec<Result<(), crate::terminal::TerminalSendError>> {
-    finish_terminal_shutdown_at(
-        handles,
-        std::time::Instant::now(),
-        crate::terminal::TerminalHandle::shutdown_until,
-    )
+    finish_terminal_shutdown_at(handles, std::time::Instant::now(), |handle, deadline| {
+        #[cfg(all(test, target_os = "linux"))]
+        exit_drain_tests::owner_cleanup_tests::unwind_after_terminal_shutdown_requested(handle);
+        handle.shutdown_until(deadline)
+    })
 }
 
 fn finish_terminal_shutdown_at(

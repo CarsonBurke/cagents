@@ -464,7 +464,9 @@ use crate::{
 /// Version 266 identifies a removed managed account and whether its home
 /// can be checked for restoration. An older client receives AccountRemoved.
 /// Version 267 appends device requests and replies for image receipt sizes.
-pub const PROTOCOL_VERSION: u16 = 267;
+/// Version 270 adds a read-only daemon shutdown state, including failed cleanup.
+pub const PROTOCOL_VERSION: u16 = 270;
+pub const DAEMON_STATUS_PROTOCOL: u16 = 270;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
@@ -1134,6 +1136,7 @@ pub enum ClientRequest {
         session: TerminalSession,
         options: TerminalSpawnOptions,
     },
+    DaemonStatus,
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1716,6 +1719,7 @@ pub enum ServerResponse {
     TerminalLineage(TerminalLineageEvidence),
     TerminalIdsReserved(Vec<TerminalId>),
     Browser(crate::browser_agent::Reply),
+    DaemonStatus(DaemonStatus),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.
@@ -1882,6 +1886,24 @@ pub enum StartupState {
     /// Startup failed and kept original ownership. This does not resolve by
     /// waiting: only inspection and explicit Close are admitted.
     Retained { detail: String },
+}
+
+/// Whether ordinary exit is underway or retained after failed owner cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShutdownState {
+    Running,
+    Draining,
+    CleanupFailed { failed_attempts: u8 },
+}
+
+/// A read-only snapshot of the serving daemon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub version: String,
+    pub startup: StartupState,
+    /// Absent for an older source observed through the legacy status requests.
+    pub shutdown: Option<ShutdownState>,
 }
 
 /// Maximum compact inventory rows in one capacity response.

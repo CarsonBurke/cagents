@@ -397,6 +397,7 @@ pub(crate) struct HostState {
     /// preexisting tickets. This is independent of terminal/model inventory.
     ordinary_exit_control_pending: bool,
     ordinary_exit_cleanup_pending: bool,
+    ordinary_exit_cleanup_failure: Option<u8>,
     /// Registration and the final delivery snapshot share this HostState lock.
     /// A client thread accepted before the seal may register only as closed.
     ordinary_exit_registration_closed: bool,
@@ -640,6 +641,7 @@ impl HostState {
             shutdown_requested: false,
             ordinary_exit_control_pending: false,
             ordinary_exit_cleanup_pending: false,
+            ordinary_exit_cleanup_failure: None,
             ordinary_exit_registration_closed: false,
             custody_replies: BTreeSet::new(),
             inventory_generation: 0,
@@ -2907,6 +2909,20 @@ impl HostState {
 
     pub(super) fn ordinary_exit_cleanup_pending(&self) -> bool {
         self.ordinary_exit_cleanup_pending
+    }
+
+    pub(super) fn fail_ordinary_exit_cleanup(&mut self, failed_attempts: u8) {
+        self.ordinary_exit_cleanup_failure = Some(failed_attempts);
+    }
+
+    pub(super) fn shutdown_state(&self) -> crate::terminal_ipc::ShutdownState {
+        use crate::terminal_ipc::ShutdownState;
+
+        match self.ordinary_exit_cleanup_failure {
+            Some(failed_attempts) => ShutdownState::CleanupFailed { failed_attempts },
+            None if self.shutting_down => ShutdownState::Draining,
+            None => ShutdownState::Running,
+        }
     }
 
     pub(super) fn terminal_close_admission_open(&self) -> bool {

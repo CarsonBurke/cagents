@@ -223,6 +223,7 @@ fn may_release_retention(request: &ClientRequest) -> bool {
             | ClientRequest::ReadMobileBridges { .. }
             | ClientRequest::WatchDeviceStats
             | ClientRequest::ProviderStatus
+            | ClientRequest::DaemonStatus
     )
 }
 
@@ -652,6 +653,7 @@ fn exit_inspection_request(request: &ClientRequest) -> bool {
         request,
         ClientRequest::BuildInfo
             | ClientRequest::StartupState
+            | ClientRequest::DaemonStatus
             | ClientRequest::List
             | ClientRequest::ListPage { .. }
             | ClientRequest::ReadTerminalLineage { .. }
@@ -2469,6 +2471,15 @@ fn process_admitted_request(
             Vec::new(),
             false,
         )),
+        ClientRequest::DaemonStatus => {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let status = crate::terminal_ipc::DaemonStatus {
+                version: crate::version().into(),
+                startup: state.startup_state(),
+                shutdown: Some(state.shutdown_state()),
+            };
+            Ok((ServerResponse::DaemonStatus(status), Vec::new(), false))
+        }
         ClientRequest::PrepareUpgrade {
             capability,
             relaunch_agents,

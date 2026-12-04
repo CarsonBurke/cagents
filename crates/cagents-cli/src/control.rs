@@ -292,6 +292,7 @@ fn remote_daemon_not_serving(daemon_present: bool) -> CommandOutput {
             "daemon_present": daemon_present,
             "socket": null,
             "daemon_version": null,
+            "shutdown": null,
             "cli_version": cagents::version()
         }),
         human: format!(
@@ -1740,10 +1741,13 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             let socket = &selected_socket;
             let mut daemon_version = None;
             let mut startup = None;
+            let mut shutdown = None;
             let running = match ControlClient::connect(socket) {
                 Ok(mut client) => {
-                    daemon_version = Some(client.daemon_version().map_err(protocol_error)?);
-                    startup = Some(client.startup_state().map_err(protocol_error)?);
+                    let status = client.daemon_status().map_err(protocol_error)?;
+                    daemon_version = Some(status.version);
+                    startup = Some(status.startup);
+                    shutdown = status.shutdown;
                     true
                 }
                 Err(ControlError::Connect(error))
@@ -1773,13 +1777,19 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 "socket": socket,
                 "daemon_version": daemon_version,
                 "startup": startup,
+                "shutdown": shutdown,
                 "inherited_lease": cagents::daemon::lease_handoff::has_inherited_lease()
                     .map_err(|error| AppError::new("daemon_status", error))?,
                 "cli_version": cagents::version()
             });
+            let phase = match shutdown {
+                Some(terminal::ipc::ShutdownState::Draining) => "shutting down",
+                Some(terminal::ipc::ShutdownState::CleanupFailed { .. }) => "shutdown blocked",
+                Some(terminal::ipc::ShutdownState::Running) | None => "running",
+            };
             let mut human = if let Some(device) = cagents::device::selected().filter(|_| running) {
                 format!(
-                    "{} daemon {} running on {}; cli {}",
+                    "{} daemon {} {phase} on {}; cli {}",
                     instance::NAME,
                     daemon_version.as_deref().unwrap_or("starting"),
                     device.name,
@@ -1787,7 +1797,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 )
             } else if running {
                 format!(
-                    "{} daemon {} running ({}); cli {}",
+                    "{} daemon {} {phase} ({}); cli {}",
                     instance::NAME,
                     daemon_version.as_deref().unwrap_or("starting"),
                     socket.display(),
@@ -1818,6 +1828,12 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                     human.push_str(detail);
                 }
                 Some(terminal::ipc::StartupState::Ready) | None => {}
+            }
+            if let Some(terminal::ipc::ShutdownState::CleanupFailed { failed_attempts }) = shutdown
+            {
+                human.push_str(&format!(
+                    "\nOwner cleanup failed after {failed_attempts} attempts. Inspection and checked Close remain available."
+                ));
             }
             if let Some((attention, warning)) = upgrade_attention() {
                 data["upgrade_attention"] = attention;
@@ -4195,38 +4211,43 @@ mod tests {
             // Reads remain available to hosted callers through the same real
             // CLI and framed connection; this fake peer never owns a process.
             let server = thread::spawn(move || {
-                let mut stream = accept(&listener);
-                write_frame(
-                    &mut stream,
-                    &connected_envelope(1, pinned.clone(), pinned.clone()),
-                )
-                .unwrap();
-                let request: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
-                assert!(matches!(request.request, ClientRequest::BuildInfo));
-                assert_eq!(request.proof, Some(pinned.clone()));
-                response(
-                    &mut stream,
-                    &pinned,
-                    request.request_id,
-                    ServerResponse::BuildInfo {
-                        version: "fixture".into(),
-                    },
-                );
-                // Status also reports whether startup recovery holds owners.
-                let request: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
-                assert!(matches!(request.request, ClientRequest::StartupState));
-                response(
-                    &mut stream,
-                    &pinned,
-                    request.request_id,
-                    ServerResponse::StartupState(terminal::ipc::StartupState::Ready),
-                );
-                assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
+                for _ in 0..2 {
+                    let mut stream = accept(&listener);
+                    write_frame(
+                        &mut stream,
+                        &connected_envelope(1, pinned.clone(), pinned.clone()),
+                    )
+                    .unwrap();
+                    let request: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+                    assert_eq!(request.request, ClientRequest::DaemonStatus);
+                    assert_eq!(request.proof, Some(pinned.clone()));
+                    response(
+                        &mut stream,
+                        &pinned,
+                        request.request_id,
+                        ServerResponse::DaemonStatus(terminal::ipc::DaemonStatus {
+                            version: "fixture".into(),
+                            startup: terminal::ipc::StartupState::Ready,
+                            shutdown: Some(terminal::ipc::ShutdownState::CleanupFailed {
+                                failed_attempts: 3,
+                            }),
+                        }),
+                    );
+                    assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
+                }
             });
             assert_eq!(
                 run_from(["cagents", "--json", "--no-start", "daemon", "status"]),
                 ExitCode::SUCCESS
             );
+            let output = super::execute_daemon(super::DaemonCommand::Status).unwrap();
+            assert_eq!(output.data["running"], true);
+            assert_eq!(output.data["daemon_present"], true);
+            assert_eq!(
+                output.data["shutdown"],
+                json!({"cleanup_failed": {"failed_attempts": 3}})
+            );
+            assert!(output.human.contains("shutdown blocked"));
             server.join().unwrap();
             return;
         }

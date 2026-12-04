@@ -253,6 +253,8 @@ impl Lifecycle {
             Census::Failed(error) => Err(error),
         };
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let exit_was_blocked =
+            state.ordinary_exit_cleanup_pending() && state.ordinary_exit_cleanup_blocked();
         let mut dropped = Vec::new();
         let mut retired = Vec::new();
         for (id, ticket, handle, result) in ready {
@@ -300,10 +302,15 @@ impl Lifecycle {
                 retired.push(state.retire_terminal_if_current(id, &handle));
             }
         }
+        let wake_exit = exit_was_blocked && !state.ordinary_exit_cleanup_blocked();
         drop(state);
         drop(admission);
         drop(retired);
         drop(dropped);
+        if wake_exit {
+            // The accept loop already checked custody before maintenance ran.
+            crate::daemon::wake();
+        }
     }
 
     fn maintain_retention(&mut self, host: &SharedHost) -> Option<Instant> {

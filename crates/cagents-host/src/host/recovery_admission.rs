@@ -63,6 +63,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::Authenticate { .. }
         | R::BuildInfo
         | R::StartupState
+        | R::DaemonStatus
         | R::ProviderStatus
         | R::List
         | R::ListPage { .. }
