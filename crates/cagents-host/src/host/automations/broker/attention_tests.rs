@@ -123,9 +123,13 @@ fn stopped_and_full_journals_keep_source_pending_and_retry_without_hot_enqueue()
             Vec::new()
         };
         let mut transfer = AttentionTransfer::default();
+        let start = Instant::now();
+        let retry_delay = Duration::from_secs(1);
         assert_eq!(
-            transfer.pump(&registry, Some(&notifications)).unwrap(),
-            Some(Duration::from_secs(1))
+            transfer
+                .pump_with_clock(&registry, Some(&notifications), || start)
+                .unwrap(),
+            Some(retry_delay)
         );
         assert!(transfer.in_flight.is_empty());
         assert_eq!(
@@ -153,10 +157,18 @@ fn stopped_and_full_journals_keep_source_pending_and_retry_without_hot_enqueue()
             JournalTestBridge::new(&directory.path().join("notices.sqlite3")).unwrap()
         };
         // New capacity/owner does not bypass the local retry deadline.
-        transfer.pump(&registry, Some(&notifications)).unwrap();
+        let deadline = start + retry_delay;
+        let remaining = Duration::from_millis(1);
+        assert_eq!(
+            transfer
+                .pump_with_clock(&registry, Some(&notifications), || deadline - remaining)
+                .unwrap(),
+            Some(remaining)
+        );
         assert!(journal.pending_events().is_empty());
-        retry_due(&mut transfer);
-        transfer.pump(&registry, Some(&notifications)).unwrap();
+        transfer
+            .pump_with_clock(&registry, Some(&notifications), || deadline)
+            .unwrap();
         assert_eq!(journal.pending_events().len(), 1);
         assert_eq!(
             registry
@@ -170,7 +182,9 @@ fn stopped_and_full_journals_keep_source_pending_and_retry_without_hot_enqueue()
         );
         journal.commit_next(&Preferences::default(), false).unwrap();
         assert_eq!(
-            transfer.pump(&registry, Some(&notifications)).unwrap(),
+            transfer
+                .pump_with_clock(&registry, Some(&notifications), || deadline)
+                .unwrap(),
             None
         );
         assert!(
