@@ -1,4 +1,11 @@
+use super::super::Adapter;
+use super::super::tests::{
+    assert_scoped_body, correlation_history, errors, scoped_call, scoped_item, scoped_result,
+    stream, stream_message,
+};
 use super::*;
+use crate::chat::runtime::history_test::HistoryHarness;
+use serde_json::json;
 
 fn stream_block_counts(adapter: &Claude) -> (usize, usize) {
     let mut known = 0;
