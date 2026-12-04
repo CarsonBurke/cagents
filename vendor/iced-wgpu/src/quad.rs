@@ -93,14 +93,23 @@ impl State {
         quads: &Batch,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
-        if let Some(layer) = self.layers.get(layer) {
-            render_pass.set_scissor_rect(
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height,
-            );
+        render_pass.set_scissor_rect(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+        );
+        self.encode(pipeline, layer, quads, render_pass);
+    }
 
+    pub fn encode<'a>(
+        &'a self,
+        pipeline: &'a Pipeline,
+        layer: usize,
+        quads: &Batch,
+        render_pass: &mut impl wgpu::util::RenderEncoder<'a>,
+    ) {
+        if let Some(layer) = self.layers.get(layer) {
             let mut solid_offset = 0;
             let mut gradient_offset = 0;
 
@@ -258,6 +267,10 @@ pub struct Batch {
 type Order = Vec<(Kind, usize)>;
 
 impl Batch {
+    pub fn draw_count(&self) -> usize {
+        self.order.len()
+    }
+
     /// Returns true if there are no quads of any type in [`Quads`].
     pub fn is_empty(&self) -> bool {
         self.solids.is_empty() && self.gradients.is_empty()

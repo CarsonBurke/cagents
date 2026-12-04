@@ -458,18 +458,31 @@ impl State {
         bounds: Rectangle<u32>,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
+        render_pass.set_scissor_rect(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+        );
+        self.encode(pipeline, layer, render_pass);
+    }
+
+    pub fn encode<'a>(
+        &'a self,
+        pipeline: &'a Pipeline,
+        layer: usize,
+        render_pass: &mut impl wgpu::util::RenderEncoder<'a>,
+    ) {
         if let Some(layer) = self.layers.get(layer) {
             render_pass.set_pipeline(&pipeline.raw);
-
-            render_pass.set_scissor_rect(
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height,
-            );
-
             layer.render(render_pass);
         }
+    }
+
+    pub fn draw_count(&self, layer: usize) -> usize {
+        self.layers
+            .get(layer)
+            .map_or(0, |layer| layer.nearest.len() + layer.linear.len())
     }
 
     /// Ends a frame. Prepared layers keep their instances, so a frame that
@@ -654,16 +667,19 @@ impl Layer {
         }
     }
 
-    fn render<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
+    fn render<'a>(
+        &'a self,
+        render_pass: &mut impl wgpu::util::RenderEncoder<'a>,
+    ) {
         render_pass.set_vertex_buffer(0, self.instances.slice(..));
 
         let mut offset = 0;
 
         if !self.nearest.is_empty() {
-            render_pass.set_bind_group(0, &self.nearest_layout, &[]);
+            render_pass.set_bind_group(0, Some(&self.nearest_layout), &[]);
 
             for group in &self.nearest {
-                render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
+                render_pass.set_bind_group(1, Some(group.atlas.as_ref()), &[]);
                 render_pass
                     .draw(0..6, offset..offset + group.instance_count as u32);
 
@@ -672,10 +688,10 @@ impl Layer {
         }
 
         if !self.linear.is_empty() {
-            render_pass.set_bind_group(0, &self.linear_layout, &[]);
+            render_pass.set_bind_group(0, Some(&self.linear_layout), &[]);
 
             for group in &self.linear {
-                render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
+                render_pass.set_bind_group(1, Some(group.atlas.as_ref()), &[]);
                 render_pass
                     .draw(0..6, offset..offset + group.instance_count as u32);
 

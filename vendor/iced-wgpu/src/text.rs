@@ -303,6 +303,10 @@ impl Pipeline {
         Viewport(cryoglyph::Viewport::new(device, &self.cache))
     }
 
+    pub fn atlas(&self) -> sync::RwLockReadGuard<'_, cryoglyph::TextAtlas> {
+        self.atlas.read().expect("Read text atlas")
+    }
+
     pub fn trim(&self) {
         self.atlas.write().expect("Write text atlas").trim();
         let _ = self.trims.fetch_add(1, atomic::Ordering::Relaxed);
@@ -543,39 +547,72 @@ impl State {
 
     pub fn render<'a>(
         &'a self,
-        pipeline: &'a Pipeline,
-        viewport: &'a Viewport,
+        pipeline: &Pipeline,
+        viewport: &Viewport,
         start: usize,
-        batch: &'a Batch,
+        batch: &Batch,
         bounds: Rectangle<u32>,
-        render_pass: &mut wgpu::RenderPass<'a>,
+        pass: &mut wgpu::RenderPass<'a>,
     ) -> usize {
-        let atlas = pipeline.atlas.read().expect("Read text atlas");
-        let mut layer_count = 0;
+        let atlas = pipeline.atlas();
+        pass.set_scissor_rect(bounds.x, bounds.y, bounds.width, bounds.height);
+        self.encode(
+            &atlas,
+            viewport,
+            start,
+            batch,
+            pass,
+            cryoglyph::TextRenderer::render,
+        )
+    }
 
-        render_pass.set_scissor_rect(
-            bounds.x,
-            bounds.y,
-            bounds.width,
-            bounds.height,
-        );
+    pub fn record<'a>(
+        &'a self,
+        atlas: &cryoglyph::TextAtlas,
+        viewport: &Viewport,
+        start: usize,
+        batch: &Batch,
+        bundle: &mut wgpu::RenderBundleEncoder<'a>,
+    ) -> usize {
+        self.encode(
+            atlas,
+            viewport,
+            start,
+            batch,
+            bundle,
+            cryoglyph::TextRenderer::render_bundle,
+        )
+    }
+
+    fn encode<'a, E>(
+        &'a self,
+        atlas: &cryoglyph::TextAtlas,
+        viewport: &Viewport,
+        start: usize,
+        batch: &Batch,
+        encoder: &mut E,
+        draw: impl Fn(
+            &'a cryoglyph::TextRenderer,
+            &cryoglyph::TextAtlas,
+            &cryoglyph::Viewport,
+            &mut E,
+        ) -> Result<(), cryoglyph::RenderError>,
+    ) -> usize {
+        let mut layer_count = 0;
 
         for item in batch {
             match item {
                 Item::Group { .. } => {
                     let renderer = &self.renderers[start + layer_count];
 
-                    renderer
-                        .render(&atlas, &viewport.0, render_pass)
+                    draw(renderer, atlas, &viewport.0, encoder)
                         .expect("Render text");
 
                     layer_count += 1;
                 }
                 Item::Cached { cache, .. } => {
                     if let Some((atlas, upload)) = self.storage.get(cache) {
-                        upload
-                            .renderer
-                            .render(atlas, &viewport.0, render_pass)
+                        draw(&upload.renderer, atlas, &viewport.0, encoder)
                             .expect("Render cached text");
                     }
                 }

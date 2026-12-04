@@ -39,6 +39,18 @@ impl Layer {
             && self.pending_text.is_empty()
     }
 
+    pub(crate) fn has_animated_images(&self) -> bool {
+        #[cfg(any(feature = "svg", feature = "image"))]
+        {
+            self.images.iter().any(image::is_animated)
+        }
+
+        #[cfg(not(any(feature = "svg", feature = "image")))]
+        {
+            false
+        }
+    }
+
     pub fn draw_quad(
         &mut self,
         quad: renderer::Quad,

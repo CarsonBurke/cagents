@@ -170,7 +170,7 @@ impl Pipeline {
     #[allow(unused_variables)]
     pub fn render<'a>(
         &'a self,
-        render_pass: &mut wgpu::RenderPass<'a>,
+        render_pass: &mut impl wgpu::util::RenderEncoder<'a>,
         constants: &'a wgpu::BindGroup,
         layer: &'a Layer,
         range: Range<usize>,
@@ -178,7 +178,7 @@ impl Pipeline {
         #[cfg(not(target_arch = "wasm32"))]
         {
             render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_bind_group(0, constants, &[]);
+            render_pass.set_bind_group(0, Some(constants), &[]);
             render_pass.set_vertex_buffer(0, layer.instances.slice(..));
 
             render_pass.draw(0..6, range.start as u32..range.end as u32);

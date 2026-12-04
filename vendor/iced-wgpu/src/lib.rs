@@ -33,6 +33,7 @@ pub mod window;
 pub mod geometry;
 
 mod buffer;
+mod bundle;
 mod color;
 mod engine;
 mod quad;
@@ -101,6 +102,7 @@ pub struct Renderer {
     /// What the layers were last prepared for. Presenting them again,
     /// unchanged, for the same target prepares only what changes with time.
     prepared: Option<Prepared>,
+    bundles: Option<Vec<bundle::Run>>,
 }
 
 /// The target a layer stack was prepared for.
@@ -151,6 +153,7 @@ impl Renderer {
             ),
 
             prepared: None,
+            bundles: None,
 
             engine,
         }
@@ -188,6 +191,9 @@ impl Renderer {
         // so nothing is trimmed: a trim would evict what they still draw.
         if self.prepared == Some(prepared) {
             self.prepare_animations(&mut encoder, viewport, now);
+            if self.bundles.is_none() {
+                self.bundles = Some(bundle::record(self, viewport));
+            }
             graphics::present::lap(graphics::present::Stage::Prepare);
             self.render(&mut encoder, target, clear_color, viewport);
             graphics::present::lap(graphics::present::Stage::Render);
@@ -195,6 +201,9 @@ impl Renderer {
             return encoder;
         }
 
+        // The next prepare can replace resources that the bundles reference,
+        // even when the new layer stack and its clips look identical.
+        self.bundles = None;
         self.layers.merge();
         self.prepare(&mut encoder, viewport, now);
         graphics::present::lap(graphics::present::Stage::Prepare);
@@ -537,7 +546,7 @@ impl Renderer {
 
             #[cfg(any(feature = "svg", feature = "image"))]
             if !layer.images.is_empty() {
-                if layer.images.iter().any(image::is_animated) {
+                if layer.has_animated_images() {
                     let prepare_span = debug::prepare(debug::Primitive::Image);
 
                     self.image.prepare_at(
@@ -605,12 +614,14 @@ impl Renderer {
             },
         ));
 
-        let mut quad_layer = 0;
+        let mut batches = bundle::Batches::default();
         let mut mesh_layer = 0;
-        let mut text_layer = 0;
-
-        #[cfg(any(feature = "svg", feature = "image"))]
-        let mut image_layer = 0;
+        let mut bundles = self
+            .bundles
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .peekable();
 
         let scale_factor = viewport.scale_factor();
         let physical_bounds = Rectangle::<f32>::from(Rectangle::with_size(
@@ -619,7 +630,25 @@ impl Renderer {
 
         let scale = Transformation::scale(scale_factor as f32);
 
-        for layer in self.layers.iter() {
+        let layers = self.layers.as_slice();
+        let mut index = 0;
+        while let Some(layer) = layers.get(index) {
+            if let Some(run) = bundles.next_if(|run| run.layers.start == index)
+            {
+                let clip = run.scissor;
+                render_pass.set_scissor_rect(
+                    clip.x,
+                    clip.y,
+                    clip.width,
+                    clip.height,
+                );
+                render_pass.execute_bundles([&run.commands]);
+                batches = run.next;
+                index = run.layers.end;
+                continue;
+            }
+
+            index += 1;
             let Some(physical_bounds) = physical_bounds
                 .intersection(&(layer.bounds * scale_factor as f32))
             else {
@@ -634,14 +663,14 @@ impl Renderer {
                 let render_span = debug::render(debug::Primitive::Quad);
                 self.quad.render(
                     &self.engine.quad_pipeline,
-                    quad_layer,
+                    batches.quad,
                     scissor_rect,
                     &layer.quads,
                     &mut render_pass,
                 );
                 render_span.finish();
 
-                quad_layer += 1;
+                batches.quad += 1;
             }
 
             if !layer.triangles.is_empty() {
@@ -783,21 +812,21 @@ impl Renderer {
                 let render_span = debug::render(debug::Primitive::Image);
                 self.image.render(
                     &self.engine.image_pipeline,
-                    image_layer,
+                    batches.image,
                     scissor_rect,
                     &mut render_pass,
                 );
                 render_span.finish();
 
-                image_layer += 1;
+                batches.image += 1;
             }
 
             if !layer.text.is_empty() {
                 let render_span = debug::render(debug::Primitive::Text);
-                text_layer += self.text.render(
+                batches.text += self.text.render(
                     &self.engine.text_pipeline,
                     &self.text_viewport,
-                    text_layer,
+                    batches.text,
                     &layer.text,
                     scissor_rect,
                     &mut render_pass,
