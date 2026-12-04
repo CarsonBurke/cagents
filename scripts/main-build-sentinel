@@ -150,6 +150,7 @@ TEST_ENVIRONMENT_IGNORED = re.compile(r"CAGENTS_TEST_|RUST_TEST_|RUSTFLAGS$|RUST
 EXCERPT_CHARACTERS = 12000
 # How many main commits keep their native-evidence executables, about 0.6 GiB each.
 BUILDS_KEPT = 6
+EVIDENCE_BUILD_ATTEMPTS = 3
 # How often the sentinel's own build directory is trimmed. The guard before
 # each of its builds keeps that build's directory out of the pruner's runs,
 # yet nearly every commit gives its lanes' crates new incremental state.
@@ -220,6 +221,10 @@ def prune_evidence(directory, state):
     protected.update(state.get(key, {}).get("sha") for key in ("background_checks", "background_tests"))
     cutoff = now - LOG_RETENTION_SECONDS
     expire_files(directory / "logs", LOG_NAME, cutoff, protected)
+    attempts = state.get("evidence_attempts", {})
+    for sha in list(attempts):
+        if sha not in protected and not (directory / "logs" / f"{sha}-evidence.log").exists():
+            del attempts[sha]
     # Published verdicts are durable release decisions. Sweep interrupted writes
     # and retry files left by older versions.
     expire_files(directory / "verdicts", TEMP_VERDICT_NAME, cutoff, protected)
@@ -526,6 +531,9 @@ def keep_main_build(repository, directory, state):
     (builds / ".lock").touch()
     checkout = repository / ".worktrees" / "main-build-sentinel"
     cached = (builds / sha).is_dir()
+    attempts = state.get("evidence_attempts", {})
+    if not cached and attempts.get(sha, 0) >= EVIDENCE_BUILD_ATTEMPTS:
+        return
     if not cached and git(checkout, "rev-parse", "HEAD") != sha:
         # A bisection may have moved the worktree to an older revision.
         checkout = checkout_commit(repository, sha)
@@ -541,10 +549,16 @@ def keep_main_build(repository, directory, state):
             # evidence request from building the same baseline.
             environment = background_environment(yielding=False)
             with (directory / "logs" / f"{sha}-evidence.log").open("w") as log:
+                attempts[sha] = attempts.get(sha, 0) + 1
+                state["evidence_attempts"] = attempts
+                save(directory / "state.json", state)
                 built = subprocess.run([str(tool), "--task", str(EVIDENCE_TASK), "build", "before", str(checkout)],
                                        cwd=checkout, env=environment, stdout=log,
                                        stderr=subprocess.STDOUT).returncode
             if built not in (0, CODE_FAILURE):
+                if attempts[sha] == EVIDENCE_BUILD_ATTEMPTS:
+                    print(f"main-build-sentinel: {sha} native-evidence build stopped with status {built}; "
+                          f"all {EVIDENCE_BUILD_ATTEMPTS} attempts used", flush=True)
                 return
             staging = builds / f".{sha}.new"
             try:
@@ -561,6 +575,7 @@ def keep_main_build(repository, directory, state):
                 print(f"main-build-sentinel: could not keep {sha}'s build: {error}", flush=True)
                 shutil.rmtree(staging, ignore_errors=True)
                 return
+    attempts.pop(sha, None)
     state["built"] = sha
     save(directory / "state.json", state)
     with (builds / ".lock").open("a") as lock:

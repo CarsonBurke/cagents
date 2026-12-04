@@ -32,6 +32,7 @@ import errno
 import fcntl
 import json
 import os
+from pathlib import Path
 import re
 import select
 import shutil
@@ -77,8 +78,8 @@ Environment:
                        memory, in shares of 4 GiB, and at least 2)
   CAGENTS_BUILD_EXTRA_SHARES
                        Shares beyond those, taken only while MemAvailable,
-                       less 8 GiB, and the build slice's room hold the
-                       incoming build's estimated peak, and
+                       less 8 GiB, and the build slice's room hold the incoming
+                       peak and unspent reservations, and
                        memory pressure is low (default 6, or 0 when
                        CAGENTS_BUILD_SLOTS is set)
   CAGENTS_BUILD_PROC   Where meminfo and pressure/memory are read, for tests
@@ -91,7 +92,9 @@ Environment:
   CAGENTS_BUILD_IDLE=1 Run the build in the background of every other: its
                        scope has CPU time only when nothing else wants it,
                        the lowest IO weight, and Cargo jobs of its own
-                       rather than the shared jobserver's
+                       rather than the shared jobserver's. With `queued`, the
+                       build runs normally and any separate test phase is
+                       niced after returning its shares
   CAGENTS_BUILD_YIELD=1 Lower the build's priority and exit 124 if shares
                        aren't immediately available or a foreground build
                        starts waiting for them
@@ -111,8 +114,8 @@ SHARE = 4 * 2**30
 # average and at most 57%. A build takes extra shares only
 # when they complete what it needs, and only if both the host's MemAvailable,
 # less a floor, and what the build slice's MemoryHigh leaves above its builds'
-# anonymous memory hold the incoming build's estimated peak. Both readings
-# already account for memory that other builds use. Memory PSI's "some" avg10 must be
+# current memory hold the incoming build's estimated peak and the unspent
+# reservations of admitted builds. Memory PSI's "some" avg10 must be
 # at most EXTRA_PRESSURE percent too. Otherwise the build waits in line as for
 # any share. MemoryHigh, which the extra shares overcommit, throttles builds
 # whose peaks coincide after all.
@@ -315,10 +318,9 @@ class CacheTrimmer:
             self.leading.close()
 
 
-def memory_allows(reserved, slice_memory):
+def memory_allows(reserved, slice_memory, recheck=None):
     """Whether the host has `reserved` bytes available above EXTRA_FLOOR, the
-    build slice's cap leaves them above its anonymous memory (where
-    `slice_memory` names its memory.stat), and the host is not stalling on
+    build slice's cap leaves them above its current memory, and the host is not stalling on
     memory; not when any of these cannot be read. A slice that does not exist
     yet, under a user manager that does, holds nothing."""
     proc = os.environ.get("CAGENTS_BUILD_PROC") or "/proc"
@@ -329,21 +331,88 @@ def memory_allows(reserved, slice_memory):
         with open(os.path.join(proc, "pressure/memory")) as file:
             some = next(line.split() for line in file if line.startswith("some "))
         pressure = float(next(field for field in some if field.startswith("avg10="))[6:])
-        anonymous = 0
+        current = 0
         if slice_memory is not None:
             try:
                 with open(slice_memory) as file:
-                    anonymous = next(int(line.split()[1]) for line in file if line.startswith("anon "))
+                    current = int(file.read())
             except FileNotFoundError:
                 # Not started yet, under a user manager whose cgroup is where
                 # it is looked for; elsewhere the slice is not known.
                 manager = os.path.dirname(os.path.dirname(os.path.dirname(slice_memory)))
                 if not os.path.isdir(manager):
                     return False
+        if recheck is not None:
+            # Keep the larger reservation across the live readings. A
+            # scope that shrank in the meantime still has room to regrow.
+            reserved = max(reserved, recheck())
     except (OSError, StopIteration, ValueError, IndexError):
         return False
-    return (available >= reserved + EXTRA_FLOOR and anonymous + reserved <= budget()
+    return (available >= reserved + EXTRA_FLOOR and current + reserved <= budget()
             and pressure <= EXTRA_PRESSURE)
+
+
+class Reservation:
+    """One share admission's forecast, kept live by its holder's flock."""
+
+    def __init__(self, directory, peak):
+        self.directory = directory
+        self.peak = peak
+        self.name = f"{os.getpid()}-{time.monotonic_ns()}"
+        self.path = directory / self.name
+        self.file = None
+
+    def prepare(self):
+        self.directory.mkdir(mode=0o700, exist_ok=True)
+        status = self.directory.lstat()
+        if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+            raise OSError(f"unsafe build memory ledger: {self.directory}")
+
+    def register(self):
+        try:
+            self.prepare()
+            self.file = self.path.open("x")
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.file.write(str(self.peak))
+            self.file.flush()
+        except OSError:
+            self.close()
+            return False
+        return True
+
+    def close(self):
+        if self.file is not None:
+            with contextlib.suppress(OSError):
+                self.path.unlink()
+            self.file.close()
+            self.file = None
+
+    def outstanding(self, slice_directory):
+        """Forecast growth still unaccounted for in the kernel's live counters."""
+        total = 0
+        for marker in self.directory.iterdir():
+            if not re.fullmatch(r"[0-9]+-[0-9]+", marker.name):
+                continue
+            try:
+                with marker.open() as file:
+                    try:
+                        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        peak = int(file.read())
+                    else:
+                        marker.unlink(missing_ok=True)
+                        continue
+            except FileNotFoundError:
+                continue
+            if not 0 < peak <= 2**50:
+                raise ValueError("invalid build memory reservation")
+            current = 0
+            if slice_directory is not None:
+                for scope in slice_directory.glob(f"cagents-build-{marker.name}-*.scope"):
+                    with contextlib.suppress(OSError, ValueError):
+                        current += int((scope / "memory.current").read_text())
+            total += max(0, peak - current)
+        return total
 
 
 def share_paths(lock, count):
@@ -428,7 +497,9 @@ def shares(needed, deadline, queue_up=True, peak=None):
     peak = needed * SHARE if peak is None else peak
     paths = share_paths(lock, total + extra_share_count())
     extras = paths[total:]
-    slice_memory = build_slice_memory() if extras else None
+    directory = slice_directory() if extras else None
+    slice_memory = Path(directory, "memory.current") if directory else None
+    reservation = Reservation(Path(f"{lock}.admissions"), peak)
     held = []
     with open_lock(f"{lock}.queue") as queue:
         announced = False
@@ -459,6 +530,9 @@ def shares(needed, deadline, queue_up=True, peak=None):
         # Shares whose lock file this caller can neither open nor create,
         # as in a sandbox, which it passes over: no build holds them.
         missing = set()
+        def reserved():
+            return peak + reservation.outstanding(slice_memory.parent if slice_memory else None)
+
         def free(candidates):
             """Lock the available candidates the caller does not already hold."""
             taken = []
@@ -492,7 +566,12 @@ def shares(needed, deadline, queue_up=True, peak=None):
                 taken = free(extras)
                 short[0] = False
                 if len(held) + len(taken) >= needed:
-                    if memory_allows(peak, slice_memory):
+                    try:
+                        reservation.prepare()
+                        fits = memory_allows(reserved(), slice_memory, recheck=reserved)
+                    except (OSError, ValueError):
+                        fits = False
+                    if fits and reservation.register():
                         extra = needed - len(held)
                         held.extend(taken[:extra])
                         taken = taken[extra:]
@@ -502,18 +581,25 @@ def shares(needed, deadline, queue_up=True, peak=None):
                         short[0] = True
                 for _, share in taken:
                     share.close()
+            elif len(held) == needed:
+                # Ordinary shares have their own budget. A read-only caller
+                # can still use them when it cannot write a reservation.
+                reservation.register()
             return len(held) == needed
         try:
-            if not queue_up and not take():
+            if queue_up:
+                wait(take)
+            elif not take():
                 raise Busy
-            wait(take)
         except BaseException:
+            reservation.close()
             for _, share in held:
                 share.close()
             raise
     try:
-        yield
+        yield reservation
     finally:
+        reservation.close()
         for _, share in held:
             share.close()
 
@@ -562,7 +648,9 @@ def peak_history(cohort, peak=None):
     """Read or append the recent successful builds in one command cohort."""
     if cohort is None or os.environ.get("CAGENTS_BUILD_SCOPE") == "0":
         return []
-    path = f"{jobserver_directory()}.peak-{cohort}.json"
+    # The older history sampled anonymous memory once per second and is not
+    # comparable with the kernel's peak of all charged memory.
+    path = f"{jobserver_directory()}.peak-v2-{cohort}.json"
     try:
         # Lock a separate inode so a crash cannot expose a partial history.
         with open_lock(path + ".lock", missing_ok=True) as lock:
@@ -909,23 +997,15 @@ MANAGER_VARIABLES = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 IDLE_SETTING = "CAGENTS_BUILD_IDLE"
 # A dash would nest it in another slice.
 IDLE_SLICE = "cagentsidle.slice"
-QUEUED_SLICE = "cagentslow.slice"
 BACKGROUND_SLICE_SETTINGS = {
     IDLE_SLICE: ("CPUWeight=idle", "IOWeight=1"),
-    # A queued sentinel holds real memory shares. It needs a small CPU
-    # entitlement even when the host has no idle CPU to give it.
-    QUEUED_SLICE: ("CPUWeight=5", "IOWeight=1"),
 }
 YIELD_SETTING = "CAGENTS_BUILD_YIELD"
 YIELD_AFTER = 1.0
 
 
 def idle():
-    return os.environ.get(IDLE_SETTING) in ("1", "queued") or yielding()
-
-
-def idle_slice():
-    return QUEUED_SLICE if os.environ.get(IDLE_SETTING) == "queued" else IDLE_SLICE
+    return os.environ.get(IDLE_SETTING) == "1" or yielding()
 
 
 def yielding():
@@ -962,7 +1042,40 @@ class Interrupted(Exception):
         self.number = number
 
 
-def run(command, environment, scoped, group=True, capture=False, idle=False, queue=None, sample_peak=None):
+def run_scope_command(descriptor, peak_file, command):
+    """Reads the kernel peak while the wrapper still keeps its scope alive."""
+    descriptor = int(descriptor)
+    # Cargo needs the jobserver's descriptors, but not the peak reporting pipe.
+    with contextlib.suppress(OSError):
+        os.set_inheritable(descriptor, False)
+    child = None
+    pending = []
+
+    def forward(number, _frame):
+        if child is None:
+            pending.append(number)
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                child.send_signal(number)
+
+    for number in SIGNALS:
+        signal.signal(number, forward)
+    try:
+        child = subprocess.Popen(command, close_fds=False)
+        for number in pending:
+            forward(number, None)
+        status = child.wait()
+        if status == 0:
+            with contextlib.suppress(OSError):
+                os.write(descriptor, Path(peak_file).read_bytes())
+        return status_of(status)
+    except OSError as error:
+        say(f"build-host: {command[0]}: {error.strerror}")
+        return 127 if isinstance(error, FileNotFoundError) else 126
+
+
+def run(command, environment, scoped, group=True, capture=False, idle=False, queue=None,
+        sample_peak=None, reservation=None):
     """Runs `command` to its end, in a scope of the build slice when
     `scoped`, and returns its status, with its standard output when
     `capture`. A signal to this process interrupts it: first as a Ctrl-C
@@ -971,14 +1084,22 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
     scope, unless `group` is false, as for a command within another build,
     whose scope or group ends it. An `idle` scope runs in the idle slice,
     behind everything else."""
-    unit = f"cagents-build-{os.getpid()}-{time.monotonic_ns()}.scope"
+    prefix = reservation.name if reservation else str(os.getpid())
+    unit = f"cagents-build-{prefix}-{time.monotonic_ns()}.scope"
+    peak_read = peak_write = None
     if scoped:
+        directory = slice_directory() if sample_peak is not None and not idle else None
+        if directory:
+            peak_read, peak_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            os.set_inheritable(peak_write, True)
+            peak_file = os.path.join(directory, unit, "memory.peak")
+            command = [sys.executable, "-I", __file__, "scope-command", str(peak_write), peak_file, *command]
         # The command runs as this child: systemd-run execs it after making
         # the scope, which the manager's environment finds, with the build's.
         settings = [f"{name}={environment[name]}" if name in environment else f"--unset={name}"
                     for name in MANAGER_VARIABLES]
         command = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-                   f"--slice={idle_slice() if idle else BUILD_SLICE}", f"--unit={unit}",
+                   f"--slice={IDLE_SLICE if idle else BUILD_SLICE}", f"--unit={unit}",
                    "--property=TimeoutStopSec=5", "--",
                    "env", *sorted(settings, key=lambda setting: not setting.startswith("--")),
                    *command]
@@ -991,10 +1112,17 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
                                  stdout=subprocess.PIPE if capture else None,
                                  process_group=0 if group else None,
                                  preexec_fn=lambda: follow_parent(parent))
-    except OSError as error:
+    except BaseException as error:
+        if peak_read is not None:
+            os.close(peak_read)
+        if not isinstance(error, OSError):
+            raise
         say(f"build-host: {command[0]}: {error.strerror}")
         status = 127 if isinstance(error, FileNotFoundError) else 126
         return (status, b"") if capture else status
+    finally:
+        if peak_write is not None:
+            os.close(peak_write)
     output = []
     if capture:
         reader = threading.Thread(target=lambda: output.append(child.stdout.read()), daemon=True)
@@ -1016,12 +1144,8 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
     previous = {number: signal.signal(number, forward) for number in SIGNALS}
     contended_since = None
     yielded_at = None
-    peak = 0
-    started = next_sample = time.monotonic()
-    if sample_peak is not None and scoped and not idle:
-        memory_stat = os.path.join(os.path.dirname(build_slice_memory()), unit, "memory.stat")
-    else:
-        memory_stat = None
+    started = time.monotonic()
+    status = None
     try:
         stopped = False
         while True:
@@ -1031,13 +1155,6 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
             except subprocess.TimeoutExpired:
                 pass
             now = time.monotonic()
-            if memory_stat is not None and now >= next_sample:
-                next_sample = now + 1.0
-                try:
-                    with open(memory_stat) as memory:
-                        peak = max(peak, next(int(line.split()[1]) for line in memory if line.startswith("anon ")))
-                except (OSError, StopIteration, ValueError, IndexError):
-                    pass
             if queue is not None and not interrupted and yielded_at is None:
                 if not queue_contended(queue):
                     contended_since = None
@@ -1057,6 +1174,15 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
+        if peak_read is not None:
+            try:
+                if status == 0 and not interrupted and yielded_at is None and time.monotonic() - started >= 10.0:
+                    with contextlib.suppress(OSError, ValueError):
+                        peak = int(os.read(peak_read, 32))
+                        if peak:
+                            sample_peak(peak)
+            finally:
+                os.close(peak_read)
     if interrupted or yielded_at is not None:
         # What the command left behind, such as a background job, which
         # ignores Ctrl-C, ends with it.
@@ -1067,8 +1193,6 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
         if interrupted:
             raise Interrupted(interrupted[0][0])
         status = 124
-    if status == 0 and peak and time.monotonic() - started >= 10.0:
-        sample_peak(peak)
     if capture:
         reader.join()
         return status, output[0] if output else b""
@@ -1328,7 +1452,8 @@ class Build:
         try:
             # None for a command within the shares of a build that started it.
             peak = estimated_peak(self.cohort, self.shares) if self.shares and not idle() else None
-            with shares(self.shares, self.deadline, queue_up, peak) if self.shares else contextlib.nullcontext():
+            admission = shares(self.shares, self.deadline, queue_up, peak) if self.shares else contextlib.nullcontext()
+            with admission as self.reservation:
                 acquired = True
                 waited = time.monotonic() - started
                 self.mark("share_wait_ms", round(waited * 1000) if queue_up else 0)
@@ -1338,7 +1463,7 @@ class Build:
                 # under `cargo-gate exec`, runs in its scope, with its
                 # jobserver, which its environment names.
                 self.nested = within_build()
-                self.scoped = not self.nested and (prepare_slice(idle_slice()) if idle() else prepare_slice())
+                self.scoped = not self.nested and (prepare_slice(IDLE_SLICE) if idle() else prepare_slice())
                 self.jobserver = None
                 if (self.scoped or self.nested and lost_jobserver()) and not idle():
                     try:
@@ -1383,9 +1508,10 @@ class Build:
         if idle():
             command = background_command(command)
         with self.measure(self.build_event), watch_queue(yielding() and self.shares) as queue:
+            sample = self.observe_peak if self.cohort and self.build_event != "combined_ms" else None
             return run(command, build_environment(environment, auth), self.scoped,
                        group=not self.nested, capture=capture, idle=idle(), queue=queue,
-                       sample_peak=self.observe_peak if self.cohort else None)
+                       sample_peak=sample, reservation=self.reservation)
 
     def observe_peak(self, peak):
         self.peak = max(self.peak, peak)
@@ -1452,7 +1578,6 @@ def retry_links(arguments):
             or not os.access(RETRY_WRAPPER, os.X_OK)
             or "RUSTC_WRAPPER" in os.environ or "CARGO_BUILD_RUSTC_WRAPPER" in os.environ):
         return False
-    from pathlib import Path
     try:
         import tomllib
     except ImportError:
@@ -1533,7 +1658,7 @@ def cargo_command(build, cargo, arguments):
     command = [cargo, *arguments]
     if tests:
         command = under_test_limit(command)
-    if idle():
+    if idle() or os.environ.get(IDLE_SETTING) == "queued":
         command = background_command(command)
     if LEASE_PHASES:
         os.environ.pop("CAGENTS_BUILD_LEASE_PHASES", None)
@@ -1569,6 +1694,8 @@ def options(arguments):
 
 
 def main(arguments):
+    if arguments[:1] == ["scope-command"] and len(arguments) >= 4:
+        return run_scope_command(arguments[1], arguments[2], arguments[3:])
     if arguments == ["count"]:
         print(share_count() + extra_share_count())
         return 0

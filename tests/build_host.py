@@ -578,6 +578,43 @@ class ExtraShares(BuildHostFixture):
         self.assertTrue(self.is_locked(self.share(3)))
         self.assertEqual(self.finish(build, "second")[0], 0)
 
+    def test_a_second_extra_share_cannot_spend_an_active_builds_future_memory(self):
+        self.memory(available=(4 + 8) * self.GiB)
+        first = self.held_build("first", 1)
+        self.wait_for(lambda: self.started("first"), "the first extra share")
+        second = self.held_build("second", 1)
+        self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the second build to queue")
+        self.assert_waits("second", "both builds spent the same available memory")
+        self.assertFalse(self.is_locked(self.share(3)))
+        self.assertEqual(self.finish(first, "first")[0], 0)
+        self.wait_for(lambda: self.started("second"), "the second build after release")
+        self.assertEqual(self.finish(second, "second")[0], 0)
+
+    def test_a_live_reservation_only_charges_memory_it_has_yet_to_use(self):
+        directory = self.root / "admissions"
+        first = build_host.Reservation(directory, 4 * self.GiB)
+        self.addCleanup(first.close)
+        self.assertTrue(first.register())
+        # A crashed owner drops its lock as the OS reaps it.
+        abandoned = directory / "1-1"
+        abandoned.write_text(str(4 * self.GiB))
+        other = build_host.Reservation(directory, 4 * self.GiB)
+        scopes = self.root / "slice"
+        scope = scopes / f"cagents-build-{first.name}-42.scope"
+        scope.mkdir(parents=True)
+        self.assertEqual(other.outstanding(scopes), 4 * self.GiB)
+        self.assertFalse(abandoned.exists())
+        for current, outstanding in ((3, 1), (4, 0), (5, 0)):
+            with self.subTest(current=current):
+                self.write(scope / "memory.current", str(current * self.GiB))
+                self.assertEqual(other.outstanding(scopes), outstanding * self.GiB)
+
+    def test_admission_checks_a_scope_that_shrank_during_the_readings(self):
+        self.memory(available=12 * self.GiB)
+        with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
+            self.assertTrue(build_host.memory_allows(4 * self.GiB, None))
+            self.assertFalse(build_host.memory_allows(4 * self.GiB, None, recheck=lambda: 8 * self.GiB))
+
     def test_legacy_share_range_and_new_extras_share_the_same_locks(self):
         for index in range(self.slots, self.slots + 2):
             self.hold(self.share(index))
@@ -683,12 +720,12 @@ class ExtraShares(BuildHostFixture):
         self.assertIn("admitted on 1 extra build memory share", said.getvalue())
 
     def test_the_build_slices_room_under_its_cap_bounds_extra_shares(self):
-        stat = self.root / "memory.stat"
+        stat = self.root / "memory.current"
         budget = 32 * self.GiB
         with unittest.mock.patch.object(build_host, "budget", return_value=budget):
-            for anonymous, allowed in ((budget - 8 * self.GiB, True), (budget - 8 * self.GiB + 1, False)):
-                with self.subTest(anonymous=anonymous):
-                    self.write(stat, f"anon {anonymous}\nfile 123456789\nfile_dirty 0\n")
+            for current, allowed in ((budget - 8 * self.GiB, True), (budget - 8 * self.GiB + 1, False)):
+                with self.subTest(current=current):
+                    self.write(stat, str(current))
                     with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
                         self.assertEqual(build_host.memory_allows(8 * self.GiB, str(stat)), allowed)
             with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
@@ -696,9 +733,9 @@ class ExtraShares(BuildHostFixture):
                 # user manager is, or an unreadable one, bars them.
                 (self.root / "manager/background.slice").mkdir(parents=True)
                 self.assertTrue(build_host.memory_allows(
-                    8 * self.GiB, str(self.root / "manager/background.slice/builds.slice/memory.stat")))
+                    8 * self.GiB, str(self.root / "manager/background.slice/builds.slice/memory.current")))
                 self.assertFalse(build_host.memory_allows(
-                    8 * self.GiB, str(self.root / "elsewhere/background.slice/builds.slice/memory.stat")))
+                    8 * self.GiB, str(self.root / "elsewhere/background.slice/builds.slice/memory.current")))
                 self.write(stat, "file 1\n")
                 self.assertFalse(build_host.memory_allows(8 * self.GiB, str(stat)))
 
@@ -1229,11 +1266,36 @@ class IdleBuilds(unittest.TestCase):
         # Idle only among its siblings, which must be app.slice and background.slice.
         self.assertNotIn("-", build_host.IDLE_SLICE)
 
-    def test_a_queued_background_scope_gets_a_positive_cpu_weight(self):
+    def test_a_queued_background_build_runs_in_the_normal_build_slice(self):
         with unittest.mock.patch.dict(os.environ, {build_host.IDLE_SETTING: "queued"}):
-            self.assertTrue(build_host.idle())
-            self.assertEqual(self.scope_slice(True), f"--slice={build_host.QUEUED_SLICE}")
-        self.assertIn("CPUWeight=5", build_host.BACKGROUND_SLICE_SETTINGS[build_host.QUEUED_SLICE])
+            self.assertFalse(build_host.idle())
+            self.assertEqual(self.scope_slice(build_host.idle()), f"--slice={build_host.BUILD_SLICE}")
+
+    def test_the_scope_reports_the_peak_at_child_exit(self):
+        with tempfile.TemporaryDirectory(prefix="build-peak-", dir="/var/tmp") as directory:
+            root = Path(directory)
+            run = root / "systemd-run"
+            run.write_text(r"""#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+command = sys.argv[sys.argv.index("--") + 1:]
+peak = Path(command[command.index("scope-command") + 2])
+peak.parent.mkdir(parents=True)
+peak.write_text("10\n")
+os.environ["TEST_PEAK_FILE"] = str(peak)
+os.execvpe(command[0], command, os.environ)
+""")
+            run.chmod(0o700)
+            scope = root / "cgroup/build.slice"
+            observed = []
+            clock = iter((0, 12))
+            with unittest.mock.patch.object(build_host, "slice_directory", return_value=str(scope)), \
+                    unittest.mock.patch.object(build_host.time, "monotonic", lambda: next(clock)):
+                status = build_host.run(["/bin/sh", "-c", 'printf "17326080\\n" > "$TEST_PEAK_FILE"'],
+                                        {"PATH": f"{root}:{os.defpath}"}, scoped=True,
+                                        sample_peak=observed.append)
+            self.assertEqual(status, 0)
+            self.assertEqual(observed, [17326080])
 
     def test_the_idle_slice_is_made_idle_and_capped_where_it_differs(self):
         calls = []

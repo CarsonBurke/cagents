@@ -859,28 +859,29 @@ found all ten held in 58 of 60 readings, with 27.8 GiB available. Six
 conditional shares now follow the host's count
 (`CAGENTS_BUILD_EXTRA_SHARES` sets how many; none where `CAGENTS_BUILD_SLOTS`
 is set, as for a lock used as a mutex). A build takes extra shares only when
-they complete what it needs. The incoming peak estimate must fit both in
-`MemAvailable` less 8 GiB and in what the build slice's `MemoryHigh`
-leaves above its builds' anonymous memory, and memory pressure (PSI "some"
-over 10 seconds) must be at most 1%. The estimate uses the maximum recent
-sampled scope peak for the same command kind and share count with 25%
+they complete what it needs. The incoming peak estimate plus the unspent
+reservations for other admitted builds must fit in `MemAvailable` less
+8 GiB and under the build slice's `MemoryHigh`. Memory pressure (PSI "some"
+over 10 seconds) must be at most 1%. A build's reservation decreases as
+its scope's recorded use increases. The estimate uses the maximum recent
+kernel `memory.peak` for the same command kind and share count with 25%
 headroom, at least 2 GiB per share. Idle builds and commands with fewer
-than six recent samples reserve 4 GiB per share. Current memory readings
-already include other builds' memory. The extra
+than six recent observations reserve 4 GiB per share. The extra
 shares overcommit the slice's `MemoryHigh`, below: where builds run in scopes,
 it throttles builds whose peaks coincide after all.
 
 The main sentinel tries background checks, bisection and tests at idle CPU
 priority with private Cargo jobs and opportunistic memory admission. On a
 busy host, these attempts can exit 124 and resume later. After two deferrals
-the pass joins the ordinary queue and uses a low positive CPU weight, so
-it can finish even when the host has no idle CPU time.
+the pass joins the ordinary queue and uses the build slice's CPU weight and
+shared jobserver while holding shares.
 Checks resume the same revision. Tests reuse completed lanes only for the
 newest checked revision, including lanes that reported a code failure.
 I/O priority hints apply only on schedulers that honor them. Tests that
-have released their shares keep reduced CPU priority. A release requesting
-`--require-tests SHA` uses normal admission and scheduling for its exact
-commit.
+have released their shares keep reduced CPU priority. Native Before builds
+use ordinary queue admission and get at most three attempts per revision.
+A release requesting `--require-tests SHA` uses normal admission and
+scheduling for its exact commit.
 
 A build with nothing to compile does not wait in that queue. When its shares
 are not free at once, a `build`, `check`, `clippy`, `--no-run` or the build
