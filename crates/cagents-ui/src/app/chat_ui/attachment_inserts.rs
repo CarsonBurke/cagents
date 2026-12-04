@@ -883,7 +883,7 @@ impl Cagents {
         }
         Task::batch([
             stop,
-            self.refresh_file_suggestions(target),
+            self.refresh_file_suggestions(target, None),
             self.resume_attachment_send(target, ready),
         ])
     }
@@ -1002,7 +1002,7 @@ impl Cagents {
         let files = if text.is_empty() {
             Task::none()
         } else {
-            self.refresh_file_suggestions(target)
+            self.refresh_file_suggestions(target, None)
         };
         Task::batch([files, self.resume_attachment_send(target, ready)])
     }
