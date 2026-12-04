@@ -329,7 +329,7 @@ impl Omp {
             return Ok(step);
         };
         self.child_loaded.insert(id.clone());
-        self.finish_child_history(&id, &[], None, &mut step)?;
+        self.finish_child_history(&id, Vec::new(), None, &mut step)?;
         step.events.push(Event::Subagent {
             model: None,
             waiting: None,
@@ -644,7 +644,7 @@ impl Omp {
             // will be discarded rather than overwrite newer text.
             self.child_requests.retain(|_, child| child != id);
             self.child_loaded.insert(id.into());
-            self.finish_child_history(id, &[], Some(frame), step)?;
+            self.finish_child_history(id, Vec::new(), Some(frame), step)?;
         } else if let Some(child) = self.child(id) {
             match frame {
                 ChildFrame::Content(event) => child.receive(id, event, None, false, step)?,
@@ -656,14 +656,14 @@ impl Omp {
     fn finish_child_history(
         &mut self,
         id: &str,
-        messages: &[Value],
+        mut messages: Vec<Value>,
         next: Option<ChildFrame>,
         step: &mut Step,
     ) -> Result<(), String> {
         let Some(child) = self.children.get_mut(id) else {
             return Ok(());
         };
-        let (history_tail, keys) = child.history(id, messages, step);
+        let (history_tail, mut keys) = child.history(id, &messages, step);
         let history_timestamp =
             history_tail.and_then(|index| messages[index]["timestamp"].as_u64());
         let saved_error = history_tail
@@ -671,7 +671,8 @@ impl Omp {
             .map(|error| error.key.clone());
         let mut buffered = self.child_buffer.remove(id).unwrap_or_default().frames;
         buffered.extend(next);
-        let overlaps = child_history_overlaps(messages, &buffered);
+        let mut overlaps = child_history_overlaps(&messages, &buffered);
+        let pending = trailing_child_overlaps(&messages, &buffered, &mut overlaps);
         let mut live_timestamp = None;
         let mut older_than_history = false;
         let mut latest_status = ToolStatus::Running;
@@ -710,6 +711,14 @@ impl Omp {
                 }
             }
         }
+        child.pending_overlaps = pending
+            .into_iter()
+            .map(|index| PendingChildOverlap {
+                key: std::mem::take(&mut keys[index]),
+                message: std::mem::take(&mut messages[index]),
+                older_than_history: history_tail.is_some_and(|tail| index < tail),
+            })
+            .collect();
         child.settle(id, latest_status, saved_error.as_deref(), step);
         Ok(())
     }
@@ -1275,7 +1284,7 @@ impl Adapter for Omp {
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let pending_children = &self.child_requests;
-        let frame = match self.chunks.read(frame, |prefix| {
+        let mut frame = match self.chunks.read(frame, |prefix| {
             optional_child_history(prefix, pending_children)
         })? {
             chunks::Read::Pending => return Ok(Step::default()),
@@ -1303,12 +1312,16 @@ impl Adapter for Omp {
                     };
                     let messages = if frame["success"] == true {
                         self.child_loaded.insert(id.clone());
-                        frame["data"]["messages"]
-                            .as_array()
-                            .map(Vec::as_slice)
-                            .unwrap_or_default()
+                        match frame
+                            .get_mut("data")
+                            .and_then(|data| data.get_mut("messages"))
+                            .map(Value::take)
+                        {
+                            Some(Value::Array(messages)) => messages,
+                            _ => Vec::new(),
+                        }
                     } else {
-                        &[]
+                        Vec::new()
                     };
                     self.finish_child_history(&id, messages, None, &mut step)?;
                     return Ok(step);
@@ -2241,7 +2254,7 @@ fn child_history_overlaps(messages: &[Value], frames: &[ChildFrame]) -> Vec<Opti
                 // Match it without consuming another saved occurrence.
                 *found = messages[..before]
                     .iter()
-                    .rposition(|saved| child_history_message_matches(saved, message, true));
+                    .rposition(|saved| child_history_message_matches(saved, message));
             }
             continue;
         }
@@ -2257,14 +2270,17 @@ fn child_history_overlaps(messages: &[Value], frames: &[ChildFrame]) -> Vec<Opti
             active.remove(role);
         }
         let matched = active.entry(role).or_insert_with(|| {
-            if kind == "message_start"
-                || (kind == "message_update" && buffered_message_started(&frames[..index], role))
-            {
-                return None;
+            if kind == "message_end" {
+                return messages[..before]
+                    .iter()
+                    .rposition(|saved| child_history_message_matches(saved, message));
             }
-            messages[..before].iter().rposition(|saved| {
-                child_history_message_matches(saved, message, kind == "message_end")
-            })
+            if kind == "message_update" && !buffered_message_started(&frames[..index], role) {
+                return messages[..before]
+                    .iter()
+                    .rposition(|saved| child_history_content_matches(saved, message));
+            }
+            None
         });
         *found = *matched;
         if matches!(kind, "message_start" | "message_end")
@@ -2279,25 +2295,26 @@ fn child_history_overlaps(messages: &[Value], frames: &[ChildFrame]) -> Vec<Opti
     matches
 }
 
-fn child_history_message_matches(saved: &Value, live: &Value, completed: bool) -> bool {
+fn child_history_message_matches(saved: &Value, live: &Value) -> bool {
+    child_history_content_matches(saved, live)
+        && saved["stopReason"] == live["stopReason"]
+        && saved["errorMessage"] == live["errorMessage"]
+        && compatible_response_ids(text(saved, "responseId"), text(live, "responseId"))
+        && !matches!((saved["completedAt"].as_u64(), live["completedAt"].as_u64()),
+            (Some(saved), Some(live)) if saved != live)
+}
+
+fn child_history_content_matches(saved: &Value, live: &Value) -> bool {
     text(saved, "role") == text(live, "role")
         && saved["timestamp"] == live["timestamp"]
         && live.get("content").is_some()
         && saved["content"] == live["content"]
-        && (!completed
-            || (saved["stopReason"] == live["stopReason"]
-                && saved["errorMessage"] == live["errorMessage"]
-                // Completed responses can disambiguate equal bodies in the
-                // overlap without changing their row keys.
-                && compatible_response_ids(text(saved, "responseId"), text(live, "responseId"))))
 }
 
 fn compatible_response_ids(first: &str, second: &str) -> bool {
     first.is_empty() || second.is_empty() || first == second
 }
 
-// A partial with its own start and no end in the buffer is still live. A
-// partial-only subscription can instead echo the already saved snapshot.
 fn buffered_message_started(frames: &[ChildFrame], role: &str) -> bool {
     frames
         .iter()
@@ -2313,9 +2330,124 @@ fn buffered_message_started(frames: &[ChildFrame], role: &str) -> bool {
         .is_some_and(|(kind, _)| kind == "message_start")
 }
 
+// An OMP worker can write its reply before the RPC thread receives the end
+// event. Completed frames have first claim on saved occurrences. A trailing
+// stream can tentatively reuse a later saved row until we see its actual end.
+fn trailing_child_overlaps(
+    messages: &[Value],
+    frames: &[ChildFrame],
+    overlaps: &mut [Option<usize>],
+) -> Vec<usize> {
+    let mut start = frames.len();
+    let mut partial = None;
+    for (index, frame) in frames.iter().enumerate().rev() {
+        let ChildFrame::Content(frame) = frame else {
+            continue;
+        };
+        let kind = text(frame, "type");
+        if matches!(kind, "agent_start" | "agent_end") {
+            break;
+        }
+        let message = stream_message(frame);
+        if text(message, "role") != "assistant" {
+            continue;
+        }
+        match kind {
+            "message_start" | "message_update" => {
+                start = index;
+                if message.get("content").is_some() {
+                    partial.get_or_insert(message);
+                }
+                if kind == "message_start" {
+                    break;
+                }
+            }
+            "message_end" => break,
+            _ => {}
+        }
+    }
+    let Some(partial) = partial.filter(|message| match &message["content"] {
+        Value::String(text) => !text.is_empty(),
+        Value::Array(blocks) => !blocks.is_empty(),
+        _ => false,
+    }) else {
+        return Vec::new();
+    };
+    let after = overlaps[..start]
+        .iter()
+        .flatten()
+        .max()
+        .map_or(0, |index| index + 1);
+    let candidates: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .skip(after)
+        .filter_map(|(index, saved)| child_history_prefix_matches(saved, partial).then_some(index))
+        .collect();
+    if let Some(&saved) = candidates.first() {
+        // These frames only need to know a saved row already owns their prefix.
+        // Leave the exact choice to the later completion.
+        for (frame, overlap) in frames[start..].iter().zip(&mut overlaps[start..]) {
+            if matches!(frame, ChildFrame::Content(frame) if
+                matches!(text(frame, "type"), "message_start" | "message_update")
+                && text(stream_message(frame), "role") == "assistant")
+            {
+                *overlap = Some(saved);
+            }
+        }
+    }
+    candidates
+}
+
+fn child_history_prefix_matches(saved: &Value, partial: &Value) -> bool {
+    if text(saved, "role") != text(partial, "role")
+        || saved["timestamp"].as_u64().is_none()
+        || saved["timestamp"] != partial["timestamp"]
+        || !compatible_response_ids(text(saved, "responseId"), text(partial, "responseId"))
+    {
+        return false;
+    }
+    if let (Some(saved), Some(partial)) = (saved["content"].as_str(), partial["content"].as_str()) {
+        return saved.starts_with(partial);
+    }
+    let (Some(saved), Some(partial)) = (saved["content"].as_array(), partial["content"].as_array())
+    else {
+        return false;
+    };
+    saved.len() >= partial.len()
+        && saved
+            .iter()
+            .zip(partial)
+            .enumerate()
+            .all(|(index, (saved, partial_block))| {
+                let kind = text(partial_block, "type");
+                match kind {
+                    "text" | "thinking" if text(saved, "type") == kind => {
+                        match (saved[kind].as_str(), partial_block[kind].as_str()) {
+                            (Some(saved), Some(prefix)) if index + 1 == partial.len() => {
+                                saved.starts_with(prefix)
+                            }
+                            (saved, partial) => saved == partial,
+                        }
+                    }
+                    _ => saved == partial_block,
+                }
+            })
+}
+
+struct PendingChildOverlap {
+    key: String,
+    message: Value,
+    older_than_history: bool,
+}
+
 #[derive(Default)]
 struct Child {
     adapter: Omp,
+    pending_overlaps: Vec<PendingChildOverlap>,
+    // A terminal summary can follow a late end for a run that the journal
+    // already shows was superseded.
+    superseded_end: Option<ExchangeIdentity>,
     pending_error: Option<AssistantError>,
     // A terminal summary can repeat the last message after we reported its
     // error. Keep its identity without keeping the diagnostic body around.
@@ -2325,6 +2457,7 @@ struct Child {
 struct ExchangeIdentity {
     role: Role,
     timestamp: Option<u64>,
+    completed_at: Option<u64>,
     failed: bool,
     response_id: String,
 }
@@ -2338,6 +2471,7 @@ impl ExchangeIdentity {
                 Role::Assistant
             },
             timestamp: message["timestamp"].as_u64(),
+            completed_at: message["completedAt"].as_u64(),
             failed: assistant_error_reason(message).is_some(),
             response_id: text(message, "responseId").into(),
         }
@@ -2346,6 +2480,7 @@ impl ExchangeIdentity {
     fn matches(&self, other: &Self) -> bool {
         self.role == other.role
             && self.timestamp == other.timestamp
+            && !matches!((self.completed_at, other.completed_at), (Some(a), Some(b)) if a != b)
             && self.failed == other.failed
             && compatible_response_ids(&self.response_id, &other.response_id)
     }
@@ -2362,6 +2497,40 @@ impl Child {
     ) -> Result<(), String> {
         let partial = &frame["assistantMessageEvent"]["partial"];
         let kind = text(&frame, "type");
+        // A candidate belongs to the open assistant message alone. If its
+        // stream diverges, let the next authoritative partial render normally.
+        let mut completed_overlap = None;
+        if matches!(kind, "agent_start" | "agent_end") {
+            self.pending_overlaps.clear();
+        } else if !self.pending_overlaps.is_empty()
+            && saved_key.is_none()
+            && text(stream_message(&frame), "role") == "assistant"
+        {
+            match kind {
+                "message_update" => {
+                    self.pending_overlaps.retain(|overlap| {
+                        child_history_prefix_matches(&overlap.message, stream_message(&frame))
+                    });
+                    if !self.pending_overlaps.is_empty() {
+                        return Ok(());
+                    }
+                }
+                "message_start" => self.pending_overlaps.clear(),
+                "message_end" => {
+                    completed_overlap = self.pending_overlaps.drain(..).find(|overlap| {
+                        child_history_message_matches(&overlap.message, &frame["message"])
+                    });
+                }
+                _ => {}
+            }
+        }
+        let saved_key = saved_key.or(completed_overlap
+            .as_ref()
+            .map(|overlap| overlap.key.as_str()));
+        let late_superseded = completed_overlap
+            .as_ref()
+            .is_some_and(|overlap| overlap.older_than_history);
+        let older_than_history = older_than_history || late_superseded;
         let message = match kind {
             "message_end" => &frame["message"],
             // Replace the item with the authoritative partial. The snapshot
@@ -2370,7 +2539,12 @@ impl Child {
             // The child transcript uses these boundaries to settle errors.
             // Parent turn status and refresh requests have no child equivalent.
             "agent_end" => {
-                if !older_than_history && !agent_continues(&frame) {
+                let superseded = self
+                    .superseded_end
+                    .take()
+                    .zip(child_exchange(&frame))
+                    .is_some_and(|(end, summary)| end.matches(&ExchangeIdentity::new(summary)));
+                if !older_than_history && !superseded && !agent_continues(&frame) {
                     if let Some(message) = child_exchange(&frame) {
                         let exchange = ExchangeIdentity::new(message);
                         let active = self.adapter.messages.close(message, saved_key);
@@ -2396,7 +2570,10 @@ impl Child {
                 }
                 return Ok(());
             }
-            "agent_start" => return Ok(()),
+            "agent_start" => {
+                self.superseded_end = None;
+                return Ok(());
+            }
             _ if saved_key.is_some() => return Ok(()),
             _ => {
                 let content = self.adapter.receive(frame)?;
@@ -2413,9 +2590,12 @@ impl Child {
             }
             None => self.adapter.messages.live(kind, message),
         };
-        if !older_than_history && kind == "message_end" && is_exchange_message(message) {
-            self.pending_error = AssistantError::new(message, &key);
-            self.last_exchange = Some(ExchangeIdentity::new(message));
+        if kind == "message_end" && is_exchange_message(message) {
+            self.superseded_end = late_superseded.then(|| ExchangeIdentity::new(message));
+            if !older_than_history {
+                self.pending_error = AssistantError::new(message, &key);
+                self.last_exchange = Some(ExchangeIdentity::new(message));
+            }
         }
         if saved_key.is_none() {
             self.append_message(id, message, &key, step);
@@ -2473,6 +2653,7 @@ impl Child {
         if status == ToolStatus::Running {
             return;
         }
+        self.pending_overlaps.clear();
         // Finished histories already rendered provider failures, including
         // replies saved before a child was stopped.
         if status == ToolStatus::Failed
@@ -2651,13 +2832,18 @@ impl MessageKeys {
         // for live frames and saved messages even when responseId arrives late.
         let key = MessageOccurrences::key(role, timestamp, occurrence);
         if kind != "message_end" {
-            self.active.insert(
+            let replaced = self.active.insert(
                 role.into(),
                 ActiveMessage {
                     key: key.clone(),
                     timestamp,
                 },
             );
+            if kind == "message_start" && replaced.is_some() {
+                // Raw child events carry no ID to pair interleaved starts and
+                // ends. A provider may also omit the end on an interrupted run.
+                tracing::warn!(%role, ?timestamp, "Oh My Pi started a message before ending the previous one");
+            }
         }
         key
     }
@@ -3862,6 +4048,109 @@ mod tests {
                 "assistant:123:occurrence:2:0"
             ]
         );
+    }
+
+    #[test]
+    fn late_child_end_reuses_saved_reply_without_hiding_a_distinct_completion() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        for with_start in [false, true] {
+            for same_completion in [false, true] {
+                let mut adapter = Omp::default();
+                let mut transcript = HistoryHarness::default();
+                let requested = child_progress(&mut adapter, "running");
+                transcript.apply(requested.events.clone());
+                let saved = json!({"role":"assistant","timestamp":123,"completedAt":124,
+                    "stopReason":"stop","content":[{"type":"thinking","thinking":"Check the file"},
+                        {"type":"text","text":"The records match."}]});
+                let mut earlier = saved.clone();
+                earlier["completedAt"] = 123.into();
+                earlier["content"][1]["text"] = "The records match the copy.".into();
+                if with_start {
+                    let start = child_frame(
+                        &mut adapter,
+                        json!({"type":"message_start","message":{
+                            "role":"assistant","timestamp":123,"content":[]
+                        }}),
+                    );
+                    assert!(start.events.is_empty());
+                }
+                let update = |adapter: &mut Omp, prefix: &str| {
+                    child_frame(
+                        adapter,
+                        json!({"type":"message_update","assistantMessageEvent":{
+                            "partial":{"role":"assistant","timestamp":123,
+                                "content":[{"type":"thinking","thinking":"Check the file"},
+                                    {"type":"text","text":prefix}]}
+                        }}),
+                    )
+                };
+                assert!(update(&mut adapter, "The records").events.is_empty());
+                transcript.apply_step(child_history_response(
+                    &mut adapter,
+                    &requested,
+                    &[earlier, saved.clone()],
+                    true,
+                ));
+                assert!(matches!(
+                    &transcript.snapshot.subagents[0].items[3].content,
+                    ItemContent::Text { text, .. } if text == "The records match."
+                ));
+                assert!(update(&mut adapter, "The records match").events.is_empty());
+                let mut end = saved;
+                if !same_completion {
+                    end["completedAt"] = 125.into();
+                }
+                transcript.apply_step(child_frame(
+                    &mut adapter,
+                    json!({"type":"message_end","message":end}),
+                ));
+                let rows: Vec<_> = transcript.snapshot.subagents[0]
+                    .items
+                    .iter()
+                    .map(|item| item.id.as_str())
+                    .collect();
+                let mut expected = vec![
+                    "assistant:123:0",
+                    "assistant:123:1",
+                    "assistant:123:occurrence:2:0",
+                    "assistant:123:occurrence:2:1",
+                ];
+                if !same_completion {
+                    expected.extend([
+                        "assistant:123:occurrence:3:0",
+                        "assistant:123:occurrence:3:1",
+                    ]);
+                }
+                assert_eq!(rows, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn late_child_end_and_summary_do_not_restore_an_old_failure() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        let mut failed = child_reply(123, "error", "Earlier request failed");
+        failed["content"] = json!([{"type":"text","text":"Reading records"}]);
+        let succeeded = json!({"role":"assistant","timestamp":124,"stopReason":"stop",
+            "content":[{"type":"text","text":"Read the records successfully."}]});
+        let partial = json!({"role":"assistant","timestamp":123,
+            "content":[{"type":"text","text":"Reading"}]});
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_update","assistantMessageEvent":{"partial":partial}}),
+        );
+        let hydrated =
+            child_history_response(&mut adapter, &requested, &[failed.clone(), succeeded], true);
+        assert!(child_failure_notices(&hydrated).is_empty());
+        let end = child_frame(&mut adapter, json!({"type":"message_end","message":failed}));
+        assert!(end.events.is_empty());
+        let summary = child_frame(
+            &mut adapter,
+            json!({"type":"agent_end","messages":[failed]}),
+        );
+        assert!(summary.events.is_empty());
     }
 
     #[test]
@@ -6332,6 +6621,23 @@ mod tests {
                 "the compacted session's {expected} is never asked for: {kinds:?}"
             );
         }
+        let state = step
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        let refreshed = adapter
+            .receive(json!({
+                "type":"response","id":state["id"],"command":"get_state","success":true,
+                "data":{"sessionId":"session","isStreaming":false,"isCompacting":false}
+            }))
+            .unwrap();
+        assert!(
+            refreshed
+                .writes
+                .iter()
+                .all(|frame| frame["type"] != "get_messages_page")
+        );
     }
 
     #[test]
@@ -6584,9 +6890,10 @@ mod tests {
         let first = json!({"role":"user","timestamp":123,"content":"First queued prompt"});
         let second = json!({"role":"user","timestamp":123,"content":"Second queued prompt"});
         let third = json!({"role":"user","timestamp":123,"content":"Second queued prompt"});
+        let intervening = json!({"role":"assistant","timestamp":124,"content":"Intervening reply"});
         let mut live_adapter = Omp::default();
         let mut live = HistoryHarness::default();
-        for message in [&first, &second, &third] {
+        for message in [&first, &intervening, &second, &third] {
             for kind in ["message_start", "message_end"] {
                 live.apply_step(
                     live_adapter
@@ -6617,10 +6924,10 @@ mod tests {
         let first_page = reopened.history_page(None);
         let page = |request: &Value, messages: Value, cursor: Option<&str>| {
             json!({"type":"response","id":request["id"],"command":"get_messages_page",
-                "success":true,"data":{"messages":messages,"nextCursor":cursor,"totalMessages":3}})
+                "success":true,"data":{"messages":messages,"nextCursor":cursor,"totalMessages":4}})
         };
         let step = reopened
-            .receive(page(&first_page, json!([first]), Some("next")))
+            .receive(page(&first_page, json!([first, intervening]), Some("next")))
             .unwrap();
         let next = step.writes[0].clone();
         saved.apply_step(step);
@@ -6639,7 +6946,7 @@ mod tests {
                 }}))
                 .unwrap(),
         );
-        assert_eq!(saved.items().len(), 4);
+        assert_eq!(saved.items().len(), 5);
     }
 
     #[test]
