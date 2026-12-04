@@ -1939,6 +1939,8 @@ pub(super) struct State {
     capacity_offers: HashSet<CardId>,
     /// Starts refused as nonretryable before a runtime exists.
     blocked_starts: HashMap<CardId, blocked_recovery::BlockedStart>,
+    /// Fresh starts that need the daemon to acknowledge their shared source edit.
+    fresh_starts: HashMap<CardId, (uuid::Uuid, chat::Session)>,
     /// A message to resume a conversation's stopped work, held for a card
     /// reopening without a chat runtime until its conversation attaches.
     held_for_start: HashMap<CardId, HeldUpdateResume>,
@@ -2021,6 +2023,7 @@ impl Default for State {
             fresh_offers: HashSet::new(),
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),
+            fresh_starts: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
             resuming_on_attach: HashMap::new(),
@@ -13078,6 +13081,7 @@ impl Cagents {
     }
 
     pub(super) fn chat_forget(&mut self, card: CardId) {
+        self.chat_ui.fresh_starts.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
         self.forget_settled_reopening_checkpoint(card);
         self.dictation_forget(card);

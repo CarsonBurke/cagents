@@ -378,6 +378,115 @@ fn blocked_fresh_keeps_source_and_draft_until_checked_close_and_rejects_stale_me
     }
 }
 
+fn shared_fresh_app() -> (
+    Cagents,
+    CardId,
+    crate::app::workspace_model_sync::TestModelRequests,
+) {
+    use crate::model::{ChannelId, ProjectChannel, ProjectId};
+    use crate::workspace_model::views::{Pane, Scope, View};
+
+    let (mut app, card) = blocked_app(true, true, true);
+    let channel = ChannelId::new();
+    Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
+        id: channel,
+        project_id: ProjectId::new(),
+        title: "Shared chat".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: true,
+        cards: vec![card],
+        focused: Some(card),
+        checkout: None,
+    }];
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+    let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+    let scope = Scope::Channel(channel);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.workspace_model.views = vec![View {
+        scope: scope.clone(),
+        revision: 1,
+        retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
+        panes: vec![pane.clone()],
+    }];
+    app.shared_views.initialize(scope, vec![pane]);
+    let (publisher, requests) = crate::app::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+
+    drop(app.handle_chat_ui(Action::StartFresh(card)));
+    let closing = fresh_close_request(&app, card);
+    drop(app.handle_chat_ui(fresh_close_answer(closing, Ok(()))));
+    (app, card, requests)
+}
+
+#[test]
+fn shared_fresh_waits_for_the_daemon_to_publish_its_exact_draft() {
+    let (mut app, card, _requests) = shared_fresh_app();
+    let (registry, fresh) = app.chat_ui.fresh_starts[&card].clone();
+    assert!(fresh.is_unstarted());
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert_eq!(registry, app.workspace_model.identity);
+    assert_eq!(app.chat_ui.drafts[&card], "Keep this unsent note.");
+
+    let mut different = fresh.clone();
+    different
+        .launch
+        .recipe
+        .environment
+        .insert("OTHER_ACCOUNT".into(), "1".into());
+    app.workspace_model.views[0].panes[0].kind = CardKind::Chat(different);
+    drop(app.settle_fresh_chat_starts());
+    assert!(app.chat_ui.attempt(card).is_none());
+
+    app.workspace_model.views[0].panes[0].kind = CardKind::Chat(fresh.clone());
+    drop(app.settle_fresh_chat_starts());
+    let attempt = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    assert_eq!(attempt.session, fresh);
+    let target = attempt.target;
+    assert!(!app.chat_ui.fresh_starts.contains_key(&card));
+    drop(app.settle_fresh_chat_starts());
+    assert_eq!(chat_runtime_attempt(&app, card), target);
+}
+
+#[test]
+fn a_refused_shared_fresh_reports_the_reason_and_keeps_the_composer_text() {
+    use crate::app::workspace_model_sync::ModelUpdate;
+    use crate::workspace_model::{ModelEdit, views::Change};
+
+    let (mut app, card, requests) = shared_fresh_app();
+    let (scope, operation) = std::iter::from_fn(|| requests.try_recv().ok())
+        .find_map(|edit| match edit {
+            ModelEdit::ChangeView {
+                scope,
+                operation,
+                change: Change::Update { pane, .. },
+                ..
+            } if pane.id == card => Some((scope, operation)),
+            _ => None,
+        })
+        .expect("Fresh publishes a source edit before starting");
+    let error = "A conversation is starting or running in this pane. Stop it before starting a new one, or close this pane.";
+    drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+        scope,
+        operation,
+        error: error.into(),
+    }));
+    assert_eq!(app.status.as_ref().unwrap().message, error);
+    assert!(!app.chat_ui.fresh_starts.contains_key(&card));
+    assert!(
+        app.chat_ui
+            .attempt(card)
+            .is_none_or(|attempt| attempt.intent != chat::Intent::Start)
+    );
+    let draft = match &app.cards[&card] {
+        CardRuntime::Chat(runtime) => runtime.composer.text(),
+        _ => app.chat_ui.drafts[&card].clone(),
+    };
+    assert_eq!(draft, "Keep this unsent note.");
+}
+
 #[test]
 fn a_fresh_close_receipt_keeps_the_reader_until_writable_and_replays_once() {
     for runtime in [false, true] {
