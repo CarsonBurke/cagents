@@ -348,6 +348,21 @@ impl Config {
         select.is_some_and(|select| select.current == mode && select.name_of(mode).is_some())
     }
 
+    /// The model the session runs, where it is one it offers.
+    pub fn current_model(&self) -> Option<&str> {
+        self.models()
+            .filter(|select| select.name_of(&select.current).is_some())
+            .map(|select| select.current.as_str())
+    }
+
+    /// The current model's reasoning level, where the model offers one.
+    pub fn current_reasoning(&self) -> Option<&str> {
+        self.reasoning
+            .as_ref()
+            .map(|select| select.current.as_str())
+            .filter(|level| self.offers_reasoning(level))
+    }
+
     pub fn current_mode(&self) -> Option<&str> {
         self.modes().map(|select| select.current.as_str())
     }

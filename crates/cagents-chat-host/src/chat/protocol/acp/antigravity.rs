@@ -141,23 +141,28 @@ pub(super) fn startup_for_chat(
     // Account settings are a default for a new conversation only. A saved
     // conversation follows its own last confirmed choice, or asks if none is
     // available, even on a device that approves everything for new chats.
-    let mode = match launch.session_id.as_deref() {
-        Some(id) => Some(
-            records
-                .and_then(|records| records.permission_mode(id))
-                .unwrap_or_else(|| "default".into()),
-        ),
-        None if !named_mode => chat::antigravity_configured_bypass(&launch.recipe)
-            .then(|| chat::ANTIGRAVITY_BYPASS.to_owned()),
+    // A mode the person chose for this conversation after it started, such
+    // as switching an open chat to Always proceed, outranks the ceiling of
+    // the card's original launch; a mode only observed from the provider
+    // stays within it.
+    let (mode, chosen) = match launch.session_id.as_deref() {
+        Some(id) => records
+            .and_then(|records| records.permission_choice(id))
+            .map_or(("default".to_owned(), false), |(mode, chosen)| {
+                (mode, chosen)
+            }),
+        None if !named_mode => {
+            if !chat::antigravity_configured_bypass(&launch.recipe) {
+                startup.settings.mode = Some(PROFILE.own_mode("default").into());
+                return Ok(startup);
+            }
+            (chat::ANTIGRAVITY_BYPASS.to_owned(), false)
+        }
         None => return Ok(startup),
     };
-    if let Some(mode) = mode
-        .as_deref()
-        .or_else(|| (!named_mode).then_some("default"))
-        && (!named_mode || within_original_mode(mode, &startup))
-    {
+    if !named_mode || chosen || within_original_mode(&mode, &startup) {
         startup.bypass = mode == chat::ANTIGRAVITY_BYPASS;
-        startup.settings.mode = (!startup.bypass).then(|| PROFILE.own_mode(mode).into());
+        startup.settings.mode = (!startup.bypass).then(|| PROFILE.own_mode(&mode).into());
     }
     Ok(startup)
 }

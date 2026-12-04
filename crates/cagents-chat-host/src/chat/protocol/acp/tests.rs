@@ -6380,7 +6380,17 @@ fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
     let (switched, mut acp) = started(&[]);
     assert!(switched);
     let session = ready(&mut acp);
-    assert_eq!(mode_choices(&acp), ["bypassPermissions"]);
+    // Asking again restarts the conversation's process without the switch.
+    assert_eq!(
+        mode_choices(&acp),
+        [
+            "default",
+            "acceptEdits",
+            "auto",
+            "plan",
+            "bypassPermissions"
+        ]
+    );
     let step = acp
         .receive(update(
             &session,
@@ -6391,13 +6401,18 @@ fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
         step.events,
         [Event::PermissionMode(Some("bypassPermissions".into()))]
     );
-    // It cannot be put back to asking, and says so; what it is in is a no-op.
+    // One that cannot be resumed cannot be put back to asking, and says so.
+    let mut unnamed = started(&[]).1;
+    unnamed.antigravity_launch = None;
+    let _ = ready(&mut unnamed);
+    assert_eq!(mode_choices(&unnamed), ["bypassPermissions"]);
     for mode in ["default", "plan"] {
-        let error = acp
+        let error = unnamed
             .command(Command::SetPermissionMode { mode: mode.into() })
             .unwrap_err();
         assert!(error.contains("can't be put back to asking"), "{error}");
     }
+    // What it is in is a no-op.
     let step = acp
         .command(Command::SetPermissionMode {
             mode: "bypassPermissions".into(),
@@ -6411,14 +6426,20 @@ fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
     let _ = ready(&mut acp);
     assert_eq!(
         mode_choices(&acp),
-        ["default", "acceptEdits", "auto", "plan"]
+        [
+            "default",
+            "acceptEdits",
+            "auto",
+            "plan",
+            "bypassPermissions"
+        ]
     );
     // A switch the launch carries is the same, whatever the setting says.
     save_antigravity_settings(home.path(), r#"{"toolPermission":"request-review"}"#);
     let (switched, mut acp) = started(&[switch]);
     assert!(switched);
     let _ = ready(&mut acp);
-    assert_eq!(mode_choices(&acp), ["bypassPermissions"]);
+    assert_eq!(mode_choices(&acp).last().unwrap(), "bypassPermissions");
 
     // Every other setting, an unreadable one and none at all, ask.
     for settings in [
@@ -6438,7 +6459,13 @@ fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
         let _ = ready(&mut acp);
         assert_eq!(
             mode_choices(&acp),
-            ["default", "acceptEdits", "auto", "plan"]
+            [
+                "default",
+                "acceptEdits",
+                "auto",
+                "plan",
+                "bypassPermissions"
+            ]
         );
     }
 }
@@ -6503,7 +6530,8 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
         resume(&saved, &records, false),
         (false, Some("plan".into()))
     );
-    assert_eq!(resume(&saved, &records, true), (false, Some("plan".into())));
+    // The reader chose Auto in the open chat, which outranks the launch.
+    assert_eq!(resume(&saved, &records, true), (false, Some("auto".into())));
     acp.receive(update(
         &session,
         json!({"sessionUpdate":"current_mode_update", "currentModeId":"default"}),
@@ -6515,13 +6543,167 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
         (false, Some("default".into()))
     );
 
-    assert!(records.save_permission_mode(&session, "plan").unwrap());
+    assert!(
+        records
+            .save_permission_mode(&session, "plan", false)
+            .unwrap()
+    );
     assert_eq!(resume(&saved, &records, true), (false, Some("plan".into())));
 
-    assert!(records.save_permission_mode(&session, BYPASS).unwrap());
+    assert!(
+        records
+            .save_permission_mode(&session, BYPASS, false)
+            .unwrap()
+    );
     assert_eq!(resume(&saved, &records, true), (false, Some("auto".into())));
+    // One the reader chose in the open chat outranks the original launch.
+    assert!(
+        records
+            .save_permission_mode(&session, BYPASS, true)
+            .unwrap()
+    );
+    assert_eq!(resume(&saved, &records, true), (true, None));
+    assert_eq!(
+        resume(&saved, &records, false),
+        (false, Some("auto".into()))
+    );
     saved.recipe.arguments.clear();
     assert_eq!(resume(&saved, &records, false), (true, None));
+}
+
+/// Antigravity takes Always proceed only as a switch of its process, so an
+/// open chat crossing it moves to a new process that resumes the same
+/// conversation, once the running turn ends, and its choice is kept.
+#[test]
+fn an_open_antigravity_chat_restarts_across_always_proceed() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let switch = crate::agent::antigravity::BYPASS_SWITCH;
+    // The account's own default approves everything; the chat's choice wins.
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
+    let launch = antigravity_launch(home.path(), &["--mode", "default"]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup = antigravity::startup_for_chat(&launch, Some(&records), false).unwrap();
+    let (spec, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    assert!(!spec.arguments.iter().any(|argument| argument == switch));
+    let session = ready(&mut acp);
+    let records = antigravity_records(data.path(), home.path());
+    assert_eq!(
+        mode_choices(&acp),
+        [
+            "default",
+            "acceptEdits",
+            "auto",
+            "plan",
+            "bypassPermissions"
+        ]
+    );
+    assert!(acp.take_restart().is_none());
+
+    // A running turn holds the change, and its working status says so.
+    let running = prompt(&mut acp, "Keep going");
+    let waiting = acp
+        .command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+    assert!(waiting.writes.is_empty());
+    assert!(waiting.events.iter().any(|event| matches!(event,
+        Event::Status { busy: true, detail } if detail.contains("Always proceed when this turn ends"))));
+    assert!(acp.take_restart().is_none());
+    acp.receive(reply(&running, json!({"stopReason":"end_turn"})))
+        .unwrap();
+    let restart = acp.take_restart().unwrap().unwrap();
+    assert!(acp.take_restart().is_none());
+    let mut arguments = spec.arguments.clone();
+    restart.apply(&mut arguments).unwrap();
+    assert_eq!(arguments.last().map(String::as_str), Some(switch));
+    assert_eq!(
+        arguments
+            .iter()
+            .filter(|argument| *argument == switch)
+            .count(),
+        1
+    );
+
+    // The new process opens the same conversation without repeating it.
+    let initialize = only_write(&restart.initial).clone();
+    let mut fresh = restart.adapter;
+    let mut events = restart.initial.events;
+    assert!(
+        matches!(&events[..2], [Event::Ready(false), Event::Status { detail, .. }]
+        if detail.contains("Restarting Antigravity"))
+    );
+    let opening = fresh.receive(reply(&initialize, agy_initialize())).unwrap();
+    let load = only_write(&opening).clone();
+    assert_eq!(load["method"], "session/load");
+    assert_eq!(load["params"]["sessionId"], session.as_str());
+    events.extend(opening.events);
+    events.extend(
+        fresh
+            .receive(update(
+                &session,
+                json!({"sessionUpdate":"user_message_chunk",
+                    "content":{"type":"text","text":"Keep going"}}),
+            ))
+            .unwrap()
+            .events,
+    );
+    let mut opened = agy_new();
+    opened["sessionId"] = json!(session);
+    let mut step = fresh.receive(reply(&load, opened)).unwrap();
+    events.extend(std::mem::take(&mut step.events));
+    while let Some(setting) = step.writes.first().cloned() {
+        step = fresh
+            .receive(reply(
+                &setting,
+                json!({"configOptions": agy_new()["configOptions"]}),
+            ))
+            .unwrap();
+        events.extend(std::mem::take(&mut step.events));
+    }
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            Event::History { .. } | Event::Item(_) | Event::HistoryLoading(true)
+        )),
+        "{events:?}"
+    );
+    assert!(events.contains(&Event::Ready(true)), "{events:?}");
+    assert!(
+        events.contains(&Event::PermissionMode(Some(BYPASS.into()))),
+        "{events:?}"
+    );
+    // A reopened chat keeps the choice, past its launch's named mode.
+    assert_eq!(
+        records.permission_choice(&session),
+        Some((BYPASS.to_owned(), true))
+    );
+    let mut reopened = launch.clone();
+    reopened.session_id = Some(session.clone());
+    let restored = antigravity::startup_for_chat(&reopened, Some(&records), true).unwrap();
+    assert!(restored.bypass);
+
+    // Asking again restarts it without the switch, in the chosen mode.
+    let back = fresh
+        .command(Command::SetPermissionMode {
+            mode: "plan".into(),
+        })
+        .unwrap();
+    assert!(back.writes.is_empty());
+    let restart = fresh.take_restart().unwrap().unwrap();
+    restart.apply(&mut arguments).unwrap();
+    assert!(!arguments.iter().any(|argument| argument == switch));
+    assert!(
+        arguments
+            .iter()
+            .any(|argument| argument == "--cli_dir_name")
+    );
+    assert_eq!(records.permission_mode(&session).as_deref(), Some("plan"));
+    let restored = antigravity::startup_for_chat(&reopened, Some(&records), true).unwrap();
+    assert!(!restored.bypass);
+    assert_eq!(restored.settings.mode.as_deref(), Some("plan"));
 }
 
 #[test]

@@ -634,8 +634,9 @@ struct Inner {
     native_exit_pending: Arc<AtomicBool>,
     history_only: bool,
     provider_process: Arc<Mutex<Option<crate::daemon::holder_registry::Process>>>,
-    delegation_restriction: Option<&'static str>,
-    antigravity_startup_policy: Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
+    /// The running process's launch policy. A restart in a new permission
+    /// mode replaces it; see [`Adapter::take_restart`].
+    provider_policy: Arc<Mutex<ProviderPolicy>>,
     stopped_antigravity_policy:
         Arc<Mutex<Option<super::protocol::acp::antigravity::StartupPermissionPolicy>>>,
     /// Milliseconds a launched server spent blocked behind another process's
@@ -645,6 +646,23 @@ struct Inner {
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(test), allow(dead_code))]
     idle_frame_buffer_capacity: Arc<AtomicUsize>,
+}
+
+/// What a running provider process was launched to allow.
+#[derive(Clone, Default)]
+pub(super) struct ProviderPolicy {
+    pub(super) delegation_restriction: Option<&'static str>,
+    pub(super) antigravity_startup:
+        Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
+}
+
+impl ProviderPolicy {
+    fn of(adapter: &dyn Adapter) -> Self {
+        Self {
+            delegation_restriction: adapter.delegation_restriction(),
+            antigravity_startup: adapter.antigravity_startup_policy(),
+        }
+    }
 }
 
 enum NativeOwnership {
@@ -1008,6 +1026,7 @@ impl LocalHandle {
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let stopped_antigravity_policy = Arc::new(Mutex::new(None));
+        let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref())));
         let cache_reader = store.reader();
         let mut receipt_retries = ReceiptRetries::default();
         receipt_retries.defer(std::mem::take(&mut store.startup_receipt_retries));
@@ -1067,8 +1086,7 @@ impl LocalHandle {
             native_exit_pending: native_exit_pending.clone(),
             history_only: matches!(spec.transport, TransportSpec::History),
             provider_process: provider_process.clone(),
-            delegation_restriction: adapter.delegation_restriction(),
-            antigravity_startup_policy: adapter.antigravity_startup_policy(),
+            provider_policy: provider_policy.clone(),
             stopped_antigravity_policy: stopped_antigravity_policy.clone(),
             startup_lock_wait: startup_lock_wait.clone(),
             launch_account_scope: captured_scope,
@@ -1087,6 +1105,7 @@ impl LocalHandle {
             .spawn(move || {
                 let _owned_socket = owned_socket;
                 let mut actor = Actor {
+                    restart: None,
                     launch_context: spec.execution.clone(),
                     launch_account_scope,
                     working_directory: spec.working_directory.clone(),
@@ -1169,6 +1188,8 @@ impl LocalHandle {
                             let _ = started.send(Err("Provider startup was cancelled".to_string()));
                             return Ok(());
                         }
+                        // A restart in a new permission mode spawns again.
+                        let respawn_wake = scope_wake.as_ref().and_then(|wake| wake.try_clone().ok());
                         let child = if actor.native_holder.is_some() {
                             Ok(None)
                         } else {
@@ -1198,7 +1219,25 @@ impl LocalHandle {
                                 await_history_release(&spec.working_directory);
                                 actor.run_history(initial)
                             }
-                            TransportSpec::JsonLines => actor.run(initial),
+                            TransportSpec::JsonLines => {
+                                let mut spec = spec.clone();
+                                let mut initial = initial;
+                                loop {
+                                    actor.run(initial)?;
+                                    let Some(restart) = actor.restart.take() else {
+                                        break Ok(());
+                                    };
+                                    initial = actor.restart_provider(
+                                        &mut spec,
+                                        restart,
+                                        respawn_wake
+                                            .as_ref()
+                                            .and_then(|wake| wake.try_clone().ok()),
+                                        &provider_process,
+                                        &provider_policy,
+                                    )?;
+                                }
+                            }
                             TransportSpec::UnixWebSocket {
                                 socket,
                                 device,
@@ -3399,6 +3438,9 @@ fn limit_to_buffered_pipe_bytes(
 }
 
 struct Actor {
+    /// A restart the adapter asked for, which ends [`Actor::run`] for the
+    /// worker to carry out; see [`Adapter::take_restart`].
+    restart: Option<super::protocol::ProviderRestart>,
     launch_account_scope: Option<crate::account::scope::LaunchAccountScope>,
     launch_context: Option<Arc<super::protocol::ExecutionContext>>,
     working_directory: std::path::PathBuf,
@@ -3979,6 +4021,53 @@ impl Actor {
         }
         Ok(())
     }
+    /// Replaces the provider process with one launched for `restart`'s mode,
+    /// which resumes the same conversation. The handle, transcript and
+    /// subscribers stay; only the process and its adapter are new.
+    fn restart_provider(
+        &mut self,
+        spec: &mut ProcessSpec,
+        restart: super::protocol::ProviderRestart,
+        wake: Option<UnixStream>,
+        provider_process: &Mutex<Option<crate::daemon::holder_registry::Process>>,
+        provider_policy: &Mutex<ProviderPolicy>,
+    ) -> Result<Step, String> {
+        // The old process stops before a new one opens the same
+        // conversation. A guard that cannot prove it stopped stays here,
+        // so the actor's teardown reports it.
+        if let Some(child) = self.child.as_mut() {
+            child.terminate().map_err(|error| {
+                format!("The provider could not be stopped to change its permission mode: {error}")
+            })?;
+        }
+        self.stdout_reserve = None;
+        restart.apply(&mut spec.arguments)?;
+        let super::protocol::ProviderRestart {
+            adapter, initial, ..
+        } = restart;
+        self.adapter = adapter;
+        self.output.clear();
+        self.scanned = 0;
+        self.pending.clear();
+        self.offset = 0;
+        self.queued = 0;
+        self.stderr.clear();
+        self.first_frame = false;
+        self.output_read = false;
+        self.write_started = None;
+        self.started = Instant::now();
+        *provider_policy.lock().unwrap_or_else(|p| p.into_inner()) =
+            ProviderPolicy::of(self.adapter.as_ref());
+        let child = spawn_provider(spec, &self.stop, wake, self.adapter.needs_private_temp())?
+            .ok_or("Provider process unavailable")?;
+        *provider_process.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+            crate::daemon::holder_registry::Process::read(child.child.id() as i32)
+                .map_err(|error| error.to_string())?,
+        );
+        self.child = Some(child);
+        Ok(initial)
+    }
+
     fn run(&mut self, initial: Step) -> Result<(), String> {
         let child = self.child.as_mut().ok_or("Provider process unavailable")?;
         let exit_fd = child.identity.exit_readiness().as_raw_fd();
@@ -4194,6 +4283,28 @@ impl Actor {
             // turn or carry the very record the metadata watch discovered.
             if !frames_ready {
                 self.refresh_metadata(std::mem::take(&mut metadata_changed))?;
+            }
+            // A permission mode the process can only take at launch restarts
+            // it, once nothing is in flight to it or from it.
+            if !frames_ready
+                && !provider_exited
+                && closing.is_none()
+                && stdin_closed.is_none()
+                && self.pending.is_empty()
+                && self.output.is_empty()
+                && !self.stop.load(Ordering::Acquire)
+                && let Some(restart) = self.adapter.take_restart()
+            {
+                match restart {
+                    Ok(restart) => {
+                        self.restart = Some(restart);
+                        return Ok(());
+                    }
+                    Err(message) => self.apply(Event::Error {
+                        message,
+                        fatal: false,
+                    }),
+                }
             }
             // Only a genuinely incomplete line is on the framing deadline.
             if provider_exited || frames_ready || self.output.is_empty() {

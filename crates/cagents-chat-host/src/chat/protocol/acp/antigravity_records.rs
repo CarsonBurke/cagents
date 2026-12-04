@@ -36,6 +36,10 @@ impl saved::Fact for QuestionRecord {
 #[derive(Deserialize, Serialize)]
 struct PermissionRecord {
     mode: String,
+    /// The reader chose this mode themselves, rather than the agent
+    /// changing to it or cagents falling back to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    chosen: bool,
 }
 
 impl saved::Fact for PermissionRecord {
@@ -60,6 +64,7 @@ fn validate_scope(scope: &str) -> Result<(), String> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Records {
     root: PathBuf,
     home: PathBuf,
@@ -68,6 +73,7 @@ pub(super) struct Records {
     pub(super) fail_permission_writes: std::cell::Cell<u8>,
 }
 
+#[derive(Clone)]
 struct FingerprintedHome {
     directory: PathBuf,
     inode: u64,
@@ -124,10 +130,15 @@ impl Records {
     }
 
     pub fn permission_mode(&self, session: &str) -> Option<String> {
+        self.permission_choice(session).map(|(mode, _)| mode)
+    }
+
+    /// The conversation's saved mode, and whether the reader chose it.
+    pub fn permission_choice(&self, session: &str) -> Option<(String, bool)> {
         match saved::find::<PermissionRecord>(&self.root, &self.scope(session)?, "mode") {
             Ok(record) => record
-                .map(|record| record.mode)
-                .filter(|mode| known_mode(mode)),
+                .filter(|record| known_mode(&record.mode))
+                .map(|record| (record.mode, record.chosen)),
             Err(error) => {
                 tracing::warn!(%error, "Cannot load Antigravity permission mode");
                 None
@@ -135,7 +146,12 @@ impl Records {
         }
     }
 
-    pub fn save_permission_mode(&self, session: &str, mode: &str) -> io::Result<bool> {
+    pub fn save_permission_mode(
+        &self,
+        session: &str,
+        mode: &str,
+        chosen: bool,
+    ) -> io::Result<bool> {
         let Some(scope) = self.permission_scope(session)? else {
             return Ok(false);
         };
@@ -145,8 +161,10 @@ impl Records {
                 .set(self.fail_permission_writes.get() - 1);
             return Err(io::Error::other("fixture could not write permission mode"));
         }
+        let known = known_mode(mode);
         let record = PermissionRecord {
-            mode: if known_mode(mode) { mode } else { "default" }.into(),
+            mode: if known { mode } else { "default" }.into(),
+            chosen: chosen && known,
         };
         saved::replace(&self.root, &scope, &record)?;
         Ok(true)

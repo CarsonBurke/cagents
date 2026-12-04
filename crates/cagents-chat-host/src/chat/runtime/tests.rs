@@ -1,4 +1,5 @@
 mod acp_queue_custody;
+mod antigravity_bypass_restart;
 #[cfg(target_os = "linux")]
 mod courier_receipts;
 mod login_recovery;

@@ -124,6 +124,11 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   initial-mode    starts a new session in the named mode
   permission-follows-settings  let Antigravity's edit fixture proceed without
                   asking when the launch switch or its settings allow it
+  permission-follows-switch  let it proceed without asking only when the
+                  process was launched with --dangerously-skip-permissions,
+                  without reading its settings
+  launches        when this file exists, each Antigravity process appends
+                  its command-line arguments to it as one JSON line
   unavailable-mode omits the named mode from the advertised choices
   reject-mode     rejects a request to set the mode
   ignore-mode     returns its current config without changing mode
@@ -1106,7 +1111,10 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", "toolCallId": edit,
                         "title": "Edit config.toml", "kind": "edit", "status": "pending",
                         "content": diff, "locations": [{"path": path}]})
-        if SHAPE == "agy" and marked("permission-follows-settings") and agy_proceeds_without_asking():
+        if SHAPE == "agy" and (
+            marked("permission-follows-switch") and "--dangerously-skip-permissions" in ARGS
+            or marked("permission-follows-settings") and agy_proceeds_without_asking()
+        ):
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
                             "status": "completed"})
             self.say(session, "Turned on debugging in config.toml.")
@@ -1614,6 +1622,9 @@ if __name__ == "__main__":
     status = command_line(ARGS)
     if status is not None:
         sys.exit(status)
+    if SHAPE == "agy" and marked("launches"):
+        with open_fixture_write("FAKE_ACP_STATE", Path(MARKS) / "launches", "a") as launches:
+            launches.write(json.dumps(sys.argv[1:]) + "\n")
     try:
         Agent().run()
     except (BrokenPipeError, KeyboardInterrupt):

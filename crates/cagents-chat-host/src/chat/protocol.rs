@@ -555,6 +555,33 @@ impl ProcessSpec {
         });
     }
 }
+/// A conversation's move to a new provider process, which an adapter asks
+/// for once its provider is idle: the actor ends the running process, then
+/// starts its command line with `remove` replaced by `add` and hands the new
+/// process to `adapter`, starting with `initial`.
+pub struct ProviderRestart {
+    pub remove: Vec<String>,
+    pub add: Vec<String>,
+    pub adapter: Box<dyn Adapter>,
+    pub initial: Step,
+}
+
+impl ProviderRestart {
+    /// The running command line `arguments` with the old process's own
+    /// options replaced by the new one's.
+    pub fn apply(&self, arguments: &mut Vec<String>) -> Result<(), String> {
+        if !self.remove.is_empty() {
+            let at = arguments
+                .windows(self.remove.len())
+                .rposition(|window| window == self.remove.as_slice())
+                .ok_or("The running provider's permission options could not be found")?;
+            arguments.drain(at..at + self.remove.len());
+        }
+        arguments.extend(self.add.iter().cloned());
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Step {
     /// The decoder has not qualified this frame as the current turn. Its
@@ -814,6 +841,13 @@ pub trait Adapter: Send {
         None
     }
     fn refresh_metadata(&mut self) -> Option<Step> {
+        None
+    }
+    /// A move to a new provider process this adapter has asked for and can
+    /// make now, its provider idle with nothing of its left to write. An
+    /// `Err` withdraws the request, saying why, and leaves the running
+    /// process as it was.
+    fn take_restart(&mut self) -> Option<Result<ProviderRestart, String>> {
         None
     }
     /// Whether `frame`, one of this adapter's queued writes, is a request it
