@@ -532,36 +532,56 @@ fn write_with_sync(
     })
 }
 #[cfg(feature = "host")]
-fn navigation(repository: PathBuf, kind: crate::model::ProjectKind) -> Result<Navigation, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let repository = std::fs::canonicalize(repository).map_err(|error| error.to_string())?;
+fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Navigation, String> {
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    use crate::repository::RepositoryService;
+    let directory = std::fs::canonicalize(directory).map_err(|error| error.to_string())?;
     if kind == crate::model::ProjectKind::Folder {
-        if !repository.is_dir() {
+        if !directory.is_dir() {
             return Err("Project directory is unavailable".into());
         }
         return Ok(Navigation {
             worktrees: vec![NavigationWorktree {
-                path: repository.clone(),
+                path: directory.clone(),
                 ..Default::default()
             }],
-            repository,
+            repository: directory,
         });
     }
-    let mut command = CommandSpec::new("git").cwd(repository.clone()).args([
-        "worktree",
-        "list",
-        "--porcelain",
-        "-z",
-    ]);
+    let git = RepositoryService::system("git");
+    let cancellation = CancellationToken::new();
+    let repository = git
+        .common_dir(&directory, &cancellation)
+        .map_err(|error| error.to_string())?;
+    let mut command = git.worktree_list_command(&repository);
     command.stdout_limit = MAX_TEXT_BYTES as usize;
     command.timeout = Some(std::time::Duration::from_secs(30));
     let output = SystemProcessExecutor
-        .execute(&command, &CancellationToken::new())
+        .execute(&command, &cancellation)
         .map_err(|error| error.to_string())?;
     if !output.success {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }
-    let worktrees = parse_navigation(&output.stdout)?;
+    let mut worktrees = parse_navigation(&output.stdout)?;
+    if let Some(primary) = worktrees.first_mut().filter(|row| !row.bare) {
+        // Git can list the metadata directory (or its parent if named
+        // .git) first. The selected checkout can identify the real root
+        // even without core.worktree, provided its private Git directory is
+        // the common one. A linked checkout cannot supply that answer.
+        let verified_root = |from: &std::path::Path| {
+            let root = git.invocation_worktree(from, &cancellation).ok()?;
+            let root = root.canonicalize().ok()?;
+            let directories = crate::project_location::git_directories(&root)?;
+            (directories.private == repository && directories.common == repository).then_some(root)
+        };
+        if let Some(root) = verified_root(&directory).or_else(|| {
+            (directory != repository)
+                .then(|| verified_root(&repository))
+                .flatten()
+        }) {
+            primary.path = root;
+        }
+    }
     Ok(Navigation {
         repository,
         worktrees,
@@ -1555,6 +1575,77 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         output.stdout
+    }
+
+    #[test]
+    fn device_navigation_resolves_a_separate_primary_checkout() {
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::device_navigation_resolves_a_separate_primary_checkout"
+        )) else {
+            return;
+        };
+        let fixture = crate::repository::retained_managed_fixture_directory();
+        let root = fixture.path().canonicalize().unwrap();
+        let main = root.join("checkout");
+        let metadata = root.join("metadata");
+        let linked = root.join("linked");
+        git_output(
+            &root,
+            &[
+                "init",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                "metadata",
+                "checkout",
+            ],
+        );
+        git_output(
+            &main,
+            &[
+                "-c",
+                "user.name=Cagents",
+                "-c",
+                "user.email=cagents@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        );
+        git_output(&main, &["worktree", "add", "-b", "linked", "../linked"]);
+        let nested = main.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let raw = parse_navigation(&git_output(
+            &main,
+            &["worktree", "list", "--porcelain", "-z"],
+        ))
+        .unwrap();
+        assert_eq!(raw[0].path, metadata);
+        assert_eq!(raw[1].path, linked);
+        let mut expected = raw.clone();
+        expected[0].path = main.clone();
+        let read = |directory: &std::path::Path| {
+            let Reply::ProjectNavigation(result) = execute(Operation::ProjectNavigation {
+                repository: directory.to_owned(),
+                kind: crate::model::ProjectKind::Git,
+            })
+            .unwrap() else {
+                panic!("expected navigation reply");
+            };
+            assert_eq!(result.repository, metadata);
+            result.worktrees
+        };
+        assert_eq!(read(&nested), expected);
+        // A metadata key alone has no backlink, and a linked invocation
+        // cannot identify the primary. Preserve both Git records in that case.
+        assert_eq!(read(&metadata), raw);
+        assert_eq!(read(&linked), raw);
+
+        git_output(&main, &["config", "core.worktree", "../checkout"]);
+        assert_eq!(read(&metadata), expected);
+        assert_eq!(read(&linked), expected);
     }
 
     #[test]

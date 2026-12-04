@@ -26,7 +26,6 @@ use crate::{
     sidebar::{
         AttentionState, ProjectCommand, RowDeletion, SidebarAction, SidebarEditor, SidebarProject,
         SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow, WorktreePullRequestState,
-        is_primary_worktree,
         navigation::{Activation, Current},
     },
     ui_controls::{
@@ -412,7 +411,7 @@ fn list(projects: &[SidebarProject], query: &str) -> Vec<Entry> {
             } else {
                 continue;
             };
-            let slot = if is_primary_worktree(&entity.repository, &row.path) {
+            let slot = if entity.is_primary_worktree(&row.path) {
                 Slot::Main
             } else {
                 Slot::Worktree
@@ -713,7 +712,7 @@ impl<'a> View<'a> {
         let worktrees = project
             .worktrees
             .iter()
-            .filter(|worktree| !is_primary_worktree(&project.repository, &worktree.path))
+            .filter(|worktree| !project.is_primary_worktree(&worktree.path))
             .count();
         let (mut working, mut waiting) = (0, 0);
         for worktree in &project.worktrees {
@@ -1087,7 +1086,7 @@ impl<'a> View<'a> {
         project: &'a SidebarProject,
         worktree: &'a SidebarWorktree,
     ) -> Element<'a, Action> {
-        let primary = is_primary_worktree(&project.repository, &worktree.path);
+        let primary = project.is_primary_worktree(&worktree.path);
         let deletion = worktree.deletion.as_ref();
         let deleting = deletion == Some(&RowDeletion::Deleting);
         let indicators = crate::sidebar::worktree_indicators(worktree);

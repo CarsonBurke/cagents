@@ -558,6 +558,9 @@ pub struct SidebarProject {
     pub kind: ProjectKind,
     pub navigation_order: Vec<crate::workspace_model::NavigationItem>,
     pub worktrees: Vec<SidebarWorktree>,
+    /// The device's resolved main row, or the project key when it could
+    /// only list linked worktrees. Saved checkout rows have no Git order.
+    pub device_primary: Option<PathBuf>,
     pub channels: Vec<SidebarChannel>,
     /// The open panes outside every channel, one per conversation, in
     /// workspace order: the rows the Attention list names, and the rows that
@@ -903,6 +906,7 @@ impl SidebarProject {
             kind: ProjectKind::Git,
             navigation_order: Vec::new(),
             worktrees,
+            device_primary: None,
             channels: Vec::new(),
             panes: Vec::new(),
             pull_requests,
@@ -939,6 +943,16 @@ impl SidebarProject {
         self
     }
 
+    pub fn primary_worktree(&self) -> &Path {
+        self.device_primary
+            .as_deref()
+            .unwrap_or_else(|| crate::workspace_model::primary_checkout(&self.repository))
+    }
+
+    pub fn is_primary_worktree(&self, path: &Path) -> bool {
+        self.primary_worktree() == path
+    }
+
     /// The folder a person knows this project by, to show and copy in place
     /// of its key, which for a Git project is its common Git directory.
     ///
@@ -950,8 +964,11 @@ impl SidebarProject {
     /// there, and a folder, or a project whose rows aren't read yet, is its
     /// own key.
     pub fn folder(&self) -> &Path {
-        let checkout = crate::workspace_model::primary_checkout(&self.repository);
-        if self.kind == ProjectKind::Folder || checkout != self.repository {
+        let checkout = self.primary_worktree();
+        if self.device_primary.is_some()
+            || self.kind == ProjectKind::Folder
+            || checkout != self.repository
+        {
             return checkout;
         }
         self.worktrees
@@ -3807,9 +3824,11 @@ impl SidebarState {
         });
         if navigation || self.channel_selected || self.selection != selection {
             self.collapsed_projects.remove(&project.id);
-            if project.worktrees.iter().any(|row| {
-                row.id == worktree && !is_primary_worktree(&project.repository, &row.path)
-            }) {
+            if project
+                .worktrees
+                .iter()
+                .any(|row| row.id == worktree && !project.is_primary_worktree(&row.path))
+            {
                 self.expanded_worktree_groups.insert(project.id);
             }
         }
@@ -3908,7 +3927,7 @@ impl SidebarState {
             crate::settings::SidebarWorktrees::Hidden => self.shows_checkouts(project.id),
             crate::settings::SidebarWorktrees::Expanded => true,
             crate::settings::SidebarWorktrees::Grouped => {
-                is_primary_worktree(&project.repository, &worktree.path)
+                project.is_primary_worktree(&worktree.path)
                     || self.selected_worktree(project) == Some(worktree.id)
                     || self.worktree_group_expanded(project)
             }
@@ -3935,7 +3954,7 @@ impl SidebarState {
     fn grouped_attention(&self, project: &SidebarProject) -> AttentionSummary {
         let mut summary = AttentionSummary::default();
         for worktree in &project.worktrees {
-            if !is_primary_worktree(&project.repository, &worktree.path) {
+            if !project.is_primary_worktree(&worktree.path) {
                 summary.add(self.worktree_attention(project.id, worktree.id));
             }
         }
@@ -5372,8 +5391,7 @@ impl SidebarState {
             && let Some(key) = &followed
             && model.project(key.project_id).is_some_and(|project| {
                 project.worktrees.iter().any(|worktree| {
-                    worktree.id == key.worktree_id
-                        && !is_primary_worktree(&project.repository, &worktree.path)
+                    worktree.id == key.worktree_id && !project.is_primary_worktree(&worktree.path)
                 })
             })
         {
@@ -8225,7 +8243,7 @@ fn worktree_group_row(
     let count = project
         .worktrees
         .iter()
-        .filter(|worktree| !is_primary_worktree(&project.repository, &worktree.path))
+        .filter(|worktree| !project.is_primary_worktree(&worktree.path))
         .count();
     let attention = if expanded {
         AttentionSummary::default()
@@ -8292,14 +8310,14 @@ fn has_worktree_group(project: &SidebarProject, state: &SidebarState) -> bool {
         && project
             .worktrees
             .iter()
-            .any(|worktree| !is_primary_worktree(&project.repository, &worktree.path))
+            .any(|worktree| !project.is_primary_worktree(&worktree.path))
 }
 
 fn primary_worktree_id(project: &SidebarProject) -> Option<WorktreeId> {
     project
         .worktrees
         .iter()
-        .find(|worktree| is_primary_worktree(&project.repository, &worktree.path))
+        .find(|worktree| project.is_primary_worktree(&worktree.path))
         .map(|worktree| worktree.id)
 }
 
@@ -8615,7 +8633,7 @@ fn project_view<'a>(
                     worktree_view(
                         entity,
                         worktree,
-                        is_primary_worktree(&entity.repository, &worktree.path),
+                        entity.is_primary_worktree(&worktree.path),
                         selection,
                         modal_open,
                         entity.github_ready,
@@ -8868,7 +8886,7 @@ fn compact_project<'a>(
                 worktree_view(
                     entity,
                     worktree,
-                    is_primary_worktree(&entity.repository, &worktree.path),
+                    entity.is_primary_worktree(&worktree.path),
                     selection,
                     modal_open,
                     entity.github_ready,
@@ -14726,7 +14744,7 @@ fn filtered_projects<'a>(
             };
             let shows_checkouts = state.shows_checkouts(project.id);
             let mut worktrees = worktrees_in_display_order(
-                &project.repository,
+                project,
                 state.worktree_sort,
                 project
                     .worktrees
@@ -14814,7 +14832,7 @@ fn filtered_projects<'a>(
 /// themselves they fall back to path, which is the same across frames,
 /// reloads and restarts.
 pub fn worktrees_in_display_order<'a>(
-    repository: &Path,
+    project: &SidebarProject,
     sort: crate::settings::WorktreeSort,
     rows: impl IntoIterator<Item = &'a SidebarWorktree>,
 ) -> Vec<&'a SidebarWorktree> {
@@ -14825,7 +14843,7 @@ pub fn worktrees_in_display_order<'a>(
     // every terminal wake. Resolve it once per row instead.
     let mut keyed = rows
         .into_iter()
-        .map(|worktree| (is_primary_worktree(repository, &worktree.path), worktree))
+        .map(|worktree| (project.is_primary_worktree(&worktree.path), worktree))
         .collect::<Vec<_>>();
     keyed.sort_by(|(left_primary, left), (right_primary, right)| {
         right_primary
@@ -14888,7 +14906,7 @@ fn cards_in_display_order<'a>(
     let mut cards = cards.into_iter().collect::<Vec<_>>();
     if cards.len() > 1 {
         let positions: std::collections::HashMap<_, _> =
-            worktrees_in_display_order(&project.repository, sort, &project.worktrees)
+            worktrees_in_display_order(project, sort, &project.worktrees)
                 .into_iter()
                 .enumerate()
                 .map(|(position, worktree)| (worktree.id, position))
@@ -15196,14 +15214,10 @@ pub fn workspace_rows<'a>(
                 .map(|channel| Current::Channel(project, channel)),
         );
         destinations.extend(
-            worktrees_in_display_order(
-                &project.repository,
-                state.worktree_sort,
-                &project.worktrees,
-            )
-            .into_iter()
-            .filter(|worktree| worktree.deletion != Some(RowDeletion::Deleting))
-            .map(|worktree| Current::Worktree(project, worktree)),
+            worktrees_in_display_order(project, state.worktree_sort, &project.worktrees)
+                .into_iter()
+                .filter(|worktree| worktree.deletion != Some(RowDeletion::Deleting))
+                .map(|worktree| Current::Worktree(project, worktree)),
         );
         apply_navigation_order(
             &mut destinations[first..],
