@@ -258,7 +258,7 @@ impl Runtime {
                 .and_then(|limit| limit.reset.as_deref()),
             failed_task: first_failed
                 .filter(|_| children.failed == 1)
-                .map(|index| Self::agent_failure_task(&snapshot.subagents[index])),
+                .map(|index| Self::agent_failure_source(&snapshot.subagents[index])),
         };
         (state, text)
     }
@@ -526,7 +526,7 @@ impl State {
         parts.extend(agent_parts);
         if matches!(scope, Scope::ChildrenWithFailures) && failed > 0 {
             parts.push(match text.failed_task {
-                Some(task) => format!("1 failed: {task}"),
+                Some(task) => format!("1 failed: {}", reasoning::one_line(task)),
                 None => format!("{failed} failed"),
             });
         }

@@ -1,7 +1,8 @@
 //! Plain one-line summaries, prepared with the message rather than per frame.
 
 use crate::chat::ItemContent;
-use pulldown_cmark::{Event, Options, Parser};
+use pulldown_cmark::{Event, Options, Parser, TagEnd};
+use std::borrow::Cow;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Preview {
@@ -59,6 +60,58 @@ pub fn contentless(content: &ItemContent) -> bool {
 // More than any visible row can show; expanded prose keeps the full source.
 const PREVIEW_CHARS: usize = 1024;
 
+/// How much of a line [`one_line`] reads for its markdown: more than any tab,
+/// row or tooltip that shows one line of a prompt says of it.
+const ONE_LINE_CHARS: usize = 512;
+
+/// `line`, one line of a prompt or a name, as the words it says, for a place
+/// that shows it on one line rather than rendered: inline code, emphasis,
+/// links and heading, quote or list marks give up their markers, so a task
+/// that asks to run `make check` reads as the words. Words that only look
+/// like markup, such as `snake_case` or `2 * 3`, stay as written. Lines
+/// after the first, if any, follow it after a space.
+///
+/// Tabs and rows name things by such lines while they draw, so a line with
+/// nothing markdown could read differently is borrowed without parsing, and
+/// a long one is parsed only as far as any of them shows. A line made of
+/// markers alone, such as a rule, stays as written.
+pub fn one_line(line: &str) -> Cow<'_, str> {
+    let line = line.trim();
+    // Punctuation that starts no inline markup and, after a letter, no block.
+    const INERT: &[u8] = b",.:;'\"?()/%@$=";
+    if !line.starts_with(|first: char| first.is_ascii_digit())
+        && line.chars().all(|ch| {
+            !line_break(ch) && (!ch.is_ascii_punctuation() || INERT.contains(&(ch as u8)))
+        })
+    {
+        return Cow::Borrowed(line);
+    }
+    let end = line
+        .char_indices()
+        .nth(ONE_LINE_CHARS)
+        .map_or(line.len(), |(end, _)| end);
+    let source = &line[..end];
+    let parsed = plain_line(source);
+    let words = parsed.as_deref().unwrap_or(source);
+    if end == line.len() && !words.contains(line_break) {
+        return parsed.map_or(Cow::Borrowed(line), Cow::Owned);
+    }
+    let mut words = words
+        .split(line_break)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if end < line.len() {
+        words.push('…');
+    }
+    Cow::Owned(words)
+}
+
+fn line_break(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
 fn plain_line(line: &str) -> Option<String> {
     if line.chars().all(|character| {
         character.is_whitespace() || matches!(character, '*' | '_' | '#' | '>' | '-' | '`')
@@ -76,6 +129,19 @@ fn plain_line(line: &str) -> Option<String> {
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
+                plain.push(' ');
+                remaining -= 1;
+            }
+            // Blocks that follow one another read as words apart.
+            Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::BlockQuote(_)
+                | TagEnd::CodeBlock
+                | TagEnd::HtmlBlock
+                | TagEnd::Item
+                | TagEnd::TableCell,
+            ) if !plain.is_empty() && !plain.ends_with(' ') => {
                 plain.push(' ');
                 remaining -= 1;
             }
@@ -113,6 +179,60 @@ mod tests {
             Preview::new("  ~~Old~~ **new** &amp; useful  ").latest,
             "Old new & useful"
         );
+    }
+
+    #[test]
+    fn one_line_reads_a_prompt_as_its_words() {
+        for (line, words) in [
+            (
+                "Run `make check` in the project and report whether it passes.",
+                "Run make check in the project and report whether it passes.",
+            ),
+            (
+                "## **Audit** the [release notes](https://example.test)",
+                "Audit the release notes",
+            ),
+            ("> - Retry the `probe`", "Retry the probe"),
+            ("1. Fix `parse_args`", "Fix parse_args"),
+            ("Keep snake_case and 2 * 3", "Keep snake_case and 2 * 3"),
+            (
+                "Inspect Option<String> & Vec<u8>",
+                "Inspect Option<String> & Vec<u8>",
+            ),
+            (
+                "  Review the change: does it hold?  ",
+                "Review the change: does it hold?",
+            ),
+            ("---", "---"),
+            (
+                "Fix the probe\n\nthen *report*",
+                "Fix the probe then report",
+            ),
+            ("- Retry it\n- Say why", "Retry it Say why"),
+            (
+                "```sh\nprintf one\nprintf two\n```",
+                "printf one printf two",
+            ),
+            ("---\n---", "--- ---"),
+            ("Check&#10;then report", "Check then report"),
+            ("Check\u{2028}then report", "Check then report"),
+            ("Check 思考 and 🚀 launch", "Check 思考 and 🚀 launch"),
+            ("AT&amp;T \\*not emphasis\\*", "AT&T *not emphasis*"),
+        ] {
+            assert_eq!(one_line(line), words, "{line:?}");
+        }
+        // Several lines read as one, never as they break.
+        assert!(matches!(one_line("Fix it\nthen say so"), Cow::Owned(_)));
+        assert_eq!(one_line("Fix it\nthen say so"), "Fix it then say so");
+        // Plain words are borrowed as they are, however long.
+        let plain = "Review the release checklist and verify its evidence. ".repeat(512);
+        assert!(matches!(one_line(&plain), Cow::Borrowed(_)));
+        // Markdown is read only as far as anything shows, and says it goes on.
+        let long = format!("Run `make check` {}", "and then the rest ".repeat(2_000));
+        let shown = one_line(&long);
+        assert!(shown.starts_with("Run make check and then"), "{shown}");
+        assert!(shown.ends_with('…'), "{shown}");
+        assert!(shown.chars().count() <= ONE_LINE_CHARS + 1);
     }
 
     #[test]

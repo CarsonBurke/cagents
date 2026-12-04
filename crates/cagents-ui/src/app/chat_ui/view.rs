@@ -2464,6 +2464,22 @@ fn delivery_agent_name(title: &str) -> Option<&str> {
     (!name.trim().is_empty()).then_some(name)
 }
 
+/// The name in an agent's report headline, also used in its accessible heading.
+/// The provider's report and its copy action keep the original wording.
+fn delivery_report_name(title: &str, heading: &mut String) -> Option<String> {
+    let name = delivery_agent_name(title)?;
+    let plain = reasoning::one_line(name);
+    if plain != name && heading.starts_with(title) {
+        let start = if title.starts_with("Agent \"") && title.ends_with('"') {
+            "Agent \"".len()
+        } else {
+            "Agent ".len()
+        };
+        heading.replace_range(start..start + name.len(), &plain);
+    }
+    Some(plain.chars().take(1024).collect())
+}
+
 fn delivery_command_failed(heading: &str) -> bool {
     turn::command_outcome(heading).is_some_and(|(_, outcome)| outcome.starts_with("failed"))
 }
@@ -2834,17 +2850,11 @@ impl Runtime {
     /// the first line of the task it was given, which tells apart agents of
     /// one type better than the type does. Claude and OMP report a name, then
     /// a short description, then the type; Codex reports only a nickname.
-    pub(super) fn native_child_name(agent: &chat::Subagent) -> &str {
+    pub(super) fn native_child_name_source(agent: &chat::Subagent) -> &str {
         Some(agent.kind.trim())
             .filter(|name| !name.is_empty())
-            .or_else(|| Self::native_child_task(agent))
+            .or_else(|| Self::native_child_task_source(agent))
             .unwrap_or("Subagent")
-    }
-
-    /// Whether `agent` goes by the task it was given, which its tab then
-    /// already says.
-    pub(super) fn named_by_task(agent: &chat::Subagent) -> bool {
-        Self::native_child_task(agent) == Some(Self::native_child_name(agent))
     }
 
     /// How `agent` stands now, in the words every row, tab and notice about
@@ -2967,17 +2977,26 @@ impl Runtime {
         // A child named by its task says it whole here only where its name
         // was cut.
         if let Some(task) = Self::native_child_task(agent).filter(|task| {
-            !Self::named_by_task(agent) || task.chars().nth(CHILD_LABEL_CHARS).is_some()
+            self.child_name(agent) != *task || task.chars().nth(CHILD_LABEL_CHARS).is_some()
         }) {
             identity.push_str(" · Task: ");
-            identity.push_str(&Self::short_description(task, TASK_CHARS));
+            identity.push_str(&Self::short_description(&task, TASK_CHARS));
         }
         identity
     }
 
     /// The first line of the task a child was given, which can be a whole
-    /// prompt. It describes a child's tab; it never names one.
-    pub(super) fn native_child_task(agent: &chat::Subagent) -> Option<&str> {
+    /// prompt, in plain words: it is shown on one line, where the markdown
+    /// it is written in would show its markers. It describes a child's tab,
+    /// and names one only that its provider gave no name.
+    pub(super) fn native_child_task(agent: &chat::Subagent) -> Option<Cow<'_, str>> {
+        Self::native_child_task_source(agent).map(reasoning::one_line)
+    }
+
+    /// The first line of the task a child was given, as its provider gave
+    /// it. Search reads it whole; anything shown reads
+    /// [`Self::native_child_task`].
+    pub(super) fn native_child_task_source(agent: &chat::Subagent) -> Option<&str> {
         agent
             .description
             .lines()
@@ -2985,8 +3004,16 @@ impl Runtime {
             .find(|line| !line.is_empty())
     }
 
-    pub(super) fn agent_failure_task(agent: &chat::Subagent) -> &str {
-        Self::native_child_task(agent).unwrap_or_else(|| Self::native_child_name(agent))
+    /// What a one-line notice of a failed child calls it, as its provider
+    /// gave it: its task's first line, else its name. Show it through
+    /// [`reasoning::one_line`].
+    pub(super) fn agent_failure_source(agent: &chat::Subagent) -> &str {
+        Self::native_child_task_source(agent)
+            .unwrap_or_else(|| Self::native_child_name_source(agent))
+    }
+
+    pub(super) fn agent_failure_task(agent: &chat::Subagent) -> Cow<'_, str> {
+        reasoning::one_line(Self::agent_failure_source(agent))
     }
 
     fn agent_failure_label(failed: &[&chat::Subagent]) -> String {
@@ -3030,7 +3057,7 @@ impl Runtime {
             .map(|agent| {
                 let task = Self::agent_failure_task(agent);
                 if agent.detail.trim().is_empty() {
-                    task.to_owned()
+                    task.into_owned()
                 } else {
                     format!("{task}: {}", agent.detail.trim())
                 }
@@ -4082,6 +4109,16 @@ impl Runtime {
         let child_has_activity = selected
             .is_some_and(|agent| self.closing_activity(transitioning, Some(agent)).is_some());
         if let Some(agent) = selected.filter(|_| show_transcript) {
+            // Antigravity streams a subagent's steps that need approval, and
+            // may leave out its reads, its messages and its report, so a short
+            // transcript is not a broken one.
+            if self.session.launch.provider == Provider::Antigravity {
+                transcript.push(
+                    design::caption(ANTIGRAVITY_CHILD_STEPS)
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                );
+            }
             if let Some(placeholder) = child_placeholder(agent, child_has_activity) {
                 transcript.push(transcript_body(placeholder, target));
             }
@@ -9096,7 +9133,7 @@ impl Runtime {
             glyph,
             mark,
             detail,
-            heading,
+            mut heading,
             report,
         } = self.delivery_outcome(
             *kind,
@@ -9107,16 +9144,15 @@ impl Runtime {
             first,
             &heading,
         );
-        // Bound synchronous text shaping. The original remains in the tooltip,
-        // copy action and expanded detail; fades never introduce an ellipsis.
-        let short: String = title.chars().take(1024).collect();
         // An agent's report is told by its glyph and outcome, so its row
         // names the agent as every row of the timeline does, by weight,
         // without the "Agent" and quotes the provider's heading wraps it in.
-        // Its tooltip and accessible name keep the heading whole.
-        let headline = match report.then(|| delivery_agent_name(&short)).flatten() {
-            Some(name) => disclosure::Headline::Name(name.to_owned()),
-            None => disclosure::Headline::Text(short),
+        let headline = match report
+            .then(|| delivery_report_name(title, &mut heading))
+            .flatten()
+        {
+            Some(name) => disclosure::Headline::Name(name),
+            None => disclosure::Headline::Text(title.chars().take(1024).collect()),
         };
         let disclosure = delivery_opens(
             has_body,
@@ -9434,6 +9470,11 @@ impl Runtime {
         .into()
     }
 }
+
+/// What heads an Antigravity subagent's transcript: Antigravity reports only
+/// some of a subagent's steps, so the reader knows the rest are not lost here.
+pub(super) const ANTIGRAVITY_CHILD_STEPS: &str =
+    "Antigravity shows only some of a subagent's steps, such as those that need your approval.";
 
 /// What a subagent's transcript says in place of rows it has none of yet.
 /// Thoughts with nothing to read draw no row, so a subagent with only those

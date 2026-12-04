@@ -7071,6 +7071,33 @@ fn presentation_text(id: &str, body: &str) -> Arc<chat::Item> {
     item(id, chat::Role::Assistant, text(body))
 }
 
+/// #4231: Antigravity streams only some of a subagent's steps, so its
+/// subagent's transcript says so, once, above them; other providers'
+/// subagents send their whole transcript and say nothing of the kind.
+#[test]
+fn an_antigravity_subagent_says_it_shows_only_some_of_its_steps() {
+    for provider in [Provider::Antigravity, Provider::Claude, Provider::Codex] {
+        let (mut app, card, target, handle) = history_app_for(provider);
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        let mut child = presentation_child("tool:release", child_find_tool("make check"));
+        child.kind = "Release Checker".into();
+        snapshot.subagents = vec![child];
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("tool:release".into()))));
+        let text = visible_text(&app, card);
+        let noted = text
+            .iter()
+            .filter(|line| line.as_str() == view::ANTIGRAVITY_CHILD_STEPS)
+            .count();
+        assert_eq!(
+            noted,
+            usize::from(provider == Provider::Antigravity),
+            "{provider:?}: {text:?}"
+        );
+    }
+}
+
 #[test]
 fn antigravity_role_resolution_keeps_the_open_transcript_step_and_scroll() {
     const PROVISIONAL: &str = "fda78ebe-9f8e-4b41-998a-937927675ef0";
