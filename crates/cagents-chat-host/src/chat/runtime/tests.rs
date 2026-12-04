@@ -4562,11 +4562,10 @@ fn a_side_answer_reaches_the_surfaces_without_touching_the_conversation() {
     assert!(after.error.is_none());
     handle.close().unwrap();
 }
-/// How the provider addresses a subagent reaches the surfaces as every
-/// address known so far, once each is learned, and never the snapshot,
-/// whose layout older peers share.
+/// Each step that learns addresses publishes the full first-observed map,
+/// independently of the snapshot layout older peers share.
 #[test]
-fn an_agent_address_reaches_the_surfaces_once_and_never_the_snapshot() {
+fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
     fn address(address: &str, subagent: &str) -> Event {
         Event::AgentAddress(AgentAddress {
             address: address.into(),
@@ -4581,9 +4580,13 @@ fn an_agent_address_reaches_the_surfaces_once_and_never_the_snapshot() {
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
-                writes: vec![json!({})],
+                writes: vec![json!({}), json!({})],
                 // As a reopened history says of the agents it started.
-                events: vec![address("a1892b93e88999a7d", "toolu_relocate")],
+                events: vec![
+                    address("a1892b93e88999a7d", "toolu_relocate"),
+                    address("a1892b93e88999a7d", "toolu_relocated_again"),
+                    address("a2a2a2a2a2a2a2a2a", "toolu_inspect"),
+                ],
             })
         }
         fn command(&mut self, _: Command) -> Result<Step, String> {
@@ -4597,8 +4600,8 @@ fn an_agent_address_reaches_the_surfaces_once_and_never_the_snapshot() {
                 history_append: None,
                 writes: Vec::new(),
                 events: vec![
-                    // Said again, and a later agent's first word.
-                    address("a1892b93e88999a7d", "toolu_relocate"),
+                    // A conflicting repeat and a later agent's first word.
+                    address("a1892b93e88999a7d", "toolu_relocated_again"),
                     address("a77f00d1e2b3c4d5a", "toolu_review"),
                 ],
             })
@@ -4635,21 +4638,63 @@ fn an_agent_address_reaches_the_surfaces_once_and_never_the_snapshot() {
             })
             .collect::<Vec<_>>()
     };
-    let first = listed(&[("a1892b93e88999a7d", "toolu_relocate")]);
-    let both = listed(&[
+    let initial = listed(&[
         ("a1892b93e88999a7d", "toolu_relocate"),
+        ("a2a2a2a2a2a2a2a2a", "toolu_inspect"),
+    ]);
+    let all = listed(&[
+        ("a1892b93e88999a7d", "toolu_relocate"),
+        ("a2a2a2a2a2a2a2a2a", "toolu_inspect"),
         ("a77f00d1e2b3c4d5a", "toolu_review"),
     ]);
     let timeout = Duration::from_secs(2);
-    assert_eq!(notified.recv_timeout(timeout).unwrap(), first);
-    assert_eq!(notified.recv_timeout(timeout).unwrap(), both);
+    assert_eq!(notified.recv_timeout(timeout).unwrap(), initial);
+    assert_eq!(notified.recv_timeout(timeout).unwrap(), all);
     assert!(
         notified.recv_timeout(Duration::from_millis(200)).is_err(),
         "an address already known is not news"
     );
-    assert_eq!(handle.agent_addresses(), both);
+    assert_eq!(handle.agent_addresses(), all);
     assert!(handle.snapshot(None).unwrap().subagents.is_empty());
     handle.close().unwrap();
+}
+
+#[test]
+fn agent_addresses_have_a_separate_budget_from_initial_presentation() {
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::History,
+        program: "unused-history-reader".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: Default::default(),
+    };
+    let large = "a".repeat(4 * STATE_LIMIT);
+    let mut initial = Step {
+        events: vec![Event::AgentAddress(AgentAddress {
+            address: large.clone(),
+            subagent: "toolu_oldest".into(),
+        })],
+        ..Step::default()
+    };
+    preflight(&spec, &mut initial).unwrap();
+    assert!(matches!(
+        initial.events.as_slice(),
+        [Event::AgentAddress(address)] if address.address == large
+    ));
+
+    initial.events.push(Event::Status {
+        busy: false,
+        detail: large,
+    });
+    assert_eq!(
+        preflight(&spec, &mut initial).err().unwrap(),
+        "Provider initial presentation exceeds IPC capacity"
+    );
 }
 /// The host records a run's outcome the moment it is announced and then
 /// asks the handle which conversation produced it.

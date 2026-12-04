@@ -1,6 +1,121 @@
 use super::super::*;
 
 #[test]
+fn retained_history_publishes_one_complete_address_snapshot() {
+    use crate::chat::{
+        protocol::TransportSpec,
+        runtime::{Handle, Update, preflight},
+    };
+
+    const CHILDREN: usize = 256;
+    let address = |index| format!("a{index:016x}");
+    let tool_id = |index| format!("toolu_agent_{index:04}");
+    let frames = (0..CHILDREN)
+        .flat_map(|index| {
+            let tool = tool_id(index);
+            [
+                json!({"type":"assistant","message":{"content":[
+                    {"type":"tool_use","id":tool,"name":"Agent","input":{"description":"Review changes"}}
+                ]}}),
+                json!({"type":"user","toolUseResult":{"agentId":address(index)},"message":{"content":[
+                    {"type":"tool_result","tool_use_id":tool,"content":"Reviewed"}
+                ]}}),
+            ]
+        })
+        .collect();
+    let history = correlation_history(frames);
+    let cwd = tempfile::tempdir().unwrap();
+    let mut spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+        program: "unused-history-reader".into(),
+        working_directory: cwd.path().into(),
+        arguments: Vec::new(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    });
+    spec.transport = TransportSpec::History;
+    let session_id = history.session_id.clone();
+    let mut adapter = Claude {
+        session_id: Some(session_id.clone()),
+        history: Some(history),
+        history_only: true,
+        forced_history: true,
+        ..Claude::default()
+    };
+    let mut initial = adapter.initialize().unwrap();
+    let oldest = tool_id(0);
+    let newest = tool_id(CHILDREN - 1);
+    assert!(initial.events.iter().any(|event| matches!(
+        event,
+        Event::History { items, has_earlier: true, .. }
+            if items.iter().all(|item| item.id != oldest)
+                && items.iter().any(|item| item.id == newest)
+    )));
+
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (updates, received) = crossbeam_channel::unbounded();
+    let handle = Handle::start(
+        spec,
+        Box::new(adapter),
+        initial,
+        store,
+        Some(session_id),
+        move |update| {
+            let _ = updates.send(update);
+        },
+    )
+    .unwrap();
+    let mut snapshots = Vec::new();
+    loop {
+        match received.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Update::AgentAddresses(addresses) => snapshots.push(addresses),
+            Update::Presentation => break,
+            _ => {}
+        }
+    }
+    assert_eq!(snapshots.len(), 1);
+    let expected: Vec<_> = (0..CHILDREN)
+        .map(|index| AgentAddress {
+            address: address(index),
+            subagent: tool_id(index),
+        })
+        .collect();
+    assert_eq!(snapshots[0], expected);
+    assert_eq!(
+        handle.agent_addresses(),
+        expected,
+        "late attach sees every address"
+    );
+
+    let oldest_row = (0..10)
+        .find_map(|_| {
+            let snapshot = handle.snapshot(None).unwrap();
+            if let Some(item) = snapshot.items.into_iter().find(|item| item.id == oldest) {
+                return Some(item);
+            }
+            assert!(snapshot.has_earlier);
+            handle.command(Command::LoadEarlier).unwrap();
+            None
+        })
+        .expect("paging reaches the oldest launch");
+    assert_eq!(
+        handle
+            .agent_addresses()
+            .into_iter()
+            .find(|entry| entry.address == address(0))
+            .unwrap()
+            .subagent,
+        oldest_row.id
+    );
+    handle.close().unwrap();
+    assert!(
+        received
+            .try_iter()
+            .all(|update| !matches!(update, Update::AgentAddresses(_))),
+        "paging already learned addresses does not republish the map"
+    );
+}
+
+#[test]
 fn history_rewritten_original_root_and_out_of_order_parent_remain_readable() {
     let mut history = correlation_history(vec![
         json!({"type":"user","uuid":"root","parentUuid":null,"message":{"content":"Root"}}),

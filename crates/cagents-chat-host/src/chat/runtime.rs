@@ -552,15 +552,19 @@ pub enum TitleUnavailable {
 struct AgentAddresses(Arc<Mutex<BTreeMap<String, String>>>);
 
 impl AgentAddresses {
-    /// Records an address, and says whether it was news. An address keeps
-    /// the agent it first named.
-    fn learn(&self, address: AgentAddress) -> bool {
+    /// Records a step's addresses and says whether any were new. An address
+    /// keeps the agent it first named.
+    fn learn(&self, addresses: Vec<AgentAddress>) -> bool {
+        use std::collections::btree_map::Entry;
         let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if known.contains_key(&address.address) {
-            return false;
+        let mut changed = false;
+        for AgentAddress { address, subagent } in addresses {
+            if let Entry::Vacant(entry) = known.entry(address) {
+                entry.insert(subagent);
+                changed = true;
+            }
         }
-        known.insert(address.address, address.subagent);
-        true
+        changed
     }
 
     fn list(&self) -> Vec<AgentAddress> {
@@ -2818,8 +2822,15 @@ fn preflight_inner(
         metadata.extend(store.apply_for_start(event)?);
     }
     let mut count = ByteCounter(0);
-    serde_json::to_writer(&mut count, &metadata)
-        .map_err(|error| SetupError::Invalid(error.to_string()))?;
+    // Addresses are delivered independently of the presentation and cover
+    // the entire history, including pages the reader has not loaded yet.
+    serde::Serializer::collect_seq(
+        &mut serde_json::Serializer::new(&mut count),
+        metadata
+            .iter()
+            .filter(|event| !matches!(event, Event::AgentAddress(_))),
+    )
+    .map_err(|error| SetupError::Invalid(error.to_string()))?;
     // Child transcripts are bounded presentation items, not long-lived
     // request/model metadata. The actor checks that metadata alone stays
     // under STATE_LIMIT after applying this initial batch.
@@ -5181,6 +5192,7 @@ impl Actor {
             _ => None,
         });
         let mut execution_events = Vec::new();
+        let mut addresses = Vec::new();
         let mut frame_contents = if !suppress_current_notification
             && step
                 .events
@@ -5282,9 +5294,7 @@ impl Actor {
                 continue;
             }
             if let Event::AgentAddress(address) = event {
-                if self.agent_addresses.learn(address) {
-                    (self.notify)(Update::AgentAddresses(self.agent_addresses.list()));
-                }
+                addresses.push(address);
                 continue;
             }
             let fatal = match &event {
@@ -5383,6 +5393,9 @@ impl Actor {
             if let Some(message) = fatal {
                 frame_error.get_or_insert(message);
             }
+        }
+        if !addresses.is_empty() && self.agent_addresses.learn(addresses) {
+            (self.notify)(Update::AgentAddresses(self.agent_addresses.list()));
         }
         // An outcome is acted on as soon as it is published, and its reader
         // asks which conversation produced it. Answer before announcing.
