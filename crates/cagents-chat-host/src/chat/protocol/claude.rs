@@ -717,6 +717,33 @@ enum ReportTask {
     Workflow,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskNotificationSource {
+    System,
+    Replay,
+}
+
+struct DeliveredTaskEnding {
+    task: String,
+    status: ToolStatus,
+    run: String,
+    tool: String,
+    source: TaskNotificationSource,
+    current: bool,
+}
+
+impl DeliveredTaskEnding {
+    fn same_run(&self, run: &str, tool: &str) -> bool {
+        if !self.run.is_empty() && !run.is_empty() {
+            self.run == run
+        } else if !self.tool.is_empty() && !tool.is_empty() {
+            self.tool == tool
+        } else {
+            self.current
+        }
+    }
+}
+
 /// How a background task ended, as its notification reported it.
 #[derive(Clone, Debug, PartialEq)]
 struct TaskOutcome {
@@ -1344,6 +1371,9 @@ struct Claude {
     /// Exact successful child failure/result and task-notification receipts,
     /// not bodies or running work. Changed payloads remain observable.
     failure_receipts: VecDeque<[u8; 32]>,
+    /// Recent live deliveries in arrival order, with separate limits for
+    /// pending pauses and final reports.
+    delivered_task_endings: VecDeque<DeliveredTaskEnding>,
     /// Agents whose report was handed back as a peer message, newest last,
     /// so the notification that follows it does not show it again.
     handed_back: VecDeque<String>,
@@ -3328,14 +3358,31 @@ impl Claude {
             // A provider may deliver a complete answer without partial events.
             self.confirm_root_message(frame, id, step);
         }
+        let notification = matches!(
+            content,
+            MessageContent::Visible {
+                content: VisibleContent::Deliveries(_),
+                ..
+            }
+        )
+        .then(|| recorded_notification(frame))
+        .flatten();
+        let heads = notification
+            .as_deref()
+            .map(notification_heads)
+            .unwrap_or_default();
         if let MessageContent::Visible {
             content: VisibleContent::Deliveries(delivered),
             ..
         } = &mut content
         {
-            self.enrich_deliveries(frame, delivered);
-            for delivery in delivered {
-                self.deduplicate(delivery);
+            for (delivery, head) in delivered.iter_mut().zip(&heads) {
+                self.command_delivery(
+                    delivery,
+                    &notification_field(head, "tool-use-id").unwrap_or_default(),
+                    &notification_field(head, "status").unwrap_or_default(),
+                    &notification_field(head, "summary").unwrap_or_default(),
+                );
             }
         }
         if fresh_live_carrier && role == Role::User && child.is_none() && !model_only(frame) {
@@ -3375,9 +3422,42 @@ impl Claude {
         let message = &frame["message"];
         let id = message["id"].as_str().unwrap_or(carrier);
         if let VisibleContent::Deliveries(delivered) = content {
-            for (index, content) in delivered.into_iter().enumerate() {
+            let replay = !history
+                && child.is_none()
+                && frame["isReplay"] == true
+                && string(&frame["origin"], "kind") == "task-notification";
+            for (index, mut content) in delivered.into_iter().enumerate() {
+                let item_id = format!("{id}:{index}");
+                if replay
+                    && let Some(head) = heads.get(index)
+                    && let ItemContent::Delivery { sender, .. } = &content
+                    && !sender.is_empty()
+                    && matches!(notification_tasks(head).as_slice(), [task] if task == sender)
+                    && let Some(status) = task_notice(head).and_then(TaskNotice::report_status)
+                {
+                    let show = if status == ToolStatus::Waiting && !fresh_live_carrier {
+                        // A paired-off replay must stay hidden if Claude
+                        // sends its carrier again.
+                        self.carrier_items
+                            .get(carrier)
+                            .is_none_or(|items| items.contains(&item_id))
+                    } else {
+                        self.show_task_ending(
+                            sender,
+                            status,
+                            string(&frame["origin"], "runId"),
+                            &notification_field(head, "tool-use-id").unwrap_or_default(),
+                            TaskNotificationSource::Replay,
+                            fresh_live_carrier,
+                        )
+                    };
+                    if !show {
+                        continue;
+                    }
+                }
+                self.deduplicate(&mut content);
                 step.events.push(Event::Item(Item {
-                    id: format!("{id}:{index}"),
+                    id: item_id,
                     role,
                     content,
                     started_at: None,
@@ -4201,19 +4281,6 @@ impl Claude {
         {
             *summary = heading;
             *body = detail;
-        }
-    }
-
-    fn enrich_deliveries(&self, frame: &Value, delivered: &mut [ItemContent]) {
-        if let Some(content) = recorded_notification(frame) {
-            for (delivery, head) in delivered.iter_mut().zip(notification_heads(&content)) {
-                self.command_delivery(
-                    delivery,
-                    &notification_field(head, "tool-use-id").unwrap_or_default(),
-                    &notification_field(head, "status").unwrap_or_default(),
-                    &notification_field(head, "summary").unwrap_or_default(),
-                );
-            }
         }
     }
 
@@ -5128,6 +5195,82 @@ impl Claude {
         }
         Ok(())
     }
+    /// Claude can stream a task's ending again when it attaches the queued
+    /// notification to the turn. Keep the first delivery across the two
+    /// sources, while each frame still runs its own lifecycle updates.
+    fn show_task_ending(
+        &mut self,
+        task: &str,
+        status: ToolStatus,
+        run: &str,
+        tool: &str,
+        source: TaskNotificationSource,
+        fresh: bool,
+    ) -> bool {
+        let matches = |ending: &DeliveredTaskEnding| {
+            ending.task == task && ending.status == status && ending.same_run(run, tool)
+        };
+        let pause = status == ToolStatus::Waiting;
+        if pause {
+            // A run can pause more than once. Pair the two sources for each
+            // pause so the next one can arrive from either source.
+            if let Some(index) = self
+                .delivered_task_endings
+                .iter()
+                .position(|ending| matches(ending) && ending.source != source)
+            {
+                self.delivered_task_endings.remove(index);
+                return false;
+            }
+        } else if let Some(index) = self.delivered_task_endings.iter().rposition(matches) {
+            let first = &self.delivered_task_endings[index];
+            if first.source == source {
+                return true;
+            }
+            let run = if run.is_empty() { &first.run } else { run }.to_owned();
+            let tool = if tool.is_empty() { &first.tool } else { tool }.to_owned();
+            // Once both copies of the final report have arrived, retire
+            // older unmatched pauses for its run. Leave newer receipts in
+            // place in case the task has already resumed.
+            let mut before_final = index;
+            self.delivered_task_endings.retain(|ending| {
+                let earlier = before_final > 0;
+                before_final = before_final.saturating_sub(1);
+                !(earlier
+                    && ending.task == task
+                    && ending.status == ToolStatus::Waiting
+                    && ending.same_run(&run, &tool))
+            });
+            return false;
+        }
+        if fresh {
+            let current = !self.notice_predates_restart(tool, task);
+            self.delivered_task_endings.push_back(DeliveredTaskEnding {
+                task: task.into(),
+                status,
+                run: run.into(),
+                tool: tool.into(),
+                source,
+                current,
+            });
+            if self.delivered_task_endings.len() > MAX_TOOLS {
+                // Keep the order for final-pair cleanup, but let a pause
+                // evict only another pause and a final only another final.
+                let mut same_kind = self
+                    .delivered_task_endings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ending)| (ending.status == ToolStatus::Waiting) == pause);
+                if let Some((oldest, _)) = same_kind.next()
+                    && same_kind.count() >= MAX_TOOLS
+                {
+                    self.delivered_task_endings.remove(oldest);
+                }
+            }
+        }
+        true
+    }
+
     /// Records a hand-back's sender, and reduces the notification of an agent
     /// that already handed its report back to a notice, so the report is
     /// shown once. A hand-back is the one report without a summary; a
@@ -6151,6 +6294,7 @@ impl Claude {
                 self.evicted_launches.clear();
                 self.tool_bodies = Bodies::default();
                 self.failure_receipts.clear();
+                self.delivered_task_endings.clear();
                 self.agent_task_calls.clear();
                 self.ended_agents.clear();
                 self.superseded_agents.clear();
@@ -8197,6 +8341,16 @@ enum TaskNotice {
     Running,
 }
 
+impl TaskNotice {
+    fn report_status(self) -> Option<ToolStatus> {
+        match self {
+            Self::Ended(status) => Some(status),
+            Self::Waiting => Some(ToolStatus::Waiting),
+            Self::Elsewhere | Self::Running => None,
+        }
+    }
+}
+
 const WAITING_ON_BACKGROUND: &str =
     "Waiting on its own background work; the result so far may be interim";
 const ENDED_UNREPORTED: &str = "Stopped running without reporting how it went";
@@ -8308,6 +8462,22 @@ fn notification_failure_detail(element: &str) -> String {
     bounded_failure_detail([summary.as_str(), result.as_str()])
 }
 
+fn task_notice(head: &str) -> Option<TaskNotice> {
+    let status = notification_field(head, "status").unwrap_or_default();
+    let fields = notice_fields(head);
+    if interim_notice(&status, &fields) {
+        Some(TaskNotice::Waiting)
+    } else if let Some(ended) = task_status(&status, false) {
+        Some(TaskNotice::Ended(ended))
+    } else if !status.is_empty() {
+        None
+    } else if string(&fields, "summary").contains(ELSEWHERE_SUMMARY) {
+        Some(TaskNotice::Elsewhere)
+    } else {
+        Some(TaskNotice::Running)
+    }
+}
+
 /// What the tasks in a live notification are doing, as tool-use ID, task ID and
 /// notice. Only the head of the element says so: Claude Code also sends
 /// statusless check-ins for work that is still running, and a Monitor's
@@ -8315,18 +8485,8 @@ fn notification_failure_detail(element: &str) -> String {
 fn live_notifications(content: &str) -> Vec<(String, String, TaskNotice)> {
     let mut outcomes = Vec::new();
     for head in notification_heads(content) {
-        let status = notification_field(head, "status").unwrap_or_default();
-        let fields = notice_fields(head);
-        let notice = if interim_notice(&status, &fields) {
-            TaskNotice::Waiting
-        } else if let Some(ended) = task_status(&status, false) {
-            TaskNotice::Ended(ended)
-        } else if !status.is_empty() {
+        let Some(notice) = task_notice(head) else {
             continue;
-        } else if string(&fields, "summary").contains(ELSEWHERE_SUMMARY) {
-            TaskNotice::Elsewhere
-        } else {
-            TaskNotice::Running
         };
         let tool = notification_field(head, "tool-use-id").unwrap_or_default();
         for task in notification_tasks(head) {
@@ -9944,6 +10104,19 @@ impl Claude {
                         .flatten()
                 });
                 if started {
+                    let run = string(frame, "run_id");
+                    let tool = string(frame, "tool_use_id");
+                    self.delivered_task_endings.retain_mut(|ending| {
+                        if ending.task != task {
+                            return true;
+                        }
+                        // A queued pause can replay after the same tool starts
+                        // again, even when Claude omitted the earlier run ID.
+                        ending.current = !run.is_empty() && ending.run == run;
+                        !ending.run.is_empty()
+                            || (!ending.tool.is_empty()
+                                && (ending.tool != tool || ending.status == ToolStatus::Waiting))
+                    });
                     let remember = |tasks: &mut VecDeque<String>, kept: bool| {
                         tasks.retain(|known| known != task);
                         if kept {
@@ -10247,13 +10420,30 @@ impl Claude {
                         }
                     }
                 }
-                // Headless Claude Code tells the model a task finished in a turn
-                // it never streams, then acts on it; without the notice the reply
-                // would answer nothing on screen. The transcript records that turn,
-                // and history shows it the same way. A notification the harness
-                // keeps out of the transcript, or out of the model's way, is not
-                // one the model acts on, and history never shows it.
+                // Show the notice the model acts on, even when the system
+                // frame is the only copy Claude streams.
                 if notification && !subagent && !foreground {
+                    let recorded = ["skip_transcript", "ambient"]
+                        .iter()
+                        .all(|key| frame.get(key).and_then(Value::as_bool) != Some(true));
+                    let outcome = ended.filter(|_| {
+                        string(frame, "parent_tool_use_id").is_empty()
+                            && task_status(string(patch, "status"), false).is_some()
+                    });
+                    if !recorded
+                        || outcome.is_some_and(|status| {
+                            !self.show_task_ending(
+                                task,
+                                status,
+                                string(frame, "run_id"),
+                                string(frame, "tool_use_id"),
+                                TaskNotificationSource::System,
+                                true,
+                            )
+                        })
+                    {
+                        return Ok(());
+                    }
                     let report = self
                         .report_tasks
                         .iter()
@@ -10272,26 +10462,21 @@ impl Claude {
                             },
                         ),
                     };
-                    let recorded = ["skip_transcript", "ambient"]
-                        .iter()
-                        .all(|key| frame.get(key).and_then(Value::as_bool) != Some(true));
-                    if recorded {
-                        let mut content = live_notification(frame, &description, kind);
-                        self.command_delivery(
-                            &mut content,
-                            string(frame, "tool_use_id"),
-                            string(frame, "status"),
-                            string(frame, "summary"),
-                        );
-                        self.deduplicate(&mut content);
-                        step.events.push(Event::Item(Item {
-                            id: format!("claude-notification:{task}:{}", string(frame, "uuid")),
-                            role: Role::User,
-                            content,
-                            started_at: None,
-                            at: None,
-                        }));
-                    }
+                    let mut content = live_notification(frame, &description, kind);
+                    self.command_delivery(
+                        &mut content,
+                        string(frame, "tool_use_id"),
+                        string(frame, "status"),
+                        string(frame, "summary"),
+                    );
+                    self.deduplicate(&mut content);
+                    step.events.push(Event::Item(Item {
+                        id: format!("claude-notification:{task}:{}", string(frame, "uuid")),
+                        role: Role::User,
+                        content,
+                        started_at: None,
+                        at: None,
+                    }));
                 }
             }
             // The summary that follows marks the boundary in the transcript.
@@ -11197,7 +11382,8 @@ impl History {
             let main = value["isSidechain"].as_bool() != Some(true)
                 && value["teamName"].as_str().is_none_or(str::is_empty);
             let top_level = main && string(&value, "parent_tool_use_id").is_empty();
-            let task_notice = recorded_notification(&value).is_some()
+            let recorded_notice = recorded_notification(&value).is_some();
+            let task_notice = recorded_notice
                 || (string(&value, "type") == "system"
                     && matches!(
                         string(&value, "subtype"),
@@ -11267,10 +11453,12 @@ impl History {
                 parents.insert(parent.clone());
             }
             // A manual compaction's output repeats the summary shown above it.
-            let visible = message
-                && (!model_only(&value) || saved_context_shown(&value))
-                && main
-                && value["repeatsCompactSummary"].as_bool() != Some(true);
+            let queued_notice = top_level && recorded_notice && value["type"] == "attachment";
+            let visible = queued_notice
+                || (message
+                    && (!model_only(&value) || saved_context_shown(&value))
+                    && main
+                    && value["repeatsCompactSummary"].as_bool() != Some(true));
             // A rewritten record keeps what it first said: where it was, the
             // parent it had, and the boundary it was.
             let previous = nodes.get_mut(uuid);
@@ -12193,8 +12381,19 @@ impl History {
             let record = match self.chain[index] {
                 Link::Record(offset, len, base) => {
                     positions.insert(offset, result.len());
+                    let mut frame = self.read_record_for_start(offset, len, base)?;
+                    if frame["type"] == "attachment"
+                        && let Some(prompt) = recorded_notification(&frame)
+                    {
+                        // An attached queued command reached the model as a
+                        // user-role notice. Enqueues never enter this page.
+                        frame["type"] = json!("user");
+                        frame["isMeta"] = Value::Null;
+                        frame["origin"] = json!({"kind":"task-notification"});
+                        frame["message"] = json!({"role":"user","content":prompt});
+                    }
                     HistoryRecord {
-                        frame: self.read_record_for_start(offset, len, base)?,
+                        frame,
                         stop_markers: self.stop_markers.get(&offset).cloned().unwrap_or_default(),
                         stopped_tools: self
                             .stopped_tools
