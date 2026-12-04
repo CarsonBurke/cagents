@@ -44,7 +44,7 @@ use crate::{
         },
     },
     chat::{self, runtime::Rejection},
-    host::model::{DeliveredFrames, MessageHandoff},
+    host::model::{ConversationClaim, DeliveredFrames, MessageHandoff},
     model::{MessageId, RunId, TerminalId},
 };
 use std::{
@@ -1214,8 +1214,14 @@ struct WakeState {
     stopped: bool,
     update: UpdateWait,
     dispatch_retry_at: Option<u64>,
+    refused: Option<RefusedClaims>,
     compactions: BTreeMap<TerminalId, compact::Pending>,
     compaction_receipts: BTreeMap<uuid::Uuid, compact::Receipt>,
+}
+
+struct RefusedClaims {
+    retry_at: u64,
+    claims: Vec<ConversationClaim>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1616,6 +1622,7 @@ impl Handle {
     /// `None` when only an edge can advance delivery. A message pending for
     /// a recipient that cannot take it now waits for such an edge.
     fn deliver(&self, host: &SharedHost, watching_accounts: bool) -> Result<Option<u64>, String> {
+        let refusal_retry = self.release_refusals(super::now());
         let limits = self.publish_limits(host, super::now());
         let reset = limits
             .values()
@@ -1652,10 +1659,55 @@ impl Handle {
             deferred,
             compaction_due,
             dispatch_retry,
+            refusal_retry,
         ]
         .into_iter()
         .flatten()
         .min())
+    }
+
+    fn defer_refusals(&self, claims: impl IntoIterator<Item = ConversationClaim>) -> u64 {
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let refused = state.refused.get_or_insert_with(|| RefusedClaims {
+            retry_at: super::now().saturating_add(RETRY.as_millis() as u64),
+            claims: Vec::new(),
+        });
+        refused.claims.extend(claims);
+        refused.retry_at
+    }
+
+    /// Release refused claims before choosing new work. Leave the deadline
+    /// armed even when there are no pending messages or the update fence
+    /// holds new work.
+    fn release_refusals(&self, now: u64) -> Option<u64> {
+        let mut refused = {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            let due = state.refused.as_ref()?.retry_at;
+            if now < due {
+                return Some(due);
+            }
+            state.refused.take().unwrap()
+        };
+        let mut busy = false;
+        refused.claims.retain(|claim| {
+            // SQLite may wait for a writer up to its busy timeout. Once it
+            // does, leave the other claims for the next pass.
+            if busy {
+                return true;
+            }
+            let result = self
+                .0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release_conversation_claim(claim);
+            result.is_err_and(|error| {
+                busy = matches!(error, AcceptanceError::StoreBusy(_));
+                tracing::warn!(%error, session = %claim.session, "cannot release refused message claim");
+                true
+            })
+        });
+        (!refused.claims.is_empty()).then(|| self.defer_refusals(refused.claims))
     }
 
     /// Starts the prompts agents hold behind work that has since ended,
@@ -2145,13 +2197,13 @@ impl Handle {
             registry.deliver_messages(&ids, session, now)?
         };
         // Another pass, or a sender's own hand-over, claimed them first.
-        if claimed.is_empty() {
+        if claimed.ids.is_empty() {
             return Ok((HandOver::Taken, false));
         }
-        let subject = claimed.contains(&subject);
+        let subject = claimed.ids.contains(&subject);
         let given = messages
             .iter()
-            .filter(|message| claimed.contains(&message.id));
+            .filter(|message| claimed.ids.contains(&message.id));
         // The conversation's work is outstanding until it answers.
         let work = self
             .0
@@ -2183,16 +2235,20 @@ impl Handle {
             Ok(begun) => begun,
             Err(rejection) => {
                 work.finish(!matches!(rejection, Rejection::Refused(_)));
-                return answered(Err(rejection), &self.0.registry, &claimed, session, || {
-                    refusal_waits(handle, entry)
-                })
+                return answered(
+                    Err(rejection),
+                    &self.0.registry,
+                    Some(self),
+                    claimed,
+                    || refusal_waits(handle, entry),
+                )
                 .map(|handed| (handed, subject));
             }
         };
         // What handing it over took counts toward the wait.
         let Some(outcome) = answer.within(wait.saturating_sub(began.elapsed())) else {
             let admitted = answer.admitted();
-            self.answer_later(answer, work, claimed, session, entry, recorded);
+            self.answer_later(answer, work, claimed, entry, recorded);
             return Ok((HandOver::Answering { admitted }, subject));
         };
         work.finish(!matches!(outcome, Err(Rejection::Refused(_))));
@@ -2201,7 +2257,7 @@ impl Handle {
         {
             forget_refused(frames, session, recorded);
         }
-        answered(outcome, &self.0.registry, &claimed, session, || {
+        answered(outcome, &self.0.registry, Some(self), claimed, || {
             refusal_waits(handle, entry)
         })
         .map(|handed| (handed, subject))
@@ -2217,11 +2273,11 @@ impl Handle {
         &self,
         answer: chat::runtime::CourierAnswer,
         work: super::WorkAttempt,
-        claimed: Vec<MessageId>,
-        session: TerminalId,
+        claimed: ConversationClaim,
         entry: chat::runtime::CourierEntry,
         recorded: Option<[u8; 32]>,
     ) {
+        let session = claimed.session;
         let courier = Arc::downgrade(&self.0);
         let host = self.0.host.clone();
         let registry = self.0.registry.clone();
@@ -2240,16 +2296,22 @@ impl Handle {
                 {
                     forget_refused(frames, session, recorded);
                 }
-                let settled = answered(outcome, &registry, &claimed, session, || {
-                    // A conversation gone meanwhile takes nothing more; the
-                    // courier finds the lineage's next.
-                    host.upgrade()
-                        .and_then(|host| {
-                            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                            state.chats.get(&session).map(|record| record.handle.clone())
-                        })
-                        .is_none_or(|handle| refusal_waits(&handle, entry))
-                });
+                let settled = answered(
+                    outcome,
+                    &registry,
+                    courier.upgrade().map(Handle).as_ref(),
+                    claimed,
+                    || {
+                        // A conversation gone meanwhile takes nothing more;
+                        // the courier finds the lineage's next.
+                        host.upgrade()
+                            .and_then(|host| {
+                                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                                state.chats.get(&session).map(|record| record.handle.clone())
+                            })
+                            .is_none_or(|handle| refusal_waits(&handle, entry))
+                    },
+                );
                 let wake = || {
                     if let Some(courier) = courier.upgrade() {
                         Handle(courier).wake();
@@ -2281,21 +2343,29 @@ impl Handle {
 fn answered(
     outcome: Result<(), Rejection>,
     registry: &SharedRegistry,
-    claimed: &[MessageId],
-    session: TerminalId,
+    courier: Option<&Handle>,
+    claimed: ConversationClaim,
     waits: impl FnOnce() -> bool,
 ) -> Result<HandOver, String> {
+    let session = claimed.session;
     match outcome {
         Ok(()) => Ok(HandOver::Given),
         Err(Rejection::Refused(error)) => {
             // The conversation took a turn of its own since it was seen
             // idle, most often for a person's prompt; the messages wait for
             // that turn to finish.
-            tracing::debug!(%error, messages = claimed.len(), %session, "conversation refused messages");
-            registry
+            tracing::debug!(%error, messages = claimed.ids.len(), %session, "conversation refused messages");
+            let released = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .undeliver_messages(claimed, session)?;
+                .release_conversation_claim(&claimed);
+            if let Err(error) = released {
+                if let Some(courier) = courier {
+                    courier.defer_refusals([claimed]);
+                    courier.wake();
+                }
+                return Err(error.into());
+            }
             Ok(if waits() {
                 HandOver::Waits
             } else {
@@ -2303,7 +2373,7 @@ fn answered(
             })
         }
         Err(Rejection::Unacknowledged(error)) => {
-            tracing::warn!(%error, messages = claimed.len(), %session, "conversation did not acknowledge messages");
+            tracing::warn!(%error, messages = claimed.ids.len(), %session, "conversation did not acknowledge messages");
             Ok(HandOver::Unconfirmed)
         }
     }
@@ -2498,7 +2568,10 @@ mod tests {
             drop(registry.succeed(next, first, None, |_| false).unwrap());
             registry.post_message(&message).unwrap();
             assert_eq!(
-                registry.deliver_messages(&[message.id], first, 0).unwrap(),
+                registry
+                    .deliver_messages(&[message.id], first, 0)
+                    .unwrap()
+                    .ids,
                 [message.id]
             );
             let seal = Seal::new(registry.mailbox_key().unwrap());
@@ -3545,6 +3618,18 @@ mod tests {
                 .collect()
         }
 
+        fn block_claim_release(&self, id: MessageId) -> rusqlite::Connection {
+            let fault = rusqlite::Connection::open(self.registry.lock().unwrap().path()).unwrap();
+            fault
+                .execute_batch(&format!(
+                    "CREATE TRIGGER fail_claim_release BEFORE UPDATE OF state ON messages
+                     WHEN OLD.state = 'delivered' AND NEW.state = 'pending' AND OLD.id = '{id}'
+                     BEGIN SELECT RAISE(ABORT, 'fixture claim release unavailable'); END;"
+                ))
+                .unwrap();
+            fault
+        }
+
         fn all(&self, state: State) -> Vec<(State, Option<TerminalId>)> {
             let session = (state == State::Delivered).then_some(self.session);
             vec![(state, session); self.messages.len()]
@@ -3703,6 +3788,138 @@ mod tests {
         fixture.pass();
         assert_eq!(fixture.actor.prompt_count(), 1, "once");
         fixture.actor.close();
+    }
+
+    #[test]
+    fn an_immediate_refusal_is_released_after_registry_writes_recover() {
+        refused_messages_recover(false);
+    }
+
+    #[test]
+    fn a_late_refusal_is_released_after_registry_writes_recover_with_an_inbox_receipt() {
+        refused_messages_recover(true);
+    }
+
+    fn refused_messages_recover(late: bool) {
+        let mut fixture = Delivering::new(&["First", "Second"]);
+        fixture.host.lock().unwrap().execution_registry = Some(fixture.registry.clone());
+        let fault = fixture.block_claim_release(fixture.messages[1].id);
+
+        if late {
+            fixture.actor.set_state("busy");
+            fixture.actor.set_state("steer-late");
+            fixture.pass();
+            fixture.actor.set_state("refuse-steer");
+            await_answers(&fixture);
+        } else {
+            // A person's prompt was queued between selection and hand-over.
+            fixture.actor.set_persons_queue(true);
+            let failure = fixture
+                .courier
+                .hand_over(
+                    &fixture.messages,
+                    fixture.messages[0].id,
+                    fixture.session,
+                    &fixture.actor.handle,
+                    chat::runtime::CourierEntry::Prompt,
+                    Waits::PASS,
+                )
+                .err()
+                .expect("the refusal hit the release fault");
+            assert!(
+                failure.contains("fixture claim release unavailable"),
+                "{failure}"
+            );
+        }
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        let retry_at = fixture
+            .courier
+            .deliver(&fixture.host, true)
+            .unwrap()
+            .expect("a failed release keeps a deadline even with no pending mail");
+        assert!(fixture.courier.release_refusals(retry_at).is_some());
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+
+        if late {
+            fixture
+                .registry
+                .lock()
+                .unwrap()
+                .acknowledge_messages(
+                    Some(Lineage(fixture.session)),
+                    Some(fixture.session),
+                    &Receipt {
+                        ids: vec![fixture.messages[0].id],
+                    },
+                    super::super::now(),
+                )
+                .unwrap();
+            fixture.actor.settle();
+        } else {
+            fixture.actor.set_persons_queue(false);
+        }
+        fault
+            .execute_batch("DROP TRIGGER fail_claim_release")
+            .unwrap();
+        // Advance the deadline without a wall-clock sleep.
+        fixture
+            .courier
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .refused
+            .as_mut()
+            .unwrap()
+            .retry_at = 0;
+        assert_eq!(fixture.courier.deliver(&fixture.host, true).unwrap(), None);
+        fixture.pass();
+
+        let (expected_states, expected_messages) = if late {
+            (
+                vec![
+                    (State::Read, Some(fixture.session)),
+                    (State::Delivered, Some(fixture.session)),
+                ],
+                &fixture.messages[1..],
+            )
+        } else {
+            (fixture.all(State::Delivered), fixture.messages.as_slice())
+        };
+        assert_eq!(fixture.states(), expected_states);
+        assert!(fixture.actor.steered_texts().is_empty());
+        assert_eq!(
+            fixture.actor.prompt_texts(),
+            [FramedPrompt::batch(expected_messages, 0).text],
+        );
+        fixture.actor.close();
+    }
+
+    #[test]
+    fn a_failed_release_does_not_hold_other_refused_claims() {
+        let fixture = Delivering::new(&["Blocked", "Recoverable"]);
+        let _fault = fixture.block_claim_release(fixture.messages[0].id);
+        let claims: Vec<_> = {
+            let mut registry = fixture.registry.lock().unwrap();
+            fixture
+                .messages
+                .iter()
+                .map(|message| {
+                    registry
+                        .deliver_messages(&[message.id], fixture.session, super::super::now())
+                        .unwrap()
+                })
+                .collect()
+        };
+        let retry_at = fixture.courier.defer_refusals(claims);
+        assert!(fixture.courier.release_refusals(retry_at).is_some());
+        assert_eq!(
+            fixture.states(),
+            [
+                (State::Delivered, Some(fixture.session)),
+                (State::Pending, None)
+            ],
+        );
     }
 
     #[test]
