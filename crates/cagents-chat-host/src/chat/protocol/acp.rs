@@ -2719,6 +2719,11 @@ impl Adapter for Acp {
         matches!(self.queued_turn, Some(QueuedTurn::AfterSettlement))
     }
 
+    fn defer_queued_turn(&mut self) {
+        debug_assert!(self.queued_turn_pending());
+        self.queued_turn = None;
+    }
+
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
         if !self.queued_turn_pending() || self.queued.is_empty() {
             return Err("ACP has no reserved queued turn to prepare".into());
