@@ -1368,7 +1368,8 @@ struct Claude {
     /// Exact successful child failure/result and task-notification receipts,
     /// not bodies or running work. Changed payloads remain observable.
     failure_receipts: VecDeque<[u8; 32]>,
-    /// Which live source first displayed each recent task ending.
+    /// Recent live deliveries in arrival order, with separate limits for
+    /// pending pauses and final reports.
     delivered_task_endings: VecDeque<DeliveredTaskEnding>,
     /// Agents whose report was handed back as a peer message, newest last,
     /// so the notification that follows it does not show it again.
@@ -5198,7 +5199,8 @@ impl Claude {
         let matches = |ending: &DeliveredTaskEnding| {
             ending.task == task && ending.status == status && ending.same_run(run, tool)
         };
-        if status == ToolStatus::Waiting {
+        let pause = status == ToolStatus::Waiting;
+        if pause {
             // A run can pause more than once. Pair the two sources for each
             // pause so the next one can arrive from either source.
             if let Some(index) = self
@@ -5241,7 +5243,18 @@ impl Claude {
                 current,
             });
             if self.delivered_task_endings.len() > MAX_TOOLS {
-                self.delivered_task_endings.pop_front();
+                // Keep the order for final-pair cleanup, but let a pause
+                // evict only another pause and a final only another final.
+                let mut same_kind = self
+                    .delivered_task_endings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ending)| (ending.status == ToolStatus::Waiting) == pause);
+                if let Some((oldest, _)) = same_kind.next()
+                    && same_kind.count() >= MAX_TOOLS
+                {
+                    self.delivered_task_endings.remove(oldest);
+                }
             }
         }
         true
