@@ -12714,6 +12714,7 @@ impl PullRequestSurfaces {
         let mut list = pull_request_links::fixture::fixture_list();
         list.forge_error = Some("GitHub could not be read".into());
         list.pull_requests.retain(|row| row.number == 20);
+        list.pull_requests[0].observed_at_unix_ms = read.map(|read| read.at_unix_ms);
         list.pull_requests[0].pull_request = Some(Self::daemon_row(state, minute, read));
         drop(self.app.update(Message::PullRequestUi(
             crate::app::pull_request_ui::Action::Conversation(
