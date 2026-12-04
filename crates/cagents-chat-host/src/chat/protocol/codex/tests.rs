@@ -1785,56 +1785,75 @@ fn a_stale_thread_read_cannot_retire_a_newer_parent_turn() {
     }
 }
 
-#[test]
-fn an_adopted_turn_can_settle_after_scalar_idle_without_confirming_a_start() {
-    use crate::chat::runtime::history_test::HistoryHarness;
-
-    let attach = |adapter: &mut Codex, status: &str, turn: Value| {
-        let id = json!("attach");
-        adapter.pending.insert(
-            rpc_id(&id).unwrap(),
-            Pending::Attach {
-                renamed: None,
-                source_order: 1,
-            },
-        );
-        let reply = json!({
+fn attach_with_history_turn(adapter: &mut Codex, status: &str, turn: Value) -> Step {
+    let id = json!("attach");
+    adapter.pending.insert(
+        rpc_id(&id).unwrap(),
+        Pending::Attach {
+            renamed: None,
+            source_order: 1,
+        },
+    );
+    adapter
+        .receive(json!({
             "id":id,
             "result":{
                 "thread":{"id":"thread-exact","status":{"type":status},"canAcceptDirectInput":true},
                 "initialTurnsPage":{"data":[turn],"nextCursor":null}
             }
-        });
-        adapter.receive(reply).unwrap()
-    };
+        }))
+        .unwrap()
+}
+
+#[test]
+fn scalar_idle_releases_adopted_activity_before_the_exact_completion() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+
     let mut current = adapter();
     let mut live = HistoryHarness::default();
-    let attached = attach(
-        &mut current,
-        "active",
-        json!({"id":"adopted","status":"inProgress","items":[]}),
-    );
+    let pending_turn = json!({"id":"adopted","status":"inProgress","items":[]});
+    let attached = attach_with_history_turn(&mut current, "active", pending_turn.clone());
     assert!(!attached.events.contains(&Event::TurnStartConfirmed));
     assert_eq!(current.turn_boundary.current(), Some("adopted"));
     assert!(current.turn_boundary.last_started().is_none());
     assert!(!current.courier_steers());
     live.apply_step(attached);
 
-    live.apply_step(
-        current
-            .receive(json!({"method":"thread/status/changed","params":{
-                    "threadId":"thread-exact","status":{"type":"idle"}
-            }}))
-            .unwrap(),
+    let idle = current
+        .receive(json!({"method":"thread/status/changed","params":{
+            "threadId":"thread-exact","status":{"type":"idle"}
+        }}))
+        .unwrap();
+    assert!(idle.events.contains(&Event::TurnSettled));
+    assert!(idle.events.contains(&Event::Waiting(false)));
+    assert!(
+        idle.events
+            .iter()
+            .any(|event| matches!(event, Event::Status { busy: false, .. }))
     );
-    assert_eq!(current.turn(), Some("adopted"));
+    assert!(
+        !idle
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::TurnFinished { .. }))
+    );
+    assert!(current.turn().is_none());
+    live.apply_step(idle);
+
+    let delayed_start = current
+        .receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":pending_turn}}))
+        .unwrap();
+    assert!(delayed_start.suppress_current_notification);
+    assert!(delayed_start.events.is_empty());
+    assert!(!current.activity.is_busy());
+
     let final_turn = json!({"id":"adopted","status":"completed","items":[
         {"id":"answer","type":"agentMessage","text":"Work completed."}
     ]});
     let completed = json!({"method":"turn/completed","params":{"threadId":"thread-exact",
         "turn":final_turn}});
     let settled = current.receive(completed.clone()).unwrap();
-    assert!(settled.events.contains(&Event::TurnSettled));
+    assert!(!settled.events.contains(&Event::TurnSettled));
     assert!(settled.events.iter().any(|event| matches!(
         event, Event::TurnFinished { key, .. } if key.as_deref() == Some("codex:thread-exact:adopted")
     )));
@@ -1851,10 +1870,69 @@ fn an_adopted_turn_can_settle_after_scalar_idle_without_confirming_a_start() {
     );
     live.apply_step(repeated);
     let mut replay = HistoryHarness::default();
-    replay.apply_step(attach(&mut adapter(), "idle", final_turn));
+    replay.apply_step(attach_with_history_turn(&mut adapter(), "idle", final_turn));
     assert_eq!(live.completions.len(), 1);
     assert_eq!(live.items().len(), 1);
     live.assert_matches(&mut replay);
+}
+
+#[test]
+fn an_idle_adopted_turn_cannot_settle_successor_activity() {
+    for local in [false, true] {
+        let mut adapter = adapter();
+        attach_with_history_turn(
+            &mut adapter,
+            "active",
+            json!({"id":"adopted","status":"inProgress","items":[]}),
+        );
+        adapter
+            .receive(json!({"method":"thread/status/changed","params":{
+                "threadId":"thread-exact","status":{"type":"idle"}
+            }}))
+            .unwrap();
+
+        let submitted = if local {
+            Some(
+                adapter
+                    .command(Command::Prompt {
+                        text: "Start new work".into(),
+                        attachments: Vec::new(),
+                        mode: PromptMode::Send,
+                    })
+                    .unwrap(),
+            )
+        } else {
+            adapter
+                .receive(json!({"method":"thread/status/changed","params":{
+                    "threadId":"thread-exact","status":{"type":"active"}
+                }}))
+                .unwrap();
+            None
+        };
+
+        let old = adapter
+            .receive(json!({"method":"turn/completed","params":{
+                "threadId":"thread-exact","turn":{"id":"adopted","status":"completed","items":[]}
+            }}))
+            .unwrap();
+        assert!(old.suppress_current_notification);
+        assert!(!old.events.iter().any(|event| matches!(
+            event,
+            Event::TurnSettled | Event::TurnFinished { .. } | Event::Status { busy: false, .. }
+        )));
+        assert!(adapter.activity.is_busy());
+        assert!(adapter.turn().is_none());
+
+        if let Some(submitted) = submitted {
+            let started = adapter
+                .receive(json!({"id":submitted.writes[0]["id"],"result":{
+                    "turn":{"id":"successor"}
+                }}))
+                .unwrap();
+            assert!(started.events.contains(&Event::TurnStartConfirmed));
+            assert_eq!(adapter.turn(), Some("successor"));
+        }
+    }
 }
 
 #[test]
