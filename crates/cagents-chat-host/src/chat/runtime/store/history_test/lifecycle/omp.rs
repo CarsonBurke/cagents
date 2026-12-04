@@ -29,6 +29,166 @@ fn page(request: &Value, messages: &[Value], next: Option<&str>) -> Value {
 }
 
 #[test]
+fn legacy_omp_independent_turn_does_not_finish_a_pending_extension_command() {
+    independent_turn_does_not_finish_extension(false);
+}
+
+#[test]
+fn modern_omp_independent_turn_waits_for_the_extension_receipt() {
+    independent_turn_does_not_finish_extension(true);
+}
+
+fn independent_turn_does_not_finish_extension(modern: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut live = Replay::new(Provider::Omp, directory.path(), None);
+    let first_page = open(&mut live);
+    live.receive(page(&first_page, &[], None));
+    live.receive(json!({"type": "available_commands_update",
+        "commands": [{"name": "wait-for-extension", "source": "extension"}]}));
+
+    let run = RunId::new();
+    let writes = live.start_run(run, "/wait-for-extension");
+    let prompt = request(&writes, "type", "prompt");
+    let id = prompt["id"].as_str().unwrap();
+    let key = format!("omp-request:{id}");
+    live.receive(reply(prompt, json!({})));
+
+    let delivery = json!({"role": "custom", "customType": "extension-delivery", "display": true,
+        "timestamp": 1, "content": "Independent extension delivery"});
+    let answer = json!({"role": "assistant", "timestamp": 2, "stopReason": "stop",
+        "content": [{"type": "text", "text": "Independent extension reply"}],
+        "usage": {"input": 31, "output": 17, "cost": {"total": 0.001}}});
+    live.receive(json!({"type": "agent_start"}));
+    for message in [&delivery, &answer] {
+        for kind in ["message_start", "message_end"] {
+            live.receive(json!({"type": kind, "message": message}));
+        }
+    }
+    let reads = live
+        .receive(json!({"type": "agent_end", "isTerminal": true, "messages": [delivery, answer]}));
+    let probe = request(&reads, "type", "get_state");
+    assert!(matches!(
+        live.stored.completions.as_slice(),
+        [Event::TurnFinished {
+            key: None,
+            outcome: Kind::Succeeded
+        }]
+    ));
+    assert_eq!(
+        live.execution,
+        [
+            (run, ProviderEvent::Started { key: key.clone() }),
+            (run, ProviderEvent::Settled),
+        ],
+        "a provisional exchange must leave the command's outcome pending"
+    );
+
+    let mut state = idle(probe);
+    if modern {
+        state["data"]["isSettled"] = false.into();
+    }
+    live.receive(state);
+    assert!(!live.stored.busy);
+    let interrupted = (
+        run,
+        ProviderEvent::Finished {
+            outcome: Kind::Interrupted,
+        },
+    );
+    if modern {
+        assert_eq!(live.execution.len(), 2);
+    } else {
+        assert_eq!(live.execution.last(), Some(&interrupted));
+    }
+
+    let consumed = json!({"type": "prompt_result", "id": id, "agentInvoked": false});
+    live.receive(consumed.clone());
+    live.receive(consumed);
+    if modern {
+        live.assert_execution_finished(run, &key);
+    } else {
+        assert_eq!(live.execution.len(), 3);
+        assert_eq!(live.execution.last(), Some(&interrupted));
+    }
+    assert!(matches!(
+        live.stored.completions.as_slice(),
+        [
+            Event::TurnFinished { key: None, .. },
+            Event::Execution { .. }
+        ]
+    ));
+    let mut saved = Replay::new(Provider::Omp, directory.path(), Some(SESSION));
+    let first_page = open(&mut saved);
+    saved.receive(page(&first_page, &[delivery, answer], None));
+    live.stored.assert_matches(&mut saved.stored);
+    assert_eq!(live.stored.items().len(), 2);
+}
+
+#[test]
+fn legacy_omp_model_invocations_keep_the_terminal_and_idle_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut live = Replay::new(Provider::Omp, directory.path(), None);
+    let first_page = open(&mut live);
+    live.receive(page(&first_page, &[], None));
+    live.receive(
+        json!({"type": "response", "command": "get_available_commands", "success": true,
+        "data": {"commands": [
+            {"name": "skill:review", "source": "skill"},
+            {"name": "review-template", "source": "file"},
+            {"name": "model-extension", "source": "extension"}
+        ]}}),
+    );
+
+    for (index, (input, ack, late_ack)) in [
+        ("/skill:review", json!({"agentInvoked": true}), false),
+        ("/review-template", json!({}), false),
+        ("/tmp/log.txt summarize this", json!({}), false),
+        ("/model-extension", json!({"agentInvoked": true}), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        live.execution.clear();
+        live.stored.completions.clear();
+        let run = RunId::new();
+        let writes = live.start_run(run, input);
+        let prompt = request(&writes, "type", "prompt");
+        let key = format!("omp-request:{}", prompt["id"].as_str().unwrap());
+        if !late_ack {
+            live.receive(reply(prompt, ack.clone()));
+        }
+        live.receive(json!({"type": "agent_start"}));
+        let answer = json!({"role": "assistant", "timestamp": index, "stopReason": "stop",
+            "content": [{"type": "text", "text": FIRST_ANSWER}],
+            "usage": {"input": 3, "output": 5}});
+        live.receive(json!({"type": "message_end", "message": answer}));
+        let reads = live.receive(json!({"type": "agent_end", "messages": [answer]}));
+        let reads = if late_ack {
+            live.receive(json!({"type": "auto_compaction_start"}));
+            let pending = live.receive(reply(prompt, ack));
+            let mut state = idle(request(&pending, "type", "get_state"));
+            state["data"]["isCompacting"] = true.into();
+            live.receive(state);
+            assert_eq!(live.execution.len(), 2);
+            live.receive(json!({"type": "auto_compaction_end"}))
+        } else {
+            reads
+        };
+        live.receive(idle(request(&reads, "type", "get_state")));
+        live.assert_execution_finished(run, &key);
+        assert_eq!(
+            live.stored
+                .completions
+                .iter()
+                .filter(|event| matches!(event, Event::TurnFinished { .. }))
+                .count(),
+            1,
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn legacy_omp_tracked_turn_and_paged_history_match_after_exact_idle_proof() {
     let directory = tempfile::tempdir().unwrap();
     let mut live = Replay::new(Provider::Omp, directory.path(), None);

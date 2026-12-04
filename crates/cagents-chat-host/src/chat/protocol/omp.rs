@@ -1,4 +1,4 @@
-use super::{Adapter, EmbeddedFrame, ProcessSpec, Step};
+use super::{Adapter, EmbeddedFrame, ExecutionCapture, ProcessSpec, Step};
 use crate::agent_execution::{CompactionOutcome, MAX_DIAGNOSTIC_BYTES};
 use crate::chat::activity::{ActivityStamp, ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::{
@@ -23,6 +23,7 @@ const MAX_CALLS: usize = 128;
 const MAX_CHILDREN: usize = 32;
 const MAX_ROSTER_FINISHED: usize = 256;
 const MAX_DETACHED_FAILURES: usize = 16;
+const UNCONFIRMED_EXTENSION: &str = "Oh My Pi went idle without reporting this extension command's result, so its reply and usage weren't recorded. The command may still be running.";
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let mut spec = ProcessSpec::from(&launch.recipe);
@@ -177,6 +178,8 @@ struct Omp {
     usage: chat::Usage,
     direct_prompt: Option<DirectPrompt>,
     execution: Option<Execution>,
+    extension_commands: HashSet<String>,
+    unresolved_legacy_extension: Option<String>,
     children: HashMap<String, Child>,
     child_requests: HashMap<String, String>,
     subscribed: bool,
@@ -275,6 +278,8 @@ struct Execution {
     usage_before: chat::Usage,
     session: Option<String>,
     phase: ExecutionPhase,
+    extension_receipt_pending: bool,
+    parent_reported: bool,
 }
 
 struct DetachedFailure {
@@ -327,6 +332,23 @@ impl Execution {
             } => *start = ObservedStart::AcceptedDuringLoop,
             _ => {}
         }
+    }
+
+    fn confirm_extension(&mut self, step: &mut Step) {
+        if !std::mem::take(&mut self.extension_receipt_pending) {
+            return;
+        }
+        if let ExecutionPhase::Observing { start, .. } = &mut self.phase {
+            *start = ObservedStart::Acknowledged;
+        }
+        step.execution_capture = Some(ExecutionCapture::Confirm(self.run));
+    }
+
+    fn discard_capture(&self, diagnostic: Option<&'static str>, step: &mut Step) {
+        step.execution_capture = Some(ExecutionCapture::Discard {
+            run: self.run,
+            diagnostic,
+        });
     }
 
     fn observe_start(&mut self) {
@@ -388,13 +410,14 @@ impl Execution {
     }
 
     fn capturing(&self) -> bool {
-        matches!(
-            self.phase,
-            ExecutionPhase::Observing {
-                start: ObservedStart::Acknowledged,
-                ..
-            }
-        )
+        (self.extension_receipt_pending && self.observing())
+            || matches!(
+                self.phase,
+                ExecutionPhase::Observing {
+                    start: ObservedStart::Acknowledged,
+                    ..
+                }
+            )
     }
 
     fn observed_result(&self) -> Option<&ObservedResult> {
@@ -438,12 +461,15 @@ impl Execution {
     ) {
         match &mut self.phase {
             ExecutionPhase::Observing { start, result } => {
-                let captured = matches!(start, ObservedStart::Acknowledged);
-                let legacy = (!matches!(start, ObservedStart::Unacknowledged) && result.is_none())
-                    .then_some(LegacyOutcome {
-                        outcome: if captured { outcome } else { None },
-                        awaiting_idle: true,
-                    });
+                let captured =
+                    self.extension_receipt_pending || matches!(start, ObservedStart::Acknowledged);
+                let legacy = ((self.extension_receipt_pending
+                    || !matches!(start, ObservedStart::Unacknowledged))
+                    && result.is_none())
+                .then_some(LegacyOutcome {
+                    outcome: if captured { outcome } else { None },
+                    awaiting_idle: true,
+                });
                 if !captured {
                     step.execution_without_usage = Some(self.run);
                 }
@@ -476,9 +502,13 @@ impl Execution {
             return None;
         };
         (legacy.awaiting_idle && self.session.as_deref() == Some(session)).then_some(
-            legacy
-                .outcome
-                .unwrap_or(crate::notifications::Kind::Interrupted),
+            if self.extension_receipt_pending {
+                crate::notifications::Kind::Interrupted
+            } else {
+                legacy
+                    .outcome
+                    .unwrap_or(crate::notifications::Kind::Interrupted)
+            },
         )
     }
 
@@ -487,7 +517,7 @@ impl Execution {
             RunActivity::Settled.publish(self.run, events);
         }
         RunActivity::Finished { outcome }.publish(self.run, events);
-        if parent {
+        if parent && !self.parent_reported {
             TurnBoundary::Finished {
                 key: Some(format!("omp-request:{}", self.request)),
                 outcome,
@@ -670,6 +700,7 @@ impl Omp {
             self.record_run_boundary_usage(messages, step);
         }
         let report_parent = match &mut self.execution {
+            Some(execution) if execution.extension_receipt_pending => true,
             Some(Execution {
                 phase:
                     ExecutionPhase::Settled {
@@ -693,6 +724,8 @@ impl Omp {
             TurnBoundary::Finished { key: None, outcome }.publish(&mut step.events);
         }
         if let Some(execution) = &mut self.execution {
+            execution.parent_reported |=
+                execution.extension_receipt_pending && report_parent && outcome.is_some();
             execution.observe_end(&mut self.turn_error, outcome, step);
         }
         if let Some(outcome) = exact_outcome
@@ -714,6 +747,41 @@ impl Omp {
             .take_if(|execution| execution.request == request)
         {
             self.finish_known_execution(execution, outcome, receipt_reason, step);
+        }
+    }
+
+    fn finish_uncaptured_execution(
+        &mut self,
+        request: &str,
+        outcome: crate::notifications::Kind,
+        step: &mut Step,
+    ) {
+        if let Some(execution) = self
+            .execution
+            .take_if(|execution| execution.request == request)
+        {
+            execution.discard_capture(None, step);
+            execution.finish(outcome, false, &mut step.events);
+        }
+    }
+
+    fn finish_legacy_execution(
+        &mut self,
+        execution: Execution,
+        outcome: crate::notifications::Kind,
+        step: &mut Step,
+    ) {
+        use crate::notifications::Kind;
+        if outcome == Kind::Interrupted {
+            if execution.extension_receipt_pending {
+                execution.discard_capture(Some(UNCONFIRMED_EXTENSION), step);
+                self.unresolved_legacy_extension = Some(execution.request);
+            }
+            RunActivity::Interrupted.publish(execution.run, &mut step.events);
+        } else {
+            let stale =
+                matches!(&execution.phase, ExecutionPhase::Settled { error, .. } if error.stale);
+            execution.finish(outcome, !stale, &mut step.events);
         }
     }
 
@@ -774,11 +842,10 @@ impl Omp {
         let Some(execution) = &mut self.execution else {
             return;
         };
-        let ExecutionPhase::Observing {
-            start: ObservedStart::Acknowledged,
-            result,
-        } = &mut execution.phase
-        else {
+        if !execution.capturing() {
+            return;
+        }
+        let ExecutionPhase::Observing { result, .. } = &mut execution.phase else {
             return;
         };
         let exact = result.take();
@@ -825,7 +892,11 @@ impl Omp {
         let Some(execution) = self.execution.take() else {
             return;
         };
+        if execution.extension_receipt_pending {
+            execution.discard_capture(None, step);
+        }
         let assistant_reason = match execution.phase {
+            _ if execution.extension_receipt_pending => None,
             ExecutionPhase::Settled { error, .. } => error.reply,
             ExecutionPhase::Observing {
                 start: ObservedStart::Acknowledged,
@@ -921,6 +992,18 @@ impl Omp {
         }
         self.request_child_roster(&mut step);
         step
+    }
+
+    fn command_catalog(&mut self, data: &Value) -> [Event; 2] {
+        if let Some(commands) = data["commands"].as_array() {
+            self.extension_commands = commands
+                .iter()
+                .filter(|command| command["source"] == "extension")
+                .filter_map(|command| command["name"].as_str())
+                .map(str::to_owned)
+                .collect();
+        }
+        commands(data)
     }
     fn request_child_roster(&mut self, step: &mut Step) {
         if self.children_request.is_none() {
@@ -1502,6 +1585,9 @@ impl Adapter for Omp {
         run: crate::model::RunId,
         command: Command,
     ) -> Result<Step, String> {
+        if self.unresolved_legacy_extension.is_some() {
+            return Err("Oh My Pi is still waiting for the previous extension command's result. Wait for it or reconnect the conversation before sending another managed prompt.".into());
+        }
         if self.activity.is_busy()
             || self.execution.is_some()
             || !matches!(
@@ -1514,6 +1600,13 @@ impl Adapter for Omp {
         {
             return Err("A correlated OMP run requires one idle direct prompt".into());
         }
+        let extension_receipt_pending = match &command {
+            Command::Prompt { text, .. } => text.strip_prefix('/').is_some_and(|command| {
+                let name = command.split_once(' ').map_or(command, |(name, _)| name);
+                self.extension_commands.contains(name)
+            }),
+            _ => false,
+        };
         let mut step = self.command(command)?;
         let request = step
             .writes
@@ -1530,7 +1623,12 @@ impl Adapter for Omp {
             usage_before: self.usage.clone(),
             session: self.session_id.clone(),
             request,
+            extension_receipt_pending,
+            parent_reported: false,
         });
+        if extension_receipt_pending {
+            step.execution_capture = Some(ExecutionCapture::Provisional);
+        }
         step.events
             .insert(0, RunActivity::Started { key }.event(run));
         Ok(step)
@@ -1728,6 +1826,11 @@ impl Adapter for Omp {
                 let command = text(&frame, "command");
                 if command == "prompt" {
                     let id = text(&frame, "id");
+                    if self.unresolved_legacy_extension.as_deref() == Some(id)
+                        && (frame["success"] == false || frame["data"]["agentInvoked"] == false)
+                    {
+                        self.unresolved_legacy_extension = None;
+                    }
                     let exact_result = self.execution.as_ref().is_some_and(|execution| {
                         execution.request == id && execution.observed_result().is_some()
                     });
@@ -1813,23 +1916,34 @@ impl Adapter for Omp {
                         // run. A refusal can arrive before any stream scope.
                         let request = text(&frame, "id");
                         self.observe_direct_prompt(DirectEvidence::Resolved(request));
+                        let mut provisional = false;
                         if let Some(execution) = self
                             .execution
                             .as_ref()
                             .filter(|execution| execution.request == request)
-                            && has_diagnostic(error)
                         {
-                            RunActivity::Scope.publish(execution.run, &mut step.events);
+                            provisional = execution.extension_receipt_pending;
+                            if has_diagnostic(error) {
+                                RunActivity::Scope.publish(execution.run, &mut step.events);
+                            }
                         }
                         if !self.activity.is_busy() {
                             step.events.push(self.activity_status());
                         }
-                        self.finish_execution(
-                            request,
-                            crate::notifications::Kind::Failed,
-                            Some(error),
-                            &mut step,
-                        );
+                        if provisional {
+                            self.finish_uncaptured_execution(
+                                request,
+                                crate::notifications::Kind::Failed,
+                                &mut step,
+                            );
+                        } else {
+                            self.finish_execution(
+                                request,
+                                crate::notifications::Kind::Failed,
+                                Some(error),
+                                &mut step,
+                            );
+                        }
                     }
                     return Ok(step);
                 }
@@ -1843,6 +1957,13 @@ impl Adapter for Omp {
                     })
                 {
                     execution.accept();
+                    if data["agentInvoked"] == true && execution.extension_receipt_pending {
+                        let probe = execution.settled();
+                        execution.confirm_extension(&mut step);
+                        if probe && !step.writes.iter().any(|frame| frame["type"] == "get_state") {
+                            step.writes.push(self.request("get_state"));
+                        }
+                    }
                 }
                 match command {
                     "negotiate_protocol" => step = self.refresh(),
@@ -1979,10 +2100,14 @@ impl Adapter for Omp {
                             // The exact prompt has an ACK and no remaining
                             // activity. A legacy peer supplies no outcome for
                             // the uncorrelated terminal frame.
-                            if let Some(execution) =
-                                self.execution.take_if(|run| run.request == prompt.id)
-                            {
-                                RunActivity::Interrupted.publish(execution.run, &mut step.events);
+                            if let Some(execution) = self.execution.take_if(|run| {
+                                run.request == prompt.id && run.legacy_outcome(id).is_none()
+                            }) {
+                                self.finish_legacy_execution(
+                                    execution,
+                                    crate::notifications::Kind::Interrupted,
+                                    &mut step,
+                                );
                             }
                             self.release_direct_prompt();
                         }
@@ -2056,15 +2181,7 @@ impl Adapter for Omp {
                                 .and_then(|execution| execution.legacy_outcome(id))
                             && let Some(execution) = self.execution.take()
                         {
-                            if outcome == crate::notifications::Kind::Interrupted {
-                                RunActivity::Interrupted.publish(execution.run, &mut step.events);
-                            } else {
-                                let stale = matches!(
-                                    &execution.phase,
-                                    ExecutionPhase::Settled { error, .. } if error.stale
-                                );
-                                execution.finish(outcome, !stale, &mut step.events);
-                            }
+                            self.finish_legacy_execution(execution, outcome, &mut step);
                         }
                     }
                     "get_available_models" => {
@@ -2158,7 +2275,7 @@ impl Adapter for Omp {
                             self.branch_draft = data["text"].as_str().map(str::to_owned);
                         }
                     }
-                    "get_available_commands" => step.events.extend(commands(data)),
+                    "get_available_commands" => step.events.extend(self.command_catalog(data)),
                     "get_messages_page" => {
                         let messages = data["messages"].as_array();
                         let cursor = &data["nextCursor"];
@@ -2225,16 +2342,17 @@ impl Adapter for Omp {
                         }
                     }
                     "prompt" if data["agentInvoked"].as_bool() == Some(false) => {
-                        let resolved = self
-                            .observe_direct_prompt(DirectEvidence::Resolved(text(&frame, "id")));
-                        step = self.refresh();
+                        let id = text(&frame, "id");
+                        let resolved = self.observe_direct_prompt(DirectEvidence::Resolved(id));
+                        let refresh = self.refresh();
+                        step.writes.extend(refresh.writes);
+                        step.events.extend(refresh.events);
                         if resolved {
                             step.events.push(self.activity_status());
                         }
-                        self.finish_execution(
-                            text(&frame, "id"),
+                        self.finish_uncaptured_execution(
+                            id,
                             crate::notifications::Kind::Succeeded,
-                            None,
                             &mut step,
                         );
                     }
@@ -2430,7 +2548,7 @@ impl Adapter for Omp {
                 step.events.push(self.activity_status());
             }
             "extension_ui_request" => return self.extension(&frame),
-            "available_commands_update" => step.events.extend(commands(&frame)),
+            "available_commands_update" => step.events.extend(self.command_catalog(&frame)),
             "session_settled"
                 if self.activity.turn_started()
                     && (self.activity.paused()
@@ -2440,6 +2558,14 @@ impl Adapter for Omp {
             }
             "prompt_result" => {
                 let request = text(&frame, "id");
+                let invoked = frame["agentInvoked"].as_bool() != Some(false);
+                let valid_result = matches!(
+                    frame["status"].as_str(),
+                    Some("completed" | "aborted" | "error")
+                ) || (!invoked && frame["status"].is_null());
+                if valid_result && self.unresolved_legacy_extension.as_deref() == Some(request) {
+                    self.unresolved_legacy_extension = None;
+                }
                 if self.previous_session_request(request) {
                     self.observe_detached_receipt(request, &frame, &mut step);
                     return Ok(step);
@@ -2451,13 +2577,7 @@ impl Adapter for Omp {
                 {
                     execution_scope = None;
                 }
-                let invoked = frame["agentInvoked"].as_bool() != Some(false);
-                if (matches!(
-                    frame["status"].as_str(),
-                    Some("completed" | "aborted" | "error")
-                ) || (!invoked && frame["status"].is_null()))
-                    && self.observe_direct_prompt(DirectEvidence::Resolved(request))
-                {
+                if valid_result && self.observe_direct_prompt(DirectEvidence::Resolved(request)) {
                     step.events.push(self.activity_status());
                 }
                 if let Some(execution) = self.execution.as_mut().filter(|execution| {
@@ -2478,7 +2598,26 @@ impl Adapter for Omp {
                     };
                     let reason = frame["error"]["message"].as_str();
                     let session_settled = frame["sessionSettled"] == true;
-                    if invoked && execution.defer_result(outcome, reason, session_settled) {
+                    let discard = !invoked
+                        || (execution.extension_receipt_pending
+                            && (frame["agentInvoked"] != true
+                                || !(execution.observing() || execution.settled())));
+                    if !discard {
+                        execution.confirm_extension(&mut step);
+                    }
+                    if discard {
+                        execution_scope = None;
+                        if let Some(message) = reason
+                            .filter(|message| outcome == Kind::Failed && has_diagnostic(message))
+                        {
+                            execution_scope = Some(execution.run);
+                            step.events.push(Event::Error {
+                                message: message.into(),
+                                fatal: false,
+                            });
+                        }
+                        self.finish_uncaptured_execution(request, outcome, &mut step);
+                    } else if invoked && execution.defer_result(outcome, reason, session_settled) {
                         if session_settled && self.activity.paused() {
                             self.check_session_settlement(&mut step);
                         }
@@ -6359,6 +6498,317 @@ mod tests {
             runs: receive.try_iter().collect(),
             notices: receive_notices.try_iter().collect(),
         }
+    }
+
+    fn start_extension_run() -> (Omp, RunId, Step) {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            ..Omp::default()
+        };
+        adapter
+            .receive(json!({"type":"available_commands_update",
+            "commands":[{"name":"wait-for-extension","source":"extension"}]}))
+            .unwrap();
+        let run = RunId::new();
+        let prompt = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "/wait-for-extension".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        (adapter, run, prompt)
+    }
+
+    #[test]
+    fn modern_extension_result_without_an_observed_turn_discards_conversation_usage() {
+        let (mut adapter, run, prompt) = start_extension_run();
+        let request = &prompt.writes[0]["id"];
+        let frames = [
+            json!({"type":"response","id":request,"command":"prompt","success":true}),
+            json!({"type":"response","command":"get_session_stats","success":true,
+                "data":{"tokens":{"input":31,"output":17},"cost":0.001}}),
+            json!({"type":"prompt_result","id":request,"status":"aborted","agentInvoked":true}),
+        ];
+
+        let ManagedReplay {
+            snapshot,
+            runs: updates,
+            ..
+        } = replay_managed_frames(&mut adapter, prompt, frames);
+        assert_eq!(updates, [(run, State::Cancelled, ResultSummary::default())]);
+        assert_eq!(snapshot.usage.input_tokens, 31);
+        assert_eq!(snapshot.usage.output_tokens, 17);
+    }
+
+    #[test]
+    fn local_only_acknowledgement_and_refusal_discard_an_independent_turn() {
+        const REFUSAL: &str = "Extension command refused";
+        for (response, state, diagnostic) in [
+            (
+                json!({"success":true,"data":{"agentInvoked":false}}),
+                State::Succeeded,
+                None,
+            ),
+            (
+                json!({"success":false,"error":REFUSAL}),
+                State::Failed,
+                Some(REFUSAL.into()),
+            ),
+        ] {
+            let (mut adapter, run, prompt) = start_extension_run();
+            let request = &prompt.writes[0]["id"];
+            let answer = json!({"role":"assistant","timestamp":1,"stopReason":"error",
+                "errorMessage":"Independent turn failed",
+                "content":[{"type":"text","text":"Independent reply"}],
+                "usage":{"input":31,"output":17}});
+            let mut steps: Vec<_> = [
+                json!({"type":"agent_start"}),
+                json!({"type":"message_end","message":answer}),
+                json!({"type":"agent_end","isTerminal":true,"messages":[answer]}),
+            ]
+            .into_iter()
+            .map(|frame| adapter.receive(frame).unwrap())
+            .collect();
+            let mut response = response;
+            response["type"] = "response".into();
+            response["id"] = request.clone();
+            response["command"] = "prompt".into();
+            let receipt = adapter.receive(response).unwrap();
+            assert!(
+                !receipt
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::TurnFinished { .. }))
+            );
+            steps.push(receipt);
+
+            let ManagedReplay {
+                snapshot,
+                runs: updates,
+                ..
+            } = replay_managed_steps(prompt, steps);
+            assert_eq!(
+                updates,
+                [(
+                    run,
+                    state,
+                    ResultSummary {
+                        diagnostic,
+                        ..ResultSummary::default()
+                    }
+                )]
+            );
+            assert_eq!(snapshot.usage.input_tokens, 31);
+            assert_eq!(snapshot.usage.output_tokens, 17);
+            assert!(snapshot.items.iter().any(|item| matches!(&item.content,
+                ItemContent::Text { text, .. } if text == "Independent reply"
+            )));
+        }
+    }
+
+    #[test]
+    fn independent_omp_reply_and_session_usage_stay_out_of_the_extension_receipt() {
+        let (mut adapter, run, prompt) = start_extension_run();
+        let request = &prompt.writes[0]["id"];
+        let answer = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
+            "content":[{"type":"text","text":"Independent reply"}],
+            "usage":{"input":31,"output":17,"cost":{"total":0.001}}});
+        let receipt = json!({"type":"prompt_result","id":request,"agentInvoked":false});
+        let frames = [
+            json!({"type":"response","id":request,"command":"prompt","success":true}),
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":answer}),
+            json!({"type":"agent_end","isTerminal":true,"messages":[answer]}),
+            json!({"type":"response","command":"get_session_stats","success":true,
+                "data":{"tokens":{"input":31,"output":17},"cost":0.001}}),
+            receipt.clone(),
+            receipt,
+        ];
+        let ManagedReplay {
+            snapshot,
+            runs: updates,
+            ..
+        } = replay_managed_frames(&mut adapter, prompt, frames);
+        let [(finished_run, state, result)] = updates.as_slice() else {
+            panic!("expected one finished run, got {updates:?}");
+        };
+        assert_eq!((*finished_run, *state), (run, State::Succeeded));
+        assert_eq!(result, &ResultSummary::default());
+        assert_eq!(snapshot.usage.input_tokens, 31);
+        assert_eq!(snapshot.usage.output_tokens, 17);
+        assert!(snapshot.items.iter().any(|item| matches!(&item.content,
+            ItemContent::Text { text, .. } if text == "Independent reply"
+        )));
+    }
+
+    #[test]
+    fn modern_extension_receipt_keeps_reply_and_usage_and_reports_failures_once() {
+        for (status, stop_reason, expected) in [
+            ("completed", "stop", State::Succeeded),
+            ("error", "error", State::Failed),
+        ] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                ..Omp::default()
+            };
+            adapter
+                .receive(json!({"type":"available_commands_update",
+                "commands":[{"name":"review","source":"extension"}]}))
+                .unwrap();
+            let run = RunId::new();
+            let prompt = adapter
+                .command_for_run(
+                    run,
+                    Command::Prompt {
+                        text: "/review change".into(),
+                        attachments: Vec::new(),
+                        mode: PromptMode::Send,
+                    },
+                )
+                .unwrap();
+            let request = &prompt.writes[0]["id"];
+            let answer = json!({"role":"assistant","timestamp":1,"stopReason":stop_reason,
+                "errorMessage":"Model failed", "content":[{"type":"text","text":"Review reply"}],
+                "usage":{"input":31,"output":17}});
+            let frames = [
+                json!({"type":"agent_start"}),
+                json!({"type":"response","id":request,"command":"prompt","success":true}),
+                json!({"type":"message_end","message":answer}),
+                json!({"type":"agent_end","isTerminal":true,"messages":[answer]}),
+            ];
+            let mut steps: Vec<_> = frames
+                .into_iter()
+                .map(|frame| adapter.receive(frame).unwrap())
+                .collect();
+            let mut receipt = json!({"type":"prompt_result","id":request,"status":status,
+                "agentInvoked":true});
+            if expected == State::Failed {
+                receipt["error"] = json!({"message":"Model failed"});
+            }
+            let receipt = adapter.receive(receipt).unwrap();
+            assert!(
+                !receipt
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { .. }))
+            );
+            steps.push(receipt);
+            let ManagedReplay {
+                snapshot,
+                runs: updates,
+                ..
+            } = replay_managed_steps(prompt, steps);
+            let [(finished_run, state, result)] = updates.as_slice() else {
+                panic!("expected one finished run, got {updates:?}");
+            };
+            assert_eq!((*finished_run, *state), (run, expected));
+            assert_eq!(result.text, "Review reply");
+            assert_eq!(result.usage.input_tokens, 31);
+            assert_eq!(result.usage.output_tokens, 17);
+            let diagnostic = (expected == State::Failed).then_some("Model failed");
+            assert_eq!(result.diagnostic.as_deref(), diagnostic);
+            assert_eq!(snapshot.error.as_deref(), diagnostic);
+        }
+    }
+
+    #[test]
+    fn legacy_extension_idle_interrupts_and_blocks_managed_sends_until_the_exact_receipt() {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        adapter
+            .receive(json!({"type":"available_commands_update",
+            "commands":[{"name":"wait-for-extension","source":"extension"}]}))
+            .unwrap();
+        let run = RunId::new();
+        let prompt = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "/wait-for-extension".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let id = &prompt.writes[0]["id"];
+        let answer = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
+            "content":[{"type":"text","text":"Independent reply"}],"usage":{"input":31,"output":17}});
+        let mut steps: Vec<_> = [
+            json!({"type":"response","id":id,"command":"prompt","success":true}),
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":answer}),
+            json!({"type":"agent_end","messages":[answer]}),
+        ]
+        .into_iter()
+        .map(|frame| adapter.receive(frame).unwrap())
+        .collect();
+        let probe = steps
+            .last()
+            .unwrap()
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        steps.push(adapter.receive(state_reply(probe, "session")).unwrap());
+
+        let next_run = RunId::new();
+        let follow_up = || Command::Prompt {
+            text: "Follow up".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+        assert!(adapter.command_for_run(next_run, follow_up()).is_err());
+        steps.push(
+            adapter
+                .receive(json!({"type":"prompt_result","id":"unrelated",
+            "agentInvoked":false}))
+                .unwrap(),
+        );
+        assert!(adapter.command_for_run(next_run, follow_up()).is_err());
+        steps.push(
+            adapter
+                .receive(json!({"type":"prompt_result","id":id,
+            "agentInvoked":false}))
+                .unwrap(),
+        );
+        let next = adapter.command_for_run(next_run, follow_up()).unwrap();
+        let done = adapter
+            .receive(json!({"type":"prompt_result","id":next.writes[0]["id"],"agentInvoked":false}))
+            .unwrap();
+        steps.extend([next, done]);
+        let ManagedReplay {
+            snapshot,
+            runs: updates,
+            ..
+        } = replay_managed_steps(prompt, steps);
+        let [(finished_run, state, result), (followup, followup_state, _)] = updates.as_slice()
+        else {
+            panic!("expected two finished runs, got {updates:?}");
+        };
+        assert_eq!((*finished_run, *state), (run, State::Interrupted));
+        assert!(result.text.is_empty());
+        assert_eq!(result.usage, chat::Usage::default());
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some(
+                "Oh My Pi went idle without reporting this extension command's result, so its reply and usage weren't recorded. The command may still be running."
+            )
+        );
+        assert_eq!((*followup, *followup_state), (next_run, State::Succeeded));
+        assert!(snapshot.error.is_none());
+        assert!(snapshot.items.iter().any(|item| matches!(&item.content,
+            ItemContent::Text { text, .. } if text == "Independent reply"
+        )));
     }
 
     #[test]
