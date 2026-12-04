@@ -674,7 +674,7 @@ pub enum Action {
     LogicalProsePrefix(
         Target,
         chat::TextCopySource,
-        Option<logical_prose::FenceCheckpoint>,
+        Option<logical_prose::PrefixScan>,
     ),
     MarkdownPrepared(Target, String, u64, preparation::Ready),
     LocalPromptPrepared(Target, u64, preparation::Ready),
@@ -2687,6 +2687,8 @@ struct CachedItem {
     report_expanded: Option<bool>,
     /// The body as the Markdown parser is given it, resumed on each append.
     source: markdown_source::Source,
+    prose_start: logical_prose::ProseStart,
+    reference_rows: Option<std::sync::Weak<logical_prose::ReferenceRows>>,
     markdown: markdown::Content,
     reasoning: Option<reasoning::Preview>,
     document: Option<prose_document::Document>,
@@ -3181,6 +3183,8 @@ impl CachedItem {
             item,
             revision: Self::next_revision(),
             source: markdown_source::Source::default(),
+            prose_start: logical_prose::ProseStart::Markdown,
+            reference_rows: None,
             markdown: markdown::Content::new(),
             reasoning: reasoning::Preview::of(content),
             document: None,
@@ -7129,6 +7133,27 @@ impl Runtime {
             let index = newest - position;
             let item = &items[index];
             let key = row_cache_key(aliases, item);
+            let prefix = context
+                .is_none()
+                .then(|| self.prose_layout.missing_prefix.get(&index).copied())
+                .flatten();
+            if prefix == Some(logical_prose::MissingPrefix::Reading) && handle.is_some() {
+                if !cache.get(key).is_some_and(|cached| {
+                    cached.placeholder
+                        && cached
+                            .item
+                            .as_ref()
+                            .is_some_and(|old| Arc::ptr_eq(old, item))
+                }) {
+                    self.preparation.forget(key);
+                    let mut cached = CachedItem::preparing(item, theme);
+                    cached.reader_memory = self.scroll_memory.clone();
+                    cached.figures = self.figures.shared(false);
+                    cache.insert(key.to_owned(), cached);
+                    presentation_changed = true;
+                }
+                continue;
+            }
             let report = matches!(
                 &item.content,
                 ItemContent::Delivery {
@@ -7206,6 +7231,27 @@ impl Runtime {
                 || reader_only
                 || coordinated
             {
+                use logical_prose::ProseStart;
+                let prose_start = if prefix.is_some() {
+                    ProseStart::Literal
+                } else if context.is_none()
+                    && let Some(&fence) = self.prose_layout.fences.get(&index)
+                {
+                    ProseStart::Fence(fence)
+                } else {
+                    ProseStart::Markdown
+                };
+                let references = context
+                    .is_none()
+                    .then(|| self.prose_layout.references.get(&index))
+                    .flatten();
+                let matching_context = |cached: &CachedItem| {
+                    cached.prose_start == prose_start
+                        && logical_prose::ReferenceRows::matches(
+                            cached.reference_rows.as_ref(),
+                            references,
+                        )
+                };
                 // Only validated append lineage with equal endpoint lengths
                 // proves unchanged text without scanning a large body on UI.
                 // Shape/role/context changes and unknown full replacements
@@ -7216,6 +7262,7 @@ impl Runtime {
                         !cached.placeholder
                             && cached.coordination.is_none()
                             && cached.reader_context == context
+                            && matching_context(cached)
                     })
                     .and_then(|cached| cached.item.as_ref())
                     .cloned();
@@ -7249,6 +7296,7 @@ impl Runtime {
                 }
                 let current = cache.get(key);
                 let exact = current
+                    .filter(|cached| !cached.placeholder && matching_context(cached))
                     .and_then(|cached| cached.item.as_ref())
                     .is_some_and(|previous| Arc::ptr_eq(previous, item));
                 let pending = current.is_some_and(|cached| cached.preparing)
@@ -7266,14 +7314,7 @@ impl Runtime {
                 // worker; the last proven prefix remains visible meanwhile.
                 if !metadata_reused && (pending || !exact || report_reveal) {
                     let replaced = self.preparation.stage_reusing(
-                        (
-                            key,
-                            item,
-                            context
-                                .is_none()
-                                .then(|| self.prose_layout.fences.get(&index).copied())
-                                .flatten(),
-                        ),
+                        (key, item, prose_start, references.cloned()),
                         growing && (!reader_only || coordinated),
                         theme,
                         |old, new| known_append(handle.as_ref(), &self.logical_prose, old, new),
@@ -8453,6 +8494,23 @@ impl Runtime {
         // Dropping the old client's interest also drops its resident body
         // synchronously. A concurrent disconnect is handled by Resume itself.
         let _ = self.present();
+        if self
+            .prose_layout
+            .missing_prefix
+            .values()
+            .any(|status| *status == logical_prose::MissingPrefix::Reading)
+        {
+            for status in Arc::make_mut(&mut self.prose_layout)
+                .missing_prefix
+                .values_mut()
+            {
+                *status = logical_prose::MissingPrefix::Unavailable;
+            }
+            if self.visible.load(Ordering::Relaxed) {
+                let snapshot = self.snapshot.clone();
+                self.prepare_transcript_cache(&snapshot);
+            }
+        }
     }
 
     /// Tells the connection whether to keep the card's snapshot current.

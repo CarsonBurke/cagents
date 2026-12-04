@@ -412,6 +412,14 @@ type TextCopyPending =
     Arc<Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<super::TextCopyPage, String>>>>>;
 const TEXT_COPY_TIMEOUT: Duration = Duration::from_secs(40);
 
+struct TextCopyReservation<'a>(&'a AtomicUsize);
+
+impl Drop for TextCopyReservation<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A daemon timestamp paired with local receipt time. It survives delayed UI
 /// hydration and advances while the provider is quiet without relying on the
 /// display machine's wall clock.
@@ -1429,15 +1437,12 @@ fn text_copy_response(
     }
 }
 
-fn append_text_copy_page(
+fn text_copy_page_end(
     source: &super::TextCopySource,
-    text: &mut String,
-    page: super::TextCopyPage,
-) -> Result<(), String> {
-    if source.bytes > super::TEXT_COPY_LIMIT_BYTES as u64 {
-        return Err("Text copy exceeds the supported byte limit".into());
-    }
-    if page.source != *source || page.offset != text.len() as u64 {
+    offset: u64,
+    page: &super::TextCopyPage,
+) -> Result<u64, String> {
+    if page.source != *source || page.offset != offset {
         return Err("Text copy source or page offset changed".into());
     }
     let bytes = page.text.len();
@@ -1452,8 +1457,7 @@ fn append_text_copy_page(
     {
         return Err("Invalid text copy page length or completion marker".into());
     }
-    text.push_str(&page.text);
-    Ok(())
+    Ok(end)
 }
 
 enum HandshakeError {
@@ -4252,29 +4256,60 @@ impl ClientHandle {
         if source.bytes > super::TEXT_COPY_LIMIT_BYTES as u64 {
             return Err("Text copy exceeds the supported byte limit".into());
         }
+        let _reservation = self.reserve_text_copy()?;
+        let mut text = String::new();
+        text.try_reserve_exact(source.bytes as usize)
+            .map_err(|_| "Could not allocate text copy buffer".to_string())?;
+        self.visit_text_copy_pages(
+            source,
+            || deadline,
+            |page| {
+                text.push_str(page);
+                true
+            },
+        )?;
+        Ok(text)
+    }
+
+    /// Read a saved conversation prefix a page at a time without assembling
+    /// it in memory. Call off the UI thread. Returning false cancels the read
+    /// with an error, so only success indicates the whole prefix was visited.
+    pub fn visit_conversation_text_pages(
+        &self,
+        source: super::TextCopySource,
+        visit: impl FnMut(&str) -> bool,
+    ) -> Result<(), String> {
+        if source.scope != super::TextCopyScope::Conversation {
+            return Err(super::TEXT_COPY_UNAVAILABLE.into());
+        }
+        let _reservation = self.reserve_text_copy()?;
+        self.visit_text_copy_pages(source, || Instant::now() + TEXT_COPY_TIMEOUT, visit)
+    }
+
+    fn reserve_text_copy(&self) -> Result<TextCopyReservation<'_>, String> {
         self.inner
             .text_copies
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < 2).then_some(count + 1)
             })
             .map_err(|_| "Text copy request capacity reached".to_string())?;
-        struct Reservation<'a>(&'a AtomicUsize);
-        impl Drop for Reservation<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        let _reservation = Reservation(&self.inner.text_copies);
-        let mut text = String::new();
-        text.try_reserve_exact(source.bytes as usize)
-            .map_err(|_| "Could not allocate text copy buffer".to_string())?;
+        Ok(TextCopyReservation(&self.inner.text_copies))
+    }
+
+    fn visit_text_copy_pages(
+        &self,
+        source: super::TextCopySource,
+        deadline: impl Fn() -> Instant,
+        mut visit: impl FnMut(&str) -> bool,
+    ) -> Result<(), String> {
         let disconnected = "Chat is disconnected; text copy is unavailable";
+        let mut offset = 0;
         loop {
+            let deadline = deadline();
             if !self.is_connected() {
                 return Err(disconnected.into());
             }
             text_copy_remaining(deadline)?;
-            let offset = text.len() as u64;
             let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
             let (reply, response) = crossbeam_channel::bounded(1);
             {
@@ -4307,9 +4342,12 @@ impl ClientHandle {
                 .remove(&id);
             let page = result?;
             text_copy_remaining(deadline)?;
-            append_text_copy_page(&source, &mut text, page)?;
-            if text.len() as u64 == source.bytes {
-                return Ok(text);
+            offset = text_copy_page_end(&source, offset, &page)?;
+            if !visit(&page.text) {
+                return Err("Text copy read cancelled".into());
+            }
+            if page.done {
+                return Ok(());
             }
         }
     }

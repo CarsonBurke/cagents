@@ -196,11 +196,6 @@ fn copy_page(
     if source.scope != TextCopyScope::Conversation || source.cache != cache {
         return Err(crate::chat::TEXT_COPY_UNAVAILABLE.into());
     }
-    if source.bytes > crate::chat::TEXT_COPY_LIMIT_BYTES as u64 {
-        return Err(
-            "This text exceeds the 32 MiB clipboard limit; use its provider transcript".into(),
-        );
-    }
     let record: Option<(String, i64, u64, u64)> = db
         .query_row(
             "SELECT item,field,revision,bytes FROM copy_sources WHERE token=?1",
@@ -218,15 +213,18 @@ fn copy_page(
     if offset > source.bytes {
         return Err("Invalid text copy range".into());
     }
+    // A Markdown prefix scan can visit more than the clipboard may collect.
+    // The requested end is checked against storage and each reply stays bounded.
+    let limit = usize::try_from(source.bytes).map_err(|_| "Invalid text copy range")?;
     let start = usize::try_from(offset).map_err(|_| "Invalid text copy offset")?;
     let mut end = start
         .saturating_add(crate::chat::TEXT_COPY_PAGE_BYTES)
-        .min(source.bytes as usize);
+        .min(limit);
     let mut bytes = read_field(db, &id, field, start, end)?;
     if bytes.len() != end - start {
         return Err(crate::chat::TEXT_COPY_UNAVAILABLE.into());
     }
-    if end < source.bytes as usize {
+    if end < limit {
         while std::str::from_utf8(&bytes).is_err_and(|error| error.error_len().is_none()) {
             bytes.pop();
             end -= 1;
@@ -240,7 +238,7 @@ fn copy_page(
         source: source.clone(),
         offset,
         text,
-        done: end == source.bytes as usize,
+        done: end == limit,
     })
 }
 
@@ -248,7 +246,7 @@ fn copy_page(
 mod tests {
     use super::*;
 
-    fn item(id: &str, text: &str) -> Item {
+    fn item(id: &str, text: impl Into<String>) -> Item {
         Item {
             id: id.into(),
             role: Role::Assistant,
@@ -409,6 +407,29 @@ mod tests {
         assert!(window.items.iter().all(|item| item.id != "larger"));
         let descriptor = store.copy_projection.last().unwrap().clone().unwrap();
         assert_eq!(read(&store, &descriptor).unwrap(), large);
+    }
+
+    #[test]
+    fn conversation_pages_are_bounded_even_beyond_the_clipboard_limit() {
+        use crate::chat::{TEXT_COPY_LIMIT_BYTES, TEXT_COPY_PAGE_BYTES};
+
+        let mut store = Store::new().unwrap();
+        let mut body = String::with_capacity(TEXT_COPY_LIMIT_BYTES + "終わり".len());
+        body.extend(std::iter::repeat_n('x', TEXT_COPY_LIMIT_BYTES));
+        body.push_str("終わり");
+        let bytes = body.len() as u64;
+        store.apply(Event::Item(item("long-answer", body))).unwrap();
+        let descriptor = store.copy_parent_source("long-answer").unwrap().unwrap();
+        assert_eq!(descriptor.bytes, bytes);
+
+        let first = store.text_copy(&descriptor, 0).unwrap();
+        assert_eq!(first.text.len(), TEXT_COPY_PAGE_BYTES);
+        assert!(!first.done);
+        let last = store
+            .text_copy(&descriptor, TEXT_COPY_LIMIT_BYTES as u64)
+            .unwrap();
+        assert_eq!(last.text, "終わり");
+        assert!(last.done);
     }
 
     #[test]

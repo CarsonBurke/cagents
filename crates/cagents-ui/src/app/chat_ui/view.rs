@@ -7242,7 +7242,7 @@ impl Runtime {
                     aliases.push(scroll::item_id(&item.id));
                     let footer = match (part, cached) {
                         (TurnPart::Prose(_), Some(cached)) => {
-                            self.prose_action_footer(placed.index, item, cached, placed.slot)
+                            self.prose_action_footer(item, cached, placed.slot)
                         }
                         _ => 0.0,
                     };
@@ -7839,16 +7839,7 @@ impl Runtime {
 
     /// The room a prose row leaves under it for its hover actions. A
     /// coordination row carries its actions in its context menu instead.
-    fn prose_action_footer(
-        &self,
-        index: usize,
-        item: &chat::Item,
-        cached: &CachedItem,
-        slot: turn::Slot,
-    ) -> f32 {
-        if self.prose_continues(index, slot) {
-            return 0.0;
-        }
+    fn prose_action_footer(&self, item: &chat::Item, cached: &CachedItem, slot: turn::Slot) -> f32 {
         if slot == turn::Slot::Thinking
             && !(self.row_expanded(item)
                 && cached
@@ -9260,23 +9251,22 @@ impl Runtime {
         TEXT_VIEWS.with(|built| built.set(built.get() + 1));
         let target = self.target;
         let prose_actions = |body| {
-            let actions = self.message_copy(item);
-            let pinned = self.row_copy_note_shown(item);
-            if self.prose_continues(index, slot) {
-                // Keep Copy on every visible portion of a long answer. Its
-                // hover controls take no space between its paragraphs.
-                super::hover::over_pinned(
-                    body,
-                    widget::container(actions)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .align_x(Alignment::End)
-                        .align_y(Alignment::End),
-                    pinned,
+            let (body, alignment) = if self.prose_continues(index, slot) {
+                // Keep the same text measure even when a short fragment or
+                // a copy status needs less or more room than its body.
+                (
+                    widget::container(body).width(Length::Fill).into(),
+                    Alignment::End,
                 )
             } else {
-                message_actions(body, actions, Alignment::Start, pinned)
-            }
+                (body, Alignment::Start)
+            };
+            message_actions(
+                body,
+                self.message_copy(item),
+                alignment,
+                self.row_copy_note_shown(item),
+            )
         };
         if slot == turn::Slot::Commentary {
             // Notes written between steps recede, so the answer the turn

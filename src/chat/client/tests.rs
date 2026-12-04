@@ -6419,9 +6419,8 @@ fn text_copy_pages_require_exact_identity_contiguous_bytes_and_completion() {
         text: "猫".into(),
         done: false,
     };
-    let mut text = String::new();
-    append_text_copy_page(&source, &mut text, first.clone()).unwrap();
-    assert_eq!(text, "猫");
+    let offset = text_copy_page_end(&source, 0, &first).unwrap();
+    assert_eq!(offset, 3);
     let last = super::super::TextCopyPage {
         source: source.clone(),
         offset: 3,
@@ -6461,18 +6460,16 @@ fn text_copy_pages_require_exact_identity_contiguous_bytes_and_completion() {
     changed.text = "x".into();
     bad_pages.push(changed);
     for page in bad_pages {
-        assert!(append_text_copy_page(&source, &mut text, page).is_err());
-        assert_eq!(text, "猫", "invalid pages must not publish partial data");
+        assert!(text_copy_page_end(&source, offset, &page).is_err());
     }
-    append_text_copy_page(&source, &mut text, last).unwrap();
-    assert_eq!(text, "猫犬");
+    assert_eq!(text_copy_page_end(&source, offset, &last).unwrap(), 6);
 
     let large = text_copy_source(2, (super::super::TEXT_COPY_PAGE_BYTES + 1) as u64);
     assert!(
-        append_text_copy_page(
+        text_copy_page_end(
             &large,
-            &mut String::new(),
-            super::super::TextCopyPage {
+            0,
+            &super::super::TextCopyPage {
                 source: large.clone(),
                 offset: 0,
                 text: "x".repeat(super::super::TEXT_COPY_PAGE_BYTES + 1),
@@ -6482,10 +6479,10 @@ fn text_copy_pages_require_exact_identity_contiguous_bytes_and_completion() {
         .is_err()
     );
     let empty = text_copy_source(3, 0);
-    append_text_copy_page(
+    text_copy_page_end(
         &empty,
-        &mut String::new(),
-        super::super::TextCopyPage {
+        0,
+        &super::super::TextCopyPage {
             source: empty.clone(),
             offset: 0,
             text: String::new(),
@@ -6493,21 +6490,101 @@ fn text_copy_pages_require_exact_identity_contiguous_bytes_and_completion() {
         },
     )
     .unwrap();
-    let over_limit = text_copy_source(4, super::super::TEXT_COPY_LIMIT_BYTES as u64 + 1);
-    assert!(
-        append_text_copy_page(
-            &over_limit,
-            &mut String::new(),
-            super::super::TextCopyPage {
-                source: over_limit.clone(),
-                offset: 0,
-                text: String::new(),
-                done: false,
-            }
-        )
-        .is_err()
-    );
     assert!(text_copy_remaining(Instant::now()).is_err());
+}
+
+#[test]
+fn a_conversation_prefix_can_visit_pages_over_the_clipboard_limit_and_cancel() {
+    use super::super::{TEXT_COPY_LIMIT_BYTES, TextCopyPage, TextCopyScope};
+
+    let source = super::super::TextCopySource {
+        scope: TextCopyScope::Conversation,
+        ..text_copy_source(1, TEXT_COPY_LIMIT_BYTES as u64 + 1)
+    };
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let (finished, finish) = crossbeam_channel::bounded(1);
+    let expected = source.clone();
+    let worker = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        handoff_handshake(&mut server, &mut codec);
+        let start: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatStart { session, .. } = start.request else {
+            panic!("start expected");
+        };
+        let chat_id = session.id;
+        handoff_reply(
+            &mut server,
+            &mut codec,
+            Some(start.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::ChatAttached {
+                    session,
+                    snapshot: Snapshot::default(),
+                },
+            },
+        );
+        for (start, text) in [(0, "猫"), (3, "犬")] {
+            let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            let ClientRequest::ChatCommand {
+                chat_id: requested_chat,
+                command: Command::ReadTextCopy { source, offset },
+            } = request.request
+            else {
+                panic!("prefix page expected");
+            };
+            assert_eq!(requested_chat, chat_id);
+            assert_eq!(source, expected);
+            assert_eq!(offset, start);
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                Some(request.request_id),
+                &handoff_proof(),
+                ServerMessage::Response {
+                    response: ServerResponse::ChatTextCopy {
+                        chat_id,
+                        page: TextCopyPage {
+                            source,
+                            offset,
+                            text: text.into(),
+                            done: false,
+                        },
+                    },
+                },
+            );
+        }
+        finish.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let client = ClientHandle::connect_on(
+        client,
+        omp_card(None, None),
+        Intent::Start,
+        None,
+        false,
+        None,
+        None,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert!(
+        client
+            .copy_text(source.clone())
+            .unwrap_err()
+            .contains("limit")
+    );
+    let mut visited = String::new();
+    let result = client.visit_conversation_text_pages(source, |page| {
+        visited.push_str(page);
+        visited.len() < 6
+    });
+    assert_eq!(result, Err("Text copy read cancelled".into()));
+    assert_eq!(visited, "猫犬");
+    assert!(client.inner.text_copy_pending.lock().unwrap().is_empty());
+    assert_eq!(client.inner.text_copies.load(Ordering::Acquire), 0);
+    finished.send(()).unwrap();
+    worker.join().unwrap();
 }
 
 #[test]
