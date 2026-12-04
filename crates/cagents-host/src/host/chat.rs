@@ -3436,6 +3436,8 @@ fn start_publishing(
         }
         if let Some((previous, current)) = &replacing {
             previous.require_current(host)?;
+            super::agent_execution::flush_observations(host, previous.source.id, previous.instance)
+                .map_err(retryable_unavailable)?;
             archive_completed_queue(
                 host,
                 &previous.source,
@@ -6008,10 +6010,6 @@ fn archive_completed_queue(
     if handle.actor_identity().is_some() || handle.is_read_only_history() {
         return Ok(());
     }
-    // A completed local writer can still have a run outcome awaiting the
-    // registry. Keep the exact resident until its final evidence commits.
-    super::agent_execution::flush_observations(host, original.id, execution)
-        .map_err(retryable_unavailable)?;
     let archive = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         Arc::clone(&state.exited_queue_archive)
@@ -7243,6 +7241,8 @@ fn close_captured_with_startup(
         unavailable("Exact native final snapshot is unavailable; retirement remains unconfirmed")
     })?;
     target.require_current(host)?;
+    super::agent_execution::flush_observations(host, chat_id, target.instance)
+        .map_err(retryable_unavailable)?;
     let (current, retained, pending_cleanup, registered_codex_pair) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state
@@ -7976,7 +7976,7 @@ pub(super) fn stop_failed_upgrade_restore(
     preserve_notices: bool,
 ) -> Result<(), String> {
     let id = saved.source.id;
-    let (handle, terminal, session) = {
+    let (target, terminal, session) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state.chats.get(&id);
         let session = record
@@ -8009,17 +8009,15 @@ pub(super) fn stop_failed_upgrade_restore(
             }
             (_, None) => None,
         };
-        (
-            record.map(|record| record.handle.clone()),
-            terminal,
-            session,
-        )
+        (record.map(CloseTarget::from_record), terminal, session)
     };
-    if let Some(handle) = &handle {
+    if let Some(target) = &target {
+        let handle = &target.handle;
         handle.close()?;
         if !handle.is_completed() {
             return Err("The failed restart's provider teardown did not complete".into());
         }
+        super::agent_execution::flush_observations(host, id, target.instance)?;
         if handle.actor_identity().is_some() {
             // The previous agent binding still belongs to the checkpoint.
             retained_actor::finish_failed_upgrade_restart(host, handle, &session)?;
@@ -8042,8 +8040,8 @@ pub(super) fn stop_failed_upgrade_restore(
         {
             return Err("The failed restart's startup has not settled".into());
         }
-        match (&handle, state.chats.get(&id)) {
-            (Some(handle), Some(record)) if record.handle.same_attachment(handle) => {}
+        match (&target, state.chats.get(&id)) {
+            (Some(target), Some(record)) if target.matches(record) => {}
             (None, None) => {}
             _ => return Err("The failed restart's actor changed while it was stopped".into()),
         }

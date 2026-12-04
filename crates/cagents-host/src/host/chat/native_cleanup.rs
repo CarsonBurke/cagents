@@ -209,7 +209,7 @@ fn close_retained_inner(
                     .ok_or("The completed native actor does not match this exact descriptor")?;
                 archived_source = Some((store, observed));
             }
-            Some(record.handle.clone())
+            Some(super::CloseTarget::from_record(record))
         } else {
             None
         };
@@ -254,14 +254,16 @@ fn close_retained_inner(
             if state.proof() != &proof
                 || state.shutting_down
                 || !state.chats.get(&source.id).is_some_and(|record| {
-                    actor
-                        .as_ref()
-                        .is_some_and(|actor| record.handle.same_attachment(actor))
+                    actor.as_ref().is_some_and(|actor| actor.matches(record))
                         && record.current_session() == observed
                 })
             {
                 return Err("The exact hosted attachment changed before native cleanup".into());
             }
+        }
+        if let Some(actor) = &actor {
+            actor.require_current(host).map_err(|error| error.message)?;
+            super::super::agent_execution::flush_observations(host, source.id, actor.instance)?;
         }
         local_startup = super::retained_actor::prove_local_startup_closed(host, source, &named)?;
         let socket = registry::socket(&registry::directory(Kind::Native)?, source.id);
@@ -515,11 +517,10 @@ fn close_retained_inner(
             return Err("The exact hosted attachment changed during native cleanup; replacement was preserved".into());
         }
         if let Some(actor) = actor {
-            if state
-                .chats
-                .get(&source.id)
-                .is_some_and(|record| !record.handle.same_actor(&actor))
-            {
+            if state.chats.get(&source.id).is_some_and(|record| {
+                record.execution_instance != actor.instance
+                    || !record.handle.same_actor(&actor.handle)
+            }) {
                 return Err(
                     "The native actor was replaced during cleanup; its replacement was retained"
                         .into(),
