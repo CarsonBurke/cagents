@@ -3,8 +3,8 @@ use crate::{
     chat::{ExitedQueue, Session},
     model::{BootId, TerminalId},
     terminal_ipc::{
-        EXITED_QUEUE_PAGE_BYTES, ExitedQueuePage, MAX_EXITED_QUEUE_BYTES, ProtocolError,
-        read_frame, write_frame,
+        EXITED_QUEUE_PAGE_BYTES, ExitedQueuePage, FrameError, MAX_EXITED_QUEUE_BYTES,
+        ProtocolError, read_frame, write_frame,
     },
 };
 use sha2::{Digest, Sha256};
@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read, Seek, Write},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant, SystemTime},
@@ -752,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_quarantines_corrupt_receipts_and_restores_the_others() {
+    fn archive_reaps_corrupt_receipts_and_old_quarantine() {
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
         let source = archived_source();
         let archive = Archive::new(root.path(), "b".into());
@@ -779,7 +779,7 @@ mod tests {
                     .join(format!("{}.receipt", receipt.execution));
                 let file = staged.persist(&path).unwrap();
                 match case {
-                    0 => file.write_all_at(&[2], RECEIPT_MAGIC.len() as u64).unwrap(),
+                    0 => file.write_all_at(&[0], RECEIPT_MAGIC.len() as u64).unwrap(),
                     1 => file.write_all_at(b"y", offset).unwrap(),
                     2 => file.set_len(2).unwrap(),
                     _ => (),
@@ -787,6 +787,8 @@ mod tests {
                 (path, other)
             })
             .collect();
+        let quarantined = storage.directory.join("old.invalid");
+        fs::write(&quarantined, b"previously quarantined").unwrap();
         drop(archive);
         let successor = Archive::new(root.path(), "b".into());
         for (path, other) in damaged {
@@ -795,8 +797,9 @@ mod tests {
                 ReceiptLookup::MissingSource
             );
             assert!(!path.exists());
-            assert!(path.with_extension("invalid").is_file());
+            assert!(!path.with_extension("invalid").exists());
         }
+        assert!(!quarantined.exists());
         assert_eq!(
             successor.read(&source, Some(good)).unwrap(),
             ReceiptLookup::Found(b"good".to_vec())
@@ -809,19 +812,38 @@ mod tests {
     }
 
     #[test]
-    fn archive_recreates_a_removed_directory_and_replaces_its_stale_index() {
+    fn archive_recreates_a_removed_directory_and_republishes_open_receipts() {
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
         let source = archived_source();
         let archive = Archive::new(root.path(), "b".into());
-        let retain =
-            |execution| archive.retain(source.clone(), source.clone(), execution, [0; 32], b"x");
-        retain(Uuid::new_v4()).unwrap();
-        fs::remove_dir_all(&archive.storage.as_ref().unwrap().directory).unwrap();
+        let previous = Uuid::new_v4();
+        archive
+            .retain(
+                source.clone(),
+                source.clone(),
+                previous,
+                [0; 32],
+                b"held earlier",
+            )
+            .unwrap();
+        let directory = &archive.storage.as_ref().unwrap().directory;
+        fs::remove_dir_all(directory).unwrap();
+        // Another process may already have re-created the path between writes.
+        crate::secure_file::prepare_private_directory(directory).unwrap();
+        let mut other = source.clone();
+        other.id = TerminalId::new();
         let execution = Uuid::new_v4();
-        retain(execution).unwrap();
+        archive
+            .retain(other.clone(), other.clone(), execution, [0; 32], b"x")
+            .unwrap();
+        drop(archive);
         let successor = Archive::new(root.path(), "b".into());
         assert_eq!(
-            successor.read(&source, Some(execution)).unwrap(),
+            successor.read(&source, Some(previous)).unwrap(),
+            ReceiptLookup::Found(b"held earlier".to_vec())
+        );
+        assert_eq!(
+            successor.read(&other, Some(execution)).unwrap(),
             ReceiptLookup::Found(b"x".to_vec())
         );
     }
@@ -847,8 +869,45 @@ mod tests {
         let initial: Vec<_> = (0..MAX_ARCHIVED_RECEIPTS)
             .map(|i| retain(&archive, i))
             .collect();
+        let storage = archive.storage.as_ref().unwrap();
+        let future_id = Uuid::new_v4();
+        let future = storage.directory.join(format!("{future_id}.receipt"));
+        let future_bytes = [&RECEIPT_MAGIC[..], &[RECEIPT_V1 + 1], b"future layout"].concat();
+        let mut staged = storage.temporary().unwrap();
+        staged.write_all(&future_bytes).unwrap();
+        let file = staged.persist(&future).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+
+        let over_limit = storage
+            .directory
+            .join(format!("{}.receipt", Uuid::new_v4()));
+        let mut staged = storage.temporary().unwrap();
+        staged.write_all(&RECEIPT_MAGIC).unwrap();
+        staged.write_all(&[RECEIPT_V1]).unwrap();
+        let file = staged.persist(&over_limit).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
         drop(archive);
         let successor = Archive::new(root.path(), "b".into());
+        assert!(matches!(
+            successor.read(&initial[0].0, None).unwrap(),
+            ReceiptLookup::Found(_)
+        ));
+        assert!(!over_limit.exists());
+        assert_eq!(fs::read(&future).unwrap(), future_bytes);
+        let mut conflicting = archived_source();
+        conflicting.id = TerminalId::new();
+        assert!(
+            successor
+                .retain(conflicting.clone(), conflicting, future_id, [0; 32], b"x")
+                .is_err()
+        );
+        assert_eq!(fs::read(&future).unwrap(), future_bytes);
+        assert_eq!(
+            successor.state.lock().unwrap().entries.len(),
+            MAX_ARCHIVED_RECEIPTS
+        );
         assert!(matches!(
             successor.read(&initial[0].0, None).unwrap(),
             ReceiptLookup::Found(_)
@@ -882,9 +941,7 @@ mod tests {
             .disk_bytes();
         {
             let _writer = successor.writer.lock().unwrap();
-            successor
-                .make_room(MAX_PENDING_BYTES - newest_bytes)
-                .unwrap();
+            successor.trim(newest_bytes).unwrap();
         }
         assert_eq!(successor.state.lock().unwrap().entries.len(), 1);
         drop(successor);
@@ -897,6 +954,51 @@ mod tests {
             restarted.read(&newest, None).unwrap(),
             ReceiptLookup::Found(_)
         ));
+    }
+
+    #[test]
+    fn restore_keeps_smaller_receipts_that_fit_after_a_byte_limit_eviction() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let archive = Archive::new(root.path(), "b".into());
+        let mut ids = Vec::new();
+        for (index, payload) in [
+            &b"a"[..],
+            &b"too large for the remaining budget"[..],
+            &b"b"[..],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut source = archived_source();
+            source.id = TerminalId::new();
+            let execution = Uuid::new_v4();
+            archive
+                .retain(source.clone(), source, execution, [0; 32], payload)
+                .unwrap();
+            let state = archive.state.lock().unwrap();
+            let entry = state.entries.last().unwrap();
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1);
+            entry
+                .file
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            ids.push((execution, entry.disk_bytes()));
+        }
+        let storage = archive.storage.as_ref().unwrap();
+        let restored = storage.load(ids[0].1 + ids[2].1).unwrap();
+        assert_eq!(
+            restored
+                .iter()
+                .map(|entry| entry.receipt.execution)
+                .collect::<Vec<_>>(),
+            [ids[0].0, ids[2].0]
+        );
+        assert!(
+            !storage
+                .directory
+                .join(format!("{}.receipt", ids[1].0))
+                .exists()
+        );
     }
 
     #[test]
@@ -998,7 +1100,7 @@ const CHECKSUM_BYTES: usize = 32;
 
 #[derive(Default)]
 struct ArchiveState {
-    loaded: bool,
+    directory: Option<File>,
     entries: Vec<ArchivedTransfer>,
     returned: BTreeSet<Uuid>,
     bytes: usize,
@@ -1039,11 +1141,25 @@ impl ArchivedTransfer {
     fn disk_bytes(&self) -> usize {
         self.offset as usize + self.receipt.size + CHECKSUM_BYTES
     }
+
+    fn verify(&mut self) -> io::Result<()> {
+        self.file.rewind()?;
+        let mut checksum = Sha256::new();
+        let length = (self.disk_bytes() - CHECKSUM_BYTES) as u64;
+        if io::copy(&mut (&mut self.file).take(length), &mut checksum)? != length {
+            return Err(invalid_receipt("truncated completed queue receipt"));
+        }
+        let mut expected = [0; CHECKSUM_BYTES];
+        self.file.read_exact(&mut expected)?;
+        if <[u8; CHECKSUM_BYTES]>::from(checksum.finalize()) != expected {
+            return Err(invalid_receipt("completed queue receipt checksum mismatch"));
+        }
+        Ok(())
+    }
 }
 
 impl Storage {
-    fn load(&self) -> io::Result<Vec<ArchivedTransfer>> {
-        crate::secure_file::prepare_private_directory(&self.directory)?;
+    fn load(&self, byte_limit: usize) -> io::Result<Vec<ArchivedTransfer>> {
         let mut candidates = Vec::new();
         for entry in fs::read_dir(&self.directory)? {
             let entry = match entry {
@@ -1058,24 +1174,16 @@ impl Storage {
                 continue;
             };
             let path = entry.path();
-            if name.starts_with(STAGING_PREFIX) {
-                // The runtime lease excludes another publisher. A daemon
-                // killed before rename can only have left an unpublished file.
-                if let Err(error) = unlink(&path) {
-                    tracing::warn!(%error, path = %path.display(), "could not clear an unpublished queue receipt");
-                }
+            // The runtime lease excludes another publisher. Neither abandoned
+            // staging files nor receipts quarantined by older daemons can replay.
+            if name.starts_with(STAGING_PREFIX) || name.ends_with(".invalid") {
+                Self::discard(&path);
                 continue;
             }
             let Some(id) = name.strip_suffix(".receipt") else {
                 continue;
             };
-            let Ok(execution) = Uuid::parse_str(id) else {
-                Self::quarantine(
-                    &path,
-                    &invalid_receipt("invalid completed queue receipt name"),
-                );
-                continue;
-            };
+            let execution = Uuid::parse_str(id).ok();
             let modified = entry
                 .metadata()
                 .and_then(|metadata| metadata.modified())
@@ -1085,14 +1193,32 @@ impl Storage {
         candidates.sort_unstable();
         let mut entries = Vec::new();
         let mut bytes = 0;
-        let mut full = false;
-        // Keep the newest suffix without opening every receipt at once.
+        // Verify only receipts that fit, starting with the newest. Once full,
+        // the fixed prefix is enough to distinguish newer formats we must keep.
         for (_, path, execution) in candidates.into_iter().rev() {
-            let entry = match Self::open(&path, execution) {
-                Ok(entry) => entry,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            let file = match Self::open(&path) {
+                Ok(Some(file)) => file,
+                Ok(None) => continue,
                 Err(error) => {
-                    Self::quarantine(&path, &error);
+                    Self::handle_unreadable(&path, error)?;
+                    continue;
+                }
+            };
+            let Some(execution) = execution else {
+                Self::discard_invalid(
+                    &path,
+                    &invalid_receipt("invalid completed queue receipt name"),
+                );
+                continue;
+            };
+            if entries.len() == MAX_ARCHIVED_RECEIPTS || bytes == byte_limit {
+                Self::evict_on_load(&path, execution);
+                continue;
+            }
+            let mut entry = match Self::read_header(file, &path, execution) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    Self::handle_unreadable(&path, error)?;
                     continue;
                 }
             };
@@ -1107,10 +1233,12 @@ impl Storage {
                 Self::discard(&path);
                 continue;
             }
-            full |= entries.len() == MAX_ARCHIVED_RECEIPTS
-                || bytes + entry.disk_bytes() > MAX_PENDING_BYTES;
-            if full {
-                Self::discard(&path);
+            if bytes + entry.disk_bytes() > byte_limit {
+                Self::evict_on_load(&path, execution);
+                continue;
+            }
+            if let Err(error) = entry.verify() {
+                Self::handle_unreadable(&path, error)?;
                 continue;
             }
             bytes += entry.disk_bytes();
@@ -1120,17 +1248,30 @@ impl Storage {
         Ok(entries)
     }
 
-    fn open(path: &Path, execution: Uuid) -> io::Result<ArchivedTransfer> {
+    fn open(path: &Path) -> io::Result<Option<File>> {
         let mut file = crate::secure_file::open_existing_private_file_readonly(path)?;
         let mut magic = [0; RECEIPT_MAGIC.len()];
         let mut version = [0];
         file.read_exact(&mut magic)?;
         file.read_exact(&mut version)?;
+        if magic == RECEIPT_MAGIC && version[0] > RECEIPT_V1 {
+            return Ok(None);
+        }
         if magic != RECEIPT_MAGIC || version != [RECEIPT_V1] {
             return Err(invalid_receipt("unknown completed queue receipt version"));
         }
+        Ok(Some(file))
+    }
+
+    fn read_header(mut file: File, path: &Path, execution: Uuid) -> io::Result<ArchivedTransfer> {
         let receipt: Receipt = read_frame(&mut file)
-            .map_err(io::Error::other)?
+            .map_err(|error| match error {
+                FrameError::Io(error) => error,
+                FrameError::InvalidLength { .. } | FrameError::InvalidPayload(_) => {
+                    io::Error::new(io::ErrorKind::InvalidData, error)
+                }
+                FrameError::Allocation { .. } => io::Error::other(error),
+            })?
             .ok_or_else(|| invalid_receipt("missing completed queue receipt header"))?;
         let offset = file.stream_position()?;
         if receipt.execution != execution
@@ -1142,14 +1283,6 @@ impl Storage {
         let content_bytes = offset + receipt.size as u64;
         if file.metadata()?.len() != content_bytes + CHECKSUM_BYTES as u64 {
             return Err(invalid_receipt("invalid completed queue receipt length"));
-        }
-        file.rewind()?;
-        let mut checksum = Sha256::new();
-        io::copy(&mut (&mut file).take(content_bytes), &mut checksum)?;
-        let mut expected = [0; CHECKSUM_BYTES];
-        file.read_exact(&mut expected)?;
-        if <[u8; CHECKSUM_BYTES]>::from(checksum.finalize()) != expected {
-            return Err(invalid_receipt("completed queue receipt checksum mismatch"));
         }
         Ok(ArchivedTransfer {
             receipt,
@@ -1166,9 +1299,7 @@ impl Storage {
         let mut checksum = Sha256::new();
         checksum.update(&header);
         checksum.update(bytes);
-        let mut staged = tempfile::Builder::new()
-            .prefix(STAGING_PREFIX)
-            .tempfile_in(&self.directory)?;
+        let mut staged = self.temporary()?;
         staged.write_all(&header)?;
         staged.write_all(bytes)?;
         staged.write_all(&checksum.finalize())?;
@@ -1176,19 +1307,60 @@ impl Storage {
         Ok((staged, header.len() as u64))
     }
 
-    fn quarantine(path: &Path, error: &io::Error) {
+    fn temporary(&self) -> io::Result<tempfile::NamedTempFile> {
+        tempfile::Builder::new()
+            .prefix(STAGING_PREFIX)
+            .tempfile_in(&self.directory)
+    }
+
+    fn republish(&self, mut file: File, size: usize, path: &Path) -> io::Result<File> {
+        let mut staged = self.temporary()?;
+        file.rewind()?;
+        if io::copy(&mut (&mut file).take(size as u64), &mut staged)? != size as u64 {
+            return Err(invalid_receipt("truncated completed queue receipt"));
+        }
+        staged
+            .as_file()
+            .set_times(fs::FileTimes::new().set_modified(file.metadata()?.modified()?))?;
+        staged.as_file().sync_all()?;
+        staged
+            .persist_noclobber(path)
+            .map_err(|failure| failure.error)
+    }
+
+    fn discard_invalid(path: &Path, error: &io::Error) {
         tracing::warn!(%error, path = %path.display(), "ignored unreadable completed queue receipt");
-        if let Err(error) = fs::rename(path, path.with_extension("invalid"))
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(%error, path = %path.display(), "could not quarantine completed queue receipt");
+        Self::discard(path);
+    }
+
+    fn handle_unreadable(path: &Path, error: io::Error) -> io::Result<()> {
+        match error.kind() {
+            io::ErrorKind::NotFound => (),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+                Self::discard_invalid(path, &error);
+            }
+            kind if kind == io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(libc::ELOOP) =>
+            {
+                tracing::warn!(%error, path = %path.display(), "could not open completed queue receipt");
+            }
+            _ => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn evict_on_load(path: &Path, execution: Uuid) {
+        if Self::discard(path) {
+            tracing::warn!(%execution, "evicted unreturned completed queue receipt at archive capacity");
         }
     }
 
-    fn discard(path: &Path) {
+    fn discard(path: &Path) -> bool {
         if let Err(error) = unlink(path) {
-            tracing::warn!(%error, path = %path.display(), "could not evict completed queue receipt");
+            tracing::warn!(%error, path = %path.display(), "could not remove completed queue receipt file");
+            return false;
         }
+        true
     }
 }
 
@@ -1206,21 +1378,98 @@ impl Archive {
     // The writer serializes restore, publication and acknowledgement. Keep
     // filesystem operations outside the index lock, which HostState also uses.
     fn load(&self) -> io::Result<()> {
-        let loaded = self.state.lock().unwrap_or_else(|e| e.into_inner()).loaded;
         if let Some(storage) = &self.storage
-            && !loaded
+            && !self.is_loaded()
         {
-            self.restore(storage)?;
+            crate::secure_file::prepare_private_directory(&storage.directory)?;
+            let directory = File::open(&storage.directory)?;
+            let entries = storage.load(MAX_PENDING_BYTES)?;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.bytes = entries.iter().map(ArchivedTransfer::disk_bytes).sum();
+            state.entries = entries;
+            state.directory = Some(directory);
         }
         Ok(())
     }
 
-    fn restore(&self, storage: &Storage) -> io::Result<()> {
-        let entries = storage.load()?;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.bytes = entries.iter().map(ArchivedTransfer::disk_bytes).sum();
-        state.entries = entries;
-        state.loaded = true;
+    fn is_loaded(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .directory
+            .is_some()
+    }
+
+    fn recover_directory(&self, storage: &Storage) -> io::Result<()> {
+        let current = crate::secure_file::reject_symlink_components(&storage.directory)
+            .and_then(|()| crate::secure_file::validate_owned_directory(&storage.directory));
+        match current {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                crate::secure_file::prepare_private_directory(&storage.directory)?;
+            }
+            Err(error) => return Err(error),
+        }
+        let directory = File::open(&storage.directory)?;
+        let named = directory.metadata()?;
+        let previous = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .directory
+            .as_ref()
+            .expect("archive was loaded")
+            .try_clone()?;
+        if same_inode(&named, &previous.metadata()?) {
+            return Ok(());
+        }
+
+        // The old directory can disappear while the daemon still owns readable
+        // file descriptors. Keep each descriptor until its copy is published.
+        let count = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len();
+        let mut failure = None;
+        for index in 0..count {
+            let (file, path, size, execution) = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = &state.entries[index];
+                if state.returned.contains(&entry.receipt.execution) {
+                    continue;
+                }
+                (
+                    entry.file.try_clone()?,
+                    entry.path.clone(),
+                    entry.disk_bytes(),
+                    entry.receipt.execution,
+                )
+            };
+            let recovered = is_named(&path, &file).and_then(|named| {
+                if named || self.returned(execution) {
+                    Ok(file)
+                } else {
+                    storage.republish(file, size, &path)
+                }
+            });
+            match recovered {
+                Ok(file) => {
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).entries[index].file = file
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .directory = Some(directory);
         Ok(())
     }
 
@@ -1241,18 +1490,7 @@ impl Archive {
             .as_ref()
             .ok_or_else(|| unavailable(io::Error::other("no daemon runtime directory")))?;
         self.load().map_err(unavailable)?;
-        let directory = &storage.directory;
-        match crate::secure_file::reject_symlink_components(directory)
-            .and_then(|()| crate::secure_file::validate_owned_directory(directory))
-        {
-            Ok(()) => (),
-            // Runtime cleanup can remove the directory while the daemon
-            // still holds open receipts. Drop their stale index on recreation.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.restore(storage).map_err(unavailable)?;
-            }
-            Err(error) => return Err(unavailable(error)),
-        }
+        self.recover_directory(storage).map_err(unavailable)?;
         {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.returned.contains(&execution)
@@ -1282,9 +1520,12 @@ impl Archive {
             queue_identity,
             size: bytes.len(),
         };
+        // Retry any cleanup left by a successful publication before admitting
+        // another receipt. An unlink failure can leave at most one extra entry.
+        self.trim(MAX_PENDING_BYTES).map_err(unavailable)?;
         let (staged, offset) = match storage.stage(&receipt, bytes) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.restore(storage).map_err(unavailable)?;
+                self.recover_directory(storage).map_err(unavailable)?;
                 storage.stage(&receipt, bytes)
             }
             result => result,
@@ -1306,57 +1547,70 @@ impl Archive {
         if self.returned(receipt.execution) {
             return Ok(());
         }
-        self.make_room(offset as usize + receipt.size + CHECKSUM_BYTES)?;
-        if self.returned(receipt.execution) {
-            return Ok(());
+        if offset as usize + receipt.size + CHECKSUM_BYTES > MAX_PENDING_BYTES {
+            return Err(invalid_receipt(
+                "completed queue receipt exceeds the archive limit",
+            ));
         }
         let path = storage
             .directory
             .join(format!("{}.receipt", receipt.execution));
-        let file = staged.persist(&path).map_err(|failure| failure.error)?;
+        // An execution may already name a receipt from a newer daemon. Also,
+        // capacity cleanup must never run on behalf of an unpublished receipt.
+        let file = staged
+            .persist_noclobber(&path)
+            .map_err(|failure| failure.error)?;
         let entry = ArchivedTransfer {
             receipt,
             path,
             file,
             offset,
         };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.bytes += entry.disk_bytes();
-        state.entries.push(entry);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.bytes += entry.disk_bytes();
+            state.entries.push(entry);
+        }
+        if let Err(error) = self.trim(MAX_PENDING_BYTES) {
+            tracing::warn!(%error, "could not trim completed queue receipts after publication");
+        }
         Ok(())
     }
 
-    fn make_room(&self, bytes: usize) -> io::Result<()> {
-        if bytes > MAX_PENDING_BYTES {
-            return Err(invalid_receipt(
-                "completed queue receipt exceeds the archive limit",
-            ));
-        }
+    fn trim(&self, byte_limit: usize) -> io::Result<()> {
         loop {
-            let (index, path) = {
+            let index = {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.entries.len() < MAX_ARCHIVED_RECEIPTS
-                    && state.bytes + bytes <= MAX_PENDING_BYTES
-                {
+                if state.entries.len() <= MAX_ARCHIVED_RECEIPTS && state.bytes <= byte_limit {
                     return Ok(());
                 }
-                let index = state
+                state
                     .entries
                     .iter()
                     .position(|entry| state.returned.contains(&entry.receipt.execution))
-                    .unwrap_or(0);
-                (index, state.entries[index].path.clone())
+                    .unwrap_or(0)
             };
-            self.remove_entry(index, &path)?;
+            let (execution, returned) = self.remove_entry(index)?;
+            if !returned {
+                tracing::warn!(%execution, "evicted unreturned completed queue receipt at archive capacity");
+            }
         }
     }
 
-    fn remove_entry(&self, index: usize, path: &Path) -> io::Result<()> {
-        unlink(path)?;
+    fn remove_entry(&self, index: usize) -> io::Result<(Uuid, bool)> {
+        let (path, file) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = &state.entries[index];
+            (entry.path.clone(), entry.file.try_clone()?)
+        };
+        if is_named(&path, &file)? {
+            unlink(&path)?;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.entries.remove(index);
         state.bytes -= entry.disk_bytes();
-        Ok(())
+        let execution = entry.receipt.execution;
+        Ok((execution, state.returned.contains(&execution)))
     }
 
     pub(super) fn returned(&self, execution: Uuid) -> bool {
@@ -1392,16 +1646,12 @@ impl Archive {
         self.load().map_err(restore_error)?;
         let matched = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .entries
-                .iter()
-                .position(|entry| {
-                    entry.receipt.names(source) && entry.receipt.queue_identity == queue_identity
-                })
-                .map(|index| (index, state.entries[index].path.clone()))
+            state.entries.iter().position(|entry| {
+                entry.receipt.names(source) && entry.receipt.queue_identity == queue_identity
+            })
         };
-        if let Some((index, path)) = matched {
-            self.remove_entry(index, &path).map_err(|failure| {
+        if let Some(index) = matched {
+            self.remove_entry(index).map_err(|failure| {
                 retryable_unavailable(format!(
                     "Could not release retained queued input: {failure}"
                 ))
@@ -1415,7 +1665,7 @@ impl Archive {
         source: &Session,
         execution: Option<Uuid>,
     ) -> Result<ReceiptLookup, ProtocolError> {
-        if !self.state.lock().unwrap_or_else(|e| e.into_inner()).loaded {
+        if !self.is_loaded() {
             let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             self.load().map_err(restore_error)?;
         }
@@ -1465,6 +1715,18 @@ impl Archive {
                 receipt.execution != resident && receipt.names(requested) && receipt.names(attached)
             })
             .map(|receipt| receipt.execution)
+    }
+}
+
+fn same_inode(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+fn is_named(path: &Path, file: &File) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(named) => Ok(same_inode(&named, &file.metadata()?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
