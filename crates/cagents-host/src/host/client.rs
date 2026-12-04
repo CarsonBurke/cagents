@@ -1627,7 +1627,7 @@ fn process_wire_request(
     }
     // Inventory decisions and commit must wait for all previously admitted
     // effects, including provider closes that finish outside HostState.
-    let (_exclusive, _shared) = match exclusive_patience(&request) {
+    let (_exclusive, shared) = match exclusive_patience(&request) {
         Some(patience) => {
             let deadline = Instant::now() + patience;
             let exclusive = if let Some(stream) = stream {
@@ -1764,12 +1764,12 @@ fn process_wire_request(
         after_generation,
     } = request
     {
-        return super::chat::read_presentation(host, client_id, chat_id, after_generation)
+        return super::chat::read_presentation(host, client_id, chat_id, after_generation, shared)
             .map(|response| (response, Vec::new(), false))
             .map_err(WireFailure::from);
     }
     let (response, extras, shutdown) =
-        process_admitted_request(host, client_id, request, _shared, false, stream)?;
+        process_admitted_request(host, client_id, request, shared, false, stream)?;
     Ok((response.into(), extras, shutdown))
 }
 
