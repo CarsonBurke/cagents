@@ -859,7 +859,7 @@ pub enum Action {
         Target,
         Box<chat::Session>,
         Box<chat::Session>,
-        Result<(), String>,
+        Result<Option<TerminalId>, String>,
     ),
     ToggleBlockedDetails(CardId, chat::Session),
     CopyBlockedDetails(CardId, chat::Session),

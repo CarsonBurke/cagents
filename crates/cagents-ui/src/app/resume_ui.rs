@@ -2480,7 +2480,7 @@ impl Cagents {
                 let (queued, prepared) = if direct_history {
                     (None, Ok(Some(Box::new(unprepared_resume(source.clone())))))
                 } else {
-                    match client.prepare_chat_resume_with_queue(source.clone()) {
+                    match client.prepare_chat_history_resume(source.clone()) {
                     Ok((queued, prepared)) => (
                         queued,
                         prepared.map(|session| Some(Box::new(session))).map_err(|error| {

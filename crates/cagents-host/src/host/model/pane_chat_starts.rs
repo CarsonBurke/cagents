@@ -108,6 +108,17 @@ pub(super) fn migrate_local_drafts(tx: &rusqlite::Transaction<'_>) -> Result<(),
     .map_err(|error| error.to_string())
 }
 
+pub(super) fn migrate_local_replacements(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE local_pane_chat_replacements(
+             allocation TEXT PRIMARY KEY REFERENCES pane_chat_allocations(allocation) ON DELETE CASCADE,
+             draft TEXT NOT NULL REFERENCES pane_chat_allocations(allocation) ON DELETE CASCADE
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX pane_chat_allocations_by_pane ON pane_chat_allocations(pane, allocation);",
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "CREATE TABLE pane_chat_starts(
@@ -159,15 +170,18 @@ impl Registry {
         .transpose()
     }
 
-    /// Every allocation `pane` has held: its first-send candidates and each
-    /// typed successor, the current one included.
+    /// Allocations that can still own work for this pane. A local source
+    /// replacement fences earlier allocations and keeps their records.
     pub(in crate::host) fn pane_chat_allocations(
         &self,
         pane: CardId,
     ) -> Result<Vec<TerminalId>, String> {
         let mut statement = self
             .db
-            .prepare_cached("SELECT allocation FROM pane_chat_allocations WHERE pane=?1")
+            .prepare_cached(
+                "SELECT allocation FROM pane_chat_allocations WHERE pane=?1
+                 AND allocation NOT IN (SELECT allocation FROM local_pane_chat_replacements)",
+            )
             .map_err(|error| error.to_string())?;
         statement
             .query_map([pane.to_string()], |row| row.get::<_, String>(0))
@@ -185,6 +199,13 @@ impl Registry {
         allocation: TerminalId,
     ) -> Result<Option<TerminalId>, String> {
         allocation_in(&self.db, allocation)
+    }
+
+    pub(in crate::host) fn local_chat_replacement(
+        &self,
+        source: TerminalId,
+    ) -> Result<Option<TerminalId>, String> {
+        local_replacement_in(&self.db, source)
     }
 
     pub(in crate::host) fn pane_chat_allocation_is_current(
@@ -243,6 +264,27 @@ impl Registry {
         candidate: &Session,
         local_draft: Option<TerminalId>,
     ) -> Result<bool, String> {
+        self.bind_allocation(pane, previous, candidate, local_draft, None)
+    }
+
+    pub(in crate::host) fn replace_local_chat_draft(
+        &mut self,
+        pane: CardId,
+        previous: Option<&Binding>,
+        source: TerminalId,
+        draft: &Session,
+    ) -> Result<bool, String> {
+        self.bind_allocation(pane, previous, draft, Some(draft.id), Some(source))
+    }
+
+    fn bind_allocation(
+        &mut self,
+        pane: CardId,
+        previous: Option<&Binding>,
+        candidate: &Session,
+        local_draft: Option<TerminalId>,
+        replacing: Option<TerminalId>,
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -282,6 +324,15 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         if changed == 1 {
             record_allocation(&tx, &current, &pane.to_string())?;
+            if let Some(source) = replacing {
+                record_allocation(&tx, &source.to_string(), &pane.to_string())?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_pane_chat_replacements(allocation, draft)
+                     SELECT allocation, ?2 FROM pane_chat_allocations WHERE pane=?1 AND allocation<>?2",
+                    params![pane.to_string(), current],
+                )
+                .map_err(|error| error.to_string())?;
+            }
             if let Some(draft) = local_draft
                 && match previous {
                     Some(previous) => local_candidate_known(&tx, pane, previous.candidate.id)?,
@@ -297,6 +348,24 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())?;
         Ok(changed == 1)
     }
+}
+
+pub(super) fn local_replacement_in(
+    db: &Connection,
+    source: TerminalId,
+) -> Result<Option<TerminalId>, String> {
+    let draft: Option<String> = db
+        .prepare_cached("SELECT draft FROM local_pane_chat_replacements WHERE allocation=?1")
+        .and_then(|mut statement| statement.query_row([source.to_string()], |row| row.get(0)))
+        .optional()
+        .map_err(|error| error.to_string())?;
+    draft
+        .map(|draft| {
+            draft
+                .parse()
+                .map_err(|_| "Stored local draft allocation is invalid".into())
+        })
+        .transpose()
 }
 
 fn local_candidate_known(
@@ -333,6 +402,40 @@ pub(super) fn allocation_in(
             .map_err(|_| "Stored pane allocation is invalid".to_owned())
     })
     .transpose()
+}
+
+/// History opens a separate pane when the source is private or its local
+/// pane already changed drafts. In-place succession needs that pane's owner.
+pub(super) fn succession_owner_in(
+    db: &Connection,
+    source: TerminalId,
+    from_history: bool,
+) -> Result<Option<TerminalId>, String> {
+    let owner: Option<(String, bool, bool)> = db
+        .prepare_cached(
+            "SELECT b.current_allocation,
+                    EXISTS(SELECT 1 FROM local_pane_chat_replacements r WHERE r.allocation=a.allocation),
+                    CASE WHEN ?2 THEN NOT EXISTS(SELECT 1 FROM panes p WHERE p.id=a.pane) ELSE 0 END
+             FROM pane_chat_allocations a JOIN pane_chat_starts b ON b.pane=a.pane
+             WHERE a.allocation=?1",
+        )
+        .and_then(|mut statement| {
+            statement.query_row(params![source.to_string(), from_history], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+        })
+        .optional()
+        .map_err(|error| error.to_string())?;
+    match owner {
+        Some((_, true, _)) if !from_history => {
+            Err("This pane moved on to another conversation. Nothing was started.".into())
+        }
+        Some((current, false, false)) => current
+            .parse()
+            .map(Some)
+            .map_err(|_| "Stored pane allocation is invalid".into()),
+        _ => Ok(None),
+    }
 }
 
 pub(super) fn retained_owner(allocation: TerminalId) -> Result<bool, String> {

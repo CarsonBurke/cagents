@@ -301,15 +301,29 @@ impl Registry {
         successor: TerminalId,
         predecessor: TerminalId,
         root: Option<TerminalId>,
+        live: impl FnMut(&[TerminalId]) -> bool,
+    ) -> Result<super::Succession, String> {
+        self.succeed_for_resume(successor, predecessor, root, false, live)
+    }
+
+    pub(in crate::host) fn succeed_for_resume(
+        &mut self,
+        successor: TerminalId,
+        predecessor: TerminalId,
+        root: Option<TerminalId>,
+        from_history: bool,
         mut live: impl FnMut(&[TerminalId]) -> bool,
     ) -> Result<super::Succession, String> {
+        use super::pane_chat_starts::{advance, succession_owner_in};
         let mut succession = super::Succession::begin(successor, predecessor);
         if let Some(lineage) = self.session_lineage(successor)? {
             let tx = self
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
-            super::pane_chat_starts::advance(&tx, predecessor, successor)?;
+            if succession_owner_in(&tx, predecessor, from_history)?.is_some() {
+                advance(&tx, predecessor, successor)?;
+            }
             tx.commit().map_err(|error| error.to_string())?;
             succession.lineage = lineage;
             return Ok(succession);
@@ -318,7 +332,7 @@ impl Registry {
         // source. A fresh retry may replace that preparation only while the
         // pane's actual current allocation is quiescent. An already-recorded
         // successor above is a replay and never gets this authority.
-        let pane_current = self.pane_chat_allocation(predecessor)?;
+        let pane_current = succession_owner_in(&self.db, predecessor, from_history)?;
         let pane_predecessor = pane_current.unwrap_or(predecessor);
         if pane_predecessor != predecessor
             && (super::in_succession(pane_predecessor)
@@ -353,7 +367,7 @@ impl Registry {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if super::pane_chat_starts::allocation_in(&tx, predecessor)? != pane_current {
+        if succession_owner_in(&tx, predecessor, from_history)? != pane_current {
             return Err("This pane changed while its successor was being prepared".into());
         }
         if pane_predecessor != predecessor
@@ -385,8 +399,7 @@ impl Registry {
         if pane_predecessor != predecessor {
             succession.list(pane_predecessor);
         }
-        let advanced = super::pane_chat_starts::advance(&tx, pane_predecessor, successor)?;
-        if pane_current.is_some() && advanced == 0 {
+        if pane_current.is_some() && advance(&tx, pane_predecessor, successor)? == 0 {
             return Err("This pane changed while its successor was being prepared".into());
         }
         tx.commit().map_err(|error| error.to_string())?;
@@ -618,6 +631,7 @@ pub(super) fn takes_messages_as_runs_in(db: &Connection, agent: &Agent) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::{
         agent::Provider,
         agent_execution::{Authority, Destination, Spec, Submit, Surface, Target},

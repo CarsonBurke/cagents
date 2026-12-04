@@ -118,22 +118,117 @@ fn binding_owns_work(
     Ok(false)
 }
 
+/// Commit an unpublished pane's source change before the window offers the
+/// new draft. A start that already reserved capacity keeps its allocation;
+/// a later start sees the new binding before it can launch a provider.
+pub(super) fn replace_local_draft(
+    host: &SharedHost,
+    identity: uuid::Uuid,
+    card: CardId,
+    source: &Session,
+) -> Result<TerminalId, ProtocolError> {
+    let mut draft = source.fresh_start().ok_or_else(pane_changed)?;
+    let writer = crate::host::workspace::writer(host)?;
+    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let target = registry.pane_chat_start_view(card).map_err(unavailable)?;
+    if target.retired
+        || target.view.is_some()
+        || (identity != crate::workspace_model::NO_REGISTRY && identity != target.identity)
+    {
+        return Err(pane_changed());
+    }
+    let binding = registry.pane_chat_start(card).map_err(unavailable)?;
+    if let Some(replacement) = registry
+        .local_chat_replacement(source.id)
+        .map_err(unavailable)?
+    {
+        // A lost reply can replay the switch while its exact draft is still
+        // current. A later send or source change cannot be rolled back.
+        draft.id = replacement;
+        return if binding
+            .is_some_and(|binding| binding.current == replacement && binding.candidate == draft)
+        {
+            Ok(replacement)
+        } else {
+            Err(pane_changed())
+        };
+    }
+    let current = registry
+        .pane_chat_allocation(source.id)
+        .map_err(unavailable)?;
+    if current != binding.as_ref().map(|binding| binding.current) {
+        return Err(pane_changed());
+    }
+    if let Some(current) = current.filter(|current| *current != source.id) {
+        use crate::agent_execution::Lineage;
+        let original = registry
+            .session_lineage(source.id)
+            .map_err(unavailable)?
+            .unwrap_or(Lineage(source.id));
+        if registry.session_lineage(current).map_err(unavailable)? != Some(original) {
+            return Err(pane_changed());
+        }
+    }
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_live(&source.id)
+        || has_native_owner(source)?
+        || crate::host::model::in_succession(source.id)
+        || binding
+            .as_ref()
+            .map(|binding| binding_owns_work(host, &registry, card, binding, None))
+            .transpose()?
+            .unwrap_or(false)
+    {
+        return Err(error(PANE_RUNNING));
+    }
+    draft.id = TerminalId::new();
+    if !registry
+        .replace_local_chat_draft(card, binding.as_ref(), source.id, &draft)
+        .map_err(unavailable)?
+    {
+        return Err(pane_changed());
+    }
+    Ok(draft.id)
+}
+
+pub(super) fn validate_resume_source(
+    host: &SharedHost,
+    source: TerminalId,
+) -> Result<(), ProtocolError> {
+    if let Some(registry) = binding_registry(host)
+        && registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .local_chat_replacement(source)
+            .map_err(unavailable)?
+            .is_some()
+    {
+        return Err(error(REPLACED));
+    }
+    Ok(())
+}
+
+fn binding_registry(host: &SharedHost) -> Option<Arc<std::sync::Mutex<Registry>>> {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state
+        .workspace_registry
+        .clone()
+        .or_else(|| state.execution_registry.clone())
+}
+
 /// An older typed request may still be in flight when a pane accepts a newer
 /// first send. Its capacity reservation and the writer make that race atomic.
 pub(super) fn validate_known_allocation(
     host: &SharedHost,
     session: &Session,
 ) -> Result<(), ProtocolError> {
-    let writer = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .workspace_registry
-            .clone()
-            .or_else(|| state.execution_registry.clone())
-    };
     // Standalone legacy hosts need no pane namespace. Once present, registry
     // failures are refusals rather than permission to revive an old allocation.
-    let Some(writer) = writer else { return Ok(()) };
+    let Some(writer) = binding_registry(host) else {
+        return Ok(());
+    };
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     if !registry
         .pane_chat_allocation_is_current(session.id)
@@ -1586,6 +1681,10 @@ for line in sys.stdin:
     }
 
     fn resume_omp_history(host: &SharedHost, source: &Session) -> Result<Session, ProtocolError> {
+        start_omp_fixture(host, prepare_omp_resume(host, source)?)
+    }
+
+    fn prepare_omp_resume(host: &SharedHost, source: &Session) -> Result<Session, ProtocolError> {
         let response = super::super::process(
             host,
             2,
@@ -1594,9 +1693,150 @@ for line in sys.stdin:
             },
         )?;
         let ServerResponse::ChatResumePrepared { session } = response else {
-            panic!("expected a prepared history resume");
+            panic!("expected a prepared resume");
         };
-        start_omp_fixture(host, session)
+        Ok(session)
+    }
+
+    fn prepare_omp_history(host: &SharedHost, source: &Session) -> Session {
+        let ServerResponse::ChatResumePreparedWithQueue { prepared, .. } = super::super::process(
+            host,
+            2,
+            ClientRequest::ChatPrepareHistoryResume {
+                source: source.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected a History preparation");
+        };
+        prepared.unwrap()
+    }
+
+    #[test]
+    fn local_fresh_draft_fences_a_prepared_resume() {
+        local_fresh_draft_replay(true);
+    }
+
+    #[test]
+    fn local_fresh_draft_refuses_a_delayed_prepare() {
+        local_fresh_draft_replay(false);
+    }
+
+    fn local_fresh_draft_replay(prepare_first: bool) {
+        let fixture = Fixture::new();
+        let mut local = fixture.request.clone();
+        local.card = CardId::new();
+        local.allow_local = true;
+        local.source.launch.recipe.program = omp_fixture(fixture._directory.path());
+        let mut stopped = fixture.candidate();
+        stopped.launch.recipe = local.source.launch.recipe.clone();
+        drop(Reservation::new(&fixture.host, &local, &stopped).unwrap());
+        stopped.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let mut proof = fixture.host.lock().unwrap().proof().clone();
+        proof.boot_id = BootId::new("previous-boot");
+        stopped.proof = Some(proof);
+
+        let prepared = prepare_first.then(|| prepare_omp_resume(&fixture.host, &stopped).unwrap());
+        let history = (!prepare_first).then(|| {
+            let session = prepare_omp_history(&fixture.host, &stopped);
+            assert_eq!(binding(&fixture.host, local.card).current, stopped.id);
+            session
+        });
+        let replace = ClientRequest::ChatReplaceLocalDraft {
+            registry: local.registry,
+            card: local.card,
+            source: stopped.clone(),
+        };
+        let process = |request| super::super::process(&fixture.host, 2, request);
+        if let Some(prepared) = &prepared {
+            let capacity = capacity::Reservation::new(&fixture.host, prepared)
+                .unwrap()
+                .unwrap();
+            assert_eq!(process(replace.clone()).unwrap_err().message, PANE_RUNNING);
+            drop(capacity);
+        }
+        let ServerResponse::ChatLocalDraftReplaced(draft) = process(replace.clone()).unwrap()
+        else {
+            panic!("expected a new local draft");
+        };
+        assert_ne!(draft, stopped.id);
+        let reopened = Registry::at(&fixture._directory.path().join("model.sqlite3")).unwrap();
+        assert_eq!(
+            reopened.local_chat_replacement(stopped.id).unwrap(),
+            Some(draft)
+        );
+        assert!(
+            matches!(process(replace), Ok(ServerResponse::ChatLocalDraftReplaced(id)) if id == draft)
+        );
+        if let Some(prepared) = prepared {
+            assert_eq!(
+                start_omp_fixture(&fixture.host, prepared.clone())
+                    .unwrap_err()
+                    .message,
+                REPLACED
+            );
+            assert!(matches!(
+                process(ClientRequest::ChatPrepareHistoryResume { source: prepared }).unwrap(),
+                ServerResponse::ChatResumePreparedWithQueue { prepared: Err(ref failure), .. }
+                    if failure.message == REPLACED
+            ));
+        }
+        assert_eq!(
+            prepare_omp_resume(&fixture.host, &stopped)
+                .unwrap_err()
+                .message,
+            REPLACED
+        );
+        let mut candidate = stopped.fresh_start().unwrap();
+        candidate.id = TerminalId::new();
+        let send = |pane: PaneChatStart| ClientRequest::ChatStartInPane {
+            pane,
+            session: candidate.clone(),
+            execution_environment: Default::default(),
+        };
+        assert_eq!(
+            process(send(local.clone())).unwrap_err().message,
+            PANE_CHANGED
+        );
+        assert!(!fixture._directory.path().join("launches").exists());
+
+        let history = history.unwrap_or_else(|| prepare_omp_history(&fixture.host, &stopped));
+        assert_eq!(binding(&fixture.host, local.card).current, draft);
+        let history = start_omp_fixture(&fixture.host, history).unwrap();
+        let history_launched = omp_fixture_launched(&fixture, &history);
+        let mut fresh = stopped.fresh_start().unwrap();
+        fresh.id = draft;
+        let fresh = process(send(PaneChatStart {
+            source: fresh,
+            ..local.clone()
+        }));
+        close_omp_fixture(&fixture.host, &history);
+        let ServerResponse::ChatAttached { session: fresh, .. } = fresh.unwrap() else {
+            panic!("expected the new draft's first send to attach");
+        };
+        let path = fixture._directory.path().join("launches");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let launches = loop {
+            let launches = std::fs::read_to_string(&path).unwrap_or_default();
+            if launches.lines().count() >= 2 || Instant::now() >= deadline {
+                break launches;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        close_omp_fixture(&fixture.host, &fresh);
+        assert!(history_launched);
+        let launches: Vec<_> = launches.lines().collect();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(Some(launches[0]), stopped.launch.session_id.as_deref());
+        assert_ne!(launches[0], launches[1]);
+        assert_eq!(binding(&fixture.host, local.card).current, fresh.id);
+        assert_eq!(history.launch.session_id, stopped.launch.session_id);
+        assert!(
+            fixture.model().views[0]
+                .panes
+                .iter()
+                .all(|pane| pane.id != local.card)
+        );
     }
 
     fn omp_fixture_launched(fixture: &Fixture, session: &Session) -> bool {

@@ -672,6 +672,8 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
             | ClientRequest::ResolveUpgradeChat { .. }
             | ClientRequest::ChatPrepareResume { .. }
             | ClientRequest::ChatPrepareResumeWithQueue { .. }
+            | ClientRequest::ChatPrepareHistoryResume { .. }
+            | ClientRequest::ChatReplaceLocalDraft { .. }
             | ClientRequest::ChatReadExitedQueuePage { .. }
             | ClientRequest::ChatReadExitedQueue { .. }
             | ClientRequest::ChatReadRetiredQueueAttestation { .. }
@@ -2621,6 +2623,8 @@ fn process_admitted_request(
         | ClientRequest::ChatResumeDirect { .. }
         | ClientRequest::ChatPrepareResume { .. }
         | ClientRequest::ChatPrepareResumeWithQueue { .. }
+        | ClientRequest::ChatPrepareHistoryResume { .. }
+        | ClientRequest::ChatReplaceLocalDraft { .. }
         | ClientRequest::ChatQueueRecipientScope { .. }
         | ClientRequest::ChatReadExitedQueuePage { .. }
         | ClientRequest::ChatReadExitedQueue { .. }

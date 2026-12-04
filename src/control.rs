@@ -1874,14 +1874,36 @@ impl ControlClient {
         }
     }
 
-    /// Prepare an exact successor while preserving the old provider's
-    /// verified final queue, even when later preparation is refused.
+    /// Prepare an in-place resume and preserve the verified final queue even
+    /// when preparation is refused.
     pub fn prepare_chat_resume_with_queue(
         &mut self,
         source: crate::chat::Session,
     ) -> Result<PreparedChatResume, ControlError> {
+        self.prepare_resume_with_queue(source, false)
+    }
+
+    /// Prepare from History and preserve the verified final queue even when
+    /// preparation is refused.
+    pub fn prepare_chat_history_resume(
+        &mut self,
+        source: crate::chat::Session,
+    ) -> Result<PreparedChatResume, ControlError> {
+        self.prepare_resume_with_queue(source, true)
+    }
+
+    fn prepare_resume_with_queue(
+        &mut self,
+        source: crate::chat::Session,
+        from_history: bool,
+    ) -> Result<PreparedChatResume, ControlError> {
         let expected = source.id;
-        match self.request_strict(ClientRequest::ChatPrepareResumeWithQueue { source })? {
+        let request = if from_history {
+            ClientRequest::ChatPrepareHistoryResume { source }
+        } else {
+            ClientRequest::ChatPrepareResumeWithQueue { source }
+        };
+        match self.request_strict(request)? {
             ServerResponse::ChatResumePreparedWithQueue {
                 source,
                 queued,
@@ -1903,6 +1925,22 @@ impl ControlClient {
                 "a prepared conversation resume with its exact final queue",
                 &response,
             )),
+        }
+    }
+
+    pub fn replace_local_chat_draft(
+        &mut self,
+        registry: uuid::Uuid,
+        card: crate::model::CardId,
+        source: crate::chat::Session,
+    ) -> Result<TerminalId, ControlError> {
+        match self.request_strict(ClientRequest::ChatReplaceLocalDraft {
+            registry,
+            card,
+            source,
+        })? {
+            ServerResponse::ChatLocalDraftReplaced(draft) => Ok(draft),
+            response => Err(unexpected_response("the replacement chat draft", &response)),
         }
     }
 
@@ -3607,6 +3645,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::Spawned { .. } => "spawned",
         ServerResponse::TerminalIdsReserved(_) => "terminal_ids_reserved",
         ServerResponse::Browser(_) => "browser",
+        ServerResponse::ChatLocalDraftReplaced(_) => "chat_local_draft_replaced",
         ServerResponse::Attached { .. } => "attached",
         ServerResponse::Detached => "detached",
         ServerResponse::Accepted => "accepted",

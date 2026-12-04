@@ -238,6 +238,9 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            43 => tx
+                .execute_batch("DROP TABLE local_pane_chat_replacements; DROP INDEX pane_chat_allocations_by_pane;")
+                .map_err(|error| error.to_string())?,
             42 => tx
                 .execute_batch("DROP TABLE local_pane_chat_drafts;")
                 .map_err(|error| error.to_string())?,
@@ -460,6 +463,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -492,6 +496,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         40 => &FORTY,
         41 => &FORTY_ONE,
         42 => &FORTY_TWO,
+        43 => &FORTY_THREE,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1881,7 +1886,7 @@ mod tests {
         let _clear = Clear;
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");
