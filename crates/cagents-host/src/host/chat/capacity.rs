@@ -290,6 +290,7 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
 pub(super) struct Reservation {
     host: SharedHost,
     source: Session,
+    transcript_handoff: bool,
 }
 
 impl Reservation {
@@ -308,6 +309,7 @@ impl Reservation {
         Ok(Self {
             host: host.clone(),
             source: source.clone(),
+            transcript_handoff: false,
         })
     }
 
@@ -498,10 +500,19 @@ impl Reservation {
             require_available(&state)?;
         }
         state.chat_spawning.insert(source.id, source.clone());
+        let transcript_handoff = terminal_proof.is_some()
+            && matches!(
+                source.launch.provider,
+                Provider::Claude | Provider::Antigravity
+            );
+        if transcript_handoff {
+            state.transcript_handoffs += 1;
+        }
         state.inventory_changed();
         Ok(Some(Self {
             host: host.clone(),
             source: source.clone(),
+            transcript_handoff,
         }))
     }
 
@@ -528,11 +539,15 @@ impl Reservation {
         }
         state.chat_spawning.insert(source.id, source.clone());
         if let Some(admission) = admission {
+            if std::mem::take(&mut admission.transcript_handoff) {
+                state.transcript_handoffs -= 1;
+            }
             admission.source = source.clone();
         } else {
             *admission = Some(Self {
                 host: host.clone(),
                 source: source.clone(),
+                transcript_handoff: false,
             });
         }
         Ok(())
@@ -542,6 +557,9 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut state = self.host.lock().unwrap_or_else(|p| p.into_inner());
+        if self.transcript_handoff {
+            state.transcript_handoffs -= 1;
+        }
         if state
             .chat_close_reservations
             .get(&self.source.id)

@@ -10,14 +10,10 @@ use super::{
 };
 use crate::{
     agent::claude::TranscriptPresence,
-    chat::{
-        Launch,
-        protocol::{HostedTranscriptLaunches, TranscriptPrune},
-    },
+    chat::protocol::{HostedTranscriptSessions, TranscriptPrune},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::OnceCell,
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     io,
@@ -141,110 +137,31 @@ impl AgeEvidence {
 }
 
 pub(in crate::chat::protocol) fn collect<G>(
-    hosted: impl Fn() -> Option<(HostedTranscriptLaunches, G)>,
+    hosted: impl Fn() -> Option<(HostedTranscriptSessions, G)>,
 ) -> io::Result<TranscriptPrune> {
-    if let Some(path) = root() {
-        let claude = std::env::home_dir().map(|home| home.join(".claude"));
-        let projected = OnceCell::new();
-        return prune(
-            &path,
-            PassTime::current(),
-            BUDGET,
-            claude.as_deref(),
-            hosted,
-            |roster| {
-                let HostedTranscriptLaunches {
-                    launches,
-                    antigravity_home_unknown,
-                } = roster;
-                // Only the initial roster is resolved on disk, before any
-                // session stripe is held. New Antigravity launches protect
-                // their known UUIDs and defer ambiguous legacy scopes.
-                let known = projected.get_or_init(|| {
-                    let mut known = HashMap::<String, Vec<(Launch, String)>>::new();
-                    for launch in launches
-                        .iter()
-                        .filter(|launch| launch.provider == crate::agent::Provider::Antigravity)
-                    {
-                        if let Some(session) = &launch.session_id
-                            && let Some(scope) =
-                                super::super::acp::hosted_transcript_scope(&path, launch)
-                        {
-                            known
-                                .entry(session.clone())
-                                .or_default()
-                                .push((launch.clone(), scope));
-                        }
-                    }
-                    known
-                });
-                let mut scopes = HostedScopes::from_launches(&launches, |launch| {
-                    known
-                        .get(launch.session_id.as_ref()?)?
-                        .iter()
-                        .find(|(known, _)| known == launch)
-                        .map(|(_, scope)| scope.clone())
-                });
-                scopes.antigravity_home_unknown |= antigravity_home_unknown;
-                scopes
-            },
-        );
-    }
-    Ok(TranscriptPrune::Complete)
+    let Some(path) = root() else {
+        return Ok(TranscriptPrune::Complete);
+    };
+    let claude = std::env::home_dir().map(|home| home.join(".claude"));
+    prune(
+        &path,
+        PassTime::current(),
+        BUDGET,
+        claude.as_deref(),
+        hosted,
+    )
 }
 
-#[derive(Default)]
-struct HostedScopes {
-    claude: HashSet<String>,
-    antigravity: HashSet<String>,
-    antigravity_sessions: HashSet<uuid::Uuid>,
-    antigravity_home_unknown: bool,
-}
-
-impl HostedScopes {
-    fn from_launches(
-        launches: &[Launch],
-        antigravity_scope: impl Fn(&Launch) -> Option<String>,
-    ) -> Self {
-        let mut hosted = Self::default();
-        for launch in launches {
-            let Some(session) = &launch.session_id else {
-                continue;
-            };
-            match launch.provider {
-                crate::agent::Provider::Claude => {
-                    hosted.claude.insert(session.clone());
-                }
-                crate::agent::Provider::Antigravity => {
-                    if let Ok(id) = uuid::Uuid::try_parse(session) {
-                        hosted.antigravity_sessions.insert(id);
-                    }
-                    if let Some(scope) = antigravity_scope(launch) {
-                        hosted.antigravity.insert(scope);
-                    } else {
-                        // An unavailable account cannot identify its older,
-                        // hashed records. Defer Antigravity until it is available.
-                        hosted.antigravity_home_unknown = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        hosted
-    }
-
+impl HostedTranscriptSessions {
     fn contains(&self, conversation: &Conversation) -> bool {
         match conversation.provider {
             Provider::Claude => self.claude.contains(&conversation.name),
-            Provider::Antigravity => {
-                self.antigravity.contains(&conversation.name)
-                    || conversation.scopes.iter().any(|scope| match &scope.source {
-                        Some(Source::Antigravity { session, .. }) => {
-                            self.antigravity_sessions.contains(session)
-                        }
-                        _ => self.antigravity_home_unknown,
-                    })
-            }
+            Provider::Antigravity => conversation.scopes.iter().any(|scope| match &scope.source {
+                Some(Source::Antigravity { session, .. }) => self.antigravity.contains(session),
+                // An adapter pins its hash to the account root it opened.
+                // The current path can name a different root from that one.
+                _ => self.antigravity_hosted,
+            }),
         }
     }
 }
@@ -792,13 +709,12 @@ fn default_claude_transcripts(
     present
 }
 
-fn prune<T, G>(
+fn prune<G>(
     path: &Path,
     time: PassTime,
     budget: Usage,
     default_claude: Option<&Path>,
-    hosted: impl Fn() -> Option<(T, G)>,
-    project: impl Fn(T) -> HostedScopes,
+    hosted: impl Fn() -> Option<(HostedTranscriptSessions, G)>,
 ) -> io::Result<TranscriptPrune> {
     let now = time.wall;
     let root = match data_root(path, false) {
@@ -815,7 +731,6 @@ fn prune<T, G>(
         return Ok(TranscriptPrune::Deferred);
     };
     drop(roster_guard);
-    let initial_hosted = project(initial_hosted);
     let mut previous = last_pass(&locks)?;
     let mut age_evidence = time.age_evidence(previous.as_ref());
     let system = Root::open(Path::new("/"))?;
@@ -913,7 +828,7 @@ fn prune<T, G>(
     );
     let evict = |conversation: &Conversation| match conversation.evict(&root, &locks, now, || {
         let (roster, guard) = hosted()?;
-        Some((project(roster).contains(conversation), guard))
+        Some((roster.contains(conversation), guard))
     }) {
         Ok(result) => result,
         Err(error) => {
@@ -997,8 +912,7 @@ pub(in crate::chat::protocol) fn collect_fixture(path: &Path, now: SystemTime) -
         },
         BUDGET,
         None,
-        || Some((HostedScopes::default(), ())),
-        std::convert::identity,
+        || Some((HostedTranscriptSessions::default(), ())),
     )
     .map(drop)
 }

@@ -40,14 +40,9 @@ fn prune(path: &Path, now: SystemTime, budget: Usage) -> io::Result<()> {
 }
 
 fn prune_at(path: &Path, time: PassTime, budget: Usage) -> io::Result<TranscriptPrune> {
-    super::prune(
-        path,
-        time,
-        budget,
-        None,
-        || Some((HostedScopes::default(), ())),
-        std::convert::identity,
-    )
+    super::prune(path, time, budget, None, || {
+        Some((HostedTranscriptSessions::default(), ()))
+    })
 }
 
 fn wall(wall: SystemTime) -> PassTime {
@@ -146,14 +141,9 @@ fn default_claude_projects_keep_legacy_facts_after_their_grace_period() {
     stamp_access(&blocked, old);
     stamp_access(&orphan, old);
 
-    super::prune(
-        data.path(),
-        wall(now),
-        BUDGET,
-        Some(&config),
-        || Some((HostedScopes::default(), ())),
-        std::convert::identity,
-    )
+    super::prune(data.path(), wall(now), BUDGET, Some(&config), || {
+        Some((HostedTranscriptSessions::default(), ()))
+    })
     .unwrap();
     assert!(blocked.exists());
     assert!(!orphan.exists());
@@ -646,26 +636,19 @@ fn a_reopen_after_inventory_is_seen_under_the_eviction_lock() {
     let locks = locks(&root).unwrap();
     let checked = Cell::new(false);
 
-    super::prune(
-        data.path(),
-        wall(now),
-        Usage::default(),
-        None,
-        || {
-            if !checked.replace(true) {
-                return Some((HostedScopes::default(), ()));
-            }
-            assert!(try_lock(&locks, &lock_name(CLAUDE)).unwrap().is_none());
-            Some((
-                HostedScopes {
-                    claude: HashSet::from([CLAUDE.into()]),
-                    ..HostedScopes::default()
-                },
-                (),
-            ))
-        },
-        std::convert::identity,
-    )
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        if !checked.replace(true) {
+            return Some((HostedTranscriptSessions::default(), ()));
+        }
+        assert!(try_lock(&locks, &lock_name(CLAUDE)).unwrap().is_none());
+        Some((
+            HostedTranscriptSessions {
+                claude: HashSet::from([CLAUDE.into()]),
+                ..HostedTranscriptSessions::default()
+            },
+            (),
+        ))
+    })
     .unwrap();
 
     assert!(blocked.exists());
@@ -687,18 +670,11 @@ fn eviction_keeps_registration_excluded_until_the_facts_are_gone() {
     let blocked = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "blocked", now);
     stamp_access(&blocked, now);
     let checked = Cell::new(false);
-    super::prune(
-        data.path(),
-        wall(now),
-        Usage::default(),
-        None,
-        || {
-            assert!(blocked.exists());
-            let fact = checked.replace(true).then_some(blocked.as_path());
-            Some((HostedScopes::default(), Registration(fact)))
-        },
-        std::convert::identity,
-    )
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        assert!(blocked.exists());
+        let fact = checked.replace(true).then_some(blocked.as_path());
+        Some((HostedTranscriptSessions::default(), Registration(fact)))
+    })
     .unwrap();
 
     assert!(!blocked.exists());
@@ -712,18 +688,11 @@ fn a_busy_roster_defers_collection_at_either_check() {
     stamp_access(&blocked, now);
     for initial_available in [false, true] {
         let available = Cell::new(initial_available);
-        let status = super::prune(
-            data.path(),
-            wall(now),
-            Usage::default(),
-            None,
-            || {
-                available
-                    .replace(false)
-                    .then_some((HostedScopes::default(), ()))
-            },
-            std::convert::identity,
-        )
+        let status = super::prune(data.path(), wall(now), Usage::default(), None, || {
+            available
+                .replace(false)
+                .then_some((HostedTranscriptSessions::default(), ()))
+        })
         .unwrap();
         assert_eq!(status, TranscriptPrune::Deferred);
         assert!(blocked.exists());
@@ -748,10 +717,9 @@ fn another_pass_holding_the_maintenance_lock_defers_collection() {
             wall(now),
             BUDGET,
             None,
-            || -> Option<(HostedScopes, ())> {
+            || -> Option<(HostedTranscriptSessions, ())> {
                 panic!("no roster needed while collection is busy")
             },
-            std::convert::identity,
         )
         .unwrap(),
         TranscriptPrune::Deferred
@@ -907,55 +875,63 @@ fn an_inode_without_a_matching_device_cannot_prove_absence() {
 
 #[test]
 fn age_and_quota_skip_hosted_conversations_for_both_providers() {
+    use crate::agent::Provider as AgentProvider;
+
     let data = tempfile::tempdir().unwrap();
     let provider_home = tempfile::tempdir().unwrap();
-    let antigravity = Launch {
-        provider: crate::agent::Provider::Antigravity,
-        recipe: crate::model::LaunchRecipe {
-            program: "agy".into(),
-            arguments: Vec::new(),
-            working_directory: provider_home.path().to_owned(),
-            environment: [("HOME".into(), provider_home.path().to_str().unwrap().into())].into(),
-            unset_environment: Default::default(),
-        },
-        session_id: Some(AGY.into()),
-        draft_model: None,
-    };
-    fs::create_dir_all(provider_home.path().join(".gemini/antigravity-cli")).unwrap();
-    let agy_scope =
-        crate::chat::protocol::acp::hosted_transcript_scope(data.path(), &antigravity).unwrap();
-    let claude = Launch {
-        provider: crate::agent::Provider::Claude,
-        session_id: Some(CLAUDE.into()),
-        ..antigravity.clone()
-    };
     let now = SystemTime::now();
     let old = now - MAX_AGE;
     let blocked = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "blocked", old);
     let stop = legacy(data.path(), STOP_MARKERS, CLAUDE, "stop", old);
-    let question = legacy(data.path(), QUESTIONS, &agy_scope, "answer", old);
-    let closed = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "closed", now);
+    let metadata = fs::metadata(provider_home.path()).unwrap();
+    for (scope, session) in [(QUESTION, AGY), (SECOND_QUESTION, CLAUDE)] {
+        saved::save(
+            data.path(),
+            scope,
+            &Question("answer".into()),
+            Some(&Source::Antigravity {
+                home: provider_home.path().into(),
+                inode: metadata.ino(),
+                device: Some(metadata.dev()),
+                session: uuid::Uuid::try_parse(session).unwrap(),
+            }),
+        )
+        .unwrap();
+    }
+    let question = data.path().join(QUESTIONS).join(QUESTION);
+    let closed = data.path().join(QUESTIONS).join(SECOND_QUESTION);
     stamp_access(&blocked, old);
     stamp_access(&stop, old);
-    stamp_access(&question, old);
-    stamp_access(&closed, now);
-    let launches = [claude, antigravity];
-    super::prune(
-        data.path(),
-        wall(now),
-        Usage::default(),
-        None,
-        || Some((&launches, ())),
-        |launches| {
-            HostedScopes::from_launches(launches, |launch| {
-                crate::chat::protocol::acp::hosted_transcript_scope(data.path(), launch)
-            })
-        },
-    )
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        let mut roster = HostedTranscriptSessions::default();
+        roster.include(AgentProvider::Claude, Some(CLAUDE));
+        roster.include(AgentProvider::Antigravity, Some(AGY));
+        Some((roster, ()))
+    })
     .unwrap();
 
     assert!(blocked.exists() && stop.exists() && question.exists());
     assert!(!closed.exists());
+}
+
+#[test]
+fn antigravity_reopen_cannot_lose_a_source_less_scope_to_a_stale_home_hash() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let question = legacy(data.path(), QUESTIONS, QUESTION, "answer", now);
+    stamp_access(&question, now);
+    let inventoried = Cell::new(false);
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        let mut roster = HostedTranscriptSessions::default();
+        if inventoried.replace(true) {
+            roster.include(crate::agent::Provider::Antigravity, Some(AGY));
+        }
+        Some((roster, ()))
+    })
+    .unwrap();
+    assert!(question.exists());
+    prune(data.path(), now, Usage::default()).unwrap();
+    assert!(!question.exists());
 }
 
 #[derive(Serialize, Deserialize)]

@@ -632,7 +632,7 @@ fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Re
                 return service::Next::Stop;
             };
             let result = service::attempt("saved transcript cleanup", || {
-                prune_saved_transcripts(|| chat::hosted_transcript_launches(&host))
+                prune_saved_transcripts(|| chat::hosted_transcript_sessions(&host))
                     .map_err(|error| error.to_string())
             });
             drop(host);

@@ -17,10 +17,24 @@ mod saved;
 mod terminal_output;
 
 #[derive(Default)]
-pub struct HostedTranscriptLaunches {
-    pub launches: Vec<Launch>,
-    /// Pending Antigravity launches may still select a different account root.
-    pub antigravity_home_unknown: bool,
+pub struct HostedTranscriptSessions {
+    pub claude: std::collections::HashSet<String>,
+    pub antigravity: std::collections::HashSet<uuid::Uuid>,
+    antigravity_hosted: bool,
+}
+
+impl HostedTranscriptSessions {
+    pub fn include(&mut self, provider: crate::agent::Provider, id: Option<&str>) {
+        match provider {
+            crate::agent::Provider::Claude => self.claude.extend(id.map(str::to_owned)),
+            crate::agent::Provider::Antigravity => {
+                self.antigravity_hosted = true;
+                self.antigravity
+                    .extend(id.and_then(|id| uuid::Uuid::try_parse(id).ok()));
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +46,7 @@ pub enum TranscriptPrune {
 /// Collect instance-local facts. `hosted` returns the roster and the guard
 /// that keeps it stable through the final unlink of a conversation's facts.
 pub fn prune_saved_transcripts<G>(
-    hosted: impl Fn() -> Option<(HostedTranscriptLaunches, G)>,
+    hosted: impl Fn() -> Option<(HostedTranscriptSessions, G)>,
 ) -> std::io::Result<TranscriptPrune> {
     saved::retention::collect(hosted)
 }

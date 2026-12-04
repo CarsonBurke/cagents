@@ -425,6 +425,8 @@ pub(crate) struct HostState {
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
     pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
+    /// Terminal handoffs may resolve a different transcript than the request named.
+    pub(super) transcript_handoffs: usize,
     /// Resident releases fence an allocation without advertising a new owner.
     pub(super) chat_releases: BTreeSet<TerminalId>,
     /// Subset of transition reservations that retire an exact original source.
@@ -660,6 +662,7 @@ impl HostState {
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
             chat_spawning: BTreeMap::new(),
+            transcript_handoffs: 0,
             chat_releases: BTreeSet::new(),
             chat_close_reservations: BTreeMap::new(),
             pane_chat_starts: BTreeMap::new(),

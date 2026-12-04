@@ -27,16 +27,16 @@ fn session(provider: Provider, session_id: Option<&str>) -> Session {
 fn a_busy_or_unready_host_has_no_transcript_roster() {
     let host = super::super::service::test_host();
     let mut state = host.lock().unwrap();
-    assert!(hosted_transcript_launches(&host).is_none());
+    assert!(hosted_transcript_sessions(&host).is_none());
     state.publishing_startup = true;
     drop(state);
-    assert!(hosted_transcript_launches(&host).is_none());
+    assert!(hosted_transcript_sessions(&host).is_none());
 
     let mut state = host.lock().unwrap();
     state.publishing_startup = false;
     state.shutting_down = true;
     drop(state);
-    assert!(hosted_transcript_launches(&host).is_none());
+    assert!(hosted_transcript_sessions(&host).is_none());
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn the_roster_includes_reserved_and_retained_start_identities() {
     let host = super::super::service::test_host();
     let mut state = host.lock().unwrap();
     for (provider, session_id) in [
-        (Provider::Antigravity, Some("reserved")),
+        (Provider::Antigravity, Some(RESERVED)),
         (Provider::Claude, None),
         (Provider::Codex, Some("irrelevant")),
     ] {
@@ -67,19 +67,56 @@ fn the_roster_includes_reserved_and_retained_start_identities() {
     );
     drop(state);
 
-    let (roster, _guard) = hosted_transcript_launches(&host).unwrap();
-    let mut ids = roster
-        .launches
-        .iter()
-        .map(|launch| launch.session_id.as_deref().unwrap())
-        .collect::<Vec<_>>();
-    ids.sort_unstable();
-    assert_eq!(ids, ["requested", "reserved", "source"]);
-    assert!(roster.antigravity_home_unknown);
+    let (roster, _guard) = hosted_transcript_sessions(&host).unwrap();
+    assert_eq!(roster.claude, ["requested".into(), "source".into()].into());
+    assert_eq!(
+        roster.antigravity,
+        [uuid::Uuid::try_parse(RESERVED).unwrap()].into()
+    );
+}
+
+const RESERVED: &str = "00000000-0000-4000-8000-000000000001";
+const CONFIRMED: &str = "00000000-0000-4000-8000-000000000002";
+
+#[test]
+fn a_terminal_handoff_defers_pruning_until_its_resolved_id_is_reserved() {
+    let host = super::super::service::test_host();
+    let proof = host.lock().unwrap().proof().clone();
+    for initial in [None, Some("stale")] {
+        let requested = session(Provider::Claude, initial);
+        let mut claim =
+            capacity::Reservation::new_with_source(&host, &requested, Some(&proof), None, None)
+                .unwrap();
+        assert!(hosted_transcript_sessions(&host).is_none());
+
+        // Early failures release the fence without publishing any selector.
+        drop(claim.take());
+        assert!(hosted_transcript_sessions(&host).is_some());
+
+        let mut claim =
+            capacity::Reservation::new_with_source(&host, &requested, Some(&proof), None, None)
+                .unwrap();
+        assert!(hosted_transcript_sessions(&host).is_none());
+        let mut resolved = requested;
+        resolved.launch.session_id = Some("resolved".into());
+        capacity::Reservation::install(&mut claim, &host, &mut host.lock().unwrap(), &resolved)
+            .unwrap();
+        let (roster, guard) = hosted_transcript_sessions(&host).unwrap();
+        assert_eq!(roster.claude, ["resolved".into()].into());
+        drop(guard);
+        drop(claim);
+        assert!(
+            hosted_transcript_sessions(&host)
+                .unwrap()
+                .0
+                .claude
+                .is_empty()
+        );
+    }
 }
 
 #[test]
-fn antigravity_roster_uses_the_actors_home_for_both_session_ids() {
+fn the_antigravity_roster_keeps_both_session_ids_across_home_overrides() {
     struct OfflineHistory;
     impl Adapter for OfflineHistory {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -98,7 +135,7 @@ fn antigravity_roster_uses_the_actors_home_for_both_session_ids() {
     let recorded_home = fixture.path().join("recorded");
     let effective_home = fixture.path().join("selected");
     for home in [Some(effective_home.to_str().unwrap()), None] {
-        let mut session = session(Provider::Antigravity, Some("requested"));
+        let mut session = session(Provider::Antigravity, Some(RESERVED));
         let launch = &mut session.launch;
         launch.recipe.working_directory = fixture.path().into();
         launch
@@ -121,7 +158,7 @@ fn antigravity_roster_uses_the_actors_home_for_both_session_ids() {
             adapter,
             initial,
             store,
-            Some("confirmed".into()),
+            Some(CONFIRMED.into()),
             |_| {},
         )
         .unwrap();
@@ -142,20 +179,13 @@ fn antigravity_roster_uses_the_actors_home_for_both_session_ids() {
             },
         );
 
-        let (roster, mut guard) = hosted_transcript_launches(&host).unwrap();
-        let ids = roster
-            .launches
-            .iter()
-            .map(|launch| launch.session_id.as_deref().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(ids, ["requested", "confirmed"]);
-        for launch in roster.launches {
-            assert_eq!(
-                launch.recipe.environment.get("HOME").map(String::as_str),
-                home
-            );
-            assert!(!launch.recipe.unset_environment.contains("HOME"));
-        }
+        let (roster, mut guard) = hosted_transcript_sessions(&host).unwrap();
+        assert_eq!(
+            roster.antigravity,
+            [RESERVED, CONFIRMED]
+                .map(|id| uuid::Uuid::try_parse(id).unwrap())
+                .into()
+        );
         let record = guard.chats.remove(&id).unwrap();
         drop(guard);
         drop(record);
