@@ -1,0 +1,162 @@
+:host {
+  --fg: var(--fgColor-default, var(--color-fg-default, CanvasText));
+  --muted: var(--fgColor-muted, var(--color-fg-muted, GrayText));
+  --accent: var(--fgColor-accent, var(--color-accent-fg, LinkText));
+  --border: var(--borderColor-default, var(--color-border-default, GrayText));
+  --surface: var(--overlay-bgColor, var(--bgColor-default, Canvas));
+  --shadow: var(--shadow-floating-small, var(--color-shadow-large, 0 8px 24px #0003));
+  color: var(--fg);
+  font: 400 14px/1.5 var(--fontStack-system, system-ui, sans-serif);
+  text-align: start;
+}
+
+:host([popover]) {
+  position: fixed;
+  inset: auto;
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  min-width: 0;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+}
+
+:host(.cagents-browser-notices) {
+  position: fixed;
+  inset-inline-end: 12px;
+  inset-block-end: 12px;
+  z-index: 2147483647;
+  display: grid;
+  gap: 8px;
+  width: min(360px, calc(100vw - 24px));
+}
+
+button, textarea {
+  font: inherit;
+}
+
+button {
+  color: inherit;
+  cursor: pointer;
+}
+
+button:focus-visible, a:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--focus-outlineColor, var(--accent));
+  outline-offset: 2px;
+}
+
+.choice {
+  display: grid;
+  width: 100%;
+  gap: 2px;
+  padding: 8px 10px;
+  text-align: start;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+
+.choice:hover {
+  background: var(--control-transparent-bgColor-hover, var(--bgColor-muted, ButtonFace));
+}
+
+.choice strong {
+  font-weight: 600;
+}
+
+.choice small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.prompt, .menu-status {
+  padding: 6px 8px;
+  overflow-wrap: anywhere;
+}
+
+.prompt label {
+  display: block;
+  font-weight: 600;
+  margin-block-end: 6px;
+}
+
+.prompt textarea {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  min-height: 72px;
+  padding: 6px 8px;
+  resize: vertical;
+  color: var(--fg);
+  background: var(--bgColor-default, Canvas);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.actions {
+  display: flex;
+  justify-content: end;
+  gap: 8px;
+  margin-block-start: 8px;
+}
+
+.actions button {
+  padding: 4px 12px;
+  border: 1px solid var(--button-default-borderColor-rest, var(--border));
+  border-radius: 6px;
+  background: var(--button-default-bgColor-rest, ButtonFace);
+}
+
+.actions .run {
+  color: var(--button-primary-fgColor-rest, white);
+  background: var(--button-primary-bgColor-rest, #1f883d);
+  border-color: var(--button-primary-borderColor-rest, transparent);
+  font-weight: 600;
+}
+
+.actions .run:hover {
+  background: var(--button-primary-bgColor-hover, #1a7f37);
+}
+
+.input-error:not(:empty) {
+  margin-block-start: 6px;
+  color: var(--fgColor-danger, var(--color-danger-fg, #cf222e));
+}
+
+.notice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  overflow-wrap: anywhere;
+}
+
+.dismiss {
+  padding: 0 4px;
+  color: var(--muted);
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+}
+
+a {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.install {
+  display: block;
+  margin-block-start: 4px;
+}

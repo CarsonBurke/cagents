@@ -1,0 +1,5 @@
+{
+  "minimum_chrome_version": "114",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkz2eAP53Qr0YGriPJSuFR8e3qCmg1gz0u3DnUPsgLATf0pyetVcvf531Rk2nLHR6ckJDZekLP5b8ZJF3pJXA4CnOaqGazw401LlyKre9ujCSIw/uLgj7WWbE9oxtbdX4aTVBOBSJ++gLhwX9PfYdIs3/EQSMQ115r8INWcvzZDThNmpj2RjF+nnraiIsCdQSS050pMEqvfxil0I20SCuIzp9yGlqcWtSsVP4qr/DTzPV9Jhehny+eWChV7xP5BkXA4ZJoe/eRrk/HqsfDz/kMhrelTwPAUGAkdha5S9T0u8U08xVfP5wvJ74E/kj/Y69688gA+/IZcP4wmj6APvt4QIDAQAB",
+  "background": { "service_worker": "background.js" }
+}
