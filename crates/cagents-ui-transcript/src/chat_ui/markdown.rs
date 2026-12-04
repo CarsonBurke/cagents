@@ -2580,16 +2580,47 @@ const FILE_EXTENSIONS: [&str; 64] = [
     "hpp", "cs", "css", "scss", "sh", "bash", "fish", "sql", "zip", "gz", "tar", "patch",
 ];
 
+/// [`FILE_EXTENSIONS`] that also end a member access or a project's name, as
+/// in `console.log`, `response.json`, `mutex.lock`, `mock.patch` and
+/// `Next.js`. A bare name with one of these reads as a file only with a
+/// hyphen in its stem, which no identifier has, or as a [`KNOWN_FILE_NAMES`]
+/// entry.
+const MEMBER_EXTENSIONS: [&str; 8] = ["log", "json", "lock", "patch", "js", "ts", "c", "h"];
+
+/// Bare file names common enough to link despite a [`MEMBER_EXTENSIONS`]
+/// extension.
+const KNOWN_FILE_NAMES: [&str; 16] = [
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "jsconfig.json",
+    "composer.json",
+    "deno.json",
+    "manifest.json",
+    "Cargo.lock",
+    "Gemfile.lock",
+    "composer.lock",
+    "flake.lock",
+    "poetry.lock",
+    "yarn.lock",
+    "uv.lock",
+    "bun.lock",
+    "angular.json",
+];
+
 /// What a bare reference opens: a web address, or a file.
 ///
-/// A file needs a name that reads as one: an extension that starts with a
-/// letter, a dotfile, or a conventional extensionless name in a directory,
-/// such as `docker/Dockerfile`. It also needs one of:
+/// A file needs a name that reads as one: an alphanumeric extension that
+/// starts with a letter, a dotfile, or a conventional extensionless name in a
+/// directory, such as `docker/Dockerfile`. It also needs one of:
 /// - a line, as in `src/lib.rs:12`, so a time such as `12:30`, `issue:42`,
 ///   and an image tag such as `bitnami/redis:7` stay text;
 /// - a directory, as in `docs/report.html` or `/tmp/out.pdf`, so `and/or`
-///   and `I/O` stay text;
-/// - in a code span, a [`FILE_EXTENSIONS`] extension, as in `index.html`.
+///   and `I/O` stay text. A first directory that reads as a host, such as
+///   `localhost` or `docs.rs`, and in prose a lone capitalized one, as in
+///   `React/Next.js`, stay text;
+/// - in a code span, a [`FILE_EXTENSIONS`] extension, as in `index.html`, but
+///   see [`MEMBER_EXTENSIONS`].
 ///
 /// Bare names in prose stay text, since `Node.js` names a project as often
 /// as a file.
@@ -2629,14 +2660,35 @@ fn destination(reference: &str, code: bool) -> Option<Uri> {
         return None;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
-    let extension = name
-        .rsplit_once('.')
-        .filter(|(_, extension)| extension.starts_with(|ch: char| ch.is_ascii_alphabetic()));
+    // `application/vnd.api+json` names a media type.
+    let extension = name.rsplit_once('.').filter(|(_, extension)| {
+        extension.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+    });
     let file = EXTENSIONLESS_FILES.contains(&name) || extension.is_some();
-    let directory = path.contains('/') && !name.is_empty();
+    let directory = !name.is_empty()
+        && path.split_once('/').is_some_and(|(first, rest)| {
+            // `localhost/index.html` and `docs.rs/serde/struct.X.html` name a
+            // page on a host; no project directory is named like one.
+            let host = first.eq_ignore_ascii_case("localhost")
+                || (first.contains('.') && !first.starts_with('.'));
+            // Prose joins two names with a slash, as in `React/Next.js` or
+            // `TypeScript/Node.js`.
+            let pairing = !code
+                && position.is_none()
+                && !rest.contains('/')
+                && first.starts_with(|ch: char| ch.is_ascii_uppercase())
+                && first.chars().all(|ch| ch.is_ascii_alphabetic());
+            !host && !pairing
+        });
     let named = code
         && extension.is_some_and(|(stem, extension)| {
-            !stem.is_empty() && FILE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+            let extension = extension.to_ascii_lowercase();
+            stem.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && FILE_EXTENSIONS.contains(&extension.as_str())
+                && (!MEMBER_EXTENSIONS.contains(&extension.as_str())
+                    || stem.contains('-')
+                    || KNOWN_FILE_NAMES.contains(&name))
         });
     (file && (position.is_some() || directory || named)).then(|| Arc::from(reference))
 }
@@ -2969,6 +3021,32 @@ mod tests {
         assert_eq!(
             links(&content),
             pairs(&["index.html", "Cargo.lock", "config.toml"])
+        );
+        // Method calls and project names end in a file extension too.
+        let content = Content::parse(
+            "Call `console.log`, `response.json`, `mutex.lock`, `mock.patch`, `$.html`, \
+             `Next.js` or `stdio.h`; open `package.json`, `build-2024.log`, \
+             `fix-links.patch` or `server.py`.",
+        );
+        assert_eq!(
+            links(&content),
+            pairs(&[
+                "package.json",
+                "build-2024.log",
+                "fix-links.patch",
+                "server.py"
+            ])
+        );
+        // Prose pairs names with a slash, and hosts and media types have
+        // directories and dots of their own.
+        let content = Content::parse(
+            "Use React/Next.js or TypeScript/Node.js with application/vnd.api+json \
+             from localhost/index.html or docs.rs/serde/struct.X.html; \
+             src/Main.java, ./React/App.tsx and Sources/App/main.swift are files.",
+        );
+        assert_eq!(
+            links(&content),
+            pairs(&["src/Main.java", "./React/App.tsx", "Sources/App/main.swift"])
         );
     }
 
