@@ -23,7 +23,7 @@ usage() {
 Usage: scripts/install-cargo-gate [DIRECTORY]
 
 Installs scripts/cargo-gate as DIRECTORY/cagents-cargo-gate, with
-build-host, cargo-gate-command.py, cargo-host-test-helper.py, cargo_artifacts.py, cargo_build_layout.py, cargo_lease_timing.py,
+build-host, cargo-gate-command.py, cargo-host-test-helper.py, cargo_artifacts.py, cargo_build_layout.py, cargo_lease_timing.py, cargo_canonical.py,
 cargo-gate-sync.py, cargo-gate-rustc-guard, cargo-incremental-retry.py, cargo-offload,
 offload_client.py, native_slots.py, git_ancestry.py, seed-build-dir,
 build-disk-guard, memory-capped and prune-build-dirs beside it (default DIRECTORY: /var/tmp). Exits 3, changing
@@ -46,6 +46,7 @@ cargo-host-test-helper.py:cargo-host-test-helper.py
 cargo_artifacts.py:cargo_artifacts.py
 cargo_build_layout.py:cargo_build_layout.py
 cargo_lease_timing.py:cargo_lease_timing.py
+cargo_canonical.py:cargo_canonical.py
 cargo-gate-sync.py:cargo-gate-sync.py
 cargo-gate-rustc-guard:cargo-gate-rustc-guard
 cargo-incremental-retry.py:cargo-incremental-retry.py

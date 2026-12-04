@@ -1,0 +1,280 @@
+"""Stable source and target paths for Cargo inside one offload slot."""
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+
+
+LAYOUT = "canonical-v1"
+TARGET = Path("src/target") / (".cagents-" + LAYOUT)
+BASELINE = "canonical-main.json"
+
+
+def rebase(value, source, destination):
+    if value == source:
+        return destination
+    if value.startswith(source + "/"):
+        return destination + value[len(source):]
+    return value
+
+
+class Namespace:
+    def __init__(self, slot, temporary, alias, bwrap):
+        self.slot = Path(slot).resolve()
+        self.target = self.slot / TARGET
+        self.temporary = Path(temporary)
+        self.alias = Path(alias)
+        self.bwrap = bwrap
+        self.mounts = [
+            (str(self.target), str(self.alias / "target")),
+            (str(self.temporary), str(self.alias / "s")),
+            (str(self.slot), str(self.alias)),
+        ]
+
+    @classmethod
+    def prepare(cls, slot, temporary, *, tests=False):
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            return None
+        alias = Path(f"/run/user/{os.getuid()}/cb1")
+        if tests and len(os.fsencode(alias / "s")) > 28:
+            return None
+        namespace = cls(slot, temporary, alias, bwrap)
+        try:
+            alias.mkdir(mode=0o700, exist_ok=True)
+            status = alias.lstat()
+            if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+                return None
+            # Create mount points in the slot, never outside the lease.
+            if (namespace.slot / "src/target").is_symlink() or namespace.target.is_symlink():
+                return None
+            namespace.target.mkdir(parents=True, exist_ok=True)
+            for name in ("target", "s"):
+                (namespace.slot / name).mkdir(mode=0o700, exist_ok=True)
+            if any(path.is_symlink() or not path.is_dir() for path in
+                   (namespace.target, namespace.slot / "src/target",
+                    namespace.slot / "target", namespace.slot / "s")):
+                return None
+            probe = subprocess.run(namespace.command(["/bin/sh", "-c", ": >/dev/null"],
+                                                     namespace.slot / "src"),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+            return namespace if probe.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def virtual(self, value):
+        for physical, alias in self.mounts:
+            translated = rebase(value, physical, alias)
+            if translated != value:
+                return translated
+        return value
+
+    def physical(self, value):
+        for physical, alias in self.mounts:
+            translated = rebase(value, alias, physical)
+            if translated != value:
+                return translated
+        return value
+
+    def option(self, value):
+        translated = self.virtual(value)
+        if translated != value:
+            return translated
+        name, separator, argument = value.partition("=")
+        return name + separator + self.virtual(argument) if separator else value
+
+    def command(self, arguments, cwd):
+        alias = self.alias
+        return [self.bwrap, "--bind", "/", "/", "--dev-bind", "/dev", "/dev",
+                "--bind", str(self.slot), str(alias),
+                "--bind", str(self.target), str(alias / "target"),
+                "--bind", str(self.temporary), str(alias / "s"),
+                "--chdir", self.virtual(str(cwd)), "--",
+                *(self.option(arg) for arg in arguments)]
+
+    def environment(self, environment):
+        result = {name: self.virtual(value) for name, value in environment.items()}
+        result.update(CARGO_TARGET_DIR=str(self.alias / "target"),
+                      CARGO_BUILD_BUILD_DIR=str(self.alias / "target"),
+                      GIT_CEILING_DIRECTORIES=str(self.alias.parent),
+                      CAGENTS_BUILD_CANONICAL_LAYOUT=LAYOUT)
+        return result
+
+    def reports(self):
+        return [[alias, physical] for physical, alias in self.mounts]
+
+
+@contextlib.contextmanager
+def idle_slot(slot):
+    """Keep both a lease and a command from changing a donor during a copy."""
+    with contextlib.ExitStack() as locks:
+        try:
+            for name in ("lock", "running", "trimming"):
+                lock = locks.enter_context((slot / name).open("a"))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+
+
+def manifest(source, digests):
+    """Digests and mtimes of the sealed inputs Cargo built."""
+    if not digests:
+        raise ValueError("no sealed source manifest")
+    source = source.resolve()
+    result = {}
+    for encoded, digest in digests.items():
+        name = os.fsdecode(encoded)
+        path = Path(name)
+        if path.is_absolute() or ".." in path.parts or not path.parts:
+            raise ValueError("invalid source path")
+        info = (source / path).lstat()
+        if not isinstance(digest, str) or not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            raise ValueError("unsupported source")
+        if stat.S_ISLNK(info.st_mode):
+            resolved = (source / path).resolve(strict=True)
+            if not resolved.is_relative_to(source) or resolved.is_relative_to(source / "target"):
+                raise ValueError("source link leaves sealed inputs")
+        result[name] = [digest, info.st_mtime_ns]
+    return result
+
+
+def configuration(slot):
+    checksum = hashlib.sha256()
+    cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    for path in (slot / ".cargo/config.toml", cargo_home / "config", cargo_home / "config.toml"):
+        try:
+            with path.open("rb") as config:
+                checksum.update(hashlib.file_digest(config, "sha256").digest())
+        except FileNotFoundError:
+            checksum.update(b"absent")
+    return checksum.hexdigest()
+
+
+def read_baseline(slot):
+    try:
+        with (slot / BASELINE).open() as record:
+            data = json.load(record)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def clear_seed_stages(slot):
+    """Move abandoned copies out of the way under the receiver's running lock."""
+    for stage in slot.glob("canonical-seed-*"):
+        if stage.is_dir() and not stage.is_symlink():
+            evicted = slot / "evicted"
+            evicted.mkdir(exist_ok=True)
+            stage.rename(evicted / stage.name)
+
+
+def publish(slot, sources, lane, previous):
+    """Keep the source timestamps associated with this slot's main target."""
+    if not lane:
+        return
+    settings = configuration(slot)
+    lanes = previous.get("lanes", []) if previous.get("sources") == sources and previous.get("settings") == settings else []
+    data = {"layout": LAYOUT, "sources": sources, "lanes": sorted({*lanes, lane}),
+            "settings": settings, "finished_ns": time.time_ns()}
+    with tempfile.NamedTemporaryFile(mode="w", dir=slot, delete=False) as entry:
+        try:
+            json.dump(data, entry, separators=(",", ":"))
+            entry.flush()
+            os.replace(entry.name, slot / BASELINE)
+        finally:
+            Path(entry.name).unlink(missing_ok=True)
+
+
+def restamp(source, mine, original, *, preserve_equal):
+    """Match the donor's mtimes for equal bytes and invalidate changed sources."""
+    if mine.keys() != original.keys():
+        return False
+    for name, (digest, _) in mine.items():
+        previous, _ = original[name]
+        if digest == previous:
+            continue
+        path = Path(name)
+        if (digest.startswith("l:") or previous.startswith("l:") or path.name in {
+                "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", "build.rs",
+        } or ".cargo" in path.parts):
+            return False
+    for name, (digest, modified) in mine.items():
+        previous, donor_time = original[name]
+        path = source / name
+        status = path.lstat()
+        if status.st_mtime_ns != modified:
+            raise ValueError("source changed after upload")
+        if digest == previous:
+            if preserve_equal and modified != donor_time:
+                os.utime(path, ns=(status.st_atime_ns, donor_time), follow_symlinks=False)
+        else:
+            os.utime(path, ns=(status.st_atime_ns, max(modified, time.time_ns())), follow_symlinks=False)
+    return True
+
+
+def seed(slot, sources, lane, *, replace=False, copy=None):
+    """Seed a canonical target from a compatible, idle main donor."""
+    destination = slot / TARGET
+    populated = next(destination.iterdir(), None) is not None
+    if not sources or not lane or populated and not replace:
+        return None
+    preserve_equal = not populated and all(path.name in (destination.name, "CACHEDIR.TAG", ".cagents-offload-built")
+                                           for path in destination.parent.iterdir())
+    try:
+        settings = configuration(slot)
+    except OSError:
+        return None
+    for donor in sorted(slot.parent.glob("slot-*")):
+        if donor == slot or donor.is_symlink() or not (donor / BASELINE).is_file():
+            continue
+        with idle_slot(donor) as acquired:
+            if not acquired:
+                continue
+            try:
+                receipt = read_baseline(donor)
+                previous = receipt.get("sources", {})
+                # Never import a target without the complete source membership
+                # it compiled against. Cargo may miss a newly added module.
+                if (receipt.get("layout") != LAYOUT or receipt.get("settings") != settings
+                        or lane not in receipt.get("lanes", ()) or previous.keys() != sources.keys()
+                        or not 0 < receipt.get("finished_ns", 0) < time.time_ns()
+                        or not (donor / TARGET).is_dir() or (donor / TARGET).is_symlink()):
+                    continue
+                with tempfile.TemporaryDirectory(prefix="canonical-seed-", dir=slot) as scratch:
+                    staged = Path(scratch) / "target"
+                    command = ["cp", "-a", "--reflink=always", "--", str(donor / TARGET), str(staged)]
+                    if copy is not None:
+                        copy(command)
+                    else:
+                        subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                       check=True, timeout=60)
+                    if not restamp(slot / "src", sources, previous, preserve_equal=preserve_equal):
+                        continue
+                    # The receiver's incremental epoch will verify its sessions.
+                    if populated:
+                        evicted = slot / "evicted"
+                        evicted.mkdir(exist_ok=True)
+                        backup = evicted / f"canonical-{time.time_ns()}-{os.getpid()}"
+                        destination.rename(backup)
+                        try:
+                            staged.replace(destination)
+                        except OSError:
+                            backup.rename(destination)
+                            raise
+                    else:
+                        staged.replace(destination)
+                return donor.name
+            except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+                continue
+    return None

@@ -539,7 +539,7 @@ def keep_main_build(repository, directory, state):
             print(f"main-build-sentinel: {sha} native-evidence build", flush=True)
             # Building this once in the background saves each subsequent
             # evidence request from building the same baseline.
-            environment = background_environment(yielding=False)
+            environment = background_environment(yielding=False, canonical=False)
             with (directory / "logs" / f"{sha}-evidence.log").open("w") as log:
                 built = subprocess.run([str(tool), "--task", str(EVIDENCE_TASK), "build", "before", str(checkout)],
                                        cwd=checkout, env=environment, stdout=log,
@@ -590,7 +590,7 @@ def test_command(lane, packages=None, checkout=None):
             *present(TEST_LANES[lane], packages, exclude=exclude)]
 
 
-def background_environment(*, yielding):
+def background_environment(*, yielding, canonical=True):
     environment = dict(os.environ, CAGENTS_BUILD_REMOTE="fw16",
                        CAGENTS_BUILD_IDLE="1" if yielding else "queued")
     if yielding:
@@ -599,6 +599,11 @@ def background_environment(*, yielding):
         environment.setdefault("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", "10")
     else:
         environment.pop("CAGENTS_BUILD_YIELD", None)
+    if canonical and environment.get("CAGENTS_BUILD_CANONICAL") == "1":
+        # Use the same physical offload pool and canonical Cargo paths as
+        # other worktrees. A successful lane can then donate its artifacts.
+        environment["CAGENTS_BUILD_REMOTE_LOOPBACK"] = "1"
+        environment["CAGENTS_BUILD_CANONICAL_MAIN"] = "1"
     return environment
 
 

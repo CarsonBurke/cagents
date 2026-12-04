@@ -1423,6 +1423,37 @@ prediction. `probe_fresh` confirms that Cargo completed through the
 compiler guard without compiling. Metadata shadow comparisons report
 would-be cross-slot candidates and their byte and diagnostic agreement.
 
+Set `CAGENTS_BUILD_CANONICAL=1` for the Linux offload pilot. Standard
+`build`, `check`, `clippy` and tests that run on the build host start Cargo
+in a private mount namespace. The source, target and scratch paths are fixed
+across slots. Canonical outputs have a separate physical target, and the
+gate maps artifact paths back before copying them to the caller. Commands
+with explicit path overrides, held operations and tests that copy their
+harnesses back still use the ordinary path. A host without working
+bubblewrap also uses the ordinary path.
+
+Set the same flag for the main sentinel to build its lanes in the common
+offload pool. Each successful canonical lane can publish its source
+membership, content digests and timestamps beside its target. A cold or
+materially moved canonical slot can reflink-clone an idle main slot’s
+target when it has the requested lane, Cargo settings and source membership.
+Changed sources get newer timestamps. A cold slot without legacy artifacts
+can also preserve the donor’s timestamps for equal inputs. A manifest,
+build-script, lockfile or toolchain change, missing donor, active lease, or
+unsupported reflink leaves Cargo to build in the usual way. Cargo validates
+the resulting target before using its files.
+
+`scripts/dedupe-build-slots ~/.cache/cagents-offload/cagents` inventories
+Cargo products on idle slots. `--apply` lets Btrfs compare the file ranges
+and share identical extents under both slot locks. The byte and time
+budgets bound each run. The returned free-space change includes other
+activity on the filesystem, so the logical bytes shared are reported
+separately. Additional slots still need the normal free-space allowance.
+
+`build-throughput` separates canonical build phases and shadow samples
+from the ordinary cohorts. Compare their command kinds, counts, distances,
+and build times over similar traffic windows.
+
 A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only
 what differs. Files are copied when their content differs, and a copied file

@@ -902,6 +902,7 @@ LOCAL_DIGESTS = "cagents-offload-digests"
 _companion = Path(__file__).resolve().with_name
 _layout_source = _companion("cargo_build_layout.py").read_text(encoding="utf-8")
 _timing_source = _companion("cargo_lease_timing.py").read_text(encoding="utf-8")
+_canonical_source = _companion("cargo_canonical.py").read_text(encoding="utf-8")
 # Starts the agent and arguments `remote_command` encodes; the agent starts
 # itself this way too, so its source is AGENT_SOURCE.
 BOOTSTRAP_CODE = ("import base64, json, sys, zlib; AGENT_SOURCE, sys.argv[1:] = "
@@ -916,6 +917,8 @@ exec(compile({_layout_source!r}, "cargo_build_layout.py", "exec"), layout.__dict
 timing = types.ModuleType("cargo_lease_timing")
 sys.modules[timing.__name__] = timing
 exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
+canonical = types.ModuleType("cargo_canonical")
+exec(compile({_canonical_source!r}, "cargo_canonical.py", "exec"), canonical.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
 TIMED_COMMANDS = {TIMED_COMMANDS!r}
 ''' + r'''
@@ -1267,8 +1270,10 @@ def trim(slot, budget, pressed):
         known = {}
     measured, crates = {}, []
     moved = 0
-    build = Path(slot).resolve() / "src/target"
-    for incremental in layout.prunable_incremental_directories(build, require_fingerprints=False):
+    builds = [Path(slot).resolve() / "src/target", Path(slot).resolve() / canonical.TARGET]
+    for incremental in (directory for build in builds if build.is_dir() and not build.is_symlink()
+                        for directory in layout.prunable_incremental_directories(
+                            build, require_fingerprints=False)):
         try:
             with os.scandir(incremental) as entries:
                 candidates = list(entries)
@@ -1355,8 +1360,10 @@ def trim(slot, budget, pressed):
     # would look unread.
     if due and not os.statvfs(slot).f_flag & os.ST_NOATIME:
         try:
-            moved += sweep_dependencies(slot, time.time() - DEPENDENCY_IDLE,
-                                        time.time() - WORKSPACE_IDLE)
+            for build in builds:
+                if build.is_dir() and not build.is_symlink():
+                    moved += sweep_dependencies(slot, time.time() - DEPENDENCY_IDLE,
+                                                time.time() - WORKSPACE_IDLE, build)
             open(swept, "a").close()
             os.utime(swept)
         except OSError:
@@ -1400,7 +1407,7 @@ def workspace_member(unit):
     return False
 
 
-def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
+def sweep_dependencies(slot, cutoff, workspace_cutoff=None, build=None):
     """Moves out of each profile of the slot's target the compiled units
     that no build has looked at since `cutoff`, or since `workspace_cutoff`
     for a workspace member's, and returns the bytes moved.
@@ -1420,7 +1427,7 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
     whose unit has gone.
     """
     moved = 0
-    build = Path(slot).resolve() / "src/target"
+    build = Path(slot).resolve() / "src/target" if build is None else build
     directories = layout.CargoDirectories(build, build)
     for profile in directories.profiles(allow_unfingerprinted=True, skip_unsafe=True):
         for scratch in profile.scratch:
@@ -2361,7 +2368,7 @@ if command == "lease":
     if own_wait is not None:
         own_waited = time.time() - own_wait[0]
     granted = {"time": time.time(), "slot": index, "key": key, "own": own,
-               "kind": kind, "queue_ms": queue_ms}
+               "kind": kind, "queue_ms": queue_ms, "distance": near}
     warm_route = not own and near == 0
     if warm_route:
         granted["warm_route"] = True
@@ -2720,6 +2727,34 @@ elif command in ("run", "run-client"):
             child = subprocess.Popen(arguments, start_new_session=True, **options)
             return child
 
+    def copy_seed(arguments):
+        global child
+        seconds = 60 if deadline is None else min(60, deadline - time.monotonic())
+        if seconds <= 0:
+            raise subprocess.TimeoutExpired(arguments, 0)
+        process = start(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL)
+        try:
+            pidfd = os.pidfd_open(process.pid)
+            try:
+                exited = select.poll()
+                exited.register(pidfd, select.POLLIN)
+                if not exited.poll(int(seconds * 1000)):
+                    raise subprocess.TimeoutExpired(arguments, seconds)
+            finally:
+                os.close(pidfd)
+            with launch_gate:
+                status = process.wait()
+                child = None
+            if status:
+                raise subprocess.CalledProcessError(status, arguments)
+        finally:
+            with launch_gate:
+                if child is process:
+                    interrupt(process)
+                    process.wait()
+                    child = None
+
     if command == "run-client":
         # A complete request can still lose its SSH channel while waiting for
         # the slot or preparing Cargo. Revoke it before that work can start.
@@ -2744,6 +2779,8 @@ elif command in ("run", "run-client"):
     fcntl.flock(running, fcntl.LOCK_EX)
     require_generation(base, request.get("generation"), request.get("operation"))
     prepare_started = time.monotonic_ns()
+    seconds = request.get("admission_seconds")
+    deadline = None if seconds is None else time.monotonic() + seconds
     # Its lease's trim of the build output ends before Cargo starts.
     with open(os.path.join(base, TRIMMING), "a") as trimming:
         fcntl.flock(trimming, fcntl.LOCK_SH)
@@ -2786,6 +2823,12 @@ elif command in ("run", "run-client"):
         environment["PATH"] = shims + os.pathsep + environment.get("PATH", "")
         # See the note at the top of scripts/cargo-gate: a test's fixture may move HOME.
         environment.setdefault("MISE_DATA_DIR", os.path.dirname(shims))
+    namespace = None
+    if request.get("canonical") is True and request.get("metadata") is not None:
+        namespace = canonical.Namespace.prepare(base, temporary, tests=request.get("runs_tests", False))
+        if namespace is None:
+            print("cargo-offload: canonical build paths unavailable; using the legacy target",
+                  file=sys.stderr, flush=True)
     directories = {}
     if request.get("metadata") is not None:
         # Where this host's Cargo puts the build's results and intermediates,
@@ -2800,10 +2843,14 @@ elif command in ("run", "run-client"):
         # What Cargo says depends only on the manifests, the configuration
         # and the toolchain, which each build seldom changes: kept by their
         # files' status, a describing command runs only when one changed.
+        if namespace is not None:
+            metadata_environment = namespace.environment(metadata_environment)
         described_key = metadata_key(base, os.getcwd(), metadata_command, metadata_environment,
-                                     request.get("manifests"))
+                                      request.get("manifests"))
         described = cached_metadata(base, described_key)
         if described is None:
+            if namespace is not None:
+                metadata_command = namespace.command(metadata_command, os.getcwd())
             metadata_child = start(metadata_command,
                 env=metadata_environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL)
@@ -2823,15 +2870,37 @@ elif command in ("run", "run-client"):
                 reported = layout.CargoDirectories.from_metadata(workspace)
                 if reported is not None:
                     members = set(workspace.get("workspace_members", ()))
-                    described = {"target": str(reported.target_directory),
-                                 "build": str(reported.build_directory),
-                                 "members": [os.path.realpath(os.path.dirname(package["manifest_path"]))
+                    physical = namespace.physical if namespace is not None else str
+                    described = {"target": physical(str(reported.target_directory)),
+                                 "build": physical(str(reported.build_directory)),
+                                 "members": [os.path.realpath(physical(os.path.dirname(package["manifest_path"])))
                                              for package in workspace.get("packages", ())
                                              if package["id"] in members]}
                     cache_metadata(base, described_key, described)
         if described is not None:
             directories = {"target": described["target"], "build": described["build"]}
         build_dir = os.path.realpath(directories["build"]) if directories else None
+        baseline_sources = None
+        if namespace is not None:
+            if build_dir != str(namespace.target) or directories.get("target") != build_dir:
+                sys.exit("cargo-offload: Cargo did not select the isolated canonical target")
+            try:
+                baseline_sources = canonical.manifest(Path(base, "src"), read_record(os.path.join(base, SYNCED_FILES)))
+            except (OSError, ValueError, TypeError):
+                pass
+            # A failed or interrupted build must never publish a usable
+            # receipt for a potentially changed target.
+            baseline = canonical.read_baseline(Path(base))
+            Path(base, canonical.BASELINE).unlink(missing_ok=True)
+            canonical.clear_seed_stages(Path(base))
+            if baseline_sources and request.get("canonical_main") is not True:
+                donor = canonical.seed(Path(base), baseline_sources, request.get("compiles"),
+                                       replace=request.get("canonical_moved") is True, copy=copy_seed)
+                if donor is not None:
+                    timing.record(phase_log, "canonical_seed", True)
+                    record_synced(base, read_record(os.path.join(base, SYNCED_FILES)))
+        elif build_dir and Path(build_dir).is_relative_to(Path(base, canonical.TARGET)):
+            sys.exit("cargo-offload: the canonical target requires canonical build paths")
         if (build_dir and os.path.commonpath([os.path.realpath(base), build_dir])
                 == os.path.realpath(base)
                 and repair_incremental(base, build_dir, incremental_epoch(base))):
@@ -2842,7 +2911,10 @@ elif command in ("run", "run-client"):
             # outside this slot. Do not read or modify its incremental cache.
             environment["CARGO_INCREMENTAL"] = "0"
     if request.get("report_directories"):
-        sys.stdout.write(DIRECTORIES_MARKER + json.dumps(directories) + "\n")
+        reported = directories
+        if namespace is not None:
+            reported = directories | {"canonical_paths": namespace.reports()}
+        sys.stdout.write(DIRECTORIES_MARKER + json.dumps(reported) + "\n")
         sys.stdout.flush()
     # Outside its build output, as the command starts: what it writes comes back.
     outputs = [os.path.join(base, "src", "target"), *request.get("outputs", [])]
@@ -2872,6 +2944,12 @@ elif command in ("run", "run-client"):
     # could alias a later same-size source update within one timestamp tick.
     arguments = [sys.executable, "-I", "-B", os.path.join(tools, "build-host"), "cargo",
                  *admission, "--", *arguments]
+    if namespace is not None:
+        environment["CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"] = json.dumps([
+            namespace.virtual(path) for path in described["members"]])
+        environment = namespace.environment(environment)
+        arguments = namespace.command(arguments, os.getcwd())
+        timing.record(phase_log, "canonical", True)
     timing.record(phase_log, "prepare_ms", (time.monotonic_ns() - prepare_started) // 1_000_000)
     started = time.time()
     build = start(arguments, env=environment, stdin=subprocess.DEVNULL)
@@ -2888,12 +2966,20 @@ elif command in ("run", "run-client"):
         status = build.wait()
         child = None
     timing.record(phase_log, "status", status)
+    if status == 0 and namespace is not None and request.get("canonical_main") is True and baseline_sources:
+        try:
+            if not written_since(base) and canonical.manifest(
+                    Path(base, "src"), read_record(os.path.join(base, SYNCED_FILES))) == baseline_sources:
+                canonical.publish(Path(base), baseline_sources, request.get("compiles"), baseline)
+        except (OSError, ValueError, TypeError):
+            pass
     try:
         # How the build for this operation ended, for a hold's lease.
         with open(os.path.join(base, LAST_BUILD + ".new"), "w") as file:
             file.write(f"{request.get('generation')} {request.get('operation') or ''} {status}")
         os.replace(os.path.join(base, LAST_BUILD + ".new"), os.path.join(base, LAST_BUILD))
-        if status == 0 and isinstance(request.get("compiles"), str) and request["compiles"]:
+        if (status == 0 and (namespace is not None or request.get("canonical") is not True)
+                and isinstance(request.get("compiles"), str) and request["compiles"]):
             # What it built is the slot's, for slot_distance: Cargo then
             # judges each file by whether it was written after its unit
             # was built.
@@ -3490,13 +3576,24 @@ class Offload:
         slot has built."""
         options = [option for option in self.plan.options
                    if option[0] is not None or self.plan.subcommand not in ("test", "bench")]
-        identity = json.dumps([self.plan.toolchain, self.plan.subcommand, directory, options,
+        identity = [self.plan.toolchain, self.plan.subcommand, directory, options,
                                sorted((name, value) for name, value
                                       in forwarded_environment(self.environment).items()
                                       if not name.startswith(("CAGENTS_", "CARGO_TERM_"))
                                       and name not in ("RUST_BACKTRACE", "RUST_LIB_BACKTRACE",
-                                                       "RUST_LOG"))])
-        return hashlib.sha256(identity.encode()).hexdigest()[:24]
+                                                       "RUST_LOG"))]
+        if self.canonical_paths():
+            identity.append("canonical-v1")
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
+
+    def canonical_paths(self):
+        return (self.environment.get("CAGENTS_BUILD_CANONICAL") == "1"
+                and getattr(self, "held_operation", None) is None
+                and self.plan.subcommand in ("build", "check", "clippy", "test")
+                and not self.plan.no_run and not self.plan.fixes
+                and not path_settings(self.environment)
+                and not any(self.plan.flag(option) for option in
+                            ("--config", "--manifest-path", "--target-dir", "--doc", "--timings")))
 
     def lease_kind(self):
         """What kind of command leases the slot, by which the build host
@@ -3569,6 +3666,7 @@ class Offload:
         if words[:1] == ["slot"]:
             details = json.loads(line.removeprefix("slot "))
             self.slot_generation = details["generation"]
+            self.slot_distance = details.get("distance")
             trace(f"leased slot {details['index']} at distance {details.get('distance')}")
             return "slot", details["path"]
         if words[:1] == ["refuse"]:
@@ -3759,6 +3857,11 @@ class Offload:
                    "outputs": sorted({remote_target, *(remote for remote, _ in directories.values())}),
                    "tools": self.tools, "shares": self.shares,
                    "compiles": self.compile_identity(os.path.relpath(os.path.realpath(os.getcwd()), top))}
+        if self.canonical_paths() and workspace == top:
+            request["canonical"] = True
+            request["canonical_main"] = self.environment.get("CAGENTS_BUILD_CANONICAL_MAIN") == "1"
+            distance = getattr(self, "slot_distance", None)
+            request["canonical_moved"] = isinstance(distance, int) and distance >= UNBUILT
         if self.plan.subcommand in TIMED_COMMANDS and self.held_operation is None:
             request["phase_sync_ms"] = sync_ms
         command, status = self.start_command(slot, os.path.relpath(cwd, top), arguments, request)
@@ -3766,11 +3869,13 @@ class Offload:
             return status
         messages = []
         launch = None
+        canonical_paths = []
         if plan.captures:
             keep_artifacts = plan.executables or plan.flag("--open")
             for line in command.stdout:
                 if line.startswith(DIRECTORIES_MARKER.encode()):
                     there = json.loads(line[len(DIRECTORIES_MARKER):])
+                    canonical_paths = there.get("canonical_paths", [])
                     if "target" in there:
                         if "--target-dir" not in directories:
                             remote_target = there["target"]
@@ -3788,6 +3893,8 @@ class Offload:
                     except ValueError:
                         message = None
                     if message is not None:
+                        if canonical_paths:
+                            message = rewrite(message, canonical_paths)
                         if keep_artifacts and message.get("reason") == "compiler-artifact":
                             messages.append(message)
                         if plan.caller_wants_json or not plan.executables and not plan.flag("--open"):

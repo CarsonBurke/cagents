@@ -989,7 +989,7 @@ class StandInHost(unittest.TestCase):
         (python_tools / "python3").symlink_to(Path(sys.executable).resolve())
         for name in ("build-host", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard",
                      "cargo-incremental-retry.py", "cargo-offload", "offload_client.py", "native_slots.py",
-                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py"):
+                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py", "cargo_canonical.py"):
             shutil.copy2(ROOT / "scripts" / name, tools / name)
         (tools / "ssh").write_text(STAND_IN_SSH)
         (tools / "ssh").chmod(0o755)
@@ -2471,13 +2471,13 @@ class RemoteRun(unittest.TestCase):
     """The build host's end of a command: it ends what it started when the
     connection to this host closes, outside any supervisor here."""
 
-    def agent(self, scope, *arguments, env=None, prelude="", **options):
+    def agent(self, scope, *arguments, env=None, prelude="", source=None, **options):
         """Starts the build host's agent in `scope`, as ssh would there. Its
         temporary directories and build shares stay in the scope, apart
         from the host's own builds."""
         # As remote_command starts it, so it can start itself.
         encoded = base64.b64encode(zlib.compress(json.dumps(
-            [prelude + offload.REMOTE_AGENT, [str(argument) for argument in arguments]]).encode())).decode()
+            [prelude + (source or offload.REMOTE_AGENT), [str(argument) for argument in arguments]]).encode())).decode()
         return scope.popen(
             [sys.executable, "-c", offload.BOOTSTRAP_CODE, encoded],
             env=os.environ | {"CAGENTS_OFFLOAD_TEMPORARY_ROOT": str(Path(scope.name, "cof")),
@@ -2923,6 +2923,62 @@ class RemoteRun(unittest.TestCase):
                         self.assertGreaterEqual(phases[name], 0)
                 else:
                     self.assertNotIn("phases", row)
+
+    def test_canonical_directory_report_does_not_join_aliases_to_physical_paths(self):
+        mount = textwrap.dedent("""
+            class TestNamespace:
+                @classmethod
+                def prepare(cls, slot, temporary, *, tests=False):
+                    ns = cls()
+                    ns.target = Path(slot, canonical.TARGET)
+                    ns.target.mkdir(parents=True)
+                    return ns
+
+                def physical(self, value):
+                    return value
+
+                virtual = physical
+
+                def environment(self, environment):
+                    return dict(environment, CARGO_TARGET_DIR=str(self.target))
+
+                def command(self, argv, cwd):
+                    return argv
+
+                def reports(self):
+                    return [["/namespace/target", str(self.target)]]
+
+            canonical.Namespace = TestNamespace
+        """)
+        source = offload.REMOTE_AGENT.replace("\nBOOTSTRAP_CODE =", "\n" + mount + "\nBOOTSTRAP_CODE =", 1)
+        with self.slots() as base:
+            lease, lines = self.lease(base, slots=1, kind="check:1")
+            slot = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+            cargo = Path(base, "fake-cargo")
+            cargo.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""
+                import json, os, sys
+                if sys.argv[1] == "metadata":
+                    print(json.dumps({"target_directory": os.environ["CARGO_TARGET_DIR"]}))
+                else:
+                    print("compiled")
+            """))
+            cargo.chmod(0o755)
+            command = self.agent(self.scope, "run-client", slot["path"], ".", cargo, "check",
+                                 source=source, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            output = offload.Lines(command.stdout)
+            self.assertEqual(output.next(HANG_GUARD), "cargo-offload-ready")
+            command.stdin.write(json.dumps({
+                "environment": {}, "tools": TOOLS, "generation": slot["generation"],
+                "metadata": [[], []], "canonical": True, "report_directories": True,
+            }) + "\n")
+            command.stdin.flush()
+            report = json.loads(output.next(HANG_GUARD).removeprefix("cargo-offload-directories "))
+            self.assertEqual(report["canonical_paths"], [["/namespace/target", report["target"]]])
+            self.assertEqual(output.next(HANG_GUARD), "compiled")
+            self.assertEqual(command.wait(timeout=HANG_GUARD), 0)
+            command.stdin.close()
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
 
     def test_a_lease_trims_its_slot_before_the_build_and_keeps_what_a_rustc_holds(self):
         with self.slots() as base:
