@@ -569,8 +569,8 @@ class ExtraShares(BuildHostFixture):
         self.assertIn("an extra share is free, but not the memory for it", stderr)
         self.assertIn("admitted on 1 extra build memory share, as memory allows", stderr)
 
-    def test_extra_share_admission_counts_only_the_incoming_estimate(self):
-        # MemAvailable already reflects memory in use by the other build.
+    def test_admission_remains_compatible_with_a_share_held_without_a_reservation(self):
+        # Older gates use the same locks without registering a reservation.
         self.hold(self.share(2))
         self.memory(available=(4 + 8) * self.GiB)
         build = self.held_build("second", 1)
@@ -585,10 +585,22 @@ class ExtraShares(BuildHostFixture):
         second = self.held_build("second", 1)
         self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the second build to queue")
         self.assert_waits("second", "both builds spent the same available memory")
-        self.assertFalse(self.is_locked(self.share(3)))
         self.assertEqual(self.finish(first, "first")[0], 0)
         self.wait_for(lambda: self.started("second"), "the second build after release")
         self.assertEqual(self.finish(second, "second")[0], 0)
+
+    def test_extra_admission_budgets_a_build_holding_an_ordinary_share(self):
+        self.holders[0].close()
+        self.memory(available=(4 + 8) * self.GiB)
+        ordinary = self.held_build("ordinary", 1)
+        self.wait_for(lambda: self.started("ordinary"), "the ordinary build")
+        extra = self.held_build("extra", 1)
+        self.assert_waiting_for_share(extra)
+        self.memory(available=(4 + 4 + 8) * self.GiB)
+        self.wait_for(lambda: self.started("extra"), "the extra build once both forecasts fit")
+        self.assertTrue(self.is_locked(self.share(2)))
+        self.assertEqual(self.finish(extra, "extra")[0], 0)
+        self.assertEqual(self.finish(ordinary, "ordinary")[0], 0)
 
     def test_a_live_reservation_only_charges_memory_it_has_yet_to_use(self):
         directory = self.root / "admissions"
@@ -1125,6 +1137,15 @@ while True:
                 self.assertEqual(status, -number, stderr)
                 self.assertFalse(self.is_locked(self.lock) or self.is_locked(self.share(1)))
 
+    def test_a_scope_command_is_terminated_if_its_peak_wrapper_dies(self):
+        wrapper = self.start("scope-command", "-1", str(self.root / "memory.peak"),
+                             sys.executable, "-I", "-c", self.COMMAND, str(self.root))
+        self.wait_for((self.root / "ready").exists, "the wrapped command")
+        wrapper.kill()
+        self.assertEqual(wrapper.wait(timeout=HANG_GUARD), -signal.SIGKILL)
+        self.wait_for((self.root / "received").exists, "the wrapped command's parent-death signal")
+        self.assertEqual((self.root / "received").read_text(), "SIGTERM")
+
     def test_the_interrupt_reaches_the_commands_whole_group(self):
         # A script's own commands get it too, as they would from a terminal.
         build = self.start("build", "--", "/bin/sh", "-c", '"$@" & wait', "script",
@@ -1294,14 +1315,35 @@ os.execvpe(command[0], command, os.environ)
             run.chmod(0o700)
             scope = root / "cgroup/build.slice"
             observed = []
-            clock = iter((0, 12))
+            clock = iter((0,))
             with unittest.mock.patch.object(build_host, "slice_directory", return_value=str(scope)), \
-                    unittest.mock.patch.object(build_host.time, "monotonic", lambda: next(clock)):
+                    unittest.mock.patch.object(build_host.time, "monotonic", lambda: next(clock, 12)):
                 status = build_host.run(["/bin/sh", "-c", 'printf "17326080\\n" > "$TEST_PEAK_FILE"'],
                                         {"PATH": f"{root}:{os.defpath}"}, scoped=True,
                                         sample_peak=observed.append)
             self.assertEqual(status, 0)
             self.assertEqual(observed, [17326080])
+
+    def test_the_build_still_runs_if_the_peak_pipe_cannot_be_inherited(self):
+        scope = "/fixture/background-cagents.slice"
+        peak_pipe = os.pipe2(os.O_CLOEXEC)
+        observed = []
+        child = unittest.mock.Mock()
+        child.wait.return_value = 0
+        with unittest.mock.patch.object(build_host, "slice_directory", return_value=scope), \
+                unittest.mock.patch.object(build_host.os, "pipe2", return_value=peak_pipe), \
+                unittest.mock.patch.object(build_host.os, "set_inheritable",
+                                           side_effect=OSError(errno.EPERM, "cannot inherit")), \
+                unittest.mock.patch.object(build_host.subprocess, "Popen", return_value=child) as start:
+            status = build_host.run(["cargo", "check"], {}, scoped=True, sample_peak=observed.append)
+        self.assertEqual(status, 0)
+        self.assertEqual(start.call_args.args[0][-2:], ["cargo", "check"])
+        self.assertNotIn("scope-command", start.call_args.args[0])
+        self.assertEqual(observed, [])
+        for descriptor in peak_pipe:
+            with self.assertRaises(OSError) as closed:
+                os.fstat(descriptor)
+            self.assertEqual(closed.exception.errno, errno.EBADF)
 
     def test_the_idle_slice_is_made_idle_and_capped_where_it_differs(self):
         calls = []

@@ -1099,9 +1099,10 @@ After the test lanes finish, the sentinel bisects any check failures and
 reports the test verdict. It then builds the three executables
 [native evidence](#native-evidence) uses and keeps them under `builds/` for the
 six newest built commits, about 0.6 GiB each. This build joins the ordinary
-queue at low CPU priority and keeps its shares until compilation finishes.
-An interrupted admission or publication is retried. Native evidence copies a cached build when
-available and builds the requested commit when needed.
+queue and uses the shared jobserver. The sentinel allows up to three build
+attempts for the current revision, including retries after interruption or
+publication failure. Native evidence copies a cached build when available
+and builds the requested commit when needed.
 
 `scripts/main-build-sentinel --repository PATH --require-tests SHA` prints a
 commit's verdict and exits 0 if its tests passed, 1 if they failed, 3 if a

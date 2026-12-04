@@ -374,10 +374,11 @@ class Reservation:
     def register(self):
         try:
             self.prepare()
-            self.file = self.path.open("x")
+            self.file = self.path.open("xb", buffering=0)
             fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.file.write(str(self.peak))
-            self.file.flush()
+            forecast = str(self.peak).encode("ascii")
+            if self.file.write(forecast) != len(forecast):
+                raise OSError("incomplete build memory reservation")
         except OSError:
             self.close()
             return False
@@ -995,6 +996,7 @@ def build_environment(environment, auth):
 def follow_parent(parent):
     """A killed build-host takes its command with it."""
     import ctypes
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
     if os.getppid() != parent:
         os._exit(143)
@@ -1075,7 +1077,8 @@ def run_scope_command(descriptor, peak_file, command):
     for number in SIGNALS:
         signal.signal(number, forward)
     try:
-        child = subprocess.Popen(command, close_fds=False)
+        parent = os.getpid()
+        child = subprocess.Popen(command, close_fds=False, preexec_fn=lambda: follow_parent(parent))
         for number in pending:
             forward(number, None)
         status = child.wait()
@@ -1104,10 +1107,18 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
     if scoped:
         directory = slice_directory() if sample_peak is not None and not idle else None
         if directory:
-            peak_read, peak_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
-            os.set_inheritable(peak_write, True)
-            peak_file = os.path.join(directory, unit, "memory.peak")
-            command = [sys.executable, "-I", __file__, "scope-command", str(peak_write), peak_file, *command]
+            try:
+                peak_read, peak_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+                os.set_inheritable(peak_write, True)
+            except OSError:
+                # A build can still run when its peak cannot be recorded.
+                if peak_read is not None:
+                    os.close(peak_read)
+                    os.close(peak_write)
+                    peak_read = peak_write = None
+            else:
+                peak_file = os.path.join(directory, unit, "memory.peak")
+                command = [sys.executable, "-I", __file__, "scope-command", str(peak_write), peak_file, *command]
         # The command runs as this child: systemd-run execs it after making
         # the scope, which the manager's environment finds, with the build's.
         settings = [f"{name}={environment[name]}" if name in environment else f"--unset={name}"
