@@ -238,7 +238,10 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         }
         // The run was withdrawn while its provider started. Its dispatcher still
         // owns that startup and wakes the scheduler once it lets go.
-        if dispatch.is_some_and(|claim| claim.run == expected.id) {
+        if dispatch
+            .as_ref()
+            .is_some_and(|claim| claim.run == expected.id)
+        {
             return Ok(Reconciliation::Busy);
         }
         if registry.pending_agent_launch(agent.id)?.is_some() {
