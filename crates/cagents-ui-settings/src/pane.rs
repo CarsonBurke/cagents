@@ -1839,18 +1839,23 @@ fn keyboard_groups<'a>(
         preview
     };
     let warnings = shortcut_conflicts::warnings(&parsed, pressed_key, preview, active_layout);
-    let filter_label = if conflicts_only {
-        "All shortcuts"
+    let (filter_label, filter_action) = if conflicts_only {
+        (
+            "All shortcuts",
+            Action::SelectSettingsCategory(SettingsCategory::Keyboard),
+        )
     } else {
-        "Conflicts"
+        (
+            "Conflicts",
+            Action::SelectConflictLayout(ConflictLayout::Active),
+        )
     };
-    let filter_query = if conflicts_only { "" } else { "conflicts" };
     let filter_controls = widget::row::with_children(vec![
         widget::button::text("Filter by pressed key")
             .on_press(Action::FilterByKey)
             .into(),
         widget::button::text(filter_label)
-            .on_press(Action::SettingsSearchChanged(filter_query.into()))
+            .on_press(filter_action)
             .into(),
     ])
     .spacing(space::S);
@@ -2112,8 +2117,10 @@ mod keyboard_table_tests {
     use super::*;
     use settings::AppSettings;
 
+    #[cfg(target_os = "linux")]
     use keyboard::key::{Code, Physical};
 
+    #[cfg(target_os = "linux")]
     fn active_key(code: Code, base: char, shifted: char) -> [keyboard::LayoutKey; 1] {
         [keyboard::LayoutKey {
             physical: Physical::Code(code),
@@ -2122,6 +2129,7 @@ mod keyboard_table_tests {
         }]
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn conflicts_show_who_wins_using_base_match_then_registry_order() {
         let mut settings = AppSettings::default();
@@ -2146,6 +2154,7 @@ mod keyboard_table_tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn another_layouts_conflicts_appear_only_in_its_preview() {
         let mut settings = AppSettings::default();
@@ -2202,6 +2211,7 @@ mod keyboard_table_tests {
         assert!(shortcut_warning_text(&settings, None, ConflictLayout::Us, None).is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn pressed_key_filter_reports_observed_collisions_outside_the_known_layouts() {
         let mut settings = AppSettings::default();
