@@ -122,14 +122,16 @@ struct State {
 }
 
 impl State {
-    /// A lookup can serve several inspectors, including through a cached
-    /// branch-to-PR match. Reconcile after I/O against live and recent watches.
-    fn prune_lookups(&mut self) {
-        if self.observed.is_empty() && self.branches.is_empty() {
+    /// Shared lookups and measurements can serve several inspectors.
+    /// Reconcile after I/O against live and recent watches.
+    fn prune_caches(&mut self) {
+        let has_lookups = !self.observed.is_empty() || !self.branches.is_empty();
+        if !has_lookups && self.measured.is_empty() {
             return;
         }
         let mut pull_requests = BTreeSet::new();
         let mut branches = BTreeSet::new();
+        let mut measured = BTreeSet::new();
         let now = Instant::now();
         for watched in self.watched.values() {
             if watched.watchers.is_empty()
@@ -156,13 +158,18 @@ impl State {
                     pull_requests.insert(key);
                 }
             };
-            for reference in watched.references.keys() {
-                keep(reference);
+            if has_lookups {
+                for reference in watched.references.keys() {
+                    keep(reference);
+                }
+                keep(&Reference::CurrentBranch { directory: None });
             }
-            keep(&Reference::CurrentBranch { directory: None });
             if let Some(project) = &facts.project {
                 for (worktree, _) in edited(watched, project) {
-                    if let Some(branch) = &worktree.branch {
+                    if self.measured.contains_key(&worktree.path) {
+                        measured.insert(worktree.path.as_path());
+                    }
+                    if has_lookups && let Some(branch) = &worktree.branch {
                         keep(&Reference::Branch {
                             repository: None,
                             name: branch.clone(),
@@ -173,6 +180,8 @@ impl State {
         }
         self.observed.retain(|key, _| pull_requests.contains(key));
         self.branches.retain(|key, _| branches.contains(key));
+        self.measured
+            .retain(|path, _| measured.contains(path.as_path()));
     }
 
     fn lookup_retry(&self) -> Option<Instant> {
@@ -998,14 +1007,14 @@ impl Handle {
         watched.watchers.insert(client, delivery);
         watched.unwatched_since = None;
         watched.pin_edits(facts.as_deref(), observed, branches);
-        let mut list = assemble(
+        let list = assemble(
             watched,
             facts.as_deref(),
             observed,
             branches,
             forge_error.clone(),
+            measured,
         );
-        with_measured(&mut list, measured);
         let mut comparable = list.clone();
         comparable.generated_at_unix_ms = 0;
         if watched.sent.as_ref() != Some(&comparable) {
@@ -1286,15 +1295,7 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner()) = unlocated;
         let deadline = self.conversation_deadline(&followed);
         if conversations.is_empty() {
-            let mut state = self.conversations();
-            state.prune_lookups();
-            if !state
-                .watched
-                .values()
-                .any(|watched| !watched.watchers.is_empty())
-            {
-                state.measured.clear();
-            }
+            self.conversations().prune_caches();
             return NextPass {
                 deadline,
                 reset: None,
@@ -1326,8 +1327,14 @@ impl Handle {
             };
             let facts = facts.get(&conversation).and_then(Option::as_deref);
             watched.pin_edits(facts, observed, branches);
-            let mut list = assemble(watched, facts, observed, branches, forge_error.clone());
-            with_measured(&mut list, measured);
+            let list = assemble(
+                watched,
+                facts,
+                observed,
+                branches,
+                forge_error.clone(),
+                measured,
+            );
             let mut comparable = list.clone();
             comparable.generated_at_unix_ms = 0;
             if watched.sent.as_ref() == Some(&comparable) {
@@ -1356,7 +1363,7 @@ impl Handle {
                 self.0.conversations.signal.notify();
             }
         }
-        state.prune_lookups();
+        state.prune_caches();
         if let Some(deadline) = deadline {
             sooner(&mut next.deadline, deadline);
         }
@@ -1454,7 +1461,7 @@ impl Handle {
         facts: &BTreeMap<TerminalId, Option<Arc<Facts>>>,
     ) -> bool {
         let due = {
-            let mut state = self.conversations();
+            let state = self.conversations();
             let mut wanted = BTreeMap::new();
             for conversation in conversations {
                 let (Some(watched), Some(Some(facts))) =
@@ -1462,14 +1469,17 @@ impl Handle {
                 else {
                     continue;
                 };
-                let Some(project) = &facts.project else {
+                let Some(project) = facts
+                    .project
+                    .as_ref()
+                    .filter(|_| !watched.watchers.is_empty())
+                else {
                     continue;
                 };
                 for (worktree, _) in edited(watched, project) {
                     wanted.insert(worktree.path.clone(), Fingerprint::of(worktree));
                 }
             }
-            state.measured.retain(|path, _| wanted.contains_key(path));
             wanted
                 .into_iter()
                 .filter(|(path, fingerprint)| {
@@ -1916,6 +1926,7 @@ fn assemble(
     observed: &BTreeMap<PullRequestKeyOrd, Observed>,
     branches: &BTreeMap<(RepoKeyOrd, String), BranchLookup>,
     forge_error: Option<String>,
+    measured: &BTreeMap<PathBuf, Measured>,
 ) -> ConversationPullRequests {
     let project = facts.and_then(|facts| facts.project.as_ref());
     let repository = project.and_then(ProjectFacts::repository).cloned();
@@ -2087,7 +2098,7 @@ fn assemble(
         worktrees: facts
             .zip(project)
             .map_or_else(Vec::new, |(facts, project)| {
-                edited_worktrees(watched, project, |worktree| {
+                edited_worktrees(watched, project, measured, |worktree| {
                     let branch = worktree.branch.as_deref()?;
                     let Resolved::Key(key) = resolve(
                         &Reference::Branch {
@@ -2125,6 +2136,7 @@ fn assemble(
 fn edited_worktrees(
     watched: &Watched,
     project: &ProjectFacts,
+    measured: &BTreeMap<PathBuf, Measured>,
     listed: impl Fn(&super::scan::Worktree) -> Option<u64>,
 ) -> Vec<ConversationWorktree> {
     edited(watched, project)
@@ -2137,8 +2149,10 @@ fn edited_worktrees(
                 .map(|name| crate::work::branch_display(&crate::work::branch_name(name))),
             by_subagent: edit.by_subagent,
             changed_paths: worktree.dirty.as_ref().map(|dirty| dirty.paths),
-            // Filled in from what was measured, which the scan does not hold.
-            diff: None,
+            diff: measured
+                .get(&worktree.path)
+                .filter(|measured| measured.fingerprint.matches(worktree))
+                .and_then(|measured| measured.diff),
             pull_request: listed(worktree),
             last_activity_unix_ms: crate::work::last_activity(
                 worktree.head.as_ref(),
@@ -2181,6 +2195,7 @@ fn edited<'a>(
 /// measures it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fingerprint {
+    created_at_unix_ms: Option<u64>,
     head: Option<String>,
     dirty: Option<crate::work::Dirty>,
 }
@@ -2188,9 +2203,16 @@ struct Fingerprint {
 impl Fingerprint {
     fn of(worktree: &super::scan::Worktree) -> Self {
         Self {
+            created_at_unix_ms: worktree.created_at_unix_ms,
             head: worktree.head.as_ref().map(|head| head.oid.clone()),
             dirty: worktree.dirty.clone(),
         }
+    }
+
+    fn matches(&self, worktree: &super::scan::Worktree) -> bool {
+        self.created_at_unix_ms == worktree.created_at_unix_ms
+            && self.head.as_deref() == worktree.head.as_ref().map(|head| head.oid.as_str())
+            && self.dirty == worktree.dirty
     }
 }
 
@@ -2198,14 +2220,6 @@ impl Fingerprint {
 struct Measured {
     fingerprint: Fingerprint,
     diff: Option<DiffStat>,
-}
-
-fn with_measured(list: &mut ConversationPullRequests, measured: &BTreeMap<PathBuf, Measured>) {
-    for worktree in &mut list.worktrees {
-        worktree.diff = measured
-            .get(&worktree.path)
-            .and_then(|measured| measured.diff);
-    }
 }
 
 /// Where a conversation's provider keeps its transcript, once it has
