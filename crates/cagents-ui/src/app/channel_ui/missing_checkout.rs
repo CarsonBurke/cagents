@@ -139,7 +139,7 @@ impl Missing {
             Absence::Forgotten => (
                 format!("Git no longer lists {label}"),
                 format!(
-                    "Its files are still in {}, but Git can't use that folder as a worktree again. Move it elsewhere and choose Retry sharing, then recreate the worktree. {meanwhile}",
+                    "Its files are still in {}, but Git can't use that folder as a worktree again. Move it elsewhere and choose Retry sharing, then recreate the worktree and copy back any changes you need. {meanwhile}",
                     crate::ui_controls::display_path(&self.path)
                 ),
             ),
@@ -584,7 +584,7 @@ mod tests {
         assert_eq!(heading, "Git no longer lists reporting");
         assert_eq!(
             caption,
-            "Its files are still in ~/.local/state/cagents-fixture/atlas/reporting, but Git can't use that folder as a worktree again. Move it elsewhere and choose Retry sharing, then recreate the worktree. Until then, new terminals open in Atlas's main checkout."
+            "Its files are still in ~/.local/state/cagents-fixture/atlas/reporting, but Git can't use that folder as a worktree again. Move it elsewhere and choose Retry sharing, then recreate the worktree and copy back any changes you need. Until then, new terminals open in Atlas's main checkout."
         );
     }
 }
