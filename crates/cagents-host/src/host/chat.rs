@@ -1,4 +1,7 @@
-use super::state::{ClientId, HostLock, HostState, SharedHost};
+use super::{
+    control_gate::Shared,
+    state::{ClientId, HostLock, HostState, SharedHost},
+};
 #[cfg(test)]
 mod account_isolation_tests;
 #[cfg(test)]
@@ -107,7 +110,7 @@ impl Record {
     /// Whether this attachment still runs a provider. A history reader stays
     /// resident to page saved text without running one.
     pub(super) fn provider_running(&self) -> bool {
-        !self.handle.is_read_only_history() && !self.handle.is_completed()
+        self.handle.provider_running()
     }
 
     pub(super) fn unsubscribed_history(&self) -> bool {
@@ -3433,6 +3436,8 @@ fn start_publishing(
         }
         if let Some((previous, current)) = &replacing {
             previous.require_current(host)?;
+            super::agent_execution::flush_observations(host, previous.source.id, previous.instance)
+                .map_err(retryable_unavailable)?;
             archive_completed_queue(
                 host,
                 &previous.source,
@@ -5645,6 +5650,7 @@ pub(super) fn read_presentation(
     client: ClientId,
     chat_id: crate::model::TerminalId,
     after_generation: Option<u64>,
+    shared: Option<Shared<'_>>,
 ) -> Result<crate::terminal_ipc::PreparedResponse, ProtocolError> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(receipt) = state.chat_handoffs.get(&chat_id) {
@@ -5670,6 +5676,9 @@ pub(super) fn read_presentation(
     }
     let handle = record.handle.clone();
     drop(state);
+    // Presentation reads leave daemon custody unchanged. A slow retained
+    // reply must let shutdown and upgrade take exclusive admission.
+    drop(shared);
     // The owner asks for another read after a failure it may recover from;
     // until then the reader shows the failure.
     let response = handle
@@ -6584,7 +6593,7 @@ fn process_inner(
         ClientRequest::ChatRead {
             chat_id,
             after_generation,
-        } => read_presentation(host, client, chat_id, after_generation)?
+        } => read_presentation(host, client, chat_id, after_generation, None)?
             .decode()
             .map_err(unavailable),
         ClientRequest::ChatReturnTerminal { chat_id } => {
@@ -7232,6 +7241,8 @@ fn close_captured_with_startup(
         unavailable("Exact native final snapshot is unavailable; retirement remains unconfirmed")
     })?;
     target.require_current(host)?;
+    super::agent_execution::flush_observations(host, chat_id, target.instance)
+        .map_err(retryable_unavailable)?;
     let (current, retained, pending_cleanup, registered_codex_pair) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state
@@ -7965,7 +7976,7 @@ pub(super) fn stop_failed_upgrade_restore(
     preserve_notices: bool,
 ) -> Result<(), String> {
     let id = saved.source.id;
-    let (handle, terminal, session) = {
+    let (target, terminal, session) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state.chats.get(&id);
         let session = record
@@ -7998,17 +8009,15 @@ pub(super) fn stop_failed_upgrade_restore(
             }
             (_, None) => None,
         };
-        (
-            record.map(|record| record.handle.clone()),
-            terminal,
-            session,
-        )
+        (record.map(CloseTarget::from_record), terminal, session)
     };
-    if let Some(handle) = &handle {
+    if let Some(target) = &target {
+        let handle = &target.handle;
         handle.close()?;
         if !handle.is_completed() {
             return Err("The failed restart's provider teardown did not complete".into());
         }
+        super::agent_execution::flush_observations(host, id, target.instance)?;
         if handle.actor_identity().is_some() {
             // The previous agent binding still belongs to the checkpoint.
             retained_actor::finish_failed_upgrade_restart(host, handle, &session)?;
@@ -8031,8 +8040,8 @@ pub(super) fn stop_failed_upgrade_restore(
         {
             return Err("The failed restart's startup has not settled".into());
         }
-        match (&handle, state.chats.get(&id)) {
-            (Some(handle), Some(record)) if record.handle.same_attachment(handle) => {}
+        match (&target, state.chats.get(&id)) {
+            (Some(target), Some(record)) if target.matches(record) => {}
             (None, None) => {}
             _ => return Err("The failed restart's actor changed while it was stopped".into()),
         }

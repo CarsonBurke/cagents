@@ -22,7 +22,10 @@ use crate::{
 use super::{
     control_gate::{self, ControlGate, Exclusive, Shared, WaitFailure},
     delivery::DeliveryQueue,
-    state::{ClientId, HostState, SharedHost, send_error, spawn_terminal},
+    state::{
+        ClientId, DescriptorProjection, HostState, SharedHost, resolve_current_transcript,
+        send_error, spawn_terminal,
+    },
 };
 
 pub(super) mod older_clients;
@@ -1627,7 +1630,7 @@ fn process_wire_request(
     }
     // Inventory decisions and commit must wait for all previously admitted
     // effects, including provider closes that finish outside HostState.
-    let (_exclusive, _shared) = match exclusive_patience(&request) {
+    let (_exclusive, shared) = match exclusive_patience(&request) {
         Some(patience) => {
             let deadline = Instant::now() + patience;
             let exclusive = if let Some(stream) = stream {
@@ -1764,12 +1767,12 @@ fn process_wire_request(
         after_generation,
     } = request
     {
-        return super::chat::read_presentation(host, client_id, chat_id, after_generation)
+        return super::chat::read_presentation(host, client_id, chat_id, after_generation, shared)
             .map(|response| (response, Vec::new(), false))
             .map_err(WireFailure::from);
     }
     let (response, extras, shutdown) =
-        process_admitted_request(host, client_id, request, _shared, false, stream)?;
+        process_admitted_request(host, client_id, request, shared, false, stream)?;
     Ok((response.into(), extras, shutdown))
 }
 
@@ -2664,10 +2667,7 @@ fn process_admitted_request(
             false,
         )),
         ClientRequest::List => {
-            let terminals = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .list(client_id);
+            let terminals = super::state::inventory::list(host, client_id);
             Ok((
                 listed_in_one_reply(terminals, LIST_REPLY_LIMIT)?,
                 Vec::new(),
@@ -2675,10 +2675,8 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::ListPage { after } => {
-            let (terminals, complete) = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .next_terminal_page(client_id, after, LIST_PAGE_BYTES)?;
+            let (terminals, complete) =
+                super::state::inventory::next_page(host, client_id, after, LIST_PAGE_BYTES)?;
             Ok((
                 ServerResponse::ListedPage {
                     terminals,
@@ -2870,13 +2868,7 @@ fn process_admitted_request(
             } else {
                 spawn_terminal(host, client_id, session, options)?
             };
-            {
-                let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Every other observer learns that this terminal exists here,
-                // and only here: a spawn is the one inventory edge that no
-                // redraw, event or snapshot broadcast implies.
-                state.announce_created(client_id, terminal.session.id);
-            };
+            HostState::announce_created(host, client_id, terminal.session.id);
             let snapshot = super::state::client_snapshot(host, client_id, terminal.session.id, 0)?;
             let mut extras = snapshot
                 .map(|snapshot| ServerMessage::Snapshot {
@@ -2905,13 +2897,7 @@ fn process_admitted_request(
             tracing::debug!(target: "cagents::pane_open", stage = "spawn_received", terminal = %terminal_id);
             let terminal =
                 super::state::spawn_pending_terminal(host, client_id, pane, terminal_id, options)?;
-            {
-                let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Every other observer learns that this terminal exists here,
-                // and only here: a spawn is the one inventory edge that no
-                // redraw, event or snapshot broadcast implies.
-                state.announce_created(client_id, terminal.session.id);
-            };
+            HostState::announce_created(host, client_id, terminal.session.id);
             let snapshot = super::state::client_snapshot(host, client_id, terminal.session.id, 0)?;
             let mut extras = snapshot
                 .map(|snapshot| ServerMessage::Snapshot {
@@ -2935,6 +2921,8 @@ fn process_admitted_request(
             let (terminal, events, worker) = {
                 let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
+                let terminal =
+                    DescriptorProjection::new(terminal, &state.terminals[&terminal_id].handle);
                 state.resume_presentation(client_id, terminal_id, after_generation);
                 let events = state.replay_events(terminal_id, after_event_sequence)?;
                 let worker = state.worker_marker(terminal_id)?;
@@ -2942,6 +2930,7 @@ fn process_admitted_request(
             };
             let snapshot =
                 super::state::client_snapshot(host, client_id, terminal_id, after_generation)?;
+            let terminal = terminal.resolve_transcript();
             let mut extras = replay_messages(
                 terminal_id,
                 events,
@@ -3598,10 +3587,23 @@ fn prepare_resume(
             continue;
         }
         let (terminal, events, worker) = {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let Ok(terminal) = attach_for_replay(&mut state, client_id, cursor.terminal_id) else {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state
+                .ensure_retention_available(&[cursor.terminal_id])
+                .is_err()
+            {
+                continue;
+            }
+            let Some((mut state, transcript)) =
+                resolve_current_transcript(host, state, cursor.terminal_id)
+            else {
                 continue;
             };
+            let Ok(mut terminal) = attach_for_replay(&mut state, client_id, cursor.terminal_id)
+            else {
+                continue;
+            };
+            terminal.transcript = transcript;
             let size = crate::terminal_ipc::encoding_for(version, || {
                 postcard::experimental::serialized_size(&terminal)
             })

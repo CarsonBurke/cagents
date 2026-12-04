@@ -3,7 +3,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::Registry;
+use super::{ExecutionError, Registry};
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::Firing,
@@ -40,31 +40,32 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
 /// Called only after writing this exact run in the enclosing source
 /// transaction. Agent/firing identity comes from that same transaction;
 /// neither a notification caller nor a delayed scheduler snapshot supplies it.
-pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), String> {
+pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), ExecutionError> {
     // Ordinary user/child updates do not load or copy their agent spec or
     // potentially large result record just to decide notification ownership.
-    let origin: String = tx
-        .query_row(
-            "SELECT origin FROM agent_runs WHERE id=?1",
-            [run.id.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    let origin: Origin = decode(&origin)?;
+    let origin: String = tx.query_row(
+        "SELECT origin FROM agent_runs WHERE id=?1",
+        [run.id.to_string()],
+        |row| row.get(0),
+    )?;
+    let origin: Origin = decode(&origin).map_err(ExecutionError::Reject)?;
     let Origin::Automation { id } = &origin else {
         return Ok(());
     };
-    let (agent, stored): (String, String) = tx
-        .query_row(
-            "SELECT a.record, r.record FROM agent_runs r
+    let (agent, stored): (String, String) = tx.query_row(
+        "SELECT a.record, r.record FROM agent_runs r
              JOIN agents a ON a.id=r.agent WHERE r.id=?1",
-            [run.id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|error| error.to_string())?;
-    let agent: Agent = decode(&agent)?;
-    if agent.id != run.agent || decode::<Run>(&stored)? != *run || origin != agent.origin {
-        return Err("Automation attention and execution identity disagree".into());
+        [run.id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let agent: Agent = decode(&agent).map_err(ExecutionError::Reject)?;
+    if agent.id != run.agent
+        || decode::<Run>(&stored).map_err(ExecutionError::Reject)? != *run
+        || origin != agent.origin
+    {
+        return Err(ExecutionError::Reject(
+            "Automation attention and execution identity disagree".into(),
+        ));
     }
     let firing: Option<String> = tx
         .query_row(
@@ -72,15 +73,16 @@ pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), String> {
             [run.id.to_string()],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(|error| error.to_string())?;
+        .optional()?;
     // Generic execution can also use an Automation origin without creating a
     // scheduled firing. As in the scheduler's previous run_attention filter,
     // that alone does not create automation attention or a new authority gate.
     let Some(firing) = firing else { return Ok(()) };
-    let firing: Firing = decode(&firing)?;
+    let firing: Firing = decode(&firing).map_err(ExecutionError::Reject)?;
     if firing.run != Some(run.id) || firing.agent != Some(agent.id) || firing.automation != *id {
-        return Err("Automation attention and firing ownership disagree".into());
+        return Err(ExecutionError::Reject(
+            "Automation attention and firing ownership disagree".into(),
+        ));
     }
 
     let kind = match run.state {
@@ -97,8 +99,7 @@ pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), String> {
     tx.execute(
         "DELETE FROM automation_run_attention WHERE run=?1",
         [run.id.to_string()],
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     let Some(kind) = kind else { return Ok(()) };
     let event = Event {
         target: Target::AgentRun(run.id),
@@ -127,8 +128,7 @@ pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), String> {
             run.revision.to_string(),
             serde_json::to_string(&event).map_err(|error| error.to_string())?
         ],
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     Ok(())
 }
 

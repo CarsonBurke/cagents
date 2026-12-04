@@ -97,6 +97,9 @@ JOBS = (
                        "scripts/run-development", "scripts/cargo_build_layout.py", "scripts/cargo-lane", "scripts/cargo_warnings.py"),
               syntax=(("bash", "scripts/native-evidence"), ("bash", "scripts/native-evidence-remote"),
                       ("bash", "scripts/git-ancestry.sh"))),
+        Suite("waiting-agent scene", "tests/waiting_agent_scene.py",
+              sources=(*FIXTURE_HOME_HELPERS, "tests/fixtures/waiting-agent-scene.sh"),
+              syntax=(("bash", "tests/fixtures/waiting-agent-scene.sh"),)),
     )),
     Job("build offload", suites=(
         Suite("build offload", "tests/cargo_offload.py",
@@ -104,7 +107,8 @@ JOBS = (
                        "scripts/offload_client.py", "scripts/cargo-gate-command.py",
                        "scripts/native_slots.py", "scripts/git_ancestry.py", "scripts/cargo_artifacts.py", "scripts/build-host",
                        "scripts/cargo-gate-rustc-guard", "scripts/cargo-incremental-retry.py")),
-        Suite("build lease timing", "tests/cargo_lease_timing.py", sources=("scripts/cargo_lease_timing.py",)),
+        Suite("build lease timing", "tests/cargo_lease_timing.py",
+              sources=("scripts/cargo_lease_timing.py", "scripts/build-throughput")),
     )),
     Job("cargo gate", suites=(
         Suite("held-command cancellation", "tests/cargo_gate.py",

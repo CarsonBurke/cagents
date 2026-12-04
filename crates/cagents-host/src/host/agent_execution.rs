@@ -2,6 +2,7 @@
 //! SQLite never runs under HostState; provider callbacks carry the accepted
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
+    control_gate::OwnedShared,
     model::Registry,
     state::{ClientId, HostState, SharedHost},
 };
@@ -24,7 +25,9 @@ pub(super) mod account_info;
 mod directory;
 pub(super) use directory::{live_sessions, named};
 pub(super) mod mailbox;
+pub(super) mod observations;
 mod ownership;
+pub(super) use observations::{flush_observations, observed};
 pub(super) mod prompt_cache;
 mod resume;
 pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
@@ -1039,10 +1042,11 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
 /// provider to become ready. Its prompt stays undelivered until that
 /// dispatcher reclaims it, so an interrupt in the meantime withdraws the run
 /// instead of interrupting a turn the provider never started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::host) struct Undelivered {
     run: RunId,
-    withdrawn: bool,
+    /// Withdrawal releases daemon admission while keeping this startup claim
+    /// for reconciliation until the dispatcher finishes waiting.
+    admission: Option<OwnedShared>,
 }
 
 /// Clears a dispatcher's claim if readiness polling unwinds, so a panic cannot
@@ -1079,9 +1083,9 @@ fn withdraw_undelivered(
     else {
         return Ok(false);
     };
-    if !claim.withdrawn {
+    if claim.admission.is_some() {
         let registry = registry(host)?;
-        claim.withdrawn = true;
+        let _admission = claim.admission.take();
         // A failed write still leaves the claim withdrawn: the dispatcher
         // then reports this cancellation and finish_failure retries it.
         if finish_failure_registry(
@@ -1229,7 +1233,7 @@ fn dispatch(
         .unwrap_or_else(|p| p.into_inner())
         .control_gate
         .clone();
-    let _control = control.shared();
+    let admission = control.shared();
     super::client::ensure_control_open(host).map_err(|error| before(error.message))?;
     let gate = agent_gate(host, accepted.agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -1247,59 +1251,11 @@ fn dispatch(
     if resumes {
         continues_after_update(&registry, accepted)?;
     }
-    let path = &accepted.agent.spec.target.directory;
-    // A directory judged for this run's start, recorded once the provider
-    // runs in it.
-    let mut judged = None;
-    let directory = match directory {
-        // Opened and checked by the caller: a new agent's acceptance, or an
-        // automation's firing. An agent keeps the directory it began with.
-        Some(directory) => {
-            let identity = working_directory::identity(&directory).map_err(before)?;
-            working_directory::reopen(path, identity).map_err(before)?;
-            if matches!(accepted.agent.origin, Origin::Automation { .. }) {
-                let identity = super::automations::target::Identity::capture(&directory)
-                    .map_err(|error| before(error.to_string()))?;
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .pin_automation_agent_directory(accepted.agent.id, &identity)
-                    .map_err(before)?;
-            } else {
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .pin_agent_directory(accepted.agent.id, identity)
-                    .map_err(before)?;
-            }
-            Some(directory)
-        }
-        None => {
-            let recorded = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .agent_directory(accepted.agent.id)
-                .map_err(before)?;
-            if !matches!(accepted.agent.session, Some(HostedSession::Chat(_))) {
-                // This run starts the agent's provider.
-                let opened = working_directory::open_for_start(&registry, &accepted.agent)
-                    .map_err(before)?;
-                let directory = opened.directory.clone();
-                judged = Some(opened);
-                Some(directory)
-            } else {
-                // A provider serves the agent already, in the recorded
-                // directory: its path must still name that one. One started
-                // before directories were recorded is left as it is, and its
-                // next start records one.
-                recorded
-                    .map(|recorded| working_directory::reopen(path, recorded))
-                    .transpose()
-                    .map_err(before)?
-            }
-        }
-    };
-    let context = Arc::new(chat::protocol::ExecutionContext::new(directory));
+    let directory =
+        working_directory::for_dispatch(&registry, &accepted.agent, directory).map_err(before)?;
+    let context = Arc::new(chat::protocol::ExecutionContext::new(
+        directory.as_ref().map(|opened| opened.directory.clone()),
+    ));
     if !automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)? {
         return Err(before(
             "Interactive work took ownership of this agent; automatic dispatch was cancelled"
@@ -1410,7 +1366,7 @@ fn dispatch(
                 "Provider start returned an unexpected response".into(),
             ));
         };
-        if let Some(opened) = &judged
+        if let Some(opened) = &directory
             && let Err(error) = opened.started(&registry)
         {
             tracing::warn!(agent=%accepted.agent.id, %error, "The agent's directory was not recorded");
@@ -1478,8 +1434,9 @@ fn dispatch(
     // prompt, rather than making those wait through the readiness deadline.
     *dispatch = Some(Undelivered {
         run: accepted.run.id,
-        withdrawn: false,
+        admission: Some(admission.retain(Arc::clone(&control))),
     });
+    drop(admission);
     drop(dispatch);
     let ready = {
         let _unwind = ClaimUnwind {
@@ -1492,12 +1449,35 @@ fn dispatch(
     };
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let claim = dispatch.take_if(|claim| claim.run == accepted.run.id);
+    // A new thread is named before it reports ready. Save that now, so an
+    // agent no run update reaches again still keeps its conversation.
+    let save_identity = || {
+        save_confirmed_identity(
+            host,
+            &registry,
+            &session,
+            handle.confirmed_session_id(),
+            handle.native_continuity(),
+        );
+    };
+    let Some(_admission) = claim.and_then(|claim| claim.admission) else {
+        drop(dispatch);
+        // A withdrawn run can still learn its conversation ID after startup.
+        // Wait for admission outside the agent gate before publishing it.
+        if ready.is_ok()
+            && let Some(_admission) = control.shared_or_exit()
+            && super::client::ensure_control_open(host).is_ok()
+        {
+            let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+            save_identity();
+        }
+        return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
+    };
     // A turn began after the run was judged startable, such as one a
     // background task woke. Nothing was sent, so the prompt waits again for
     // that turn to end; an automation's run keeps its own refusal.
     if let Err((_, error)) = &ready
         && error == NOT_IDLE
-        && claim.is_some_and(|claim| !claim.withdrawn)
         && requeue_busy(&registry, accepted).map_err(before)?
     {
         drop(dispatch);
@@ -1505,18 +1485,7 @@ fn dispatch(
         return Ok(());
     }
     ready?;
-    // A new thread is named before it reports ready. Save that now, so an
-    // agent no run update reaches again still keeps its conversation.
-    save_confirmed_identity(
-        host,
-        &registry,
-        &session,
-        handle.confirmed_session_id(),
-        handle.native_continuity(),
-    );
-    if claim.is_none_or(|claim| claim.withdrawn) {
-        return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
-    }
+    save_identity();
     let automatic_dispatch_permitted =
         automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
     {
@@ -1550,7 +1519,9 @@ fn dispatch(
     }
     // The provider reads paths as well as its own directory, so the path must
     // still name the directory when the prompt goes.
-    context.verify_directory(path).map_err(before)?;
+    context
+        .verify_directory(&accepted.agent.spec.target.directory)
+        .map_err(before)?;
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
         // Live interactive work may survive removal; each scheduled prompt
         // still requires its explicitly selected account to be registered.
@@ -1609,59 +1580,6 @@ fn dispatch(
     Ok(())
 }
 
-pub(super) fn observed(
-    host: &SharedHost,
-    session: TerminalId,
-    instance: uuid::Uuid,
-    run: RunId,
-    update: Update,
-) {
-    let (source, confirmed, continuity) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(record) = state
-            .chats
-            .get(&session)
-            .filter(|record| record.execution_instance == instance)
-        else {
-            return;
-        };
-        (
-            record.session.clone(),
-            record.handle.confirmed_session_id(),
-            record.handle.native_continuity(),
-        )
-    };
-    let Ok(registry) = registry(host) else { return };
-    save_confirmed_identity(host, &registry, &source, confirmed, continuity);
-    // The store guard ends with this block: `announce` takes the registry lock
-    // and then the host lock, so it must never run while either is held.
-    let recorded = {
-        let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        (|| {
-            let current = store.agent_run(run)?;
-            let agent = store.agent(current.agent)?;
-            if agent.closed
-                || !matches!(&agent.session, Some(HostedSession::Chat(expected))
-                    if expected.id == source.id && expected.proof == source.proof
-                        && expected.launch.recipe == source.launch.recipe)
-                || current.state.is_terminal()
-            {
-                return Ok(false);
-            }
-            store.report_agent_run(run, current.revision, update, now())?;
-            Ok::<_, String>(true)
-        })()
-    };
-    match recorded {
-        Ok(true) => announce(host, &registry),
-        Ok(false) => super::automations::wake(host),
-        Err(error) => {
-            tracing::error!(%error, %run, "cannot record provider execution outcome");
-            super::automations::wake(host);
-        }
-    }
-}
-
 /// Saves a daemon-hosted Codex or ACP conversation's provider-confirmed ID
 /// to its agent and pane, including when no window shows it.
 ///
@@ -1686,6 +1604,7 @@ fn save_confirmed_identity(
         hosted,
         confirmed,
         continuity,
+        IdentityPublication::Live,
     );
     match learned {
         Ok(true) => announce(host, registry),
@@ -1698,11 +1617,17 @@ fn save_confirmed_identity(
     }
 }
 
+pub(super) enum IdentityPublication {
+    Live,
+    Reopened,
+}
+
 pub(super) fn persist_confirmed_identity(
     store: &mut Registry,
     hosted: &chat::Session,
     confirmed: Option<String>,
     continuity: chat::NativeContinuity,
+    publication: IdentityPublication,
 ) -> Result<bool, String> {
     let Some(confirmed) = confirmed else {
         return Ok(false);
@@ -1733,6 +1658,11 @@ pub(super) fn persist_confirmed_identity(
             return Ok(false);
         }
         return store.learn_saved_pane_identity(&bound);
+    }
+    // A late observation cannot revive an actor that a handoff or shutdown
+    // already stopped. A verified reopen can replace that stopped binding.
+    if matches!(publication, IdentityPublication::Live) && store.agent_process_ended(agent.id)? {
+        return Ok(false);
     }
     let mut learned = bound.clone();
     learned.launch.session_id = Some(confirmed);
@@ -1872,6 +1802,20 @@ pub(super) fn retired(host: &SharedHost, session: &chat::Session) -> Result<(), 
 /// authority and unfinished runs end, but the agent keeps its pane, placement
 /// and channel so the conversation resumes in place after restart.
 pub(super) fn stopped(host: &SharedHost, session: &chat::Session) -> Result<(), String> {
+    let completed_instance = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&session.id)
+            .filter(|record| {
+                record.handle.is_completed()
+                    && crate::agent_execution::same_chat_process(&record.session, session)
+            })
+            .map(|record| record.execution_instance)
+    };
+    if let Some(instance) = completed_instance {
+        flush_observations(host, session.id, instance)?;
+    }
     let Ok(registry) = registry(host) else {
         return Ok(());
     };

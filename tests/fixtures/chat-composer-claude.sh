@@ -887,6 +887,16 @@ handle_control() {
         metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "$answer" \
             '{still_queued: map(select(type == "object") | .uuid), send_now: $answer}')
     elif [ "$subtype" = interrupt ]; then
+        if [ "$busy" = true ] && [ -e "$config/fixture-stop-without-reply" ]; then
+            busy=false
+            open_tools=
+            log_turn interrupted
+            jq -cn --arg session "$session" --arg turn "$turn" \
+                '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,
+                  terminal_reason:"aborted_streaming",session_id:$session}'
+            session_idle
+            return 0
+        fi
         if [ "$busy" = false ] && [ "${#queued_frames[@]}" -gt 0 ] &&
             [ -e "$config/fixture-stop-before-queued-turn" ]; then
             # A Stop in the gap leaves the held messages queued.

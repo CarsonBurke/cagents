@@ -1,6 +1,7 @@
 mod acp_mode;
 mod automation_removal;
 mod browser_panes;
+mod observation_retry;
 #[cfg(target_os = "linux")]
 mod owned_late_decision;
 mod pane_move;
@@ -1225,7 +1226,8 @@ fn await_undelivered(host: &SharedHost, accepted: &Accepted) {
     while !gate
         .lock()
         .unwrap()
-        .is_some_and(|claim| claim.run == accepted.run.id && !claim.withdrawn)
+        .as_ref()
+        .is_some_and(|claim| claim.run == accepted.run.id && claim.admission.is_some())
     {
         assert!(
             Instant::now() < hang_guard,
@@ -1296,8 +1298,11 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
         .unwrap();
     dispatch_accepted(&host, accepted.clone()).unwrap();
     await_undelivered(&host, &accepted);
+    let control = host.lock().unwrap().control_gate.clone();
+    assert!(control.try_exclusive().is_none());
     cancel_agent_run(&host, &accepted.run).unwrap();
     let cancelled = assert_withdrawn(&host, accepted.run.id);
+    let admitted_while_starting = control.try_exclusive().is_some();
     // The broker retries Busy instead of blocking the automation on a
     // provider that cannot be released until its startup settles.
     assert_eq!(
@@ -1309,6 +1314,10 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
     assert_eq!(
         reconcile_settled(&host, &cancelled, true),
         Reconciliation::Closed
+    );
+    assert!(
+        admitted_while_starting,
+        "the withdrawn dispatch held shared admission while the provider was withheld"
     );
     assert!(
         !root.join("prompts").exists(),

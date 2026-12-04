@@ -119,6 +119,22 @@ pub(super) struct State {
     restore_keyboard_nav: Option<bool>,
 }
 
+impl State {
+    fn selected_row(&self) -> Option<&Row> {
+        self.visible
+            .get(self.selected)
+            .and_then(|&index| self.rows.get(index))
+    }
+
+    /// Capture the choice before changing the rows that `visible` indexes.
+    /// At the top of the list, keep following the best match.
+    fn selection_to_keep(&self) -> Option<CardId> {
+        self.selected_row()
+            .filter(|_| self.selected > 0)
+            .map(|row| row.card)
+    }
+}
+
 /// The conversations an agent listed, and which of them something holds.
 #[derive(Debug, Clone, Default)]
 struct Listing {
@@ -1400,11 +1416,7 @@ impl Cagents {
                 self.resume_saved_conversation(entry)
             }
             Action::Submit => {
-                let card = self
-                    .resume_ui
-                    .visible
-                    .get(self.resume_ui.selected)
-                    .map(|&index| self.resume_ui.rows[index].card);
+                let card = self.resume_ui.selected_row().map(|row| row.card);
                 card.map_or_else(Task::none, |card| self.update_resume(Action::Resume(card)))
             }
             Action::QueuedDraftChecked(attempt, entry, returned) => {
@@ -1530,8 +1542,9 @@ impl Cagents {
             }
         }
         if std::mem::take(&mut self.resume_ui.ask_agents_when_writable) && self.resume_ui.open {
+            let selected = self.resume_ui.selection_to_keep();
             tasks.push(self.ask_agents());
-            self.resume_rows_changed();
+            self.resume_rows_changed(selected);
         }
         Task::batch(tasks)
     }
@@ -1561,6 +1574,7 @@ impl Cagents {
     }
 
     fn resume_indexed(&mut self, progress: Progress) -> Task<Message> {
+        let selected = self.resume_ui.selection_to_keep();
         let mut asking = Task::none();
         match progress {
             Progress::Saved {
@@ -1655,7 +1669,7 @@ impl Cagents {
                     .filter(|(read, total)| read < total);
             }
         }
-        self.resume_rows_changed();
+        self.resume_rows_changed(selected);
         asking
     }
 
@@ -1792,8 +1806,9 @@ impl Cagents {
             return Task::none();
         };
         state.asking.retain(|asking| *asking != seed);
+        let selected = state.selection_to_keep();
         self.apply_listing(seed, &listing);
-        self.resume_rows_changed();
+        self.resume_rows_changed(selected);
         Task::none()
     }
 
@@ -1861,17 +1876,9 @@ impl Cagents {
         state.rows.extend(rows);
     }
 
-    /// Orders and filters the rows again once some have changed.
-    fn resume_rows_changed(&mut self) {
+    /// Orders and filters the rows again, restoring a choice made before the change.
+    fn resume_rows_changed(&mut self, selected: Option<CardId>) {
         let state = &mut self.resume_ui;
-        // A row the reader moved to stays selected wherever more rows land;
-        // otherwise the best match stays first.
-        let selected = state
-            .visible
-            .get(state.selected)
-            .filter(|_| state.selected > 0)
-            .and_then(|&index| state.rows.get(index))
-            .map(|row| row.card);
         // Stable, so rows already listed keep their order among equals.
         state
             .rows
@@ -3095,10 +3102,7 @@ impl Cagents {
     /// when there is room, the chosen one's preview beside them.
     fn resume_body(&self, wide: bool) -> Element<'_, Message> {
         let state = &self.resume_ui;
-        let chosen = state
-            .visible
-            .get(state.selected)
-            .map(|&index| &state.rows[index]);
+        let chosen = state.selected_row();
         let now = chat::now_ms().map_or(0, |now| now as i64);
         let progress = match (state.indexing, self.resume_asking()) {
             (Some((_, 0)), _) => "Looking for conversations…".to_owned(),
@@ -5998,6 +6002,90 @@ mod tests {
             .iter()
             .map(|&index| (state.rows[index].title.as_str(), state.rows[index].held))
             .collect()
+    }
+
+    fn picker_with_stale_listing(directory: &Path) -> (Cagents, Vec<Listed>, SavedConversation) {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let seed = antigravity_seed(directory);
+        let generation = reopen(&mut app);
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::saved(Vec::new(), vec![seed.clone()]),
+        ));
+        let listing = vec![
+            conversation(OUTSIDE, directory, "Newest", 40),
+            conversation(ANOTHER, directory, "Earlier", 20),
+            conversation(KEPT, directory, "Oldest", 10),
+        ];
+        listened(&mut app, Some(listing.clone()), &[]);
+        let account = Account::system(Provider::Antigravity).id();
+        app.resume_ui.listings.get_mut(&account).unwrap().at =
+            Some(std::time::Instant::now() - LISTING_FRESH);
+
+        let other = SavedConversation {
+            title: "Claude conversation".into(),
+            updated_at_unix_ms: 30,
+            ..saved(directory)
+        };
+        let generation = reopen(&mut app);
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::saved(vec![other.clone()], vec![seed]),
+        ));
+        assert_eq!(app.resume_ui.asking, [0]);
+        assert_eq!(
+            listed_titles(&app),
+            [
+                ("Newest", false),
+                ("Claude conversation", false),
+                ("Earlier", false),
+                ("Oldest", false),
+            ]
+        );
+        (app, listing, other)
+    }
+
+    #[test]
+    fn refresh_keeps_the_selected_conversation_as_the_submit_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, listing, other) = picker_with_stale_listing(directory.path());
+        press(&mut app, keyboard::key::Named::ArrowDown);
+        let selected = |app: &Cagents| app.resume_ui.selected_row().unwrap().card;
+        assert_eq!(selected(&app), other.card);
+
+        listened(&mut app, Some(listing), &[]);
+
+        assert_eq!(selected(&app), other.card);
+        let _ = app.update_resume(Action::Submit);
+        assert!(!app.resume_ui.open);
+        let opened = app.card_state(app.workspace.focused().unwrap()).unwrap();
+        let CardKind::Chat(session) = &opened.kind else {
+            panic!("submitting opens a conversation");
+        };
+        assert_eq!(session.launch.provider, Provider::Claude);
+        assert_eq!(session.launch.session_id, other.session.launch.session_id);
+    }
+
+    #[test]
+    fn refresh_selects_the_best_match_when_the_selected_conversation_disappears() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut listing, _) = picker_with_stale_listing(directory.path());
+        press(&mut app, keyboard::key::Named::ArrowDown);
+        press(&mut app, keyboard::key::Named::ArrowDown);
+        assert_eq!(app.resume_ui.selected_row().unwrap().title, "Earlier");
+
+        listing.retain(|conversation| conversation.id != ANOTHER);
+        listened(&mut app, Some(listing), &[]);
+
+        assert_eq!(
+            listed_titles(&app),
+            [
+                ("Newest", false),
+                ("Claude conversation", false),
+                ("Oldest", false)
+            ]
+        );
+        assert_eq!(app.resume_ui.selected_row().unwrap().title, "Newest");
     }
 
     /// Antigravity's conversations are listed as it lists them, those

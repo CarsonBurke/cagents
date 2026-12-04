@@ -10,9 +10,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-// Each case owns the process-global daemon wake pipe in an exact child;
-// unrelated tests cannot supply the wake this regression is waiting for.
-fn isolated_completion_wake_case(marker: &str) -> bool {
+// Each case has its own daemon wake pipe, child reaper, and fixture home.
+fn isolated_chat_case(marker: &str) -> bool {
     const AUTH_PRESENT: &str = "CAGENTS_COMPLETION_WAKE_AUTH_PRESENT";
     if std::env::var_os(marker).is_some() {
         assert_eq!(
@@ -40,7 +39,7 @@ fn isolated_completion_wake_case(marker: &str) -> bool {
     let output = fixture_test::run_logged(&command, root, "stdout.log", "stderr.log");
     if !output.passed() {
         eprintln!(
-            "saved completion-wake child logs: {}",
+            "saved chat fixture child logs: {}",
             directory.keep().display()
         );
     }
@@ -184,7 +183,7 @@ fn close_archives_an_acp_queue_published_during_teardown_and_retries_storage_fai
     use crate::{chat::PromptMode, terminal_ipc::ProtocolErrorCode};
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    if isolated_completion_wake_case("CAGENTS_CLOSE_LATE_ACP_QUEUE_CASE") {
+    if isolated_chat_case("CAGENTS_CLOSE_LATE_ACP_QUEUE_CASE") {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -376,7 +375,7 @@ fn mobile_inventory_and_conversation_watches_see_provider_completion() {
 
 #[test]
 fn hidden_completion_wakes_parked_daemon_after_rearm_is_consumed_and_fences_old_owners() {
-    if isolated_completion_wake_case("CAGENTS_LOCAL_COMPLETION_WAKE_CASE") {
+    if isolated_chat_case("CAGENTS_LOCAL_COMPLETION_WAKE_CASE") {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -525,7 +524,7 @@ fn hidden_completion_wakes_parked_daemon_after_rearm_is_consumed_and_fences_old_
 
 #[test]
 fn retained_hidden_completion_forwards_final_metadata_and_wakes_parked_daemon() {
-    if isolated_completion_wake_case("CAGENTS_RETAINED_COMPLETION_WAKE_CASE") {
+    if isolated_chat_case("CAGENTS_RETAINED_COMPLETION_WAKE_CASE") {
         return;
     }
     use std::io::Write;
@@ -799,6 +798,119 @@ fn only_detaching_the_last_visible_chat_subscriber_wakes_the_actor() {
             .collect::<Vec<_>>(),
         [&5]
     );
+}
+
+#[test]
+fn chat_read_releases_admission_while_retained_presentation_waits() {
+    use crate::{
+        host::client::process_request,
+        terminal_ipc::{SHUTDOWN_VERSION, ShutdownOperation},
+    };
+
+    // Shutdown preflight also checks the process-global child reaper.
+    if isolated_chat_case("CAGENTS_CHAT_READ_PREFLIGHT_CASE") {
+        return;
+    }
+    let host = completion_wake_host();
+    let chat_id = TerminalId::new();
+    let source = Session {
+        id: chat_id,
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: LaunchRecipe::shell("/".into()).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: Some(host.lock().unwrap().proof().clone()),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+    };
+    let (handle, helper) = Handle::fixture_scripted(&source, Err("fixture has no account".into()));
+    {
+        let mut state = host.lock().unwrap();
+        state.register_client(1);
+        state.register_client(2);
+        state.chats.insert(
+            chat_id,
+            Record {
+                execution_instance: handle.actor_identity().unwrap().instance,
+                console_recipe: None,
+                paired_terminal: None,
+                session: source,
+                handle,
+                source_process: None,
+                subscribers: BTreeMap::from([(1, true)]),
+                observations: BTreeMap::new(),
+                completion_observed: false,
+                returning_terminal: false,
+            },
+        );
+    }
+
+    for hide_during_read in [false, true] {
+        let pending = helper.hold_next_presentation();
+        thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                process_request(
+                    &host,
+                    1,
+                    ClientRequest::ChatRead {
+                        chat_id,
+                        after_generation: None,
+                    },
+                )
+            });
+            let reply = pending
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .expect("the retained helper should receive the transcript request");
+            let (preflight, _, _) = process_request(
+                &host,
+                2,
+                ClientRequest::ShutdownV1 {
+                    version: SHUTDOWN_VERSION,
+                    operation: ShutdownOperation::Preflight,
+                },
+            )
+            .expect("shutdown preflight should be admitted before the retained helper replies");
+            assert!(matches!(preflight, ServerResponse::ShutdownPreflight(_)));
+            assert!(!read.is_finished());
+            if hide_during_read {
+                process_request(
+                    &host,
+                    1,
+                    ClientRequest::ChatVisibility {
+                        chat_id,
+                        visible: false,
+                    },
+                )
+                .unwrap();
+            }
+            reply
+                .send(ServerResponse::ChatSnapshot {
+                    chat_id,
+                    snapshot: Some(chat::Snapshot {
+                        generation: 7,
+                        ..Default::default()
+                    }),
+                })
+                .unwrap();
+            let read = read.join().unwrap();
+            if hide_during_read {
+                let failure = read.expect_err("a hidden subscriber should receive no transcript");
+                assert_eq!(failure.code, ProtocolErrorCode::InvalidRequest);
+                assert!(failure.message.contains("attachment changed"));
+            } else {
+                assert!(matches!(
+                    read.unwrap().0,
+                    ServerResponse::ChatSnapshot {
+                        chat_id: id,
+                        snapshot: Some(snapshot),
+                    } if id == chat_id && snapshot.generation == 7
+                ));
+            }
+        });
+    }
 }
 
 #[test]
@@ -2113,7 +2225,7 @@ fn muse_return_during_close(converted: bool) {
     use crate::chat::client::ClientHandle;
     use std::os::unix::{fs::PermissionsExt, net::UnixStream};
 
-    if isolated_completion_wake_case("CAGENTS_MUSE_HANDOFF_FIXTURE") {
+    if isolated_chat_case("CAGENTS_MUSE_HANDOFF_FIXTURE") {
         return;
     }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());

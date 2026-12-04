@@ -1,7 +1,32 @@
 //! Parent turn activity and maintenance, separate from outcome custody.
 
+use super::Event;
+
 #[cfg(test)]
 mod tests;
+
+/// The start published for the current parent turn, awaiting or holding
+/// confirmation. The adapter decides which provider evidence confirms it.
+pub(super) struct StartedTurn {
+    confirmed: bool,
+}
+
+impl StartedTurn {
+    pub(super) fn publish(events: &mut Vec<Event>) -> Self {
+        events.push(Event::TurnStarted);
+        Self { confirmed: false }
+    }
+
+    pub(super) fn confirm(&mut self, events: &mut Vec<Event>) {
+        if !std::mem::replace(&mut self.confirmed, true) {
+            events.push(Event::TurnStartConfirmed);
+        }
+    }
+
+    pub(super) fn is_confirmed(&self) -> bool {
+        self.confirmed
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ActivityStamp(u64);
@@ -31,6 +56,10 @@ pub(super) struct ParentActivity {
 impl ParentActivity {
     pub(super) fn is_busy(&self) -> bool {
         !matches!(self.turn, ParentTurn::Idle) || self.compacting
+    }
+
+    pub(super) fn has_started_turn(&self) -> bool {
+        matches!(self.turn, ParentTurn::Started)
     }
 
     pub(super) fn is_compacting(&self) -> bool {

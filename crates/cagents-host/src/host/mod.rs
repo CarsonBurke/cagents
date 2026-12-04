@@ -1934,6 +1934,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
         if let Some(drain) = &ordinary_exit_drain {
+            let mut retry_cleanup = false;
             if let Some(receive) = &ordinary_cleanup {
                 match std::sync::mpsc::Receiver::try_recv(receive) {
                     Ok((finished, result)) => {
@@ -1945,6 +1946,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        // The attempt ended without proof. Reconcile current
+                        // custody through the same gates as the first attempt.
+                        ordinary_cleanup = None;
+                        retry_cleanup = true;
                         runtime_error = Some(io::Error::other("Ordinary owner cleanup stopped"));
                     }
                 }
@@ -1961,11 +1966,19 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 match thread::Builder::new()
                     .name("cagents-shutdown-owners".into())
                     .spawn(move || {
+                        let _wake = WakeOnOwnerCleanupExit;
+                        // During unwind, disconnect before waking the listener.
+                        let result_sender = send;
+                        if retry_cleanup {
+                            // Bound repeated failures without parking the listener.
+                            thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        #[cfg(all(test, target_os = "linux"))]
+                        exit_drain_tests::unwind_owner_cleanup_once();
                         chat::retained_actor::settle_startups_for_exit(&owner);
                         let mut error = None;
                         let finished = finish_shutdown_owners(&owner, &mut error, false);
-                        let _ = send.send((finished, error));
-                        daemon::wake();
+                        let _ = result_sender.send((finished, error));
                     }) {
                     Ok(_) => ordinary_cleanup = Some(receive),
                     Err(error) => {
@@ -2126,6 +2139,14 @@ enum OrdinaryExit {
     Draining(crate::daemon::child_reaper::ExitDrain),
 }
 
+struct WakeOnOwnerCleanupExit;
+
+impl Drop for WakeOnOwnerCleanupExit {
+    fn drop(&mut self) {
+        daemon::wake();
+    }
+}
+
 /// The shutdown latch and an upgrade's final admission share HostState.
 /// Keep inspection open while previously admitted operations still finish.
 fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryExit {
@@ -2165,7 +2186,7 @@ fn close_shutdown_deliveries(host: &SharedHost, deliveries: &[Arc<delivery::Deli
     }
 }
 
-/// Ordinary cleanup runs exactly once before waiting for original tickets.
+/// Ordinary cleanup checks current custody before waiting for original tickets.
 /// Successor cleanup preserves the original notification-before-terminal order.
 fn finish_shutdown_owners(
     host: &SharedHost,
@@ -2235,13 +2256,19 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state
                 .chats
                 .values()
-                .map(|record| (record.session.clone(), record.handle.clone()))
+                .map(|record| {
+                    (
+                        record.session.clone(),
+                        record.handle.clone(),
+                        record.execution_instance,
+                    )
+                })
                 .collect::<Vec<_>>(),
             state.has_committed_upgrade(),
         )
     };
     let mut result = state::finish_upgrade(host);
-    for (session, chat) in chats {
+    for (session, chat, instance) in chats {
         #[cfg(target_os = "linux")]
         let mut workspace_commit_deferred = false;
         #[cfg(not(target_os = "linux"))]
@@ -2253,29 +2280,28 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             chat.preserve_for_restart()
         } else {
             chat.decide_detached_work(agent_execution::detached_work_on_close(host, session.id));
-            chat.close().and_then(|()| {
-                if !upgrading {
-                    // Closing the provider leaves its retained helper alive
-                    // until final outcomes are durably committed and ACKed.
-                    // Preserve that ownership on failure, before retiring the
-                    // delegated session record below. A paired CLI view closes
-                    // first, with the proof its resume requires.
-                    chat::retained_actor::close_paired_view(host, session.id)?;
-                    #[cfg(target_os = "linux")]
-                    {
-                        workspace_commit_deferred =
-                            chat::retained_actor::defer_proved_shutdown(host, &chat, &session)?;
-                    }
-                    if workspace_commit_deferred {
-                        Ok(())
-                    } else {
-                        chat::retained_actor::finish_close(host, &chat, &session)
-                    }
-                } else {
-                    Ok(())
-                }
-            })
-        };
+            chat.close()
+        }
+        .and_then(|()| {
+            agent_execution::flush_observations(host, session.id, instance)?;
+            if upgrading {
+                return Ok(());
+            }
+            // Closing the provider leaves its retained helper alive until
+            // final outcomes are durably committed and ACKed. A paired CLI
+            // view closes first, with the proof its resume requires.
+            chat::retained_actor::close_paired_view(host, session.id)?;
+            #[cfg(target_os = "linux")]
+            {
+                workspace_commit_deferred =
+                    chat::retained_actor::defer_proved_shutdown(host, &chat, &session)?;
+            }
+            if workspace_commit_deferred {
+                Ok(())
+            } else {
+                chat::retained_actor::finish_close(host, &chat, &session)
+            }
+        });
         match closed {
             Ok(()) if !upgrading => {
                 {

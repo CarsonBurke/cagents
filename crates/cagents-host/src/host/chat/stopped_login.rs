@@ -90,6 +90,7 @@ pub(super) fn persist_identity(
         source,
         attached.launch.session_id.clone(),
         attached.native_continuity.clone(),
+        agent_execution::IdentityPublication::Reopened,
     )? {
         return Ok(true);
     }

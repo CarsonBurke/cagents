@@ -1,9 +1,9 @@
-//! A scripted retained helper for daemon tests. It answers the semantic
-//! outcome methods (`state`, source recognition, the outbox and loss
-//! acknowledgements) from a script the test edits, through the real proxy and
-//! socket exchange, without a provider or a helper process.
+//! A scripted retained helper for daemon tests. It serves semantic outcomes
+//! and transcript reads through the real proxy and socket exchange, without
+//! a provider or a helper process.
 use super::*;
-use std::sync::atomic::AtomicBool;
+use crate::terminal_ipc::ServerResponse;
+use std::sync::{atomic::AtomicBool, mpsc};
 
 /// What the scripted helper reports and what the daemon asked of it.
 #[derive(Default)]
@@ -16,6 +16,7 @@ pub struct Script {
     pub outbox_ack: u64,
     /// Every method the daemon called, in order.
     pub calls: Vec<String>,
+    pending_presentation: Option<mpsc::Sender<mpsc::Sender<ServerResponse>>>,
 }
 
 impl Script {
@@ -59,7 +60,21 @@ impl ScriptedHelper {
                         continue;
                     };
                     changed += 1;
-                    let reply = answer(&template, changed, &mut script.lock().unwrap(), request);
+                    let mut script = script.lock().unwrap();
+                    script.calls.push(request.method.clone());
+                    if request.method == "presentation_binary" {
+                        let pending = script.pending_presentation.take();
+                        drop(script);
+                        let reply = held_presentation(pending);
+                        let _ = deadline_io::send_binary_until(
+                            &stream,
+                            &reply,
+                            Instant::now() + TIMEOUT,
+                        );
+                        continue;
+                    }
+                    let reply = answer(&template, changed, &mut script, request);
+                    drop(script);
                     let _ = send(&stream, &reply, TIMEOUT);
                 }
             }
@@ -75,6 +90,33 @@ impl ScriptedHelper {
             },
         )
     }
+
+    /// Hand the test a reply sender once the helper receives the next read.
+    pub fn hold_next_presentation(&self) -> mpsc::Receiver<mpsc::Sender<ServerResponse>> {
+        let (received, pending) = mpsc::channel();
+        assert!(
+            self.script
+                .lock()
+                .unwrap()
+                .pending_presentation
+                .replace(received)
+                .is_none(),
+            "a presentation is already scripted"
+        );
+        pending
+    }
+}
+
+fn held_presentation(
+    pending: Option<mpsc::Sender<mpsc::Sender<ServerResponse>>>,
+) -> Result<Box<ServerResponse>, String> {
+    let pending = pending.ok_or("The scripted helper has no presentation reply")?;
+    let (reply, response) = mpsc::channel();
+    pending.send(reply).map_err(|error| error.to_string())?;
+    response
+        .recv_timeout(TIMEOUT)
+        .map(Box::new)
+        .map_err(|error| error.to_string())
 }
 
 fn answer(
@@ -83,8 +125,8 @@ fn answer(
     script: &mut Script,
     request: Invocation,
 ) -> Result<Value, String> {
-    script.calls.push(request.method.clone());
     match request.method.as_str() {
+        "presentation_codec" => Ok(json!(true)),
         "state" => {
             let mut resident = template.clone();
             resident.changed = changed;

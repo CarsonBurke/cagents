@@ -744,6 +744,7 @@ impl Cagents {
         }
         self.project_ui.removing.remove(repository);
         self.project_ui.remove_requests.remove(repository);
+        self.shared_repository_retries.remove(repository);
         let confirmed_here = self.project_ui.confirmed_local_channels.remove(repository);
         let started = self.project_ui.closed.insert(repository.to_path_buf());
         let Some(project) = self
@@ -1187,7 +1188,7 @@ impl Cagents {
         if let Some(cancellation) = self.repository_pr_cancellations.remove(&id) {
             cancellation.cancel();
         }
-        self.workspace_model_opens.remove(&repository);
+        self.device_ui.repositories_read.remove(&repository);
         Arc::make_mut(&mut self.durable)
             .project_order
             .retain(|project| *project != id);

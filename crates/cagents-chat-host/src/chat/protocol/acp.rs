@@ -27,6 +27,7 @@
 //! Antigravity's subagents are listed apart from the parent, with the steps
 //! of theirs that reach its session; see [`subagents`].
 use super::{Adapter, MetadataWake, ProcessSpec, QueuedInput, Step};
+use crate::chat::activity::StartedTurn;
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Capabilities, Choice, Command, Event, Item, ItemContent, Launch, PlanState, PlanStep,
@@ -408,7 +409,7 @@ struct Turn {
     /// which ends with the reply to the last.
     requests: Vec<u64>,
     key: String,
-    start_confirmed: bool,
+    start: StartedTurn,
     /// `session/cancel` has been sent; the reply decides how the turn ended.
     cancelling: bool,
     run: Option<crate::model::RunId>,
@@ -1290,27 +1291,20 @@ impl Acp {
         self.first_reasoning = None;
         self.first_run_mode = None;
         self.segment = None;
+        step.events.extend(items.into_iter().map(Event::Item));
         self.turn = Some(Turn {
             requests: vec![id],
             key: format!("acp-prompt:{}:{id}", self.session_id()),
-            start_confirmed: false,
+            start: StartedTurn::publish(&mut step.events),
             cancelling: false,
             run: None,
             command: false,
             on_background: false,
         });
-        step.events.extend(items.into_iter().map(Event::Item));
-        step.events.push(Event::TurnStarted);
         step.events.push(Event::Status {
             busy: true,
             detail: "Working".into(),
         });
-    }
-
-    fn confirm_turn_start(turn: &mut Turn, events: &mut Vec<Event>) {
-        if !std::mem::replace(&mut turn.start_confirmed, true) {
-            events.push(Event::TurnStartConfirmed);
-        }
     }
 
     /// Sends `blocks` into the running turn, which the agent goes on with;
@@ -1481,7 +1475,7 @@ impl Acp {
                 Some("end_turn" | "max_tokens" | "max_turn_requests")
             )
         }) {
-            Self::confirm_turn_start(turn, &mut step.events);
+            turn.start.confirm(&mut step.events);
         }
         turn.requests.retain(|pending| *pending != request);
         // Stopped, the turn is over once any of its prompts says so: an
@@ -1932,7 +1926,7 @@ impl Acp {
             && !known_parent_call
             && let Some(turn) = &mut self.turn
         {
-            Self::confirm_turn_start(turn, &mut step.events);
+            turn.start.confirm(&mut step.events);
         }
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);
@@ -2332,7 +2326,7 @@ impl Acp {
                         .any(|event| matches!(event, Event::Item(_) | Event::TextDelta { .. }))
                     && let Some(turn) = &mut self.turn
                 {
-                    Self::confirm_turn_start(turn, &mut step.events);
+                    turn.start.confirm(&mut step.events);
                 }
             }
             "tool_call" | "tool_call_update" => {
@@ -2372,7 +2366,7 @@ impl Acp {
                             .is_some_and(|id| !id.is_empty() && !self.calls.contains(id))
                         && let Some(turn) = &mut self.turn
                     {
-                        Self::confirm_turn_start(turn, &mut step.events);
+                        turn.start.confirm(&mut step.events);
                     }
                     if self.profile.subagents {
                         events.extend(self.subagents.invoked(update, live));
@@ -2717,6 +2711,11 @@ impl Adapter for Acp {
 
     fn queued_turn_pending(&self) -> bool {
         matches!(self.queued_turn, Some(QueuedTurn::AfterSettlement))
+    }
+
+    fn defer_queued_turn(&mut self) {
+        debug_assert!(self.queued_turn_pending());
+        self.queued_turn = None;
     }
 
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
@@ -3280,7 +3279,7 @@ impl Adapter for Acp {
     fn courier_steers(&self) -> bool {
         self.profile.steers
             && self.turn.as_ref().is_some_and(|turn| {
-                turn.start_confirmed && turn.run.is_none() && !turn.cancelling && !turn.command
+                turn.start.is_confirmed() && turn.run.is_none() && !turn.cancelling && !turn.command
             })
     }
 

@@ -48,8 +48,9 @@ struct Snapshot {
 impl Snapshot {
     fn capture(app: &Cagents) -> Self {
         let mut opens = app
-            .workspace_model_opens
+            .shared_repositories_in_flight
             .iter()
+            .chain(&app.device_ui.repositories_read)
             .cloned()
             .collect::<Vec<_>>();
         opens.sort_unstable();
@@ -76,9 +77,9 @@ pub(super) fn check_skipped(app: &mut Cagents, kind: &str) {
     }
     VERIFYING.set(true);
     let skipped = Snapshot::capture(app);
-    // Work the reconciliation would start without changing state, such as
-    // loading a repository, shows only as its task.
-    let started = app.reconcile_workspace_model().units();
+    // An unchanged edge checks structural reconciliation without reopening
+    // unavailable checkouts, which wait for an actual refresh.
+    let started = app.reconcile_workspace_model_in(None).units();
     VERIFYING.set(false);
     let reconciled = Snapshot::capture(app);
     if skipped != reconciled || started != 0 {

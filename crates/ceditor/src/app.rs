@@ -12,7 +12,7 @@ use cagents::{
     settings::{self, AppSettings, AppTheme},
     splitter::{self, Splitter},
 };
-use cagents_source_control::Index;
+use cagents_source_control::{HistoryMutations, Index};
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     editor::language::DocumentLanguage,
@@ -20,7 +20,7 @@ use cagents_ui_kit::{
     lsp::{LspDocumentId, LspEvent, LspManager, LspPosition, LspStatus},
     pull_request_review::{self, ReviewSource},
     repository_widget::{
-        self, ClipboardOp, CompletionTarget, EditorAction, EditorEdit, HunkStaging, LspIntent,
+        self, CompletionTarget, HunkStaging, LspIntent,
         OldPath, RepositoryAction, RepositoryFile, RepositoryRuntime,
     },
     sidebar::{
@@ -236,6 +236,7 @@ struct FileOperationDialog {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    MarkdownFencesReady,
     Checkout(checkout::Action),
     Choose(bool),
     Chosen(u64, Result<Option<PathBuf>, String>),
@@ -1830,44 +1831,6 @@ impl Editor {
             },
             true,
         )
-    }
-
-    fn editor_clipboard(&mut self, id: CardId, op: ClipboardOp) -> Task<Message> {
-        match op {
-            ClipboardOp::Copy => self
-                .tab(id)
-                .and_then(|tab| tab.runtime.selected_text())
-                .map_or_else(Task::none, |text| {
-                    iced::clipboard::write(text).map(cosmic::Action::App)
-                }),
-            ClipboardOp::Cut => {
-                let Some(text) = self.tab(id).and_then(|tab| tab.runtime.selected_text()) else {
-                    return Task::none();
-                };
-                Task::batch([
-                    iced::clipboard::write(text).map(cosmic::Action::App),
-                    self.update(Message::Repository(RepositoryAction::EditorAction {
-                        card: id,
-                        action: EditorAction::Edit(EditorEdit::Delete),
-                    })),
-                ])
-            }
-            ClipboardOp::Paste => iced::clipboard::read().map(move |text| {
-                cosmic::Action::App(match text {
-                    Some(text) => Message::Repository(RepositoryAction::EditorAction {
-                        card: id,
-                        action: EditorAction::Edit(EditorEdit::Paste(std::sync::Arc::new(text))),
-                    }),
-                    None => Message::RefreshVisible,
-                })
-            }),
-            ClipboardOp::SelectAll => {
-                self.update(Message::Repository(RepositoryAction::EditorAction {
-                    card: id,
-                    action: EditorAction::SelectAll,
-                }))
-            }
-        }
     }
 
     fn save_as(&mut self, id: CardId) -> Task<Message> {
@@ -3626,6 +3589,7 @@ impl Application for Editor {
                 return Task::none();
             }
             match message {
+                Message::MarkdownFencesReady => Task::none(),
                 Message::Notification(action) => self.notification_action(action),
                 Message::StartupWindowOpened => {
                     cagents::diagnostics::record(cagents::diagnostics::Event::Ready);
@@ -3981,9 +3945,6 @@ impl Application for Editor {
                         }
                         return Task::none();
                     }
-                    if let RepositoryAction::Clipboard { card, op } = action {
-                        return self.editor_clipboard(card, op);
-                    }
                     if let RepositoryAction::OpenFile { path, .. } = action {
                         return self.request_file(id, path);
                     }
@@ -4325,7 +4286,11 @@ impl Application for Editor {
                         }
                         SidebarAction::ConfirmAbortOperation { kind, .. } => {
                             self.git_command(id, MutationKind::Abort, move |service, root| {
-                                service.abort_operation(root, kind, &CancellationToken::default())
+                                HistoryMutations::new(service).abort_operation(
+                                    root,
+                                    kind,
+                                    &CancellationToken::default(),
+                                )
                             })
                         }
                         SidebarAction::ContinueOperation { kind, .. } => {
@@ -4336,7 +4301,7 @@ impl Application for Editor {
                                 .unwrap_or_default();
                             let message = (kind == OperationKind::Rebase).then(|| draft.clone());
                             self.git_step(id, MutationKind::Continue, draft, move |service, root| {
-                                service.continue_operation(
+                                HistoryMutations::new(service).continue_operation(
                                     root,
                                     kind,
                                     message.as_deref(),
@@ -4351,7 +4316,11 @@ impl Application for Editor {
                                 .map(|tab| tab.navigation.commit_message().to_owned())
                                 .unwrap_or_default();
                             self.git_step(id, MutationKind::Skip, draft, move |service, root| {
-                                service.skip_operation(root, kind, &CancellationToken::default())
+                                HistoryMutations::new(service).skip_operation(
+                                    root,
+                                    kind,
+                                    &CancellationToken::default(),
+                                )
                             })
                         }
                         SidebarAction::ConfirmDiscard { request, .. } => {
@@ -4380,7 +4349,8 @@ impl Application for Editor {
                             cosmic::task::future(async move {
                                 let submitted = message.clone();
                                 let result = tokio::task::spawn_blocking(move || {
-                                    RepositoryService::system("git").commit(
+                                    let service = RepositoryService::system("git");
+                                    HistoryMutations::new(&service).commit(
                                         &CommitRequest { worktree, message },
                                         &CancellationToken::default(),
                                     )
@@ -5201,6 +5171,8 @@ impl Application for Editor {
             refresh,
             frames,
             review_requests,
+            Subscription::run(cagents_ui_kit::code_fence::updates)
+                .map(|()| Message::MarkdownFencesReady),
             self.document_tone_subscription(),
             Subscription::batch(
                 self.tabs
@@ -6010,7 +5982,7 @@ mod tests {
     use super::*;
     use cagents_ui_kit::{
         lsp::{LspDiagnostic, LspRequestId},
-        repository_widget::AsyncIdentity,
+        repository_widget::{AsyncIdentity, EditorAction},
     };
 
     // Kept byte-identical to the separately pinned native Find fixture by its

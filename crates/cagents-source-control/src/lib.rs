@@ -3,6 +3,7 @@
 
 #[cfg(feature = "host")]
 pub mod device;
+mod history_mutations;
 mod index;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -14,6 +15,7 @@ mod isolated_git;
 #[path = "../../../tests/support/repository_scale.rs"]
 mod scale_support;
 
+pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
 use cagents::repository::{
@@ -32,6 +34,7 @@ fn run<E: ProcessExecutor>(
     cancellation: &CancellationToken,
 ) -> Result<RepositoryReply, RepositoryError> {
     let index = Index::new(service);
+    let history = HistoryMutations::new(service);
     Ok(match request {
         RepositoryRequest::Snapshot {
             worktree,
@@ -88,26 +91,26 @@ fn run<E: ProcessExecutor>(
             RepositoryReply::Mutation(index.discard_in(&request, checkout, cancellation)?)
         }
         RepositoryRequest::Commit { request, amend } => {
-            RepositoryReply::Commit(service.commit_with_amend(&request, amend, cancellation)?)
+            RepositoryReply::Commit(history.commit_with_amend(&request, amend, cancellation)?)
         }
         RepositoryRequest::Push(request) => {
             RepositoryReply::Push(service.push(&request, cancellation)?)
         }
         RepositoryRequest::Abort { worktree, kind } => {
-            RepositoryReply::Mutation(service.abort_operation(&worktree, kind, cancellation)?)
+            RepositoryReply::Mutation(history.abort_operation(&worktree, kind, cancellation)?)
         }
         RepositoryRequest::Continue {
             worktree,
             kind,
             message,
-        } => RepositoryReply::Mutation(service.continue_operation(
+        } => RepositoryReply::Mutation(history.continue_operation(
             &worktree,
             kind,
             message.as_deref(),
             cancellation,
         )?),
         RepositoryRequest::Skip { worktree, kind } => {
-            RepositoryReply::Mutation(service.skip_operation(&worktree, kind, cancellation)?)
+            RepositoryReply::Mutation(history.skip_operation(&worktree, kind, cancellation)?)
         }
     })
 }

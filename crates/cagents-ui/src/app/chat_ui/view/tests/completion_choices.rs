@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::chat_ui::file_suggestions::ReadResult;
 use iced::advanced::{Layout, Shell, clipboard, widget::operation};
 use iced::keyboard::key::{Code, Named};
 use iced::mouse::Cursor;
@@ -20,7 +21,15 @@ fn fixture(text: &str, column: usize, enter_sends: bool) -> (Cagents, Target) {
     let (mut app, target, _) = mounted_chat(&[]);
     app.settings.chat_enter_sends = enter_sends;
     let runtime = app.chat_runtime_mut(target).unwrap();
-    runtime.files = Some(Arc::new(vec![FILE.to_owned()]));
+    let checkout = &runtime.session.launch.recipe.working_directory;
+    let now = std::time::Instant::now();
+    let request = runtime.file_suggestions.begin(checkout, now).unwrap();
+    runtime.file_suggestions.finish(
+        checkout,
+        request,
+        Ok(ReadResult::Listed(Arc::new([FILE.to_owned()]))),
+        now,
+    );
     Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
         name: "review".into(),
         invocation: "$review".into(),

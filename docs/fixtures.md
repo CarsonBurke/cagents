@@ -780,6 +780,10 @@ automatic retry fails before another `agent_end`. Its transcript shows the
 provider's original failure reason. Without `--omp`, the app sees Oh My Pi
 as not installed.
 
+Use the prompt `yield-before-result` in a managed run to replay a prompt that
+yields while background work keeps the chat active. The chat shows both
+replies, and the run result contains the requested review alone.
+
 ```sh
 evidence cli --json agent spawn --provider omp --surface chat \
     --repository '{fixture}/project' --prompt 'Run the offline check.'
@@ -1799,6 +1803,10 @@ session with `session/new`, or write an entry into `acp/AGENT/index.json`
 `session/list` lists as it is. `session/load` replays it only once
 `acp/AGENT/sessions/ID.jsonl` holds its session updates, one a line; an
 empty file loads it with no history.
+
+`acp/AGENT/slow-list` delays each listing by 12 seconds. To exercise a
+refresh, open Resume conversation once to cache the results, close it, add
+the marker, then reopen it more than 10 seconds after the first listing.
 
 A plain start installs neither, so Antigravity and Muse are not installed.
 

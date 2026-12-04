@@ -4536,9 +4536,10 @@ fn terminal_lineage_does_not_fill_an_inventory_frame() {
     };
     host.adopt_upgrade_lineage(&source(126), &previous, std::slice::from_ref(&accepted))
         .unwrap();
-    let (mut page, complete) = host
-        .next_terminal_page(1, None, crate::terminal_ipc::LIST_PAGE_BYTES)
-        .unwrap();
+    let host = Arc::new(HostLock::new(host));
+    let (mut page, complete) =
+        inventory::next_page(&host, 1, None, crate::terminal_ipc::LIST_PAGE_BYTES).unwrap();
+    let mut host = host.lock().unwrap();
     assert!(complete);
     let current = page.pop().unwrap();
     assert!(page.is_empty());

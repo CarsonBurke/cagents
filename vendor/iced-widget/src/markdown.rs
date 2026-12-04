@@ -121,7 +121,9 @@ impl Content {
         let _ = self.items.pop();
 
         // Re-parse last item and new text
-        for (item, source, broken_links) in parse_with(&mut self.state, input) {
+        for (item, source, broken_links) in
+            parse_with(&mut self.state, input, true)
+        {
             if !broken_links.is_empty() {
                 let _ = self.incomplete.insert(
                     self.items.len(),
@@ -160,7 +162,7 @@ impl Content {
                     };
 
                     if let Some((item, _source, _broken_links)) =
-                        parse_with(&mut state, &section.content).next()
+                        parse_with(&mut state, &section.content, true).next()
                     {
                         self.items[*index] = item;
                     }
@@ -420,7 +422,14 @@ impl Bullet {
 /// }
 /// ```
 pub fn parse(markdown: &str) -> impl Iterator<Item = Item> + '_ {
-    parse_with(State::default(), markdown)
+    parse_with(State::default(), markdown, true)
+        .map(|(item, _source, _broken_links)| item)
+}
+
+/// Parses Markdown for a custom viewer that renders code blocks from their raw
+/// code. The styled `lines` in each [`Item::CodeBlock`] are left empty.
+pub fn parse_with_raw_code(markdown: &str) -> impl Iterator<Item = Item> + '_ {
+    parse_with(State::default(), markdown, false)
         .map(|(item, _source, _broken_links)| item)
 }
 
@@ -518,6 +527,7 @@ impl Highlighter {
 fn parse_with<'a>(
     mut state: impl BorrowMut<State> + 'a,
     markdown: &'a str,
+    prepare_code_lines: bool,
 ) -> impl Iterator<Item = (Item, &'a str, HashSet<String>)> + 'a {
     enum Scope {
         List(List),
@@ -692,7 +702,7 @@ fn parse_with<'a>(
                 pulldown_cmark::CodeBlockKind::Fenced(language),
             ) if !metadata => {
                 #[cfg(feature = "highlighter")]
-                {
+                if prepare_code_lines {
                     highlighter = Some({
                         let mut highlighter = state
                             .borrow_mut()
@@ -931,6 +941,9 @@ fn parse_with<'a>(
         pulldown_cmark::Event::Text(text) if !metadata => {
             if code_block {
                 code.push_str(&text);
+                if !prepare_code_lines {
+                    return None;
+                }
 
                 #[cfg(feature = "highlighter")]
                 if let Some(highlighter) = &mut highlighter {

@@ -4562,11 +4562,10 @@ fn a_side_answer_reaches_the_surfaces_without_touching_the_conversation() {
     assert!(after.error.is_none());
     handle.close().unwrap();
 }
-/// How the provider addresses a subagent reaches the surfaces as every
-/// address known so far, once each is learned, and never the snapshot,
-/// whose layout older peers share.
+/// Each step that learns addresses publishes the full first-observed map,
+/// independently of the snapshot layout older peers share.
 #[test]
-fn an_agent_address_reaches_the_surfaces_once_and_never_the_snapshot() {
+fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
     fn address(address: &str, subagent: &str) -> Event {
         Event::AgentAddress(AgentAddress {
             address: address.into(),
@@ -4581,9 +4580,13 @@ fn an_agent_address_reaches_the_surfaces_once_and_never_the_snapshot() {
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
-                writes: vec![json!({})],
+                writes: vec![json!({}), json!({})],
                 // As a reopened history says of the agents it started.
-                events: vec![address("a1892b93e88999a7d", "toolu_relocate")],
+                events: vec![
+                    address("a1892b93e88999a7d", "toolu_relocate"),
+                    address("a1892b93e88999a7d", "toolu_relocated_again"),
+                    address("a2a2a2a2a2a2a2a2a", "toolu_inspect"),
+                ],
             })
         }
         fn command(&mut self, _: Command) -> Result<Step, String> {
@@ -4597,8 +4600,8 @@ fn an_agent_address_reaches_the_surfaces_once_and_never_the_snapshot() {
                 history_append: None,
                 writes: Vec::new(),
                 events: vec![
-                    // Said again, and a later agent's first word.
-                    address("a1892b93e88999a7d", "toolu_relocate"),
+                    // A conflicting repeat and a later agent's first word.
+                    address("a1892b93e88999a7d", "toolu_relocated_again"),
                     address("a77f00d1e2b3c4d5a", "toolu_review"),
                 ],
             })
@@ -4635,21 +4638,63 @@ fn an_agent_address_reaches_the_surfaces_once_and_never_the_snapshot() {
             })
             .collect::<Vec<_>>()
     };
-    let first = listed(&[("a1892b93e88999a7d", "toolu_relocate")]);
-    let both = listed(&[
+    let initial = listed(&[
         ("a1892b93e88999a7d", "toolu_relocate"),
+        ("a2a2a2a2a2a2a2a2a", "toolu_inspect"),
+    ]);
+    let all = listed(&[
+        ("a1892b93e88999a7d", "toolu_relocate"),
+        ("a2a2a2a2a2a2a2a2a", "toolu_inspect"),
         ("a77f00d1e2b3c4d5a", "toolu_review"),
     ]);
     let timeout = Duration::from_secs(2);
-    assert_eq!(notified.recv_timeout(timeout).unwrap(), first);
-    assert_eq!(notified.recv_timeout(timeout).unwrap(), both);
+    assert_eq!(notified.recv_timeout(timeout).unwrap(), initial);
+    assert_eq!(notified.recv_timeout(timeout).unwrap(), all);
     assert!(
         notified.recv_timeout(Duration::from_millis(200)).is_err(),
         "an address already known is not news"
     );
-    assert_eq!(handle.agent_addresses(), both);
+    assert_eq!(handle.agent_addresses(), all);
     assert!(handle.snapshot(None).unwrap().subagents.is_empty());
     handle.close().unwrap();
+}
+
+#[test]
+fn agent_addresses_have_a_separate_budget_from_initial_presentation() {
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::History,
+        program: "unused-history-reader".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: Default::default(),
+    };
+    let large = "a".repeat(4 * STATE_LIMIT);
+    let mut initial = Step {
+        events: vec![Event::AgentAddress(AgentAddress {
+            address: large.clone(),
+            subagent: "toolu_oldest".into(),
+        })],
+        ..Step::default()
+    };
+    preflight(&spec, &mut initial).unwrap();
+    assert!(matches!(
+        initial.events.as_slice(),
+        [Event::AgentAddress(address)] if address.address == large
+    ));
+
+    initial.events.push(Event::Status {
+        busy: false,
+        detail: large,
+    });
+    assert_eq!(
+        preflight(&spec, &mut initial).err().unwrap(),
+        "Provider initial presentation exceeds IPC capacity"
+    );
 }
 /// The host records a run's outcome the moment it is announced and then
 /// asks the handle which conversation produced it.
@@ -5209,6 +5254,13 @@ fn unix_websocket_rejects_oversized_frame_before_receiving_its_payload() {
 // production launcher supplies its explicit child environment; this test
 // never changes caller authority or performs discovery or authentication.
 fn claude_initialization_pipe(body: &str) -> (tempfile::TempDir, LocalHandle) {
+    claude_pipe_with_updates(body, |_| {})
+}
+
+fn claude_pipe_with_updates(
+    body: &str,
+    notify: impl Fn(Update) + Send + Sync + 'static,
+) -> (tempfile::TempDir, LocalHandle) {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let provider = directory.path().join("claude");
@@ -5231,7 +5283,7 @@ fn claude_initialization_pipe(body: &str) -> (tempfile::TempDir, LocalHandle) {
     let (spec, mut adapter) = super::super::protocol::claude::create(&launch).unwrap();
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
-    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, notify).unwrap();
     (directory, handle)
 }
 
@@ -5406,6 +5458,70 @@ sys.stdin.read()
     let shown = until(&handle, |snapshot| snapshot.usage.context_tokens == 20);
     assert_eq!(shown.usage.context_budget(), 80);
     handle.close().unwrap();
+}
+
+#[test]
+fn claude_missing_stop_reply_finishes_the_managed_run_while_the_pipe_is_idle() {
+    use crate::agent_execution::{State, Update as RunUpdate};
+
+    let (send, receive) = crossbeam_channel::unbounded();
+    let (_directory, handle) = claude_pipe_with_updates(
+        r#"def send(frame): print(json.dumps(frame), flush=True)
+send({'type': 'control_response', 'response': {'subtype': 'success',
+      'request_id': request['request_id'], 'response': {}}})
+assert json.loads(sys.stdin.readline())['type'] == 'user'
+send({'type': 'assistant', 'uuid': 'answer', 'message': {'id': 'answer',
+      'role': 'assistant', 'content': [{'type': 'text', 'text': 'Partial answer'}]}})
+assert json.loads(sys.stdin.readline())['request']['subtype'] == 'interrupt'
+send({'type': 'result', 'uuid': 'first-result', 'subtype': 'error_during_execution',
+      'terminal_reason': 'aborted_streaming', 'is_error': True,
+      'errors': ['[ede_diagnostic] Turn cut short'],
+      'usage': {'input_tokens': 12, 'output_tokens': 5}})
+send({'type': 'keep_alive'})
+assert json.loads(sys.stdin.readline())['type'] == 'user'
+send({'type': 'result', 'uuid': 'second-result', 'subtype': 'success', 'is_error': False})
+sys.stdin.read()
+"#,
+        move |update| {
+            if let Update::Execution {
+                run,
+                update: RunUpdate::Finished { state, result },
+            } = update
+            {
+                let _ = send.send((run, state, result));
+            }
+        },
+    );
+    until(&handle, |snapshot| snapshot.ready);
+    let prompt = |text: &str| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode: crate::chat::PromptMode::Send,
+    };
+    let first = crate::model::RunId::new();
+    handle.command_for_run(first, prompt("First")).unwrap();
+    handle.command(Command::Interrupt).unwrap();
+
+    let (run, state, result) = receive.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert_eq!((run, state), (first, State::Failed));
+    assert_eq!(result.text, "Partial answer");
+    assert_eq!(
+        (result.usage.input_tokens, result.usage.output_tokens),
+        (12, 5)
+    );
+    assert_eq!(
+        result.diagnostic.as_deref(),
+        Some("Claude ended the turn before confirming Stop. [ede_diagnostic] Turn cut short")
+    );
+
+    let second = crate::model::RunId::new();
+    handle.command_for_run(second, prompt("Second")).unwrap();
+    let (run, state, _) = receive
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap();
+    assert_eq!((run, state), (second, State::Succeeded));
+    handle.close().unwrap();
+    assert!(handle.failure().is_none());
 }
 
 // A visible conversation's automatic context request is expendable. A
@@ -7123,6 +7239,175 @@ fn direct_provider_non_reaping_observation_preserves_exit_status() {
             "non-reaping observation must match the real Child exit status for {script}"
         );
     }
+}
+
+#[test]
+fn direct_provider_exit_drain_stops_at_the_pipe_snapshot() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    nonblocking(&reader).unwrap();
+    let mut output = reader.take(u64::MAX);
+    writer.write_all(b"last frame\n").unwrap();
+    limit_to_buffered_pipe_bytes(&mut output).unwrap();
+    let late = b"later output\n";
+    writer.write_all(late).unwrap();
+    let mut buffer = [0; 64];
+    let read = output.read(&mut buffer).unwrap();
+    assert_eq!(&buffer[..read], b"last frame\n");
+    assert_eq!(output.limit(), 0);
+    assert_eq!(output.read(&mut buffer).unwrap(), 0);
+    output
+        .get_mut()
+        .read_exact(&mut buffer[..late.len()])
+        .unwrap();
+    assert_eq!(&buffer[..late.len()], late);
+}
+
+#[test]
+fn direct_provider_exit_settles_with_inherited_output_pipes_open() {
+    use crate::agent_execution::{ProviderEvent, State, Update as ExecutionUpdate};
+    use crate::model::RunId;
+    use std::os::unix::net::UnixListener;
+
+    struct ExitsDuringTurn;
+    impl Adapter for ExitsDuringTurn {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("a correlated run is required".into())
+        }
+
+        fn command_for_run(&mut self, run: RunId, _: Command) -> Result<Step, String> {
+            Ok(Step {
+                writes: vec![json!({"prompt": "start"})],
+                events: vec![Event::Execution {
+                    run,
+                    event: ProviderEvent::Started {
+                        key: "provider-turn".into(),
+                    },
+                }],
+                ..Step::default()
+            })
+        }
+
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            if frame == json!({"ready": true}) {
+                Ok(Step {
+                    events: vec![Event::Ready(true)],
+                    ..Step::default()
+                })
+            } else {
+                Echo.receive(frame)
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(directory.path().join("release.sock")).unwrap();
+    let spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+        program: "/usr/bin/python3".into(),
+        arguments: vec![
+            "-c".into(),
+            r#"
+import json, os, socket, sys
+
+print('{"ready":true}', flush=True)
+assert json.loads(sys.stdin.readline()) == {"prompt": "start"}
+with socket.socket(socket.AF_UNIX) as release:
+    release.connect("release.sock")
+    ready_read, ready_write = os.pipe()
+    if os.fork() == 0:
+        os.setsid()
+        release.sendall(b"1")
+        os.write(ready_write, b"1")
+        release.recv(1)
+        os._exit(0)
+    os.close(ready_write)
+    assert os.read(ready_read, 1) == b"1"
+    # The detached child has inherited both output pipes. It stays quiet
+    # until the test closes its socket, including if an assertion fails.
+    print(json.dumps({"text": "x" * 16384}), flush=True)
+    print("last provider diagnostic", file=sys.stderr, flush=True)
+    os._exit(7)
+"#
+            .into(),
+        ],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    });
+    let mut adapter = ExitsDuringTurn;
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (finished, result) = crossbeam_channel::bounded(1);
+    let handle = LocalHandle::start(
+        spec,
+        Box::new(adapter),
+        initial,
+        store,
+        None,
+        move |update| {
+            if let Update::Execution {
+                run,
+                update: ExecutionUpdate::Finished { state, result },
+            } = update
+            {
+                let _ = finished.try_send((run, state, result));
+            }
+        },
+    )
+    .unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    let run = RunId::new();
+    handle
+        .command_for_run(
+            run,
+            Command::Prompt {
+                text: "Start the provider turn".into(),
+                attachments: Vec::new(),
+                mode: crate::chat::PromptMode::Send,
+            },
+        )
+        .unwrap();
+    let eventually = crate::test_timing::EVENTUALLY;
+    let deadline = Instant::now() + eventually;
+    assert!(
+        crate::descriptor::wait_for_activity(
+            std::os::fd::AsFd::as_fd(&listener),
+            libc::POLLIN,
+            Some(deadline),
+        )
+        .unwrap()
+    );
+    let (mut release, _) = listener.accept().unwrap();
+    release.set_read_timeout(Some(eventually)).unwrap();
+    let mut ready = [0];
+    release.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"1");
+
+    let outcome = result.recv_timeout(eventually);
+    release.set_nonblocking(true).unwrap();
+    let descendant_still_waiting = release
+        .read(&mut ready)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+    drop(release);
+    let (settled, state, result) =
+        outcome.expect("provider outcome while the pipes were still open");
+    assert!(descendant_still_waiting);
+    assert_eq!(settled, run);
+    assert_eq!(state, State::Failed);
+    assert_eq!(
+        result.diagnostic.as_deref(),
+        Some("The provider exited with status 7 before reporting this prompt's final result")
+    );
+    let snapshot = until(&handle, |snapshot| snapshot.exited);
+    assert_eq!(
+        unstamped(&snapshot.items),
+        vec![text("echo", &"x".repeat(16384))]
+    );
+    assert!(snapshot.error.unwrap().contains("last provider diagnostic"));
+    handle.close().unwrap();
 }
 
 #[test]

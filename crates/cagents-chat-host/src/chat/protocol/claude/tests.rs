@@ -3,7 +3,6 @@ use crate::chat::runtime::history_test::HistoryHarness;
 use base64::engine::general_purpose::STANDARD;
 
 mod history;
-mod streaming;
 
 /// Steering and queueing stay available on every release from the
 /// verified one onward, not just later 2.1 patches.
@@ -1134,7 +1133,10 @@ fn exact_child_failure_receipts_cannot_rollback_fresh_activity_but_changed_paylo
             );
         }
         assert!(adapter.tasks.iter().any(|task| task == "task"));
-        assert_eq!(adapter.streams.by_parent["child"].id, "new-child-message");
+        assert_eq!(
+            adapter.streams.message_id("child"),
+            Some("new-child-message")
+        );
         assert!(adapter.busy);
         assert_eq!(adapter.attention_generation, generation);
         if source == "stream" {
@@ -2110,7 +2112,7 @@ fn session_approval_only_uses_narrow_provider_rules_and_exact_input() {
 fn reply(id: &str, data: Value) -> Value {
     json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":data}})
 }
-fn stream(event: Value) -> Value {
+pub(super) fn stream(event: Value) -> Value {
     json!({"type":"stream_event", "parent_tool_use_id":null, "event":event})
 }
 
@@ -2166,13 +2168,18 @@ fn claude_turn_confirmation_requires_correlated_lifecycle_or_a_new_root_stream()
             .contains(&Event::TurnStartConfirmed)
     );
     let live = adapter.receive(root("second-root")).unwrap();
-    assert!(live.events.contains(&Event::TurnStartConfirmed));
-    let another_model_call = adapter.receive(root("third-root")).unwrap();
-    assert!(
-        !another_model_call
-            .events
-            .contains(&Event::TurnStartConfirmed)
+    let boundaries = |step: Step| {
+        step.events
+            .into_iter()
+            .filter(|event| matches!(event, Event::TurnStarted | Event::TurnStartConfirmed))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        boundaries(live),
+        [Event::TurnStarted, Event::TurnStartConfirmed]
     );
+    let another_model_call = adapter.receive(root("third-root")).unwrap();
+    assert!(boundaries(another_model_call).is_empty());
     adapter
         .receive(json!({"type":"result","is_error":false}))
         .unwrap();
@@ -2193,7 +2200,21 @@ fn claude_turn_confirmation_requires_correlated_lifecycle_or_a_new_root_stream()
             .contains(&Event::TurnStartConfirmed)
     );
     let actual_reply = adapter.receive(reply("fresh-reply", false)).unwrap();
-    assert!(actual_reply.events.contains(&Event::TurnStartConfirmed));
+    assert_eq!(
+        boundaries(actual_reply),
+        [Event::TurnStarted, Event::TurnStartConfirmed]
+    );
+
+    let generation = adapter.attention_generation;
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert_eq!(adapter.attention_generation, generation);
+    let after_reset = adapter.receive(root("second-root")).unwrap();
+    assert_eq!(
+        boundaries(after_reset),
+        [Event::TurnStarted, Event::TurnStartConfirmed]
+    );
 }
 
 #[test]
@@ -2621,7 +2642,7 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     // Not before Claude Code has started the person's turn.
     assert!(!adapter.courier_steers());
     assert!(adapter.courier_steer(steer("early")).is_err());
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     assert!(adapter.courier_steers());
 
     let sent = adapter
@@ -2672,8 +2693,8 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     assert!(adapter.courier_steers());
 
     let next_turn = |adapter: &mut Claude| {
-        adapter.attention_generation += 1;
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.advance_attention_generation();
+        adapter.confirm_turn_start(&mut Step::default());
     };
     // One Claude Code drops before it holds it goes back to the courier,
     // with nothing for the person to see. The courier delivers it after the
@@ -2737,7 +2758,7 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
             async_input: true,
             ..Default::default()
         };
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.confirm_turn_start(&mut Step::default());
         adapter
     };
     // Held when the turn ends: the next turn is the message's, so the
@@ -2811,7 +2832,7 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
     assert!(!adapter.busy);
     assert!(matches!(adapter.take_courier_steer(), Some(Err(_))));
     // That refusal belonged to no running turn, so the next is steered.
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     adapter.busy = true;
     assert!(adapter.courier_steers());
 }
@@ -2842,7 +2863,7 @@ fn a_held_courier_message_keeps_the_conversation_busy_past_its_last_decision() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let id = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -2899,7 +2920,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let id = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -2973,8 +2994,7 @@ fn a_turn_reads_as_stopping_from_the_stop_until_it_ends() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
-    adapter.started_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let progress = json!({"type":"tool_progress","tool_name":"Bash","elapsed_time_seconds":3});
     let answer = |request: &Value, subtype: &str| {
         json!({"type":"control_response","response":{"subtype":subtype,"request_id":request,
@@ -3027,8 +3047,7 @@ fn a_stop_between_turns_never_stops_the_next_one() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
-    adapter.started_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let id = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -3099,8 +3118,7 @@ fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone
             async_input: true,
             ..Default::default()
         };
-        adapter.started_generation = Some(adapter.attention_generation);
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.confirm_turn_start(&mut Step::default());
         let id = adapter
             .courier_steer(Command::Prompt {
                 text: "[Message from Release notes]".into(),
@@ -3232,7 +3250,7 @@ fn a_stop_between_turns_does_not_stop_the_held_courier_turn() {
 #[test]
 fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
     let start = |id| stream(json!({"type":"message_start","message":{"id":id}}));
-    for stop_during_turn in [true, false] {
+    for (stop_during_turn, expire) in [(true, false), (false, false), (true, true)] {
         let mut adapter = Claude {
             ready: true,
             async_input: true,
@@ -3252,12 +3270,14 @@ fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
             .unwrap();
         let stop = if stop_during_turn {
             let stop = adapter.command(Command::Interrupt).unwrap();
-            adapter
-                .receive(stop_record_frame(
-                    "first-stop",
-                    "[Request interrupted by user]",
-                ))
-                .unwrap();
+            if !expire {
+                adapter
+                    .receive(stop_record_frame(
+                        "first-stop",
+                        "[Request interrupted by user]",
+                    ))
+                    .unwrap();
+            }
             Some(stop)
         } else {
             None
@@ -3274,13 +3294,31 @@ fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
             )
             .unwrap();
         let stop = stop.unwrap_or_else(|| adapter.command(Command::Interrupt).unwrap());
+        if expire {
+            let expired = adapter
+                .expire_outcome(adapter.outcome_deadline().unwrap())
+                .unwrap();
+            assert!(expired.events.iter().any(|event| matches!(
+                event,
+                Event::TurnFinished {
+                    outcome: crate::notifications::Kind::Failed,
+                    ..
+                }
+            )));
+        }
         adapter.receive(start("unrelated-next")).unwrap();
-        adapter
+        let late = adapter
             .receive(reply(
                 stop.writes[0]["request_id"].as_str().unwrap(),
                 json!({"still_queued":[]}),
             ))
             .unwrap();
+        assert!(
+            !late
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnFinished { .. }))
+        );
         assert!(!adapter.courier_steer_pending());
         assert!(matches!(
             adapter.take_courier_steer(),
@@ -3290,14 +3328,112 @@ fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
 }
 
 #[test]
+fn a_late_stop_reply_cannot_settle_the_next_turns_peer_message() {
+    use crate::chat::runtime::Rejection;
+
+    let start = |id| stream(json!({"type":"message_start","message":{"id":id}}));
+    let lifecycle =
+        |id: &Value, state| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let steer = |adapter: &mut Claude, text: &str| {
+        let peer = adapter
+            .courier_steer(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+            .writes[0]["uuid"]
+            .clone();
+        adapter.receive(lifecycle(&peer, "queued")).unwrap();
+        peer
+    };
+    for (first_peer, retired) in [(true, true), (true, false), (false, true)] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Claude::default()
+        };
+        adapter.receive(start("first")).unwrap();
+        let first = first_peer.then(|| steer(&mut adapter, "[Message from Release notes]"));
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        let request = stop.writes[0]["request_id"].as_str().unwrap();
+        if retired {
+            adapter
+                .receive(stop_record_frame(
+                    "first-stop",
+                    "[Request interrupted by user]",
+                ))
+                .unwrap();
+        }
+        adapter
+            .receive(
+                json!({"type":"result","uuid":"first-result","subtype":"success",
+                "terminal_reason":"aborted_streaming"}),
+            )
+            .unwrap();
+        assert_eq!(adapter.controls.contains_key(request), !retired);
+
+        let still_queued = if let Some(first) = first {
+            adapter.receive(lifecycle(&first, "started")).unwrap();
+            assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+            json!([first])
+        } else {
+            adapter.receive(start("second")).unwrap();
+            json!([])
+        };
+        let second = steer(&mut adapter, "[Message from Test results]");
+        let second_stop = adapter.command(Command::Interrupt).unwrap();
+        adapter
+            .receive(stop_record_frame(
+                "second-stop",
+                "[Request interrupted by user]",
+            ))
+            .unwrap();
+        adapter
+            .receive(
+                json!({"type":"result","uuid":"second-result","subtype":"success",
+                "terminal_reason":"aborted_streaming"}),
+            )
+            .unwrap();
+        assert!(adapter.busy_only_for_courier());
+        assert!(adapter.held_stop_notice.is_some());
+
+        adapter
+            .receive(reply(request, json!({"still_queued":still_queued})))
+            .unwrap();
+        assert!(adapter.courier_steer_pending(), "retired Stop: {retired}");
+        assert_eq!(adapter.take_courier_steer(), None);
+        assert!(adapter.busy_only_for_courier());
+        assert!(adapter.held_stop_notice.is_some());
+
+        adapter.receive(lifecycle(&second, "discarded")).unwrap();
+        assert!(!adapter.courier_steer_pending());
+        assert_eq!(
+            adapter.take_courier_steer(),
+            Some(Err(Rejection::Refused(
+                "Claude Code discarded the message".into()
+            )))
+        );
+        adapter
+            .receive(reply(
+                second_stop.writes[0]["request_id"].as_str().unwrap(),
+                json!({"still_queued":[]}),
+            ))
+            .unwrap();
+        assert!(adapter.held_stop_notice.is_none());
+        assert_eq!(adapter.take_courier_steer(), None);
+    }
+}
+
+#[test]
 fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
     use crate::chat::runtime::Rejection;
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     // Whichever of Claude Code's answer to the Stop, the turn's end and
     // Claude Code's own record of the stop comes first, whether more of the
-    // stopped turn streams or a first Stop is refused before the retry's
-    // answer, and whether it still holds the message.
-    let orders: [&[&str]; 7] = [
+    // stopped turn streams, whether the first answer is refused or lacks
+    // queue metadata, and whether Claude Code still holds the message.
+    let orders: [&[&str]; 8] = [
         &["answer", "result"],
         &["result", "answer"],
         &["record", "answer", "result"],
@@ -3305,6 +3441,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
         &["answer", "record", "result"],
         &["record", "start", "answer", "result"],
         &["record", "refused", "answer", "result"],
+        &["record", "result", "no metadata", "answer"],
     ];
     for (order, keeps) in orders
         .into_iter()
@@ -3317,8 +3454,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             async_input: true,
             ..Default::default()
         };
-        adapter.started_generation = Some(adapter.attention_generation);
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.confirm_turn_start(&mut Step::default());
         let id = adapter
             .courier_steer(Command::Prompt {
                 text: "[Message from Release notes]".into(),
@@ -3332,7 +3468,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
         assert_eq!(adapter.take_courier_steer(), None);
         let stop = adapter.command(Command::Interrupt).unwrap();
         let first = stop.writes[0]["request_id"].clone();
-        let request = if order.contains(&"refused") {
+        let request = if order.contains(&"refused") || order.contains(&"no metadata") {
             adapter.command(Command::Interrupt).unwrap().writes[0]["request_id"].clone()
         } else {
             first.clone()
@@ -3342,6 +3478,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             "request_id":request,"response":{"still_queued":still_queued}}});
         let refused = json!({"type":"control_response","response":{"subtype":"error",
             "request_id":first,"error":"not yet"}});
+        let no_metadata = reply(first.as_str().unwrap(), json!({}));
         let result = json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"});
         let record = stop_record_frame("stop-record", "[Request interrupted by user]");
         let start = stream(json!({"type":"message_start","message":{"id":"stopped-text"}}));
@@ -3351,6 +3488,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
                 "answer" => answer.clone(),
                 "result" => result.clone(),
                 "refused" => refused.clone(),
+                "no metadata" => no_metadata.clone(),
                 "start" => start.clone(),
                 _ => record.clone(),
             };
@@ -3470,7 +3608,7 @@ fn a_courier_message_let_go_at_a_stop_does_not_answer_for_the_next() {
             async_input: true,
             ..Default::default()
         };
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.confirm_turn_start(&mut Step::default());
         let first = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
         adapter.receive(lifecycle(&first, "queued")).unwrap();
         let stop = adapter.command(Command::Interrupt).unwrap();
@@ -3486,8 +3624,8 @@ fn a_courier_message_let_go_at_a_stop_does_not_answer_for_the_next() {
         ));
         // The next turn takes the next message.
         adapter.interruption = None;
-        adapter.attention_generation += 1;
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.advance_attention_generation();
+        adapter.confirm_turn_start(&mut Step::default());
         assert!(adapter.courier_steers(), "{later}");
         let second = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
         adapter.receive(lifecycle(&second, "queued")).unwrap();
@@ -3527,7 +3665,7 @@ fn a_courier_message_claude_code_took_is_delivered_only_as_it_starts() {
             async_input: true,
             ..Default::default()
         };
-        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        adapter.confirm_turn_start(&mut Step::default());
         let id = adapter
             .courier_steer(Command::Prompt {
                 text: "[Message from Release notes]".into(),
@@ -4486,15 +4624,21 @@ fn skipping_questions_is_not_a_tool_permission_denial() {
     );
 }
 
-fn scoped_call(parent: Option<&str>, carrier: &str, id: &str, name: &str, input: Value) -> Value {
+pub(super) fn scoped_call(
+    parent: Option<&str>,
+    carrier: &str,
+    id: &str,
+    name: &str,
+    input: Value,
+) -> Value {
     json!({"type":"assistant","uuid":carrier,"parent_tool_use_id":parent,"message":{"id":carrier,"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}})
 }
 
-fn scoped_result(parent: Option<&str>, carrier: &str, id: &str, failed: bool) -> Value {
+pub(super) fn scoped_result(parent: Option<&str>, carrier: &str, id: &str, failed: bool) -> Value {
     json!({"type":"user","uuid":carrier,"parent_tool_use_id":parent,"message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":failed,"content":"finished"}]}})
 }
 
-fn scoped_item<'a>(step: &'a Step, parent: Option<&str>, id: &str) -> &'a Item {
+pub(super) fn scoped_item<'a>(step: &'a Step, parent: Option<&str>, id: &str) -> &'a Item {
     step.events
         .iter()
         .find_map(|event| match (event, parent) {
@@ -4509,7 +4653,13 @@ fn scoped_item<'a>(step: &'a Step, parent: Option<&str>, id: &str) -> &'a Item {
         .expect("tool item must be published in its original parent scope")
 }
 
-fn assert_scoped_body(step: &Step, parent: Option<&str>, id: &str, body: &str, status: ToolStatus) {
+pub(super) fn assert_scoped_body(
+    step: &Step,
+    parent: Option<&str>,
+    id: &str,
+    body: &str,
+    status: ToolStatus,
+) {
     let ItemContent::Tool {
         name,
         input,
@@ -7331,7 +7481,7 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
 
 /// Deliver one API message in the order Claude Code writes it: each
 /// block's assistant frame precedes that block's `content_block_stop`.
-fn stream_message(
+pub(super) fn stream_message(
     adapter: &mut Claude,
     parent: Option<&str>,
     id: &str,
@@ -11176,7 +11326,7 @@ fn resumed_child_keeps_the_name_its_agent_call_gave_over_its_sidecar_type() {
     assert_eq!(loaded[0].1, "Scout");
 }
 
-fn errors(events: &[Event]) -> Vec<&str> {
+pub(super) fn errors(events: &[Event]) -> Vec<&str> {
     events
         .iter()
         .filter_map(|event| match event {
@@ -11290,6 +11440,109 @@ fn correlated_run_keeps_its_identity_when_interrupt_ack_follows_the_next_prompt(
                 Event::Execution { run, event: ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded } } if *run == second)));
         }
     }
+}
+
+#[test]
+fn an_expired_stop_reply_cannot_settle_the_next_run() {
+    use crate::{agent_execution::ProviderEvent, model::RunId, notifications::Kind};
+
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
+    let prompt = |text: &str| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    };
+    let first = RunId::new();
+    adapter.command_for_run(first, prompt("First")).unwrap();
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    let retry = adapter.command(Command::Interrupt).unwrap();
+    adapter
+        .receive(
+            json!({"type":"result","uuid":"first-result","subtype":"success",
+            "terminal_reason":"aborted_streaming","is_error":false}),
+        )
+        .unwrap();
+    let deadline = adapter.outcome_deadline().unwrap();
+    assert!(
+        adapter
+            .expire_outcome(deadline - Duration::from_millis(1))
+            .is_none()
+    );
+
+    let second = RunId::new();
+    adapter.command_for_run(second, prompt("Second")).unwrap();
+    let second_stop = adapter.command(Command::Interrupt).unwrap();
+    adapter.receive(json!({"type":"keep_alive"})).unwrap();
+    assert_eq!(adapter.outcome_deadline(), Some(deadline));
+
+    let expired = adapter.expire_outcome(deadline).unwrap();
+    assert!(expired.suppress_current_notification);
+    assert!(expired.events.iter().any(|event| matches!(event,
+        Event::TurnFinished { key, outcome: Kind::Failed } if key.as_deref() == Some("claude:first-result"))));
+    assert!(expired.events.iter().any(|event| matches!(event,
+        Event::Execution { run, event: ProviderEvent::Finished { outcome: Kind::Failed } } if *run == first)));
+    assert!(!adapter.outcome_pending());
+    assert!(adapter.expire_outcome(deadline).is_none());
+    assert_eq!(adapter.controls.len(), 1);
+
+    for old in [stop, retry] {
+        let id = old.writes[0]["request_id"].as_str().unwrap();
+        let late = adapter
+            .receive(reply(id, json!({"still_queued":[]})))
+            .unwrap();
+        assert!(late.events.is_empty());
+        assert_eq!(adapter.interruption, Some(false));
+    }
+    let id = second_stop.writes[0]["request_id"].as_str().unwrap();
+    adapter.receive(reply(id, json!({}))).unwrap();
+    let finished = adapter.receive(stopped_result()).unwrap();
+    assert!(finished.events.iter().any(|event| matches!(event,
+        Event::Execution { run, event: ProviderEvent::Finished { outcome: Kind::Cancelled } } if *run == second)));
+}
+
+#[test]
+fn an_expired_stop_reply_cannot_release_a_later_courier_message() {
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    adapter.receive(stopped_result()).unwrap();
+    adapter
+        .expire_outcome(adapter.outcome_deadline().unwrap())
+        .unwrap();
+
+    adapter
+        .send_prompt("Next turn".into(), Vec::new(), PromptMode::Send)
+        .unwrap();
+    adapter.confirm_turn_start(&mut Step::default());
+    let courier = adapter
+        .courier_steer(Command::Prompt {
+            text: "A message for the next turn".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Steer,
+        })
+        .unwrap();
+    let id = &courier.writes[0]["uuid"];
+    adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
+        .unwrap();
+    adapter
+        .receive(json!({"type":"result","uuid":"next","subtype":"success","is_error":false}))
+        .unwrap();
+    assert!(adapter.busy_only_for_courier());
+
+    let old = stop.writes[0]["request_id"].as_str().unwrap();
+    adapter
+        .receive(reply(old, json!({"still_queued":[]})))
+        .unwrap();
+    assert!(adapter.busy_only_for_courier());
+    assert_eq!(adapter.take_courier_steer(), None);
 }
 
 #[test]
@@ -13087,7 +13340,7 @@ fn skills_are_told_apart_from_the_commands_they_are_listed_with() {
     )));
 }
 
-fn correlation_history(mut frames: Vec<Value>) -> History {
+pub(super) fn correlation_history(mut frames: Vec<Value>) -> History {
     let mut file = tempfile::tempfile().unwrap();
     let session = "00000000-0000-4000-8000-000000000001";
     let mut parent = Value::Null;
@@ -13886,6 +14139,429 @@ fn a_background_shell_counts_before_any_level_is_reported() {
     lead.receive(json!({"type":"user","uuid":"delivered","origin":{"kind":"task-notification"},"message":{"role":"user",
         "content":"<task-notification>\n<task-id>watch2</task-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>"}}));
     assert_eq!(lead.snapshot.background_tasks, 0);
+}
+
+#[test]
+fn a_background_command_ending_is_delivered_once_in_either_order() {
+    check_background_ending(
+        "Bash",
+        "local_bash",
+        "failed",
+        ToolStatus::Failed,
+        "Background command \"Run checks\" failed with exit code 7",
+        "printf checks",
+    );
+}
+
+#[test]
+fn a_background_agent_ending_is_delivered_once_in_either_order() {
+    check_background_ending(
+        "Agent",
+        "local_agent",
+        "completed",
+        ToolStatus::Succeeded,
+        "Agent \"Review checks\" finished",
+        "All checks passed.",
+    );
+}
+
+#[test]
+fn a_background_agents_interim_and_final_reports_are_delivered_once_in_either_order() {
+    for replay_first in [false, true] {
+        let mut adapter = Claude::default();
+        notification_agent(&mut adapter, "tool", "task", true);
+        let [first_pause, second_pause] = interim_notifications("tool", "task");
+        let final_report = notification_frame("final", "tool", "task", "completed");
+        for (index, (mut replay, body, note, outcome)) in [
+            (
+                first_pause,
+                "So far",
+                INTERIM_NOTE_TEXT,
+                ToolStatus::Waiting,
+            ),
+            (
+                second_pause,
+                "So far",
+                INTERIM_NOTE_TEXT,
+                ToolStatus::Waiting,
+            ),
+            (
+                final_report,
+                "Exact report",
+                FINAL_NOTE_TEXT,
+                ToolStatus::Succeeded,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            replay["isReplay"] = json!(true);
+            let system = json!({"type":"system","subtype":"task_notification","uuid":format!("system-{index}"),
+                "task_id":"task","tool_use_id":"tool","status":"completed","summary":body,"note":note});
+            // Consecutive pauses can arrive in opposite orders in one run.
+            let replay_first_this_pair = replay_first ^ (index == 1);
+            let [first, second] = if replay_first_this_pair {
+                [replay.clone(), system]
+            } else {
+                [system, replay.clone()]
+            };
+            let shown = adapter.receive(first).unwrap();
+            assert_eq!(notification_agent_statuses(&shown, "tool"), [outcome]);
+            assert!(matches!(
+                &deliveries(&shown)[..],
+                [(Role::User, ItemContent::Delivery { kind: DeliveryKind::Report, body: shown, .. })]
+                    if shown == body
+            ));
+            let duplicate = adapter.receive(second).unwrap();
+            assert!(
+                !deliveries(&duplicate)
+                    .iter()
+                    .any(|(_, content)| { matches!(content, ItemContent::Delivery { .. }) })
+            );
+            if outcome == ToolStatus::Waiting && !replay_first_this_pair {
+                let resent = adapter.receive(replay).unwrap();
+                assert!(
+                    !deliveries(&resent)
+                        .iter()
+                        .any(|(_, content)| matches!(content, ItemContent::Delivery { .. }))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_paused_agents_replay_can_arrive_after_it_resumes_under_the_same_tool() {
+    for (system_run_ids, replay_run_ids, replay_second_pause) in [
+        (true, true, true),
+        (false, false, true),
+        (false, true, true),
+        // A pause with only a system copy is retired when the final pairs.
+        (false, true, false),
+    ] {
+        let mut adapter = Claude::default();
+        adapter
+            .receive(scoped_call(
+                None,
+                "launch",
+                "tool",
+                "Agent",
+                json!({"run_in_background":true}),
+            ))
+            .unwrap();
+        let started = |run: &str| {
+            let mut frame = json!({"type":"system","subtype":"task_started","uuid":format!("start-{run}"),
+                "task_id":"task","tool_use_id":"tool","task_type":"local_agent","is_backgrounded":true});
+            if system_run_ids {
+                frame["run_id"] = json!(run);
+            }
+            frame
+        };
+        adapter.receive(started("a")).unwrap();
+        adapter
+            .receive(scoped_call(
+                None,
+                "foreground",
+                "bash",
+                "Bash",
+                json!({"command":"printf checks"}),
+            ))
+            .unwrap();
+
+        let [pause_a, pause_b] = interim_notifications("tool", "task");
+        let final_report = notification_frame("final", "tool", "task", "completed");
+        for (run, resume, mut replay, body, note, status) in [
+            (
+                "a",
+                Some("b"),
+                pause_a,
+                "So far",
+                INTERIM_NOTE_TEXT,
+                ToolStatus::Waiting,
+            ),
+            (
+                "b",
+                Some("c"),
+                pause_b,
+                "So far",
+                INTERIM_NOTE_TEXT,
+                ToolStatus::Waiting,
+            ),
+            (
+                "c",
+                None,
+                final_report,
+                "Exact report",
+                FINAL_NOTE_TEXT,
+                ToolStatus::Succeeded,
+            ),
+        ] {
+            let mut system = json!({"type":"system","subtype":"task_notification","uuid":format!("report-{run}"),
+                "task_id":"task","tool_use_id":"tool","status":"completed","summary":body,"note":note});
+            if system_run_ids {
+                system["run_id"] = json!(run);
+            }
+            let shown = adapter.receive(system).unwrap();
+            assert_eq!(notification_agent_statuses(&shown, "tool"), [status]);
+            assert!(matches!(
+                &deliveries(&shown)[..],
+                [(Role::User, ItemContent::Delivery { kind: DeliveryKind::Report, body: shown, .. })]
+                    if shown == body
+            ));
+            if let Some(next_run) = resume {
+                let resumed = adapter.receive(started(next_run)).unwrap();
+                assert_eq!(
+                    notification_agent_statuses(&resumed, "tool"),
+                    [ToolStatus::Running]
+                );
+            }
+            if run == "b" && !replay_second_pause {
+                continue;
+            }
+            if run == "c" && !replay_second_pause {
+                assert!(
+                    adapter
+                        .delivered_task_endings
+                        .iter()
+                        .any(|ending| ending.status == ToolStatus::Waiting),
+                    "the first final report leaves room for a delayed pause replay"
+                );
+            }
+            replay["isReplay"] = json!(true);
+            if replay_run_ids {
+                replay["origin"]["runId"] = json!(run);
+            }
+            let duplicate = adapter.receive(replay).unwrap();
+            assert!(
+                !deliveries(&duplicate)
+                    .iter()
+                    .any(|(_, content)| matches!(content, ItemContent::Delivery { .. })),
+                "duplicate report for run {run}, system_run_ids={system_run_ids}, replay_run_ids={replay_run_ids}"
+            );
+        }
+        assert!(
+            adapter
+                .delivered_task_endings
+                .iter()
+                .all(|ending| ending.status != ToolStatus::Waiting),
+            "the paired final report leaves no unidentified pause receipts"
+        );
+    }
+}
+
+#[test]
+fn a_late_pause_replay_pairs_when_the_next_pause_is_already_shown() {
+    for (system_run_ids, replay_run_ids) in [(true, true), (false, false), (false, true)] {
+        let mut adapter = Claude::default();
+        notification_agent(&mut adapter, "tool", "task", true);
+        let system_pause = |run: &str| {
+            let mut frame = json!({"type":"system","subtype":"task_notification","uuid":format!("pause-{run}"),
+                "task_id":"task","tool_use_id":"tool","status":"completed","summary":format!("Pause {run}"),"note":INTERIM_NOTE_TEXT});
+            if system_run_ids {
+                frame["run_id"] = json!(run);
+            }
+            frame
+        };
+        let mut resume = json!({"type":"system","subtype":"task_started","uuid":"resume-b",
+            "task_id":"task","tool_use_id":"tool","task_type":"local_agent"});
+        if system_run_ids {
+            resume["run_id"] = json!("b");
+        }
+        let shown_a = adapter.receive(system_pause("a")).unwrap();
+        adapter.receive(resume).unwrap();
+        let shown_b = adapter.receive(system_pause("b")).unwrap();
+        for (run, shown) in [("a", shown_a), ("b", shown_b)] {
+            let report = format!("Pause {run}");
+            assert!(matches!(
+                &deliveries(&shown)[..],
+                [(Role::User, ItemContent::Delivery { kind: DeliveryKind::Report, body, .. })]
+                    if body == &report
+            ));
+            let mut replay = real_notification(
+                "tool",
+                "task",
+                "completed",
+                "Agent is waiting on its own background work",
+                INTERIM_NOTE_TEXT,
+                &report,
+            );
+            replay["uuid"] = json!(format!("replay-{run}"));
+            replay["isReplay"] = json!(true);
+            if replay_run_ids {
+                replay["origin"]["runId"] = json!(run);
+            }
+            let duplicate = adapter.receive(replay).unwrap();
+            assert!(
+                !deliveries(&duplicate)
+                    .iter()
+                    .any(|(_, content)| matches!(content, ItemContent::Delivery { .. })),
+                "duplicate pause {run}, system_run_ids={system_run_ids}, replay_run_ids={replay_run_ids}"
+            );
+        }
+        assert!(adapter.delivered_task_endings.is_empty());
+    }
+}
+
+#[test]
+fn pending_pauses_cannot_evict_a_final_report_receipt() {
+    use TaskNotificationSource::{Replay, System};
+    let mut adapter = Claude::default();
+    assert!(adapter.show_task_ending("done", ToolStatus::Succeeded, "final", "tool", System, true));
+    for run in 0..=MAX_TOOLS {
+        assert!(adapter.show_task_ending(
+            "pausing",
+            ToolStatus::Waiting,
+            &run.to_string(),
+            "agent",
+            System,
+            true,
+        ));
+    }
+    assert_eq!(adapter.delivered_task_endings.len(), MAX_TOOLS + 1);
+    assert!(!adapter.show_task_ending(
+        "done",
+        ToolStatus::Succeeded,
+        "final",
+        "tool",
+        Replay,
+        true
+    ));
+}
+
+fn check_background_ending(
+    name: &str,
+    task_type: &str,
+    status: &str,
+    ended: ToolStatus,
+    summary: &str,
+    expected_body: &str,
+) {
+    let prompt = json!({"type":"user","uuid":"prompt","message":{"role":"user","content":"Review the checks"}});
+    let tool = scoped_call(
+        None,
+        "call",
+        "tool",
+        name,
+        json!({"command":"printf checks","prompt":"Review the checks","description":"Review checks","run_in_background":true}),
+    );
+    let started = json!({"type":"system","subtype":"task_started","uuid":"started","task_id":"task",
+        "tool_use_id":"tool","task_type":task_type,"description":"Review checks","is_backgrounded":true});
+    let ack = json!({"type":"user","uuid":"ack","tool_use_result":if name == "Bash" {
+        json!({"backgroundTaskId":"task"})
+    } else {
+        json!({"status":"async_launched","isAsync":true,"agentId":"task"})
+    },"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool","content":"Launched in the background"}]}});
+    // The notice arrives while the model is still working on the turn.
+    let working = json!({"type":"assistant","uuid":"working","message":{"id":"working","role":"assistant","content":[{"type":"text","text":"Checking the results."}]}});
+    let answer = json!({"type":"assistant","uuid":"answer","message":{"id":"answer","role":"assistant","content":[{"type":"text","text":"Review complete."}]}});
+    let (expected_kind, result) = if name == "Bash" {
+        (DeliveryKind::Notice, String::new())
+    } else {
+        (
+            DeliveryKind::Report,
+            format!("<result>{expected_body}</result>"),
+        )
+    };
+    let notice = format!(
+        "<task-notification><task-id>task</task-id><tool-use-id>tool</tool-use-id><status>{status}</status><summary>{summary}</summary>{result}</task-notification>"
+    );
+    // The replay can add an exit code even when the system notice was shown first.
+    let system = json!({"type":"system","subtype":"task_notification","uuid":"system","task_id":"task",
+        "tool_use_id":"tool","status":status,"summary":if name == "Bash" { "Background command \"Run checks\" failed" } else { expected_body }});
+    let replay = json!({"type":"user","uuid":"attached","isReplay":true,"origin":{"kind":"task-notification"},
+        "message":{"role":"user","content":[{"type":"text","text":notice}]}});
+
+    let check_items = |items: &[Item], delivery_id: &str, replayed: bool| {
+        let task_deliveries: Vec<_> = items.iter().filter(|item| {
+            matches!(&item.content, ItemContent::Delivery { sender, .. } if sender == "task")
+        }).collect();
+        let [delivery] = task_deliveries.as_slice() else {
+            panic!("expected one delivery, got {task_deliveries:?}");
+        };
+        assert_eq!(delivery.id, delivery_id);
+        assert!(
+            matches!(&delivery.content, ItemContent::Delivery { kind, body, .. }
+            if *kind == expected_kind && body == expected_body)
+        );
+        let call = items.iter().find(|item| item.id == "tool").unwrap();
+        assert_eq!(call.content.status(), Some(ended));
+        if name == "Bash" {
+            assert!(matches!(
+                call.content,
+                ItemContent::Command { exit_code, .. } if exit_code == replayed.then_some(7)
+            ));
+        }
+    };
+    for (first, second, delivery_id, replayed_first) in [
+        (&system, &replay, "claude-notification:task:system", false),
+        (&replay, &system, "attached:0", true),
+    ] {
+        let mut lead = Lead::default();
+        for frame in [&prompt, &tool, &started, &ack, &working] {
+            lead.receive(frame.clone());
+        }
+        assert!(lead.snapshot.background_tasks > 0);
+        lead.receive(first.clone());
+        assert_eq!(lead.snapshot.background_tasks, 0);
+        check_items(&lead.snapshot.items(), delivery_id, replayed_first);
+        lead.receive(second.clone());
+        check_items(&lead.snapshot.items(), delivery_id, true);
+    }
+
+    // Claude records the enqueue and the attachment, but only the latter
+    // reached the model. The assistant's next message can link past it.
+    let queued = json!({"type":"queue-operation","operation":"enqueue","content":notice});
+    let attachment = json!({"type":"attachment","uuid":"attached","parentUuid":"working","attachment":{
+        "type":"queued_command","commandMode":"task-notification","origin":{"kind":"task-notification"},"prompt":notice}});
+    let mut answer = answer;
+    answer["parentUuid"] = json!("working");
+    let mut reopened = Claude {
+        history: Some(correlation_history(vec![
+            prompt, tool, ack, working, queued, attachment, answer,
+        ])),
+        ..Claude::default()
+    };
+    let mut snapshot = HistoryHarness::default();
+    snapshot.apply(reopened.initialize().unwrap().events);
+    check_items(&snapshot.items(), "attached:0", true);
+}
+
+#[test]
+fn a_delayed_task_replay_does_not_hide_the_next_runs_ending() {
+    let mut lead = Lead::default();
+    let start = |run: &str| {
+        json!({"type":"system","subtype":"task_started","task_id":"task",
+        "run_id":run,"task_type":"local_agent","description":"Review checks"})
+    };
+    let end = |run: &str| {
+        json!({"type":"system","subtype":"task_notification","uuid":run,
+        "task_id":"task","run_id":run,"status":"completed","summary":format!("Report from {run}")})
+    };
+    let replay = json!({"type":"user","uuid":"replay-first","isReplay":true,
+        "origin":{"kind":"task-notification","runId":"first"},
+        "message":{"role":"user","content":"<task-notification><task-id>task</task-id><status>completed</status><result>Report from first</result></task-notification>"}});
+    for frame in [
+        start("first"),
+        end("first"),
+        start("second"),
+        replay,
+        end("second"),
+    ] {
+        lead.receive(frame);
+    }
+    let items = lead.snapshot.items();
+    let reports: Vec<_> = items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ItemContent::Delivery {
+                kind: DeliveryKind::Report,
+                body,
+                ..
+            } => Some(body.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reports, ["Report from first", "Report from second"]);
 }
 
 #[test]
@@ -15580,8 +16256,7 @@ fn a_refused_stop_and_a_compaction_each_end_on_the_turns_own_status() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
-    adapter.started_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let compacting = || json!({"type":"system","subtype":"status","status":"compacting"});
     let compacted =
         || json!({"type":"system","subtype":"status","status":null,"compact_result":"success"});
@@ -15663,8 +16338,7 @@ fn a_compaction_ends_only_on_its_own_report() {
         async_input: true,
         ..Default::default()
     };
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
-    adapter.started_generation = Some(adapter.attention_generation);
+    adapter.confirm_turn_start(&mut Step::default());
     let compacting = || json!({"type":"system","subtype":"status","status":"compacting"});
     let failed = || {
         json!({"type":"system","subtype":"status","status":null,

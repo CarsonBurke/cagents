@@ -3537,6 +3537,7 @@ impl Cagents {
     /// emptiness is not a registry's emptiness. Publishing against it would be
     /// premature and retiring against it would be destruction.
     pub(super) fn reconcile_workspace_model(&mut self) -> Task<Message> {
+        self.shared_repository_retries.clear();
         self.reconcile_workspace_model_in(None)
     }
 
@@ -3587,7 +3588,10 @@ impl Cagents {
         self.reconcile_workspace_model_in(Some(&repositories))
     }
 
-    fn reconcile_workspace_model_in(&mut self, repositories: Option<&[&Path]>) -> Task<Message> {
+    pub(super) fn reconcile_workspace_model_in(
+        &mut self,
+        repositories: Option<&[&Path]>,
+    ) -> Task<Message> {
         if repositories.is_none() {
             // A complete pass covers every scope a deferred one would select,
             // and everything a run of model updates has owed so far.
@@ -4305,7 +4309,10 @@ impl Cagents {
         }
         if let Some(project_id) = self.project_for_repository(&shared.repository) {
             if crate::device::is_remote()
-                && !self.workspace_model_opens.contains(&shared.repository)
+                && !self
+                    .device_ui
+                    .repositories_read
+                    .contains(&shared.repository)
             {
                 return Adoption::Opening(self.project_load_task(
                     shared.repository.clone(),
@@ -4523,21 +4530,19 @@ impl Cagents {
             // Wait for that metadata instead of probing a device path locally.
             return Adoption::Retained;
         }
-        // Once per path. `repository_load_task` mints a fresh `ProjectId` when
-        // given none, so asking twice for one repository would leave the window
-        // with two projects on one checkout.
-        if !self.workspace_model_opens.insert(repository.to_path_buf()) {
+        if self.project_ui.closed.contains(repository)
+            || self.shared_repository_retries.contains(repository)
+            || !self
+                .shared_repositories_in_flight
+                .insert(repository.to_path_buf())
+        {
             return Adoption::Retained;
         }
-        if !repository.is_dir() {
-            // Not a repository this window can read - it may live on a
-            // filesystem that is not mounted here. The row stays in the model
-            // and renders nothing, rather than becoming a project that cannot
-            // be loaded. The key is a Git directory, so the directory itself is
-            // what has to be there; testing `repository/.git` would test for a
-            // Git directory inside a Git directory and never find one.
-            return Adoption::Retained;
-        }
+        // The loader resolves and checks the path off the UI thread. Keep the
+        // model key so completion can release it even when discovery fails.
+        let project = ProjectId::new();
+        self.shared_repository_loads
+            .insert(project, repository.to_path_buf());
         // Without cards. `open_cards` asks the load to select the repository's
         // worktree and start a terminal in it, which is what a user opening a
         // project in this window asked for and is exactly what an adoption did
@@ -4547,7 +4552,12 @@ impl Cagents {
         // terminal they never started - in every window at once. The project
         // still reaches the sidebar, because that is the load's own result
         // rather than a card's.
-        Adoption::Opening(self.project_load_task(repository.to_path_buf(), None, false, kind))
+        Adoption::Opening(self.project_load_task(
+            repository.to_path_buf(),
+            Some(project),
+            false,
+            kind,
+        ))
     }
 
     /// The local project that is the face of `repository`.
