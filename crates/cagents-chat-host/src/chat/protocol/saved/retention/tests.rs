@@ -2,6 +2,7 @@ use super::*;
 use crate::chat::protocol::saved::{self, Fact, Scope, file_name};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::{OpenOptionsExt, symlink},
@@ -35,7 +36,29 @@ impl Fact for Question {
 }
 
 fn prune(path: &Path, now: SystemTime, budget: Usage) -> io::Result<()> {
-    super::prune(path, now, budget, || Some(HostedScopes::default()))
+    super::prune(path, wall(now), budget, None, || {
+        Some(HostedScopes::default())
+    })
+}
+
+fn wall(wall: SystemTime) -> PassTime {
+    PassTime { wall, boot: None }
+}
+
+fn stamp_pass(path: &Path, time: &PassTime) {
+    let root = data_root(path, false).unwrap();
+    let locks = locks(&root).unwrap();
+    publish(
+        &locks,
+        OsStr::new(LAST_PASS),
+        &serde_json::to_vec(time).unwrap(),
+        true,
+    )
+    .unwrap();
+}
+
+fn stamp_access(fact: &Path, time: SystemTime) {
+    private(&fact.parent().unwrap().join(ACCESSED), b"", time);
 }
 
 fn private(path: &Path, bytes: &[u8], modified: SystemTime) {
@@ -68,50 +91,119 @@ fn transcript_file(config: &Path, project: &str) -> PathBuf {
 }
 
 #[test]
-fn replay_keeps_legacy_records_until_their_retention_window_ends() {
+fn an_upgrade_starts_legacy_clocks_even_under_quota_pressure() {
     let data = tempfile::tempdir().unwrap();
     let now = SystemTime::now();
-    let path = legacy(data.path(), QUESTIONS, QUESTION, "answer", now);
+    let path = legacy(data.path(), QUESTIONS, QUESTION, "answer", now - MAX_AGE);
     let mode = legacy(
         data.path(),
         "antigravity-permission-modes",
         QUESTION,
         "mode",
-        now,
-    );
-    let obsolete = legacy(
-        data.path(),
-        QUESTIONS,
-        SECOND_QUESTION,
-        "expired",
         now - MAX_AGE,
     );
 
-    prune(data.path(), now + ORPHAN_GRACE, BUDGET).unwrap();
+    prune(data.path(), now, Usage::default()).unwrap();
     assert!(path.exists());
-    assert!(!obsolete.parent().unwrap().exists());
+    let accessed = path.parent().unwrap().join(ACCESSED);
+    assert_eq!(fs::metadata(&accessed).unwrap().modified().unwrap(), now);
+    prune(data.path(), now + ORPHAN_GRACE, BUDGET).unwrap();
     assert_eq!(
         saved::find::<Question>(data.path(), QUESTION, "answer").unwrap(),
         Some(Question("answer".into()))
     );
-    assert_eq!(
-        saved::load::<Question>(data.path(), QUESTION).unwrap(),
-        [Question("answer".into())]
-    );
 
-    let reopened = fs::metadata(path.parent().unwrap().join(ACCESSED))
-        .unwrap()
-        .modified()
-        .unwrap();
-    prune(data.path(), reopened + MAX_AGE - ORPHAN_GRACE, BUDGET).unwrap();
-    assert!(path.exists());
-    prune(data.path(), reopened + MAX_AGE, BUDGET).unwrap();
-    assert!(
-        saved::load::<Question>(data.path(), QUESTION)
-            .unwrap()
-            .is_empty()
-    );
+    let expiry = now + MAX_AGE;
+    stamp_pass(data.path(), &wall(expiry - ORPHAN_GRACE));
+    prune(data.path(), expiry, BUDGET).unwrap();
+    assert!(!path.exists());
     assert!(mode.exists());
+}
+
+#[test]
+fn default_claude_projects_keep_legacy_facts_after_their_grace_period() {
+    let data = tempfile::tempdir().unwrap();
+    let provider = tempfile::tempdir().unwrap();
+    let config = provider.path().join(".claude");
+    let now = SystemTime::now();
+    let old = now - MAX_AGE - ORPHAN_GRACE;
+    private(
+        &transcript_file(&config, "some-other-project"),
+        b"history",
+        old,
+    );
+    let blocked = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "blocked", old);
+    let orphan = legacy(data.path(), STOP_MARKERS, AGY, "stop", old);
+    stamp_access(&blocked, old);
+    stamp_access(&orphan, old);
+
+    super::prune(data.path(), wall(now), BUDGET, Some(&config), || {
+        Some(HostedScopes::default())
+    })
+    .unwrap();
+    assert!(blocked.exists());
+    assert!(!orphan.exists());
+}
+
+#[test]
+fn a_persistent_forward_jump_defers_age_and_preserves_the_clock_anchor() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", now);
+    stamp_access(&old, now);
+    let upgrading = legacy(
+        data.path(),
+        QUESTIONS,
+        SECOND_QUESTION,
+        "legacy",
+        now - MAX_AGE,
+    );
+    stamp_pass(data.path(), &wall(now));
+    let future = now + MAX_AGE + CLOCK_JUMP;
+
+    prune(data.path(), future, BUDGET).unwrap();
+    prune(data.path(), future + ORPHAN_GRACE, BUDGET).unwrap();
+    assert!(old.exists() && upgrading.exists());
+    let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
+    assert_eq!(last_pass(&locks).unwrap().unwrap().wall, now);
+    assert_eq!(
+        fs::metadata(upgrading.parent().unwrap().join(ACCESSED))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        now
+    );
+}
+
+#[test]
+fn time_elapsed_on_the_same_boot_confirms_a_long_gap_between_passes() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", now);
+    stamp_access(&old, now);
+    let boot = crate::model::BootId::from("fixture-boot");
+    let previous = PassTime {
+        wall: now,
+        boot: Some((boot.clone(), ORPHAN_GRACE)),
+    };
+    let jumped = PassTime {
+        wall: now + MAX_AGE,
+        boot: Some((boot.clone(), 2 * ORPHAN_GRACE)),
+    };
+    assert!(!jumped.allows_age(Some(&previous), Some(jumped.wall)));
+    stamp_pass(data.path(), &previous);
+    super::prune(
+        data.path(),
+        PassTime {
+            wall: now + MAX_AGE,
+            boot: Some((boot, ORPHAN_GRACE + MAX_AGE)),
+        },
+        BUDGET,
+        None,
+        || Some(HostedScopes::default()),
+    )
+    .unwrap();
+    assert!(!old.exists());
 }
 
 #[test]
@@ -214,13 +306,16 @@ fn byte_and_entry_budgets_evict_oldest_conversations_across_kinds() {
     let stopped = legacy(data.path(), STOP_MARKERS, CLAUDE, "stopped", now);
     let question = legacy(data.path(), QUESTIONS, QUESTION, "answer", old);
 
+    stamp_access(&blocked, old);
+    stamp_access(&stopped, now);
+    stamp_access(&question, old);
     // A newer stop keeps Claude's older blocked call with it.
     prune(
         data.path(),
         now,
         Usage {
             bytes: u64::MAX,
-            entries: 4,
+            entries: 6,
         },
     )
     .unwrap();
@@ -233,6 +328,7 @@ fn byte_and_entry_budgets_evict_oldest_conversations_across_kinds() {
         .join(SECOND_QUESTION)
         .join(file_name("large"));
     private(&large, &vec![b'x'; 64 * 1024], old);
+    stamp_access(&large, old);
     prune(
         data.path(),
         now,
@@ -244,6 +340,137 @@ fn byte_and_entry_budgets_evict_oldest_conversations_across_kinds() {
     .unwrap();
     assert!(blocked.exists() && stopped.exists());
     assert!(!large.exists());
+}
+
+#[test]
+fn quota_prefers_provider_evidence_before_age() {
+    let data = tempfile::tempdir().unwrap();
+    let provider = tempfile::tempdir().unwrap();
+    let home = provider.path().join("antigravity-cli");
+    let now = SystemTime::now();
+    let present_id = uuid::Uuid::from_u128(1);
+    let missing_id = uuid::Uuid::from_u128(2);
+    private(
+        &home.join("conversations").join(format!("{present_id}.db")),
+        b"history",
+        now,
+    );
+    let inode = fs::metadata(&home).unwrap().ino();
+    let present = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let unknown = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let missing = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    for (scope, source, seconds_ago) in [
+        (
+            present,
+            Source::Antigravity {
+                home: home.clone(),
+                inode,
+                session: present_id,
+            },
+            30,
+        ),
+        (
+            unknown,
+            Source::Antigravity {
+                home: home.join("unavailable"),
+                inode,
+                session: missing_id,
+            },
+            20,
+        ),
+        (
+            missing,
+            Source::Antigravity {
+                home: home.clone(),
+                inode,
+                session: missing_id,
+            },
+            0,
+        ),
+    ] {
+        saved::save(
+            data.path(),
+            scope,
+            &Question("answer".into()),
+            Some(&source),
+        )
+        .unwrap();
+        for entry in fs::read_dir(data.path().join(QUESTIONS).join(scope)).unwrap() {
+            fs::File::open(entry.unwrap().path())
+                .unwrap()
+                .set_modified(now - Duration::from_secs(seconds_ago))
+                .unwrap();
+        }
+    }
+    let absent = legacy(
+        data.path(),
+        QUESTIONS,
+        QUESTION,
+        "no source",
+        now - Duration::from_secs(10),
+    );
+    stamp_access(&absent, now - Duration::from_secs(10));
+
+    for (entries, evicted) in [(9, missing), (6, QUESTION), (3, unknown)] {
+        prune(
+            data.path(),
+            now,
+            Usage {
+                bytes: u64::MAX,
+                entries,
+            },
+        )
+        .unwrap();
+        assert!(!data.path().join(QUESTIONS).join(evicted).exists());
+        assert!(data.path().join(QUESTIONS).join(present).exists());
+    }
+}
+
+#[test]
+fn a_future_mtime_ranks_the_same_as_now() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let future = legacy(data.path(), QUESTIONS, QUESTION, "future", now + MAX_AGE);
+    stamp_access(&future, now);
+    let current = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "current", now);
+    stamp_access(&current, now);
+    prune(
+        data.path(),
+        now,
+        Usage {
+            bytes: u64::MAX,
+            entries: 3,
+        },
+    )
+    .unwrap();
+    // Once their ages tie, the scope name is the deterministic tie breaker.
+    assert!(!future.exists());
+    assert!(current.exists());
+}
+
+#[test]
+fn a_reopen_after_inventory_is_seen_under_the_eviction_lock() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let blocked = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "blocked", now);
+    stamp_access(&blocked, now);
+    let root = data_root(data.path(), false).unwrap();
+    let locks = locks(&root).unwrap();
+    let checked = Cell::new(false);
+
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        if !checked.replace(true) {
+            return Some(HostedScopes::default());
+        }
+        assert!(try_lock(&locks, &lock_name(CLAUDE)).unwrap().is_none());
+        Some(HostedScopes {
+            claude: HashSet::from([CLAUDE.into()]),
+            ..HostedScopes::default()
+        })
+    })
+    .unwrap();
+
+    assert!(blocked.exists());
 }
 
 #[test]
@@ -263,18 +490,19 @@ fn collection_skips_locked_conversations_and_revalidates_its_snapshot() {
         name: CLAUDE.into(),
         scopes: Vec::new(),
         latest: SystemTime::UNIX_EPOCH,
+        newest_file: None,
         usage: Usage::default(),
         has_facts: false,
     };
     let (_, scope) = open_scope(&root, BLOCKED_CALLS, CLAUDE).unwrap();
-    inventory(&scope, &locks, BLOCKED_CALLS, &mut candidate, now).unwrap();
+    inventory(&scope, BLOCKED_CALLS, &mut candidate, now).unwrap();
     let stop = legacy(data.path(), STOP_MARKERS, CLAUDE, "stop", now);
-    assert!(!candidate.evict(&root, &locks, now).unwrap());
+    assert!(!candidate.evict(&root, &locks, now, || true).unwrap());
     assert!(blocked.exists() && stop.exists());
 
     fs::remove_dir_all(stop.parent().unwrap()).unwrap();
     let new = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "new block", now);
-    assert!(!candidate.evict(&root, &locks, now).unwrap());
+    assert!(!candidate.evict(&root, &locks, now, || true).unwrap());
     assert!(blocked.exists() && new.exists());
 }
 
@@ -310,7 +538,9 @@ fn antigravity_replacement_home_does_not_prove_the_original_session_is_missing()
     );
     prune(data.path(), now + ORPHAN_GRACE, BUDGET).unwrap();
     assert!(data.path().join(QUESTIONS).join(QUESTION).exists());
-    prune(data.path(), now + MAX_AGE, BUDGET).unwrap();
+    let expiry = now + MAX_AGE;
+    stamp_pass(data.path(), &wall(expiry - ORPHAN_GRACE));
+    prune(data.path(), expiry, BUDGET).unwrap();
     assert!(!data.path().join(QUESTIONS).join(QUESTION).exists());
 }
 
@@ -344,11 +574,13 @@ fn age_and_quota_skip_hosted_conversations_for_both_providers() {
     let stop = legacy(data.path(), STOP_MARKERS, CLAUDE, "stop", old);
     let question = legacy(data.path(), QUESTIONS, &agy_scope, "answer", old);
     let closed = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "closed", now);
-    super::prune(data.path(), now, Usage::default(), || {
-        Some(HostedScopes::from_launches(
-            data.path(),
-            &[claude, antigravity],
-        ))
+    stamp_access(&blocked, old);
+    stamp_access(&stop, old);
+    stamp_access(&question, old);
+    stamp_access(&closed, now);
+    let launches = [claude, antigravity];
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        Some(HostedScopes::from_launches(data.path(), &launches))
     })
     .unwrap();
 
@@ -396,10 +628,11 @@ fn a_concurrent_save_defers_eviction_and_invalidates_the_old_inventory() {
         name: QUESTION.into(),
         scopes: Vec::new(),
         latest: SystemTime::UNIX_EPOCH,
+        newest_file: None,
         usage: Usage::default(),
         has_facts: false,
     };
-    inventory(&scope, &locks, QUESTIONS, &mut candidate, now).unwrap();
+    inventory(&scope, QUESTIONS, &mut candidate, now).unwrap();
 
     std::thread::scope(|thread| {
         let (locked, lock_observed) = mpsc::channel();
@@ -419,12 +652,12 @@ fn a_concurrent_save_defers_eviction_and_invalidates_the_old_inventory() {
         lock_observed
             .recv_timeout(crate::test_timing::EVENTUALLY)
             .unwrap();
-        let during_write = candidate.evict(&root, &locks, now);
+        let during_write = candidate.evict(&root, &locks, now, || true);
         proceed.send(()).unwrap();
         writer.join().unwrap().unwrap();
         assert!(!during_write.unwrap());
     });
-    assert!(!candidate.evict(&root, &locks, now).unwrap());
+    assert!(!candidate.evict(&root, &locks, now, || true).unwrap());
     assert!(old.exists());
     assert_eq!(
         saved::find::<Question>(data.path(), QUESTION, "new").unwrap(),
@@ -441,6 +674,7 @@ fn collection_cannot_follow_links_or_touch_another_instance() {
     let other = legacy(&sibling, BLOCKED_CALLS, CLAUDE, "other", now - MAX_AGE);
     let nested = legacy(&instance, QUESTIONS, SECOND_QUESTION, "own", now - MAX_AGE);
     let scope = nested.parent().unwrap();
+    stamp_access(&nested, now - MAX_AGE);
     symlink(
         other.parent().unwrap(),
         instance.join(QUESTIONS).join(QUESTION),
@@ -471,6 +705,7 @@ fn collecting_abandoned_temporary_files_does_not_renew_old_facts() {
     let data = tempfile::tempdir().unwrap();
     let now = SystemTime::now();
     let fact = legacy(data.path(), QUESTIONS, QUESTION, "answer", now - MAX_AGE);
+    stamp_access(&fact, now - MAX_AGE);
     let temp = fact.parent().unwrap().join(".tmpABC123");
     private(&temp, b"unfinished legacy publication", now);
     prune(data.path(), now, BUDGET).unwrap();

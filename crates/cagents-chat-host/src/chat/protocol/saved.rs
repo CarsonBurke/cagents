@@ -54,6 +54,9 @@ pub(super) enum Source {
 
 impl Source {
     pub(super) fn claude(config: PathBuf, cwd: PathBuf) -> Self {
+        // Use the provider directory itself for later no-follow probes. The
+        // launch spelling can pass through an account or home symlink.
+        let config = config.canonicalize().unwrap_or(config);
         let inode = (|| {
             let system = Root::open(Path::new("/")).ok()?;
             let relative = system_relative(&config).ok()?;
@@ -288,23 +291,39 @@ fn renew_loaded<T: Fact>(scope: &Scope) {
         .ok()
         .filter(private_file)
         .and_then(|metadata| metadata.modified().ok())
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age < ACCESS_INTERVAL)
+        .is_some_and(|modified| now.duration_since(modified).unwrap_or_default() < ACCESS_INTERVAL)
     {
         return;
     }
     // Atomic replacement also changes the scope's directory stamp, so a
     // collector that inventoried the scope before this read defers eviction.
-    if let Err(error) = publish(&scope.directory, path.as_os_str(), b"", true) {
+    if let Err(error) = publish_accessed(&scope.directory, now) {
         tracing::debug!(%error, "Could not renew saved transcript retention");
     }
 }
 
+fn publish_accessed(directory: &Root, time: SystemTime) -> io::Result<()> {
+    publish_with_time(directory, OsStr::new(ACCESSED), b"", true, Some(time)).map(drop)
+}
+
 fn publish(directory: &Root, name: &OsStr, bytes: &[u8], replace: bool) -> io::Result<bool> {
+    publish_with_time(directory, name, bytes, replace, None)
+}
+
+fn publish_with_time(
+    directory: &Root,
+    name: &OsStr,
+    bytes: &[u8],
+    replace: bool,
+    modified: Option<SystemTime>,
+) -> io::Result<bool> {
     let (mut file, temporary) =
         fs_safety::create_temporary_in(directory, 0o600).map_err(io_error)?;
     let result = (|| {
         file.write_all(bytes)?;
+        if let Some(modified) = modified {
+            file.set_modified(modified)?;
+        }
         file.sync_all()?;
         if replace {
             fs_safety::rename_within(directory, &temporary, name).map_err(io_error)?;

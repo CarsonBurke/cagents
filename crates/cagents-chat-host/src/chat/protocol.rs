@@ -17,9 +17,7 @@ mod saved;
 mod terminal_output;
 
 /// Collect instance-local transcript facts during daemon storage maintenance.
-pub fn prune_saved_transcripts(
-    hosted: impl FnOnce() -> Option<Vec<Launch>>,
-) -> std::io::Result<()> {
+pub fn prune_saved_transcripts(hosted: impl Fn() -> Option<Vec<Launch>>) -> std::io::Result<()> {
     saved::retention::collect(hosted)
 }
 

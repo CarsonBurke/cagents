@@ -5,13 +5,14 @@
 //! both allocated and apparent file size, and collection skips hosted chats.
 use super::{
     ACCESSED, BLOCKED_CALLS, Metadata, QUESTIONS, Root, SOURCE, STOP_MARKERS, Source, data_root,
-    fs_safety, io_error, lock, lock_name, locks, private_file, read_source, require_owned, root,
-    same_inode, system_relative,
+    fs_safety, io_error, lock, lock_name, locks, private_file, publish, publish_accessed,
+    read_bytes, read_source, require_owned, root, same_inode, system_relative,
 };
 use crate::{agent::claude::TranscriptPresence, chat::Launch};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io,
     os::unix::fs::MetadataExt,
     path::Path,
@@ -20,17 +21,65 @@ use std::{
 
 const MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 const ORPHAN_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+const CLOCK_JUMP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const LAST_PASS: &str = "last-transcript-pass";
 const BUDGET: Usage = Usage {
     bytes: 128 * 1024 * 1024,
     entries: 16_384,
 };
+
+#[derive(Serialize, Deserialize)]
+struct PassTime {
+    wall: SystemTime,
+    boot: Option<(crate::model::BootId, Duration)>,
+}
+
+impl PassTime {
+    fn current() -> Self {
+        let wall = SystemTime::now();
+        let boot = crate::model::current_boot_id()
+            .ok()
+            .zip(crate::process::clock::since_boot().ok());
+        Self { wall, boot }
+    }
+
+    fn allows_age(&self, previous: Option<&Self>, newest_file: Option<SystemTime>) -> bool {
+        let far_behind = |time| {
+            self.wall
+                .duration_since(time)
+                .is_ok_and(|age| age > CLOCK_JUMP)
+        };
+        let Some(previous) = previous.filter(|previous| far_behind(previous.wall)) else {
+            return true;
+        };
+        // Elapsed time on the same boot can corroborate a long interval,
+        // including suspension, independently of filesystem timestamps.
+        if let Some(((boot, now), (previous_boot, then))) =
+            self.boot.as_ref().zip(previous.boot.as_ref())
+            && boot == previous_boot
+            && let Some(uptime) = now.checked_sub(*then)
+        {
+            return self
+                .wall
+                .duration_since(previous.wall)
+                .is_ok_and(|wall| wall.saturating_sub(uptime) <= CLOCK_JUMP);
+        }
+        !newest_file.is_some_and(far_behind)
+    }
+}
+
 pub(in crate::chat::protocol) fn collect(
-    hosted: impl FnOnce() -> Option<Vec<Launch>>,
+    hosted: impl Fn() -> Option<Vec<Launch>>,
 ) -> io::Result<()> {
     if let Some(path) = root() {
-        prune(&path, SystemTime::now(), BUDGET, || {
-            Some(HostedScopes::from_launches(&path, &hosted()?))
-        })?;
+        let claude = std::env::home_dir().map(|home| home.join(".claude"));
+        prune(
+            &path,
+            PassTime::current(),
+            BUDGET,
+            claude.as_deref(),
+            || Some(HostedScopes::from_launches(&path, &hosted()?)),
+        )?;
     }
     Ok(())
 }
@@ -184,10 +233,20 @@ impl Provider {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Evidence {
+    Missing,
+    NoSource,
+    Unknown,
+    Present,
+}
+
 struct Candidate {
     kind: &'static str,
     metadata: Metadata,
     source: Option<Source>,
+    legacy: bool,
+    stale_temps: Vec<(OsString, Metadata)>,
 }
 
 struct Conversation {
@@ -195,33 +254,100 @@ struct Conversation {
     name: String,
     scopes: Vec<Candidate>,
     latest: SystemTime,
+    newest_file: Option<SystemTime>,
     usage: Usage,
     has_facts: bool,
 }
 
 impl Conversation {
-    fn expired(&self, system: &Root, now: SystemTime) -> bool {
-        let age = now.duration_since(self.latest).unwrap_or_default();
-        if age < ORPHAN_GRACE {
-            return false;
-        }
-        if !self.has_facts {
-            return true;
-        }
-        use TranscriptPresence::{Missing, Present, Unknown};
-        let mut presence = None;
-        for source in self.scopes.iter().filter_map(|scope| scope.source.as_ref()) {
-            match self.provider.source_presence(system, &self.name, source) {
-                Present => return false,
-                Unknown => presence = Some(Unknown),
-                Missing if presence.is_none() => presence = Some(Missing),
-                Missing => {}
-            }
-        }
-        presence == Some(Missing) || age >= MAX_AGE
+    fn legacy(&self) -> bool {
+        self.scopes.iter().any(|scope| scope.legacy)
     }
 
-    fn evict(&self, root: &Root, locks: &Root, now: SystemTime) -> io::Result<bool> {
+    fn evidence(&self, system: &Root, default_present: bool) -> Evidence {
+        if default_present {
+            return Evidence::Present;
+        }
+        let mut evidence = Evidence::NoSource;
+        for source in self.scopes.iter().filter_map(|scope| scope.source.as_ref()) {
+            match self.provider.source_presence(system, &self.name, source) {
+                TranscriptPresence::Present => return Evidence::Present,
+                TranscriptPresence::Unknown => evidence = Evidence::Unknown,
+                TranscriptPresence::Missing if evidence == Evidence::NoSource => {
+                    evidence = Evidence::Missing;
+                }
+                TranscriptPresence::Missing => {}
+            }
+        }
+        evidence
+    }
+
+    fn expired(&self, evidence: Evidence, now: SystemTime) -> bool {
+        let age = now.duration_since(self.latest).unwrap_or_default();
+        match evidence {
+            _ if !self.has_facts => age >= ORPHAN_GRACE,
+            Evidence::Missing => age >= ORPHAN_GRACE,
+            Evidence::NoSource | Evidence::Unknown => age >= MAX_AGE,
+            Evidence::Present => false,
+        }
+    }
+
+    fn maintain(
+        &mut self,
+        root: &Root,
+        locks: &Root,
+        stamp: SystemTime,
+        allow_age: bool,
+    ) -> io::Result<()> {
+        if !self
+            .scopes
+            .iter()
+            .any(|scope| scope.legacy || (allow_age && !scope.stale_temps.is_empty()))
+        {
+            return Ok(());
+        }
+        let Some(_guard) = try_lock(locks, &lock_name(&self.name))? else {
+            return Ok(());
+        };
+        for candidate in &mut self.scopes {
+            if !candidate.legacy && (!allow_age || candidate.stale_temps.is_empty()) {
+                continue;
+            }
+            let (_, scope) = open_scope(root, candidate.kind, &self.name)?;
+            if !unchanged(&candidate.metadata, &scope.metadata()?) {
+                continue;
+            }
+            if candidate.legacy {
+                publish_accessed(&scope, stamp)?;
+                if let Some(stamped) = private_metadata(&scope, OsStr::new(ACCESSED)) {
+                    self.usage.add_entry(&stamped);
+                }
+                // Keep the legacy flag for this pass, even under quota
+                // pressure. Reading the new marker on the next pass clears it.
+            }
+            if allow_age {
+                for (name, file) in &candidate.stale_temps {
+                    if private_metadata(&scope, name).is_some_and(|named| unchanged(file, &named))
+                        && fs_safety::unlink_within(&scope, name).is_ok()
+                    {
+                        let mut reclaimed = Usage::default();
+                        reclaimed.add_entry(file);
+                        self.usage.subtract(reclaimed);
+                    }
+                }
+            }
+            candidate.metadata = scope.metadata()?;
+        }
+        Ok(())
+    }
+
+    fn evict(
+        &self,
+        root: &Root,
+        locks: &Root,
+        now: SystemTime,
+        still_unhosted: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
         let name = lock_name(&self.name);
         let Some(_guard) = try_lock(locks, &name)? else {
             return Ok(false);
@@ -276,6 +402,9 @@ impl Conversation {
             // Keep the orphan evidence if removing a fact fails partway.
             names.extend(source);
             ready.push((kind, scope, names));
+        }
+        if !still_unhosted() {
+            return Ok(false);
         }
         let mut removed = 0;
         let result = (|| {
@@ -387,15 +516,16 @@ fn private_metadata(scope: &Root, name: &OsStr) -> Option<Metadata> {
 
 fn inventory(
     scope: &Root,
-    locks: &Root,
     kind: &'static str,
     conversation: &mut Conversation,
     now: SystemTime,
 ) -> io::Result<()> {
-    let mut metadata = scope.metadata()?;
+    let metadata = scope.metadata()?;
     let mut usage = Usage::default();
     let mut stale_temps = Vec::new();
     let mut latest = None;
+    let mut has_facts = false;
+    let mut was_accessed = false;
     fs_safety::any_entry_within(scope, |name| {
         if !managed_file(name) {
             return false;
@@ -403,11 +533,15 @@ fn inventory(
         if let Some(file) = private_metadata(scope, name) {
             usage.add_entry(&file);
             let is_fact = fact_name(name);
-            conversation.has_facts |= is_fact;
-            if (is_fact || name == SOURCE || name == ACCESSED)
-                && let Ok(modified) = file.modified()
-            {
-                latest = Some(latest.unwrap_or(modified).max(modified));
+            has_facts |= is_fact;
+            was_accessed |= name == ACCESSED;
+            if let Ok(modified) = file.modified() {
+                let modified = modified.min(now);
+                conversation.newest_file =
+                    Some(conversation.newest_file.unwrap_or(modified).max(modified));
+                if is_fact || name == SOURCE || name == ACCESSED {
+                    latest = Some(latest.unwrap_or(modified).max(modified));
+                }
             }
             if temp_name(name) && old_temp(&file, now) {
                 stale_temps.push((name.to_owned(), file));
@@ -417,39 +551,78 @@ fn inventory(
     })
     .map_err(io_error)?;
 
-    let latest = latest.unwrap_or(metadata.modified()?);
-    if !stale_temps.is_empty()
-        && let Some(_guard) = try_lock(locks, &lock_name(&conversation.name))?
-        && unchanged(&metadata, &scope.metadata()?)
-    {
-        for (name, file) in stale_temps {
-            if private_metadata(scope, &name).is_some_and(|named| unchanged(&file, &named))
-                && fs_safety::unlink_within(scope, &name).is_ok()
-            {
-                let mut reclaimed = Usage::default();
-                reclaimed.add_entry(&file);
-                usage.subtract(reclaimed);
-            }
-        }
-        metadata = scope.metadata()?;
-    }
+    let source = read_source(scope);
+    let latest = latest.unwrap_or(metadata.modified()?.min(now));
     usage.add_entry(&metadata);
     conversation.latest = conversation.latest.max(latest);
     conversation.usage.add(usage);
+    conversation.has_facts |= has_facts;
     conversation.scopes.push(Candidate {
         kind,
         metadata,
-        source: read_source(scope),
+        legacy: has_facts && !was_accessed && source.is_none(),
+        source,
+        stale_temps,
     });
     Ok(())
 }
 
+fn last_pass(locks: &Root) -> io::Result<Option<PassTime>> {
+    match read_bytes(locks, OsStr::new(LAST_PASS), 512) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// A legacy UUID has no working directory key. Check the default provider
+/// projects once for all such conversations, and only use positive findings.
+fn default_claude_transcripts(
+    system: &Root,
+    config: Option<&Path>,
+    conversations: impl Iterator<Item = String>,
+) -> HashSet<String> {
+    let mut pending: HashSet<_> = conversations.collect();
+    let mut present = HashSet::new();
+    if pending.is_empty() {
+        return present;
+    }
+    let projects = config
+        .and_then(|config| config.canonicalize().ok())
+        .and_then(|config| system_relative(&config).ok())
+        .and_then(|config| {
+            fs_safety::open_directory_beneath(system, &config.join("projects")).ok()
+        });
+    let Some(projects) = projects else {
+        return present;
+    };
+    let _ = fs_safety::any_entry_within(&projects, |project| {
+        if let Ok(project) = fs_safety::open_directory_beneath(&projects, Path::new(project)) {
+            let _ = fs_safety::any_entry_within(&project, |name| {
+                if let Some(session) = name.to_str().and_then(|name| name.strip_suffix(".jsonl"))
+                    && pending.contains(session)
+                    && fs_safety::metadata_beneath(&project, Path::new(name))
+                        .is_ok_and(|metadata| metadata.is_file())
+                    && let Some(session) = pending.take(session)
+                {
+                    present.insert(session);
+                }
+                pending.is_empty()
+            });
+        }
+        pending.is_empty()
+    });
+    present
+}
+
 fn prune(
     path: &Path,
-    now: SystemTime,
+    time: PassTime,
     budget: Usage,
-    hosted: impl FnOnce() -> Option<HostedScopes>,
+    default_claude: Option<&Path>,
+    hosted: impl Fn() -> Option<HostedScopes>,
 ) -> io::Result<()> {
+    let now = time.wall;
     let root = match data_root(path, false) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
@@ -481,10 +654,11 @@ fn prune(
                         name: name.to_owned(),
                         scopes: Vec::new(),
                         latest: SystemTime::UNIX_EPOCH,
+                        newest_file: None,
                         usage: Usage::default(),
                         has_facts: false,
                     });
-                if let Err(error) = inventory(&scope, &locks, kind_name, conversation, now) {
+                if let Err(error) = inventory(&scope, kind_name, conversation, now) {
                     tracing::debug!(%error, "Could not inventory a saved transcript scope");
                 }
             }
@@ -493,49 +667,108 @@ fn prune(
         .map_err(io_error)?;
     }
 
-    // Take the daemon's roster after the filesystem walk, close to eviction.
-    let Some(hosted) = hosted() else {
+    let Some(initial_hosted) = hosted() else {
         return Ok(());
     };
+    let previous = last_pass(&locks)?;
+    let newest_file = conversations
+        .values()
+        .filter_map(|conversation| conversation.newest_file)
+        .max();
+    let allow_age = time.allows_age(previous.as_ref(), newest_file);
+    // Keep the last good timestamp when the clock looks wrong. Otherwise
+    // the next daily pass could validate the jump using its own new marker.
+    let stamp = if allow_age {
+        now
+    } else {
+        tracing::warn!("Skipping age-based transcript cleanup after a clock jump");
+        previous.map_or(now, |pass| pass.wall)
+    };
     let mut usage = Usage::default();
-    let mut retained = Vec::new();
-    for conversation in conversations.into_values() {
-        if conversation.scopes.is_empty() {
-            continue;
-        }
-        if hosted.contains(&conversation) {
-            usage.add(conversation.usage);
-            continue;
-        }
-        if conversation.expired(&system, now) && evict(&conversation, &root, &locks, now) {
-            continue;
+    for conversation in conversations.values_mut() {
+        if let Err(error) = conversation.maintain(&root, &locks, stamp, allow_age) {
+            tracing::debug!(%error, "Could not maintain a saved transcript scope");
         }
         usage.add(conversation.usage);
-        retained.push(conversation);
+    }
+
+    let under_pressure = usage.exceeds(budget);
+    let eligible = |conversation: &Conversation| {
+        !conversation.scopes.is_empty()
+            && !conversation.legacy()
+            && !initial_hosted.contains(conversation)
+            && (under_pressure
+                || (allow_age
+                    && now.duration_since(conversation.latest).unwrap_or_default() >= ORPHAN_GRACE))
+    };
+    let default_present = default_claude_transcripts(
+        &system,
+        default_claude,
+        conversations
+            .values()
+            .filter(|conversation| {
+                conversation.provider == Provider::Claude
+                    && eligible(conversation)
+                    && conversation.has_facts
+                    && conversation
+                        .scopes
+                        .iter()
+                        .any(|scope| scope.source.is_none())
+            })
+            .map(|conversation| conversation.name.clone()),
+    );
+    let mut retained = Vec::new();
+    for conversation in conversations.into_values().filter(eligible) {
+        let evidence = conversation.evidence(&system, default_present.contains(&conversation.name));
+        if allow_age
+            && conversation.expired(evidence, now)
+            && evict(&conversation, &root, &locks, now, &hosted)
+        {
+            usage.subtract(conversation.usage);
+            continue;
+        }
+        retained.push((evidence, conversation));
     }
 
     if usage.exceeds(budget) {
-        retained.sort_unstable_by(|left, right| {
-            (left.latest, left.provider, &left.name).cmp(&(
+        retained.sort_unstable_by(|(left_evidence, left), (right_evidence, right)| {
+            (left_evidence, left.latest, left.provider, &left.name).cmp(&(
+                right_evidence,
                 right.latest,
                 right.provider,
                 &right.name,
             ))
         });
-        for conversation in retained {
+        for (_, conversation) in retained {
             if !usage.exceeds(budget) {
                 break;
             }
-            if evict(&conversation, &root, &locks, now) {
+            if evict(&conversation, &root, &locks, now, &hosted) {
                 usage.subtract(conversation.usage);
             }
         }
     }
+    if allow_age {
+        publish(
+            &locks,
+            OsStr::new(LAST_PASS),
+            &serde_json::to_vec(&time)?,
+            true,
+        )?;
+    }
     Ok(())
 }
 
-fn evict(conversation: &Conversation, root: &Root, locks: &Root, now: SystemTime) -> bool {
-    match conversation.evict(root, locks, now) {
+fn evict(
+    conversation: &Conversation,
+    root: &Root,
+    locks: &Root,
+    now: SystemTime,
+    hosted: &impl Fn() -> Option<HostedScopes>,
+) -> bool {
+    match conversation.evict(root, locks, now, || {
+        hosted().is_some_and(|roster| !roster.contains(conversation))
+    }) {
         Ok(deleted) => deleted,
         Err(error) => {
             tracing::debug!(%error, "Could not evict a saved transcript scope");
@@ -546,7 +779,16 @@ fn evict(conversation: &Conversation, root: &Root, locks: &Root, now: SystemTime
 
 #[cfg(test)]
 pub(in crate::chat::protocol) fn collect_fixture(path: &Path, now: SystemTime) -> io::Result<()> {
-    prune(path, now, BUDGET, || Some(HostedScopes::default()))
+    prune(
+        path,
+        PassTime {
+            wall: now,
+            boot: None,
+        },
+        BUDGET,
+        None,
+        || Some(HostedScopes::default()),
+    )
 }
 
 #[cfg(test)]

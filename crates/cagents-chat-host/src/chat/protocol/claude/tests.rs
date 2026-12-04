@@ -17344,7 +17344,8 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
     std::fs::create_dir(&cwd).unwrap();
     let cwd = cwd.canonicalize().unwrap();
     let config = root.path().join("config");
-    let project = config.join("projects").join(
+    let actual_config = root.path().join("provider");
+    let project = actual_config.join("projects").join(
         cwd.to_str()
             .unwrap()
             .chars()
@@ -17352,6 +17353,7 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
             .collect::<String>(),
     );
     std::fs::create_dir_all(&project).unwrap();
+    std::os::unix::fs::symlink(&actual_config, &config).unwrap();
     let mut transcript = std::fs::File::create(project.join(format!("{SESSION}.jsonl"))).unwrap();
     for frame in [
         json!({"type":"assistant","uuid":"call","message":{"id":"m","role":"assistant","content":[

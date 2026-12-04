@@ -106,7 +106,9 @@ pub(super) struct Record {
 /// Take a snapshot of provider identities before doing provider filesystem
 /// probes. Paging readers, reserved starts and closing actors still use facts.
 pub(super) fn hosted_transcript_launches(host: &SharedHost) -> Option<Vec<chat::Launch>> {
-    let state = host.lock().unwrap_or_else(|poison| poison.into_inner());
+    // Eviction rechecks under the session's storage lock. Defer if host work
+    // already owns the roster, since it could be waiting on that session.
+    let state = host.try_lock()?;
     if state.shutting_down || state.startup_state() != crate::terminal_ipc::StartupState::Ready {
         return None;
     }
