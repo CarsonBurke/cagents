@@ -1306,7 +1306,7 @@ impl Cagents {
             }
             Action::Tested(outcome) => {
                 self.notification_ui.testing = false;
-                self.status = Some(test_notice(outcome));
+                self.status = Some(test_notice(outcome).answering_request());
                 Task::none()
             }
             Action::Failed(error) => {
@@ -2001,8 +2001,25 @@ mod tests {
         app.notification_ui.testing = true;
         let _ = app.update_notifications(Action::Test);
         assert!(app.notification_ui.testing);
-        let _ = app.update_notifications(Action::Tested(Err("offline".into())));
+        let reason = "the daemon closed the connection before responding";
+        let _ = app.update_notifications(Action::Tested(Err(reason.into())));
         assert!(!app.notification_ui.testing);
+        let notice = app.status.take().expect("Test notification answers");
+        app.report_notice_under(
+            notice,
+            &crate::daemon_health::State::Unreachable {
+                since: std::time::SystemTime::UNIX_EPOCH,
+            },
+        );
+        assert!(
+            app.notices
+                .recent()
+                .next()
+                .unwrap()
+                .notice
+                .message
+                .contains(reason)
+        );
     }
 
     #[test]

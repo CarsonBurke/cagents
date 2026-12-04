@@ -1,6 +1,29 @@
 mod automation_work_authority;
 
 #[test]
+fn a_worktree_creation_error_survives_the_daemon_health_banner() {
+    let mut app = context_inspector_test_app(false);
+    let reason = "Timed out waiting for the daemon response";
+    drop(app.update(Message::WorktreeCreated {
+        project_id: crate::model::ProjectId::new(),
+        repository: PathBuf::from("/repo/.git"),
+        result: Err(reason.into()),
+    }));
+    let notice = app.notices.recent().next().unwrap().notice.clone();
+    app.notices.clear();
+    app.report_notice_under(
+        notice,
+        &crate::daemon_health::State::Unresponsive {
+            since: std::time::SystemTime::UNIX_EPOCH,
+            timeout: Duration::from_secs(30),
+        },
+    );
+    let notice = &app.notices.recent().next().unwrap().notice;
+    assert_eq!(notice.message, "Could not create the worktree");
+    assert_eq!(notice.details.as_deref(), Some(reason));
+}
+
+#[test]
 fn terminal_scrollback_settings_draft_reaches_runtime_as_bytes() {
     let mut app = context_inspector_test_app(false);
     assert_eq!(app.settings.terminal_scrollback_mib, 16);

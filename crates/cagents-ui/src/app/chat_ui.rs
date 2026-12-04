@@ -13714,6 +13714,20 @@ impl Cagents {
         );
         cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
     }
+
+    fn report_switch_failed(&mut self, card: CardId, reason: impl Into<String>) -> Task<Message> {
+        self.chat_ui.fresh_offers.remove(&card);
+        let pane = self
+            .notice_pane_name(card)
+            .unwrap_or_else(|| "a terminal".to_owned());
+        self.report_notice(
+            TransientNotice::error(format!("Could not switch {pane} to native chat."))
+                .with_details(reason)
+                .with_key(NoticeKey::ChatAttach(card))
+                .answering_request(),
+        );
+        cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
+    }
     /// Whether this terminal is being switched to native chat.
     pub(super) fn terminal_switch_pending(&self, card: CardId) -> bool {
         matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(_)))
@@ -17472,23 +17486,41 @@ impl Cagents {
                         self.persist();
                         return retained.0;
                     }
-                    // The conversation started, but this card can no longer
+                    let launch_changed = self.card_state(target.card).is_some_and(|card| {
+                        card.existence.is_open()
+                            && matches!(&card.kind, CardKind::Terminal(current)
+                                if attempt.session.terminal.as_ref().is_some_and(|source|
+                                    source.id == current.id && source.launch != current.launch))
+                    });
+                    // The conversation may have started, but this card can no longer
                     // hold it. Leaving it alone left a daemon writer and its
                     // provider process running with nothing on screen able to
                     // reach them, so the start is undone here.
-                    if let Ok(handle) = result {
-                        if self.shared_views.attached.contains(&target.card) {
+                    let cleanup = match result {
+                        Ok(handle) if self.shared_views.attached.contains(&target.card) => {
                             // This was an attachment to a daemon-owned shared actor.
                             // A peer removing its pane only detaches this client.
                             drop(handle);
-                            return Task::none();
+                            Task::none()
                         }
-                        return self.retire_chat(target.card, Some(handle), None);
+                        Ok(handle) => self.retire_chat(target.card, Some(handle), None),
+                        Err(_) => {
+                            // A winning peer may have gained proof while this start was
+                            // pending. Finish the attachment its model edge deferred.
+                            self.adopt_stored_draft_session(target.card)
+                        }
+                    };
+                    if launch_changed {
+                        return Task::batch([
+                            cleanup,
+                            self.drain_terminal(target.card, 0),
+                            self.report_switch_failed(
+                                target.card,
+                                "The terminal changed while connecting. Try switching again.",
+                            ),
+                        ]);
                     }
-                    // A winning peer may have gained proof while this start
-                    // was pending. Its model edge deferred attachment until
-                    // the losing start answered; finish that catch-up now.
-                    return self.adopt_stored_draft_session(target.card);
+                    return cleanup;
                 }
                 self.startup_gate.initial_panes.settled(
                     target.card,
@@ -18220,10 +18252,6 @@ impl Cagents {
                         } else {
                             self.chat_ui.blocked_starts.remove(&target.card);
                         }
-                        let terminal_switch = matches!(
-                            self.card_state(target.card).map(|state| &state.kind),
-                            Some(CardKind::Terminal(_))
-                        );
                         let account_removed =
                             matches!(failure.recovery, chat::Recovery::Account(_))
                                 || account_source.is_some();
@@ -18252,7 +18280,9 @@ impl Cagents {
                         } else {
                             self.chat_ui.fresh_offers.remove(&target.card);
                         }
-                        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                        let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
+                            self.cards.get_mut(&target.card)
+                        {
                             runtime.capacity_refusal = (failure.recovery
                                 == chat::Recovery::Capacity)
                                 .then(|| failure.message.clone());
@@ -18266,6 +18296,7 @@ impl Cagents {
                                 && runtime.resumes_in_place();
                             runtime.disconnected = !runtime.resume_failed;
                             self.observe_agent_activity_for_card(target.card, None);
+                            Task::none()
                         } else if matches!(
                             self.card_state(target.card).map(|state| &state.kind),
                             Some(CardKind::Chat(_))
@@ -18308,22 +18339,12 @@ impl Cagents {
                                         .with_key(NoticeKey::ChatAttach(target.card)),
                                 );
                             }
+                            Task::none()
                         } else {
                             // Failed recognition/attachment must never replace or
                             // tear down the user's still-running terminal.
-                            self.chat_ui.fresh_offers.remove(&target.card);
-                            let pane = self
-                                .notice_pane_name(target.card)
-                                .unwrap_or_else(|| "a terminal".to_owned());
-                            self.status = Some(
-                                TransientNotice::error(format!(
-                                    "Could not switch {pane} to native chat."
-                                ))
-                                .with_details(failure.message)
-                                .with_key(NoticeKey::ChatAttach(target.card))
-                                .answering_request(),
-                            );
-                        }
+                            self.report_switch_failed(target.card, failure.message)
+                        };
                         let cleanup = if account_source.is_some() {
                             self.retire_chat(target.card, None, Some(attempt.session))
                         } else {
@@ -18338,13 +18359,7 @@ impl Cagents {
                             } else {
                                 Task::none()
                             },
-                            if terminal_switch {
-                                cosmic::task::message(Message::ChromeUi(
-                                    chrome_ui::Action::ShowNoticesFor(target.card),
-                                ))
-                            } else {
-                                Task::none()
-                            },
+                            switch_notice,
                             if account_removed {
                                 self.reload_registry()
                             } else {

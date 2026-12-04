@@ -24726,7 +24726,8 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
             reason,
         )))))),
     ));
-    let notice = app.status.take().expect("the failure is reported");
+    let notice = app.notices.entries.back().unwrap().notice.clone();
+    app.notices.clear();
     app.report_notice_under(notice, &health);
     assert_eq!(attach_failure_details(&app, id).as_deref(), Some(reason));
 
@@ -24737,6 +24738,57 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
         &health,
     );
     assert!(app.notices.is_empty());
+}
+
+#[test]
+fn a_switch_reports_a_changed_terminal_launch_and_keeps_the_current_pane() {
+    for started in [false, true] {
+        let (mut app, card) = live_codex_terminal_app();
+        drop(app.update(Message::ChatUi(Action::Switch(card))));
+        let target = app.chat_ui.phases[&card].target();
+        let result = if started {
+            Ok(fixture_handle(&app, card, Some(KNOWN_THREAD)))
+        } else {
+            Err(chat::StartFailure::retry(
+                "The original launch could not attach.",
+            ))
+        };
+        let current = app.card_state_mut(card).unwrap();
+        let CardKind::Terminal(session) = &mut current.kind else {
+            panic!("expected the switching terminal");
+        };
+        session.launch.arguments.push("--no-alt-screen".into());
+        let current = current.clone();
+
+        let task = app.update(Message::ChatUi(Action::Ready(
+            target,
+            Ready(Arc::new(Mutex::new(Some(result)))),
+        )));
+
+        assert_eq!(app.card_state(card), Some(&current));
+        assert!(!app.terminal_switch_pending(card));
+        assert!(app.chat_switch_ready(card));
+        assert_eq!(
+            attach_failure_details(&app, card).as_deref(),
+            Some("The terminal changed while connecting. Try switching again.")
+        );
+        assert_eq!(
+            app.chat_ui
+                .retiring
+                .iter()
+                .any(|target| target.card == card),
+            started,
+            "a late successful start still needs retirement"
+        );
+        if started {
+            drop(task);
+        } else {
+            assert!(matches!(
+                crate::app::tests::task_app_message(task),
+                Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(failed)) if failed == card
+            ));
+        }
+    }
 }
 
 /// The way back to a terminal is asked for too, so its failure is kept as well.

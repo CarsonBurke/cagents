@@ -1860,9 +1860,11 @@ impl Cagents {
                             }
                         }
                         ProjectRemovalError::Failed(error) => {
-                            self.status = Some(TransientNotice::error(format!(
-                                "Could not remove project: {error}"
-                            )));
+                            self.status = Some(
+                                TransientNotice::error("Could not remove project")
+                                    .with_details(error)
+                                    .answering_request(),
+                            );
                         }
                     }
                 }
@@ -4041,17 +4043,24 @@ pub(in crate::app) mod tests {
             );
             assert!(app.project_ui.removing.contains_key(&repository));
             assert!(app.workspace_model.project(&repository).is_some());
+            let reason = "the daemon closed the connection before responding";
             drop(app.handle_project_action(Action::RemovedProject {
                 repository: repository.clone(),
                 request: current,
-                result: Err(ProjectRemovalError::Failed("current refusal".into())),
+                result: Err(ProjectRemovalError::Failed(reason.into())),
             }));
             assert!(!app.project_ui.remove_requests.contains_key(&repository));
             assert!(!app.project_ui.removing.contains_key(&repository));
-            assert!(
-                app.status.is_some(),
-                "the current request still reports its failure and releases its controls"
+            let notice = app.status.take().expect("the current request answers");
+            app.report_notice_under(
+                notice,
+                &crate::daemon_health::State::Unreachable {
+                    since: std::time::SystemTime::UNIX_EPOCH,
+                },
             );
+            let notice = &app.notices.recent().next().unwrap().notice;
+            assert_eq!(notice.message, "Could not remove project");
+            assert_eq!(notice.details.as_deref(), Some(reason));
         });
     }
 

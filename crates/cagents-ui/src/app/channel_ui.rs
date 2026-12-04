@@ -1444,7 +1444,7 @@ impl Cagents {
             }
         }
         if active {
-            self.status = Some(TransientNotice::warning(error));
+            self.status = Some(TransientNotice::warning(error).answering_request());
         }
     }
 

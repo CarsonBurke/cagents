@@ -19922,19 +19922,29 @@ impl Cagents {
                     ])
                 }
                 Ok(WorktreeCreationOutcome::NotCreated { failure }) => {
-                    self.status = Some(TransientNotice::warning(format!(
-                        "Could not create the worktree: {failure}"
-                    )));
+                    self.status = Some(
+                        TransientNotice::warning("Could not create the worktree")
+                            .with_details(failure.to_string())
+                            .answering_request(),
+                    );
                     Task::none()
                 }
                 Ok(WorktreeCreationOutcome::OutcomeUnknown { failure, .. }) => {
-                    self.status = Some(TransientNotice::warning(format!(
-                        "The worktree creation outcome is unknown. Refresh the project before trying again. {failure}"
-                    )));
+                    self.status = Some(
+                        TransientNotice::warning(
+                            "The worktree creation outcome is unknown. Refresh the project before trying again.",
+                        )
+                        .with_details(failure.to_string())
+                        .answering_request(),
+                    );
                     Task::none()
                 }
                 Err(error) => {
-                    self.status = Some(TransientNotice::error(error));
+                    self.status = Some(
+                        TransientNotice::error("Could not create the worktree")
+                            .with_details(error)
+                            .answering_request(),
+                    );
                     Task::none()
                 }
             },

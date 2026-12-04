@@ -1783,23 +1783,33 @@ fn channel_move_rejects_other_projects_and_reports_host_refusal_without_rehoming
         .unwrap()
         .repository = PathBuf::from("/repo/.git");
     drop(app.move_pane_to_channel(pane.id, destination));
-    let ModelEdit::ChangeView { operation, .. } = rx.try_recv().unwrap() else {
+    let ModelEdit::ChangeView {
+        scope, operation, ..
+    } = rx.try_recv().unwrap()
+    else {
         panic!("transfer");
     };
+    let reason = "Timed out waiting for the daemon response";
     drop(app.apply_workspace_model_update(
-        super::super::workspace_model_sync::ModelUpdate::PaneTransferFailed {
+        super::super::workspace_model_sync::ModelUpdate::ViewRefused {
+            scope,
             operation,
-            error: "destination no longer exists".into(),
+            error: reason.into(),
         },
     ));
     assert!(app.shared_views.requested_transfers.is_empty());
-    assert!(
-        app.status
-            .as_ref()
-            .unwrap()
-            .message
-            .contains("destination no longer exists")
+    let notice = app.notices.recent().next().unwrap().notice.clone();
+    app.notices.clear();
+    app.report_notice_under(
+        notice,
+        &crate::daemon_health::State::Unresponsive {
+            since: std::time::SystemTime::UNIX_EPOCH,
+            timeout: std::time::Duration::from_secs(30),
+        },
     );
+    let notice = &app.notices.recent().next().unwrap().notice;
+    assert_eq!(notice.message, "Could not move pane");
+    assert_eq!(notice.details.as_deref(), Some(reason));
     assert!(
         app.durable
             .channels
