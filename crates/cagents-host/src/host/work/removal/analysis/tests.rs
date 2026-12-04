@@ -69,6 +69,15 @@ impl Fixture {
     }
 
     fn build(name: &str, options: &[&str]) -> Self {
+        Self::with_base(name, options, |repository| {
+            write(repository, "a.txt", "a\n");
+            write(repository, "d/c.txt", "c\n");
+            write(repository, "e/x.txt", "x\n");
+            commit(repository, "base");
+        })
+    }
+
+    fn with_base(name: &str, options: &[&str], create_base: impl FnOnce(&Path)) -> Self {
         let root = tempfile::tempdir().unwrap();
         let base = root.path().canonicalize().unwrap();
         let repository = base.join(name);
@@ -76,10 +85,7 @@ impl Fixture {
         init.extend_from_slice(options);
         init.push(repository.to_str().unwrap());
         git(&base, &init);
-        write(&repository, "a.txt", "a\n");
-        write(&repository, "d/c.txt", "c\n");
-        write(&repository, "e/x.txt", "x\n");
-        commit(&repository, "base");
+        create_base(&repository);
         let worktree = base.join("wt");
         git(
             &repository,
@@ -301,6 +307,28 @@ fn undoing_a_landed_commit_in_the_worktree_is_unsaved() {
     write(&fixture.worktree, "a.txt", "a\n");
 
     assert_eq!(fixture.inspect().verdict, UNSAVED);
+}
+
+#[test]
+fn a_worktree_with_no_tracked_files_still_detects_untracked_work() {
+    let fixture = Fixture::with_base("repository", &[], |repository| {
+        git(
+            repository,
+            &["commit", "-q", "--allow-empty", "-m", "empty"],
+        );
+    });
+
+    let clean = fixture.inspect();
+    assert_eq!(clean.verdict, Verdict::Landed);
+    assert_eq!((clean.staged, clean.modified, clean.untracked), (0, 0, 0));
+    assert!(clean.token.is_some());
+
+    write(&fixture.worktree, "notes/new.txt", "twelve bytes");
+    let dirty = fixture.inspect();
+    assert_eq!(dirty.verdict, UNSAVED);
+    assert_eq!((dirty.staged, dirty.modified, dirty.untracked), (0, 0, 1));
+    assert_eq!(dirty.untracked_bytes, 12);
+    assert_ne!(dirty.token, clean.token);
 }
 
 #[test]
