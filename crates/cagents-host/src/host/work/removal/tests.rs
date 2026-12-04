@@ -101,7 +101,7 @@ impl Fixture {
         let handle = self.service.handle();
         let sequence = {
             let mut shared = handle.shared();
-            let tracked = handle.track(&mut shared, &self.repository, "repo");
+            let tracked = shared.track(&self.repository, "repo", 0, None);
             tracked
                 .pending
                 .get_or_insert_with(Default::default)

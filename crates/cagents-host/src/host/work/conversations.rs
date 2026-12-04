@@ -123,18 +123,17 @@ struct State {
 
 impl State {
     /// A lookup can serve several inspectors, including through a cached
-    /// branch-to-PR match. Reconcile against live watches after I/O returns.
+    /// branch-to-PR match. Reconcile after I/O against live and recent watches.
     fn prune_lookups(&mut self) {
         if self.observed.is_empty() && self.branches.is_empty() {
             return;
         }
         let mut pull_requests = BTreeSet::new();
         let mut branches = BTreeSet::new();
+        let now = Instant::now();
         for watched in self.watched.values() {
-            if !watched
-                .watchers
-                .values()
-                .any(|watcher| watcher.strong_count() > 0)
+            if watched.watchers.is_empty()
+                && watched.unwatched_until().is_none_or(|until| until <= now)
             {
                 continue;
             }
@@ -474,11 +473,15 @@ struct Cursor {
 }
 
 impl Watched {
-    fn release_projection(&mut self) {
+    fn stop_watching(&mut self, now: Instant) {
         if self.watchers.is_empty() {
-            self.facts = None;
             self.sent = None;
+            self.unwatched_since.get_or_insert(now);
         }
+    }
+
+    fn unwatched_until(&self) -> Option<Instant> {
+        self.unwatched_since.map(|since| since + KEPT_UNWATCHED)
     }
 
     fn new() -> Self {
@@ -977,9 +980,10 @@ impl Handle {
         let facts = self.facts(host, conversation, true).map(Arc::new);
         let mut state = self.conversations();
         // A connection watches one conversation at a time.
+        let now = Instant::now();
         for (&id, watched) in &mut state.watched {
             if id != conversation && watched.watchers.remove(&client).is_some() {
-                watched.release_projection();
+                watched.stop_watching(now);
             }
         }
         let State {
@@ -1020,7 +1024,7 @@ impl Handle {
         let mut state = self.conversations();
         for watched in state.watched.values_mut() {
             if watched.watchers.remove(&client).is_some() {
-                watched.release_projection();
+                watched.stop_watching(Instant::now());
                 self.0.conversations.signal.notify();
                 break;
             }
@@ -1083,14 +1087,18 @@ impl Handle {
             .collect::<BTreeSet<_>>();
         let (conversations, read, was_watching) = {
             let mut state = self.conversations();
+            let now = Instant::now();
             state.watched.retain(|conversation, watched| {
                 watched
                     .watchers
                     .retain(|_, delivery| delivery.strong_count() > 0);
                 if watched.watchers.is_empty() {
-                    watched.release_projection();
-                    let since = *watched.unwatched_since.get_or_insert_with(Instant::now);
-                    followed.contains(conversation) || since.elapsed() < KEPT_UNWATCHED
+                    watched.stop_watching(now);
+                    let kept = watched.unwatched_until().is_some_and(|until| now < until);
+                    if !kept {
+                        watched.facts = None;
+                    }
+                    kept || followed.contains(conversation)
                 } else {
                     watched.unwatched_since = None;
                     true
@@ -1113,7 +1121,6 @@ impl Handle {
                 .conversations
                 .watching
                 .swap(!conversations.is_empty(), Ordering::AcqRel);
-            let now = Instant::now();
             let read = state
                 .watched
                 .iter_mut()
@@ -1345,7 +1352,7 @@ impl Handle {
                     .is_ok()
             });
             if watched.watchers.is_empty() {
-                watched.release_projection();
+                watched.stop_watching(Instant::now());
                 self.0.conversations.signal.notify();
             }
         }
@@ -1364,15 +1371,15 @@ impl Handle {
             .watched
             .iter()
             .filter_map(|(id, watched)| {
-                if !followed.contains(id) && watched.watchers.is_empty() {
-                    watched.unwatched_since.map(|since| since + KEPT_UNWATCHED)
-                } else {
-                    watched
-                        .search_after
-                        .into_iter()
-                        .chain(watched.input.due)
-                        .min()
-                }
+                let reads = followed.contains(id) || !watched.watchers.is_empty();
+                let expires = (!reads || watched.facts.is_some())
+                    .then(|| watched.unwatched_until())
+                    .flatten();
+                expires
+                    .into_iter()
+                    .chain(watched.search_after.filter(|_| reads))
+                    .chain(watched.input.due.filter(|_| reads))
+                    .min()
             })
             .min()
     }
@@ -1421,23 +1428,18 @@ impl Handle {
             .clone();
         let directory = std::fs::canonicalize(&directory).unwrap_or(directory);
         let scope = crate::work::Scope::Project(directory.clone());
-        let resolved = self.trackable_projects(|| self.resolve(host, &scope));
+        let resolved = self.trackable_projects(read, || self.resolve(host, &scope));
         let project = resolved.ok().and_then(|(selected, mut shared)| {
             let watching = shared.watching;
-            let (repository, name) = selected.into_iter().next()?;
-            if !read {
-                return shared.projects.get(&repository).map(ProjectFacts::of);
-            }
-            let new = !shared.projects.contains_key(&repository);
-            let tracked = self.track(&mut shared, &repository, &name);
-            if tracked.read(watching) {
+            let project = selected.into_iter().next()?;
+            let tracked = shared
+                .projects
+                .get_mut(&project.repository)
+                .filter(|tracked| tracked.ordinal == project.ordinal)?;
+            if read && tracked.read(watching) {
                 self.0.forge.notify();
             }
-            let facts = ProjectFacts::of(tracked);
-            if new {
-                self.0.scanner.notify();
-            }
-            Some(facts)
+            Some(ProjectFacts::of(tracked))
         });
         Some(Facts { directory, project })
     }

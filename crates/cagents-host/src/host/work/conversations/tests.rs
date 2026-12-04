@@ -1555,6 +1555,133 @@ fn host_chat(
 }
 
 #[test]
+fn a_watch_arriving_after_a_pass_takes_its_watches_preserves_lookups() {
+    let host = crate::host::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    let directory = tempfile::tempdir().unwrap();
+    let conversation = host_chat(
+        &host,
+        Provider::Antigravity,
+        crate::model::LaunchRecipe {
+            program: "unused-history-reader".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().to_owned(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        None,
+        Vec::new(),
+    );
+    let key = key("me", 8);
+    {
+        let mut state = work.conversations();
+        state.watched.insert(
+            conversation,
+            watched(&[(
+                Reference::PullRequest(key.clone()),
+                Relation::Mentioned,
+                false,
+            )]),
+        );
+        state.observed.insert(
+            key.clone(),
+            observed_now(&listed(key.number, "feature", "OPEN"), 1, None),
+        );
+        assert!(state.watched[&conversation].watchers.is_empty());
+    }
+
+    // The pass captured no watches before I/O. Reconciliation must use
+    // the facts installed by the watch that arrived while it was out.
+    let delivery = Arc::new(DeliveryQueue::new(1, 16));
+    work.watch_conversation(&host, 1, conversation, Arc::downgrade(&delivery))
+        .unwrap();
+    let mut state = work.conversations();
+    state.prune_lookups();
+    assert!(state.observed.contains_key(&key));
+}
+
+#[test]
+fn a_poll_from_before_a_close_does_not_overwrite_a_reopened_checkout() {
+    use crate::{host::model::Registry, workspace_model::ModelEdit};
+
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("repo");
+    let registry = Arc::new(Mutex::new(
+        Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    ));
+    let kind = crate::model::ProjectKind::Git;
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .apply(&ModelEdit::OpenProject {
+                repository: repository.clone(),
+                name: "repo".into(),
+                kind,
+            })
+            .unwrap()
+            .changed
+    );
+    let host = crate::host::service::test_host();
+    host.lock().unwrap().execution_registry = Some(registry.clone());
+    let mut store =
+        super::super::store::Store::open(&directory.path().join("work.sqlite3")).unwrap();
+    let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
+    let json = serde_json::to_string(snapshot.as_ref()).unwrap();
+    store.save_forge_snapshot(&repository, 1, &json).unwrap();
+    let work = Handle::load(Arc::downgrade(&host), Some(store), 7);
+    let scanner = super::super::Scanner::default();
+    assert!(scanner.refresh_projects(&work, &host));
+    let id = {
+        let mut shared = work.shared();
+        let tracked = shared.projects.get_mut(&repository).unwrap();
+        tracked.local = Some(Arc::default());
+        tracked.id
+    };
+    work.forge_tick(
+        &mut super::super::tickets::Memory::default(),
+        |target, _, _, _| {
+            assert_eq!(target.repository, repository);
+            {
+                let mut registry = registry.lock().unwrap();
+                registry
+                    .apply(&ModelEdit::CloseProject {
+                        repository: repository.clone(),
+                    })
+                    .unwrap();
+                assert!(
+                    registry
+                        .apply(&ModelEdit::ReopenProject {
+                            repository: repository.clone(),
+                            name: "repo".into(),
+                            kind,
+                        })
+                        .unwrap()
+                        .changed
+                );
+            }
+            work.projects_changed();
+            assert!(scanner.refresh_projects(&work, &host));
+            let mut changed = (*snapshot).clone();
+            changed.pull_requests.clear();
+            forge::Outcome::Synced(changed)
+        },
+    );
+
+    {
+        let shared = work.shared();
+        let reopened = &shared.projects[&repository];
+        assert_ne!(reopened.id, id);
+        assert_eq!(reopened.snapshot.as_deref(), Some(snapshot.as_ref()));
+    }
+    assert_eq!(
+        work.store(|store| store.forge_snapshot(&repository))
+            .unwrap(),
+        Some((1, json))
+    );
+}
+
+#[test]
 fn closing_projects_and_watches_releases_forge_history_before_restart() {
     use crate::{
         host::{
@@ -1630,7 +1757,7 @@ fn closing_projects_and_watches_releases_forge_history_before_restart() {
             .unwrap();
         (id, delivery)
     };
-    let (closing_chat, _closing_delivery) = watch(1, &closing);
+    let (closing_chat, closing_delivery) = watch(1, &closing);
     let (remaining_chat, _remaining_delivery) = watch(2, &remaining);
     let mut files = files::Watches::new(|| {});
     work.conversation_pass(&host, &mut files);
@@ -1690,8 +1817,38 @@ fn closing_projects_and_watches_releases_forge_history_before_restart() {
     assert_eq!(work.conversations().branches.len(), 2);
     assert_eq!(work.conversations().observed.len(), 2);
 
+    let switch = |conversation| {
+        work.watch_conversation(&host, 1, conversation, Arc::downgrade(&closing_delivery))
+            .unwrap()
+            .1
+    };
+    switch(remaining_chat);
+    work.conversation_pass(&host, &mut files);
+    let reopened = switch(closing_chat);
+    for number in [8, 9] {
+        let row = reopened
+            .pull_requests
+            .iter()
+            .find(|row| row.number == number)
+            .unwrap();
+        assert_eq!(
+            row.pull_request.as_ref().unwrap().state,
+            PullRequestState::Open
+        );
+    }
+    {
+        let state = work.conversations();
+        let (_, facts) = state.watched[&closing_chat].facts.as_ref().unwrap();
+        let (lookups, _) = state.due_lookups(
+            &[closing_chat],
+            &BTreeMap::from([(closing_chat, facts.clone())]),
+        );
+        assert!(lookups.is_empty());
+    }
+
     // Deliver a successful poll after its checkout has closed and the
-    // scanner has pruned the oldest inactive row.
+    // scanner has pruned the oldest inactive row. Keeping a recently closed
+    // checkout warm must preserve the snapshot from before it closed.
     work.shared().projects.get_mut(&closing).unwrap().local = Some(Arc::default());
     work.forge_tick(&mut tickets::Memory::default(), |target, _, _, _| {
         assert_eq!(target.repository, closing);
@@ -1711,6 +1868,17 @@ fn closing_projects_and_watches_releases_forge_history_before_restart() {
     work.conversation_pass(&host, &mut files);
 
     {
+        let mut state = work.conversations();
+        assert!(state.watched[&closing_chat].facts.is_some());
+        assert!(state.watched[&closing_chat].sent.is_none());
+        state
+            .watched
+            .get_mut(&closing_chat)
+            .unwrap()
+            .unwatched_since = Some(Instant::now() - KEPT_UNWATCHED);
+    }
+    work.conversation_pass(&host, &mut files);
+    {
         let state = work.conversations();
         assert!(state.watched[&closing_chat].facts.is_none());
         assert!(state.watched[&closing_chat].sent.is_none());
@@ -1723,12 +1891,21 @@ fn closing_projects_and_watches_releases_forge_history_before_restart() {
         assert_eq!(state.branches.keys().collect::<Vec<_>>(), [&shared_branch]);
     }
     assert!(closing_snapshot.upgrade().is_none());
-    assert!(
-        work.store(|store| store.forge_snapshot(&closing))
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        work.store(|store| store.forge_snapshot(&closing)).unwrap(),
+        Some((2, json))
     );
     work.unwatch_conversation(2);
+    work.conversation_pass(&host, &mut files);
+    assert_eq!(
+        work.conversations().observed.keys().collect::<Vec<_>>(),
+        [&shared_pr]
+    );
+    work.conversations()
+        .watched
+        .get_mut(&remaining_chat)
+        .unwrap()
+        .unwatched_since = Some(Instant::now() - KEPT_UNWATCHED);
     work.conversation_pass(&host, &mut files);
     assert!(work.conversations().observed.is_empty());
     assert!(work.conversations().branches.is_empty());
@@ -1753,7 +1930,7 @@ fn closing_projects_and_watches_releases_forge_history_before_restart() {
         restarted
             .store(|store| store.forge_snapshot(&root.join("history-0")))
             .unwrap()
-            .is_some()
+            .is_none()
     );
 }
 
