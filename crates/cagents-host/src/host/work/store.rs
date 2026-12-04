@@ -13,6 +13,7 @@ use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection}
 
 use crate::work::Column;
 
+// The next migration must use version 3. Version 2 identifies the old forge activity layout.
 const SCHEMA_VERSION: i32 = 1;
 /// Previously shipped for the additive forge column. Normalize it to v1
 /// so older daemons can still open the store.

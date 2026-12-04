@@ -1696,7 +1696,7 @@ fn a_watch_arriving_after_a_pass_takes_its_watches_preserves_lookups() {
 }
 
 #[test]
-fn unchanged_forge_poll_replay() {
+fn unchanged_forge_polls_stamp_activity_only_after_an_hour() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("work.sqlite3");
     let store = super::super::store::Store::open(&database).unwrap();
@@ -1727,7 +1727,6 @@ fn unchanged_forge_poll_replay() {
         assert_eq!(polls, 14);
     };
     poll_wave();
-    let started = Instant::now();
     for _ in 0..2 {
         // Unchanged polls observed in distinct wall-clock milliseconds.
         std::thread::sleep(Duration::from_millis(2));
@@ -1738,12 +1737,6 @@ fn unchanged_forge_poll_replay() {
             row.get(0)
         })
         .unwrap();
-    writeln!(
-        std::io::stderr(),
-        "unchanged forge replay: {updates} activity updates over 28 polls ({:?})",
-        started.elapsed(),
-    )
-    .unwrap();
     assert_eq!(updates, 0);
     let repository = directory.path().join("repo-0");
     let previous = work
