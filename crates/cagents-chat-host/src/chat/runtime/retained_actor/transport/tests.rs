@@ -120,8 +120,6 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
             directory_fd: None,
             directory_identity: None,
             mailbox_recognition: None,
-            mailbox_recipients: Vec::new(),
-            mailbox_batches: 0,
             provider_directory_observed: false,
             recovery_environment: BTreeMap::new(),
         }
@@ -335,8 +333,6 @@ while IFS= read -r frame; do :; done
         directory_fd: None,
         directory_identity: None,
         mailbox_recognition: None,
-            mailbox_recipients: Vec::new(),
-            mailbox_batches: 0,
         provider_directory_observed: false,
         recovery_environment: BTreeMap::new(),
     };

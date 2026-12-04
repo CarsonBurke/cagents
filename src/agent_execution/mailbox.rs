@@ -15,6 +15,13 @@ use serde::{Deserialize, Serialize};
 use super::Lineage;
 use crate::model::{AgentId, MessageId, RunId, TerminalId};
 
+#[cfg(feature = "host")]
+mod delivered_frames;
+#[cfg(feature = "host")]
+pub use delivered_frames::DeliveredFrames;
+#[cfg(feature = "host")]
+use delivered_frames::{DeliveryScope, RecipientFrames};
+
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// How many undelivered messages one lineage may hold, so that two agents
 /// answering each other in a loop fill a queue rather than the disk.
@@ -799,8 +806,7 @@ fn markdown_literal(text: &str) -> String {
     escaped
 }
 
-/// The registry's key for delivered frames. Retained actors receive a legacy
-/// verifier at authenticated bootstrap and new delivery evidence with input.
+/// The registry's key for delivered frames and old sealed prompts.
 #[cfg(feature = "host")]
 pub struct Seal([u8; 32]);
 
@@ -896,34 +902,11 @@ impl Seal {
     }
 }
 
-#[cfg(feature = "host")]
-pub trait DeliveryLookup: Send + Sync {
-    fn lengths(&self, digest: &[u8; 32]) -> Option<Vec<u32>>;
-    fn replay(&self) -> Result<DeliveryReplay, String>;
-}
-
-#[cfg(feature = "host")]
-#[derive(Default)]
-pub struct DeliveryReplay {
-    pub recipients: Vec<TerminalId>,
-    pub records: Vec<FrameEvidence>,
-}
-
-#[cfg(feature = "host")]
-enum Evidence {
-    LegacyOnly,
-    Durable(Box<dyn DeliveryLookup>),
-    Retained {
-        recipients: Vec<TerminalId>,
-        frames: std::sync::Mutex<std::collections::HashMap<[u8; 32], Vec<u32>>>,
-    },
-}
-
 /// Classifies provider text by legacy MAC or evidence in the current scope.
 #[cfg(feature = "host")]
 pub struct Recognizer {
     key: [u8; 32],
-    evidence: Evidence,
+    deliveries: Option<RecipientFrames>,
 }
 
 #[cfg(feature = "host")]
@@ -937,7 +920,10 @@ impl std::fmt::Debug for Recognizer {
 /// channel. Never store in discovery, process environment, journals or logs.
 #[cfg(feature = "host")]
 #[derive(Serialize, Deserialize)]
-pub struct RetainedRecognition([u8; 32]);
+pub struct RetainedRecognition {
+    key: [u8; 32],
+    deliveries: Option<DeliveryScope>,
+}
 
 #[cfg(feature = "host")]
 impl std::fmt::Debug for RetainedRecognition {
@@ -948,13 +934,17 @@ impl std::fmt::Debug for RetainedRecognition {
 
 #[cfg(feature = "host")]
 impl RetainedRecognition {
-    pub fn into_recognizer(self, recipients: Vec<TerminalId>) -> Recognizer {
+    pub fn into_recognizer(self) -> Recognizer {
+        let deliveries = self.deliveries.and_then(|scope| match scope.open() {
+            Ok(deliveries) => Some(deliveries),
+            Err(error) => {
+                tracing::warn!(%error, "cannot open delivered mailbox frames for retained history");
+                None
+            }
+        });
         Recognizer {
-            key: self.0,
-            evidence: Evidence::Retained {
-                recipients,
-                frames: Default::default(),
-            },
+            key: self.key,
+            deliveries,
         }
     }
 }
@@ -985,37 +975,20 @@ impl Recognizer {
     fn new(key: [u8; 32]) -> Self {
         Self {
             key,
-            evidence: Evidence::LegacyOnly,
+            deliveries: None,
         }
     }
 
-    pub fn with_delivery_lookup(mut self, lookup: impl DeliveryLookup + 'static) -> Self {
-        self.evidence = Evidence::Durable(Box::new(lookup));
-        self
+    pub fn has_delivery_lookup(&self) -> bool {
+        self.deliveries.is_some()
     }
 
-    pub fn delivery_replay(&self) -> Result<DeliveryReplay, String> {
-        match &self.evidence {
-            Evidence::Durable(lookup) => lookup.replay(),
-            Evidence::LegacyOnly | Evidence::Retained { .. } => Ok(DeliveryReplay::default()),
-        }
-    }
-
-    /// Set by authenticated bootstrap history or a retained input admitted
-    /// by its adapter. The provider gets only the text.
-    pub fn record_retained(&self, evidence: impl IntoIterator<Item = FrameEvidence>) {
-        if let Evidence::Retained { frames, .. } = &self.evidence {
-            frames.lock().unwrap_or_else(|p| p.into_inner()).extend(
-                evidence
-                    .into_iter()
-                    .map(|entry| (entry.digest, entry.lengths)),
-            );
-        }
-    }
-
-    /// Delegate legacy verification to the trusted retained actor.
+    /// Delegate legacy verification and scoped receipt lookup to the helper.
     pub fn delegate_to_retained_owner(&self) -> RetainedRecognition {
-        RetainedRecognition(self.key)
+        RetainedRecognition {
+            key: self.key,
+            deliveries: self.deliveries.as_ref().map(RecipientFrames::scope),
+        }
     }
 
     fn open(&self, text: &str) -> Option<Opened> {
@@ -1031,19 +1004,11 @@ impl Recognizer {
             return open_all(text, self);
         }
         let text = text.strip_suffix('\n').unwrap_or(text);
-        let digest = digest(text);
-        match &self.evidence {
-            Evidence::LegacyOnly => None,
-            Evidence::Durable(lookup) => open_recorded(text, &lookup.lengths(&digest)?),
-            Evidence::Retained { recipients, frames } => {
-                let frames = frames.lock().unwrap_or_else(|p| p.into_inner());
-                let seal = Seal::new(self.key);
-                let lengths = recipients
-                    .iter()
-                    .find_map(|&recipient| frames.get(&seal.delivery_key(recipient, &digest)))?;
-                open_recorded(text, lengths)
-            }
-        }
+        let lengths = self
+            .deliveries
+            .as_ref()?
+            .lengths(&Seal::new(self.key), &digest(text))?;
+        open_recorded(text, &lengths)
     }
 
     /// A user prompt the daemon sealed, as the delivery a window shows.
@@ -1291,13 +1256,21 @@ mod tests {
         let prompt = FramedPrompt::batch([&first, &second], 0);
         let seal = Seal::new([7; 32]);
         let recipient = TerminalId::new();
-        let recognizer = seal
-            .recognizer()
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("mailbox-frames.sqlite3");
+        std::fs::File::create(&db).unwrap();
+        let frames = std::sync::Arc::new(
+            DeliveredFrames::open(&db, std::time::Duration::from_secs(1)).unwrap(),
+        );
+        let recognizer = frames
+            .recognizer(&seal, vec![recipient])
             .delegate_to_retained_owner()
-            .into_recognizer(vec![recipient]);
+            .into_recognizer();
 
         assert!(recognizer.open_all(&prompt.text).is_none());
-        recognizer.record_retained([prompt.evidence(&seal, recipient)]);
+        frames
+            .record(recipient, &prompt.evidence(&seal, recipient))
+            .unwrap();
         let opened = recognizer.open_all(&format!("{}\n", prompt.text)).unwrap();
         assert_eq!(opened.len(), 2);
         assert_eq!(opened[0].body, first.body);
