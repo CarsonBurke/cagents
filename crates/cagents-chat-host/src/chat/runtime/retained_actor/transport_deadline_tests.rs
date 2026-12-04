@@ -270,7 +270,10 @@ fn a_contended_legacy_delta_is_repaired_for_each_reader_without_a_new_generation
         .lock()
         .unwrap()
         .expect("receipt retry was scheduled");
-    thread::sleep(due.saturating_duration_since(Instant::now()));
+    assert!(
+        due <= Instant::now(),
+        "a successful lookup left a retry on cooldown"
+    );
     actor.ask_for_due_reread();
     assert!(matches!(notifications.try_recv(), Ok(Update::Presentation)));
 

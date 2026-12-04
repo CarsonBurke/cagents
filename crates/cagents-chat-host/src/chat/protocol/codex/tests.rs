@@ -1924,7 +1924,7 @@ fn notification_pending_request_promotes_only_its_exact_early_completion() {
     );
     let projected =
         crate::chat::notification::FrameContext::capture(&crate::chat::Snapshot::default())
-            .project(&accepted.events);
+            .project(&accepted.events, &Default::default());
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0].preview, "Exact B final response");
     assert!(!adapter.activity.is_busy());

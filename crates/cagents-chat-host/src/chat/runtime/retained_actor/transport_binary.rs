@@ -1,10 +1,11 @@
 //! Reads for the person looking at the chat: the transcript, which its owner
 //! encodes and the daemon relays as bytes, and the changed files panel.
 use super::*;
+use crate::agent_execution::mailbox::ReceiptLookup;
 use crate::chat::runtime::{ReadFailure, ReceiptRetries};
 use crate::terminal_ipc::{PreparedResponse, ServerResponse};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ReceiptPresentation {
     retries: ReceiptRetries,
     /// Every subscriber that may have accepted a raw row needs the repair.
@@ -20,25 +21,35 @@ impl ReceiptPresentation {
                 .is_some_and(|through| after <= through)
     }
 
-    fn repair(&mut self, response: &PreparedResponse) -> bool {
-        let decoded;
-        let response = match response {
-            PreparedResponse::Decoded(response) => Some(response),
-            PreparedResponse::EncodedChat { bytes, .. } => {
-                decoded = postcard::from_bytes::<ServerResponse>(bytes).ok();
-                decoded.as_ref()
+    fn commit(
+        state: &mut Arc<Self>,
+        repair: bool,
+        response: &PreparedResponse,
+        lookup: ReceiptLookup,
+        now: Instant,
+    ) {
+        if repair {
+            let state = Arc::make_mut(state);
+            if lookup.pending.is_empty() {
+                if let PreparedResponse::Decoded(ServerResponse::ChatSnapshot {
+                    snapshot: Some(snapshot),
+                    ..
+                }) = response
+                {
+                    state.refreshed_through =
+                        state.refreshed_through.max(Some(snapshot.generation));
+                    state.retries = ReceiptRetries::default();
+                    return;
+                }
+            } else {
+                // The full window replaces the earlier set of candidates.
+                state.retries.pending = lookup.pending.into_iter().collect();
             }
-        };
-        if let Some(ServerResponse::ChatSnapshot {
-            snapshot: Some(snapshot),
-            ..
-        }) = response
+            state.retries.reschedule(now, true);
+        } else if !lookup.pending.is_empty()
+            || lookup.succeeded && !state.retries.pending.is_empty()
         {
-            self.refreshed_through = self.refreshed_through.max(Some(snapshot.generation));
-            self.retries = ReceiptRetries::default();
-            true
-        } else {
-            false
+            Arc::make_mut(state).retries.observe_lookup(lookup, now);
         }
     }
 }
@@ -89,11 +100,11 @@ impl RemoteActor {
     ) -> Result<PreparedResponse, ReadFailure> {
         let state = &self.0.receipt_presentation;
         let lock = || state.lock().unwrap_or_else(|p| p.into_inner());
-        if self.0.frames.get().is_some() {
-            after = after.filter(|&after| !lock().needs_snapshot(after, Instant::now()));
-        }
         loop {
             let started = Instant::now();
+            if self.0.frames.get().is_some() {
+                after = after.filter(|&after| !lock().needs_snapshot(after, started));
+            }
             let response = self.read_by("presentation", deadline, |deadline| {
                 self.presentation_until(id, after, deadline)
             })?;
@@ -102,34 +113,43 @@ impl RemoteActor {
             let Some(frames) = self.0.frames.get() else {
                 return Ok(response);
             };
-            let mut state = lock();
+            let sampled = lock().clone();
             let now = Instant::now();
-            let crossed_retry = state.retries.at.is_some_and(|at| started < at && at <= now);
-            if crossed_retry || after.is_some_and(|after| state.needs_snapshot(after, now)) {
+            let crossed_retry = sampled
+                .retries
+                .at
+                .is_some_and(|at| started < at && at <= now);
+            if crossed_retry || after.is_some_and(|after| sampled.needs_snapshot(after, now)) {
                 // A repair must sample the full window after the retry is
                 // due: older reads may have published newer raw generations
                 // during the cooldown. Fence in-flight deltas after repair too.
                 after = None;
                 continue;
             }
-            // During the cooldown only the prompts already waiting on a busy
-            // database wait for it; any other prompt is looked up now.
-            let due = state.retries.at.is_none_or(|at| at <= now);
-            let (response, retry) = frames
-                .recognize_presentation(response, |id| !due && state.retries.pending.contains(id));
-            if after.is_none() && due && !state.retries.pending.is_empty() {
-                if retry.is_empty() && state.repair(&response) {
-                    return Ok(response);
+            let due = sampled.retries.at.is_none_or(|at| at <= now);
+            let repair = after.is_none() && due && !sampled.retries.pending.is_empty();
+            let (response, lookup) = frames.recognize_presentation(response, repair, |id| {
+                !due && sampled.retries.pending.contains(id)
+            });
+            let at = {
+                let mut state = lock();
+                if !Arc::ptr_eq(&state, &sampled) {
+                    // A concurrent read changed which raw rows still need to
+                    // be published again. Re-read against its latest fence.
+                    if Instant::now() >= deadline {
+                        return Err(ReadFailure {
+                            message: "Courier receipt state changed during the transcript read"
+                                .into(),
+                            transient: true,
+                        });
+                    }
+                    continue;
                 }
-                if !retry.is_empty() {
-                    // The full window replaces any earlier set of candidates.
-                    state.retries.pending = retry.into_iter().collect();
-                }
-                state.retries.reschedule(Instant::now(), true);
-            } else {
-                state.retries.defer(retry);
-            }
-            if let Some(at) = state.retries.at {
+                drop(sampled);
+                ReceiptPresentation::commit(&mut state, repair, &response, lookup, Instant::now());
+                state.retries.at
+            };
+            if let Some(at) = at {
                 self.reread_at(at);
             }
             return Ok(response);

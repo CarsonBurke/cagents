@@ -22,10 +22,18 @@ fn user_item(id: String, text: String) -> Item {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EchoMode {
+    Ordinary,
+    BufferedPreview,
+    Exit,
+}
+
 struct EchoPrompt {
     copies: usize,
-    buffer_preview: bool,
+    mode: EchoMode,
     preview: Option<crate::chat::notification::Preview>,
+    echoes: usize,
 }
 
 fn echo_id(index: usize) -> String {
@@ -71,9 +79,11 @@ impl Adapter for EchoPrompt {
                 ..Step::default()
             });
         }
-        if self.buffer_preview {
+        let first = self.echoes;
+        self.echoes += self.copies;
+        if matches!(self.mode, EchoMode::BufferedPreview) {
             let mut preview = crate::chat::notification::Preview::default();
-            preview.observe(&Event::Item(user_item(ITEM.into(), text.into())));
+            preview.observe(&Event::Item(user_item(echo_id(first), text.into())));
             preview.observe(&Event::TextDelta {
                 id: "buffered-answer".into(),
                 role: Role::Assistant,
@@ -84,11 +94,17 @@ impl Adapter for EchoPrompt {
         }
         let mut events = Vec::with_capacity(self.copies + 1);
         events.extend(
-            (0..self.copies).map(|index| Event::Item(user_item(echo_id(index), text.into()))),
+            (first..self.echoes).map(|index| Event::Item(user_item(echo_id(index), text.into()))),
         );
-        events.push(Event::Status {
-            busy: false,
-            detail: String::new(),
+        events.push(match self.mode {
+            EchoMode::Exit => Event::Error {
+                message: "Fixture provider stopped after its final echo".into(),
+                fatal: true,
+            },
+            _ => Event::Status {
+                busy: false,
+                detail: String::new(),
+            },
         });
         Ok(Step {
             events,
@@ -103,16 +119,20 @@ struct Replay {
     terminal: TerminalId,
     writer: rusqlite::Connection,
     actor_lookup: File,
+    exit_gate: Option<(
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+    )>,
     text: String,
     _root: tempfile::TempDir,
 }
 
 impl Replay {
     fn new(body: String, messages: usize) -> Self {
-        Self::with_echoes(body, messages, 1, false)
+        Self::with_echoes(body, messages, 1, EchoMode::Ordinary)
     }
 
-    fn with_echoes(body: String, messages: usize, copies: usize, buffer_preview: bool) -> Self {
+    fn with_echoes(body: String, messages: usize, copies: usize, mode: EchoMode) -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("frames.sqlite3");
         File::create(&path).unwrap();
@@ -145,12 +165,15 @@ impl Replay {
         ));
         let mut adapter = EchoPrompt {
             copies,
-            buffer_preview,
+            mode,
             preview: None,
+            echoes: 0,
         };
         let mut initial = adapter.initialize().unwrap();
         let store = preflight(&spec, &mut initial).unwrap();
         let (notify, changed) = crossbeam_channel::unbounded();
+        let (exiting, before_exit) = crossbeam_channel::bounded(1);
+        let (allow_exit, exit_allowed) = crossbeam_channel::bounded(1);
         let handle = LocalHandle::start(
             spec,
             Box::new(adapter),
@@ -160,6 +183,12 @@ impl Replay {
             move |update| {
                 if matches!(update, Update::RecordChanged) {
                     let _ = notify.send(());
+                }
+                if matches!(mode, EchoMode::Exit)
+                    && matches!(update, Update::FailureChanged)
+                    && exiting.try_send(()).is_ok()
+                {
+                    let _ = exit_allowed.recv_timeout(Duration::from_secs(5));
                 }
             },
         )
@@ -178,6 +207,7 @@ impl Replay {
             terminal,
             writer,
             actor_lookup,
+            exit_gate: matches!(mode, EchoMode::Exit).then_some((before_exit, allow_exit)),
             text: prompt.text,
             _root: root,
         }
@@ -193,6 +223,14 @@ impl Replay {
         // SAFETY: ready names one live inotify descriptor.
         assert_eq!(unsafe { libc::poll(&mut ready, 1, 5_000) }, 1);
         self.actor_lookup.read_exact(&mut [0; 16]).unwrap();
+    }
+
+    // A fatal event in the same frame goes directly to teardown after the
+    // echo is cached. Stop at that boundary before releasing SQLite.
+    fn wait_for_exit(&mut self) -> crossbeam_channel::Sender<()> {
+        let (exiting, release) = self.exit_gate.take().unwrap();
+        exiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        release
     }
 
     fn send(&self, text: &str) {
@@ -316,15 +354,37 @@ fn receipt_retry_backs_off_on_stalls_and_resets_on_progress() {
         retries.reschedule(now, true);
         let deadline = now + Duration::from_secs(seconds);
         assert_eq!(retries.at, Some(deadline));
+        assert_eq!(retries.poll_timeout(-1, now), seconds as i32 * 1000);
+        assert_eq!(retries.poll_timeout(50, now), 50);
+        assert_eq!(
+            retries.poll_timeout(-1, deadline - Duration::from_nanos(1)),
+            1
+        );
+        assert_eq!(retries.poll_timeout(-1, deadline), 0);
         retries.defer(["new-contended-item".into()]);
         assert_eq!(retries.at, Some(deadline), "new receipts keep the backoff");
         now = deadline;
     }
+    let now = now - ReceiptRetries::MAX_INTERVAL;
+    retries.observe_lookup(ReceiptLookup::default(), now);
+    assert_eq!(retries.poll_timeout(-1, now), 32_000);
+    retries.observe_lookup(
+        ReceiptLookup {
+            succeeded: true,
+            ..Default::default()
+        },
+        now,
+    );
+    assert_eq!(retries.poll_timeout(-1, now), 0);
+    assert!(retries.pending.contains(ITEM));
+    retries.reschedule(now, true);
+    assert_eq!(retries.at, Some(now + Duration::from_secs(2)));
     retries.reschedule(now, false);
     assert_eq!(retries.at, Some(now + Duration::from_secs(1)));
     retries.pending.clear();
     retries.reschedule(now, false);
     assert_eq!(retries.at, None);
+    assert_eq!(retries.poll_timeout(-1, now), -1);
 }
 
 #[test]
@@ -358,7 +418,7 @@ fn a_receipt_replacement_reports_when_the_store_keeps_the_existing_row() {
 
 #[test]
 fn buffered_notification_preview_reuses_the_cached_courier_classification() {
-    let fixture = Replay::with_echoes("Release approved.".into(), 1, 1, true);
+    let fixture = Replay::with_echoes("Release approved.".into(), 1, 1, EchoMode::BufferedPreview);
     fixture.writer.execute_batch("ROLLBACK").unwrap();
     fixture.send(&fixture.text);
     let attributed = until(&fixture.handle, |snapshot| {
@@ -384,21 +444,85 @@ fn buffered_notification_preview_reuses_the_cached_courier_classification() {
 }
 
 #[test]
-fn exit_repairs_more_than_one_batch_of_pending_receipts() {
-    let copies = store::WINDOW_ITEMS * 2 + 1;
-    let mut fixture = Replay::with_echoes("Release approved.".into(), 1, copies, false);
-    fixture.echo_while_locked();
+fn a_pending_buffered_notification_gets_its_sender_when_the_receipt_is_repaired() {
+    let mut fixture =
+        Replay::with_echoes("Release approved.".into(), 1, 1, EchoMode::BufferedPreview);
+    fixture.send("Earlier topic");
     until(&fixture.handle, |snapshot| {
+        snapshot.notification_preview.conversation(None) == "Earlier topic"
+    });
+    fixture.echo_while_locked();
+    fixture.send(TRANSFER_PREVIEW);
+    let pending = until(&fixture.handle, |snapshot| {
+        snapshot
+            .notification_preview
+            .response(None, crate::notifications::Kind::Succeeded)
+            == "Buffered answer."
+    });
+    assert_eq!(
+        pending.notification_preview.conversation(None),
+        "Message awaiting verification"
+    );
+    fixture.writer.execute_batch("ROLLBACK").unwrap();
+    let repaired = until(&fixture.handle, |snapshot| {
+        snapshot
+            .notification_preview
+            .conversation(None)
+            .starts_with("Message from you")
+    });
+    assert_eq!(
+        repaired
+            .notification_preview
+            .response(None, crate::notifications::Kind::Succeeded),
+        "Buffered answer."
+    );
+}
+
+#[test]
+fn a_receipt_repair_preserves_a_newer_user_topic() {
+    let mut fixture = Replay::new("Release approved.".into(), 1);
+    fixture.echo_while_locked();
+    fixture.send("Next question");
+    until(&fixture.handle, |snapshot| {
+        snapshot.notification_preview.conversation(None) == "Next question"
+    });
+    fixture.writer.execute_batch("ROLLBACK").unwrap();
+    let repaired = until(&fixture.handle, |snapshot| {
         snapshot
             .items
             .iter()
-            .any(|item| item.id == echo_id(copies - 1))
+            .any(|item| matches!(item.content, ItemContent::Delivery { .. }))
     });
+    assert_eq!(
+        repaired.notification_preview.conversation(None),
+        "Next question"
+    );
+}
+
+#[test]
+fn exit_repairs_more_than_one_batch_of_pending_receipts() {
+    let copies = store::WINDOW_ITEMS * 2 + 1;
+    let mut fixture = Replay::with_echoes("Release approved.".into(), 1, copies, EchoMode::Exit);
+    fixture.echo_while_locked();
+    let release = fixture.wait_for_exit();
     fixture.writer.execute_batch("ROLLBACK").unwrap();
+    release.send(()).unwrap();
     fixture.handle.close().unwrap();
     let store = fixture.handle.0.store.lock().unwrap();
     for index in 0..copies {
         let id = echo_id(index);
         assert!(store.recognized_receipt_content(&id).is_some(), "{id}");
     }
+}
+
+#[test]
+fn exit_tries_only_one_batch_when_receipts_remain_locked() {
+    let copies = store::WINDOW_ITEMS + 1;
+    let mut fixture = Replay::with_echoes("Release approved.".into(), 1, copies, EchoMode::Exit);
+    fixture.echo_while_locked();
+    let release = fixture.wait_for_exit();
+    release.send(()).unwrap();
+    fixture.handle.close().unwrap();
+    let store = fixture.handle.0.store.lock().unwrap();
+    assert_eq!(store.reader().receipt_reads.load(Ordering::Relaxed), 1);
 }

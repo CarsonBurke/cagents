@@ -11805,7 +11805,7 @@ fn notification_label_survives_the_actual_send_step_event_order() {
     });
     let contexts =
         crate::chat::notification::FrameContext::capture(&crate::chat::Snapshot::default())
-            .project(&step.events);
+            .project(&step.events, &Default::default());
     assert_eq!(contexts.len(), 1);
     assert_eq!(contexts[0].conversation, "Repair config_file.rs");
 }

@@ -408,6 +408,7 @@ impl RequestRaceFixture {
         // Closing ends its input, then signals it.
         let script = r#"held=
             close() {
+                trap '' TERM
                 if [ -n "$held" ]; then
                     case $1 in
                         start) printf '%s\n' "$held" ;;

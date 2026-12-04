@@ -490,7 +490,7 @@ struct Remote {
     binary_codec: std::sync::OnceLock<bool>,
     /// Open inline frames for a helper built before their current format.
     frames: std::sync::OnceLock<Arc<crate::agent_execution::mailbox::Recognizer>>,
-    receipt_presentation: Mutex<binary::ReceiptPresentation>,
+    receipt_presentation: Mutex<Arc<binary::ReceiptPresentation>>,
     desired_observe: AtomicBool,
     notified_prompt_revision: std::sync::atomic::AtomicU64,
     input_sequence: Mutex<u64>,
