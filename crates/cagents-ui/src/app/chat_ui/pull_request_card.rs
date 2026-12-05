@@ -55,11 +55,11 @@ fn summary(card: &Card, now_ms: u64) -> Element<'static, Message> {
         state_chip(card.state),
         design::caption(format!("{} #{}", card.repository, card.number))
             .class(theme::Text::Custom(design::muted_text))
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-        iced::widget::Space::new()
+            .wrapping(iced::widget::text::Wrapping::Glyph)
+            .ellipsize(iced::widget::text::Ellipsize::End(
+                iced::advanced::text::EllipsizeHeightLimit::Lines(1),
+            ))
             .width(Length::Fill)
-            .height(0)
             .into(),
     ];
     if let Some(updated) = card.updated_at {
@@ -204,14 +204,16 @@ fn status(card: &Card) -> Option<Element<'static, Message>> {
                             .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
                         let name: Element<'static, Message> =
                             match failing.url.as_deref().and_then(|url| Url::parse(url).ok()) {
-                                Some(url) => widget::button::custom(name)
-                                    .padding(0)
-                                    .class(theme::Button::Link)
-                                    .name(format!("Open the failing check {}", failing.name))
-                                    .on_press(Message::PullRequestUi(
-                                        pull_request_ui::Action::OpenCheck(url),
-                                    ))
-                                    .into(),
+                                Some(url) => {
+                                    widget::button::custom(name.class(theme::Text::Accent))
+                                        .padding(0)
+                                        .class(theme::Button::Link)
+                                        .name(format!("Open the failing check {}", failing.name))
+                                        .on_press(Message::PullRequestUi(
+                                            pull_request_ui::Action::OpenCheck(url),
+                                        ))
+                                        .into()
+                                }
                                 None => name.into(),
                             };
                         widget::row::with_children(vec![

@@ -631,17 +631,25 @@ impl Labels {
                     .find(|(_, holds, details)| *holds && field(details))
             };
             // A project's poll knows only the checks' verdict. Counts from an
-            // older read that reach the same verdict still describe them.
+            // older read still describe them when they reach the same verdict
+            // and were read since the pull request last changed, as a push
+            // that starts new checks changes it.
+            let updated_at = card.updated_at;
             let checks = current(&|details| details.checks.is_some()).map(|freshest| {
                 let Some(Checks::Verdict(verdict)) = &freshest.2.checks else {
                     return freshest;
                 };
                 current(&|details| {
-                    matches!(
-                        &details.checks,
-                        Some(counted @ Checks::Counted { .. })
-                            if counted.outcome() == Some(*verdict)
-                    )
+                    let since_change = details
+                        .read_at
+                        .zip(updated_at)
+                        .is_some_and(|(read, updated)| read >= updated);
+                    since_change
+                        && matches!(
+                            &details.checks,
+                            Some(counted @ Checks::Counted { .. })
+                                if counted.outcome() == Some(*verdict)
+                        )
                 })
                 .unwrap_or(freshest)
             });
@@ -838,10 +846,11 @@ mod tests {
         let key = pull_request(ADDRESS).unwrap();
         let mut inspected = Inspected::default();
         inspected.accept(CONVERSATION, &listed(PullRequestState::Open, 1_500), 1_500);
-        let card_polled_as = |checks| {
+        let card_polled_as = |checks, updated_at| {
             let mut project = project();
             project.replace_pull_requests(vec![SidebarPullRequest {
                 checks,
+                updated_at_unix_ms: Some(updated_at),
                 ..polled_row(project.id)
             }]);
             let mut board = Board::default();
@@ -853,7 +862,7 @@ mod tests {
 
         // The poll agrees the checks fail: the counts and the failing check
         // still read, as old as the conversation's read of them.
-        let card = card_polled_as(CheckStatus::Failing);
+        let card = card_polled_as(CheckStatus::Failing, 500);
         let Some(Checks::Counted { counts, failing }) = &card.status.checks else {
             panic!("counted checks, not {:?}", card.status.checks);
         };
@@ -865,10 +874,18 @@ mod tests {
         assert_eq!(card.read_at, Some(1_500));
 
         // The poll has since seen them pass: the counts no longer hold.
-        let card = card_polled_as(CheckStatus::Passing);
+        let card = card_polled_as(CheckStatus::Passing, 500);
         assert_eq!(
             card.status.checks,
             Some(Checks::Verdict(CheckOutcome::Passing))
+        );
+
+        // Still failing, but changed since the conversation counted: a push
+        // may have started other checks, so only the verdict holds.
+        let card = card_polled_as(CheckStatus::Failing, 1_800);
+        assert_eq!(
+            card.status.checks,
+            Some(Checks::Verdict(CheckOutcome::Failing))
         );
     }
 
