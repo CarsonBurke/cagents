@@ -52,6 +52,23 @@ require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.cla
 here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/scripts/native-evidence}" "$@"; }
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
+
+# Links a Claude Code home, waiting while the daemon, which may still be
+# restoring the session's panes, refuses with daemon_busy. That refusal comes
+# before the link is made, so asking again cannot link the home twice.
+link() {
+    local error
+    for _ in $(seq 30); do
+        # The reply is on stdout; a refusal's JSON on stderr.
+        if { error=$(evidence cli --json account link claude "$1" 2>&1 >&3); } 3>&1; then
+            return
+        fi
+        jq -e '.error.details.code == "daemon_busy"' <<<"$error" >/dev/null 2>&1 || break
+        sleep 1
+    done
+    printf '%s\n' "$error" >&2
+    return 1
+}
 scene=$here/tests/fixtures/website-scene.py
 project=$fixture/home/projects/acme-api
 
@@ -77,9 +94,9 @@ live)
     python3 -I "$scene" code "$fixture"
     python3 -I "$scene" board "$fixture"
     python3 -I "$scene" regression-turn "$fixture" "$project"
-    work=$(evidence cli --json account link claude '~/claude-work' |
+    work=$(link '~/claude-work' |
         jq -er '[.. | strings | select(startswith("claude/"))] | first')
-    evidence cli account link claude '~/claude-side' >/dev/null
+    link '~/claude-side' >/dev/null
     python3 -I "$scene" labels "$fixture"
     channel=$(evidence cli --json channel spawn --repository "$project" \
         --title 'Fix the token refresh race' | jq -er '.data.channel.id // .data.id')

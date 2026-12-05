@@ -7174,29 +7174,41 @@ impl Cagents {
                             .into(),
                     ),
                 }
+                // The login has the row's whole width, and its origin and
+                // usage share the line under it: an address has no spaces
+                // to wrap at, so beside the usage it ran under it. A long
+                // login gives way in the middle, keeping the domain that
+                // often tells two addresses apart.
+                let (usage, tone) = match &conflict {
+                    Some(conflict) => (conflict.label().to_owned(), summary.tone),
+                    // Figures for a home that has gone are stale; the state
+                    // takes the usage's place rather than fading off the
+                    // origin beside it.
+                    None if !account.usage().present => ("Unavailable".to_owned(), ChipTone::Stale),
+                    None => (summary.text, summary.tone),
+                };
                 items.push(
                     widget::column::with_children(vec![
-                        design::body(state.display_name(account)).into(),
-                        design::caption(match &conflict {
-                            Some(_) => state.account_origin(account).to_owned(),
-                            None if !account.usage().present => {
-                                format!("{} · Unavailable", state.account_origin(account))
-                            }
-                            None => state.account_origin(account).to_owned(),
-                        })
+                        crate::ui_controls::fade_text(state.display_name(account).to_owned())
+                            .edge(crate::ui_controls::FadeEdge::Middle)
+                            .width(Length::Fill)
+                            .into(),
+                        widget::row::with_children(vec![
+                            crate::ui_controls::FadeText::caption(
+                                state.account_origin(account).to_owned(),
+                            )
+                            .width(Length::Fill)
+                            .into(),
+                            design::caption(usage)
+                                .class(tone.text_class())
+                                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                                .into(),
+                        ])
+                        .spacing(space::S)
+                        .align_y(Alignment::Center)
                         .into(),
                     ])
                     .width(Length::Fill)
-                    .into(),
-                );
-                items.push(
-                    design::caption(
-                        conflict
-                            .as_ref()
-                            .map_or_else(|| summary.text, |conflict| conflict.label().to_owned()),
-                    )
-                    .class(summary.tone.text_class())
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into(),
                 );
                 widget::button::custom(
