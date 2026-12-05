@@ -3169,7 +3169,8 @@ fn start_publishing(
         && restart_launch.is_none()
         && !saved_history_only
         && session.launch.session_id.is_none()
-        && let Some(login_path) = crate::account::probe::shell_search_path()
+        && !process_launch.recipe.unset_environment.contains("PATH")
+        && let Some(login_path) = macos_login_search_path()
         && let Some(path) = combined_login_search_path(&process_launch.recipe, &login_path)
     {
         process_launch
@@ -7855,6 +7856,22 @@ fn daemon_shell_search_path(
     runtime.block_on(crate::account::probe::launch_shell_search_path(
         caller, refresh,
     ))
+}
+
+/// The cached login PATH is normally ready before startup admits a launch.
+/// Recovery-only startup defers the shell until an independent launch asks.
+#[cfg(target_os = "macos")]
+pub(super) fn macos_login_search_path() -> Option<std::ffi::OsString> {
+    use crate::account::probe;
+
+    if !probe::shell_asked() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?
+            .block_on(probe::search_path());
+    }
+    probe::shell_search_path()
 }
 
 /// Resolve the launch search path and return its baseline for upgrade checks.
