@@ -359,6 +359,95 @@ fn ready_retry_requires_exact_receipts_before_any_restoration() {
     assert!(!accepts(), "any restoration marker closes this retry");
 }
 
+#[cfg(all(target_os = "macos", feature = "host"))]
+#[test]
+fn selected_parked_ready_can_reopen_an_interrupted_workspace_before_restoration() {
+    use crate::daemon::holder_registry::Process;
+    use std::process::Stdio;
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let mut preparation = preparation(directory.path());
+    preparation.authority.source.boot_id = crate::daemon::read_boot_id().unwrap();
+    let bytes = checkpoint(&preparation, "Ready");
+    save(&preparation.authority.checkpoint_path, &bytes);
+    preparation.authority.checkpoint_hash = digest(&bytes);
+    let authority = &preparation.authority;
+    let metadata = fs::metadata(&authority.checkpoint_path).unwrap();
+    let plan = ReadyPlanEvidence {
+        authority: std::borrow::Cow::Borrowed(authority),
+        checkpoint: (metadata.dev(), metadata.ino()),
+        capture_digest: digest(b"private acknowledged inventory"),
+    };
+    let proof = crate::daemon::new_host_session_proof().unwrap();
+    let path = |stage| ready_evidence_path(authority, stage).unwrap();
+    let record_exited_claim = |stage, owner, predecessor| {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = Process::read(child.id() as i32).unwrap();
+        let claim =
+            ready_claim_record(authority, &plan.capture_digest, owner, process, predecessor);
+        save(&path(stage), &serde_json::to_vec(&claim).unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        claim
+    };
+    let record = |stage, owner| {
+        save(
+            &path(stage),
+            &serde_json::to_vec(&ReadyWorkspaceStage::new(stage, owner)).unwrap(),
+        );
+    };
+    let claim = record_exited_claim("claim", &proof, None);
+    record("effects", &proof);
+    record("init-start", &proof);
+    plan.verify_unmodified_checkpoint().unwrap();
+    let verify_owner = |proof, claim: &ReadyClaim| {
+        plan.verify_exited_cutover_claim(
+            &authority.job_request_hash,
+            &authority.checkpoint_hash,
+            &authority.source,
+            &authority.windows,
+            proof,
+            &claim.successor,
+        )
+        .unwrap();
+    };
+    verify_owner(&proof, &claim);
+    assert!(verify_ready_workspace_retry(authority, &claim).is_err());
+    let replay = || plan.selected_parked_workspace_replay();
+    assert!(replay().unwrap().is_some());
+
+    record("init-start", &authority.source);
+    assert!(replay().is_err());
+    record("init-start", &proof);
+    fs::remove_file(path("effects")).unwrap();
+    assert!(replay().is_err());
+    record("effects", &proof);
+
+    let serving = crate::daemon::new_host_session_proof().unwrap();
+    replay().unwrap().unwrap().begin_restore(&serving).unwrap();
+    assert!(replay().is_err());
+    fs::remove_file(path("restore")).unwrap();
+
+    let retry_proof = crate::daemon::new_host_session_proof().unwrap();
+    let first = digest(&fs::read(path("claim")).unwrap());
+    let retry = record_exited_claim("retry-claim", &retry_proof, Some(first));
+    verify_owner(&retry_proof, &retry);
+    record("retry-effects", &retry_proof);
+    record("retry-init-start", &retry_proof);
+    assert!(
+        replay().is_err(),
+        "an earlier interrupted claim blocks replay"
+    );
+    record("init-complete", &proof);
+    replay().unwrap().unwrap().begin_restore(&serving).unwrap();
+    assert!(replay().is_err());
+    assert_eq!(fs::read(&authority.checkpoint_path).unwrap(), bytes);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn ordinary_ready_return_requires_no_successor_evidence() {
