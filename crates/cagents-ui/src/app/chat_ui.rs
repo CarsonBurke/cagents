@@ -1957,6 +1957,8 @@ pub(super) struct State {
     capacity_offers: HashSet<CardId>,
     /// Starts refused as nonretryable before a runtime exists.
     blocked_starts: HashMap<CardId, blocked_recovery::BlockedStart>,
+    /// Fresh starts that need the daemon to acknowledge their shared source edit.
+    fresh_starts: HashMap<CardId, blocked_recovery::PendingFreshStart>,
     /// A message to resume a conversation's stopped work, held for a card
     /// reopening without a chat runtime until its conversation attaches.
     held_for_start: HashMap<CardId, HeldUpdateResume>,
@@ -2039,6 +2041,7 @@ impl Default for State {
             fresh_offers: HashSet::new(),
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),
+            fresh_starts: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
             resuming_on_attach: HashMap::new(),
@@ -13367,6 +13370,7 @@ impl Cagents {
     }
 
     pub(super) fn chat_forget(&mut self, card: CardId) {
+        self.chat_ui.fresh_starts.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
         self.forget_settled_reopening_checkpoint(card);
         self.dictation_forget(card);
@@ -13550,7 +13554,9 @@ impl Cagents {
 
     pub(super) fn chat_start_pending(&self, card: CardId) -> bool {
         // A first message held for its channel starts once that loads.
-        self.chat_start_in_flight(card) || self.first_send_held(card)
+        self.chat_start_in_flight(card)
+            || self.first_send_held(card)
+            || self.chat_ui.fresh_starts.contains_key(&card)
     }
     /// Whether `card` has a start under way that removing it must wait out.
     /// A reopened conversation still being prepared starts once that ends.
@@ -19005,8 +19011,26 @@ impl Cagents {
                         } else {
                             Task::none()
                         };
+                        // A start that lost the shared pane to a conversation
+                        // another window began shows that conversation, not
+                        // the refused one, whose only action would close it.
+                        let moved_on = self
+                            .workspace_model
+                            .views
+                            .iter()
+                            .flat_map(|view| &view.panes)
+                            .any(|pane| {
+                                pane.id == target.card
+                                    && matches!(&pane.kind, CardKind::Chat(canonical)
+                                        if self.chat_shows_replaced_conversation(target.card, canonical))
+                            });
                         return Task::batch([
                             self.drain_terminal(target.card, 0),
+                            if moved_on {
+                                self.reconcile_shared_views()
+                            } else {
+                                Task::none()
+                            },
                             cleanup,
                             running,
                             if update_refused {

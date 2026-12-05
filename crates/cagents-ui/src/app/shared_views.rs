@@ -931,6 +931,43 @@ impl State {
 }
 
 impl Cagents {
+    pub(super) fn queue_shared_fresh_chat(
+        &mut self,
+        card: CardId,
+        source: &crate::chat::Session,
+        draft: crate::chat::Session,
+    ) -> Option<uuid::Uuid> {
+        let (view, before) = self.workspace_model.views.iter().find_map(|view| {
+            view.panes
+                .iter()
+                .find(|pane| pane.id == card)
+                .map(|pane| (view, pane))
+        })?;
+        if !views::same_source_kind(&before.kind, &CardKind::Chat(source.clone())) {
+            return None;
+        }
+        let change = Change::Update {
+            before: before.clone(),
+            pane: Pane {
+                kind: CardKind::Chat(draft),
+                ..before.clone()
+            },
+        };
+        let operation = uuid::Uuid::new_v4();
+        let scope = view.scope.clone();
+        if !self.publish_model_edit(ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: view.revision,
+            operation,
+            change: change.clone(),
+        }) {
+            self.shared_views.refused(operation);
+            return None;
+        }
+        self.shared_views.pending.push((operation, scope, change));
+        Some(operation)
+    }
+
     pub(super) fn capture_view_update_source(&mut self, edit: &ModelEdit) {
         let ModelEdit::ChangeView {
             scope,
@@ -3491,6 +3528,15 @@ impl Cagents {
         let mut discarded = HashSet::new();
         let mut stale_actor = false;
         let fenced = self.fenced_panes();
+        let fresh_operations: HashSet<_> = self
+            .shared_views
+            .pending
+            .iter()
+            .filter_map(|(operation, _, change)| {
+                self.is_pending_fresh_chat_edit(change.pane_id(), *operation)
+                    .then_some(*operation)
+            })
+            .collect();
         for (operation, scope, change) in &mut self.shared_views.pending {
             let (Change::Update { before, pane }
             | Change::UpdateTerminalSource { before, pane, .. }) = change
@@ -3498,7 +3544,9 @@ impl Cagents {
                 continue;
             };
             let card = pane.id;
-            if !moving.contains(&card) {
+            // Fresh is a checked replacement of this exact shared source.
+            // Let its original receipt settle if the pane moves meanwhile.
+            if !moving.contains(&card) || fresh_operations.contains(operation) {
                 continue;
             }
             if fenced.contains(&card) {
@@ -4336,6 +4384,7 @@ impl Cagents {
         let mut pending_by_scope = HashMap::<Scope, Vec<Change>>::new();
         for (operation, scope, change) in &self.shared_views.pending {
             if !matches!(change, Change::Transfer { .. })
+                && !self.is_pending_fresh_chat_edit(change.pane_id(), *operation)
                 && !refused.contains(operation)
                 && !self
                     .shared_views
@@ -5377,14 +5426,24 @@ impl Cagents {
                         ));
                         continue;
                     }
-                    if *saved != pane.kind && !resuming {
+                    // Start a new conversation keeps the pane's allocation, so
+                    // a window still showing the stopped conversation it
+                    // replaced would otherwise keep showing it, with actions
+                    // that no longer apply to what the pane holds.
+                    let replaced = matches!(&pane.kind, CardKind::Chat(canonical)
+                        if self.chat_shows_replaced_conversation(pane.id, canonical));
+                    if replaced {
+                        self.release_replaced_conversation(pane.id);
+                    }
+                    if (*saved != pane.kind || replaced) && !resuming {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
-                        let same_session = match (&*saved, &pane.kind) {
-                            (CardKind::Terminal(a), CardKind::Terminal(b)) => a.id == b.id,
-                            (CardKind::Chat(a), CardKind::Chat(b)) => a.id == b.id,
-                            (a, b) => a == b,
-                        };
+                        let same_session = !replaced
+                            && match (&*saved, &pane.kind) {
+                                (CardKind::Terminal(a), CardKind::Terminal(b)) => a.id == b.id,
+                                (CardKind::Chat(a), CardKind::Chat(b)) => a.id == b.id,
+                                (a, b) => a == b,
+                            };
                         if !keeps_reopening
                             && let (CardKind::Chat(saved), CardKind::Chat(canonical)) =
                                 (&*saved, &pane.kind)

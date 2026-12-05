@@ -2,7 +2,7 @@
 //! a new ID; recording it in its predecessor's lineage keeps what that session
 //! owned. Rows are written before their session starts and never change.
 
-use super::Registry;
+use super::{Registry, pane_chat_starts::ResumePane};
 use crate::{
     agent_execution::{Agent, HostedSession, Lineage, Origin},
     model::TerminalId,
@@ -301,6 +301,47 @@ impl Registry {
         successor: TerminalId,
         predecessor: TerminalId,
         root: Option<TerminalId>,
+        live: impl FnMut(&[TerminalId]) -> bool,
+    ) -> Result<super::Succession, String> {
+        self.record_succession(successor, predecessor, root, None, live)
+    }
+
+    /// Reserve the pane within the lineage transaction when the Start will
+    /// arrive in a separate request. A fresh history resume has no pane claim.
+    pub(in crate::host) fn prepare_chat_successor(
+        &mut self,
+        successor: TerminalId,
+        source: &crate::chat::Session,
+        live: impl FnMut(&[TerminalId]) -> bool,
+    ) -> Result<(), String> {
+        let root = source
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.recovery_origin);
+        drop(self.record_succession(successor, source.id, root, Some(source), live)?);
+        Ok(())
+    }
+
+    /// An unrecorded conversation has no owner to inherit. Only record its
+    /// succession when the later start must hold a pane's source in place.
+    pub(in crate::host) fn prepare_unrecorded_chat_successor(
+        &mut self,
+        successor: TerminalId,
+        source: &crate::chat::Session,
+        live: impl FnMut(&[TerminalId]) -> bool,
+    ) -> Result<(), String> {
+        if ResumePane::find(&self.db, source)?.is_some() {
+            self.prepare_chat_successor(successor, source, live)?;
+        }
+        Ok(())
+    }
+
+    fn record_succession(
+        &mut self,
+        successor: TerminalId,
+        predecessor: TerminalId,
+        root: Option<TerminalId>,
+        prepared: Option<&crate::chat::Session>,
         mut live: impl FnMut(&[TerminalId]) -> bool,
     ) -> Result<super::Succession, String> {
         let mut succession = super::Succession::begin(successor, predecessor);
@@ -318,7 +359,17 @@ impl Registry {
         // source. A fresh retry may replace that preparation only while the
         // pane's actual current allocation is quiescent. An already-recorded
         // successor above is a replay and never gets this authority.
-        let pane_current = self.pane_chat_allocation(predecessor)?;
+        let resume_pane = prepared
+            .map(|source| ResumePane::find(&self.db, source))
+            .transpose()?
+            .flatten();
+        let pane_current = if prepared.is_some() {
+            resume_pane
+                .and_then(|pane| pane.current)
+                .filter(|current| !current.as_uuid().is_nil())
+        } else {
+            self.pane_chat_allocation(predecessor)?
+        };
         let pane_predecessor = pane_current.unwrap_or(predecessor);
         if pane_predecessor != predecessor
             && (super::in_succession(pane_predecessor)
@@ -353,7 +404,25 @@ impl Registry {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if super::pane_chat_starts::allocation_in(&tx, predecessor)? != pane_current {
+        let current_resume_pane = prepared
+            .map(|source| ResumePane::find(&tx, source))
+            .transpose()?
+            .flatten();
+        if let Some(refused) = super::pane_chat_starts::prepared_resume(&tx, predecessor)? {
+            let moved_on = prepared.is_some() && current_resume_pane.is_none();
+            if refused || moved_on {
+                if !refused {
+                    super::pane_chat_starts::refuse_prepared_resume(&tx, predecessor)?;
+                    tx.commit().map_err(|error| error.to_string())?;
+                }
+                return Err("This pane moved on to another conversation before this one started. Nothing was started.".into());
+            }
+        }
+        let binding_changed = match prepared {
+            Some(_) => current_resume_pane != resume_pane,
+            None => super::pane_chat_starts::allocation_in(&tx, predecessor)? != pane_current,
+        };
+        if binding_changed {
             return Err("This pane changed while its successor was being prepared".into());
         }
         if pane_predecessor != predecessor
@@ -385,9 +454,15 @@ impl Registry {
         if pane_predecessor != predecessor {
             succession.list(pane_predecessor);
         }
-        let advanced = super::pane_chat_starts::advance(&tx, pane_predecessor, successor)?;
-        if pane_current.is_some() && advanced == 0 {
-            return Err("This pane changed while its successor was being prepared".into());
+        if let Some(source) = prepared {
+            if let Some(pane) = resume_pane {
+                pane.record(&tx, source, successor)?;
+            }
+        } else {
+            let advanced = super::pane_chat_starts::advance(&tx, pane_predecessor, successor)?;
+            if pane_current.is_some() && advanced == 0 {
+                return Err("This pane changed while its successor was being prepared".into());
+            }
         }
         tx.commit().map_err(|error| error.to_string())?;
         succession.lineage = lineage;

@@ -2078,6 +2078,9 @@ impl Cagents {
         projection = projection.widen(self.settle_observed_run(&mut tasks));
         phase.mark("run_settle");
         self.observed_run = enclosing;
+        if enclosing.is_none() {
+            tasks.push(self.settle_fresh_chat_starts());
+        }
         (Task::batch(tasks), projection)
     }
 
@@ -2145,6 +2148,16 @@ impl Cagents {
             task
         } else {
             Task::batch([task, settled])
+        };
+        let task = if self.observed_run.is_some() {
+            task
+        } else {
+            let fresh = self.settle_fresh_chat_starts();
+            if fresh.units() == 0 {
+                task
+            } else {
+                Task::batch([task, fresh])
+            }
         };
         (task, projection.widen(settled_projection))
     }
@@ -2841,6 +2854,7 @@ impl Cagents {
                     let closed =
                         matches!(change, Change::Remove { .. } | Change::RemoveSource { .. })
                             .then(|| change.pane_id());
+                    let fresh = self.is_pending_fresh_chat_edit(change.pane_id(), operation);
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
                     // The error is the registry's own wording, or a resend's
                     // deadline; the trace keeps it, and the person is told
@@ -2850,9 +2864,11 @@ impl Cagents {
                         return self.reconcile_shared_views();
                     }
                     let Some(card) = closed else {
-                        self.status = Some(TransientNotice::warning(
-                            super::shared_views::PANE_CHANGE_NOT_SAVED,
-                        ));
+                        self.status = Some(TransientNotice::warning(if fresh {
+                            error.as_str()
+                        } else {
+                            super::shared_views::PANE_CHANGE_NOT_SAVED
+                        }));
                         return self.reconcile_shared_views();
                     };
                     let projected = self.reconcile_shared_views();

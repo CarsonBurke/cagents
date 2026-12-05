@@ -238,6 +238,17 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            // Schema 46 expects every pane binding to record a first send.
+            // The saved views still describe legacy panes. Keep a nonempty
+            // owner for typed panes: the receipt alone cannot prove it never ran.
+            47 => tx
+                .execute_batch(
+                    "DELETE FROM pane_chat_starts WHERE candidate='null';
+                     UPDATE pane_chat_starts SET current_allocation=json_extract(candidate,'$.id')
+                     WHERE current_allocation='00000000-0000-0000-0000-000000000000';
+                     DROP TABLE pane_chat_prepared_resumes;",
+                )
+                .map_err(|error| error.to_string())?,
             46 => {
                 super::command_runs::downgrade(&tx)?;
                 super::commands::downgrade(&tx)?;
@@ -480,6 +491,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -516,6 +528,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         44 => &FORTY_FOUR,
         45 => &FORTY_FIVE,
         46 => &FORTY_SIX,
+        47 => &FORTY_SEVEN,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1466,7 +1479,8 @@ mod tests {
             // records agent browser panes, schema 40 records the agent
             // runs an update stops or carries, and schema 41 those that
             // carry on a turn an update stopped. Schema 42 remembers which
-            // local draft each first send consumed.
+            // local draft each first send consumed. Schema 47 records prepared
+            // and refused resumes separately from first-send candidates.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1484,6 +1498,7 @@ mod tests {
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "local_pane_chat_drafts",
+                "pane_chat_prepared_resumes",
                 "deleted_channels",
                 "agent_runs_by_message",
                 "agent_runs_unfinished_by_agent",
@@ -1534,6 +1549,7 @@ mod tests {
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "local_pane_chat_drafts",
+                "pane_chat_prepared_resumes",
                 "deleted_channels",
                 "chat_pane_successions",
                 "agent_run_continuations",
@@ -2008,7 +2024,7 @@ mod tests {
         let _clear = Clear;
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

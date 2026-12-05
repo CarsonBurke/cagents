@@ -1,10 +1,12 @@
 //! Recovery from a permanent refusal, without retrying the refused source.
 use super::*;
 
-pub(in crate::app) const HEADLINE: &str = "This conversation can't be reopened safely.";
+pub(in crate::app) const HEADLINE: &str = "This conversation didn’t open.";
 pub(in crate::app) const RESTART_HEADLINE: &str =
     "This conversation can't be reopened until you restart this computer.";
 pub(super) const DRAFT_HEADLINE: &str = "This conversation couldn't start.";
+pub(in crate::app) const REPLACED_ELSEWHERE: &str = "Another window started a new conversation in this tab. The earlier conversation is still in History.";
+pub(in crate::app) const REPLACED_KEEPS_MESSAGE: &str = "Your unsent message is kept.";
 pub(super) const DRAFT_GUIDANCE: &str = "Your message is kept. Copy it into a new conversation, or see Details for why this one couldn't start.";
 pub(super) const FRESH_EXPLANATION: &str = "Starts a new conversation in this tab, keeping any unsent message; closing the tab discards it. The old conversation isn't deleted, but this tab stops pointing at it.";
 pub(super) const RESTART_GUIDANCE: &str = "Leave this tab open and restart this computer when convenient. The next time cagents starts, it reopens the conversation here, with any unsent message.";
@@ -36,6 +38,23 @@ pub(super) const UNSENDABLE_UNTIL_FRESH: Unsendable = Unsendable {
 pub(super) const UNSENDABLE: Unsendable = Unsendable {
     placeholder: "This conversation can't take new messages",
 };
+
+pub(super) struct PendingFreshStart {
+    pub(super) registry: uuid::Uuid,
+    operation: uuid::Uuid,
+    pub(super) draft: chat::Session,
+}
+
+#[cfg(test)]
+impl PendingFreshStart {
+    pub(super) fn for_test(registry: uuid::Uuid, draft: chat::Session) -> Self {
+        Self {
+            registry,
+            operation: uuid::Uuid::new_v4(),
+            draft,
+        }
+    }
+}
 
 /// Why a refused conversation's composer sends nothing, in its empty field;
 /// Enter and Send say it at the composer too (see `Runtime::send_refusal`).
@@ -753,7 +772,7 @@ impl Cagents {
                 Action::FreshCloseFinished(
                     target,
                     Box::new(source.clone()),
-                    Box::new(requested),
+                    Box::new(requested.clone()),
                     Ok(()),
                 ),
             )
@@ -792,10 +811,149 @@ impl Cagents {
         }
         // Only checked retirement commits the new pointer. Stashing the
         // composer here preserves unsent text and attachments without sending.
-        self.chat_forget(target.card);
-        self.cards.insert(target.card, CardRuntime::Loading);
-        self.replace_chat_conversation(target.card, replacement.clone());
-        self.start_chat(target.card, replacement, chat::Intent::Start, None, false)
+        let shared = self.shared_views.has_observed_chat(target.card)
+            || self
+                .workspace_model
+                .views
+                .iter()
+                .any(|view| view.panes.iter().any(|pane| pane.id == target.card));
+        if !shared {
+            self.chat_forget(target.card);
+            self.cards.insert(target.card, CardRuntime::Loading);
+            self.replace_chat_conversation(target.card, replacement.clone());
+            return self.start_chat(target.card, replacement, chat::Intent::Start, None, false);
+        }
+
+        // Keep the stopped pane and unsent composer until the daemon accepts
+        // its replacement. The model edit and the start use different connections.
+        if let Some(operation) =
+            self.queue_shared_fresh_chat(target.card, &requested, replacement.clone())
+        {
+            self.chat_ui.fresh_starts.insert(
+                target.card,
+                PendingFreshStart {
+                    registry: self.workspace_model.identity,
+                    operation,
+                    draft: replacement,
+                },
+            );
+        } else {
+            self.status = Some(TransientNotice::warning(
+                "The shared conversation couldn't be replaced. Try starting a new one again.",
+            ));
+        }
+        Task::none()
+    }
+
+    /// Whether `card` still shows a stopped conversation that its shared pane
+    /// has since replaced, as Start a new conversation in another window
+    /// does. The pane keeps its allocation, so only the conversation its
+    /// provider named tells the two apart. A start or close under way here
+    /// settles first; a live conversation is never taken down this way.
+    pub(in crate::app) fn chat_shows_replaced_conversation(
+        &self,
+        card: CardId,
+        canonical: &chat::Session,
+    ) -> bool {
+        if self.chat_start_pending(card)
+            || self.chat_ui.phases.contains_key(&card)
+            || self.holds_reopen(card)
+        {
+            return false;
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return false;
+        };
+        let shown = &runtime.session;
+        let stopped =
+            runtime.start_blocked.is_some() || runtime.disconnected || runtime.provider_stopped();
+        stopped
+            && shown.id == canonical.id
+            && shown.launch.session_id.is_some()
+            && shown.launch.session_id != canonical.launch.session_id
+            && !chat::is_confirmed_identity_update(shown, canonical)
+            && !chat::is_retained_resume_successor(shown, canonical)
+    }
+
+    /// Lets go of the stopped conversation `card` showed before another
+    /// window replaced it, so the pane attaches to what it holds now. What
+    /// the reader was composing opens in the new conversation's composer, as
+    /// Start a new conversation in this window would keep it. The notice
+    /// carries no key: attaching the new conversation settles the card's
+    /// attach notices, and this one explains that attachment.
+    pub(in crate::app) fn release_replaced_conversation(&mut self, card: CardId) {
+        self.chat_ui.blocked_starts.remove(&card);
+        self.chat_ui.fresh_offers.remove(&card);
+        self.chat_ui.capacity_offers.remove(&card);
+        // The text was written to a different conversation, so it is never
+        // mistaken for a repeat of the new conversation's first message.
+        self.carry_unsent_chat(card, false);
+        let kept = self.chat_ui.drafts.contains_key(&card)
+            || self.chat_ui.draft_attachments.contains_key(&card);
+        self.status = Some(TransientNotice::warning(if kept {
+            format!("{REPLACED_ELSEWHERE} {REPLACED_KEEPS_MESSAGE}")
+        } else {
+            REPLACED_ELSEWHERE.to_owned()
+        }));
+    }
+
+    pub(in crate::app) fn is_pending_fresh_chat_edit(
+        &self,
+        card: CardId,
+        operation: uuid::Uuid,
+    ) -> bool {
+        self.chat_ui.fresh_starts.get(&card).is_some_and(|pending| {
+            pending.registry == self.workspace_model.identity && pending.operation == operation
+        })
+    }
+
+    pub(in crate::app) fn settle_fresh_chat_starts(&mut self) -> Task<Message> {
+        if self.chat_ui.fresh_starts.is_empty() || self.workspace_write_admission().is_none() {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for (card, pending) in std::mem::take(&mut self.chat_ui.fresh_starts) {
+            if pending.registry != self.workspace_model.identity {
+                continue;
+            }
+            let still_open = self
+                .card_state(card)
+                .is_some_and(|state| state.existence.is_open()
+                    && matches!(&state.kind, CardKind::Chat(current) if current.id == pending.draft.id));
+            if !still_open {
+                continue;
+            }
+            if self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(operation, _, _)| *operation == pending.operation)
+            {
+                self.chat_ui.fresh_starts.insert(card, pending);
+                continue;
+            }
+            let draft_kind = CardKind::Chat(pending.draft.clone());
+            let published = self
+                .workspace_model
+                .views
+                .iter()
+                .flat_map(|view| &view.panes)
+                .find(|pane| {
+                    pane.id == card
+                        && crate::workspace_model::views::same_source_kind(&draft_kind, &pane.kind)
+                })
+                .and_then(|pane| match &pane.kind {
+                    CardKind::Chat(session) => Some(session.clone()),
+                    _ => None,
+                });
+            if let Some(saved) = published {
+                self.chat_forget(card);
+                self.cards.insert(card, CardRuntime::Loading);
+                self.replace_chat_conversation(card, saved.clone());
+                tasks.push(self.start_chat(card, saved, chat::Intent::Start, None, false));
+            }
+        }
+        Task::batch(tasks)
     }
 }
 

@@ -2213,6 +2213,10 @@ impl HostState {
     }
 
     pub(super) fn is_live(&self, id: &TerminalId) -> bool {
+        self.chat_spawning.contains_key(id) || self.is_live_without_chat_reservation(id)
+    }
+
+    pub(super) fn is_live_without_chat_reservation(&self, id: &TerminalId) -> bool {
         self.terminals
             .get(id)
             .is_some_and(|record| record.running || !record.handle.is_completed())
@@ -2221,7 +2225,6 @@ impl HostState {
                 .chats
                 .get(id)
                 .is_some_and(|record| record.handle.owns_work() || record.returning_terminal)
-            || self.chat_spawning.contains_key(id)
             || self.chat_handoffs.contains_key(id)
             || self.native_actor_startups.contains_key(id)
             || self.native_closing.contains_key(id)

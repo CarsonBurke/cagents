@@ -65,7 +65,9 @@ mod pane_chat_starts;
 pub(super) use native_actor::NativeActorEvent;
 pub(super) use native_actor_retirement::{NativeActorOwnership, NativeActorRetirement};
 pub(crate) use pane_chat_starts::Succession;
-pub(super) use pane_chat_starts::{Binding as PaneChatBinding, in_succession};
+pub(super) use pane_chat_starts::{
+    Binding as PaneChatBinding, in_succession, is_saved_resume_source,
+};
 mod navigation;
 mod project_order;
 #[cfg(test)]
@@ -82,7 +84,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 46;
+const SCHEMA_VERSION: u32 = 47;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -1624,6 +1626,10 @@ fn migrate_through(
         commands::migrate(tx)?;
         command_runs::migrate(tx)?;
         schema::migration_checkpoint(46)?;
+    }
+    if version < 47 && target >= 47 {
+        pane_chat_starts::migrate_prepared_resumes(tx)?;
+        schema::migration_checkpoint(47)?;
     }
     Ok(())
 }

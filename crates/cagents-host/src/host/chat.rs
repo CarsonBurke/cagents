@@ -2644,7 +2644,9 @@ fn start_with_execution(
         None,
         None,
     )?;
-    let response = start.into_response(host)?;
+    // Keep the startup reservation while clearing its receipt. A provider can
+    // exit immediately after attachment, and the pane may then be replaced.
+    let (response, _published) = start.into_response(host)?;
     finish_start(host, id, &response);
     Ok(response)
 }
@@ -2653,6 +2655,7 @@ fn finish_start(host: &SharedHost, id: TerminalId, response: &ServerResponse) {
     // An update that stopped this conversation's failed restart reported it
     // as needing a reopen. Starting it again is that reopen.
     if matches!(response, ServerResponse::ChatAttached { session, .. } if session.id == id) {
+        pane_start::finish_prepared_resume(host, id);
         super::state::retire_stopped_upgrade_chat(host, id);
     }
 }
@@ -2665,10 +2668,13 @@ enum StartPublication {
 }
 
 impl StartPublication {
-    fn into_response(self, host: &SharedHost) -> Result<ServerResponse, ProtocolError> {
+    fn into_response(
+        self,
+        host: &SharedHost,
+    ) -> Result<(ServerResponse, Option<PublishedStart>), ProtocolError> {
         match self {
-            Self::Attached(response, _) => Ok(response),
-            Self::Confirming(mut pending) => pending.wait(host),
+            Self::Attached(response, published) => Ok((response, published)),
+            Self::Confirming(mut pending) => pending.wait(host).map(|response| (response, None)),
         }
     }
 }
@@ -2768,6 +2774,11 @@ fn start_publishing(
     }
     // Reserve before provider/account initialization. Pending owners recovered above
     // use their own exact reservation through restore.
+    if pane.is_none() {
+        // A request that has already lost its pane should not stop an idle
+        // provider to make room. Recheck after reserving to fence a concurrent edit.
+        pane_start::reject_stale_prepared_resume(host, session.id)?;
+    }
     let mut admission = capacity::Reservation::new_with_source(
         host,
         &session,
@@ -5292,7 +5303,7 @@ pub(in crate::host) fn resume_direct(
             ..current
         },
     )?;
-    let response = start_publishing(
+    let (response, published) = start_publishing(
         host,
         client,
         session,
@@ -5307,6 +5318,7 @@ pub(in crate::host) fn resume_direct(
         Some((&ended, &resume, retry_origin)),
     )?
     .into_response(host)?;
+    drop(published);
     if let ServerResponse::ChatAttached { session, .. } = &response {
         super::agent_execution::follow_restart(host, session);
     }
@@ -5531,6 +5543,9 @@ impl RetainedStart {
                 // Restore owns cleanup of a rejected replacement. The exact
                 // hosted attachment owns the helper once this guard is gone.
                 retained_actor::forget_startup(host, &self.source, &self.context);
+                if result.is_ok() {
+                    pane_start::finish_prepared_resume(host, self.source.id);
+                }
                 return result.map_err(retryable_unavailable);
             }
         };
@@ -5899,6 +5914,7 @@ fn prepare_resume(
     source: Session,
     queue: Option<&mut Option<chat::ExitedQueue>>,
 ) -> Result<Session, ProtocolError> {
+    pane_start::reject_stale_prepared_resume(host, source.id)?;
     if let Some(session) = floor_history::prepare_resume(host, &source)? {
         return Ok(session);
     }
@@ -5997,11 +6013,21 @@ fn prepare_resume(
     } else {
         retained_resume::unstarted_for_start(host, &source).map_err(setup_error)?
     };
-    // A successor no lineage records here resumes on its own, as any
-    // conversation reopened without an owner to take over.
+    // An unrecorded successor has no agent to take over, but the pane it
+    // came from still needs to fence the later Start request.
     if unstarted == Some(retained_resume::Unstarted::Unrecorded) {
         let mut session = source;
         session.id = TerminalId::new();
+        let registry = super::agent_execution::registry(host).map_err(retryable_unavailable)?;
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .prepare_unrecorded_chat_successor(session.id, &ended, |members| {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .any_other_live(members, ended.id)
+            })
+            .map_err(retryable_unavailable)?;
         return Ok(session);
     }
     let closed =
@@ -6047,11 +6073,6 @@ fn prepare_resume(
     // authority and unfinished runs end and its agent stays open, so
     // the successor's start can take the agent over.
     super::agent_execution::stopped(host, &ended).map_err(retryable_unavailable)?;
-    let predecessor = source.id;
-    let root = source
-        .terminal
-        .as_ref()
-        .and_then(|terminal| terminal.recovery_origin);
     let mut session = source;
     session.reset_owned_codex_listener();
     session.id = TerminalId::new();
@@ -6062,17 +6083,15 @@ fn prepare_resume(
     // client starts it in a later request, which refuses it if its pane
     // has moved on (`pane_start::validate_known_allocation`).
     if let Ok(registry) = super::agent_execution::registry(host) {
-        drop(
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .succeed(session.id, predecessor, root, |members| {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .any_other_live(members, predecessor)
-                })
-                .map_err(retryable_unavailable)?,
-        );
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .prepare_chat_successor(session.id, &ended, |members| {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .any_other_live(members, ended.id)
+            })
+            .map_err(retryable_unavailable)?;
     }
     Ok(session)
 }
