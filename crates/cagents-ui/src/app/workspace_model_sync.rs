@@ -1295,15 +1295,24 @@ fn publish_with_mirror(
                 }
             }
             Err(error) => {
-                // A refusal is final: the registry rejected the edit itself, so
-                // resending it to a fresh connection would be refused
-                // identically and retrying would never stop.
+                // A pane conflict gets here only after its retry budget ran
+                // out. Reconnecting would reset that budget and block later
+                // edits even though the daemon answered every attempt.
                 if matches!(
-                    &error,
-                    ControlError::Remote {
-                        retryable: false,
-                        ..
-                    }
+                    (&request, &error),
+                    (
+                        _,
+                        ControlError::Remote {
+                            retryable: false,
+                            ..
+                        }
+                    ) | (
+                        ModelEdit::ChangeView { .. },
+                        ControlError::Remote {
+                            code: crate::terminal::ipc::ProtocolErrorCode::ViewConflict,
+                            ..
+                        }
+                    )
                 ) {
                     *pending = None;
                     if matches!(
