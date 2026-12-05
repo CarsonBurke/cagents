@@ -304,8 +304,17 @@ if [ "$DMG" -eq 1 ]; then
     sign "$DMG_APP"
     codesign --verify --strict "$DMG_APP" || fail 'signature check failed for the disk image app'
     ln -s /Applications "$DMG_ROOT/Applications"
-    hdiutil create -srcfolder "$DMG_ROOT" -volname Cagents -format UDZO "$WORK_DIR/$DMG_NAME" \
-        || fail 'could not create the disk image'
+    # hdiutil's own estimate for -srcfolder leaves too little room for the
+    # payload, and the copy into the image then runs out of space. Size it
+    # from the payload with a quarter and 64 MiB to spare; the free space
+    # compresses away in UDZO.
+    DMG_PAYLOAD_KIB=$(du -sk "$DMG_ROOT" | sed -n '1s/[[:space:]].*//p')
+    case $DMG_PAYLOAD_KIB in
+        ''|*[!0-9]*) fail 'could not measure the disk image payload' ;;
+    esac
+    DMG_SIZE_KIB=$((DMG_PAYLOAD_KIB + DMG_PAYLOAD_KIB / 4 + 65536))
+    hdiutil create -srcfolder "$DMG_ROOT" -volname Cagents -size "${DMG_SIZE_KIB}k" -format UDZO \
+        "$WORK_DIR/$DMG_NAME" || fail 'could not create the disk image'
     sign "$WORK_DIR/$DMG_NAME"
     codesign --verify --strict "$WORK_DIR/$DMG_NAME" || fail 'signature check failed for the disk image'
     mv -f "$WORK_DIR/$DMG_NAME" "$DIST_DIR/$DMG_NAME"
