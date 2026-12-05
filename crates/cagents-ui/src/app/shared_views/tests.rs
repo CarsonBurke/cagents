@@ -11255,33 +11255,42 @@ fn settings_closed_in_a_shared_channel_stays_closed_across_view_edges() {
     assert!(closed(&app), "a view edge brought the settings pane back");
 }
 
-/// A pane shown in another project's channel than the one it works in goes
-/// back even once its channel there closed: "Move back" makes one, named
-/// after the pane, and moves the pane in once the registry has it (#6630).
-#[test]
-fn a_pane_moves_back_to_a_new_channel_of_the_project_it_works_in() {
+/// An agent working in `/home-project/<checkout>` shown in a channel of
+/// `/repo`, with `home`'s project open: what "Move back" starts from.
+fn move_back_fixture(checkout: &str) -> (Cagents, Pane, ProjectId, TestModelRequests) {
     let mut kind = moving_terminal_kind();
     let CardKind::Terminal(session) = &mut kind else {
         unreachable!("a terminal");
     };
-    session.launch.working_directory = "/home-project".into();
+    session.launch.working_directory = PathBuf::from(checkout).join("src");
     let (mut app, _, _, pane) = channel_move_fixture_with_kind(Some(kind));
+    app.workspace_model.identity = uuid::Uuid::new_v4();
     let shown = app.durable.channels[0].project_id;
     let home = ProjectId::new();
-    for (id, name, repository, checkout) in [
-        (shown, "repo", "/repo/.git", "/repo"),
-        (home, "home", "/home-project/.git", "/home-project"),
+    for (id, name, repository, checkouts) in [
+        (shown, "repo", "/repo/.git", vec!["/repo"]),
+        (
+            home,
+            "home",
+            "/home-project/.git",
+            vec!["/home-project", "/home-project-feature"],
+        ),
     ] {
         app.sidebar_model.projects.push(SidebarProject::new(
             id,
             RepositoryId::new(),
             name.into(),
             repository.into(),
-            vec![crate::sidebar::SidebarWorktree::from_durable(
-                crate::model::WorktreeId::new(),
-                checkout.into(),
-                None,
-            )],
+            checkouts
+                .into_iter()
+                .map(|checkout| {
+                    crate::sidebar::SidebarWorktree::from_durable(
+                        crate::model::WorktreeId::new(),
+                        checkout.into(),
+                        None,
+                    )
+                })
+                .collect(),
             vec![],
         ));
     }
@@ -11296,39 +11305,149 @@ fn a_pane_moves_back_to_a_new_channel_of_the_project_it_works_in() {
     let projects = app.sidebar_model.projects.clone();
     app.worktree_paths
         .refresh(&app.known_worktree_roots, &projects);
-    assert_eq!(app.pane_move_back_project(pane.id), Some(home));
     let (tx, rx) = test_model_channel();
     app.workspace_model_tx = tx;
-    drop(app.move_pane_back(pane.id, home));
-    let mut made = None;
-    while let Ok(edit) = rx.try_recv() {
-        if let ModelEdit::CreateChannel { id, repository, .. } = edit {
+    (app, pane, home, rx)
+}
+
+/// The channel "Move back" asked the registry for, and the checkout it named.
+fn requested_channel(rx: &TestModelRequests) -> Option<(ChannelId, Option<PathBuf>)> {
+    std::iter::from_fn(|| rx.try_recv().ok()).find_map(|edit| match edit {
+        ModelEdit::CreateChannel {
+            id,
+            repository,
+            checkout,
+            ..
+        } => {
             assert_eq!(repository, PathBuf::from("/home-project/.git"));
-            made = Some(id);
+            Some((id, checkout))
         }
-    }
-    let made = made.expect("a channel in the project the pane works in");
-    assert_eq!(app.shared_views.moves_awaiting_channel, [(pane.id, made)]);
+        _ => None,
+    })
+}
+
+/// The registry publishing channel `id` of the home project.
+fn publish_home_channel(app: &mut Cagents, id: ChannelId, title: &str) {
     app.workspace_model
         .channels
         .push(crate::workspace_model::ModelChannel {
-            id: made,
+            id,
             repository: "/home-project/.git".into(),
-            title: pane.title.clone(),
+            title: title.into(),
             title_source: crate::model::ChannelTitleSource::Prompt,
             ordinal: 9,
             checkout: None,
         });
-    app.workspace_model.views.push(View::empty(made));
+    if let Some(channel) = Arc::make_mut(&mut app.durable)
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == id)
+    {
+        channel.ordinal = 9;
+        channel.shared = true;
+    }
+    app.workspace_model.views.push(View::empty(id));
+}
+
+fn transfers_to(rx: &TestModelRequests, pane: CardId, to: ChannelId) -> usize {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|edit| {
+            matches!(edit, ModelEdit::ChangeView {
+                change: Change::Transfer { id, destination: Scope::Channel(destination), .. }, ..
+            } if *id == pane && *destination == to)
+        })
+        .count()
+}
+
+/// A pane shown in another project's channel than the one it works in goes
+/// back even once its channel there closed: "Move back" makes one, named
+/// after the pane, and moves the pane in once the registry has it. Asking
+/// again meanwhile makes no second channel (#6630).
+#[test]
+fn a_pane_moves_back_to_a_new_channel_of_the_project_it_works_in() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project");
+    assert_eq!(app.pane_move_back_project(pane.id), Some(home));
+    drop(app.move_pane_back(pane.id, home));
+    let (made, checkout) = requested_channel(&rx).expect("a channel where the pane works");
+    assert_eq!(checkout, None, "the project's main checkout");
+    assert_eq!(app.pane_move_back_project(pane.id), None);
+    drop(app.move_pane_back(pane.id, home));
+    assert_eq!(requested_channel(&rx), None);
+    publish_home_channel(&mut app, made, &pane.title);
     drop(app.reconcile_shared_views());
     assert!(app.shared_views.moves_awaiting_channel.is_empty());
-    let mut transfers = std::iter::from_fn(|| rx.try_recv().ok()).filter(|edit| {
-        matches!(edit, ModelEdit::ChangeView {
-            change: Change::Transfer { id, destination: Scope::Channel(to), .. }, ..
-        } if *id == pane.id && *to == made)
-    });
+    assert_eq!(transfers_to(&rx, pane.id, made), 1);
+}
+
+/// A pane working in a linked worktree goes back to a channel on that
+/// worktree, not one on the project's main checkout.
+#[test]
+fn a_pane_moves_back_to_the_checkout_it_works_in() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project-feature");
+    drop(app.move_pane_back(pane.id, home));
+    let (_, checkout) = requested_channel(&rx).expect("a channel where the pane works");
+    assert_eq!(checkout, Some(PathBuf::from("/home-project-feature")));
+}
+
+/// A channel of the project on the pane's checkout takes it back without a
+/// new one.
+#[test]
+fn a_pane_moves_back_into_an_open_channel_of_its_project() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project");
+    let open = app
+        .create_channel(
+            home,
+            "Open".into(),
+            crate::model::ChannelTitleSource::Manual,
+            None,
+        )
+        .unwrap();
+    publish_home_channel(&mut app, open, "Open");
+    drop(app.reconcile_shared_views());
+    while rx.try_recv().is_ok() {}
+    drop(app.move_pane_back(pane.id, home));
+    assert!(app.shared_views.moves_awaiting_channel.is_empty());
+    assert_eq!(transfers_to(&rx, pane.id, open), 1);
+}
+
+/// A pane the person moved elsewhere, or closed, before its channel arrived
+/// stays where they put it, and the channel made for it doesn't linger empty.
+#[test]
+fn a_channel_made_to_move_a_pane_back_retires_when_the_pane_went_elsewhere() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project");
+    drop(app.move_pane_back(pane.id, home));
+    let (made, _) = requested_channel(&rx).unwrap();
+    let elsewhere = app.workspace_model.channels[1].id;
+    drop(app.move_pane_to_channel(pane.id, elsewhere));
+    assert_eq!(transfers_to(&rx, pane.id, elsewhere), 1);
+    let source = app.workspace_model.channels[0].id;
+    let view = |id| {
+        app.workspace_model
+            .views
+            .iter()
+            .position(|view| view.scope == Scope::Channel(id))
+            .unwrap()
+    };
+    let (from, to) = (view(source), view(elsewhere));
+    let moved = app.workspace_model.views[from].panes.remove(0);
+    app.workspace_model.views[from].revision += 1;
+    app.workspace_model.views[to].panes.push(moved);
+    app.workspace_model.views[to].revision += 1;
+    app.shared_views.requested_transfers.clear();
+    publish_home_channel(&mut app, made, &pane.title);
+    drop(app.reconcile_shared_views());
+    assert!(app.shared_views.moves_awaiting_channel.is_empty());
+    let edits = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
     assert!(
-        transfers.next().is_some(),
-        "the pane moves into its new channel"
+        !edits
+            .iter()
+            .any(|edit| matches!(edit, ModelEdit::ChangeView {
+        change: Change::Transfer { destination: Scope::Channel(to), .. }, ..
+    } if *to == made))
+    );
+    assert!(
+        edits.iter().any(|edit| matches!(edit,
+            ModelEdit::RetireEmptyChannel { home, .. } if home.channel == made)),
+        "{edits:?}"
     );
 }

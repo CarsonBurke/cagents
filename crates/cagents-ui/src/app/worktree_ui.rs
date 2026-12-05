@@ -537,6 +537,15 @@ impl WorktreePathIndex {
             .find_map(|ancestor| self.first_row(ancestor))
     }
 
+    /// The project and listed checkout, a project folder or a worktree,
+    /// nearest above `directory`.
+    pub(super) fn checkout_of<'a>(&self, directory: &'a Path) -> Option<(ProjectId, &'a Path)> {
+        directory.ancestors().find_map(|ancestor| {
+            self.first_row(ancestor)
+                .map(|(project, _)| (project, ancestor))
+        })
+    }
+
     /// Every worktree row at `path`.
     pub(super) fn rows(&self, path: &Path) -> &[(ProjectId, WorktreeId)] {
         self.rows.get(path).map_or(&[], Vec::as_slice)

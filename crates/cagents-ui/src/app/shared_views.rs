@@ -438,11 +438,22 @@ impl WorkspaceReopening {
     }
 }
 
+/// A pane going back to the project it works in, waiting for the channel
+/// made for it there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AwaitedMove {
+    pub(super) card: CardId,
+    pub(super) channel: crate::model::ChannelId,
+    /// Where the pane was shown when the person chose to move it back. Moved
+    /// anywhere else since, it stays where they put it.
+    pub(super) from: Scope,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Panes going back to the project they work in, each waiting for the
     /// channel made for it there to be published (#6630).
-    pub(super) moves_awaiting_channel: Vec<(CardId, crate::model::ChannelId)>,
+    pub(super) moves_awaiting_channel: Vec<AwaitedMove>,
     pub(super) removals: HashMap<CardId, Option<removal::RemovalSource>>,
     // Full snapshots advance view/agent authority. Metadata-only folds advance
     // the outer model sequence without supplying either of these collections.
@@ -2683,14 +2694,27 @@ impl Cagents {
     /// open project's channel and its own is open too: where "Move back"
     /// takes it.
     pub(super) fn pane_move_back_project(&self, card: CardId) -> Option<ProjectId> {
-        if !self.pane_moves_across_projects(card) || self.pane_transfer_pending(card) {
+        self.pane_move_back_target(card).map(|(project, _)| project)
+    }
+
+    /// The project and listed checkout `card` works in, when "Move back" can
+    /// take it there.
+    fn pane_move_back_target(&self, card: CardId) -> Option<(ProjectId, PathBuf)> {
+        if !self.pane_moves_across_projects(card)
+            || self.pane_transfer_pending(card)
+            || self
+                .shared_views
+                .moves_awaiting_channel
+                .iter()
+                .any(|awaited| awaited.card == card)
+        {
             return None;
         }
         let shown_in = self.pane_move_shown_in(card)?;
-        let works_in = self
+        let (works_in, checkout) = self
             .card_state(card)
             .and_then(worktree_ui::card_directory)
-            .and_then(|directory| self.worktree_paths.project_of(directory))?;
+            .and_then(|directory| self.worktree_paths.checkout_of(directory))?;
         let repository = &self.sidebar_model.project(works_in)?.repository;
         (repository != shown_in
             && !self.project_ui.closed.contains(repository)
@@ -2700,16 +2724,43 @@ impl Cagents {
                 .projects
                 .iter()
                 .any(|project| &project.repository == repository))
-        .then_some(works_in)
+        .then(|| (works_in, checkout.to_path_buf()))
     }
 
-    /// Makes a channel in the project `card` works in, named after it, and
-    /// moves the pane there once the registry has it. Its channel there may
-    /// have closed when the pane moved away, as an emptied one does.
+    /// Moves `card` back to the project it works in: into a channel there on
+    /// its checkout, or into one made for it, named after it, once the
+    /// registry has that. Its channel there may have closed when the pane
+    /// moved away, as an emptied one does.
     pub(super) fn move_pane_back(&mut self, card: CardId, project: ProjectId) -> Task<Message> {
-        if self.workspace_inputs_blocked() || self.pane_move_back_project(card) != Some(project) {
+        if self.workspace_inputs_blocked() {
             return Task::none();
         }
+        let Some((works_in, checkout)) = self.pane_move_back_target(card) else {
+            return Task::none();
+        };
+        if works_in != project {
+            return Task::none();
+        }
+        let existing = self
+            .durable
+            .channels
+            .iter()
+            .filter(|channel| channel.project_id == project)
+            .filter(|channel| self.channel_directory(channel.id).as_ref() == Some(&checkout))
+            .filter(|channel| self.can_move_pane_to_channel(card, channel.id))
+            .min_by_key(|channel| channel.ordinal)
+            .map(|channel| channel.id);
+        if let Some(channel) = existing {
+            return self.move_pane_to_channel(card, channel);
+        }
+        let Some((from, _)) = self.pane_transfer_source(card) else {
+            return Task::none();
+        };
+        let from = from.scope.clone();
+        let main = self
+            .sidebar_model
+            .project(project)
+            .map(worktree_ui::project_main_checkout);
         let title = self
             .card_state(card)
             .map(|card| card.title.clone())
@@ -2718,38 +2769,53 @@ impl Cagents {
             project,
             title,
             crate::model::ChannelTitleSource::Prompt,
-            None,
+            (main.as_ref() != Some(&checkout)).then_some(checkout),
         ) else {
             return Task::none();
         };
-        self.shared_views
-            .moves_awaiting_channel
-            .push((card, channel));
+        self.shared_views.moves_awaiting_channel.push(AwaitedMove {
+            card,
+            channel,
+            from,
+        });
         self.settle_moves_awaiting_channel()
             .unwrap_or_else(Task::none)
     }
 
     /// Moves each pane waiting for its channel once the registry publishes
-    /// it, and forgets one whose channel was refused or whose pane closed.
+    /// it. A channel the pane can no longer take, because it closed, moved
+    /// elsewhere meanwhile or refuses the move, is retired again rather
+    /// than left empty.
     fn settle_moves_awaiting_channel(&mut self) -> Option<Task<Message>> {
         if self.shared_views.moves_awaiting_channel.is_empty() {
             return None;
         }
         let mut moves = Vec::new();
-        for (card, channel) in std::mem::take(&mut self.shared_views.moves_awaiting_channel) {
-            let made = self.durable.channels.iter().any(|made| made.id == channel);
-            let open = self
-                .card_state(card)
-                .is_some_and(|card| card.existence.is_open());
-            if !made || !open {
+        for awaited in std::mem::take(&mut self.shared_views.moves_awaiting_channel) {
+            let AwaitedMove {
+                card,
+                channel,
+                ref from,
+            } = awaited;
+            if !self.durable.channels.iter().any(|made| made.id == channel) {
                 continue;
             }
-            if self.workspace_model.channel(channel).is_some() {
-                moves.push(self.move_pane_to_channel(card, channel));
-            } else {
-                self.shared_views
-                    .moves_awaiting_channel
-                    .push((card, channel));
+            // Wait out what holds every move for a moment.
+            if self.workspace_model.channel(channel).is_none()
+                || self.workspace_write_held()
+                || self.pane_move_lifecycle_pending(card)
+            {
+                self.shared_views.moves_awaiting_channel.push(awaited);
+                continue;
+            }
+            let still_there = self
+                .pane_transfer_source(card)
+                .is_some_and(|(source, _)| &source.scope == from);
+            if still_there {
+                moves.push(self.start_pane_transfer(card, channel));
+            }
+            if !self.pane_transfer_pending(card) {
+                self.retire_left_channel(Some(channel));
             }
         }
         Some(Task::batch(moves))
@@ -2782,7 +2848,20 @@ impl Cagents {
         card: CardId,
         channel: crate::model::ChannelId,
     ) -> Task<Message> {
-        if self.workspace_inputs_blocked() || self.refuse_workspace_write() {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        self.start_pane_transfer(card, channel)
+    }
+
+    /// Asks the registry to move `card` into `channel`, the person having
+    /// chosen it already.
+    fn start_pane_transfer(
+        &mut self,
+        card: CardId,
+        channel: crate::model::ChannelId,
+    ) -> Task<Message> {
+        if self.refuse_workspace_write() {
             return Task::none();
         }
         if self.pane_move_lifecycle_pending(card) {
