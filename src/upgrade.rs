@@ -292,10 +292,13 @@ pub fn surviving_process(
 }
 
 /// [`surviving_process`] for a Close, which starts nothing: a process running
-/// this terminal's conversation that one of `hosted`, the terminals the
-/// daemon lists, started belongs to that terminal, whose pane keeps it, so it
-/// doesn't keep this pane. It is still a second writer, so Retry, which would
-/// start one, asks [`surviving_process`] and still refuses.
+/// this terminal's conversation whose environment names one of `hosted`, the
+/// terminals the daemon lists, belongs to that terminal, which the daemon
+/// still hosts, so it doesn't keep this pane. It is still a second writer, so
+/// Retry, which would start one, asks [`surviving_process`] and still
+/// refuses. A writer opened from this pane in a multiplexer another terminal
+/// started names that terminal too; closing this pane leaves it running
+/// there.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn surviving_process_of_terminal(
     session: &TerminalSession,
@@ -4710,6 +4713,12 @@ mod tests {
         // An empty marker names no terminal.
         assert_eq!(
             links("PATH=/bin\0CAGENTS_TERMINAL_ID=\0".into()).1,
+            Some(SurvivorLink::Conversation)
+        );
+        // Another terminal's recovery origin without its ID names no
+        // terminal the daemon lists.
+        assert_eq!(
+            links(format!("PATH=/bin\0CAGENTS_RECOVERY_ORIGIN={another}\0")).1,
             Some(SurvivorLink::Conversation)
         );
         // A replacement of this terminal carries its recovery origin.

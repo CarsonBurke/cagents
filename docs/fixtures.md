@@ -1332,7 +1332,7 @@ handoff or a crash. Start from a seed holding a saved Claude terminal that
 resumed the Ordinary conversation of
 [`cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot),
 then, in a session of either side, with `TASK` the task's directory on the
-build host:
+build host and `SIDE` the session's side, `before` or `after`:
 
 ```sh
 scripts/native-evidence --task "$TASK" drive click main --settle 3   # the saved pane
