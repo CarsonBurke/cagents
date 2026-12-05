@@ -134,7 +134,7 @@ impl Cagents {
         // As tall as the pane, it shows its tooltip beside it, level with the
         // pointer, rather than above it at the window's top edge.
         let button = crate::interaction::tooltip_beside(button, tip);
-        design::docked_primary_layer(button)
+        design::docked_primary_layer(button, false)
             .padding(space::XXS)
             .width(Length::Fixed(RAIL_WIDTH))
             .height(Length::Fill)

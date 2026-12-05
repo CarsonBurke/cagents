@@ -1212,7 +1212,7 @@ impl Cagents {
             .then_some(Message::ClosePaneInspector(card))
         });
         widget::container(
-            design::docked_primary_layer(sections)
+            design::docked_primary_layer(sections, false)
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
