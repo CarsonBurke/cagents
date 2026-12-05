@@ -922,12 +922,13 @@ impl Cagents {
                 .into(),
             new_terminal,
             crate::ui_controls::button::secondary("Close")
-                .instead("Checking…", closing)
+                .instead("Checking…", !self.close_control_enabled(card))
                 .id(control_id("close"))
                 .name("Close saved terminal pane")
                 .on_press_maybe(
-                    (!closing && allows_command(&entry.authority, Command::Close))
-                        .then(|| action(Command::Close)),
+                    (self.close_control_enabled(card)
+                        && allows_command(&entry.authority, Command::Close))
+                    .then(|| action(Command::Close)),
                 )
                 .into(),
         ]);

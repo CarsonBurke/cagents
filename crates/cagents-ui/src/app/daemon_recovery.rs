@@ -2865,6 +2865,60 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
         assert!(refusal.contains("4242"), "{refusal}");
     }
 
+    /// A saved agent terminal from before a reboot whose conversation another
+    /// pane resumed: Retry refuses it while that pane holds the conversation,
+    /// so Close must not keep it for that pane's writer, which a daemon that
+    /// adopted it after a restart doesn't count as its own process.
+    #[test]
+    fn a_conversation_another_terminal_resumed_does_not_keep_the_pane() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let conversation = "12345678-1234-4234-8234-123456789abc";
+        let mut saved = session(directory.path(), &other_boot("old"));
+        saved.launch.program = "claude".into();
+        saved.launch.arguments = vec!["--resume".into(), conversation.into()];
+        let mut resumed = session(directory.path(), &proof("current"));
+        resumed.launch = saved.launch.clone();
+        let current = proof("current");
+        resumed.continuity = TerminalContinuity::Live {
+            host_session_id: current.host_session_id.clone(),
+            boot_id: current.boot_id.clone(),
+            host_incarnation: current.host_incarnation.clone(),
+        };
+        let writer = |environment: String| {
+            let root = tempfile::tempdir().unwrap();
+            process_with(root.path(), environment);
+            let process = root.path().join("4242");
+            symlink("/usr/bin/claude", process.join("exe")).unwrap();
+            fs::write(
+                process.join("cmdline"),
+                format!("claude\0--resume\0{conversation}\0"),
+            )
+            .unwrap();
+            root
+        };
+        let served = |owner_probes| Inventory {
+            terminals: vec![descriptor(&resumed)],
+            owner_probes,
+            ..Default::default()
+        };
+
+        let theirs = writer(format!("CAGENTS_TERMINAL_ID={}", resumed.id));
+        assert_eq!(
+            prove(&saved, current.clone(), served(2), theirs.path()),
+            Ok(())
+        );
+
+        // One no Cagents terminal started may be what this one left running.
+        let unknown = writer("PATH=/bin".into());
+        let refusal = prove(&saved, current, served(1), unknown.path()).unwrap_err();
+        assert!(
+            refusal.contains("still running this terminal's conversation"),
+            "{refusal}"
+        );
+    }
+
     #[test]
     fn a_daemon_restart_on_the_same_boot_is_not_proof_while_a_process_survives() {
         let directory = tempfile::tempdir().unwrap();

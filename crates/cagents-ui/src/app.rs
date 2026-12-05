@@ -12828,11 +12828,12 @@ impl Cagents {
                             }
                             controls.push(
                                 {
+                                    let takes_press = self.close_control_enabled(id);
                                     button(&controls, "Close")
-                                        .instead("Checking…", closing)
+                                        .instead("Checking…", !takes_press)
                                         .id(card_control_id(id, "failed.close"))
                                         .name(format!("Close {}", labels.type_label))
-                                        .on_press_maybe((!closing).then_some(Message::CloseCard(id)))
+                                        .on_press_maybe(takes_press.then_some(Message::CloseCard(id)))
                                         .into()
                                 },
                             );

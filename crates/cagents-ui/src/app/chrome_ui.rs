@@ -4907,7 +4907,7 @@ impl Cagents {
                     || card_control_id(id, "close"),
                     |chrome| chrome.close_id.clone(),
                 ),
-                (!self.terminal_close_in_progress(id) || self.close_waiting_its_turn(id))
+                self.close_control_enabled(id)
                     .then_some(Message::CloseCard(id)),
             ));
         }

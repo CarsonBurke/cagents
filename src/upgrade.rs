@@ -282,13 +282,50 @@ pub fn surviving_process(
     proc_root: &Path,
     leave: &[UnreadableProcess],
 ) -> Result<Option<SurvivingProcess>, ScanError> {
+    scan_with(
+        SurvivorEvidence::new(session),
+        session,
+        owner,
+        proc_root,
+        leave,
+    )
+}
+
+/// [`surviving_process`] for a Close, which starts nothing: a process running
+/// this terminal's conversation that another Cagents terminal started belongs
+/// to that terminal, whose pane keeps it, so it doesn't keep this pane. It is
+/// still a second writer, so Retry, which would start one, asks
+/// [`surviving_process`] and still refuses.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn surviving_process_of_terminal(
+    session: &TerminalSession,
+    owner: u32,
+    proc_root: &Path,
+    leave: &[UnreadableProcess],
+) -> Result<Option<SurvivingProcess>, ScanError> {
+    let evidence = SurvivorEvidence {
+        other_terminals_are_theirs: true,
+        ..SurvivorEvidence::new(session)
+    };
+    scan_with(evidence, session, owner, proc_root, leave)
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+fn scan_with(
+    evidence: SurvivorEvidence,
+    session: &TerminalSession,
+    owner: u32,
+    proc_root: &Path,
+    leave: &[UnreadableProcess],
+) -> Result<Option<SurvivingProcess>, ScanError> {
     // Only the real process table goes with this instance's records.
     let real = proc_root == Path::new("/proc");
     #[cfg(target_os = "macos")]
     if real {
-        return surviving_darwin::scan(session, owner, leave);
+        return surviving_darwin::scan(evidence, session, owner, leave);
     }
     scan_for_survivor(
+        evidence,
         session,
         owner,
         proc_root,
@@ -305,6 +342,9 @@ pub fn surviving_process(
 struct SurvivorEvidence {
     exact_identity: Option<(crate::agent::Provider, uuid::Uuid)>,
     markers: [String; 2],
+    /// Whether a conversation writer another Cagents terminal started is that
+    /// terminal's rather than this one's survivor. Only a Close asks this.
+    other_terminals_are_theirs: bool,
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -322,7 +362,24 @@ impl SurvivorEvidence {
                     session.recovery_origin.unwrap_or(session.id)
                 ),
             ],
+            other_terminals_are_theirs: false,
         }
+    }
+
+    /// Whether a conversation writer with this environment was started in
+    /// another Cagents terminal, and so is that terminal's: it names a
+    /// terminal and carries none of this one's lineage. A replacement of this
+    /// terminal carries its recovery origin, so it is never another's. Always
+    /// false unless the scan is for a Close.
+    fn launched_in_another_terminal<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a [u8]> + Clone,
+    ) -> bool {
+        self.other_terminals_are_theirs
+            && !self.carries_marker(entries.clone())
+            && entries
+                .filter_map(|entry| entry.strip_prefix(b"CAGENTS_TERMINAL_ID="))
+                .any(|id| !id.is_empty())
     }
 
     /// Check the observed image and its own selector before treating an
@@ -670,6 +727,7 @@ enum Inspected {
 
 #[cfg(any(feature = "host", feature = "ui"))]
 fn scan_for_survivor(
+    evidence: SurvivorEvidence,
     session: &TerminalSession,
     owner: u32,
     proc_root: &Path,
@@ -680,7 +738,7 @@ fn scan_for_survivor(
     let table = settle(|| ProcessTable::read(proc_root)).map_err(ScanError::Incomplete)?;
     let boot = crate::daemon::read_boot_id()
         .map_err(|error| ScanError::Incomplete(process_error(error)))?;
-    let scan = Scan::new(session, proc_root, &table, boot);
+    let scan = Scan::new(evidence, session, proc_root, &table, boot);
     let mut incomplete = None;
     let mut unreadable = Vec::new();
     let mut pids: Vec<_> = table.parents.keys().copied().collect();
@@ -737,6 +795,7 @@ struct Scan<'a> {
 #[cfg(any(feature = "host", feature = "ui"))]
 impl<'a> Scan<'a> {
     fn new(
+        evidence: SurvivorEvidence,
         session: &'a TerminalSession,
         proc_root: &'a Path,
         table: &'a ProcessTable,
@@ -749,7 +808,7 @@ impl<'a> Scan<'a> {
             boot,
             #[cfg(target_os = "linux")]
             manager: UserManagerSession::connect(),
-            evidence: SurvivorEvidence::new(session),
+            evidence,
             unit: systemd_unit(&session.launch),
         }
     }
@@ -771,6 +830,16 @@ impl<'a> Scan<'a> {
     fn carries_marker(&self, environment: &[u8]) -> bool {
         self.evidence
             .carries_marker(environment.split(|byte| *byte == 0))
+    }
+
+    /// [`SurvivorEvidence::launched_in_another_terminal`], read from the
+    /// process's environment. One that can't be read stays this terminal's.
+    fn launched_in_another_terminal(&self, path: &Path) -> bool {
+        self.evidence.other_terminals_are_theirs
+            && fs::read(path.join("environ")).is_ok_and(|environment| {
+                self.evidence
+                    .launched_in_another_terminal(environment.split(|byte| *byte == 0))
+            })
     }
 
     fn inspect(&self, pid: u32) -> Result<Inspected, String> {
@@ -820,7 +889,10 @@ impl<'a> Scan<'a> {
         // separate so a known unit or lineage marker can still prove ownership.
         let executable_error = if self.evidence.may_own_conversation(arguments.clone()) {
             match fs::read_link(path.join("exe")) {
-                Ok(executable) if self.evidence.owns_conversation(&executable, arguments) => {
+                Ok(executable)
+                    if self.evidence.owns_conversation(&executable, arguments)
+                        && !self.launched_in_another_terminal(&path) =>
+                {
                     return Ok(Inspected::Survivor(survivor(
                         &path,
                         pid,
@@ -4560,6 +4632,83 @@ mod tests {
         }
     }
 
+    /// A saved agent terminal whose conversation another pane resumed: that
+    /// pane's writer keeps Retry from starting a second one, but is not this
+    /// terminal's survivor, so it doesn't keep this pane from closing. Only a
+    /// writer carrying this terminal's own lineage, or no terminal at all, does.
+    #[cfg(any(feature = "host", feature = "ui"))]
+    #[test]
+    fn a_writer_another_terminal_started_keeps_retry_but_not_close() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut source = checkpoint(directory.path()).terminals.remove(0).source;
+        let id = "12345678-1234-4234-8234-123456789abc";
+        source.launch.program = "claude".into();
+        source.launch.arguments = vec!["--resume".into(), id.into()];
+        let pid = u32::MAX - 1;
+        readable_process(directory.path(), pid, "S", "PATH=/bin\0", 100);
+        let process = directory.path().join(pid.to_string());
+        symlink("/usr/bin/claude", process.join("exe")).unwrap();
+        fs::write(process.join("cmdline"), format!("claude\0--resume\0{id}\0")).unwrap();
+        let another = crate::model::TerminalId::new();
+        let links = |environment: String| {
+            fs::write(process.join("environ"), environment).unwrap();
+            let link = |found: Result<Option<SurvivingProcess>, ScanError>| {
+                found.unwrap().map(|survivor| survivor.link)
+            };
+            (
+                link(surviving_process(&source, u32::MAX, directory.path(), &[])),
+                link(surviving_process_of_terminal(
+                    &source,
+                    u32::MAX,
+                    directory.path(),
+                    &[],
+                )),
+            )
+        };
+        // The pane that resumed the conversation started this writer.
+        assert_eq!(
+            links(format!(
+                "PATH=/bin\0CAGENTS_TERMINAL_ID={another}\0CAGENTS_RECOVERY_ORIGIN={another}\0"
+            )),
+            (Some(SurvivorLink::Conversation), None)
+        );
+        // Started outside Cagents, it may be what this terminal left behind.
+        assert_eq!(
+            links("PATH=/bin\0".into()),
+            (
+                Some(SurvivorLink::Conversation),
+                Some(SurvivorLink::Conversation)
+            )
+        );
+        // An empty marker names no terminal.
+        assert_eq!(
+            links("PATH=/bin\0CAGENTS_TERMINAL_ID=\0".into()).1,
+            Some(SurvivorLink::Conversation)
+        );
+        // A replacement of this terminal carries its recovery origin.
+        assert_eq!(
+            links(format!(
+                "CAGENTS_TERMINAL_ID={another}\0CAGENTS_RECOVERY_ORIGIN={}\0",
+                source.id
+            )),
+            (
+                Some(SurvivorLink::Conversation),
+                Some(SurvivorLink::Conversation)
+            )
+        );
+        // An unreadable environment can't show where it was started.
+        fs::remove_file(process.join("environ")).unwrap();
+        fs::create_dir(process.join("environ")).unwrap();
+        assert_eq!(
+            surviving_process_of_terminal(&source, u32::MAX, directory.path(), &[])
+                .unwrap()
+                .map(|survivor| survivor.link),
+            Some(SurvivorLink::Conversation)
+        );
+    }
+
     /// #2365: an unreadable process can't be ruled out, but the refusal names
     /// every one of them so a person knows what is in the way.
     #[cfg(any(feature = "host", feature = "ui"))]
@@ -4685,7 +4834,13 @@ mod tests {
         let pid = u32::MAX - 1;
         protected_process(root, pid, "ssh-agent", pid, 100);
         let table = ProcessTable::read(root).unwrap();
-        let scan = Scan::new(&source, root, &table, BootId::new("current-boot"));
+        let scan = Scan::new(
+            SurvivorEvidence::new(&source),
+            &source,
+            root,
+            &table,
+            BootId::new("current-boot"),
+        );
         assert!(matches!(
             scan.inspect(pid),
             Ok(Inspected::Unreadable(process)) if process.start == Some(100)
@@ -4706,7 +4861,13 @@ mod tests {
         readable_process(root, leader, "S", "PATH=/bin\0", 50);
         protected_process(root, pid, "ssh-agent", leader, 100);
         let table = ProcessTable::read(root).unwrap();
-        let scan = Scan::new(&source, root, &table, BootId::new("current-boot"));
+        let scan = Scan::new(
+            SurvivorEvidence::new(&source),
+            &source,
+            root,
+            &table,
+            BootId::new("current-boot"),
+        );
         assert!(matches!(scan.inspect(pid), Ok(Inspected::Unrelated)));
 
         protected_process(root, pid, "ssh-agent", pid, 200);
@@ -4734,6 +4895,7 @@ mod tests {
         set_cgroup(&login);
         let ruled_out =
             |birth: Option<LineageBirth>, namespace: Option<&str>| match scan_for_survivor(
+                SurvivorEvidence::new(&source),
                 &source,
                 u32::MAX,
                 directory.path(),
