@@ -741,6 +741,12 @@ fn process_runtime_identity(
                 return Some(identity);
             }
         }
+        #[cfg(any(target_os = "linux", test))]
+        ProcessView::Proc(root) if provider == Provider::Antigravity => {
+            if let Some(identity) = antigravity_presence_identity(root, &session_root) {
+                return Some(identity);
+            }
+        }
         _ => {}
     }
     if provider == Provider::Claude
@@ -843,6 +849,108 @@ fn linux_session_file(root: &Path, provider: Provider, expected: &Path) -> Optio
         }
     }
     identity.map(SessionIdentity::Exact)
+}
+
+/// The conversation a live Antigravity CLI is in, by the lock it holds on it.
+///
+/// `agy` keeps every conversation it has opened in this run as an open
+/// database, so those name none of them. It takes an exclusive lock on
+/// `presence/<id>.lock` for the one it is in, from its first message or
+/// `/clear` until it moves to another, where its argv keeps naming the
+/// conversation it started in, or none. One held lock is that conversation;
+/// more than one says nothing. A process holding none, as one that has not yet
+/// had a message, leaves its argv to say.
+#[cfg(all(feature = "host", any(target_os = "linux", test)))]
+fn antigravity_presence_identity(root: &Path, cli_home: &Path) -> Option<SessionIdentity> {
+    // The kernel reports open files by their resolved path, and the CLI's
+    // directory is often linked from a dotfiles checkout.
+    let canonical = |directory: &str| {
+        let path = cli_home.join(directory);
+        fs::canonicalize(&path).unwrap_or(path)
+    };
+    let presence = canonical("presence");
+    let entries = fs::read_dir(root.join("fd")).ok()?;
+    let mut identity: Option<String> = None;
+    for (index, entry) in entries.enumerate() {
+        if index == 4096 {
+            return Some(SessionIdentity::Ambiguous);
+        }
+        let Ok(entry) = entry else {
+            return Some(SessionIdentity::Ambiguous);
+        };
+        // A descriptor closed while the directory is read held nothing.
+        let Ok(path) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        if path.parent() != Some(presence.as_path()) {
+            continue;
+        }
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".lock"))
+            .filter(|id| exact_id(id))
+        else {
+            continue;
+        };
+        // Only a held lock marks the conversation; the file outlives it.
+        let Some(info) = bounded_read(root.join("fdinfo").join(entry.file_name()), 4096) else {
+            return Some(SessionIdentity::Ambiguous);
+        };
+        if !std::str::from_utf8(&info)
+            .is_ok_and(|info| info.lines().any(|line| line.starts_with("lock:")))
+        {
+            continue;
+        }
+        if identity.as_deref().is_some_and(|previous| previous != id) {
+            return Some(SessionIdentity::Ambiguous);
+        }
+        identity = Some(id.to_owned());
+    }
+    let id = identity?;
+    Some(
+        if canonical("conversations")
+            .join(format!("{id}.db"))
+            .is_file()
+        {
+            SessionIdentity::Exact(id)
+        } else {
+            SessionIdentity::Ambiguous
+        },
+    )
+}
+
+/// The conversation the live Antigravity CLI `process` is in, when it holds
+/// one, or why what it holds names no single one.
+#[cfg(feature = "host")]
+pub fn antigravity_live_conversation(
+    process: &AgentProcess,
+) -> Result<Option<String>, &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        const UNSETTLED: &str =
+            "Cagents couldn't tell which conversation Antigravity is in. Retry in a moment.";
+        let root = std::path::PathBuf::from(format!("/proc/{}", process.pid));
+        let view = ProcessView::Proc(root.clone());
+        let Some(cli_home) = Provider::Antigravity.session_root(&process.launch) else {
+            return Ok(None);
+        };
+        let identity = antigravity_presence_identity(&root, &cli_home);
+        // What a reused pid holds is another process's.
+        if view.identity().map(|(_, start)| start) != Some(process.start) {
+            return Err(UNSETTLED);
+        }
+        match identity {
+            Some(SessionIdentity::Exact(id)) => Ok(Some(id)),
+            Some(_) => Err(UNSETTLED),
+            None => Ok(None),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = process;
+        Ok(None)
+    }
 }
 
 /// The conversation Claude Code says process `pid` holds.
@@ -3097,6 +3205,130 @@ mod tests {
             environment: BTreeMap::new(),
         }
     }
+
+    /// An `agy` process, its CLI directory linked from elsewhere as a
+    /// dotfiles checkout links it, holding `presence` with each `(fd, id,
+    /// locked)` and keeping a database for each conversation in `saved`.
+    #[cfg(feature = "host")]
+    fn antigravity_fixture(
+        proc_root: &Path,
+        arguments: &[&str],
+        presence: &[(u32, &str, bool)],
+        saved: &[&str],
+    ) -> LaunchRecipe {
+        use std::os::unix::fs::symlink;
+        let home = proc_root.join("home");
+        let checkout = proc_root.join("dotfiles/antigravity-cli");
+        fs::create_dir_all(checkout.join("presence")).unwrap();
+        fs::create_dir_all(checkout.join("conversations")).unwrap();
+        fs::create_dir_all(home.join(".gemini")).unwrap();
+        symlink(&checkout, home.join(".gemini/antigravity-cli")).unwrap();
+        let mut raw = launch("agy", arguments);
+        raw.environment = BTreeMap::from([
+            ("HOME".into(), home.to_str().unwrap().into()),
+            ("PATH".into(), "/actual/bin".into()),
+        ]);
+        activity_fixture(proc_root, &raw, Path::new("/actual/bin/agy"));
+        for id in saved {
+            fs::write(checkout.join(format!("conversations/{id}.db")), b"").unwrap();
+        }
+        for (fd, id, locked) in presence {
+            let lock = checkout.join(format!("presence/{id}.lock"));
+            fs::write(&lock, b"").unwrap();
+            symlink(&lock, proc_root.join(format!("100/fd/{fd}"))).unwrap();
+            let held = if *locked {
+                "lock:\t1: FLOCK  ADVISORY  WRITE 100 00:20:1 0 EOF\n"
+            } else {
+                ""
+            };
+            fs::write(
+                proc_root.join(format!("100/fdinfo/{fd}")),
+                format!("pos:\t0\nflags:\t02100002\n{held}"),
+            )
+            .unwrap();
+        }
+        raw
+    }
+
+    #[cfg(feature = "host")]
+    fn antigravity_hint(proc_root: &Path, raw: &LaunchRecipe) -> Option<LaunchRecipe> {
+        let hint = inspect_process(proc_root, 100, 100, raw, &mut 64)
+            .unwrap()
+            .unwrap();
+        recipe_from_hint(&hint)
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn antigravity_terminal_names_the_conversation_it_holds_open() {
+        let id = "a1b2c3d4-1111-4111-8111-123456789abc";
+        let earlier = "a1b2c3d4-2222-4111-8111-123456789abc";
+        // Started bare, then given a message: only the lock names it.
+        let directory = tempfile::tempdir().unwrap();
+        let raw = antigravity_fixture(directory.path(), &[], &[(7, id, true)], &[id, earlier]);
+        let recipe = antigravity_hint(directory.path(), &raw).unwrap();
+        assert_eq!(recipe.arguments, ["--conversation", id]);
+        // Started in one conversation and cleared to another: argv is stale.
+        let directory = tempfile::tempdir().unwrap();
+        let raw = antigravity_fixture(
+            directory.path(),
+            &["--mode", "auto", "--conversation", earlier],
+            &[(7, id, true)],
+            &[id, earlier],
+        );
+        let recipe = antigravity_hint(directory.path(), &raw).unwrap();
+        assert_eq!(Provider::Antigravity.resume_id(&recipe.arguments), Some(id));
+        // Started by an alias of `--conversation`, which resumes by the flag.
+        let directory = tempfile::tempdir().unwrap();
+        let raw = antigravity_fixture(directory.path(), &["--resume", id], &[(7, id, true)], &[id]);
+        let recipe = antigravity_hint(directory.path(), &raw).unwrap();
+        assert_eq!(Provider::Antigravity.resume_id(&recipe.arguments), Some(id));
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn antigravity_terminal_without_one_held_conversation_claims_none() {
+        let id = "a1b2c3d4-1111-4111-8111-123456789abc";
+        let other = "a1b2c3d4-2222-4111-8111-123456789abc";
+        // No message yet: nothing is held, and the bare argv names nothing.
+        let directory = tempfile::tempdir().unwrap();
+        let raw = antigravity_fixture(directory.path(), &[], &[], &[]);
+        assert!(
+            antigravity_hint(directory.path(), &raw).is_none_or(|recipe| {
+                Provider::Antigravity.resume_id(&recipe.arguments).is_none()
+            })
+        );
+        // A lock file still open but no longer held is not the conversation,
+        // so the argv still says.
+        let directory = tempfile::tempdir().unwrap();
+        let raw = antigravity_fixture(
+            directory.path(),
+            &["--conversation", other],
+            &[(7, id, false)],
+            &[id, other],
+        );
+        let recipe = antigravity_hint(directory.path(), &raw).unwrap();
+        assert_eq!(
+            Provider::Antigravity.resume_id(&recipe.arguments),
+            Some(other)
+        );
+        // Two held, or one held for a conversation it never saved, prove
+        // nothing, and the stale argv must not stand in.
+        for (presence, saved) in [
+            (vec![(7, id, true), (8, other, true)], vec![id, other]),
+            (vec![(7, id, true)], vec![]),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let raw = antigravity_fixture(
+                directory.path(),
+                &["--conversation", other],
+                &presence,
+                &saved,
+            );
+            assert!(antigravity_hint(directory.path(), &raw).is_none());
+        }
+    }
+
     #[test]
     fn selected_account_removals_survive_all_resume_paths() {
         let mut original = launch(

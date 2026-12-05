@@ -32,7 +32,9 @@ pub fn exact_session(
     match process.provider {
         Provider::Claude => claude::exact_session(&process.launch, process.pid)
             .map_err(|_| "Claude could not report an unambiguous live session through `claude agents --json`.".into()),
-        Provider::Codex | Provider::Omp | Provider::Antigravity | Provider::Muse => Ok(None),
+        Provider::Antigravity => crate::model::agent_recovery::antigravity_live_conversation(process)
+            .map_err(str::to_owned),
+        Provider::Codex | Provider::Omp | Provider::Muse => Ok(None),
     }
 }
 
