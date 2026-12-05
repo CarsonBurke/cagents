@@ -2483,17 +2483,17 @@ fn parse_publication(
     parsed
         .markdown
         .set_reference_definitions(references.clone());
-    match parsed.source.advance_append(body, growing) {
-        markdown_source::Step::Append(text) => parsed.markdown.push_str(&text),
-        markdown_source::Step::Restart(text) => {
-            let scope = parsed.markdown.scope().clone();
-            let mut markdown = markdown::Content::new();
-            markdown.set_scope(scope);
-            markdown.set_labels(labels.clone());
-            markdown.set_reference_definitions(references);
-            markdown.push_str(&text);
-            parsed.markdown = markdown;
-        }
+    if let Some(text) = parsed
+        .source
+        .advance_into(body, growing, &mut parsed.markdown)
+    {
+        let scope = parsed.markdown.scope().clone();
+        let mut markdown = markdown::Content::new();
+        markdown.set_scope(scope);
+        markdown.set_labels(labels.clone());
+        markdown.set_reference_definitions(references);
+        markdown.push_str(&text);
+        parsed.markdown = markdown;
     }
     if cancelled.load(Ordering::Relaxed) {
         return Err("Message loading was cancelled.".into());

@@ -32,7 +32,7 @@ pub use cosmic::widget::markdown::{HeadingLevel, Settings, Style};
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
 use std::{
-    borrow::BorrowMut,
+    borrow::{BorrowMut, Cow},
     cell::RefCell,
     collections::{HashMap, HashSet},
     mem,
@@ -255,6 +255,30 @@ impl Content {
             return;
         }
         self.open_fence = None;
+        self.reparse(markdown);
+    }
+
+    /// Replaces what was parsed from byte `from` of the source on with
+    /// `markdown`, which is cheap when `from` is in the unfinished block the
+    /// parser reads again anyway. Returns `false`, changing nothing, when it
+    /// is not, and only a whole parse can.
+    pub fn replace_from(&mut self, from: usize, markdown: &str) -> bool {
+        let Some(keep) = from
+            .checked_sub(self.state.leftover_origin)
+            .filter(|keep| self.state.leftover.is_char_boundary(*keep))
+        else {
+            return false;
+        };
+        self.state.leftover.truncate(keep);
+        self.open_plain = false;
+        self.open_fence = None;
+        self.pending_spaces = 0;
+        self.reparse(markdown);
+        true
+    }
+
+    /// Parses the unfinished block again, with `markdown` after it.
+    fn reparse(&mut self, markdown: &str) {
         // Append to last leftover text
         let mut leftover = std::mem::take(&mut self.state.leftover);
         leftover.push_str(markdown);
@@ -786,9 +810,67 @@ enum Inline {
     /// [`SpanBuffer::push_math`]. The formula itself is the paragraph's
     /// [`Inlines::formulas`] entry for the run, which keeps runs small.
     Math {
-        /// Whether it was written `$$…$$`, which it copies as.
-        display: bool,
+        /// What it was written in, which it copies as.
+        delimiters: Delimiters,
     },
+}
+
+/// The delimiters a formula was written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delimiters {
+    /// `$…$`
+    Dollar,
+    /// `$$…$$`
+    Dollars,
+    /// `\(…\)`
+    Parentheses,
+    /// `\[…\]`
+    Brackets,
+}
+
+impl Delimiters {
+    /// The math the parser read as `tex`, which [`super::markdown_source`]
+    /// hands over in dollar signs around TeX's own delimiters when they
+    /// were written, and the delimiters it was written in.
+    fn of(tex: &str, display: bool) -> (Self, Cow<'_, str>) {
+        let tex = math_source(tex);
+        let (open, close, written, dollars) = if display {
+            ("\\[", "\\]", Self::Brackets, Self::Dollars)
+        } else {
+            ("\\(", "\\)", Self::Parentheses, Self::Dollar)
+        };
+        let inner = tex
+            .strip_prefix(open)
+            .and_then(|tex| tex.strip_suffix(close))
+            .map(str::to_owned);
+        match inner {
+            Some(inner) => (written, Cow::Owned(inner)),
+            None => (dollars, tex),
+        }
+    }
+
+    fn open(self) -> &'static str {
+        match self {
+            Self::Dollar => "$",
+            Self::Dollars => "$$",
+            Self::Parentheses => "\\(",
+            Self::Brackets => "\\[",
+        }
+    }
+
+    fn close(self) -> &'static str {
+        match self {
+            Self::Dollar => "$",
+            Self::Dollars => "$$",
+            Self::Parentheses => "\\)",
+            Self::Brackets => "\\]",
+        }
+    }
+
+    /// `tex` in these delimiters, as it was written.
+    fn around(self, tex: &str) -> String {
+        format!("{}{tex}{}", self.open(), self.close())
+    }
 }
 
 /// Where a paragraph's pull request links put their glyphs, and what Copy
@@ -1580,12 +1662,11 @@ impl SpanBuffer {
         });
     }
 
-    /// `formula`, written in `$$` when `display`, as a run of its TeX on
-    /// one line.
+    /// `formula`, written in `delimiters`, as a run of its TeX on one line.
     fn push_math(
         &mut self,
         formula: Arc<math::Formula>,
-        display: bool,
+        delimiters: Delimiters,
         attributes: Attributes,
         link: Option<Uri>,
     ) {
@@ -1605,7 +1686,7 @@ impl SpanBuffer {
                 code: false,
                 ..attributes
             },
-            inline: Some(Inline::Math { display }),
+            inline: Some(Inline::Math { delimiters }),
         });
         self.formulas.push(formula);
     }
@@ -1614,6 +1695,20 @@ impl SpanBuffer {
         self.text.clear();
         self.runs.clear();
         self.formulas.clear();
+    }
+
+    /// Drops the white space ending the text so far, such as the line break
+    /// before display math, which ends the paragraph there.
+    fn trim_end(&mut self) {
+        let kept = self.text.trim_end().len();
+        self.text.truncate(kept);
+        let mut start = 0;
+        self.runs.retain_mut(|run| {
+            run.end = run.end.min(kept);
+            let empty = run.end == start && run.inline.is_none();
+            start = run.end;
+            !empty
+        });
     }
 
     /// Whether the text so far is nothing but white space.
@@ -1925,17 +2020,13 @@ fn with_formulas(
     let mut start = 0;
     for (index, run) in runs.iter().enumerate() {
         let from = mem::replace(&mut start, run.end);
-        let Some(Inline::Math { display }) = run.inline else {
+        let Some(Inline::Math { delimiters }) = run.inline else {
             continue;
         };
         let Some(formula) = formulas.next() else {
             break;
         };
-        let delimiter = if display { "$$" } else { "$" };
-        copies.push((
-            from..run.end,
-            Uri::from(format!("{delimiter}{}{delimiter}", formula.source)),
-        ));
+        copies.push((from..run.end, Uri::from(delimiters.around(&formula.source))));
         placed.push((index, formula));
     }
     let inlines = inlines.map(Arc::unwrap_or_clone).unwrap_or_default();
@@ -2542,20 +2633,28 @@ fn parse_with<'a>(
                 strikethrough,
                 code: false,
             };
-            let tex = unescaped(&tex);
+            let (delimiters, tex) = Delimiters::of(&tex, false);
             // A closing dollar sign straight before a digit is a price, as
             // in "from $5 to $10" written "$5-$10" (Pandoc's rule), and one
             // straight before a letter is a shell variable, as in
             // "$PATH:$HOME"; math ends a word.
-            let not_math = markdown[source.end..]
-                .chars()
-                .next()
-                .is_some_and(char::is_alphanumeric);
+            let not_math = delimiters == Delimiters::Dollar
+                && markdown[source.end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
             // Alt text is plain text.
             if not_math || image.is_some() {
-                spans.push(format!("${tex}$").into(), attributes, link.clone());
+                spans.push(delimiters.around(&tex).into(), attributes, link.clone());
             } else {
-                push_formula(&mut spans, &tex, false, false, attributes, link.clone());
+                push_formula(
+                    &mut spans,
+                    &tex,
+                    false,
+                    delimiters,
+                    attributes,
+                    link.clone(),
+                );
             }
             None
         }
@@ -2567,9 +2666,9 @@ fn parse_with<'a>(
                 strikethrough,
                 code: false,
             };
-            let tex = unescaped(&tex);
+            let (delimiters, tex) = Delimiters::of(&tex, true);
             if image.is_some() {
-                spans.push(format!("$${tex}$$").into(), attributes, link.clone());
+                spans.push(delimiters.around(&tex).into(), attributes, link.clone());
                 return None;
             }
             // A heading, a table cell or a link has no room for a block of its
@@ -2578,11 +2677,18 @@ fn parse_with<'a>(
                 || link.is_some()
                 || matches!(stack.last(), Some(Scope::Table { .. }));
             if in_line {
-                push_formula(&mut spans, &tex, false, true, attributes, link.clone());
+                push_formula(
+                    &mut spans,
+                    &tex,
+                    false,
+                    delimiters,
+                    attributes,
+                    link.clone(),
+                );
                 return None;
             }
             let Some(formula) = math::typeset(&tex, true) else {
-                push_formula(&mut spans, &tex, true, true, attributes, None);
+                push_formula(&mut spans, &tex, true, delimiters, attributes, None);
                 return None;
             };
             // Display math is a block of its own, wherever in a paragraph
@@ -2591,10 +2697,11 @@ fn parse_with<'a>(
             if spans.is_blank() {
                 spans.clear();
             } else {
+                spans.trim_end();
                 let text = spans.finish(true);
                 RefCell::borrow_mut(&inline_items).push(Item::Paragraph(text));
             }
-            spans.push_math(formula, true, attributes, None);
+            spans.push_math(formula, delimiters, attributes, None);
             let text = spans.finish(true);
             RefCell::borrow_mut(&inline_items).push(Item::Paragraph(text));
             after_display = true;
@@ -2657,23 +2764,21 @@ fn parse_with<'a>(
     })
 }
 
-/// `tex`, written in `$$` when `written_display`, typeset in display or
-/// text style, or its source in its delimiters set as code when it cannot
-/// be typeset.
+/// `tex`, written in `delimiters`, typeset in display or text style, or its
+/// source in its delimiters set as code when it cannot be typeset.
 fn push_formula(
     spans: &mut SpanBuffer,
     tex: &str,
     display: bool,
-    written_display: bool,
+    delimiters: Delimiters,
     attributes: Attributes,
     link: Option<Uri>,
 ) {
     match math::typeset(tex, display) {
-        Some(formula) => spans.push_math(formula, written_display, attributes, link),
+        Some(formula) => spans.push_math(formula, delimiters, attributes, link),
         None => {
-            let delimiter = if written_display { "$$" } else { "$" };
             spans.push(
-                format!("{delimiter}{tex}{delimiter}").into(),
+                delimiters.around(tex).into(),
                 Attributes {
                     code: true,
                     ..attributes
@@ -2684,15 +2789,35 @@ fn push_formula(
     }
 }
 
-/// `tex` without the backslash [`super::markdown_source`] escapes each
-/// `<` outside code with, which math, read verbatim, would otherwise keep.
+/// `tex` as it was written, from math as [`super::markdown_source`] hands
+/// it over: with the line ends of display math it put on one line back,
+/// and without the backslash it escapes each `<` outside code with, which
+/// math, read verbatim, would otherwise keep.
+fn math_source(tex: &str) -> Cow<'_, str> {
+    use super::markdown_source::{CRLF, LINE};
+    let tex = unescaped(tex);
+    if !tex.contains([LINE, CRLF]) {
+        return tex;
+    }
+    let mut lines = String::with_capacity(tex.len() + 4);
+    for character in tex.chars() {
+        match character {
+            LINE => lines.push('\n'),
+            CRLF => lines.push_str("\r\n"),
+            _ => lines.push(character),
+        }
+    }
+    Cow::Owned(lines)
+}
+
+/// `tex` without the backslash the rewrite escapes each `<` with.
 ///
 /// The rewrite leaves a `<` after an odd run of backslashes: one it escaped
 /// had an even run, and one already escaped an odd run. TeX has no `\<`, so
 /// the odd run is taken to be the rewrite's.
-fn unescaped(tex: &str) -> std::borrow::Cow<'_, str> {
+fn unescaped(tex: &str) -> Cow<'_, str> {
     if !tex.contains("\\<") {
-        return std::borrow::Cow::Borrowed(tex);
+        return Cow::Borrowed(tex);
     }
     let mut out = String::with_capacity(tex.len());
     let mut backslashes = 0;
@@ -2707,7 +2832,7 @@ fn unescaped(tex: &str) -> std::borrow::Cow<'_, str> {
         };
         out.push(character);
     }
-    std::borrow::Cow::Owned(out)
+    Cow::Owned(out)
 }
 
 /// A paragraph's spans with its bare web addresses and file positions made
@@ -3012,8 +3137,15 @@ mod tests {
     /// The paragraphs `markdown` is shown as: each one's text, and its
     /// text as Copy gives it.
     fn math_paragraphs(markdown: &str) -> Vec<(String, String, usize, bool)> {
-        Content::parse(markdown)
-            .items()
+        shown_paragraphs(&Content::parse(markdown))
+    }
+
+    fn shown_paragraphs(content: &Content) -> Vec<(String, String, usize, bool)> {
+        shown_items(content.items())
+    }
+
+    fn shown_items(items: &[Item]) -> Vec<(String, String, usize, bool)> {
+        items
             .iter()
             .filter_map(|item| match item {
                 Item::Paragraph(text) | Item::Heading(_, text) => Some(text),
@@ -3034,6 +3166,119 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// An answer as the chat shows it once it has ended.
+    fn answer(body: &str) -> Vec<(String, String, usize, bool)> {
+        math_paragraphs(&super::super::markdown_source::rewrite(body))
+    }
+
+    #[test]
+    fn tex_delimiters_are_typeset_and_copy_as_written() {
+        assert_eq!(
+            answer("Energy \\(E = mc^2\\) and \\( \\alpha_i \\)."),
+            [(
+                "Energy E = mc^2 and \\alpha_i.".to_owned(),
+                "Energy \\(E = mc^2\\) and \\( \\alpha_i \\).".to_owned(),
+                2,
+                false
+            )]
+        );
+        assert_eq!(
+            answer("The sum\n\\[\n\\sum_{i=1}^n i\n\\]\nis quadratic."),
+            [
+                ("The sum".to_owned(), "The sum".to_owned(), 0, false),
+                (
+                    "\\sum_{i=1}^n i".to_owned(),
+                    "\\[\n\\sum_{i=1}^n i\n\\]".to_owned(),
+                    1,
+                    true
+                ),
+                (
+                    "is quadratic.".to_owned(),
+                    "is quadratic.".to_owned(),
+                    0,
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            answer("Inline \\[ x^2 \\] display."),
+            answer("Inline $$ x^2 $$ display.")
+                .into_iter()
+                .map(|(plain, copied, formulas, display)| (
+                    plain,
+                    copied.replace("$$ x^2 $$", "\\[ x^2 \\]"),
+                    formulas,
+                    display
+                ))
+                .collect::<Vec<_>>()
+        );
+        // What Markdown writers mean literally reads as it did.
+        for body in [
+            "Call f\\(x\\), match \\(.*\\), and escape \\( and \\).",
+            "See \\[1\\] and \\[x\\] done.",
+        ] {
+            assert_eq!(answer(body), math_paragraphs(body), "{body:?}");
+        }
+    }
+
+    /// Lines inside display math that Markdown would read as a list item,
+    /// a heading or a paragraph break stay TeX (#6655).
+    #[test]
+    fn display_math_over_lines_is_not_read_as_markdown_blocks() {
+        for (body, copied) in [
+            (
+                "$$\n\\begin{aligned}\n- a &= b \\\\\n+ c &= d\n\\end{aligned}\n$$\n",
+                "$$\n\\begin{aligned}\n- a &= b \\\\\n+ c &= d\n\\end{aligned}\n$$",
+            ),
+            (
+                "> \\[\n> x\n> = \\frac{1}{2}\n> \\]\n",
+                "\\[\nx\n= \\frac{1}{2}\n\\]",
+            ),
+        ] {
+            let content = Content::parse(&super::super::markdown_source::rewrite(body));
+            let quoted = match content.items() {
+                [Item::Quote(items)] => items.as_slice(),
+                items => items,
+            };
+            let paragraphs = shown_items(quoted);
+            assert!(
+                paragraphs
+                    .iter()
+                    .any(|(_, copy, formulas, display)| copy == copied
+                        && *formulas == 1
+                        && *display),
+                "{body:?}: {paragraphs:?}"
+            );
+        }
+    }
+
+    /// However the answer is cut, streaming it shows what parsing it whole
+    /// does, and a formula that closes is read again from where it opened.
+    #[test]
+    fn streamed_tex_delimiters_end_as_the_whole_answer_does() {
+        use super::super::markdown_source::Source;
+        let body = "Intro with \\(x_1\\) and a regex \\(.*\\).\n\nThen\n\\[\n- a \\\\\n+ b\n\\]\nafter \\(y\\) end\n\n$$\n# c\n$$\n";
+        let whole = answer(body);
+        for step in [1, 2, 3, 5, 8] {
+            let mut source = Source::default();
+            let mut content = Content::new();
+            let mut end = 0;
+            while end < body.len() {
+                end = (end + step).min(body.len());
+                while !body.is_char_boundary(end) {
+                    end += 1;
+                }
+                if let Some(text) = source.advance_into(&body[..end], true, &mut content) {
+                    content = Content::parse(&text);
+                }
+            }
+            if let Some(text) = source.advance_into(body, false, &mut content) {
+                content = Content::parse(&text);
+            }
+            assert_eq!(shown_paragraphs(&content), whole, "steps of {step}");
+        }
     }
 
     #[test]
@@ -3150,7 +3395,7 @@ mod tests {
         assert_eq!(
             math_paragraphs("The sum $$\\sum_{i=1}^n i$$ is quadratic."),
             [
-                ("The sum ".to_owned(), "The sum ".to_owned(), 0, false),
+                ("The sum".to_owned(), "The sum".to_owned(), 0, false),
                 (
                     "\\sum_{i=1}^n i".to_owned(),
                     "$$\\sum_{i=1}^n i$$".to_owned(),
@@ -3207,11 +3452,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             shown,
-            [
-                "paragraph Objective: ",
-                "paragraph J = \\sum r",
-                "list of 1"
-            ]
+            ["paragraph Objective:", "paragraph J = \\sum r", "list of 1"]
         );
     }
 
@@ -3446,9 +3687,7 @@ mod tests {
                 ],
             ),
         ] {
-            let (super::super::markdown_source::Step::Append(source)
-            | super::super::markdown_source::Step::Restart(source)) =
-                super::super::markdown_source::Source::default().advance(body, false);
+            let source = super::super::markdown_source::rewrite(body);
             assert_eq!(
                 native_outline(Content::parse(&source).items()),
                 expected,

@@ -33,6 +33,23 @@
 //! closed, and until then the span is taken to close. Where that turns out
 //! wrong the caller is told to parse the answer again, which is rare and
 //! always right.
+//!
+//! Math in TeX's own delimiters, `\(…\)` inline and `\[…\]` display, is
+//! the third. Markdown reads `\(` as an escaped parenthesis, so the parser
+//! would show `(a+b)`; it is handed `$\(a+b\)$` instead, which it reads as
+//! math written in parentheses. Display math that runs over several lines,
+//! in either spelling, is handed over on one line, the line ends kept as
+//! [`LINE`] and [`CRLF`], so that a line inside it that reads as a list item
+//! or a heading stays TeX. Whether a delimiter opens math is known once it
+//! closes; until then it is shown as written, with its backslash, and when
+//! it closes the caller is told to parse again from where it opened, which
+//! is in the paragraph still being parsed.
+
+/// What a line end inside display math is handed over as, so that the math
+/// stays on one line of Markdown. The parser turns it back into the line end.
+pub const LINE: char = '\u{2028}';
+/// A `\r\n` line end inside display math.
+pub const CRLF: char = '\u{2029}';
 
 /// The fence an indented block is given. Longer than any fence an answer is
 /// likely to quote, since the block's own lines could otherwise close it.
@@ -46,6 +63,9 @@ pub enum Step {
     /// The whole document again, because what was handed over for the end of
     /// the answer no longer begins what that end became.
     Restart(String),
+    /// What was handed over from byte `from` on, which was in the answer's
+    /// unfinished end, is to be replaced by `text`.
+    Replace { from: usize, text: String },
 }
 
 /// The rewrite of one answer, resumable from the last line it was sure of.
@@ -55,6 +75,8 @@ pub struct Source {
     /// The bytes of the answer that were whole lines read for good, which is
     /// all `blocks` has been told about.
     consumed: usize,
+    /// How much was handed over for those lines.
+    settled: usize,
     /// What was handed over for the lines past `consumed`.
     tail: String,
     /// Whether those lines were read as they are only because the answer may
@@ -90,6 +112,28 @@ impl Source {
             return Step::Append(suffix.to_owned());
         }
         self.advance(body, open)
+    }
+
+    /// Advances over `body` as [`Self::advance_append`] does and hands the
+    /// result to `markdown`, the parse of what was handed over so far.
+    /// Returns the whole document when it has to be parsed again instead.
+    pub fn advance_into(
+        &mut self,
+        body: &str,
+        open: bool,
+        markdown: &mut super::markdown::Content,
+    ) -> Option<String> {
+        match self.advance_append(body, open) {
+            Step::Append(text) => {
+                markdown.push_str(&text);
+                None
+            }
+            Step::Replace { from, text } if markdown.replace_from(from, &text) => None,
+            Step::Replace { .. } => match self.restart(body, open) {
+                Step::Append(text) | Step::Restart(text) | Step::Replace { text, .. } => Some(text),
+            },
+            Step::Restart(text) => Some(text),
+        }
     }
 
     pub fn retained_capacity(&self) -> usize {
@@ -133,13 +177,19 @@ impl Source {
                 settled = text.len();
             }
         }
-        // The lines read for good begin with the ones that were not, so what
-        // was handed over for those has to begin what they became.
-        if !text.starts_with(&self.tail) {
-            return self.restart(body, open);
-        }
+        // What was handed over for the lines not read for good has to begin
+        // what they became. Where it does not, the parser is told to replace
+        // it from where the two part.
+        let base = self.settled;
+        self.settled += settled;
+        let shared = common_prefix(&text, &self.tail);
+        let step = if shared == self.tail.len() {
+            None
+        } else {
+            Some(base + shared)
+        };
         let tail = text[settled..].to_owned();
-        text.drain(..self.tail.len());
+        text.drain(..step.map_or(self.tail.len(), |_| shared));
         self.tail = tail;
         self.seen = body.len();
         self.literal_tail = body.get(self.consumed..).is_some_and(|raw| {
@@ -147,7 +197,10 @@ impl Source {
                 && !raw.contains('\n')
                 && raw.chars().next().is_some_and(char::is_alphabetic)
         });
-        Step::Append(text)
+        match step {
+            Some(from) => Step::Replace { from, text },
+            None => Step::Append(text),
+        }
     }
 
     /// Whether the answer's end was read on the assumption that more follows,
@@ -174,17 +227,28 @@ impl Source {
     fn restart(&mut self, body: &str, open: bool) -> Step {
         *self = Self::default();
         match self.advance(body, open) {
-            Step::Append(text) | Step::Restart(text) => Step::Restart(text),
+            Step::Append(text) | Step::Restart(text) | Step::Replace { text, .. } => {
+                Step::Restart(text)
+            }
         }
     }
 }
 
+/// The length of the longest prefix `a` and `b` share, at a character
+/// boundary of both.
+fn common_prefix(a: &str, b: &str) -> usize {
+    let mut shared = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+    while !a.is_char_boundary(shared) {
+        shared -= 1;
+    }
+    shared
+}
+
 /// The whole of `body`, an answer that has ended, as the parser is to be
 /// given it.
-#[cfg(test)]
-pub(crate) fn rewrite(body: &str) -> String {
+pub fn rewrite(body: &str) -> String {
     match Source::default().advance(body, false) {
-        Step::Append(text) | Step::Restart(text) => text,
+        Step::Append(text) | Step::Restart(text) | Step::Replace { text, .. } => text,
     }
 }
 
@@ -255,6 +319,30 @@ struct Blocks {
     /// The length of the backtick run that opened a code span the paragraph's
     /// last line left open, or zero.
     span: usize,
+    /// Display math the paragraph's last line opened and left open.
+    display: Option<Display>,
+}
+
+/// Display math that runs on over the lines after the one that opened it.
+#[derive(Debug, Clone, Copy)]
+struct Display {
+    closer: Closer,
+    /// How many block quotes it was opened inside. Its lines are all in them.
+    quote: usize,
+    /// Whether its end has arrived, so that it is math, handed over on one
+    /// line. Until then its lines are handed over as text.
+    closed: bool,
+}
+
+/// What closes math.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closer {
+    /// `\)`, of math opened by `\(`.
+    Parenthesis,
+    /// `\]`, of math opened by `\[`.
+    Bracket,
+    /// `$$`.
+    Dollars,
 }
 
 impl Default for Blocks {
@@ -267,6 +355,7 @@ impl Default for Blocks {
             ended_block: None,
             quote: 0,
             span: 0,
+            display: None,
         }
     }
 }
@@ -304,6 +393,11 @@ impl Blocks {
             if fence.quote == 0 {
                 self.items.retain(|column| *column <= indent);
             }
+        }
+        if let Some(display) = self.display.take()
+            && let Some(read) = self.display_line(text, ending, display, beyond, out)
+        {
+            return read;
         }
         // Outside a fence the white space ending a line means nothing until
         // something follows it, and what follows decides what the line is.
@@ -425,6 +519,8 @@ impl Blocks {
             // a code span left open in either does not run on.
             following: (!trimmed.starts_with('#') && !text.contains('|'))
                 .then_some(beyond.following),
+            quote,
+            content_start: Some(text.len() - trimmed.len()),
         };
         self.blank = false;
         self.ended_block = (trimmed.is_empty() || (can_open_block && single_line_block(trimmed)))
@@ -445,13 +541,123 @@ impl Blocks {
             // Front matter in the other spelling. Pluses mean nothing else at
             // the start of a line, so an escaped one reads the same.
             out.push_str("++\\+");
-            inline(rest, &mut self.span, prose, out)
+            inline(
+                rest,
+                &mut self.span,
+                &mut self.display,
+                Prose {
+                    content_start: None,
+                    ..prose
+                },
+                out,
+            )
         } else {
-            inline(text, &mut self.span, prose, out)
+            inline(text, &mut self.span, &mut self.display, prose, out)
         };
-        out.push_str(ending);
+        self.end_line(ending, out);
         read
     }
+
+    /// Ends a line of prose: with its line end, or within display math it
+    /// opened, with what stands for it.
+    fn end_line(&self, ending: &str, out: &mut String) {
+        match self.display {
+            Some(Display { closed: true, .. }) => out.push(joined(ending)),
+            _ => out.push_str(ending),
+        }
+    }
+
+    /// Writes a line after one that opened display math, or returns `None`
+    /// when the line has left it and is read as any other.
+    fn display_line(
+        &mut self,
+        text: &str,
+        ending: &str,
+        display: Display,
+        beyond: Beyond<'_>,
+        out: &mut String,
+    ) -> Option<Read> {
+        let (quote, quoted) = quote_prefix(text, usize::MAX);
+        let inner = text[quoted..].trim_start();
+        if quote != display.quote || inner.trim_end().is_empty() {
+            return None;
+        }
+        self.blank = false;
+        self.ended_block = None;
+        self.span = 0;
+        self.quote = quote;
+        let prose = Prose {
+            complete: beyond.complete,
+            open: beyond.open,
+            block_start: None,
+            following: Some(beyond.following),
+            quote,
+            content_start: None,
+        };
+        if !display.closed {
+            // Shown as text until it closes, with nothing in it read as the
+            // start of a block, which would only last until then.
+            out.push_str(&text[..text.len() - inner.len()]);
+            let inner = if beyond.complete {
+                inner
+            } else {
+                inner.trim_end()
+            };
+            if let Some(at) = block_marker(inner) {
+                out.push_str(&inner[..at]);
+                out.push('\\');
+                inline(&inner[at..], &mut 0, &mut None, prose, out);
+            } else {
+                inline(inner, &mut 0, &mut None, prose, out);
+            }
+            self.display = Some(display);
+            out.push_str(ending);
+            return Some(Read::Open);
+        }
+        // Its end was found ahead, so this line is in it, as far as the
+        // closing delimiter if it holds it.
+        let Some(end) = Tex::default().read(inner, display.closer, true) else {
+            out.push_str(inner);
+            self.display = Some(display);
+            self.end_line(ending, out);
+            return Some(if beyond.complete {
+                Read::Final
+            } else {
+                Read::Open
+            });
+        };
+        let end = end + 2;
+        out.push_str(&inner[..end]);
+        if display.closer == Closer::Bracket {
+            out.push_str("$$");
+        }
+        let read = inline(&inner[end..], &mut self.span, &mut self.display, prose, out);
+        self.end_line(ending, out);
+        Some(read)
+    }
+}
+
+/// What stands for `ending`, a line end inside display math.
+fn joined(ending: &str) -> char {
+    if ending == "\r\n" { CRLF } else { LINE }
+}
+
+/// Where the marker is that would make `line`, inside display math shown as
+/// text, start a block: a list item, a heading, a quote, a rule or a table.
+fn block_marker(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    match bytes.first()? {
+        b'-' | b'+' | b'*' | b'#' | b'>' | b'=' | b'|' | b'_' | b'~' => Some(0),
+        b'0'..=b'9' => {
+            let digits = run_while(bytes, u8::is_ascii_digit);
+            matches!(bytes.get(digits), Some(b'.' | b')')).then_some(digits)
+        }
+        _ => None,
+    }
+}
+
+fn run_while(bytes: &[u8], test: impl Fn(&u8) -> bool) -> usize {
+    bytes.iter().take_while(|byte| test(byte)).count()
 }
 
 impl Fence {
@@ -641,9 +847,15 @@ struct Prose<'a> {
     complete: bool,
     open: bool,
     block_start: Option<usize>,
-    /// The lines after this one, where a code span it leaves open could run
-    /// on into them.
+    /// The lines after this one, where a code span or display math it leaves
+    /// open could run on into them.
     following: Option<&'a str>,
+    /// How many block quotes the line is in.
+    quote: usize,
+    /// Where the line's text starts, after its quote and list markers, if
+    /// this is the whole line. Display math opened there with `$$` may run on
+    /// over the lines after it.
+    content_start: Option<usize>,
 }
 
 /// Writes a line of prose with every `<` that would start a tag escaped.
@@ -652,7 +864,13 @@ struct Prose<'a> {
 /// before left open, and is left as this line leaves it. A span that is not
 /// closed on its own line runs on if a later line of the paragraph closes it,
 /// and is otherwise a backtick and nothing more.
-fn inline(text: &str, span: &mut usize, prose: Prose<'_>, out: &mut String) -> Read {
+fn inline(
+    text: &str,
+    span: &mut usize,
+    display: &mut Option<Display>,
+    prose: Prose<'_>,
+    out: &mut String,
+) -> Read {
     let bytes = text.as_bytes();
     let (mut at, mut copied) = (0, 0);
     if *span > 0 {
@@ -670,6 +888,78 @@ fn inline(text: &str, span: &mut usize, prose: Prose<'_>, out: &mut String) -> R
     let mut read = Read::Final;
     while at < bytes.len() {
         match bytes[at] {
+            b'\\' if matches!(bytes.get(at + 1), Some(b'(' | b'[')) => {
+                let closer = if bytes[at + 1] == b'(' {
+                    Closer::Parenthesis
+                } else {
+                    Closer::Bracket
+                };
+                match math(text, at, closer, prose) {
+                    Math::Inline(end) => {
+                        // `$\(…\)$` or `$$\[…\]$$`: math, which the parser
+                        // knows was written in TeX's delimiters.
+                        let dollars = if closer == Closer::Bracket { "$$" } else { "$" };
+                        out.push_str(&text[copied..at]);
+                        out.push_str(dollars);
+                        out.push_str(&text[at..end]);
+                        out.push_str(dollars);
+                        (at, copied) = (end, end);
+                    }
+                    Math::Lines => {
+                        out.push_str(&text[copied..at]);
+                        out.push_str("$$");
+                        out.push_str(&text[at..]);
+                        *display = Some(Display {
+                            closer,
+                            quote: prose.quote,
+                            closed: true,
+                        });
+                        return read;
+                    }
+                    Math::Unknown => {
+                        // Shown as written until it is known to be math.
+                        out.push_str(&text[copied..at]);
+                        out.push_str("\\\\");
+                        copied = at;
+                        at += 2;
+                        read = Read::Open;
+                        if closer == Closer::Bracket {
+                            *display = Some(Display {
+                                closer,
+                                quote: prose.quote,
+                                closed: false,
+                            });
+                        }
+                    }
+                    Math::Not => at += 2,
+                }
+            }
+            b'$' if prose.content_start == Some(at)
+                && bytes.get(at + 1) == Some(&b'$')
+                && bytes.get(at + 2) != Some(&b'$') =>
+            {
+                match math(text, at, Closer::Dollars, prose) {
+                    Math::Lines => {
+                        out.push_str(&text[copied..]);
+                        *display = Some(Display {
+                            closer: Closer::Dollars,
+                            quote: prose.quote,
+                            closed: true,
+                        });
+                        return read;
+                    }
+                    Math::Unknown => {
+                        read = Read::Open;
+                        *display = Some(Display {
+                            closer: Closer::Dollars,
+                            quote: prose.quote,
+                            closed: false,
+                        });
+                        at += 2;
+                    }
+                    Math::Inline(_) | Math::Not => at += 2,
+                }
+            }
             b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => at += 2,
             b'`' => {
                 let run = run_length(&bytes[at..], b'`');
@@ -736,6 +1026,198 @@ fn inline(text: &str, span: &mut usize, prose: Prose<'_>, out: &mut String) -> R
     }
     out.push_str(&text[copied..]);
     read
+}
+
+/// What a math delimiter in a line of prose opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Math {
+    /// Math that closes in its line, ending at this byte.
+    Inline(usize),
+    /// Display math that closes in a later line of the paragraph.
+    Lines,
+    /// Possibly math, which has not closed in what has arrived.
+    Unknown,
+    /// Not math.
+    Not,
+}
+
+/// What the delimiter at `at` in `text`, closed by `closer`, opens.
+///
+/// `\(` and `\[` are also how Markdown writes a literal parenthesis or
+/// bracket, as in prose about a regular expression, a citation \[1\] or a
+/// task box. So TeX's delimiters are math only where they are not joined to
+/// a word on the outside, hold balanced TeX that typesets, and, for `\[`
+/// in one line, have what makes it math rather than a word in brackets. `\(`
+/// holding nothing but words, as in "\( and \)", is not math either.
+fn math(text: &str, at: usize, closer: Closer, prose: Prose<'_>) -> Math {
+    let before = text[..at].chars().next_back();
+    if closer != Closer::Dollars
+        && before.is_some_and(|before| before.is_alphanumeric() || matches!(before, ']' | '!'))
+    {
+        return Math::Not;
+    }
+    let start = at + 2;
+    let mut tex = Tex::default();
+    let Some(end) = tex.read(&text[start..], closer, prose.complete || !prose.open) else {
+        // Inline math is one line, and display math over several starts with
+        // its delimiter on a line to itself.
+        if !tex.valid
+            || closer == Closer::Parenthesis
+            || (closer == Closer::Bracket && !text[start..].trim().is_empty())
+        {
+            return if tex.valid && !prose.complete && prose.open {
+                Math::Unknown
+            } else {
+                Math::Not
+            };
+        }
+        return match prose.following {
+            Some(following) if prose.complete => {
+                match display_closes(following, &mut tex, closer, prose) {
+                    Some(true) => Math::Lines,
+                    Some(false) => Math::Not,
+                    None => Math::Unknown,
+                }
+            }
+            _ if !prose.complete && prose.open => Math::Unknown,
+            _ => Math::Not,
+        };
+    };
+    if closer == Closer::Dollars {
+        // Math in one line, which the parser reads as it is.
+        return Math::Not;
+    }
+    let source = &text[start..start + end];
+    let end = start + end + 2;
+    let after = text[end..].chars().next();
+    let math = tex.balanced()
+        && after.is_none_or(|after| !after.is_alphanumeric() && !matches!(after, '(' | '['))
+        && source.contains(char::is_alphanumeric)
+        // A table's cells are split at `|` before math is read.
+        && (prose.following.is_some() || !source.contains('|'))
+        && match closer {
+            Closer::Parenthesis => !words(source),
+            _ => source.contains(['\\', '^', '_', '=', '+', '<', '>']),
+        }
+        && super::math::typeset(source, closer == Closer::Bracket).is_some();
+    if math { Math::Inline(end) } else { Math::Not }
+}
+
+/// Whether `source` is nothing but words, at least one of them longer than
+/// TeX's usual one or two letter names, so prose rather than math.
+fn words(source: &str) -> bool {
+    source
+        .chars()
+        .all(|character| character.is_ascii_alphabetic() || character == ' ')
+        && source.split(' ').any(|word| word.len() > 2)
+}
+
+/// Whether display math whose first line is read into `tex` closes in the
+/// lines `following` it, in the same paragraph and block quotes: `None`
+/// while the lines that would say have not all arrived.
+fn display_closes(
+    following: &str,
+    tex: &mut Tex,
+    closer: Closer,
+    prose: Prose<'_>,
+) -> Option<bool> {
+    // Read no further than the longest formula typeset.
+    const LIMIT: usize = 4096;
+    let mut read = 0;
+    for line in following.split_inclusive('\n') {
+        let complete = line.ends_with('\n');
+        let text = match line.strip_suffix('\n') {
+            Some(text) => text.strip_suffix('\r').unwrap_or(text),
+            None => line,
+        };
+        let (quote, quoted) = quote_prefix(text, usize::MAX);
+        let inner = text[quoted..].trim_start();
+        if quote != prose.quote || inner.trim_end().is_empty() || fence_opener(inner).is_some() {
+            // A paragraph ends at a blank line, and math with it.
+            return (complete || !prose.open).then_some(false);
+        }
+        read += line.len();
+        if read > LIMIT {
+            return Some(false);
+        }
+        if let Some(end) = tex.read(inner, closer, complete || !prose.open) {
+            let after = inner[end + 2..].chars().next();
+            return match after {
+                // What follows `\]` decides, and has not arrived.
+                None if closer == Closer::Bracket && !complete && prose.open => None,
+                _ if !tex.balanced() => Some(false),
+                Some(after)
+                    if closer == Closer::Bracket
+                        && (after.is_alphanumeric() || matches!(after, '(' | '[')) =>
+                {
+                    Some(false)
+                }
+                _ => Some(true),
+            };
+        }
+        if !tex.valid {
+            return Some(false);
+        }
+        if !complete {
+            return if prose.open { None } else { Some(false) };
+        }
+    }
+    (!prose.open).then_some(false)
+}
+
+/// TeX read up to the delimiter that closes it, as the parser will read the
+/// math it is handed: braces balanced, and no `$` or backtick inside.
+#[derive(Debug, Clone, Copy)]
+struct Tex {
+    depth: usize,
+    valid: bool,
+}
+
+impl Default for Tex {
+    fn default() -> Self {
+        Self {
+            depth: 0,
+            valid: true,
+        }
+    }
+}
+
+impl Tex {
+    /// Reads `text` up to `closer`, returning where it starts if `text` holds
+    /// it. `complete` is whether `text` is all there will be of its line.
+    fn read(&mut self, text: &str, closer: Closer, complete: bool) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() && self.valid {
+            match bytes[at] {
+                b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => {
+                    match (closer, bytes[at + 1]) {
+                        (Closer::Parenthesis, b')') | (Closer::Bracket, b']') => return Some(at),
+                        _ => at += 2,
+                    }
+                    continue;
+                }
+                b'$' if closer == Closer::Dollars && bytes.get(at + 1) == Some(&b'$') => {
+                    return Some(at);
+                }
+                // The second dollar sign of a line still arriving.
+                b'$' if closer == Closer::Dollars && at + 1 == bytes.len() && !complete => {}
+                b'$' | b'`' => self.valid = false,
+                b'{' => self.depth += 1,
+                b'}' => match self.depth.checked_sub(1) {
+                    Some(depth) => self.depth = depth,
+                    None => self.valid = false,
+                },
+                _ => {}
+            }
+            at += 1;
+        }
+        None
+    }
+
+    fn balanced(&self) -> bool {
+        self.valid && self.depth == 0
+    }
 }
 
 /// Where the code span opened by a run of `run` backticks ends: just past the
@@ -931,16 +1413,12 @@ mod tests {
     fn verified_plain_appends_do_not_rewrite_the_unfinished_line_again() {
         let mut source = Source::default();
         let mut body = "Answer".to_owned();
-        let mut given = match source.advance(&body, true) {
-            Step::Append(text) | Step::Restart(text) => text,
-        };
+        let mut given = unfinished(&body);
+        source.advance(&body, true);
         let rewritten = source.rewritten_bytes;
         for _ in 0..10000 {
             body.push_str(" ordinary α text");
-            match source.advance_append(&body, true) {
-                Step::Append(text) => given.push_str(&text),
-                Step::Restart(text) => given = text,
-            }
+            take(source.advance_append(&body, true), &mut given);
         }
         assert_eq!(source.rewritten_bytes, rewritten);
         assert_eq!(given, body);
@@ -956,13 +1434,8 @@ mod tests {
             "---\nnext",
         ] {
             body.push_str(suffix);
-            match source.advance_append(&body, true) {
-                Step::Append(text) => given.push_str(&text),
-                Step::Restart(text) => given = text,
-            }
-            let expected = match Source::default().advance(&body, true) {
-                Step::Append(text) | Step::Restart(text) => text,
-            };
+            take(source.advance_append(&body, true), &mut given);
+            let expected = unfinished(&body);
             assert_eq!(
                 given, expected,
                 "syntax/newlines return to the normal rewrite: {suffix:?}"
@@ -1211,13 +1684,29 @@ mod tests {
         "> quoted <b>\n> \n> - item <c>\n>\n> ```\n> <code>\n> ```\n> \n\nafter <d>\n",
         "- ```\n  <a>\n```\n> ```\n<x>\n```\nVec<std::string> <br /> <https://a.b/c> <me@x.y\n",
         "## Notes\n<BR />\nfollowing\n- <br>\n  nested\n> a\n>\n> <br>\n> following\n",
+        "So \\(x^2 + y\\) and \\(\\alpha_i\\) hold, but f\\(x\\), \\(.*\\) and `\\(a\\)` do not.\n",
+        "Then\n\\[\n\\begin{cases}\n- x & x < 0 \\\\\n+ x & x \\ge 0\n\\end{cases}\n\\]\nafter <b>\r\n",
+        "> Quoted\n> \\[\n> a = \\frac{1}{2}\n> \\]\n\n$$\n1. x\n# y\n$$ done\n\n\\[\nnever\n\nclosed \\]\n",
+        "Inline \\[ \\sum_i i \\] mid, \\[1\\] cites, \\[x\\] boxes, and \\[\\frac{a}{b\\]x.\n",
     ];
 
     /// The whole of `body`, an answer that may still grow, as the parser is
     /// given it meanwhile.
     fn unfinished(body: &str) -> String {
         match Source::default().advance(body, true) {
-            Step::Append(text) | Step::Restart(text) => text,
+            Step::Append(text) | Step::Restart(text) | Step::Replace { text, .. } => text,
+        }
+    }
+
+    /// What the parser holds once it has been given `step`.
+    fn take(step: Step, given: &mut String) {
+        match step {
+            Step::Append(text) => given.push_str(&text),
+            Step::Restart(text) => *given = text,
+            Step::Replace { from, text } => {
+                given.truncate(from);
+                given.push_str(&text);
+            }
         }
     }
 
@@ -1244,10 +1733,6 @@ mod tests {
             for cut in cuts {
                 let mut source = Source::default();
                 let mut given = String::new();
-                let take = |step: Step, given: &mut String| match step {
-                    Step::Append(text) => given.push_str(&text),
-                    Step::Restart(text) => *given = text,
-                };
                 for end in &cut {
                     take(source.advance(&body[..*end], true), &mut given);
                     assert_eq!(given, unfinished(&body[..*end]), "{body:?} cut at {cut:?}");
@@ -1265,16 +1750,16 @@ mod tests {
         }
     }
 
-    /// The parser starts again only where a backtick turned out not to open
-    /// a code span. A tag that turns out to be a link or a break was kept
-    /// back until it had, however the answer was cut.
+    /// The parser reads again only where a backtick turned out not to open
+    /// a code span, and from there. A tag that turns out to be a link or a
+    /// break was kept back until it had, however the answer was cut.
     #[test]
-    fn only_a_stray_backtick_restarts_the_parse() {
+    fn only_a_stray_backtick_is_read_again() {
         let restarts = |body: &str| {
             let mut source = Source::default();
             (1..=body.len())
                 .filter(|end| body.is_char_boundary(*end))
-                .filter(|end| matches!(source.advance(&body[..*end], true), Step::Restart(_)))
+                .filter(|end| !matches!(source.advance(&body[..*end], true), Step::Append(_)))
                 .count()
         };
         assert_eq!(
@@ -1301,7 +1786,7 @@ mod tests {
         let mut source = Source::default();
         let mut advance = |body: &str, open: bool| match source.advance(body, open) {
             Step::Append(text) => (text, source.provisional()),
-            Step::Restart(text) => panic!("restarted with {text:?}"),
+            step => panic!("{step:?}"),
         };
         assert_eq!(advance("see <", true), ("see ".into(), true));
         assert_eq!(advance("see <https://exa", true), (String::new(), true));
@@ -1361,6 +1846,109 @@ mod tests {
         assert_eq!(line_break(b"<br "), Scan::Unfinished);
         assert_eq!(line_break(b"<br x>"), Scan::Nothing);
         assert_eq!(line_break(b"<br />"), Scan::Whole(6));
+    }
+
+    /// TeX's delimiters are handed over in dollar signs, display math over
+    /// several lines on one, and what Markdown writers mean literally is
+    /// left as it is.
+    #[test]
+    fn tex_delimiters_are_handed_over_as_math() {
+        for (body, expected) in [
+            ("So \\(x^2\\) holds.", "So $\\(x^2\\)$ holds."),
+            ("(\\( a_i \\)).", "($\\( a_i \\)$)."),
+            (
+                "Sum \\[ \\sum_i i \\] here.",
+                "Sum $$\\[ \\sum_i i \\]$$ here.",
+            ),
+            (
+                "Then\n\\[\na = b\n\\]\nafter\n",
+                "Then\n$$\\[\u{2028}a = b\u{2028}\\]$$\nafter\n",
+            ),
+            (
+                "\\[\r\na = 1\r\n\\]\r\n",
+                "$$\\[\u{2029}a = 1\u{2029}\\]$$\r\n",
+            ),
+            ("> \\[\n> a\n> \\]\n", "> $$\\[\u{2028}a\u{2028}\\]$$\n"),
+            (
+                "- item\n  \\[\n  - x \\\\\n  + y\n  \\] done\n",
+                "- item\n  $$\\[\u{2028}- x \\\\\u{2028}+ y\u{2028}\\]$$ done\n",
+            ),
+            ("$$\n- x\n# y\n$$\n", "$$\u{2028}- x\u{2028}# y\u{2028}$$\n"),
+        ] {
+            assert_eq!(rewrite(body), expected, "{body:?}");
+        }
+        // Not math: joined to a word, regular expressions, words, citations,
+        // task boxes, intervals, escaped backslashes, code, unbalanced or
+        // dollar-holding TeX, TeX that does not typeset, and display math
+        // a blank line or the answer's end leaves unclosed.
+        for body in [
+            "Call f\\(x\\) or \\(x\\)y.",
+            "Match \\(.*\\) or \\([^)]*\\) or \\(\\d+\\).",
+            "Escape \\( and \\) like \\(foo\\).",
+            "See \\[1\\], \\[x\\] done, \\[WIP\\], \\[0, 1\\] and \\[a\\](b).",
+            "A literal \\\\(x\\\\) backslash.",
+            "Code `\\(x\\)` and\n\n```\n\\[\nx^2\n\\]\n```\n",
+            "Braces \\(\\frac{1}{\\) and \\(a $ b\\).",
+            "Bad \\(\\undefinedmacro\\) here.",
+            "\\[\nnever\n\nclosed \\]\n",
+            "\\[\nstill open",
+            "\\[ x^2\nsplit \\]\n",
+        ] {
+            assert_eq!(rewrite(body), body, "{body:?}");
+        }
+    }
+
+    /// Math in TeX's delimiters shows as written while it streams, and when
+    /// it closes, or turns out not to be math, the parser is told to read
+    /// it again from where it opened rather than the whole answer again.
+    #[test]
+    fn open_tex_delimiters_show_as_written_until_they_close() {
+        let mut source = Source::default();
+        let mut given = String::new();
+        take(source.advance("Area \\(\\pi r", true), &mut given);
+        assert_eq!(given, "Area \\\\\\(\\pi r");
+        assert!(source.provisional());
+        let step = source.advance("Area \\(\\pi r^2\\) is", true);
+        assert_eq!(
+            step,
+            Step::Replace {
+                from: 5,
+                text: "$\\(\\pi r^2\\)$ is".into()
+            }
+        );
+        take(step, &mut given);
+        assert_eq!(given, unfinished("Area \\(\\pi r^2\\) is"));
+
+        // Display math over lines.
+        let mut source = Source::default();
+        let mut given = String::new();
+        let body = "Intro\n\n\\[\n- a\n";
+        take(source.advance(body, true), &mut given);
+        assert_eq!(given, "Intro\n\n\\\\\\[\n\\- a\n");
+        let step = source.advance("Intro\n\n\\[\n- a\n\\]\n", true);
+        assert_eq!(
+            step,
+            Step::Replace {
+                from: 7,
+                text: "$$\\[\u{2028}- a\u{2028}\\]$$\n".into()
+            }
+        );
+
+        // A blank line ends it as text.
+        let mut source = Source::default();
+        let mut given = String::new();
+        take(source.advance("\\[\nx\n", true), &mut given);
+        take(source.advance("\\[\nx\n\nnext", true), &mut given);
+        assert_eq!(given, "\\[\nx\n\nnext");
+
+        // No restart for any cut of the math corpus.
+        for body in &CORPUS[CORPUS.len() - 4..] {
+            let mut source = Source::default();
+            for end in (1..=body.len()).filter(|end| body.is_char_boundary(*end)) {
+                let step = source.advance(&body[..end], true);
+                assert!(!matches!(step, Step::Restart(_)), "{body:?} at {end}");
+            }
+        }
     }
 
     #[test]

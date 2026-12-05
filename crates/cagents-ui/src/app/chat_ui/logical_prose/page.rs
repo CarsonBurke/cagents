@@ -813,8 +813,7 @@ mod tests {
         let after_break = "This text follows a line break.";
         let tail = format!("<BR />\n{after_break}\n");
         let parse = |body: &str| {
-            let (markdown_source::Step::Append(source) | markdown_source::Step::Restart(source)) =
-                markdown_source::Source::default().advance(body, false);
+            let source = markdown_source::rewrite(body);
             markdown::Content::parse(&source)
         };
         let expected = format!("\n{after_break}");
