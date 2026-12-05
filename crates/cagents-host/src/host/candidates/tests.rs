@@ -211,11 +211,56 @@ fn candidate_history_survives_git_removal_and_a_daemon_restart() {
     );
 }
 
+fn list(host: &SharedHost) -> Vec<Candidate> {
+    let Response::List(page) = send(
+        host,
+        Request::List {
+            project: None,
+            before: None,
+            limit: 50,
+        },
+    ) else {
+        panic!("expected a list");
+    };
+    page.candidates
+}
+
+#[test]
+fn listing_marks_a_candidate_with_new_commits_updated_since_it_was_viewed() {
+    let (_temp, host, _repo, worktree) = fixture();
+    let id = Uuid::new_v4();
+    let created = create(&host, id, &worktree);
+    let viewed = show(
+        &host,
+        Request::MarkViewed {
+            id,
+            through_ms: created.updated_ms,
+        },
+    );
+    // Unmoved tips leave the candidate as it was viewed.
+    assert_eq!(list(&host)[0].updated_ms, viewed.updated_ms);
+
+    git(
+        &worktree,
+        &["commit", "--allow-empty", "-m", "Candidate work"],
+    );
+    let oid = git(&worktree, &["rev-parse", "HEAD"]);
+    let listed = list(&host);
+    assert!(listed[0].updated_ms > viewed.last_viewed_ms.unwrap());
+    // The list recorded the commit; the timeline finds it without moving
+    // the candidate again.
+    let page = timeline(&host, id, None, 50);
+    assert!(
+        matches!(&page.events.last().unwrap().kind, EventKind::Commit { oid: observed } if *observed == oid)
+    );
+    assert_eq!(list(&host)[0].updated_ms, listed[0].updated_ms);
+}
+
 #[test]
 fn feedback_failure_is_retryable_with_one_anchored_timeline_event() {
     let (_temp, host, _repo, worktree) = fixture();
     let id = Uuid::new_v4();
-    create(&host, id, &worktree);
+    let candidate = create(&host, id, &worktree);
     let feedback_id = Uuid::new_v4();
     let commit = git(&worktree, &["rev-parse", "HEAD"]);
     let feedback = Feedback::Review(vec![InlineComment {
@@ -225,8 +270,10 @@ fn feedback_failure_is_retryable_with_one_anchored_timeline_event() {
         text: "Could this preserve ordering?".into(),
     }]);
     assert_eq!(
-        feedback_text(id, &feedback).unwrap(),
-        format!("Candidate {id}\n\nsrc/lib.rs:17 ({commit})\nCould this preserve ordering?")
+        feedback_text(&candidate, &feedback).unwrap(),
+        format!(
+            "Feedback on candidate \"Review this change\" ({id})\n\nsrc/lib.rs:17 ({commit})\nCould this preserve ordering?"
+        )
     );
     let request = Request::Feedback {
         id,

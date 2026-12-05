@@ -486,6 +486,7 @@ impl Registry {
         self.post_routed_message(message, Some(session))
     }
 
+    #[cfg(test)]
     pub(crate) fn has_user_message(&self, message: &Message) -> Result<bool, AcceptanceError> {
         has_user_message(&self.db, message)
     }
