@@ -1,0 +1,577 @@
+//! The Work pane's Candidates view, as the application drives it: reading
+//! candidates and live sessions from the daemon and Git off the update
+//! thread, and carrying out a page's actions through the window's own
+//! handlers, so a candidate's channel, its pull request dialog and its
+//! worktree's deletion work as they do from the sidebar.
+use super::work_ui::transport;
+use super::*;
+use crate::agent_execution::{Operation, Reply, directory::Scope};
+use crate::candidates::{self as wire, CandidateId, Request, Response};
+use crate::candidates_ui::{
+    Action, Effect, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
+    page::{Action as PageAction, Effect as PageEffect, Shown},
+};
+
+/// How often the list is read again while it is on screen.
+const LIST_POLL: Duration = Duration::from_secs(15);
+/// How often an open candidate's page is read again while it is on screen:
+/// sooner, as feedback's delivery and the agents' replies arrive there.
+const PAGE_POLL: Duration = Duration::from_secs(5);
+
+impl Cagents {
+    pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
+        // Only an answer changes what is listed, so only one is carried to
+        // the Worktrees view's rows.
+        let answered = action.is_reply();
+        // A page colours its diffs in the window's syntax theme, whichever
+        // it was when the page opened.
+        let mut effects = self
+            .candidates_ui
+            .set_theme(self.settings.editor_syntax_theme);
+        effects.extend(self.candidates_ui.update(action));
+        if answered {
+            self.sync_worktree_candidates();
+        }
+        Task::batch(
+            effects
+                .into_iter()
+                .map(|effect| self.candidates_effect(effect))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Shows the Work pane on the candidates, opening `id`'s page when
+    /// given, from a link elsewhere in the window.
+    pub(super) fn open_candidates(&mut self, id: Option<CandidateId>) -> Task<Message> {
+        let layout = self.update_work_ui(crate::work_ui::Action::Layout(
+            crate::work_ui::Layout::Candidates,
+        ));
+        let opened = self.open_utility_card(CardKind::Work);
+        let shown = self.candidates_shown();
+        let page = match id {
+            Some(id) => {
+                let effects = self.candidates_ui.open_page(id);
+                Task::batch(
+                    effects
+                        .into_iter()
+                        .map(|effect| self.candidates_effect(effect))
+                        .collect::<Vec<_>>(),
+                )
+            }
+            None => Task::none(),
+        };
+        Task::batch([layout, opened, shown, page])
+    }
+
+    /// Reads what the view shows when it comes on screen.
+    pub(super) fn candidates_shown(&mut self) -> Task<Message> {
+        self.refresh_candidates_pane();
+        let mut effects = self
+            .candidates_ui
+            .set_theme(self.settings.editor_syntax_theme);
+        effects.extend(self.candidates_ui.shown_again());
+        Task::batch(
+            effects
+                .into_iter()
+                .map(|effect| self.candidates_effect(effect))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Takes the window's projects and settings again, as the Worktrees view
+    /// does, while a Work pane shows the candidates.
+    pub(super) fn refresh_candidates_pane(&mut self) {
+        let filter = self.settings.work_pull_request_filter;
+        self.candidates_ui.set_pull_request_filter(filter);
+        self.worktrees_ui.set_pull_request_filter(filter);
+        if !self.work_ui.shows_other() {
+            return;
+        }
+        self.candidates_ui
+            .set_local(self.sidebar_model.device.is_none());
+        let revision = sidebar::Revisioned::revision(&self.sidebar_model.projects);
+        self.candidates_ui
+            .refresh(revision, &self.sidebar_model.projects);
+    }
+
+    /// Reads the list again when it is older than the view's own poll, for
+    /// a conversation's Work rows that link to candidates while the view
+    /// is not on screen.
+    pub(super) fn freshen_candidates(&mut self) -> Task<Message> {
+        match self.candidates_ui.freshen(LIST_POLL) {
+            Some(effect) => self.candidates_effect(effect),
+            None => Task::none(),
+        }
+    }
+
+    /// Hands the Worktrees view the open candidate filed from each checkout,
+    /// which its row links to.
+    pub(super) fn sync_worktree_candidates(&mut self) {
+        self.worktrees_ui
+            .set_candidates(crate::candidates_ui::by_worktree(
+                self.candidates_ui.candidates(),
+            ));
+    }
+
+    /// Reads the list or the open page again while the view is on screen in
+    /// the focused window.
+    pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
+        let visible = self.durable.cards.iter().any(|card| {
+            card.kind == CardKind::Work
+                && card.existence.is_open()
+                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+        });
+        // The Worktrees view links each checkout to its candidate, so it
+        // keeps the list fresh too.
+        if !self.refresh_ui.focused || !visible || !self.work_ui.shows_other() {
+            return Subscription::none();
+        }
+        let list =
+            cosmic::iced::time::every(LIST_POLL).map(|_| Message::CandidatesUi(Action::Refresh));
+        if self.work_ui.shows_candidates() && self.candidates_ui.page().is_some() {
+            return Subscription::batch([
+                list,
+                cosmic::iced::time::every(PAGE_POLL)
+                    .map(|_| Message::CandidatesUi(Action::RefreshPage)),
+            ]);
+        }
+        list
+    }
+
+    fn candidates_effect(&mut self, effect: Effect) -> Task<Message> {
+        match effect {
+            Effect::Focus(control) | Effect::Reveal(control) => {
+                iced::widget::operation::focus(control).map(cosmic::Action::App)
+            }
+            Effect::ReturnFocus(opener) => {
+                crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
+            }
+            Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
+            Effect::SavePullRequestFilter(filter) => self.save_pull_request_filter(filter),
+            Effect::List(ticket) => candidates_read(
+                super::request_failure::Activity::ViewCandidates,
+                list,
+                move |result| Action::Listed(ticket, result),
+            ),
+            // Uncounted candidates are counted again with the next list.
+            Effect::Stats(requests) => blocking(
+                move || git::stats(requests),
+                Action::Stats,
+                Action::Stats(Vec::new()),
+            ),
+            Effect::Page(effect) => self.candidate_page_effect(effect),
+        }
+    }
+
+    /// Remembers the pull request filter the Candidates and Worktrees views
+    /// share.
+    pub(super) fn save_pull_request_filter(
+        &mut self,
+        filter: crate::settings::PullRequestFilter,
+    ) -> Task<Message> {
+        self.candidates_ui.set_pull_request_filter(filter);
+        self.worktrees_ui.set_pull_request_filter(filter);
+        self.refresh_worktrees_pane();
+        if self.settings.work_pull_request_filter == filter {
+            return Task::none();
+        }
+        self.settings.work_pull_request_filter = filter;
+        self.save_settings_task(false)
+    }
+
+    fn candidate_page_effect(&mut self, effect: PageEffect) -> Task<Message> {
+        // The page shown asked for this, now: its answer names it, and is
+        // dropped if another page is shown by the time it arrives.
+        let visit = self.candidates_ui.page_visit().unwrap_or_default();
+        let page = move |action: PageAction| Action::Answer(visit, action);
+        match effect {
+            PageEffect::Focus(control) => {
+                iced::widget::operation::focus(control).map(cosmic::Action::App)
+            }
+            PageEffect::ReturnFocus(opener) => {
+                crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
+            }
+            PageEffect::Show { id, ticket } => candidates_read(
+                super::request_failure::Activity::ViewCandidates,
+                move |client, authority| show(client, authority, id),
+                move |result| page(PageAction::Shown(ticket, result.map(Box::new))),
+            ),
+            PageEffect::Earlier { id, before } => candidates_read(
+                super::request_failure::Activity::ViewCandidates,
+                move |client, authority| match client.candidates(
+                    authority,
+                    Request::Timeline {
+                        id,
+                        before: Some(before),
+                        limit: TIMELINE_PAGE,
+                    },
+                )? {
+                    Response::Timeline(timeline) => Ok(timeline),
+                    response => Err(unexpected(&response)),
+                },
+                move |result| page(PageAction::EarlierRead(result)),
+            ),
+            PageEffect::Commits(candidate) => {
+                let branch = crate::work::branch_name(&candidate.branch)
+                    .to_string_lossy()
+                    .into_owned();
+                blocking(
+                    move || git::commits(&candidate),
+                    {
+                        let branch = branch.clone();
+                        move |result| page(PageAction::Commits(branch, result))
+                    },
+                    page(PageAction::Commits(branch, Err(GIT_FAILED.to_owned()))),
+                )
+            }
+            PageEffect::Describe { project, oids } => blocking(
+                move || git::describe(&project, &oids),
+                move |described| page(PageAction::Described(described)),
+                page(PageAction::Described(Default::default())),
+            ),
+            PageEffect::Compare(candidate) => blocking(
+                move || git::compare(&candidate).map(Arc::new),
+                move |result| page(PageAction::Compared(result)),
+                page(PageAction::Compared(Err(GIT_FAILED.to_owned()))),
+            ),
+            PageEffect::Render {
+                comparison,
+                files,
+                theme,
+                ticket,
+            } => blocking(
+                move || git::render(&comparison, &files, theme),
+                move |rendered| page(PageAction::Rendered(ticket, rendered)),
+                // Rendering the same files again would fail the same way:
+                // the files stay unrendered until the comparison is read
+                // again.
+                Action::Refresh,
+            ),
+            PageEffect::MarkViewed { id, through_ms } => candidates_read(
+                super::request_failure::Activity::ViewCandidates,
+                move |client, authority| {
+                    client
+                        .candidates(authority, Request::MarkViewed { id, through_ms })
+                        .map(drop)
+                },
+                // Being seen is the daemon's to remember; a failure costs
+                // only the next view's marks, so nothing answers it.
+                |_| Action::Refresh,
+            )
+            .discard(),
+            PageEffect::Feedback { id, outgoing } => {
+                let sent = outgoing.id;
+                candidates_change(
+                    move |client, authority| match client.candidates(
+                        authority,
+                        Request::Feedback {
+                            id,
+                            feedback_id: outgoing.id,
+                            feedback: outgoing.feedback,
+                            destination: outgoing.destination,
+                        },
+                    )? {
+                        Response::Feedback(receipt) => Ok(receipt),
+                        response => Err(unexpected(&response)),
+                    },
+                    move |result| page(PageAction::Sent(sent, result)),
+                )
+            }
+            PageEffect::Discard {
+                id,
+                delete_worktree,
+            } => candidates_change(
+                move |client, authority| {
+                    candidate(client.candidates(authority, Request::Discard { id })?)
+                },
+                move |result| page(PageAction::Discarded(delete_worktree, result)),
+            ),
+            PageEffect::DeleteWorktree(path) => {
+                let found = self.sidebar_model.projects.iter().find_map(|project| {
+                    let worktree = project
+                        .worktrees
+                        .iter()
+                        .find(|worktree| worktree.path == path)?;
+                    Some((project.id, worktree.id))
+                });
+                match found {
+                    Some((project_id, worktree_id)) => {
+                        self.dispatch(Message::Sidebar(SidebarAction::ProjectCommand {
+                            project_id,
+                            worktree_id: Some(worktree_id),
+                            command: sidebar::ProjectCommand::Delete,
+                        }))
+                    }
+                    None => {
+                        self.status = Some(TransientNotice::warning(
+                            "The candidate was dismissed; its worktree isn’t open in this window, so it was kept",
+                        ));
+                        Task::none()
+                    }
+                }
+            }
+            PageEffect::EnsureChannel(id) => candidates_change(
+                move |client, authority| {
+                    candidate(client.candidates(authority, Request::EnsureChannel { id })?)
+                },
+                move |result| page(PageAction::ChannelReady(result)),
+            ),
+            PageEffect::OpenChannel(channel_id) => {
+                self.dispatch(Message::Sidebar(SidebarAction::OpenChannel { channel_id }))
+            }
+            PageEffect::OpenSession(session) => {
+                self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()))
+            }
+            PageEffect::RevealTurn { session, item } => {
+                let opened = self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()));
+                // An open conversation goes to the turn; one that opens now
+                // starts at its latest, the turn's own messages above.
+                let reveal = item
+                    .and_then(|item| self.reveal_transcript_item(session, &item))
+                    .unwrap_or_else(Task::none);
+                Task::batch([opened, reveal])
+            }
+            PageEffect::CreatePullRequest(candidate) => self.candidate_pull_request(*candidate),
+            PageEffect::OpenUrl(url) => match Url::parse(&url) {
+                Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
+                _ => Task::none(),
+            },
+        }
+    }
+
+    /// Opens the pull request dialog on the candidate's worktree, its title
+    /// and description the candidate's, and marks the candidate promoted
+    /// once the pull request exists.
+    fn candidate_pull_request(&mut self, candidate: wire::Candidate) -> Task<Message> {
+        let Some(project_id) = self
+            .sidebar_model
+            .projects
+            .iter()
+            .find(|project| project.repository == candidate.project)
+            .map(|project| project.id)
+        else {
+            self.status = Some(TransientNotice::warning(
+                "Open the candidate’s project in this window to open its pull request",
+            ));
+            return Task::none();
+        };
+        let task = self.dispatch(Message::Sidebar(SidebarAction::CreatePullRequest {
+            project_id,
+            worktree: Some(candidate.worktree.clone()),
+        }));
+        if let Some(dialog) = &mut self.pull_request_dialog
+            && dialog.project_id == project_id
+            && dialog.worktree.as_deref() == Some(candidate.worktree.as_path())
+        {
+            dialog.title = candidate.title.clone();
+            dialog.body = candidate.description.clone().into();
+            if dialog.base.trim().is_empty() {
+                dialog.base = git::short_ref(&candidate.base_branch).to_owned();
+            }
+            dialog.candidate = Some(candidate.id);
+        }
+        task
+    }
+
+    /// Records that `candidate` became the pull request at `url`.
+    pub(super) fn promote_candidate(&mut self, id: CandidateId, url: String) -> Task<Message> {
+        candidates_change(
+            move |client, authority| {
+                candidate(client.candidates(
+                    authority,
+                    Request::Promote {
+                        id,
+                        pull_request: url,
+                    },
+                )?)
+            },
+            // The list and page read the promotion back, or the failure
+            // leaves the candidate open to promote again.
+            |_| Action::Refresh,
+        )
+    }
+}
+
+/// The candidates' facts, not their Git ones, from the daemon: every
+/// candidate a page at a time, newest first, and who is working.
+fn list(
+    client: &mut crate::control::ControlClient,
+    authority: crate::agent_execution::Authority,
+) -> Result<Listed, crate::control::ControlError> {
+    let mut candidates = Vec::new();
+    let mut before = None;
+    let truncated = loop {
+        match client.candidates(
+            authority.clone(),
+            Request::List {
+                project: None,
+                before,
+                limit: wire::MAX_LIMIT,
+            },
+        )? {
+            Response::List(page) => {
+                candidates.extend(page.candidates);
+                match page.earlier {
+                    Some(_) if candidates.len() >= MAX_LISTED => break true,
+                    Some(earlier) => before = Some(earlier),
+                    None => break false,
+                }
+            }
+            response => return Err(unexpected(&response)),
+        }
+    };
+    candidates.truncate(MAX_LISTED);
+    Ok(Listed {
+        candidates,
+        sessions: sessions(client),
+        truncated,
+    })
+}
+
+/// One candidate, its newest events and who is working.
+fn show(
+    client: &mut crate::control::ControlClient,
+    authority: crate::agent_execution::Authority,
+    id: CandidateId,
+) -> Result<Shown, crate::control::ControlError> {
+    let candidate = *candidate(client.candidates(authority.clone(), Request::Show { id })?)?;
+    let timeline = match client.candidates(
+        authority,
+        Request::Timeline {
+            id,
+            before: None,
+            limit: TIMELINE_PAGE,
+        },
+    )? {
+        Response::Timeline(timeline) => timeline,
+        response => return Err(unexpected(&response)),
+    };
+    Ok(Shown {
+        candidate,
+        timeline,
+        sessions: sessions(client),
+    })
+}
+
+/// The live sessions, for who filed and who works on each candidate. Not
+/// knowing costs only those marks, so a failure reads as nobody.
+fn sessions(client: &mut crate::control::ControlClient) -> Vec<Session> {
+    let Ok(Reply::Directory(directory)) = client.agent(
+        crate::agent_execution::Authority::default(),
+        Operation::Directory(Scope::All),
+    ) else {
+        return Vec::new();
+    };
+    directory
+        .caller
+        .iter()
+        .chain(&directory.sessions)
+        .map(|entry| Session {
+            id: entry.id,
+            lineage: entry.lineage.0,
+            title: entry.title.clone(),
+            provider: entry.provider,
+            state: entry.state,
+            worktree: entry.worktree.clone(),
+            channel: entry.channel,
+        })
+        .collect()
+}
+
+fn candidate(response: Response) -> Result<Box<wire::Candidate>, crate::control::ControlError> {
+    match response {
+        Response::Candidate(candidate) => Ok(candidate),
+        response => Err(unexpected(&response)),
+    }
+}
+
+fn unexpected(response: &Response) -> crate::control::ControlError {
+    crate::control::ControlError::UnexpectedResponse {
+        expected: "a candidates answer of another kind",
+        actual: match response {
+            Response::Candidate(_) => "a candidate",
+            Response::List(_) => "a list of candidates",
+            Response::Timeline(_) => "a candidate timeline",
+            Response::Feedback(_) => "a feedback receipt",
+            Response::ByChannel(_) => "a channel's candidate",
+        },
+    }
+}
+
+/// Runs one blocking daemon read off the update thread. A read never starts
+/// a daemon: with none, there are no candidates to show.
+fn candidates_read<T: Send + 'static>(
+    activity: super::request_failure::Activity,
+    request: impl FnOnce(
+        &mut crate::control::ControlClient,
+        crate::agent_execution::Authority,
+    ) -> Result<T, crate::control::ControlError>
+    + Send
+    + 'static,
+    answer: impl FnOnce(Result<T, String>) -> Action + Send + 'static,
+) -> Task<Message> {
+    candidates_request(false, transport::Purpose::Read, activity, request, answer)
+}
+
+/// Runs one blocking daemon change off the update thread.
+fn candidates_change<T: Send + 'static>(
+    request: impl FnOnce(
+        &mut crate::control::ControlClient,
+        crate::agent_execution::Authority,
+    ) -> Result<T, crate::control::ControlError>
+    + Send
+    + 'static,
+    answer: impl FnOnce(Result<T, String>) -> Action + Send + 'static,
+) -> Task<Message> {
+    candidates_request(
+        true,
+        transport::Purpose::Mutation,
+        super::request_failure::Activity::ChangeCandidates,
+        request,
+        answer,
+    )
+}
+
+fn candidates_request<T: Send + 'static>(
+    may_start: bool,
+    purpose: transport::Purpose,
+    activity: super::request_failure::Activity,
+    request: impl FnOnce(
+        &mut crate::control::ControlClient,
+        crate::agent_execution::Authority,
+    ) -> Result<T, crate::control::ControlError>
+    + Send
+    + 'static,
+    answer: impl FnOnce(Result<T, String>) -> Action + Send + 'static,
+) -> Task<Message> {
+    let context = transport::Context::capture();
+    let scoped = context.is_scoped();
+    cosmic::task::future(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            let mut client = context.connect_for(may_start, purpose, activity)?;
+            request(&mut client, context.authority())
+                .map_err(|error| super::request_failure::message(error, activity, scoped))
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+        Message::CandidatesUi(answer(result))
+    })
+}
+
+/// Runs blocking Git work off the update thread.
+/// Runs a Git read on a blocking worker, answering `failed` if it panics so
+/// the view does not wait on it forever.
+fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    answer: impl FnOnce(T) -> Action + Send + 'static,
+    failed: Action,
+) -> Task<Message> {
+    cosmic::task::future(async move {
+        Message::CandidatesUi(match tokio::task::spawn_blocking(work).await {
+            Ok(value) => answer(value),
+            Err(_) => failed,
+        })
+    })
+}
+
+const GIT_FAILED: &str = "Git stopped unexpectedly";

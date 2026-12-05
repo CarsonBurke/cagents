@@ -122,12 +122,15 @@ pub enum Layout {
     /// which [`crate::worktrees_ui`] draws from the window's own project
     /// model rather than from the daemon's board.
     Worktrees,
+    /// The work agents filed for review, which [`crate::candidates_ui`]
+    /// draws from the daemon's candidates rather than from its board.
+    Candidates,
 }
 
 impl Layout {
     /// Whether this is one of the daemon board's own layouts.
     pub fn is_board(self) -> bool {
-        !matches!(self, Self::Worktrees)
+        !matches!(self, Self::Worktrees | Self::Candidates)
     }
 }
 
@@ -377,6 +380,16 @@ impl State {
     /// Whether the pane shows the project checkouts rather than the board.
     pub fn shows_worktrees(&self) -> bool {
         self.layout == Layout::Worktrees
+    }
+
+    /// Whether the pane shows the candidates rather than the board.
+    pub fn shows_candidates(&self) -> bool {
+        self.layout == Layout::Candidates
+    }
+
+    /// Whether the application draws this pane's body in its place.
+    pub fn shows_other(&self) -> bool {
+        !self.layout.is_board()
     }
 
     /// Shows the checkouts, or the board in the layout it last had.
@@ -898,7 +911,7 @@ impl State {
             Some(_) => match self.layout {
                 Layout::Board => self.board_view(width),
                 // The application draws the checkouts in this pane's place.
-                Layout::List | Layout::Worktrees => self.list_view(),
+                Layout::List | Layout::Worktrees | Layout::Candidates => self.list_view(),
             },
         };
         widget::column::with_children(vec![header, design::horizontal_rule(), body])
@@ -1851,7 +1864,8 @@ enum MenuTarget {
     Pin(Option<Column>),
 }
 
-/// The pane's views: the board's two layouts and the project checkouts.
+/// The pane's views: the board's two layouts, the project checkouts and the
+/// candidates.
 pub fn layout_switch<'a>(current: Layout) -> Element<'a, Action> {
     crate::ui_controls::segmented_controls(vec![
         icon_button(Icon::Board, "Board")
@@ -1865,6 +1879,10 @@ pub fn layout_switch<'a>(current: Layout) -> Element<'a, Action> {
         icon_button(Icon::Worktree, "Worktrees")
             .selected(current == Layout::Worktrees)
             .on_press(Action::Layout(Layout::Worktrees))
+            .into(),
+        icon_button(Icon::DraftPullRequest, "Candidates")
+            .selected(current == Layout::Candidates)
+            .on_press(Action::Layout(Layout::Candidates))
             .into(),
     ])
 }

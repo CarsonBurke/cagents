@@ -1,0 +1,534 @@
+//! The candidates view's list and page, driven as the window drives them.
+
+use std::sync::Arc;
+
+use cosmic::iced::widget::text_editor;
+
+use super::*;
+use crate::{
+    agent_execution::Lineage,
+    candidates::{
+        Author, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination, FeedbackReceipt,
+        TimelinePage,
+    },
+    model::TerminalId,
+};
+
+fn session(id: u128) -> TerminalId {
+    TerminalId::from_uuid(uuid::Uuid::from_u128(id))
+}
+
+fn candidate(id: u128, title: &str, created_ms: u64) -> Candidate {
+    Candidate {
+        id: uuid::Uuid::from_u128(id),
+        title: title.into(),
+        description: String::new(),
+        project: "/src/acme/.git".into(),
+        worktree: format!("/src/acme-{id}").into(),
+        branch: format!("topic-{id}"),
+        base_branch: "refs/heads/main".into(),
+        author: Some(Author {
+            session: session(id),
+            lineage: Lineage(session(id)),
+            channel: None,
+            transcript_item: Some("item-1".into()),
+        }),
+        created_ms,
+        updated_ms: created_ms,
+        state: CandidateState::Open,
+        channel: None,
+        last_viewed_ms: Some(created_ms),
+        worktree_gone: false,
+        session_ended: false,
+    }
+}
+
+/// A view that has read `candidates`.
+fn listed(candidates: Vec<Candidate>) -> State {
+    let mut state = State::default();
+    let ticket = match state.update(Action::Refresh).as_slice() {
+        [Effect::List(ticket)] => *ticket,
+        effects => panic!("{effects:?}"),
+    };
+    state.update(Action::Listed(
+        ticket,
+        Ok(Listed {
+            candidates,
+            sessions: Vec::new(),
+            truncated: false,
+        }),
+    ));
+    state
+}
+
+fn titles(state: &State) -> Vec<&str> {
+    state
+        .shown()
+        .map(|candidate| candidate.title.as_str())
+        .collect()
+}
+
+#[test]
+fn the_list_shows_open_candidates_newest_first_and_closed_ones_apart() {
+    let mut dismissed = candidate(3, "Dismissed", 300);
+    dismissed.state = CandidateState::Discarded;
+    let mut promoted = candidate(4, "Promoted", 50);
+    promoted.state = CandidateState::Promoted {
+        pull_request: "https://github.com/acme/acme/pull/7".into(),
+    };
+    let mut state = listed(vec![
+        candidate(1, "Older", 100),
+        candidate(2, "Newer", 200),
+        dismissed,
+        promoted,
+    ]);
+    assert_eq!(titles(&state), ["Newer", "Older"]);
+    state.update(Action::Sort(Sort::Oldest));
+    assert_eq!(titles(&state), ["Older", "Newer"]);
+    state.update(Action::Tab(Tab::Closed));
+    // The order chosen holds across tabs.
+    assert_eq!(titles(&state), ["Promoted", "Dismissed"]);
+}
+
+#[test]
+fn a_read_overtaken_by_a_newer_one_is_dropped_and_none_is_doubled() {
+    let mut state = State::default();
+    let [Effect::List(first)] = state.update(Action::Refresh)[..] else {
+        panic!("a read");
+    };
+    // The poll firing while the read is out asks for nothing more.
+    assert!(state.update(Action::Refresh).is_empty());
+    state.update(Action::Listed(
+        first.wrapping_add(1),
+        Ok(Listed {
+            candidates: vec![candidate(1, "Stale", 1)],
+            sessions: Vec::new(),
+            truncated: false,
+        }),
+    ));
+    assert!(state.shown().next().is_none());
+    assert!(state.reading());
+}
+
+#[test]
+fn the_keyboard_walks_the_rows_opens_one_and_comes_back_to_it() {
+    let mut state = listed(vec![
+        candidate(1, "First", 300),
+        candidate(2, "Second", 200),
+        candidate(3, "Third", 100),
+    ]);
+    let key = |state: &State, key: &str| {
+        state.key(&cosmic::iced::keyboard::Event::KeyPressed {
+            key: cosmic::iced::keyboard::Key::Character(key.into()),
+            modified_key: cosmic::iced::keyboard::Key::Character(key.into()),
+            physical_key: cosmic::iced::keyboard::key::Physical::Unidentified(
+                cosmic::iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            location: cosmic::iced::keyboard::Location::Standard,
+            modifiers: cosmic::iced::keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        })
+    };
+    // The first j lands on the first row; a move past the last stays there.
+    for _ in 0..4 {
+        let step = key(&state, "j").expect("j moves down");
+        state.update(step);
+    }
+    let up = key(&state, "k").expect("k moves up");
+    state.update(up);
+    assert_eq!(state.cursor(), Some(uuid::Uuid::from_u128(2)));
+
+    let effects = state.update(Action::OpenCurrent);
+    assert_eq!(state.page().map(Page::id), Some(uuid::Uuid::from_u128(2)));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Show { .. }))),
+        "{effects:?}"
+    );
+    // On a page, c writes feedback and j does nothing.
+    assert!(matches!(
+        key(&state, "c"),
+        Some(Action::Page(page::Action::FocusComposer))
+    ));
+    assert!(key(&state, "j").is_none());
+
+    let effects = state.update(Action::Page(page::Action::Back));
+    assert!(state.page().is_none());
+    assert!(matches!(&effects[..], [Effect::Reveal(_)]));
+    assert_eq!(state.cursor(), Some(uuid::Uuid::from_u128(2)));
+}
+
+/// A page on `candidate`, read once.
+fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
+    let id = candidate.id;
+    let mut state = listed(vec![candidate.clone()]);
+    let ticket = state
+        .update(Action::Open(id))
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(ticket),
+            _ => None,
+        })
+        .expect("the page reads its candidate");
+    state.update(Action::Page(page::Action::Shown(
+        ticket,
+        Ok(Box::new(page::Shown {
+            candidate,
+            timeline: TimelinePage {
+                events,
+                earlier: None,
+                through_ms: None,
+            },
+            sessions: Vec::new(),
+        })),
+    )));
+    state
+}
+
+fn write(state: &mut State, text: &str) {
+    state.update(Action::Page(page::Action::Compose(
+        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text.into()))),
+    )));
+}
+
+fn sent(effects: &[Effect]) -> page::Outgoing {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Feedback { outgoing, .. }) => Some(outgoing.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("feedback is sent: {effects:?}"))
+}
+
+#[test]
+fn feedback_goes_to_the_author_and_a_stopped_author_offers_a_new_session() {
+    let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
+    write(&mut state, "Rename the flag");
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    assert_eq!(outgoing.destination, FeedbackDestination::Author);
+    assert_eq!(
+        outgoing.feedback,
+        Feedback::Comment("Rename the flag".into())
+    );
+
+    // The daemon refuses a stopped author; trying again is the same
+    // request, and a new session is a new one.
+    state.update(Action::Page(page::Action::Sent(
+        outgoing.id,
+        Err("The authoring session has stopped.".into()),
+    )));
+    assert_eq!(
+        state.page().map(Page::composer_text).as_deref(),
+        Some("Rename the flag"),
+        "the words survive a failure"
+    );
+    let retried = sent(&state.update(Action::Page(page::Action::Retry)));
+    assert_eq!(retried, outgoing);
+    state.update(Action::Page(page::Action::Sent(
+        outgoing.id,
+        Err("The authoring session has stopped.".into()),
+    )));
+    let elsewhere = sent(&state.update(Action::Page(page::Action::SendElsewhere)));
+    assert_ne!(elsewhere.id, outgoing.id);
+    assert_eq!(elsewhere.feedback, outgoing.feedback);
+    assert_eq!(
+        elsewhere.destination,
+        FeedbackDestination::NewSession {
+            provider: None,
+            account: None,
+        }
+    );
+    assert_eq!(
+        state.page().map(Page::destination),
+        Some(Destination::New(None))
+    );
+}
+
+#[test]
+fn an_author_whose_session_ended_is_not_the_default() {
+    let mut ended = candidate(1, "Fix", 100);
+    ended.session_ended = true;
+    let mut state = page_on(ended, Vec::new());
+    write(&mut state, "Carry on");
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    assert!(matches!(
+        outgoing.destination,
+        FeedbackDestination::NewSession { .. }
+    ));
+}
+
+#[test]
+fn sent_feedback_clears_the_composer_and_reads_the_page_again() {
+    let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
+    write(&mut state, "Looks good");
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    let effects = state.update(Action::Page(page::Action::Sent(
+        outgoing.id,
+        Ok(FeedbackReceipt {
+            event: Event {
+                sequence: 5,
+                at_ms: 200,
+                kind: EventKind::Feedback {
+                    id: outgoing.id,
+                    feedback: outgoing.feedback.clone(),
+                    destination: outgoing.destination.clone(),
+                    delivery: FeedbackDelivery::Pending,
+                },
+            },
+            delivery: FeedbackDelivery::Pending,
+        }),
+    )));
+    let page = state.page().expect("still open");
+    assert_eq!(page.composer_text().trim(), "");
+    assert!(page.events().any(|event| event.sequence == 5));
+    // The read that follows marks the user's own feedback seen.
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Show { .. }))),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn undelivered_feedback_is_sent_again_under_its_own_identity() {
+    let feedback_id = uuid::Uuid::from_u128(77);
+    let event = Event {
+        sequence: 3,
+        at_ms: 150,
+        kind: EventKind::Feedback {
+            id: feedback_id,
+            feedback: Feedback::Comment("Add a test".into()),
+            destination: FeedbackDestination::Author,
+            delivery: FeedbackDelivery::Failed("stopped".into()),
+        },
+    };
+    let mut state = page_on(candidate(1, "Fix", 100), vec![event]);
+    let again = sent(&state.update(Action::Page(page::Action::Resend(3))));
+    assert_eq!(again.id, feedback_id);
+    assert_eq!(again.destination, FeedbackDestination::Author);
+    state.update(Action::Page(page::Action::Sent(again.id, Err("no".into()))));
+    let redirected = sent(&state.update(Action::Page(page::Action::Redirect(3))));
+    assert_ne!(redirected.id, feedback_id);
+    assert!(matches!(
+        redirected.destination,
+        FeedbackDestination::NewSession { .. }
+    ));
+}
+
+#[test]
+fn a_page_marks_its_candidate_seen_only_past_the_last_view() {
+    let mut fresh = candidate(1, "Fix", 100);
+    fresh.updated_ms = 400;
+    fresh.last_viewed_ms = Some(100);
+    let id = fresh.id;
+    let mut state = listed(vec![fresh.clone()]);
+    let shown = |state: &mut State, effects: Vec<Effect>, candidate: Candidate| {
+        let ticket = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Page(page::Effect::Show { ticket, .. }) => Some(ticket),
+                _ => None,
+            })
+            .expect("a read");
+        state.update(Action::Page(page::Action::Shown(
+            ticket,
+            Ok(Box::new(page::Shown {
+                candidate,
+                timeline: TimelinePage {
+                    events: Vec::new(),
+                    earlier: None,
+                    through_ms: Some(400),
+                },
+                sessions: Vec::new(),
+            })),
+        )))
+    };
+    let opened = state.update(Action::Open(id));
+    let effects = shown(&mut state, opened, fresh.clone());
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Page(page::Effect::MarkViewed {
+                through_ms: 400,
+                ..
+            })
+        )),
+        "{effects:?}"
+    );
+    fresh.last_viewed_ms = Some(400);
+    let again = state.update(Action::RefreshPage);
+    let effects = shown(&mut state, again, fresh);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::MarkViewed { .. }))),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn the_pull_request_filter_is_shared_and_remembered() {
+    let mut state = listed(vec![candidate(1, "Fix", 100)]);
+    let effects = state.update(Action::PullRequests(PullRequestFilter::With));
+    assert!(matches!(
+        &effects[..],
+        [Effect::SavePullRequestFilter(PullRequestFilter::With)]
+    ));
+    // Its worktree has no pull request.
+    assert!(state.shown().next().is_none());
+    state.set_pull_request_filter(PullRequestFilter::Without);
+    assert_eq!(titles(&state), ["Fix"]);
+}
+
+#[test]
+fn a_worktree_links_to_its_open_candidate_over_a_closed_one() {
+    let mut old = candidate(1, "Old", 100);
+    old.state = CandidateState::Discarded;
+    let mut new = candidate(2, "New", 50);
+    new.worktree = old.worktree.clone();
+    let linked = by_worktree(&[old.clone(), new]);
+    assert_eq!(linked[&old.worktree].title, "New");
+}
+
+#[test]
+fn an_answer_for_a_page_since_left_never_lands_on_another() {
+    let first = candidate(1, "First", 100);
+    let second = candidate(2, "Second", 200);
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.update(Action::Open(first.id));
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    state.update(Action::Open(second.id));
+    assert_ne!(state.page_visit(), Some(left));
+    state.update(Action::Answer(
+        left,
+        page::Action::Commits("topic-1".into(), Ok(Vec::new())),
+    ));
+    state.update(Action::Answer(
+        left,
+        page::Action::Shown(
+            0,
+            Ok(Box::new(page::Shown {
+                candidate: first.clone(),
+                timeline: TimelinePage {
+                    events: Vec::new(),
+                    earlier: None,
+                    through_ms: None,
+                },
+                sessions: Vec::new(),
+            })),
+        ),
+    ));
+    let page = state.page().expect("the second page is open");
+    assert_eq!(page.id(), second.id);
+    assert_ne!(page.candidate().map(|c| c.id), Some(first.id));
+
+    // A dismissal asked to delete its worktree still does, though its
+    // page was left before the answer came.
+    let mut gone = first.clone();
+    gone.state = CandidateState::Discarded;
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(true, Ok(Box::new(gone))),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::Page(page::Effect::DeleteWorktree(path))] if *path == first.worktree),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_review_sent_keeps_drafts_written_meanwhile_and_the_one_being_edited() {
+    let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
+    let comparison = git::Comparison {
+        head: "a".repeat(40),
+        merge_base: "b".repeat(40),
+        base_ref: "main".into(),
+        directory: "/src/acme-1".into(),
+        files: vec![crate::repository::DiffEntry {
+            path: crate::repository::RepoPath::parse("src/lib.rs").unwrap(),
+            old_path: None,
+            kind: crate::repository::ChangeKind::Modified,
+            added_lines: Some(1),
+            removed_lines: Some(0),
+        }],
+        omitted: 0,
+    };
+    state.update(Action::Page(page::Action::Compared(Ok(Arc::new(
+        comparison,
+    )))));
+    let draft = |state: &mut State, line: u32, text: &str| {
+        state.update(Action::Page(page::Action::Comment(0, line)));
+        state.update(Action::Page(page::Action::Draft(
+            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text.into()))),
+        )));
+        state.update(Action::Page(page::Action::SaveDraft));
+    };
+    draft(&mut state, 3, "Rename this");
+    let review = sent(&state.update(Action::Page(page::Action::SendReview)));
+    // While the review is on its way: another comment, and an edit of the
+    // draft being sent, still open when the review lands.
+    draft(&mut state, 7, "And this");
+    state.update(Action::Page(page::Action::EditDraft(0)));
+    state.update(Action::Page(page::Action::Sent(
+        review.id,
+        Ok(FeedbackReceipt {
+            event: Event {
+                sequence: 5,
+                at_ms: 200,
+                kind: EventKind::Feedback {
+                    id: review.id,
+                    feedback: review.feedback.clone(),
+                    destination: review.destination.clone(),
+                    delivery: FeedbackDelivery::Pending,
+                },
+            },
+            delivery: FeedbackDelivery::Pending,
+        }),
+    )));
+    let lines = |state: &State| {
+        state
+            .page()
+            .unwrap()
+            .drafts()
+            .iter()
+            .map(|draft| (draft.line, draft.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&state), [(7, "And this".to_owned())]);
+    // The edit of the sent draft saves as a new one rather than panicking.
+    state.update(Action::Page(page::Action::SaveDraft));
+    assert_eq!(
+        lines(&state),
+        [(7, "And this".to_owned()), (3, "Rename this".to_owned())]
+    );
+}
+
+#[test]
+fn a_session_that_failed_to_start_is_tried_again_as_new_feedback() {
+    let feedback_id = uuid::Uuid::from_u128(78);
+    let event = Event {
+        sequence: 3,
+        at_ms: 150,
+        kind: EventKind::Feedback {
+            id: feedback_id,
+            feedback: Feedback::Comment("Add a test".into()),
+            destination: FeedbackDestination::NewSession {
+                provider: None,
+                account: None,
+            },
+            delivery: FeedbackDelivery::FailedToStart {
+                agent: crate::model::AgentId::new(),
+                reason: "no provider".into(),
+            },
+        },
+    };
+    let mut state = page_on(candidate(1, "Fix", 100), vec![event]);
+    let again = sent(&state.update(Action::Page(page::Action::Resend(3))));
+    assert_ne!(again.id, feedback_id);
+    assert_eq!(again.feedback, Feedback::Comment("Add a test".into()));
+}

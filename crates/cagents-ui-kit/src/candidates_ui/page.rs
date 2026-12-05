@@ -1,0 +1,1279 @@
+//! One candidate's page: what it is and who filed it, its timeline, its
+//! commits and the files it changes, and where the user tells an agent what
+//! to do next.
+//!
+//! The timeline and the candidate come from the daemon; the commits and the
+//! diff from Git. Each arrives as an [`Action`] answering an [`Effect`] the
+//! application carried out off the update thread, tagged so an answer that a
+//! newer read overtook is dropped.
+
+mod view;
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
+
+use cosmic::{
+    iced::widget::{markdown, text_editor},
+    widget,
+};
+use uuid::Uuid;
+
+use super::{Session, git};
+use crate::{
+    agent::Provider,
+    candidates::{
+        Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
+        FeedbackReceipt, InlineComment, MAX_TEXT_BYTES, TimelinePage,
+    },
+    diff_view::{DiffRowKind, RenderedDiff},
+    model::{ChannelId, TerminalId},
+    settings::EditorSyntaxTheme,
+};
+
+pub(super) use view::Context;
+
+/// How many events a timeline read asks for.
+pub const TIMELINE_PAGE: u16 = 50;
+/// Unchanged lines kept beside each change when the rest fold away.
+const CONTEXT: usize = 3;
+
+/// The feedback composer, which `c` focuses.
+pub const COMPOSER_ID: &str = "candidates.composer";
+pub(super) const DESTINATION_CONTROL_ID: &str = "candidates.destination";
+pub(super) const DISMISS_CONTROL_ID: &str = "candidates.dismiss";
+pub(super) const BACK_ID: &str = "candidates.back";
+pub(super) const DRAFT_ID: &str = "candidates.draft";
+pub(super) const FILES_ID: &str = "candidates.files";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PageTab {
+    #[default]
+    Conversation,
+    Commits,
+    Files,
+}
+
+/// Who feedback goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    /// The agent that filed the candidate, in its own session.
+    Author,
+    /// A new session in the candidate's worktree and channel, on this
+    /// provider, or the one cagents chooses.
+    New(Option<Provider>),
+}
+
+impl Destination {
+    fn wire(self) -> FeedbackDestination {
+        match self {
+            Self::Author => FeedbackDestination::Author,
+            Self::New(provider) => FeedbackDestination::NewSession {
+                provider,
+                account: None,
+            },
+        }
+    }
+}
+
+/// An inline comment the user has written and not yet sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub file: PathBuf,
+    /// One-based, in the file as of `commit`.
+    pub line: u32,
+    pub commit: String,
+    pub text: String,
+}
+
+/// Feedback on its way, kept whole so a retry is the same request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outgoing {
+    pub id: Uuid,
+    pub feedback: Feedback,
+    pub destination: FeedbackDestination,
+}
+
+/// The comment being written on a line.
+#[derive(Debug)]
+pub(super) struct Editing {
+    file: usize,
+    line: u32,
+    content: text_editor::Content,
+    /// The draft this edits, if any.
+    replaces: Option<usize>,
+}
+
+/// What a page read brings back.
+#[derive(Debug, Clone)]
+pub struct Shown {
+    pub candidate: Candidate,
+    pub timeline: TimelinePage,
+    pub sessions: Vec<Session>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) enum Load<T> {
+    #[default]
+    Idle,
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+impl<T> Load<T> {
+    fn ready(&self) -> Option<&T> {
+        match self {
+            Self::Ready(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// One line of the Files changed tab, by position in the comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Line {
+    File(usize),
+    /// A file's diff has not arrived, or has no text.
+    Note(usize),
+    Row {
+        file: usize,
+        row: usize,
+    },
+    /// Unchanged rows folded away: the run, and how many rows it hides.
+    Fold {
+        file: usize,
+        run: usize,
+        hidden: usize,
+    },
+    Draft(usize),
+    Editor,
+}
+
+impl Line {
+    fn key(self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        match self {
+            Self::File(file) => (0u8, file).hash(&mut hasher),
+            Self::Note(file) => (1u8, file).hash(&mut hasher),
+            Self::Row { file, row } => (2u8, file, row).hash(&mut hasher),
+            Self::Fold { file, run, .. } => (3u8, file, run).hash(&mut hasher),
+            Self::Draft(draft) => (4u8, draft).hash(&mut hasher),
+            Self::Editor => 5u8.hash(&mut hasher),
+        }
+        hasher.finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Tab(PageTab),
+    Shown(u64, Result<Box<Shown>, String>),
+    Earlier,
+    EarlierRead(Result<TimelinePage, String>),
+    Commits(String, Result<Vec<git::Commit>, String>),
+    Described(HashMap<String, git::Commit>),
+    Compared(Result<Arc<git::Comparison>, String>),
+    /// Rendered diffs, for the render with this ticket.
+    Rendered(u64, Vec<(usize, Arc<RenderedDiff>)>),
+    ToggleFile(usize),
+    Unfold(usize, usize),
+    Compose(text_editor::Action),
+    FocusComposer,
+    DestinationMenu(bool),
+    Destination(Destination),
+    Send,
+    SendReview,
+    Retry,
+    /// Sends the failed feedback to a new session instead of its stopped
+    /// author.
+    SendElsewhere,
+    /// Sends the timeline's undelivered feedback at this sequence again,
+    /// under its own identity, so the daemon settles it once.
+    Resend(i64),
+    /// Sends the timeline's undelivered feedback at this sequence to a new
+    /// session instead.
+    Redirect(i64),
+    Sent(Uuid, Result<FeedbackReceipt, String>),
+    /// Starts a comment on a line of a file, by its new line number.
+    Comment(usize, u32),
+    EditDraft(usize),
+    Draft(text_editor::Action),
+    SaveDraft,
+    CancelDraft,
+    RemoveDraft(usize),
+    DismissMenu(bool),
+    Discard {
+        delete_worktree: bool,
+    },
+    Discarded(bool, Result<Box<Candidate>, String>),
+    OpenPullRequest,
+    OpenChannel,
+    ChannelReady(Result<Box<Candidate>, String>),
+    OpenSession(TerminalId),
+    OpenCreatingTurn,
+    /// Opens the channel the authoring agent worked in.
+    GoToChannel(ChannelId),
+    OpenUrl(String),
+    /// Back to the list; the list handles it.
+    Back,
+    /// Escape closed the open menu or draft: focus returns to its opener.
+    Dismiss(widget::Id),
+}
+
+impl Action {
+    pub(super) fn closes_menu(&self) -> bool {
+        matches!(
+            self,
+            Self::DestinationMenu(false) | Self::DismissMenu(false) | Self::Dismiss(_)
+        )
+    }
+
+    pub(super) fn is_reply(&self) -> bool {
+        matches!(
+            self,
+            Self::Shown(..)
+                | Self::EarlierRead(_)
+                | Self::Commits(..)
+                | Self::Described(_)
+                | Self::Compared(_)
+                | Self::Rendered(..)
+                | Self::Sent(..)
+                | Self::Discarded(..)
+                | Self::ChannelReady(_)
+        )
+    }
+}
+
+/// What only the application can do for a page.
+#[derive(Debug, Clone)]
+pub enum Effect {
+    Focus(widget::Id),
+    ReturnFocus(widget::Id),
+    /// Read the candidate, its newest events and the live sessions,
+    /// answering [`Action::Shown`] with this ticket.
+    Show {
+        id: CandidateId,
+        ticket: u64,
+    },
+    /// Read the events before `before`, answering [`Action::EarlierRead`].
+    Earlier {
+        id: CandidateId,
+        before: i64,
+    },
+    /// Read the candidate's commits, answering [`Action::Commits`].
+    Commits(Box<Candidate>),
+    /// Read these commits' subjects, answering [`Action::Described`].
+    Describe {
+        project: PathBuf,
+        oids: Vec<String>,
+    },
+    /// Read what the candidate changes, answering [`Action::Compared`].
+    Compare(Box<Candidate>),
+    /// Render these files' diffs, answering [`Action::Rendered`] with this
+    /// ticket.
+    Render {
+        comparison: Arc<git::Comparison>,
+        files: Vec<usize>,
+        theme: EditorSyntaxTheme,
+        ticket: u64,
+    },
+    /// Record that the user has seen the candidate as of this update.
+    MarkViewed {
+        id: CandidateId,
+        through_ms: u64,
+    },
+    /// Send feedback, answering [`Action::Sent`].
+    Feedback {
+        id: CandidateId,
+        outgoing: Outgoing,
+    },
+    /// Dismiss the candidate, answering [`Action::Discarded`].
+    Discard {
+        id: CandidateId,
+        delete_worktree: bool,
+    },
+    /// Ask to delete this worktree, through the sidebar's own checks.
+    DeleteWorktree(PathBuf),
+    /// Open the candidate's channel, creating it first, answering
+    /// [`Action::ChannelReady`].
+    EnsureChannel(CandidateId),
+    OpenChannel(ChannelId),
+    OpenSession(TerminalId),
+    /// Open the session and show the turn in which it filed the candidate.
+    RevealTurn {
+        session: TerminalId,
+        item: Option<String>,
+    },
+    /// Open the pull request dialog for the candidate's worktree, filled in
+    /// from it.
+    CreatePullRequest(Box<Candidate>),
+    OpenUrl(String),
+}
+
+#[derive(Debug)]
+pub struct Page {
+    id: CandidateId,
+    candidate: Option<Candidate>,
+    /// Why the last read failed.
+    error: Option<String>,
+    reading: Option<u64>,
+    ticket: u64,
+    sessions: Vec<Session>,
+    sessions_changed: bool,
+    events: BTreeMap<i64, Event>,
+    /// Where the next earlier page starts, while there is one.
+    earlier: Option<i64>,
+    reading_earlier: bool,
+    /// The newest commit the timeline has recorded, which tells when the
+    /// commits and diff are out of date.
+    newest_commit: Option<i64>,
+    markdown: HashMap<i64, Arc<[markdown::Item]>>,
+    description: Arc<[markdown::Item]>,
+    fences: crate::code_fence::Fences,
+    subjects: HashMap<String, git::Commit>,
+    tab: PageTab,
+    commits: Load<Vec<git::Commit>>,
+    commits_stale: bool,
+    comparison: Load<Arc<git::Comparison>>,
+    comparison_stale: bool,
+    diffs: HashMap<usize, Arc<RenderedDiff>>,
+    rendering: bool,
+    /// Names the render in flight; a restart outdates it.
+    render_ticket: u64,
+    collapsed: HashSet<usize>,
+    unfolded: HashSet<(usize, usize)>,
+    lines: Vec<Line>,
+    composer: text_editor::Content,
+    destination: Option<Destination>,
+    menu: Option<&'static str>,
+    sending: Option<Outgoing>,
+    /// Feedback that failed, to send again as it was.
+    failed: Option<(Outgoing, String)>,
+    drafts: Vec<Draft>,
+    editing: Option<Editing>,
+    discarding: bool,
+    ensuring_channel: bool,
+    /// Why the last action failed.
+    notice: Option<String>,
+    theme: EditorSyntaxTheme,
+}
+
+impl Page {
+    pub(super) fn new(
+        id: CandidateId,
+        candidate: Option<Candidate>,
+        sessions: Vec<Session>,
+    ) -> Self {
+        let description = candidate
+            .as_ref()
+            .map(|candidate| crate::code_fence::parse(&candidate.description))
+            .unwrap_or_else(|| Arc::from([]));
+        Self {
+            id,
+            candidate,
+            error: None,
+            reading: None,
+            ticket: 0,
+            sessions,
+            sessions_changed: false,
+            events: BTreeMap::new(),
+            earlier: None,
+            reading_earlier: false,
+            newest_commit: None,
+            markdown: HashMap::new(),
+            description,
+            fences: crate::code_fence::Fences::default(),
+            subjects: HashMap::new(),
+            tab: PageTab::default(),
+            commits: Load::Idle,
+            commits_stale: false,
+            comparison: Load::Idle,
+            comparison_stale: false,
+            diffs: HashMap::new(),
+            rendering: false,
+            render_ticket: 0,
+            collapsed: HashSet::new(),
+            unfolded: HashSet::new(),
+            lines: Vec::new(),
+            composer: text_editor::Content::new(),
+            destination: None,
+            menu: None,
+            sending: None,
+            failed: None,
+            drafts: Vec::new(),
+            editing: None,
+            discarding: false,
+            ensuring_channel: false,
+            notice: None,
+            theme: EditorSyntaxTheme::default(),
+        }
+    }
+
+    pub fn id(&self) -> CandidateId {
+        self.id
+    }
+
+    pub fn candidate(&self) -> Option<&Candidate> {
+        self.candidate.as_ref()
+    }
+
+    pub fn tab(&self) -> PageTab {
+        self.tab
+    }
+
+    pub fn drafts(&self) -> &[Draft] {
+        &self.drafts
+    }
+
+    pub fn events(&self) -> impl Iterator<Item = &Event> {
+        self.events.values()
+    }
+
+    /// Where feedback goes unless the user chooses: the author while its
+    /// session lives.
+    pub fn destination(&self) -> Destination {
+        self.destination.unwrap_or_else(|| {
+            if self.author_reachable() {
+                Destination::Author
+            } else {
+                Destination::New(None)
+            }
+        })
+    }
+
+    fn author_reachable(&self) -> bool {
+        self.candidate
+            .as_ref()
+            .is_some_and(|candidate| candidate.author.is_some() && !candidate.session_ended)
+    }
+
+    /// The sessions a page read brought, once, for the list to take.
+    pub(super) fn sessions_changed(&self) -> Option<Vec<Session>> {
+        self.sessions_changed.then(|| self.sessions.clone())
+    }
+
+    pub(super) fn set_sessions(&mut self, sessions: Vec<Session>) {
+        self.sessions = sessions;
+    }
+
+    /// Restyles the diffs and fences for the window's syntax theme.
+    pub fn set_theme(&mut self, theme: EditorSyntaxTheme) -> Vec<Effect> {
+        if self.theme == theme {
+            return Vec::new();
+        }
+        self.theme = theme;
+        self.sync_fences();
+        // Diffs are coloured on the worker; they are read again in the new
+        // theme.
+        self.restart_render();
+        self.relines();
+        self.render_next()
+    }
+
+    /// Whether a key typed here belongs to what has the keyboard: a line
+    /// comment open keeps Escape for itself.
+    pub(super) fn busy_with_input(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// Closes the open menu or line comment; whether there was one.
+    pub(super) fn dismiss(&mut self) -> bool {
+        self.menu.take().is_some()
+    }
+
+    /// Reads the candidate again, unless a read is in flight.
+    pub(super) fn refresh(&mut self) -> Vec<Effect> {
+        if self.reading.is_some() {
+            return Vec::new();
+        }
+        self.ticket = self.ticket.wrapping_add(1);
+        self.reading = Some(self.ticket);
+        vec![Effect::Show {
+            id: self.id,
+            ticket: self.ticket,
+        }]
+    }
+
+    pub(super) fn update(&mut self, action: Action, local: bool) -> Vec<Effect> {
+        self.sessions_changed = false;
+        match action {
+            Action::Tab(tab) => {
+                self.tab = tab;
+                self.menu = None;
+                self.load_tab(local)
+            }
+            Action::Shown(ticket, result) => {
+                if self.reading != Some(ticket) {
+                    return Vec::new();
+                }
+                self.reading = None;
+                match result {
+                    Ok(shown) => self.take(*shown, local),
+                    Err(error) => {
+                        self.error = Some(error);
+                        Vec::new()
+                    }
+                }
+            }
+            Action::Earlier => match self.earlier {
+                Some(before) if !self.reading_earlier => {
+                    self.reading_earlier = true;
+                    vec![Effect::Earlier {
+                        id: self.id,
+                        before,
+                    }]
+                }
+                _ => Vec::new(),
+            },
+            Action::EarlierRead(result) => {
+                self.reading_earlier = false;
+                match result {
+                    Ok(page) => {
+                        self.earlier = page.earlier;
+                        let effects = self.merge(page.events);
+                        self.sync_fences();
+                        effects
+                    }
+                    Err(error) => {
+                        self.notice = Some(format!("Earlier events couldn’t be read: {error}"));
+                        Vec::new()
+                    }
+                }
+            }
+            Action::Commits(_, result) => {
+                self.commits = match result {
+                    Ok(commits) => {
+                        for commit in &commits {
+                            self.subjects.insert(commit.oid.clone(), commit.clone());
+                        }
+                        Load::Ready(commits)
+                    }
+                    Err(error) => Load::Failed(error),
+                };
+                Vec::new()
+            }
+            Action::Described(subjects) => {
+                self.subjects.extend(subjects);
+                Vec::new()
+            }
+            Action::Compared(result) => {
+                self.comparison = match result {
+                    Ok(comparison) => Load::Ready(comparison),
+                    Err(error) => Load::Failed(error),
+                };
+                self.restart_render();
+                self.relines();
+                self.render_next()
+            }
+            Action::Rendered(ticket, diffs) => {
+                // A render for an older comparison or theme is dropped.
+                if ticket != self.render_ticket {
+                    return Vec::new();
+                }
+                self.rendering = false;
+                self.diffs.extend(diffs);
+                self.relines();
+                self.render_next()
+            }
+            Action::ToggleFile(file) => {
+                if !self.collapsed.remove(&file) {
+                    self.collapsed.insert(file);
+                }
+                self.relines();
+                Vec::new()
+            }
+            Action::Unfold(file, run) => {
+                self.unfolded.insert((file, run));
+                self.relines();
+                Vec::new()
+            }
+            Action::Compose(action) => {
+                if self.sending.is_none() {
+                    self.composer.perform(action);
+                }
+                Vec::new()
+            }
+            Action::FocusComposer => {
+                self.tab = PageTab::Conversation;
+                let mut effects = self.load_tab(local);
+                effects.push(Effect::Focus(widget::Id::new(COMPOSER_ID)));
+                effects
+            }
+            Action::DestinationMenu(open) => {
+                self.menu = open.then_some(DESTINATION_CONTROL_ID);
+                Vec::new()
+            }
+            Action::Destination(destination) => {
+                self.menu = None;
+                self.destination = Some(destination);
+                Vec::new()
+            }
+            Action::Send => {
+                let text = self.composer.text();
+                let text = text.trim();
+                if text.is_empty() || self.sending.is_some() {
+                    return Vec::new();
+                }
+                if text.len() > MAX_TEXT_BYTES {
+                    self.notice = Some("Feedback is limited to 32 KB.".to_owned());
+                    return Vec::new();
+                }
+                self.send(Feedback::Comment(text.to_owned()))
+            }
+            Action::SendReview => {
+                if self.drafts.is_empty() || self.sending.is_some() {
+                    return Vec::new();
+                }
+                let comments = self
+                    .drafts
+                    .iter()
+                    .map(|draft| InlineComment {
+                        file: draft.file.clone(),
+                        line: draft.line,
+                        commit: draft.commit.clone(),
+                        text: draft.text.clone(),
+                    })
+                    .collect();
+                self.send(Feedback::Review(comments))
+            }
+            Action::Retry => match self.failed.take() {
+                Some((outgoing, _)) if self.sending.is_none() => {
+                    self.sending = Some(outgoing.clone());
+                    vec![Effect::Feedback {
+                        id: self.id,
+                        outgoing,
+                    }]
+                }
+                failed => {
+                    self.failed = failed;
+                    Vec::new()
+                }
+            },
+            Action::SendElsewhere => match self.failed.take() {
+                Some((outgoing, _)) if self.sending.is_none() => {
+                    self.destination = Some(Destination::New(None));
+                    self.dispatch(Outgoing {
+                        id: Uuid::new_v4(),
+                        feedback: outgoing.feedback,
+                        destination: Destination::New(None).wire(),
+                    })
+                }
+                failed => {
+                    self.failed = failed;
+                    Vec::new()
+                }
+            },
+            Action::Resend(sequence) | Action::Redirect(sequence) => {
+                let elsewhere = matches!(action, Action::Redirect(_));
+                let Some(EventKind::Feedback {
+                    id,
+                    feedback,
+                    destination,
+                    delivery,
+                }) = self.events.get(&sequence).map(|event| &event.kind)
+                else {
+                    return Vec::new();
+                };
+                if self.sending.is_some() {
+                    return Vec::new();
+                }
+                let outgoing = if elsewhere {
+                    Outgoing {
+                        id: Uuid::new_v4(),
+                        feedback: feedback.clone(),
+                        destination: Destination::New(None).wire(),
+                    }
+                } else {
+                    Outgoing {
+                        // A session that could not start is settled under its
+                        // identity, so trying again starts one anew; anything
+                        // else is retried as itself and delivered once.
+                        id: match delivery {
+                            FeedbackDelivery::FailedToStart { .. } => Uuid::new_v4(),
+                            _ => *id,
+                        },
+                        feedback: feedback.clone(),
+                        destination: destination.clone(),
+                    }
+                };
+                self.dispatch(outgoing)
+            }
+            Action::Sent(id, result) => {
+                let Some(outgoing) = self.sending.take_if(|outgoing| outgoing.id == id) else {
+                    return Vec::new();
+                };
+                match result {
+                    Ok(receipt) => {
+                        // Only what was sent goes: what was written while it
+                        // was on its way stays.
+                        match &outgoing.feedback {
+                            Feedback::Comment(text) => {
+                                if self.composer.text().trim() == text.as_str() {
+                                    self.composer = text_editor::Content::new();
+                                }
+                            }
+                            Feedback::Review(comments) => {
+                                for comment in comments {
+                                    if let Some(index) = self.drafts.iter().position(|draft| {
+                                        draft.file == comment.file
+                                            && draft.line == comment.line
+                                            && draft.commit == comment.commit
+                                            && draft.text == comment.text
+                                    }) {
+                                        self.remove_draft(index);
+                                    }
+                                }
+                            }
+                        }
+                        self.failed = None;
+                        self.notice = match &receipt.delivery {
+                            FeedbackDelivery::Failed(reason)
+                            | FeedbackDelivery::FailedToStart { reason, .. } => {
+                                Some(format!("Feedback was saved but not delivered: {reason}"))
+                            }
+                            _ => None,
+                        };
+                        let mut effects = self.merge(vec![receipt.event]);
+                        self.sync_fences();
+                        self.relines();
+                        // The session it started joins the timeline on the
+                        // next read; read now.
+                        effects.extend(self.refresh());
+                        effects
+                    }
+                    Err(error) => {
+                        self.failed = Some((outgoing, error));
+                        Vec::new()
+                    }
+                }
+            }
+            Action::Comment(file, line) => {
+                let Some(comparison) = self.comparison.ready() else {
+                    return Vec::new();
+                };
+                if comparison.files.get(file).is_none() {
+                    return Vec::new();
+                }
+                let path = comparison.files[file].path.as_path().to_path_buf();
+                let replaces = self
+                    .drafts
+                    .iter()
+                    .position(|draft| draft.file == path && draft.line == line);
+                let text =
+                    replaces.map_or_else(String::new, |index| self.drafts[index].text.clone());
+                self.editing = Some(Editing {
+                    file,
+                    line,
+                    content: text_editor::Content::with_text(&text),
+                    replaces,
+                });
+                self.relines();
+                vec![Effect::Focus(widget::Id::new(DRAFT_ID))]
+            }
+            Action::EditDraft(index) => {
+                let Some(draft) = self.drafts.get(index) else {
+                    return Vec::new();
+                };
+                let Some(file) = self.comparison.ready().and_then(|comparison| {
+                    comparison
+                        .files
+                        .iter()
+                        .position(|entry| entry.path.as_path() == draft.file)
+                }) else {
+                    return Vec::new();
+                };
+                self.editing = Some(Editing {
+                    file,
+                    line: draft.line,
+                    content: text_editor::Content::with_text(&draft.text),
+                    replaces: Some(index),
+                });
+                self.relines();
+                vec![Effect::Focus(widget::Id::new(DRAFT_ID))]
+            }
+            Action::Draft(action) => {
+                if let Some(editing) = &mut self.editing {
+                    editing.content.perform(action);
+                }
+                Vec::new()
+            }
+            Action::SaveDraft => {
+                let Some(editing) = self.editing.take() else {
+                    return Vec::new();
+                };
+                let text = editing.content.text().trim().to_owned();
+                let comparison = self.comparison.ready();
+                match (editing.replaces, text.is_empty()) {
+                    (Some(index), true) if index < self.drafts.len() => {
+                        self.drafts.remove(index);
+                    }
+                    (Some(index), false) if index < self.drafts.len() => {
+                        self.drafts[index].text = text;
+                    }
+                    (_, true) => {}
+                    // The draft it edited was sent meanwhile: this is a new
+                    // one.
+                    (_, false) => {
+                        if let Some(comparison) = comparison
+                            && let Some(entry) = comparison.files.get(editing.file)
+                        {
+                            self.drafts.push(Draft {
+                                file: entry.path.as_path().to_path_buf(),
+                                line: editing.line,
+                                commit: comparison.head.clone(),
+                                text,
+                            });
+                        }
+                    }
+                }
+                self.relines();
+                Vec::new()
+            }
+            Action::CancelDraft => {
+                self.editing = None;
+                self.relines();
+                Vec::new()
+            }
+            Action::RemoveDraft(index) => {
+                if index < self.drafts.len() {
+                    self.remove_draft(index);
+                    self.relines();
+                }
+                Vec::new()
+            }
+            Action::DismissMenu(open) => {
+                self.menu = open.then_some(DISMISS_CONTROL_ID);
+                Vec::new()
+            }
+            Action::Discard { delete_worktree } => {
+                self.menu = None;
+                if self.discarding {
+                    return Vec::new();
+                }
+                self.discarding = true;
+                self.notice = None;
+                vec![Effect::Discard {
+                    id: self.id,
+                    delete_worktree,
+                }]
+            }
+            Action::Discarded(delete_worktree, result) => {
+                self.discarding = false;
+                match result {
+                    Ok(candidate) => {
+                        let worktree = (delete_worktree && !candidate.worktree_gone)
+                            .then(|| candidate.worktree.clone());
+                        self.set_candidate(*candidate);
+                        let mut effects = self.refresh();
+                        effects.extend(worktree.map(Effect::DeleteWorktree));
+                        effects
+                    }
+                    Err(error) => {
+                        self.notice = Some(format!("The candidate couldn’t be dismissed: {error}"));
+                        Vec::new()
+                    }
+                }
+            }
+            Action::OpenPullRequest => match &self.candidate {
+                Some(candidate) => vec![Effect::CreatePullRequest(Box::new(candidate.clone()))],
+                None => Vec::new(),
+            },
+            Action::OpenChannel => match self.candidate.as_ref().and_then(|c| c.channel) {
+                Some(channel) => vec![Effect::OpenChannel(channel)],
+                None if !self.ensuring_channel => {
+                    self.ensuring_channel = true;
+                    self.notice = None;
+                    vec![Effect::EnsureChannel(self.id)]
+                }
+                None => Vec::new(),
+            },
+            Action::ChannelReady(result) => {
+                self.ensuring_channel = false;
+                match result {
+                    Ok(candidate) => {
+                        let channel = candidate.channel;
+                        self.set_candidate(*candidate);
+                        channel.map(Effect::OpenChannel).into_iter().collect()
+                    }
+                    Err(error) => {
+                        self.notice = Some(format!("The channel couldn’t be opened: {error}"));
+                        Vec::new()
+                    }
+                }
+            }
+            Action::OpenSession(session) => vec![Effect::OpenSession(session)],
+            Action::OpenCreatingTurn => {
+                match self.candidate.as_ref().and_then(|c| c.author.as_ref()) {
+                    Some(author) => vec![Effect::RevealTurn {
+                        session: author.session,
+                        item: author.transcript_item.clone(),
+                    }],
+                    None => Vec::new(),
+                }
+            }
+            Action::GoToChannel(channel) => vec![Effect::OpenChannel(channel)],
+            Action::OpenUrl(url) => vec![Effect::OpenUrl(url)],
+            Action::Back => Vec::new(),
+            Action::Dismiss(opener) => {
+                if self.menu.take().is_some() {
+                    return vec![Effect::ReturnFocus(opener)];
+                }
+                if self.editing.take().is_some() {
+                    self.relines();
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn send(&mut self, feedback: Feedback) -> Vec<Effect> {
+        self.dispatch(Outgoing {
+            id: Uuid::new_v4(),
+            feedback,
+            destination: self.destination().wire(),
+        })
+    }
+
+    fn dispatch(&mut self, outgoing: Outgoing) -> Vec<Effect> {
+        self.failed = None;
+        self.notice = None;
+        self.sending = Some(outgoing.clone());
+        vec![Effect::Feedback {
+            id: self.id,
+            outgoing,
+        }]
+    }
+
+    fn set_candidate(&mut self, candidate: Candidate) {
+        if self
+            .candidate
+            .as_ref()
+            .is_none_or(|known| known.description != candidate.description)
+        {
+            self.description = crate::code_fence::parse(&candidate.description);
+            self.sync_fences();
+        }
+        // An author that can no longer take feedback is not chosen for it.
+        if self.destination == Some(Destination::Author)
+            && (candidate.author.is_none() || candidate.session_ended)
+        {
+            self.destination = None;
+        }
+        self.candidate = Some(candidate);
+    }
+
+    /// Takes a page read: the candidate, its newest events and the sessions.
+    fn take(&mut self, shown: Shown, local: bool) -> Vec<Effect> {
+        self.error = None;
+        let viewed = shown.candidate.last_viewed_ms;
+        let first = self.candidate.is_none() || self.events.is_empty();
+        self.set_candidate(shown.candidate);
+        if self.sessions != shown.sessions {
+            self.sessions = shown.sessions;
+            self.sessions_changed = true;
+        }
+        if first {
+            self.earlier = shown.timeline.earlier;
+        }
+        let mut effects = self.merge(shown.timeline.events);
+        self.sync_fences();
+        // The user has now seen it as of the read.
+        if let Some(through_ms) = shown.timeline.through_ms
+            && viewed.is_none_or(|viewed| viewed < through_ms)
+        {
+            if let Some(candidate) = &mut self.candidate {
+                candidate.last_viewed_ms = Some(through_ms.min(candidate.updated_ms));
+            }
+            effects.push(Effect::MarkViewed {
+                id: self.id,
+                through_ms,
+            });
+        }
+        effects.extend(self.load_tab(local));
+        effects
+    }
+
+    /// Adds events, by sequence, and asks for the subjects of new commits.
+    fn merge(&mut self, events: Vec<Event>) -> Vec<Effect> {
+        let mut oids = Vec::new();
+        for event in events {
+            match &event.kind {
+                EventKind::Commit { oid } => {
+                    if !self.subjects.contains_key(oid) {
+                        oids.push(oid.clone());
+                    }
+                    if self
+                        .newest_commit
+                        .is_none_or(|newest| event.sequence > newest)
+                    {
+                        if self.newest_commit.is_some() {
+                            self.commits_stale = true;
+                            self.comparison_stale = true;
+                        }
+                        self.newest_commit = Some(event.sequence);
+                    }
+                }
+                EventKind::Comment { text, .. } => {
+                    self.markdown
+                        .entry(event.sequence)
+                        .or_insert_with(|| crate::code_fence::parse(text));
+                }
+                EventKind::Feedback {
+                    feedback: Feedback::Comment(text),
+                    ..
+                } => {
+                    self.markdown
+                        .entry(event.sequence)
+                        .or_insert_with(|| crate::code_fence::parse(text));
+                }
+                _ => {}
+            }
+            self.events.insert(event.sequence, event);
+        }
+        match (&self.candidate, oids.is_empty()) {
+            (Some(candidate), false) => vec![Effect::Describe {
+                project: candidate.project.clone(),
+                oids,
+            }],
+            _ => Vec::new(),
+        }
+    }
+
+    fn sync_fences(&mut self) {
+        self.fences.sync(
+            self.theme,
+            std::iter::once(&self.description).chain(self.markdown.values()),
+        );
+    }
+
+    /// Reads what the shown tab needs and has not read since it changed.
+    fn load_tab(&mut self, local: bool) -> Vec<Effect> {
+        let Some(candidate) = &self.candidate else {
+            return Vec::new();
+        };
+        if !local {
+            return Vec::new();
+        }
+        match self.tab {
+            PageTab::Conversation => Vec::new(),
+            PageTab::Commits => {
+                if matches!(self.commits, Load::Idle) || self.commits_stale {
+                    self.commits_stale = false;
+                    if !matches!(self.commits, Load::Ready(_)) {
+                        self.commits = Load::Loading;
+                    }
+                    vec![Effect::Commits(Box::new(candidate.clone()))]
+                } else {
+                    Vec::new()
+                }
+            }
+            PageTab::Files => {
+                if matches!(self.comparison, Load::Idle) || self.comparison_stale {
+                    self.comparison_stale = false;
+                    if !matches!(self.comparison, Load::Ready(_)) {
+                        self.comparison = Load::Loading;
+                    }
+                    vec![Effect::Compare(Box::new(candidate.clone()))]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// Asks for the next files' diffs, in order, while some are unread.
+    fn render_next(&mut self) -> Vec<Effect> {
+        if self.rendering {
+            return Vec::new();
+        }
+        let Some(comparison) = self.comparison.ready() else {
+            return Vec::new();
+        };
+        let files: Vec<usize> = (0..comparison.files.len())
+            .filter(|file| !self.diffs.contains_key(file))
+            .take(git::DIFF_BATCH)
+            .collect();
+        if files.is_empty() {
+            return Vec::new();
+        }
+        self.rendering = true;
+        vec![Effect::Render {
+            comparison: comparison.clone(),
+            files,
+            theme: self.theme,
+            ticket: self.render_ticket,
+        }]
+    }
+
+    /// Drops the rendered diffs and any render in flight, so they are
+    /// rendered again.
+    fn restart_render(&mut self) {
+        self.diffs.clear();
+        self.rendering = false;
+        self.render_ticket = self.render_ticket.wrapping_add(1);
+    }
+
+    /// Removes a draft, keeping the one being edited pointed at.
+    fn remove_draft(&mut self, index: usize) {
+        self.drafts.remove(index);
+        if let Some(editing) = &mut self.editing {
+            editing.replaces = match editing.replaces {
+                Some(replaces) if replaces == index => None,
+                Some(replaces) if replaces > index => Some(replaces - 1),
+                other => other,
+            };
+        }
+    }
+
+    /// Lists the Files tab's lines again: each file's header, then its rows
+    /// with unchanged runs folded to the lines beside each change, and the
+    /// comments drafted on them.
+    fn relines(&mut self) {
+        self.lines = self.lines_now();
+    }
+
+    fn lines_now(&self) -> Vec<Line> {
+        let mut lines = Vec::new();
+        let Some(comparison) = self.comparison.ready() else {
+            return lines;
+        };
+        let mut drafts: HashMap<(&std::path::Path, u32), Vec<usize>> = HashMap::new();
+        for (index, draft) in self.drafts.iter().enumerate() {
+            drafts
+                .entry((draft.file.as_path(), draft.line))
+                .or_default()
+                .push(index);
+        }
+        let mut rows = Rows {
+            lines: &mut lines,
+            drafts: &drafts,
+            editing: self
+                .editing
+                .as_ref()
+                .map(|editing| (editing.file, editing.line, editing.replaces)),
+            placed: HashSet::new(),
+        };
+        for (file, entry) in comparison.files.iter().enumerate() {
+            rows.lines.push(Line::File(file));
+            if self.collapsed.contains(&file) {
+                continue;
+            }
+            let model = match self.diffs.get(&file).map(Arc::as_ref) {
+                Some(RenderedDiff::Text { model, .. }) => model,
+                _ => {
+                    rows.lines.push(Line::Note(file));
+                    continue;
+                }
+            };
+            let path = entry.path.as_path();
+            let runs = &model.unchanged[0];
+            let mut run = 0;
+            let mut row = 0;
+            while row < model.inline_rows.len() {
+                // A fold stands for the middle of an unchanged run longer
+                // than the context kept at its ends.
+                if let Some(range) = runs.get(run)
+                    && range.start == row
+                {
+                    let keep_start = if range.start == 0 { 0 } else { CONTEXT };
+                    let keep_end = if range.end == model.inline_rows.len() {
+                        0
+                    } else {
+                        CONTEXT
+                    };
+                    let length = range.end - range.start;
+                    run += 1;
+                    if length > keep_start + keep_end + 1
+                        && !self.unfolded.contains(&(file, run - 1))
+                    {
+                        for kept in range.start..range.start + keep_start {
+                            rows.push(file, kept, model, path);
+                        }
+                        rows.lines.push(Line::Fold {
+                            file,
+                            run: run - 1,
+                            hidden: length - keep_start - keep_end,
+                        });
+                        for kept in range.end - keep_end..range.end {
+                            rows.push(file, kept, model, path);
+                        }
+                        row = range.end;
+                        continue;
+                    }
+                }
+                rows.push(file, row, model, path);
+                row += 1;
+            }
+        }
+        // Comments on lines the diff no longer shows still list, at the end.
+        let placed = std::mem::take(&mut rows.placed);
+        for index in 0..self.drafts.len() {
+            if !placed.contains(&index) {
+                lines.push(Line::Draft(index));
+            }
+        }
+        lines
+    }
+}
+
+/// The Files tab's lines as they are listed.
+struct Rows<'a, 'b> {
+    lines: &'a mut Vec<Line>,
+    drafts: &'a HashMap<(&'b std::path::Path, u32), Vec<usize>>,
+    /// The line being commented on: its file, line and the draft it edits.
+    editing: Option<(usize, u32, Option<usize>)>,
+    /// The drafts listed beside their lines.
+    placed: HashSet<usize>,
+}
+
+impl Rows<'_, '_> {
+    /// A diff row, then the comments drafted on its line.
+    fn push(
+        &mut self,
+        file: usize,
+        row: usize,
+        model: &crate::diff_view::DiffModel,
+        path: &std::path::Path,
+    ) {
+        self.lines.push(Line::Row { file, row });
+        let diff_row = &model.inline_rows[row];
+        let Some(line) = diff_row.new_line else {
+            return;
+        };
+        if diff_row.kind == DiffRowKind::Deletion {
+            return;
+        }
+        let replaces = self.editing.and_then(|(_, _, replaces)| replaces);
+        for index in self.drafts.get(&(path, line)).into_iter().flatten() {
+            if replaces == Some(*index) {
+                continue;
+            }
+            self.placed.insert(*index);
+            self.lines.push(Line::Draft(*index));
+        }
+        if self
+            .editing
+            .is_some_and(|(editing, at, _)| editing == file && at == line)
+        {
+            if let Some(replaces) = replaces {
+                self.placed.insert(replaces);
+            }
+            self.lines.push(Line::Editor);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Page {
+    pub fn composer_text(&self) -> String {
+        self.composer.text()
+    }
+
+    pub fn sending(&self) -> Option<&Outgoing> {
+        self.sending.as_ref()
+    }
+}

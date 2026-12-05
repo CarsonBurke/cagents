@@ -26,6 +26,8 @@ impl Cagents {
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
             Effect::Sidebar(action) => self.dispatch(Message::Sidebar(action)),
             Effect::FocusPane(card) => self.focus_attention_card(card),
+            Effect::SavePullRequestFilter(filter) => self.save_pull_request_filter(filter),
+            Effect::OpenCandidate(id) => self.open_candidates(Some(id)),
         }
     }
 
@@ -44,6 +46,12 @@ impl Cagents {
                 icon: Icon::Command,
                 starting: "Loading commands…",
                 unavailable: "Commands unavailable",
+            },
+            Some(CardKind::Work) if self.work_ui.shows_candidates() => CardLabels {
+                type_label: "Candidates",
+                icon: Icon::DraftPullRequest,
+                starting: "Loading candidates…",
+                unavailable: "Candidates unavailable",
             },
             _ => card_kind_labels(kind),
         }

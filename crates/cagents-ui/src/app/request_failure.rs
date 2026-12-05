@@ -11,6 +11,10 @@ pub(super) enum Activity {
     ViewLifecycle,
     ViewWork,
     PinWork,
+    ViewCandidates,
+    /// Sending feedback, dismissing, promoting, or opening a candidate's
+    /// channel.
+    ChangeCandidates,
     /// Taking over or returning an agent's browser page, or opening its
     /// page's popup beside it.
     ControlBrowser,
@@ -68,6 +72,8 @@ impl Activity {
             Self::ViewLifecycle => "view this automation's history",
             Self::ViewWork => "view Work",
             Self::PinWork => "change Work",
+            Self::ViewCandidates => "view candidates",
+            Self::ChangeCandidates => "change candidates",
             Self::ControlBrowser => "hand over browser pages",
             Self::ViewCommands => "view saved commands",
             Self::ChangeCommands => "change saved commands",
@@ -130,6 +136,8 @@ impl Failure {
                 Activity::ViewAutomations
                 | Activity::ChangeAutomations
                 | Activity::ViewLifecycle
+                | Activity::ViewCandidates
+                | Activity::ChangeCandidates
                 | Activity::ControlBrowser
                 | Activity::ViewCommands
                 | Activity::ChangeCommands

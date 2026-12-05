@@ -1194,6 +1194,7 @@ impl Cagents {
                 CardRuntime::Work => {
                     self.work_ui.reset();
                     self.worktrees_ui.reset();
+                    self.candidates_ui.reset();
                 }
             }
         }
