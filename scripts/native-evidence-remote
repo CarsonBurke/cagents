@@ -303,10 +303,26 @@ evidence() {
     esac
     "\$tool/scripts/native-evidence" --task "\$task" "\$command" "\$@"
 }
+verify_build_revision() {
+    local side=\$1 expected=\$2 built
+    built=\$(sed -n '4p' "\$task/target-\$side/evidence-source" 2>/dev/null) || built=
+    if [ -z "\$expected" ] || [ "\$built" != "\$expected" ]; then
+        printf 'native-evidence-remote: %s revision on the host is %s; expected %s. Run build %s again.\\n' \
+            "\$side" "\${built:-unrecorded}" "\${expected:-a revision in the local sources.tsv}" "\$side" >&2
+        return 1
+    fi
+}
 PRELUDE
 )
 
 mkdir -p -- "$task/shots"
+
+# The host gives a task one owner, identified by this machine and directory.
+# Hold its lock across the separate SSH transfers and local receipt update.
+lock_task() {
+    exec {task_lock}>>"$task/.operation.lock"
+    flock -n "$task_lock" || die "another build, pair, start or clean is using $task; try again when it finishes"
+}
 
 # A commit holding exactly what a checkout's working tree holds, tracked or
 # not, without touching its index, branch or files. A clean checkout is its HEAD.
@@ -385,10 +401,6 @@ sync_checkout() {
         fi
         printf "%s\n" "$checkout"
     ' "$role" "$commit"
-}
-
-sync_tool() {
-    tool_checkout=$(sync_checkout tool "$tool_source" "$tool_commit")
 }
 
 # What a checkout's working tree holds, as a Git tree.
@@ -539,15 +551,41 @@ app_settings() {
     [ -z "${WGPU_BACKEND+x}" ] || printf 'export WGPU_BACKEND=%q\n' "$WGPU_BACKEND"
 }
 
-# forward, with the caller's compiler settings, which a fresh login on HOST
-# would otherwise lack when it compiles a revision or the integrated lane.
-forward_compiling() {
+# A fresh login needs the caller's compiler settings when it compiles a
+# revision or the integrated lane. Verify the source before taking executables
+# and check the build receipt before recording the revision locally.
+build_on_host() {
     on_host --long "$remote_prelude
 $(compiler_settings)"'
-        [ -x "$tool/scripts/native-evidence" ] ||
-            { echo "native-evidence-remote: nothing is built for this task on this host yet; run build first" >&2; exit 1; }
-        evidence "$@"
-    ' "$@"
+        command=$1 side=$2 checkout=$3 expected=$4
+        shift 4
+        if [ "$(git -C "$checkout" rev-parse HEAD)" != "$expected" ]; then
+            printf "native-evidence-remote: %s checkout on the host changed; run build %s again.\n" "$side" "$side" >&2
+            exit 1
+        fi
+        evidence "$command" "$side" "$checkout" "$@"
+        verify_build_revision "$side" "$expected"
+    ' build "$@"
+}
+
+recorded_revision() {
+    local side=$1
+    if [ -f "$task/sources.tsv" ]; then
+        awk -F '\t' -v side="$side" '$1 == side { print $4; exit }' "$task/sources.tsv"
+    fi
+}
+
+cmd_start() {
+    local side=${1:-}
+    case $side in before | after) ;; *) die 'side must be before or after' 2 ;; esac
+    shift
+    on_host --long "$remote_prelude
+$(app_settings)"'
+        side=$1 expected=$2
+        shift 2
+        verify_build_revision "$side" "$expected"
+        evidence start "$side" "$@"
+    ' "$side" "$(recorded_revision "$side")" "$@"
 }
 
 record_source() {
@@ -601,7 +639,7 @@ $remote_prelude"'
         255) die "could not reach $host over ssh, or it lost the connection" 255 ;;
         *) exit "$running" ;;
     esac
-    sync_tool
+    sync_checkout tool "$tool_source" "$tool_commit" >/dev/null
     local options=()
     # Built here and main's prebuilt executables are browserless; the
     # integrated and CEF lanes compile on HOST.
@@ -609,19 +647,12 @@ $remote_prelude"'
         build_in_checkout "$source_checkout" "$(git -C "$source_checkout" rev-parse "$source_commit^{tree}")"
         options=(--executables "$(send_executables "$side" "$built_executables")")
     fi
-    if [ -d "$source" ] && [ "$source_checkout" = "$(cd -- "$tool_source" && pwd -P)" ] &&
-        [ "$(git -C "$source_checkout" rev-parse "$source_commit^{tree}")" = "$(git -C "$source_checkout" rev-parse "$tool_commit^{tree}")" ]; then
-        # The tool's own checkout already holds this source.
-        checkout=$tool_checkout
-        source_commit=$tool_commit
-    else
-        checkout=$(sync_checkout "$side" "$source_checkout" "$source_commit")
-    fi
+    checkout=$(sync_checkout "$side" "$source_checkout" "$source_commit")
     if [ "$source_commit" != "$source_head" ]; then
         printf 'copied %s with its uncommitted changes as %s\n' "$source_checkout" "$source_commit"
     fi
     local built=0
-    forward_compiling build "$side" "$checkout" "${options[@]}" "${build_options[@]}" || built=$?
+    build_on_host "$side" "$checkout" "$source_commit" "${options[@]}" "${build_options[@]}" || built=$?
     if [ "$built" -ne 0 ]; then
         # What was sent for it is no use to the next build.
         [ "${#options[@]}" -eq 0 ] || on_host "$remote_prelude"'
@@ -685,8 +716,9 @@ cmd_pair() {
     for side in before after; do
         printf 'running %s on %s\n' "$side" "$host"
         on_host --long "$remote_prelude"'
-            side=$1 body=$2
-            shift 2
+            side=$1 expected=$2 body=$3
+            shift 3
+            verify_build_revision "$side" "$expected"
             # A lost connection sends TERM; the session still stops.
             trap "evidence stop >/dev/null 2>&1 || :" EXIT
             trap "exit 143" TERM HUP
@@ -705,7 +737,7 @@ cmd_pair() {
                 [ "$status" -ne 0 ] || status=1
             fi
             exit "$status"
-        ' "$side" "$(cat -- "$steps")" "${options[@]}" || status=$?
+        ' "$side" "$(recorded_revision "$side")" "$(cat -- "$steps")" "${options[@]}" || status=$?
         fetch_shots
         [ "$status" -eq 0 ] || die "the steps failed on the $side side (status $status); the shots taken so far are in $task/shots" "$status"
     done
@@ -713,9 +745,14 @@ cmd_pair() {
 }
 
 case $command in
+    pair | clean | build | start) lock_task ;;
+esac
+
+case $command in
     pair) cmd_pair "$@" ;;
     clean) cmd_clean ;;
     build) cmd_build "$@" ;;
+    start) cmd_start "$@" ;;
     shot)
         [ "$#" -ge 1 ] || die 'shot needs a name' 2
         # The host's native-evidence checks the name and any options.
@@ -742,7 +779,7 @@ case $command in
             :
         '
         ;;
-    start | relaunch | open-window | stop | status | cli | env | drive | nested | notification | save-seed | seed) forward "$command" "$@" ;;
+    relaunch | open-window | stop | status | cli | env | drive | nested | notification | save-seed | seed) forward "$command" "$@" ;;
     *) usage >&2; exit 2 ;;
 esac
 exit

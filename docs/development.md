@@ -3304,9 +3304,10 @@ scripts/native-evidence stop
   as this one, or `CAGENTS_EVIDENCE_REMOTE_REPOSITORY`), and checks it out at
   `.worktrees/cev-TASK-SIDE` there. `sources.tsv` in the task records each
   side's local checkout, its HEAD, and the commit that was built, which is the
-  revision `shots/manifest.tsv` names. Every untracked file that isn't
-  ignored goes to the host, so make sure a stray file, such as a local `.env`,
-  is ignored or removed before you build.
+  revision `shots/manifest.tsv` names. `start` and `pair` check that the build
+  on the host matches that commit before launching it. Every untracked file
+  that isn't ignored goes to the host, so make sure a stray file, such as a
+  local `.env`, is ignored or removed before you build.
 - **Builds.** A main commit the host's
   [sentinel](#watching-main-after-merges) has built compiles nothing: the
   host copies its executables. It builds only the tips it checks, usually one
@@ -3323,12 +3324,13 @@ scripts/native-evidence stop
   work, while the tip you capture it from is still among the six.
 - **One tool.** Both sides run the `native-evidence` and synthetic provider of
   the checkout you run it from, copied to `.worktrees/cev-TASK-tool`, as a local
-  run would. When a side is that checkout, as `--after .` is, it uses this
-  copy rather than one of its own, and a build that would change the copy is
-  refused while that side's session runs.
+  run would. Each side has its own source checkout on the host, including
+  when you build the checkout you run the tool from.
 - **The task.** Its directory's name, 1–18 letters, digits, dots, hyphens or
-  underscores, names `~/.local/state/cev/NAME` on the host. Locally it holds only
-  `shots/`, their originals in `raw/`, and `sources.tsv`. `where` prints the host's paths. The host
+  underscores, names `~/.local/state/cev/NAME` on the host. Locally it holds
+  `shots/`, their originals in `raw/`, and `sources.tsv`. Run one `build`,
+  `pair`, `start`, or `clean` at a time per task. A second command refuses
+  until the first finishes. `where` prints the host's paths. The host
   records which machine and task directory a task belongs to, and refuses
   every command from another, and leaves alone one it didn't start, such as
   a task someone runs on the host directly, so two agents that pick the same

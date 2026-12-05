@@ -3032,9 +3032,15 @@ REMOTE_TOOL = """
               printf 'webp' > "$task/shots/$(cat "$task/side")-$2.webp"
               printf '%s\\tREV\\n' "$(cat "$task/side")-$2.webp" >> "$task/shots/manifest.tsv" ;;
         build) [ ! -e "$task/build-fails" ] || exit 1
+               if [ "$2" = before ] && [ -p "$STUB_LOG/hold-before" ]; then
+                   echo 'before build ready'
+                   read -r release < "$STUB_LOG/hold-before"
+               fi
                printf '%s\\n' "$3" > "$task/built-$2"; ls "$3" > "$task/files-$2"
                mkdir -p "$task/target-$2"
-               (cd "$3" && pwd -P) > "$task/target-$2/evidence-source"
+               revision=$(git -C "$3" rev-parse HEAD)
+               [ ! -f "$task/wrong-revision" ] || revision=$(cat "$task/wrong-revision")
+               printf '%s\\n' "$3" zig cargo "$revision" tree > "$task/target-$2/evidence-source"
                if [ "${4:-}" = --executables ]; then
                    printf '%s\\n' "$5" > "$task/executables-$2"
                    cat "$5"/* > "$task/took-$2"
@@ -3557,6 +3563,62 @@ class RemoteEvidence(unittest.TestCase):
                       f"{self.remote_task}/upload-after", self.tool_calls())
         self.assertFalse((self.remote_task / "upload-after").exists(), result.stderr)
 
+    def test_an_in_flight_build_excludes_other_task_operations_until_it_records_its_source(self) -> None:
+        before = self.checkout("before", {"src.rs": "old\n"})
+        after = self.checkout("after", {"src.rs": "new\n"})
+        hold = self.logs / "hold-before"
+        os.mkfifo(hold)
+        with os.fdopen(os.open(hold, os.O_RDWR), "w") as release, subprocess.Popen(
+            [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), "build", "before", str(before)],
+            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as build:
+            try:
+                self.assertTrue(select.select([build.stdout], [], [], HANG_GUARD)[0])
+                self.assertEqual(build.stdout.readline().strip(), "before build ready")
+                calls = (self.logs / "ssh").read_text()
+                for command in (("build", "after", str(after)), ("start", "before"), ("clean",)):
+                    result = self.run_tool(*command, check=False)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("another build, pair, start or clean is using", result.stderr)
+                self.assertEqual((self.logs / "ssh").read_text(), calls)
+                self.assertFalse((self.task / "sources.tsv").exists())
+            finally:
+                release.write("continue\n")
+                release.flush()
+                try:
+                    stdout, stderr = build.communicate(timeout=HANG_GUARD)
+                except subprocess.TimeoutExpired:
+                    build.terminate()
+                    raise
+        self.assertEqual(build.returncode, 0, stdout + stderr)
+        self.run_tool("build", "after", str(after))
+        self.assertEqual(
+            {row.split("\t")[0]: row.split("\t")[3] for row in (self.task / "sources.tsv").read_text().splitlines()},
+            {"before": self.git(before, "rev-parse", "HEAD"), "after": self.git(after, "rev-parse", "HEAD")},
+        )
+
+    def test_a_wrong_host_revision_is_neither_recorded_nor_started(self) -> None:
+        first = self.checkout("first", {"src.rs": "old\n"})
+        second = self.checkout("second", {"src.rs": "new\n"})
+        self.run_tool("build", "after", str(first))
+        sources = (self.task / "sources.tsv").read_text()
+        first_revision = self.git(first, "rev-parse", "HEAD")
+        second_revision = self.git(second, "rev-parse", "HEAD")
+        bad_receipt = self.remote_task / "wrong-revision"
+        bad_receipt.write_text(self.git(self.tool, "rev-parse", "HEAD") + "\n")
+        build = self.run_tool("build", "after", str(second), check=False)
+        self.assertEqual(build.returncode, 1, build.stderr)
+        self.assertIn(f"expected {second_revision}. Run build after again.", build.stderr)
+        self.assertEqual((self.task / "sources.tsv").read_text(), sources)
+
+        start = self.run_tool("start", "after", check=False)
+        self.assertEqual(start.returncode, 1, start.stderr)
+        self.assertIn(f"expected {first_revision}. Run build after again.", start.stderr)
+        self.assertNotIn("start after", self.tool_calls())
+        bad_receipt.unlink()
+        self.run_tool("build", "after", str(second))
+        self.run_tool("start", "after")
+
     def test_a_main_commit_the_host_has_built_is_not_built_again(self) -> None:
         checkout = self.checkout("before", {"src.rs": "fn main() {}\n"})
         head = self.git(checkout, "rev-parse", "HEAD")
@@ -3581,14 +3643,18 @@ class RemoteEvidence(unittest.TestCase):
         self.assertIn(f"build before {self.remote_repository}/.worktrees/cev-mytask-before --executables "
                       f"{self.remote_task}/upload-before", self.tool_calls())
 
-    def test_the_tools_own_checkout_is_built_from_where_the_tool_already_is(self) -> None:
-        write_executable(self.tool / "scripts" / "cargo-gate", GATE_STUB, self.logs)
-        (self.tool / ".git/info/exclude").write_text("target/\n")
-        self.run_tool("build", "after", str(self.tool))
-        tool_checkout = self.remote_repository / ".worktrees" / "cev-mytask-tool"
-        self.assertEqual((self.remote_task / "built-after").read_text().strip(), str(tool_checkout))
-        self.assertFalse((self.remote_repository / ".worktrees" / "cev-mytask-after").exists())
-        self.assertTrue((tool_checkout / "scripts" / "cargo-gate").exists())
+    def test_sides_built_from_the_tool_keep_their_own_sources(self) -> None:
+        (self.tool / "src.rs").write_text("before\n")
+        self.run_tool("build", "before", str(self.tool), "--integrated")
+        (self.tool / "src.rs").write_text("after\n")
+        self.run_tool("build", "after", str(self.tool), "--integrated")
+        for side in ("before", "after"):
+            with self.subTest(side=side):
+                checkout = self.remote_repository / ".worktrees" / f"cev-mytask-{side}"
+                self.assertEqual((checkout / "src.rs").read_text(), f"{side}\n")
+                self.assertEqual((self.remote_task / f"built-{side}").read_text().strip(), str(checkout))
+                self.run_tool("start", side)
+                self.run_tool("stop")
 
     def test_the_same_uncommitted_files_are_the_same_commit(self) -> None:
         checkout = self.checkout("after", {"src.rs": "\n"})
@@ -3598,10 +3664,14 @@ class RemoteEvidence(unittest.TestCase):
         self.run_tool("build", "after", str(checkout))
         self.assertEqual((self.task / "sources.tsv").read_text().split()[3], first)
 
-    def test_a_session_running_from_the_tool_checkout_is_not_changed_under_it(self) -> None:
-        write_executable(self.tool / "scripts" / "cargo-gate", GATE_STUB, self.logs)
-        (self.tool / ".git/info/exclude").write_text("target/\n")
-        self.run_tool("build", "after", str(self.tool))
+    def test_a_legacy_session_running_from_the_tool_checkout_is_not_changed_under_it(self) -> None:
+        self.run_tool("build", "after", str(self.tool), "--integrated")
+        # Older builds used the tool checkout directly when it matched the side.
+        tool_checkout = self.remote_repository / ".worktrees" / "cev-mytask-tool"
+        receipt = self.remote_task / "target-after/evidence-source"
+        fields = receipt.read_text().splitlines()
+        fields[0] = str(tool_checkout)
+        receipt.write_text("\n".join(fields) + "\n")
         self.run_tool("start", "after")
         before = self.checkout("before", {"src.rs": "\n"})
         # The tool unchanged, the other side builds.
