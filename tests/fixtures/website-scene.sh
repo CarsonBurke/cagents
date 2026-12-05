@@ -57,7 +57,7 @@ fixture=$CAGENTS_EVIDENCE_TASK/fixture
 # restoring the session's panes, refuses with daemon_busy. That refusal comes
 # before the link is made, so asking again cannot link the home twice.
 link() {
-    local reply error
+    local error
     for _ in $(seq 30); do
         # The reply is on stdout; a refusal's JSON on stderr.
         if { error=$(evidence cli --json account link claude "$1" 2>&1 >&3); } 3>&1; then
