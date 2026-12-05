@@ -769,9 +769,13 @@ impl Handle {
     }
 
     /// Sends `decision` to its session, unless the reviewer was turned off,
-    /// there or everywhere, since it began. Decided under the store's lock,
-    /// which turning it off takes too, so an answer never follows a switch
-    /// that has been acknowledged. Returns the decision as it ended.
+    /// there or everywhere, since it began. Returns the decision as it ended.
+    ///
+    /// The store's lock covers only the check, never the send: status and
+    /// settings requests take it too, and must not wait on a session. A
+    /// switch acknowledged before the check stops the answer; one that lands
+    /// while it is being sent can't, but that answer lands within
+    /// [`ANSWER_DELIVERY_MS`] or is refused by the session.
     fn answer_if_still_on(
         &self,
         host: &SharedHost,
@@ -788,11 +792,13 @@ impl Handle {
             .ok()
             .flatten()
             .map_or(key.0, |lineage| lineage.0);
-        let store = self.store();
-        let still_on = store.config().is_ok_and(|config| config.enabled)
-            && store
-                .opt_outs()
-                .is_ok_and(|opt_outs| !opt_outs.contains(&key.0) && !opt_outs.contains(&lineage));
+        let still_on = {
+            let store = self.store();
+            store.config().is_ok_and(|config| config.enabled)
+                && store.opt_outs().is_ok_and(|opt_outs| {
+                    !opt_outs.contains(&key.0) && !opt_outs.contains(&lineage)
+                })
+        };
         if !still_on {
             return withdrawn(key, expected, decision.reviewer, decision.at_ms);
         }
@@ -814,12 +820,10 @@ impl Handle {
                 declines: decision.outcome == Outcome::Denied,
                 note: review::note(&decision),
                 // Well inside the wait for the session's reply, so an answer
-                // it gives up on is refused rather than applied after the
-                // store's lock is released.
+                // it gives up on is refused rather than applied later.
                 expires_at_ms: sent + ANSWER_DELIVERY_MS,
             },
         );
-        drop(store);
         match result {
             Ok(()) => decision,
             Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_SUPERSEDED => {
