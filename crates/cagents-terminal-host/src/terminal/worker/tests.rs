@@ -1200,6 +1200,142 @@ fn shell_session(script: &str) -> TerminalSession {
     }
 }
 
+#[test]
+fn failed_fresh_worker_start_closes_or_preserves_its_exact_family() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let proof = retirement_test_proof();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let holders = paths.directory.join("holders");
+
+    // Even the unfixed worker can leave these fixtures alive on failure.
+    struct Cleanup(Vec<PinnedProcess>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for process in &self.0 {
+                let _ = process.signal(libc::SIGKILL);
+            }
+        }
+    }
+
+    for panic_during_preparation in [false, true] {
+        let fixture = tempdir().unwrap();
+        let ready = fixture.path().join("ready");
+        let transcript = fixture.path().join("transcript");
+        fs::create_dir(&transcript).unwrap();
+        let mut source = shell_session(
+            "trap '' HUP; sleep 60 & printf '%s\\n' \"$!\" > \"$READY.tmp\"; mv \"$READY.tmp\" \"$READY\"; wait",
+        );
+        source
+            .launch
+            .environment
+            .insert("READY".into(), ready.to_str().unwrap().into());
+        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+            source
+                .launch
+                .environment
+                .insert("XDG_RUNTIME_DIR".into(), runtime);
+        }
+        source.transcript_path = Some(transcript.clone());
+        source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+            host_session_id: proof.host_session_id.clone(),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: proof.host_incarnation.clone(),
+        };
+        let socket = crate::terminal::holder::socket(&holders, source.id);
+        let config = || TerminalConfig {
+            holder_recovery: Some(crate::terminal::holder::Recovery {
+                source: source.clone(),
+                previous_sources: Vec::new(),
+                relaunches: Vec::new(),
+                options: Default::default(),
+                execution_environment: None,
+                execution_recipe: None,
+                archived_history: None,
+            }),
+            ..TerminalConfig::default()
+        };
+        let (resume, parked) = crossbeam_channel::bounded(1);
+        let (entered, ready_for_failure) = crossbeam_channel::bounded(1);
+        let worker_source = source.clone();
+        let worker_config = config();
+        let attempt = thread::spawn(move || {
+            TerminalHandle::spawn_with_execution_installed(
+                worker_source,
+                worker_config,
+                None,
+                |_| {},
+                |handle| {
+                    *handle
+                        .inner
+                        .published
+                        .test_before_transcript
+                        .lock()
+                        .unwrap() = Some(Box::new(move || {
+                        entered.send(()).unwrap();
+                        parked.recv_timeout(crate::test_timing::EVENTUALLY).unwrap();
+                        assert!(!panic_during_preparation, "injected preparation panic");
+                    }));
+                    Ok(())
+                },
+            )
+        });
+        ready_for_failure
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .unwrap();
+        let record = crate::terminal::holder::discover(&holders, &proof.boot_id)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.terminal == source.id)
+            .unwrap();
+        let mut processes = Cleanup(vec![
+            PinnedProcess::open(record.holder.pid as u32).unwrap(),
+            PinnedProcess::open(record.root.pid as u32).unwrap(),
+        ]);
+        crate::test_timing::eventually("the terminal fixture's HUP-resistant job", || {
+            ready.exists()
+        });
+        let job = fs::read_to_string(&ready).unwrap().trim().parse().unwrap();
+        processes.0.push(PinnedProcess::open(job).unwrap());
+        resume.send(()).unwrap();
+        let error = attempt.join().unwrap().err().unwrap().to_string();
+        if panic_during_preparation {
+            assert!(error.contains("preparation panicked"), "{error}");
+            assert!(processes.0.iter().all(|process| !process.exited().unwrap()));
+            let (recovery, _) = holder::inspect(&socket, &record, &proof).unwrap();
+            assert_eq!(recovery.source.id, source.id);
+            let retry = TerminalHandle::spawn(source.clone(), config(), |_| {})
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(retry.contains("already owns this endpoint"), "{retry}");
+            assert_eq!(fs::read_to_string(&ready).unwrap().trim(), job.to_string());
+
+            fs::remove_dir(&transcript).unwrap();
+            let restored = TerminalHandle::spawn(
+                source.clone(),
+                TerminalConfig {
+                    adoption: Some(socket.clone()),
+                    ..config()
+                },
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(restored.holder_identity(), Some(&record));
+            restored.shutdown().unwrap();
+        } else {
+            assert!(error.contains("open transcript"), "{error}");
+        }
+        let deadline = Instant::now() + WORKER_JOIN_TIMEOUT;
+        for process in &processes.0 {
+            assert!(process.wait_for_exit_until(deadline).unwrap());
+        }
+        assert!(!socket.exists());
+    }
+}
+
 /// The handle's screen as text, once it shows `needle`.
 fn wait_for_text(handle: &TerminalHandle, needle: &str) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
