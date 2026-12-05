@@ -14215,13 +14215,26 @@ impl Cagents {
         cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
     }
 
-    fn report_switch_failed(&mut self, card: CardId, reason: impl Into<String>) -> Task<Message> {
+    /// Says why a terminal stayed a terminal. A refusal the reader can clear
+    /// by acting in the terminal, such as an agent with no conversation yet,
+    /// is a step to take rather than a fault: nothing was lost or stopped.
+    fn report_switch_failed(
+        &mut self,
+        card: CardId,
+        reason: impl Into<String>,
+        recovery: chat::Recovery,
+    ) -> Task<Message> {
         self.chat_ui.fresh_offers.remove(&card);
         let pane = self
             .notice_pane_name(card)
             .unwrap_or_else(|| "a terminal".to_owned());
-        self.report_notice(
+        let notice = if recovery == chat::Recovery::Retry {
+            TransientNotice::warning(format!("{pane} can't switch to native chat yet."))
+        } else {
             TransientNotice::error(format!("Could not switch {pane} to native chat."))
+        };
+        self.report_notice(
+            notice
                 .with_details(reason)
                 .with_key(NoticeKey::ChatAttach(card))
                 .answering_request(),
@@ -18218,6 +18231,7 @@ impl Cagents {
                             self.report_switch_failed(
                                 target.card,
                                 "The terminal changed while connecting. Try switching again.",
+                                chat::Recovery::Retry,
                             ),
                         ]);
                     }
@@ -19082,7 +19096,11 @@ impl Cagents {
                         } else {
                             // Failed recognition/attachment must never replace or
                             // tear down the user's still-running terminal.
-                            self.report_switch_failed(target.card, failure.message)
+                            self.report_switch_failed(
+                                target.card,
+                                failure.message,
+                                failure.recovery,
+                            )
                         };
                         let cleanup = if account_source.is_some() {
                             self.retire_chat(target.card, None, Some(attempt.session))

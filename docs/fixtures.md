@@ -1833,8 +1833,15 @@ agy does (`conversations/ID.db`, `brain/ID/`, `annotations/ID.pbtxt` and
 `implicit/ID.pb`), so a test can check that a probe leaves none behind.
 
 `native-evidence start SIDE --acp` (or `pair ... --acp`) installs it into the
-fixture as `bin/agy` and `bin/muse-upstream`, through
-[`tests/fixtures/fixture-acp.sh`](../tests/fixtures/fixture-acp.sh), with a
+fixture as `bin/agy-acp` and `bin/muse-upstream`, through
+[`tests/fixtures/fixture-acp.sh`](../tests/fixtures/fixture-acp.sh). Its
+`bin/agy` is compiled from
+[`tests/fixtures/agy-terminal.c`](../tests/fixtures/agy-terminal.c): run in a
+terminal pane, it is an offline interactive `agy` that holds the presence lock
+on the conversation it is in, as agy does, from its first message or `/clear`
+(or at once for `--conversation ID`), and saves each message where the ACP
+agent loads it, so the pane can switch to native chat. Every other launch,
+`agy acp` among them, goes on to `bin/agy-acp`. There is also a
 `bin/muse` that runs `muse-upstream` behind root options as a reader's own
 wrapper might. Each keeps its sessions in the fixture's `acp/agy` or
 `acp/muse`, and logs the frames it receives to `frames.log` there, so a check

@@ -132,6 +132,7 @@ NOT_APPLICABLE = {
 # it is still covered by the inventory and must call its language's guard.
 EXTERNAL_GUARDED = {
     "rehearsal-startup-bind.c": "tests/rehearse_update_retry_bind.py",
+    "agy-terminal.c": "NewWriterContracts",
     "claude-terminal.js": "NewWriterContracts",
     "codex-terminal.js": "NewWriterContracts",
     "cleared-terminal-recovery.py": "NewWriterContracts",
@@ -1355,6 +1356,26 @@ class NewWriterContracts(Home):
         ):
             with self.subTest(variable=variable):
                 self.assert_untouched([*command, *map(str, arguments)], variable, destination)
+
+    def test_terminal_agy_checks_its_home_and_root_before_anything_else(self):
+        compiler = shutil.which("cc") or shutil.which("gcc")
+        if compiler is None:
+            self.skipTest("no C compiler")
+        agy = self.home / "bin/agy"
+        subprocess.run([compiler, "-O2", "-o", str(agy), str(FIXTURES / "agy-terminal.c")],
+                       check=True, capture_output=True, timeout=60)
+        forwarded = self.home / "bin/agy-acp"
+        forwarded.write_text('printf "%s\\n" "$@"\n')
+        # An unmarked fixture is refused even with the fixture's own HOME.
+        self.assert_untouched([str(agy)], "HOME", self.home / "home")
+        self.marked()
+        self.env["HOME"] = str(self.account)
+        self.assert_untouched([str(agy), "acp"], "HOME", self.account)
+        # Inside a marked fixture, a launch with no terminal is the ACP agent's.
+        self.env["HOME"] = str(self.home / "home")
+        result = self.run_command([str(agy), "acp"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "acp\n")
 
     def test_terminal_claude_checks_its_effective_home_before_starting(self):
         self.marked()

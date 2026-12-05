@@ -25146,10 +25146,14 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
     let tab = app
         .repository_chrome(app.card_state(id).unwrap())
         .into_owned();
-    assert_eq!(
-        errors(&app),
-        [format!("Could not switch “{tab}” to native chat.")]
-    );
+    // A refusal the reader can clear is a step to take, not a fault: the
+    // terminal is untouched, so it warns rather than reports an error.
+    assert!(errors(&app).is_empty());
+    assert!(app.notices.entries.iter().any(|entry| matches!(
+        entry.notice.severity,
+        crate::app::NoticeSeverity::Warning
+    ) && entry.notice.message
+        == format!("“{tab}” can't switch to native chat yet.")));
     assert_eq!(
         attach_failure_details(&app, id).as_deref(),
         Some(reason),
