@@ -161,10 +161,12 @@ pub fn prove_not_hosted_with<T>(
     // a replacement started on this one carries the saved terminal's lineage
     // and stays unlisted if its daemon failed to adopt it. Another terminal
     // running the same conversation, as after a resume in a second pane,
-    // keeps its own pane and doesn't keep this one: Retry refuses this pane
-    // while that one holds the conversation, so keeping it too would leave
-    // stopping that terminal as the only way to close it.
-    if let Some(survivor) = crate::upgrade::surviving_process_of_terminal(session, owner, proc_root, leave)
+    // keeps its own pane, which the daemon still lists, and doesn't keep this
+    // one: Retry refuses this pane while that one holds the conversation, so
+    // keeping it too would leave stopping that terminal as the only way to
+    // close it.
+    let hosted = terminals.iter().map(|hosted| hosted.session.id);
+    if let Some(survivor) = crate::upgrade::surviving_process_of_terminal(session, hosted, owner, proc_root, leave)
         .map_err(|error| {
             tracing::warn!(%error, terminal = %session.id, "could not finish the process check for Close");
             match error {

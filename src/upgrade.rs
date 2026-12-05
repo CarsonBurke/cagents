@@ -292,19 +292,24 @@ pub fn surviving_process(
 }
 
 /// [`surviving_process`] for a Close, which starts nothing: a process running
-/// this terminal's conversation that another Cagents terminal started belongs
-/// to that terminal, whose pane keeps it, so it doesn't keep this pane. It is
-/// still a second writer, so Retry, which would start one, asks
-/// [`surviving_process`] and still refuses.
+/// this terminal's conversation that one of `hosted`, the terminals the
+/// daemon lists, started belongs to that terminal, whose pane keeps it, so it
+/// doesn't keep this pane. It is still a second writer, so Retry, which would
+/// start one, asks [`surviving_process`] and still refuses.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn surviving_process_of_terminal(
     session: &TerminalSession,
+    hosted: impl IntoIterator<Item = crate::model::TerminalId>,
     owner: u32,
     proc_root: &Path,
     leave: &[UnreadableProcess],
 ) -> Result<Option<SurvivingProcess>, ScanError> {
     let evidence = SurvivorEvidence {
-        other_terminals_are_theirs: true,
+        hosted_elsewhere: hosted
+            .into_iter()
+            .filter(|id| *id != session.id)
+            .map(|id| format!("CAGENTS_TERMINAL_ID={id}").into_bytes())
+            .collect(),
         ..SurvivorEvidence::new(session)
     };
     scan_with(evidence, session, owner, proc_root, leave)
@@ -342,9 +347,10 @@ fn scan_with(
 struct SurvivorEvidence {
     exact_identity: Option<(crate::agent::Provider, uuid::Uuid)>,
     markers: [String; 2],
-    /// Whether a conversation writer another Cagents terminal started is that
-    /// terminal's rather than this one's survivor. Only a Close asks this.
-    other_terminals_are_theirs: bool,
+    /// The marker of each other terminal the daemon hosts, whose conversation
+    /// writers are that terminal's rather than this one's survivors. Only a
+    /// Close fills it.
+    hosted_elsewhere: Vec<Vec<u8>>,
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -362,24 +368,26 @@ impl SurvivorEvidence {
                     session.recovery_origin.unwrap_or(session.id)
                 ),
             ],
-            other_terminals_are_theirs: false,
+            hosted_elsewhere: Vec::new(),
         }
     }
 
     /// Whether a conversation writer with this environment was started in
-    /// another Cagents terminal, and so is that terminal's: it names a
-    /// terminal and carries none of this one's lineage. A replacement of this
-    /// terminal carries its recovery origin, so it is never another's. Always
-    /// false unless the scan is for a Close.
+    /// another terminal the daemon still hosts, and so is that terminal's: it
+    /// names that terminal and carries none of this one's lineage. A
+    /// replacement of this terminal carries its recovery origin, so it is
+    /// never another's.
     fn launched_in_another_terminal<'a>(
         &self,
         entries: impl Iterator<Item = &'a [u8]> + Clone,
     ) -> bool {
-        self.other_terminals_are_theirs
+        !self.hosted_elsewhere.is_empty()
             && !self.carries_marker(entries.clone())
-            && entries
-                .filter_map(|entry| entry.strip_prefix(b"CAGENTS_TERMINAL_ID="))
-                .any(|id| !id.is_empty())
+            && entries.into_iter().any(|entry| {
+                self.hosted_elsewhere
+                    .iter()
+                    .any(|marker| entry == marker.as_slice())
+            })
     }
 
     /// Check the observed image and its own selector before treating an
@@ -835,7 +843,7 @@ impl<'a> Scan<'a> {
     /// [`SurvivorEvidence::launched_in_another_terminal`], read from the
     /// process's environment. One that can't be read stays this terminal's.
     fn launched_in_another_terminal(&self, path: &Path) -> bool {
-        self.evidence.other_terminals_are_theirs
+        !self.evidence.hosted_elsewhere.is_empty()
             && fs::read(path.join("environ")).is_ok_and(|environment| {
                 self.evidence
                     .launched_in_another_terminal(environment.split(|byte| *byte == 0))
@@ -4661,6 +4669,7 @@ mod tests {
                 link(surviving_process(&source, u32::MAX, directory.path(), &[])),
                 link(surviving_process_of_terminal(
                     &source,
+                    [another, source.id],
                     u32::MAX,
                     directory.path(),
                     &[],
@@ -4673,6 +4682,22 @@ mod tests {
                 "PATH=/bin\0CAGENTS_TERMINAL_ID={another}\0CAGENTS_RECOVERY_ORIGIN={another}\0"
             )),
             (Some(SurvivorLink::Conversation), None)
+        );
+        // A terminal the daemon no longer hosts keeps no pane that could
+        // claim the writer, and neither does a terminal ID nothing lists.
+        let gone = crate::model::TerminalId::new();
+        assert_eq!(
+            links(format!("PATH=/bin\0CAGENTS_TERMINAL_ID={gone}\0")).1,
+            Some(SurvivorLink::Conversation)
+        );
+        // An older writer of this terminal carries only its terminal ID.
+        assert_eq!(
+            links(format!(
+                "CAGENTS_TERMINAL_ID={}\0CAGENTS_TERMINAL_ID={another}\0",
+                source.id
+            ))
+            .1,
+            Some(SurvivorLink::Conversation)
         );
         // Started outside Cagents, it may be what this terminal left behind.
         assert_eq!(
@@ -4702,7 +4727,7 @@ mod tests {
         fs::remove_file(process.join("environ")).unwrap();
         fs::create_dir(process.join("environ")).unwrap();
         assert_eq!(
-            surviving_process_of_terminal(&source, u32::MAX, directory.path(), &[])
+            surviving_process_of_terminal(&source, [another], u32::MAX, directory.path(), &[])
                 .unwrap()
                 .map(|survivor| survivor.link),
             Some(SurvivorLink::Conversation)

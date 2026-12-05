@@ -2868,7 +2868,8 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
     /// A saved agent terminal from before a reboot whose conversation another
     /// pane resumed: Retry refuses it while that pane holds the conversation,
     /// so Close must not keep it for that pane's writer, which a daemon that
-    /// adopted it after a restart doesn't count as its own process.
+    /// adopted it after a restart doesn't count as its own process, while the
+    /// daemon still lists that pane's terminal.
     #[test]
     fn a_conversation_another_terminal_resumed_does_not_keep_the_pane() {
         use std::os::unix::fs::symlink;
@@ -2908,6 +2909,18 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
         assert_eq!(
             prove(&saved, current.clone(), served(2), theirs.path()),
             Ok(())
+        );
+
+        // Once the daemon no longer lists that terminal, no pane claims its
+        // writer, which may as well be this terminal's.
+        let unlisted = Inventory {
+            owner_probes: 1,
+            ..Default::default()
+        };
+        let refusal = prove(&saved, current.clone(), unlisted, theirs.path()).unwrap_err();
+        assert!(
+            refusal.contains("still running this terminal's conversation"),
+            "{refusal}"
         );
 
         // One no Cagents terminal started may be what this one left running.

@@ -1116,3 +1116,34 @@ fn a_startup_gate_reports_a_saved_terminal_that_keeps_refusing() {
     drop(app.qualify_startup_terminals());
     assert!(!app.terminal_start_in_flight(card), "reported, not retried");
 }
+
+/// A saved pane waiting its turn behind a removal that never finishes shows
+/// Close as pressable, and its own Close does what the waiting notice
+/// promises: pressed again, the pane stops waiting and closes now.
+#[test]
+fn a_saved_pane_waiting_its_turn_closes_from_its_own_close() {
+    let (mut app, card, source) = fixture();
+    assert!(app.prepare_saved_terminal(card, &source));
+    let entry = app.saved_terminals.entries.get_mut(&card).unwrap();
+    entry.authority = crate::agent_execution::Authority::default();
+    let request = entry.request;
+    drop(app.update(Message::Sidebar(crate::app::SidebarAction::OpenSettings)));
+    let settings = app.utility_card(&CardKind::Settings).unwrap();
+    app.workspace.request_close(settings).unwrap();
+    drop(app.update(Message::CloseCard(card)));
+    assert!(app.close_waiting_its_turn(card));
+    assert!(app.close_control_enabled(card));
+
+    drop(app.update_saved_terminal(Action::User {
+        card,
+        request,
+        command: Command::Close,
+    }));
+    assert!(app.queued_card_closes.is_empty());
+    assert_eq!(
+        app.workspace
+            .pending_close()
+            .map(|pending| pending.unmounting),
+        Some(card)
+    );
+}

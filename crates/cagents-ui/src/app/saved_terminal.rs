@@ -652,6 +652,11 @@ impl Cagents {
             let dormant = matches!(entry.disposition, Disposition::Dormant);
             let relaunch_available = matches!(entry.directory, Directory::Available);
             let source = entry.source.clone();
+            // A pane waiting its turn behind another close shows Close as
+            // pressable; the press says what it waits for, or stops waiting.
+            if matches!(command, Command::Close) && self.close_waiting_its_turn(card) {
+                return self.dispatch(Message::CloseCard(card));
+            }
             if self.pane_close_owned(card) || self.refuse_for_deleting_card(card) {
                 return Task::none();
             }
