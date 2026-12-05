@@ -11254,3 +11254,81 @@ fn settings_closed_in_a_shared_channel_stays_closed_across_view_edges() {
     assert_eq!(app.card_state(pane.id).unwrap().title, "After settings");
     assert!(closed(&app), "a view edge brought the settings pane back");
 }
+
+/// A pane shown in another project's channel than the one it works in goes
+/// back even once its channel there closed: "Move back" makes one, named
+/// after the pane, and moves the pane in once the registry has it (#6630).
+#[test]
+fn a_pane_moves_back_to_a_new_channel_of_the_project_it_works_in() {
+    let mut kind = moving_terminal_kind();
+    let CardKind::Terminal(session) = &mut kind else {
+        unreachable!("a terminal");
+    };
+    session.launch.working_directory = "/home-project".into();
+    let (mut app, _, _, pane) = channel_move_fixture_with_kind(Some(kind));
+    let shown = app.durable.channels[0].project_id;
+    let home = ProjectId::new();
+    for (id, name, repository, checkout) in [
+        (shown, "repo", "/repo/.git", "/repo"),
+        (home, "home", "/home-project/.git", "/home-project"),
+    ] {
+        app.sidebar_model.projects.push(SidebarProject::new(
+            id,
+            RepositoryId::new(),
+            name.into(),
+            repository.into(),
+            vec![crate::sidebar::SidebarWorktree::from_durable(
+                crate::model::WorktreeId::new(),
+                checkout.into(),
+                None,
+            )],
+            vec![],
+        ));
+    }
+    app.workspace_model
+        .projects
+        .push(crate::workspace_model::ModelProject {
+            repository: "/home-project/.git".into(),
+            name: "home".into(),
+            kind: Default::default(),
+            ordinal: 7,
+        });
+    let projects = app.sidebar_model.projects.clone();
+    app.worktree_paths
+        .refresh(&app.known_worktree_roots, &projects);
+    assert_eq!(app.pane_move_back_project(pane.id), Some(home));
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    drop(app.move_pane_back(pane.id, home));
+    let mut made = None;
+    while let Ok(edit) = rx.try_recv() {
+        if let ModelEdit::CreateChannel { id, repository, .. } = edit {
+            assert_eq!(repository, PathBuf::from("/home-project/.git"));
+            made = Some(id);
+        }
+    }
+    let made = made.expect("a channel in the project the pane works in");
+    assert_eq!(app.shared_views.moves_awaiting_channel, [(pane.id, made)]);
+    app.workspace_model
+        .channels
+        .push(crate::workspace_model::ModelChannel {
+            id: made,
+            repository: "/home-project/.git".into(),
+            title: pane.title.clone(),
+            title_source: crate::model::ChannelTitleSource::Prompt,
+            ordinal: 9,
+            checkout: None,
+        });
+    app.workspace_model.views.push(View::empty(made));
+    drop(app.reconcile_shared_views());
+    assert!(app.shared_views.moves_awaiting_channel.is_empty());
+    let mut transfers = std::iter::from_fn(|| rx.try_recv().ok()).filter(|edit| {
+        matches!(edit, ModelEdit::ChangeView {
+            change: Change::Transfer { id, destination: Scope::Channel(to), .. }, ..
+        } if *id == pane.id && *to == made)
+    });
+    assert!(
+        transfers.next().is_some(),
+        "the pane moves into its new channel"
+    );
+}

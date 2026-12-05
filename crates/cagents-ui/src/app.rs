@@ -3425,6 +3425,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::FocusCard(_)
         | Message::PaneWidgetFocused(_)
         | Message::MovePaneToChannel { .. }
+        | Message::MovePaneBack { .. }
         | Message::PaneDropToChannel { .. }
         | Message::TerminalReviewMode { .. }
         | Message::TerminalDropped { .. }
@@ -3669,6 +3670,7 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
             )
             | Message::ChromeUi(chrome_ui::Action::Launch(_))
             | Message::MovePaneToChannel { .. }
+            | Message::MovePaneBack { .. }
             | Message::PaneDropToChannel { .. }
             | Message::FocusCard(_)
             | Message::PaneWidgetFocused(_)
@@ -3949,6 +3951,12 @@ pub enum Message {
     MovePaneToChannel {
         card: CardId,
         channel: crate::model::ChannelId,
+    },
+    /// Shows a pane moved to another project's channel in a new channel of
+    /// the project it works in (#6630).
+    MovePaneBack {
+        card: CardId,
+        project: ProjectId,
     },
     PaneDropToChannel {
         generation: u64,
@@ -18916,6 +18924,7 @@ impl Cagents {
             Message::MovePaneToChannel { card, channel } => {
                 self.move_pane_to_channel(card, channel)
             }
+            Message::MovePaneBack { card, project } => self.move_pane_back(card, project),
             Message::PaneDropToChannel {
                 generation,
                 card,

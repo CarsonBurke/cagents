@@ -2584,6 +2584,7 @@ enum PaneMenuCommand {
     MoveTo(crate::model::ChannelId),
     MoveToChannel,
     MoveToAnotherProject,
+    MoveBack(crate::model::ProjectId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2642,6 +2643,9 @@ impl widget::menu::Action for PaneMenu {
             }
             PaneMenuCommand::MoveToAnotherProject => {
                 return Message::Palette(palette_ui::Action::MovePaneElsewhere(id));
+            }
+            PaneMenuCommand::MoveBack(project) => {
+                return Message::MovePaneBack { card: id, project };
             }
         })
     }
@@ -4996,8 +5000,22 @@ impl Cagents {
         // projects' channels are one picker away rather than lengthening the
         // menu with every project's.
         let destinations = self.pane_move_destinations(id);
-        if !destinations.is_empty() {
+        // A pane shown away from the project it works in can always go back,
+        // even when that project has no channel left to take it.
+        let back = self.pane_move_back_project(id).and_then(|project| {
+            self.sidebar_model
+                .project(project)
+                .map(|listed| (project, listed.name.clone()))
+        });
+        if !destinations.is_empty() || back.is_some() {
             entries.push(widget::menu::Item::Divider);
+        }
+        if let Some((project, name)) = back {
+            entries.push(widget::menu::Item::Button(
+                format!("Move back to {name}"),
+                None,
+                PaneMenu(id, PaneMenuCommand::MoveBack(project)),
+            ));
         }
         let shown_in = self.pane_move_shown_in(id);
         let (here, elsewhere): (Vec<_>, Vec<_>) = destinations
