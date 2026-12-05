@@ -6338,11 +6338,7 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                if crate::device::is_remote() {
-                                    "Attach images…".into()
-                                } else {
-                                    "Attach files or images…".into()
-                                },
+"Attach files or images…".into(),
                                 "Add to this draft".into(),
                                 None,
                             ),

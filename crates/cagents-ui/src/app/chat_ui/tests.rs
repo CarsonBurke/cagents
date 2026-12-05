@@ -10246,6 +10246,7 @@ fn a_drop_that_leaves_items_out_says_so_at_the_composer() {
             Arc::new(file_drop::Insertion {
                 text: "https://example.invalid/comparison ".into(),
                 refused: 1,
+                kept: Vec::new(),
             }),
             Ok(vec![image.clone()]),
         )));
@@ -11775,6 +11776,7 @@ fn a_mixed_drop_replaces_selection_once_and_keeps_its_images_after_its_own_prose
             Arc::new(file_drop::Insertion {
                 text: "https://example.invalid/comparison ".into(),
                 refused: 0,
+                kept: Vec::new(),
             }),
             Ok(vec![image.clone()]),
         )));
@@ -12187,18 +12189,23 @@ fn deferred_steer_cannot_enter_a_new_turn() {
 }
 
 #[test]
-fn a_device_window_opens_its_image_chooser_and_settles_its_reply() {
+fn a_device_window_opens_its_file_chooser_and_stages_any_file() {
     const CHILD: &str = "CAGENTS_TEST_DEVICE_ATTACHMENT_CHOOSER";
     if std::env::var_os(CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "app::chat_ui::tests::a_device_window_opens_its_image_chooser_and_settles_its_reply", "--nocapture"])
+            .args([
+                "--exact",
+                "app::chat_ui::tests::a_device_window_opens_its_file_chooser_and_stages_any_file",
+                "--nocapture",
+            ])
             .env(CHILD, "1")
             .env("XDG_CONFIG_HOME", directory.path().join("config"))
             .env("XDG_DATA_HOME", directory.path().join("data"))
             .env("XDG_STATE_HOME", directory.path().join("state"))
             .env("XDG_CACHE_HOME", directory.path().join("cache"))
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -12226,20 +12233,18 @@ fn a_device_window_opens_its_image_chooser_and_settles_its_reply() {
             .attachment_inserts
             .admission
             .pending_chooser()
-            .expect("device image chooser admitted"),
+            .expect("device file chooser admitted"),
     );
     let file = PathBuf::from("/fixture/notes.txt");
     drop(app.update(Message::ChatUi(Action::Attached(
         choice,
         Ok(Some(vec![file.clone()])),
     ))));
+    // A file other than an image is sent to the device too, not refused.
     let runtime = chat_runtime(&app, card);
     assert!(!runtime.choosing_attachments());
-    assert_eq!(runtime.attachment_inserts.count(), 0);
-    assert_eq!(
-        runtime.composer_note(),
-        Some(clipboard_image::remote_file_refusal(&file).as_str())
-    );
+    assert_eq!(runtime.attachment_inserts.count(), 1);
+    assert_eq!(runtime.composer_note(), None);
 
     drop(app.update(Message::ChatUi(Action::Attach(target))));
     let choice = attachment_inserts::Work::from_pending(

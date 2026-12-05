@@ -20,7 +20,7 @@ pub const MAX_NAME_BYTES: usize = 255;
 
 /// `name`, cut at a character boundary to at most `limit` bytes.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
-fn within(name: &str, limit: usize) -> &str {
+pub(super) fn within(name: &str, limit: usize) -> &str {
     let mut end = name.len().min(limit);
     while !name.is_char_boundary(end) {
         end -= 1;
@@ -367,7 +367,7 @@ pub fn send(
 /// The device words its own refusals for the person sending; a failure to
 /// reach it or to carry the request out keeps the client's framing.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
-fn failure(error: crate::control::ControlError) -> crate::device_service::Failure {
+pub(super) fn failure(error: crate::control::ControlError) -> crate::device_service::Failure {
     use crate::{control::ControlError, device_service::Failure, terminal_ipc::ProtocolErrorCode};
     match error {
         ControlError::UnsupportedVersion { actual } => Failure::Incompatible(actual),

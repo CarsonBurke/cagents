@@ -346,11 +346,43 @@ pub enum Item {
 pub struct Insertion {
     pub text: String,
     pub refused: usize,
+    /// The names of files on this computer left out of text bound for a pane
+    /// that runs on another computer, which can't open them by these paths.
+    pub kept: Vec<String>,
 }
 
 impl Insertion {
     /// Why entries were left out, for the reader who dropped them.
     pub fn refusal(&self) -> Option<String> {
+        let kept = self.kept_note();
+        let refused = self.refused_note();
+        match (refused, kept) {
+            (Some(refused), Some(kept)) => Some(format!("{refused} {kept}")),
+            (refused, kept) => refused.or(kept),
+        }
+    }
+
+    fn kept_note(&self) -> Option<String> {
+        const NAMED: usize = 3;
+        let names = match self.kept.as_slice() {
+            [] => return None,
+            [name] => name.clone(),
+            names if names.len() <= NAMED => {
+                let (last, rest) = names.split_last().expect("several names");
+                format!("{} and {last}", rest.join(", "))
+            }
+            names => format!(
+                "{} and {} more",
+                names[..NAMED].join(", "),
+                names.len() - NAMED
+            ),
+        };
+        Some(format!(
+            "Left out {names}: dropped items stay on this computer, and this pane runs on another."
+        ))
+    }
+
+    fn refused_note(&self) -> Option<String> {
         match self.refused {
             0 => None,
             1 => Some(
@@ -387,14 +419,30 @@ impl Dropped {
     /// in bracketed paste mode, and inserting some other name than the one
     /// dropped would be worse than inserting none.
     pub fn insertion(&self, spelling: Spelling) -> Insertion {
+        self.insertion_reaching(spelling, true)
+    }
+
+    /// The text to insert for this drop into a pane that runs on another
+    /// computer: as [`Self::insertion`], but a file on this computer is left
+    /// out, by name, rather than inserted as a path that computer can't open.
+    pub fn insertion_elsewhere(&self, spelling: Spelling) -> Insertion {
+        self.insertion_reaching(spelling, false)
+    }
+
+    fn insertion_reaching(&self, spelling: Spelling, files: bool) -> Insertion {
         match self {
             Self::Text(text) => Insertion {
                 text: text.clone(),
-                refused: 0,
+                ..Insertion::default()
             },
             Self::Items(items) => {
                 let mut insertion = Insertion::default();
                 for item in items {
+                    if !files && let Item::File(path) = item {
+                        let name = path.file_name().unwrap_or(path.as_os_str());
+                        insertion.kept.push(name.to_string_lossy().into_owned());
+                        continue;
+                    }
                     let word = match item {
                         Item::File(path) => path.to_str(),
                         Item::Uri(uri) => Some(uri.as_str()),
@@ -501,6 +549,7 @@ mod tests {
             Insertion {
                 text: "/home/reader/notes.txt ".into(),
                 refused: 0,
+                kept: Vec::new(),
             }
         );
     }
@@ -515,6 +564,26 @@ mod tests {
             .text,
             "/tmp/b.png /tmp/a\\ b.png /tmp/c "
         );
+    }
+
+    #[test]
+    fn a_drop_bound_for_another_computer_names_its_local_files_instead_of_their_paths() {
+        let dropped = dropped(
+            URI_LIST,
+            b"file:///home/me/Downloads/\r\nhttps://example.com/a\r\nfile:///tmp/log%20one.txt\r\n",
+        );
+        let insertion = dropped.insertion_elsewhere(Spelling::Shell);
+        assert_eq!(insertion.text, "https://example.com/a ");
+        assert_eq!(insertion.kept, ["Downloads", "log one.txt"]);
+        assert_eq!(
+            insertion.refusal().as_deref(),
+            Some(
+                "Left out Downloads and log one.txt: dropped items stay on this computer, \
+                 and this pane runs on another."
+            )
+        );
+        // Here, the same drop inserts every path.
+        assert!(dropped.insertion(Spelling::Shell).kept.is_empty());
     }
 
     #[test]
@@ -685,6 +754,7 @@ mod tests {
             Insertion {
                 text: "echo 'hi'\nthere".into(),
                 refused: 0,
+                kept: Vec::new(),
             }
         );
         assert_eq!(inserted("UTF8_STRING", b"").text, "");

@@ -409,6 +409,18 @@ where
     ))
 }
 
+/// What a drop inserts into a draft: a file the drop doesn't attach goes in
+/// as its path, unless the conversation runs on another computer, which
+/// can't open it there.
+fn drop_insertion(dropped: &file_drop::Dropped) -> file_drop::Insertion {
+    use file_drop::Spelling;
+    if crate::device::is_remote() {
+        dropped.insertion_elsewhere(Spelling::Plain)
+    } else {
+        dropped.insertion(Spelling::Plain)
+    }
+}
+
 fn stage_files(
     files: Vec<(PathBuf, u64)>,
     provider: Provider,
@@ -416,13 +428,6 @@ fn stage_files(
     worker: &attachment_draft::Ticket,
     activity: &StagingActivity,
 ) -> Result<Vec<Attachment>, clipboard_image::StagingError> {
-    if crate::device::is_remote()
-        && let Some((path, _)) = files.iter().find(|(path, _)| !chat::is_image_path(path))
-    {
-        return Err(clipboard_image::StagingError::Refused(
-            clipboard_image::remote_file_refusal(path),
-        ));
-    }
     // Each file reports its own transfer; show the total over the whole batch.
     let chosen = files
         .iter()
@@ -834,7 +839,7 @@ impl Cagents {
         payload: file_drop::Payload,
         mut accepted_size: impl FnMut(&chat::AttachmentRules, &Path) -> Option<u64> + Send + 'static,
     ) -> Task<Message> {
-        use file_drop::{Dropped, Item, Spelling};
+        use file_drop::{Dropped, Item};
 
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -872,7 +877,7 @@ impl Cagents {
             {
                 if let Some((worker, lease)) = attachment_draft::admit_drop() {
                     let job = runtime.begin_dropped_attachments(worker, lease);
-                    let fallback = dropped.insertion(Spelling::Plain);
+                    let fallback = drop_insertion(&dropped);
                     let Dropped::Items(items) = dropped else {
                         unreachable!("only URI lists stage dropped files");
                     };
@@ -905,7 +910,7 @@ impl Cagents {
                                         }
                                         rest.push(item);
                                     }
-                                    let insertion = Dropped::Items(rest).insertion(Spelling::Plain);
+                                    let insertion = drop_insertion(&Dropped::Items(rest));
                                     stage_files(files, provider, progress, worker, &activity)
                                         .map(|attachments| (insertion, attachments))
                                 },
@@ -929,7 +934,7 @@ impl Cagents {
             }
         }
 
-        let insertion = dropped.insertion(Spelling::Plain);
+        let insertion = drop_insertion(&dropped);
         let note = match (insertion.refusal(), busy) {
             (Some(refusal), Some(busy)) => Some(format!("{refusal} {busy}")),
             (refusal, busy) => refusal.or(busy.map(str::to_owned)),
@@ -1187,14 +1192,6 @@ impl Cagents {
         };
         let id = job.input.id();
         if !runtime.attachment_inserts.admission.staging_contains(id) {
-            return Task::none();
-        }
-        // A device can't read this computer's files: only images go to it.
-        if crate::device::is_remote()
-            && let Some(file) = paths.iter().find(|path| !chat::is_image_path(path))
-        {
-            let refusal = clipboard_image::remote_file_refusal(file);
-            runtime.cancel_attachment_insert(id, Some(refusal));
             return Task::none();
         }
         let rules = chat::AttachmentRules::for_provider(provider);
@@ -1597,25 +1594,10 @@ impl Cagents {
                 runtime.composer_actions = false;
                 runtime.branch_picker = false;
                 // A device window's conversation works in a folder on the
-                // device; the chooser shows this computer, whose images are
-                // what it can send there.
+                // device; the chooser shows this computer, whose files the
+                // window sends there.
                 let dialog = if crate::device::is_remote() {
-                    // The XDG portal filters by MIME type; macOS's native
-                    // panel only by extension.
-                    #[cfg(not(target_os = "macos"))]
-                    let images = ["image/png", "image/jpeg", "image/gif", "image/webp"]
-                        .into_iter()
-                        .fold(file_chooser::FileFilter::new("Images"), |filter, mime| {
-                            filter.mimetype(mime)
-                        });
-                    #[cfg(target_os = "macos")]
-                    let images = ["png", "jpg", "jpeg", "gif", "webp"].into_iter().fold(
-                        file_chooser::FileFilter::new("Images"),
-                        |filter, extension| filter.extension(extension),
-                    );
-                    file_chooser::open::Dialog::new()
-                        .title("Attach images from this computer")
-                        .filter(images)
+                    file_chooser::open::Dialog::new().title("Attach files from this computer")
                 } else {
                     file_chooser::open::Dialog::new()
                         .title("Attach files to chat")
