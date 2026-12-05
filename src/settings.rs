@@ -2191,6 +2191,15 @@ pub struct AppSettings {
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub providers: BTreeMap<String, bool>,
+    /// The permission mode last chosen in a conversation of each provider,
+    /// by [`Provider::executable`] key, which its new conversations start
+    /// in. Read through [`AppSettings::chat_permission_mode`]. A table, like
+    /// `providers`, so windows that each choose for a different provider
+    /// merge by key, and a newer build's providers survive an older one.
+    ///
+    /// [`Provider::executable`]: crate::agent::Provider::executable
+    #[serde(default)]
+    pub chat_permission_modes: BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -2199,6 +2208,7 @@ impl Default for AppSettings {
             notifications: crate::notifications::Preferences::default(),
             confirmations: BTreeMap::new(),
             providers: BTreeMap::new(),
+            chat_permission_modes: BTreeMap::new(),
             schema_version: SETTINGS_SCHEMA_VERSION,
             palette_recents: Vec::new(),
             max_hot_cards: 6,
@@ -3108,6 +3118,29 @@ impl AppSettings {
             self.providers
                 .insert(provider.executable().to_owned(), false);
         }
+    }
+
+    /// The permission mode last chosen in a conversation of `provider`,
+    /// which a new one starts in where the provider still offers it.
+    pub fn chat_permission_mode(&self, provider: crate::agent::Provider) -> Option<&str> {
+        self.chat_permission_modes
+            .get(provider.executable())
+            .map(String::as_str)
+    }
+
+    /// Records `mode` as chosen for `provider`; whether that changed what
+    /// was recorded.
+    pub fn set_chat_permission_mode(
+        &mut self,
+        provider: crate::agent::Provider,
+        mode: &str,
+    ) -> bool {
+        if self.chat_permission_mode(provider) == Some(mode) {
+            return false;
+        }
+        self.chat_permission_modes
+            .insert(provider.executable().to_owned(), mode.to_owned());
+        true
     }
 
     /// Sets how every project shows its checkouts. Hiding them remembers the
@@ -8312,6 +8345,50 @@ new_thread = "Alt+Shift+G"
         assert!(saved.uses_provider(Provider::Muse));
         assert!(!saved.uses_provider(Provider::Antigravity));
         assert!(!saved.providers.contains_key(Provider::Muse.executable()));
+    }
+
+    #[test]
+    fn chosen_permission_modes_survive_a_save_and_merge_per_provider() {
+        use crate::agent::Provider;
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut base = AppSettings::default();
+        assert_eq!(base.chat_permission_mode(Provider::Claude), None);
+        base.chat_permission_modes
+            .insert("future_agent".into(), "careful".into());
+        save(&path, &base).unwrap();
+
+        // Two windows each choose for a different provider from the same base.
+        let mut claude = base.clone();
+        assert!(claude.set_chat_permission_mode(Provider::Claude, "bypassPermissions"));
+        assert!(!claude.set_chat_permission_mode(Provider::Claude, "bypassPermissions"));
+        save_merged(&path, &base, &claude).unwrap();
+        let mut codex = base.clone();
+        codex.set_chat_permission_mode(Provider::Codex, "readOnly");
+        save_merged(&path, &base, &codex).unwrap();
+        let saved = load(&path).unwrap();
+        assert_eq!(
+            saved.chat_permission_mode(Provider::Claude),
+            Some("bypassPermissions")
+        );
+        assert_eq!(
+            saved.chat_permission_mode(Provider::Codex),
+            Some("readOnly")
+        );
+        assert_eq!(saved.chat_permission_mode(Provider::Muse), None);
+        assert_eq!(
+            saved
+                .chat_permission_modes
+                .get("future_agent")
+                .map(String::as_str),
+            Some("careful")
+        );
+
+        // A settings file from before the table reads as no choice.
+        let mut legacy: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        legacy.remove("chat_permission_modes");
+        fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
+        assert!(load(&path).unwrap().chat_permission_modes.is_empty());
     }
 
     #[test]

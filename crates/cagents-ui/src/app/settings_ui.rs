@@ -102,6 +102,7 @@ fn shared_preferences_stream_inner(
                         settings::Confirmation::ALL.map(|kind| settings.asks(kind)),
                         settings.sidebar_worktrees_when_shown,
                         settings.providers.clone(),
+                        settings.chat_permission_modes.clone(),
                     );
                     if previous.as_ref() != Some(&current) {
                         previous = Some(current);
@@ -202,9 +203,10 @@ fn shared_preferences_stream_inner(
     })
 }
 
-/// Observe shared display preferences, confirmations and provider availability
-/// off the UI thread. The subscription restarts after a local save, so a
-/// skipped observation during that save is read again.
+/// Observe shared display preferences, confirmations, provider availability
+/// and the permission modes new conversations start in off the UI thread.
+/// The subscription restarts after a local save, so a skipped observation
+/// during that save is read again.
 pub(super) fn shared_preferences_stream(
     path: Option<PathBuf>,
 ) -> impl cosmic::iced::futures::Stream<Item = AppSettings> {
