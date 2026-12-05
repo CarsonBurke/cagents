@@ -702,7 +702,7 @@ pub enum ChannelCommand {
         #[arg(long, value_name = "TITLE")]
         new: Option<String>,
         /// Open project, or folder in one, to make the `--new` channel in.
-        #[arg(long, alias = "repository", requires = "new", value_name = "PATH")]
+        #[arg(long, alias = "repository", conflicts_with = "to", value_name = "PATH")]
         project: Option<PathBuf>,
     },
     /// Create a channel in a project, with or without a window running.
