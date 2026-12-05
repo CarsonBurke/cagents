@@ -1307,7 +1307,10 @@ mod tests {
         );
         let path = store.path().to_path_buf();
         drop(store);
-        assert_eq!(Registry::downgrade_at(&path, 44).unwrap(), Some(45));
+        assert_eq!(
+            Registry::downgrade_at(&path, 44).unwrap(),
+            Some(super::super::SCHEMA_VERSION)
+        );
         let store = Registry::at(&path).unwrap();
         assert!(store.message(feedback.id).unwrap().is_none());
         assert!(store.message(ordinary.id).unwrap().is_some());
