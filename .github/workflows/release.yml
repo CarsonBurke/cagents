@@ -167,6 +167,18 @@ jobs:
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
+      - name: Free the runner's unused simulators and Android SDK
+        # The image leaves about 44 GiB free, which the release build nearly
+        # fills; these give back about 76 GiB in under a minute. The build uses
+        # the default Xcode, which stays.
+        shell: bash
+        run: |
+          df -h "$RUNNER_TEMP"
+          xcrun simctl runtime delete all || echo '::warning::Could not delete the simulator runtimes'
+          if [ -n "${ANDROID_HOME:-}" ]; then
+            rm -rf -- "$ANDROID_HOME" || echo '::warning::Could not delete the Android SDK'
+          fi
+          df -h "$RUNNER_TEMP"
       - name: Check out the release source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -202,8 +214,16 @@ jobs:
           mkdir "$source"
           git archive "$COMMIT" | tar -xf - -C "$source"
           cd "$source"
-          VERSION="$version" scripts/package-macos --dmg --output "$RUNNER_TEMP/macos-dist"
+          # The source is a throwaway copy, so its Cargo build output goes once the
+          # executables are staged, leaving the disk image room on the runner.
+          VERSION="$version" scripts/package-macos --dmg --discard-build-output --output "$RUNNER_TEMP/macos-dist"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Report the runner's disk space
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          df -h "$RUNNER_TEMP"
+          du -sh "$RUNNER_TEMP/macos-source/target" "$RUNNER_TEMP/macos-dist" "$HOME/.cargo" 2>/dev/null || true
       - name: Verify the mounted disk image
         shell: bash
         env:

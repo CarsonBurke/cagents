@@ -161,6 +161,11 @@ can install offline. Both disk image names go in the signed release metadata,
 and the stable name is available when
 [the latest release includes macOS](https://github.com/CarsonBurke/cagents/releases/latest/download/Cagents-arm64.dmg).
 
+`--discard-build-output` deletes the Cargo target directory once the four
+executables are staged, so the install check and disk image have its space.
+The Actions release passes it: it builds a throwaway copy of the source on a
+hosted runner whose release build nearly fills the free disk.
+
 1. Open the disk image and drag Cagents to `/Applications` or
    `~/Applications`.
 2. Open the copy in Applications. If Gatekeeper blocks it, open **System
