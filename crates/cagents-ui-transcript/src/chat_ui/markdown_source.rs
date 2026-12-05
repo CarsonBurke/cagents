@@ -411,16 +411,20 @@ impl Blocks {
             .unwrap_or(0);
         let item_indent = tracked.max(previous);
         let can_open_block = trailing_indent.saturating_sub(item_indent) < 4;
+        let block_start = if can_open_block
+            && (self.blank || self.ended_block.is_some() || item || quote > previous_quote)
+        {
+            leading_angle(trimmed, item).map(|content| text.len() - content.len())
+        } else {
+            None
+        };
         let prose = Prose {
             complete,
             open: beyond.open,
-            block_start: if can_open_block
-                && (self.blank || self.ended_block.is_some() || item || quote > previous_quote)
-            {
-                leading_angle(trimmed, item).map(|content| text.len() - content.len())
-            } else {
-                None
-            },
+            block_start,
+            // A `<br>` that opens a list item or a newly opened quote would leave
+            // an empty first line; dropping it matches other block-start cases.
+            drop_block_start_break: block_start.is_some() && (item || quote > previous_quote),
             // A heading is one line, and a table's cells are read apart, so
             // a code span left open in either does not run on.
             following: (!trimmed.starts_with('#') && !text.contains('|'))
@@ -641,6 +645,9 @@ struct Prose<'a> {
     complete: bool,
     open: bool,
     block_start: Option<usize>,
+    /// Drop a block-start `<br>` entirely: at the very start of a list item or
+    /// quote paragraph it would otherwise leave an empty first line.
+    drop_block_start_break: bool,
     /// The lines after this one, where a code span it leaves open could run
     /// on into them.
     following: Option<&'a str>,
@@ -708,12 +715,16 @@ fn inline(text: &str, span: &mut usize, prose: Prose<'_>, out: &mut String) -> R
                     out.push_str(&text[copied..at]);
                     // A standalone <br> at a block start would make the parser
                     // treat the following lines as HTML. An entity decodes to
-                    // the same newline in the rendered text.
-                    out.push_str(if prose.block_start == Some(at) {
-                        "&#10;"
+                    // the same newline in the rendered text. At the start of a
+                    // list item or quote paragraph the break itself would leave
+                    // an empty first line, so drop it.
+                    if prose.block_start == Some(at) {
+                        if !prose.drop_block_start_break {
+                            out.push_str("&#10;");
+                        }
                     } else {
-                        "<br>"
-                    });
+                        out.push_str("<br>");
+                    }
                     at += length;
                     copied = at;
                 } else if !prose.complete
@@ -1006,8 +1017,8 @@ mod tests {
                 "one<br>two<br>three<br>four\n",
             ),
             ("  <BR />\nfollowing text\n", "  &#10;\nfollowing text\n"),
-            ("> <br>\n> following text\n", "> &#10;\n> following text\n"),
-            ("- <br>\n  following text\n", "- &#10;\n  following text\n"),
+            ("> <br>\n> following text\n", "> \n> following text\n"),
+            ("- <br>\n  following text\n", "- \n  following text\n"),
             // Autolinks and bracketed destinations are links, not tags.
             (
                 "See <https://example.com/a?b=c> and <me@example.com>.\n",
