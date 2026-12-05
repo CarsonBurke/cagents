@@ -1,14 +1,14 @@
 [
   {
-    "tag": "v0.2.7",
+    "tag": "v0.2.8",
     "date": "2026-12-05",
-    "headline": "Messages reach agents in the middle of a turn, updates no longer cost an agent its work, and agents can open browser panes of their own.",
+    "headline": "Review agents' work as candidates before it becomes a pull request, run saved commands with Ctrl+P, and reach agents in the middle of a turn.",
     "new": [
+      "Review an agent's work as a candidate before it becomes a pull request: read the diff, comment on lines, and send feedback to the agent or a new session.",
+      "Save prompts as commands and run them from the palette with Ctrl+P (Cmd+P on macOS) on the current project, worktree or pull request.",
       "Messages from cagents send reach a busy Claude, Codex or Antigravity chat mid-turn, and updates install without waiting for agents to go idle.",
-      "When Claude finishes planning in a chat, read the plan and approve it in the mode you want, or send it back with what should change.",
-      "Agents can open browser panes beside their own and, on Linux, click and type in them. A label shows which agent has a page, and you can take it over at any time.",
-      "Save prompts as commands and run them from the palette with Ctrl+P (Cmd+P on macOS). A command runs on the current project, worktree or pull request and asks for anything it's missing.",
-      "Add several Antigravity accounts, choose one for each chat, and switch an open chat to and from Always proceed."
+      "Move an agent to any project's channel, and hover a pull request link to see its checks, review state and the agents working on it.",
+      "Agents can open browser panes beside their own and, on Linux, click and type in them. A label shows which agent has a page, and you can take it over."
     ],
     "fixed": [
       "New chats start in the permission mode you last chose for that provider instead of going back to the default.",
