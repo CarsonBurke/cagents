@@ -2047,7 +2047,8 @@ fn move_destinations_span_open_projects_own_first() {
     assert!(!app.can_move_pane_to_channel(pane.id, closing_id));
     assert_eq!(
         app.pane_move_destination_label(pane.id, app.workspace_model.channel(destination).unwrap()),
-        "Channel"
+        "Channel · 1",
+        "a channel of the pane's own project is named without its project"
     );
     let (tx, rx) = test_model_channel();
     app.workspace_model_tx = tx;
