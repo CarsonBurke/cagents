@@ -41,6 +41,8 @@ const BUNDLED: &[&str] = &[
     "d5a7304406f9bb5bb569c3be50298ea502f22033b0ff44297dba0d8a2dcf3625",
     // #6416: saved commands run only at the user's request.
     "832a0edf850ae484f75062c052e7ae52b1581b86f8c4289cd76b2eed089e75a6",
+    // #6630: a pane moves to any open project's channel.
+    "7899c1780aabf50350e887aa506e22ae8b5a7db8abeec6c13258e399723dbb2b",
 ];
 
 /// Recognized copies of the retired cagents-agents skill, used only for cleanup.
