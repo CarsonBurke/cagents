@@ -33,6 +33,40 @@
 #include <unistd.h>
 
 static char fixture[PATH_MAX];
+
+/* The shared fixture-home guard (tests/fixtures/lib/fixture-home.sh), in C:
+ * refuses, before any write, a path outside a marked fixture root. */
+static void require_fixture_home(const char *variable, const char *value)
+{
+    char resolved[PATH_MAX], ancestor[PATH_MAX], marker[PATH_MAX];
+    const char *path = value ? realpath(value, resolved) : NULL;
+    if (path) {
+        snprintf(ancestor, sizeof ancestor, "%s", path);
+        for (;;) {
+            int count = snprintf(marker, sizeof marker, "%s/.cagents-fixture-root", ancestor);
+            struct stat metadata;
+            if (count > 0 && (size_t)count < sizeof marker && !lstat(marker, &metadata)
+                && S_ISREG(metadata.st_mode))
+                return;
+            char *slash = strrchr(ancestor, '/');
+            if (!slash || (slash == ancestor && ancestor[1] == 0))
+                break;
+            if (slash == ancestor)
+                ancestor[1] = 0;
+            else
+                *slash = 0;
+        }
+    } else {
+        path = value ? value : "<unset>";
+    }
+    char display[PATH_MAX];
+    snprintf(display, sizeof display, "%s", path);
+    for (char *c = display; *c; c++)
+        if (*c == '\n' || *c == '\r')
+            *c = '?';
+    fprintf(stderr, "fixture-home: refusing %s=%s: not inside a marked fixture home\n", variable, display);
+    exit(1);
+}
 static char data[PATH_MAX];
 static char conversation[64];
 static int presence = -1;
@@ -146,6 +180,10 @@ int main(int argc, char **argv)
     *strrchr(self, '/') = 0; /* bin */
     snprintf(fixture, sizeof fixture, "%s", self);
     *strrchr(fixture, '/') = 0;
+    /* Checked before anything else: agy-acp, too, writes inside the fixture. */
+    const char *home = getenv("HOME");
+    require_fixture_home("HOME", home);
+    require_fixture_home("agy fixture root", fixture);
     if (!interactive(argc, argv)) {
         char acp[PATH_MAX];
         snprintf(acp, sizeof acp, "%s/agy-acp", self);
@@ -157,11 +195,6 @@ int main(int argc, char **argv)
         execv("/bin/sh", forwarded);
         perror("agy fixture: agy-acp");
         return 127;
-    }
-    const char *home = getenv("HOME");
-    if (!home || strncmp(home, fixture, strlen(fixture)) != 0) {
-        fprintf(stderr, "agy fixture: HOME must be inside the fixture\n");
-        return 1;
     }
     snprintf(data, sizeof data, "%s/.gemini/antigravity-cli", home);
     for (int i = 1; i + 1 < argc; i++)
