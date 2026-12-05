@@ -14,6 +14,34 @@ pub const SPACING: f32 = 4.0;
 /// reveal and reorder coordinates include the leading inset.
 pub const EDGE_INSET: f32 = 8.0;
 
+/// The narrowest tabs get before the strip scrolls rather than squeezing
+/// them further: enough for a mark, a few characters of title and, on the
+/// focused or hovered tab, its close control.
+pub const SHRUNK_TAB_WIDTH: f32 = 112.0;
+
+/// How many tabs a strip too narrow for [`SHRUNK_TAB_WIDTH`] tabs still keeps
+/// in view at once, at no less than [`NARROWEST_TAB_WIDTH`] each.
+const TABS_IN_NARROW_VIEW: f32 = 4.0;
+const NARROWEST_TAB_WIDTH: f32 = 56.0;
+
+/// The width `count` tabs share in a strip `room` wide, when `natural` is
+/// the width that shows every title.
+///
+/// The tabs take `natural` while the row fits, and once it doesn't they
+/// shrink evenly to fill the strip, as a browser's do, rather than to a
+/// fixed compact width that leaves most of a wide strip empty. Below
+/// [`SHRUNK_TAB_WIDTH`] the strip scrolls instead; a strip too narrow for
+/// four such tabs shares its room among four.
+pub fn shared_tab_width(count: usize, natural: f32, room: f32) -> f32 {
+    let share = |tabs: f32| (room - 2.0 * EDGE_INSET) / tabs - SPACING;
+    let fitting = share(count.max(1) as f32);
+    if fitting >= natural {
+        return natural;
+    }
+    let scrolling = share(TABS_IN_NARROW_VIEW).min(SHRUNK_TAB_WIDTH);
+    fitting.max(scrolling).max(NARROWEST_TAB_WIDTH)
+}
+
 /// Wraps a tab so a middle click closes it without changing left-click
 /// selection behavior.
 pub fn middle_click_close<'a, Message: Clone + 'a>(
@@ -181,6 +209,54 @@ mod tests {
         widget::{Operation, Tree, operation},
     };
     use cosmic::iced::{Rectangle, Size, Vector};
+
+    /// The room `count` tabs `width` wide take, insets included.
+    fn row(count: usize, width: f32) -> f32 {
+        count as f32 * (width + SPACING) + 2.0 * EDGE_INSET
+    }
+
+    #[test]
+    fn tabs_keep_their_natural_width_while_the_row_fits() {
+        assert_eq!(shared_tab_width(7, 300.0, row(7, 300.0)), 300.0);
+        assert_eq!(shared_tab_width(1, 420.0, 2_400.0), 420.0);
+    }
+
+    #[test]
+    fn a_full_row_shrinks_evenly_to_fill_the_strip_instead_of_collapsing() {
+        // Seven tabs whose titles want 420 px in a 2,200 px strip, as in a
+        // window about 2,500 px wide: they share the strip, far wider than
+        // the compact width they used to drop to.
+        let width = shared_tab_width(7, 420.0, 2_200.0);
+        assert!((row(7, width) - 2_200.0).abs() < 0.01, "fills the strip");
+        assert!(width > 300.0, "{width}");
+        // Shrinking is continuous: just short of fitting costs a sliver.
+        let fits = row(7, 420.0);
+        assert!(shared_tab_width(7, 420.0, fits - 1.0) > 419.0);
+        // And never grows as the strip narrows.
+        // Nor jumps, across the scrolling floor and with few tabs or many.
+        for count in [1, 3, 9] {
+            let mut last = shared_tab_width(count, 380.0, 3_000.0);
+            for room in (100..3_000).rev().map(|room| room as f32) {
+                let width = shared_tab_width(count, 380.0, room);
+                assert!(width <= last + 0.001, "{count} in {room}: {width} > {last}");
+                assert!(
+                    last - width <= 1.001,
+                    "{count} in {room}: {last} to {width}"
+                );
+                last = width;
+            }
+        }
+    }
+
+    #[test]
+    fn many_tabs_scroll_at_a_legible_width_and_a_narrow_strip_keeps_four_in_view() {
+        assert_eq!(shared_tab_width(30, 420.0, 1_200.0), SHRUNK_TAB_WIDTH);
+        let room = 400.0;
+        let width = shared_tab_width(30, 420.0, room);
+        assert!(width < SHRUNK_TAB_WIDTH);
+        assert!((row(4, width) - room).abs() < 0.01, "four tabs in view");
+        assert_eq!(shared_tab_width(30, 420.0, 100.0), NARROWEST_TAB_WIDTH);
+    }
 
     #[test]
     fn view_tab_click_survives_rebuild_between_press_and_release_inside_horizontal_strip() {

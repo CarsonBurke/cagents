@@ -3473,6 +3473,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
             chrome_ui::Action::Close
                 | chrome_ui::Action::UnhoverTab(_)
                 | chrome_ui::Action::TabsHover(_)
+                | chrome_ui::Action::TabsMeasured(_)
         ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
