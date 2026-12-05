@@ -14,7 +14,9 @@
 //!
 //! Expanded sections share the panel's height the way a stack of panes does:
 //! the worktree's tree takes what is left, and the short lists take only the
-//! rows they have. Nothing loads or polls for a section that is collapsed.
+//! rows they have. Collapsed sections stack directly beneath the one above
+//! them. Sections are set apart by space rather than rules, as Projects'
+//! are. Nothing loads or polls for a section that is collapsed.
 
 use super::*;
 use crate::ui_controls::CountTone;
@@ -124,9 +126,10 @@ pub enum Action {
 enum Height {
     /// A share of the height the other sections leave; the body scrolls.
     Share,
-    /// Its own content's height, up to this many pixels, past which it
-    /// scrolls.
-    Content { height: f32 },
+    /// Its content's height when the panel has room for it. Where it has
+    /// not, the lists keep at least their `floor`, past which they scroll,
+    /// and the first of them grows into what the others leave.
+    Content { content: f32, floor: f32 },
     /// Exactly this height, up to [`FIT_SHARE`] of the panel, past which it
     /// scrolls: a few status lines, which never grow into the room a list
     /// would.
@@ -143,29 +146,51 @@ fn fit_height(height: f32, panel: f32) -> f32 {
     height.min((FIT_SHARE * panel).max(design::DENSE_ROW_HEIGHT))
 }
 
-/// The rows the Work list keeps room for, whatever it holds and whether or
-/// not it has arrived, so its arrival never moves the sections beneath it.
-/// Past them it scrolls; the half row shows there is more.
+/// The rows the Work list keeps however short the panel is. Past them it
+/// scrolls; the half row shows there is more.
 const WORK_ROWS: f32 = 3.5;
-/// The rows the Mentioned list keeps room for, as [`WORK_ROWS`].
+/// The rows the Mentioned list keeps, as [`WORK_ROWS`].
 const MENTIONED_ROWS: f32 = 2.5;
 
+/// The least of the panel the lists leave a section that shares its height,
+/// such as source control, however much they hold.
+const SHARE_ROOM: f32 = 0.4;
+
 /// A section header's height: a dense row and its padding. Every section,
-/// expanded or not, has one, with a rule after it.
+/// expanded or not, has one.
 const SECTION_HEADER_HEIGHT: f32 = design::DENSE_ROW_HEIGHT + 2.0 * space::XXS;
+
+/// The space between an expanded section and the header after it, in place
+/// of a rule. With the list's own padding above it and the header's below,
+/// it reads as the gap between Projects' groups. Collapsed headers follow
+/// one another without it, as rows of one list.
+const SECTION_GAP: f32 = space::S;
 
 /// The height a short list of two-line rows takes before it scrolls.
 fn list_height(rows: f32) -> f32 {
     rows * (design::list::TWO_LINE_HEIGHT + space::XXS)
 }
 
-/// The height the first open list may take when no section shares the
-/// panel: what is left of `panel` after the `sections` headers, the rules
-/// between and below them, and the `others` lists' own heights, and never
-/// less than its usual `own` height.
-fn lead_list_height(panel: f32, sections: usize, own: f32, others: f32) -> f32 {
-    let headers = sections as f32 * (SECTION_HEADER_HEIGHT + design::BORDER_WIDTH);
-    (panel - headers - others).max(own)
+/// The heights of the open lists, in order, given the `room` the headers,
+/// the fitted sections and any shared section leave them. Each list takes
+/// its content's height when they all fit. Otherwise each keeps its floor,
+/// or its content where that is shorter, and the first lists grow into what
+/// is left, so the leading list scrolls least.
+fn list_heights(room: f32, lists: &[(f32, f32)]) -> Vec<f32> {
+    let floors: Vec<f32> = lists
+        .iter()
+        .map(|&(content, floor)| content.min(floor))
+        .collect();
+    let mut spare = (room - floors.iter().sum::<f32>()).max(0.0);
+    lists
+        .iter()
+        .zip(floors)
+        .map(|(&(content, _), floor)| {
+            let grown = (content - floor).min(spare);
+            spare -= grown;
+            floor + grown
+        })
+        .collect()
 }
 
 /// A header's count and the tone of its badge, which says what kind of
@@ -328,16 +353,14 @@ impl Cagents {
                 None
             }
         };
-        let activity_height = activity
-            .as_ref()
-            .map_or(0.0, |(_, height)| height + design::BORDER_WIDTH);
+        let activity_height = activity.as_ref().map_or(0.0, |(_, height)| *height);
         let shared = panes
             .iter()
             .any(|pane| pane.body.is_some() && pane.height == Height::Share);
-        let lists: Vec<f32> = panes
+        let lists: Vec<(f32, f32)> = panes
             .iter()
             .filter_map(|pane| match (&pane.body, pane.height) {
-                (Some(_), Height::Content { height }) => Some(height),
+                (Some(_), Height::Content { content, floor }) => Some((content, floor)),
                 _ => None,
             })
             .collect();
@@ -352,25 +375,21 @@ impl Cagents {
                 _ => None,
             })
             .sum();
-        // With nothing sharing the height, the first open list grows into
-        // what the headers, the other lists and the fitted sections leave,
-        // rather than scrolling within a few rows above an empty panel.
-        let mut lead = (!shared).then(|| {
-            lead_list_height(
-                panel,
-                panes.len(),
-                lists.first().copied().unwrap_or_default(),
-                lists.iter().skip(1).sum::<f32>() + fitted,
-            )
-        });
-        let mut children: Vec<Element<'_, Message>> = Vec::with_capacity(panes.len() * 3 + 3);
+        let gaps = panes
+            .windows(2)
+            .filter(|pair| pair[0].body.is_some())
+            .count();
+        let headers = panes.len() as f32 * SECTION_HEADER_HEIGHT + gaps as f32 * SECTION_GAP;
+        let reserved = if shared { SHARE_ROOM * panel } else { 0.0 };
+        let mut heights = list_heights(panel - headers - fitted - reserved, &lists).into_iter();
+        let mut children: Vec<Element<'_, Message>> = Vec::with_capacity(panes.len() * 3 + 2);
         if let Some((activity, _)) = activity {
             children.push(activity);
-            children.push(design::horizontal_rule());
         }
-        for (index, pane) in panes.into_iter().enumerate() {
-            if index > 0 {
-                children.push(design::horizontal_rule());
+        let mut after_body = false;
+        for pane in panes {
+            if after_body {
+                children.push(iced::widget::Space::new().height(SECTION_GAP).into());
             }
             let Pane {
                 section,
@@ -383,6 +402,7 @@ impl Cagents {
                 body,
             } = pane;
             let open = body.is_some();
+            after_body = open;
             children.push(self.section_header(
                 card,
                 section,
@@ -399,11 +419,11 @@ impl Cagents {
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .into(),
-                    // Its own height, not its content's, so a list that
-                    // arrives or changes length never moves what follows.
-                    Height::Content { height } => widget::container(body)
+                    // Its content's height, worked out rather than laid
+                    // out, so the panel's room is shared before drawing.
+                    Height::Content { content, .. } => widget::container(body)
                         .width(Length::Fill)
-                        .height(lead.take().unwrap_or(height))
+                        .height(heights.next().unwrap_or(content))
                         .into(),
                     Height::Fit { height } => widget::container(body)
                         .width(Length::Fill)
@@ -412,10 +432,9 @@ impl Cagents {
                 });
             }
         }
-        // Collapsed sections stay stacked at the top rather than spreading
-        // over the height none of them claims.
+        // Sections stay stacked at the top rather than spreading over the
+        // height none of them claims.
         if !shared {
-            children.push(design::horizontal_rule());
             children.push(iced::widget::Space::new().height(Length::Fill).into());
         }
         // The banners beneath the workspace come and go, so the height the
@@ -544,11 +563,11 @@ impl Cagents {
             scope: None,
             description: None,
             controls: Vec::new(),
-            // The same room however long the list is. Unfolding the shown
-            // work's details is asked for, so it makes room for itself rather
-            // than pushing the rows after it out of view.
+            // Unfolding the shown work's details is asked for, so it makes
+            // room for itself even where the rows after it then scroll.
             height: Height::Content {
-                height: list_height(WORK_ROWS)
+                content: work.height.content + 2.0 * pull_request_ui::WORK_LIST_PADDING,
+                floor: list_height(WORK_ROWS)
                     + work.height.expanded
                     + 2.0 * pull_request_ui::WORK_LIST_PADDING,
             },
@@ -572,7 +591,8 @@ impl Cagents {
             )),
             controls: Vec::new(),
             height: Height::Content {
-                height: list_height(MENTIONED_ROWS)
+                content: work.mentioned_height.content + 2.0 * pull_request_ui::WORK_LIST_PADDING,
+                floor: list_height(MENTIONED_ROWS)
                     + work.mentioned_height.expanded
                     + 2.0 * pull_request_ui::WORK_LIST_PADDING,
             },
@@ -984,19 +1004,29 @@ mod tests {
     }
 
     #[test]
-    fn a_leading_list_takes_the_height_nothing_else_needs_and_never_less_than_its_rows() {
-        let own = list_height(WORK_ROWS);
-        let others = list_height(MENTIONED_ROWS);
-        // Three headers in an 870 px panel leave room for more than its
-        // usual rows, less the other list's height.
-        let grown = lead_list_height(870.0, 3, own, others);
+    fn lists_take_their_content_and_only_a_short_panel_makes_them_scroll() {
+        let work = (5.0 * 46.0, list_height(WORK_ROWS));
+        let mentioned = (2.0 * 46.0, list_height(MENTIONED_ROWS));
+        // Room for everything: every row shows, and nothing is stretched
+        // past its rows, so the headers after them follow directly.
         assert_eq!(
-            grown,
-            870.0 - 3.0 * (SECTION_HEADER_HEIGHT + design::BORDER_WIDTH) - others
+            list_heights(800.0, &[work, mentioned]),
+            [work.0, mentioned.0]
         );
-        assert!(grown > own);
-        // A panel too short for that keeps the usual rows and scrolls.
-        assert_eq!(lead_list_height(300.0, 3, own, others), own);
+        // A short list never takes more than it holds, even below its floor.
+        assert_eq!(
+            list_heights(800.0, &[(46.0, list_height(WORK_ROWS))]),
+            [46.0]
+        );
+        // Too little room: each keeps its floor, or its content where that is
+        // shorter, and the leading list grows into what is left.
+        let room = work.1 + mentioned.0 + 20.0;
+        assert_eq!(
+            list_heights(room, &[work, mentioned]),
+            [work.1 + 20.0, mentioned.0]
+        );
+        // No room at all: the floors hold and the lists scroll.
+        assert_eq!(list_heights(0.0, &[work, mentioned]), [work.1, mentioned.0]);
     }
 
     #[test]

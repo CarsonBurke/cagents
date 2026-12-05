@@ -1182,8 +1182,9 @@ impl Cagents {
         .into()
     }
 
-    /// The open inspector: a rule against the pane's content, then the
-    /// pane's sections, the first of which carries the toggle.
+    /// The open inspector: the pane's sections, the first of which carries
+    /// the toggle, on the navigation pane's surface, which sets it apart from
+    /// the pane's content without a rule.
     fn pane_inspector_panel(&self, card: CardId, width: f32, open: bool) -> Element<'_, Message> {
         let sections = self.context_sections_view(card, width, |compact| {
             self.pane_inspector_toggle(card, open, compact)
@@ -1203,17 +1204,10 @@ impl Cagents {
             .then_some(Message::ClosePaneInspector(card))
         });
         widget::container(
-            widget::row::with_children(vec![
-                design::vertical_rule(),
-                widget::container(sections)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into(),
-            ])
-            .width(Length::Fill)
-            .height(Length::Fill),
+            design::docked_primary_layer(sections)
+                .width(Length::Fill)
+                .height(Length::Fill),
         )
-        .class(cosmic::theme::Container::Background)
         .id(card_control_id(card, "inspector.panel"))
         .width(width)
         .height(Length::Fill)

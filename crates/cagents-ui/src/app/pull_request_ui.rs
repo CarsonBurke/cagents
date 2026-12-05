@@ -620,8 +620,8 @@ impl Cagents {
                     .map(conversation::CandidateLink::of)
             },
         );
-        // The list scrolls between the section's header and the rule below
-        // it, on the inspector's fill.
+        // Where the panel is too short for it, the list scrolls beneath its
+        // section's header, fading into the inspector's fill.
         let content: Element<'_, Action> = crate::interaction::overflow_fade_y(
             widget::scrollable(
                 widget::container(list)

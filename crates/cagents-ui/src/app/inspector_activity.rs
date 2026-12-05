@@ -11,7 +11,7 @@
 use super::*;
 
 /// The block: its pane's status and place. It is as tall as a pane header,
-/// so the rule under it continues the one under the pane's header beside it.
+/// so it sits level with the header of the pane beside it.
 const HEIGHT: f32 = design::HEADER_CONTENT_HEIGHT;
 
 /// What the block, and the rail an inspector collapses to, say the pane's
