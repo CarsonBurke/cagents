@@ -1658,10 +1658,10 @@ impl Cagents {
                 repository
             }
         };
-        // A saved exact pane may have a legacy cross-project display move.
-        // Unpublished fallback still belongs to its accepted launch repository.
-        if (display.pane.is_none() && repository != &agent.spec.target.repository)
-            || self.project_ui.closed.contains(repository)
+        // The agent may be shown in another project's channel than the one
+        // it works in, with or without its pane yet (#6630): its placement
+        // says where, as long as that project is still open.
+        if self.project_ui.closed.contains(repository)
             || self.workspace_model.closed_projects.contains(repository)
         {
             return None;
@@ -3934,8 +3934,22 @@ mod tests {
         assert!(app.notification_ui.session_activation.is_none());
     }
 
+    /// An agent moved to another project's channel than the one it works in
+    /// opens where it is shown (#6630).
     #[test]
-    fn scheduled_attention_activation_rejects_missing_proof_ambiguous_owner_and_wrong_scope() {
+    fn scheduled_attention_opens_an_agent_shown_in_another_projects_channel() {
+        let (mut app, mut agent) = scheduled_attention_fixture();
+        agent.spec.target.repository = "/other".into();
+        let session = activation_session(&agent).unwrap().id();
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        app.workspace_model.agents.push(agent.clone());
+        drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        assert_eq!(app.workspace.focused(), Some(card));
+        assert_eq!(app.durable.active_channel, agent.channel());
+    }
+
+    #[test]
+    fn scheduled_attention_activation_rejects_missing_proof_ambiguous_owner_and_closed_scope() {
         let (mut app, agent) = scheduled_attention_fixture();
         let session = activation_session(&agent).unwrap().id();
         let mut missing = agent.clone();
@@ -3951,9 +3965,13 @@ mod tests {
         app.workspace_model.agents = vec![agent.clone(), duplicate];
         drop(app.update_notifications(Action::Activated(Target::Session(session))));
         assert!(app.durable.cards.is_empty());
-        let mut wrong_scope = agent;
-        wrong_scope.spec.target.repository = "/other".into();
-        app.workspace_model.agents = vec![wrong_scope];
+        // Shown in a channel of a project that is closing: nowhere to open.
+        // Working in another project than that one is no reason to refuse
+        // (#6630); the closed project is.
+        let mut elsewhere = agent;
+        elsewhere.spec.target.repository = "/other".into();
+        app.workspace_model.agents = vec![elsewhere];
+        app.project_ui.closed.insert(PathBuf::from("/tmp"));
         drop(app.update_notifications(Action::Activated(Target::Session(session))));
         assert!(app.durable.cards.is_empty());
     }

@@ -2583,6 +2583,7 @@ enum PaneMenuCommand {
     ReviewChanges(chat_ui::Target),
     MoveTo(crate::model::ChannelId),
     MoveToChannel,
+    MoveToAnotherProject,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2638,6 +2639,9 @@ impl widget::menu::Action for PaneMenu {
             }
             PaneMenuCommand::MoveToChannel => {
                 return Message::Palette(palette_ui::Action::MovePane(id));
+            }
+            PaneMenuCommand::MoveToAnotherProject => {
+                return Message::Palette(palette_ui::Action::MovePaneElsewhere(id));
             }
         })
     }
@@ -4795,6 +4799,17 @@ impl Cagents {
             tip
         };
         let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
+        // A pane shown in another project's channel than the one it works in
+        // says so at every width, so no one mistakes whose files it edits.
+        if let Some(works_in) = chrome.and_then(|chrome| chrome.works_in.as_deref()) {
+            children.push(tooltip(
+                crate::ui_controls::passive_icon(
+                    Icon::Folder.handle(),
+                    design::TAB_STATUS_ICON_SIZE,
+                ),
+                works_in,
+            ));
+        }
         let status = match self.cards.get(&id) {
             _ if self.close_waiting_its_turn(id) => Some(("Waiting to close", true)),
             _ if self.terminal_close_in_progress(id) => Some(("Checking before closing", true)),
@@ -4977,18 +4992,32 @@ impl Cagents {
                 PaneMenu(id, PaneMenuCommand::ReviewChanges(target)),
             ));
         }
+        // The project the pane is shown in keeps its channels at hand; other
+        // projects' channels are one picker away rather than lengthening the
+        // menu with every project's.
         let destinations = self.pane_move_destinations(id);
         if !destinations.is_empty() {
             entries.push(widget::menu::Item::Divider);
         }
-        if destinations.len() <= 5 {
-            entries.extend(destinations.into_iter().map(|channel| {
+        let shown_in = self.pane_move_shown_in(id);
+        let (here, elsewhere): (Vec<_>, Vec<_>) = destinations
+            .into_iter()
+            .partition(|channel| Some(channel.repository.as_path()) == shown_in);
+        if here.len() <= 5 {
+            entries.extend(here.into_iter().map(|channel| {
                 widget::menu::Item::Button(
-                    format!("Move to {}", self.pane_move_destination_label(channel)),
+                    format!("Move to {}", self.pane_move_destination_label(id, channel)),
                     None,
                     PaneMenu(id, PaneMenuCommand::MoveTo(channel.id)),
                 )
             }));
+            if !elsewhere.is_empty() {
+                entries.push(widget::menu::Item::Button(
+                    "Move to another project's channel…".into(),
+                    None,
+                    PaneMenu(id, PaneMenuCommand::MoveToAnotherProject),
+                ));
+            }
         } else {
             entries.push(widget::menu::Item::Button(
                 "Move to channel…".into(),

@@ -21,6 +21,10 @@ pub(super) struct State {
     query: Option<String>,
     selected: Option<EntryIdentity>,
     move_pane: Option<CardId>,
+    /// The move picker for `move_pane` offers only other projects'
+    /// channels than the one the pane is shown in. Set whenever `move_pane`
+    /// is, and read only while it is.
+    move_elsewhere: bool,
     /// Every result the open palette offers, built when it opens and by the
     /// projections, which run after whatever could change one; the view and
     /// the keys read them rather than walking the workspace again.
@@ -127,6 +131,8 @@ pub enum Action {
     OpenCommands,
     SavedCommand(command_run::Action),
     MovePane(CardId),
+    /// The move picker on other projects' channels alone.
+    MovePaneElsewhere(CardId),
     Close,
     Query(String),
     Run(MessageBox),
@@ -547,12 +553,14 @@ impl Cagents {
                 Task::batch([focus, read])
             }
             Action::SavedCommand(action) => self.update_command_run(action),
-            Action::MovePane(card) => {
+            Action::MovePane(card) | Action::MovePaneElsewhere(card) => {
                 if self.workspace_inputs_blocked() || !self.pane_has_move_destination(card) {
                     return Task::none();
                 }
+                let elsewhere = matches!(action, Action::MovePaneElsewhere(_));
                 let task = self.update_palette(Action::Open);
                 self.palette.move_pane = Some(card);
+                self.palette.move_elsewhere = elsewhere;
                 self.refresh_palette();
                 self.capture_first_palette_entry();
                 task
@@ -565,6 +573,7 @@ impl Cagents {
                 self.palette.reassign = None;
                 self.palette.recording_error = None;
                 self.palette.move_pane = None;
+                self.palette.move_elsewhere = false;
                 self.palette.selected = None;
                 self.palette.command_run = None;
                 self.refresh_palette();
@@ -1447,13 +1456,16 @@ impl Cagents {
     }
 
     fn pane_move_palette_entries(&self, card: CardId) -> Vec<(String, Detail, Message)> {
+        let shown_in = self.pane_move_shown_in(card);
+        let elsewhere = self.palette.move_pane == Some(card) && self.palette.move_elsewhere;
         self.pane_move_destinations(card)
             .into_iter()
+            .filter(|channel| !elsewhere || Some(channel.repository.as_path()) != shown_in)
             .map(|channel| {
                 (
                     format!(
                         "Move pane to channel: {}",
-                        self.pane_move_destination_label(channel)
+                        self.pane_move_destination_label(card, channel)
                     ),
                     String::new().into(),
                     Message::MovePaneToChannel {
@@ -1528,7 +1540,9 @@ impl Cagents {
         }
         let query = self.palette.query.as_ref()?;
         let input = crate::ui_controls::field::search(
-            if self.palette.move_pane.is_some() {
+            if self.palette.move_pane.is_some() && self.palette.move_elsewhere {
+                "Move pane to another project's channel…"
+            } else if self.palette.move_pane.is_some() {
                 "Move pane to channel…"
             } else {
                 "Search everything: / commands, > actions, @ panes, # workspaces"

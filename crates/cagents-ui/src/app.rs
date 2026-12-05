@@ -4719,6 +4719,9 @@ struct CardChrome {
     unfocused_name: String,
     resize_name: String,
     close_name: String,
+    /// Where a pane shown in another project's channel works, as "Works in
+    /// api · main" (#6630); `None` for one working where it is shown.
+    works_in: Option<String>,
 }
 
 impl CardChrome {
@@ -4757,6 +4760,7 @@ impl CardChrome {
             unfocused_name: card_accessible_name(type_label, title, caption, false),
             resize_name: format!("Resize {type_label} pane {title}"),
             close_name: card_close_name(type_label, title),
+            works_in: None,
         }
     }
 
@@ -4765,10 +4769,35 @@ impl CardChrome {
         self
     }
 
-    fn describes(&self, type_label: &str, title: &str, caption: &CaptionSource<'_>) -> bool {
+    /// Names where the pane works, for one shown in another project's channel:
+    /// in its tooltip and both accessible names, which the tab's mark stands
+    /// for.
+    fn with_works_in(mut self, works_in: Option<String>) -> Self {
+        if let Some(works_in) = &works_in {
+            for text in [
+                &mut self.tooltip,
+                &mut self.focused_name,
+                &mut self.unfocused_name,
+            ] {
+                text.push_str(if text.is_empty() { "" } else { "\n" });
+                text.push_str(works_in);
+            }
+        }
+        self.works_in = works_in;
+        self
+    }
+
+    fn describes(
+        &self,
+        type_label: &str,
+        title: &str,
+        caption: &CaptionSource<'_>,
+        works_in: Option<&str>,
+    ) -> bool {
         self.type_label == type_label
             && self.title == title
             && self.caption_source.as_ref() == Some(caption)
+            && self.works_in.as_deref() == works_in
     }
 
     fn accessible_name(&self, focused: bool) -> &str {
@@ -8487,12 +8516,23 @@ impl Cagents {
         let worktree = (finished || activity.is_some())
             .then(|| self.agent_worktree(card))
             .flatten();
+        // The project the agent works in, whose pull requests its turn may
+        // have changed, which for a pane moved to another project's channel
+        // is not the channel's.
         if finished
-            && let Some(project) = worktree.as_ref().map(|key| key.project_id).or_else(|| {
-                channels_holding(&self.durable.channels, card)
-                    .next()
-                    .map(|channel| channel.project_id)
-            })
+            && let Some(project) = worktree
+                .as_ref()
+                .map(|key| key.project_id)
+                .or_else(|| {
+                    self.card_state(card)
+                        .and_then(worktree_ui::card_directory)
+                        .and_then(|directory| self.worktree_paths.project_of(directory))
+                })
+                .or_else(|| {
+                    channels_holding(&self.durable.channels, card)
+                        .next()
+                        .map(|channel| channel.project_id)
+                })
         {
             self.refresh_ui.mark_stale(project);
         }
@@ -8887,15 +8927,15 @@ impl Cagents {
         }
         // The first titled channel holding each card, as `card_display_title`
         // finds it, in one pass rather than one channel scan per chat.
+        // And the first channel holding it at all, for where it works.
         let mut titled_channels = HashMap::new();
-        for channel in self
-            .durable
-            .channels
-            .iter()
-            .filter(|channel| !channel.title.is_empty())
-        {
+        let mut home_channels = HashMap::new();
+        for channel in &self.durable.channels {
             for card in &channel.cards {
-                titled_channels.entry(*card).or_insert(channel);
+                home_channels.entry(*card).or_insert(channel);
+                if !channel.title.is_empty() {
+                    titled_channels.entry(*card).or_insert(channel);
+                }
             }
         }
         let held_closed = self.closed_cards_on_the_strip();
@@ -8906,8 +8946,11 @@ impl Cagents {
                 continue;
             }
             dressed += 1;
-            let (chrome, title) =
-                self.project_card_chrome(card, titled_channels.get(&card.id).copied());
+            let (chrome, title) = self.project_card_chrome(
+                card,
+                titled_channels.get(&card.id).copied(),
+                home_channels.get(&card.id).copied(),
+            );
             if let Some(chrome) = chrome {
                 self.card_chrome.insert(card.id, chrome);
             }
@@ -9013,6 +9056,7 @@ impl Cagents {
         &self,
         card: &CardState,
         channel: Option<&crate::model::ProjectChannel>,
+        home: Option<&crate::model::ProjectChannel>,
     ) -> (Option<CardChrome>, Option<String>) {
         #[cfg(test)]
         if !projection_oracle::verifying() {
@@ -9035,14 +9079,14 @@ impl Cagents {
             None
         };
         let caption_source = self.card_caption_source(card);
-        let chrome = if self
-            .card_chrome
-            .get(&card.id)
-            .is_none_or(|chrome| !chrome.describes(type_label, &title, &caption_source))
-        {
+        let works_in = home.and_then(|home| self.pane_works_elsewhere(card, home));
+        let chrome = if self.card_chrome.get(&card.id).is_none_or(|chrome| {
+            !chrome.describes(type_label, &title, &caption_source, works_in.as_deref())
+        }) {
             let caption = caption_source.caption();
             let mut chrome = CardChrome::new(card.id, type_label, &title, &caption)
-                .with_caption_source(caption_source.into_owned());
+                .with_caption_source(caption_source.into_owned())
+                .with_works_in(works_in);
             if matches!(card.kind, CardKind::Terminal(_))
                 && !self.chrome_ui.user_titles.contains_key(&card.id)
                 && let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id)
@@ -9134,12 +9178,17 @@ impl Cagents {
                 let card = self
                     .card_state(*id)
                     .filter(|card| Self::wears_chrome(card, &held_closed))?;
-                let channel = self
+                let mut holding = self
                     .durable
                     .channels
                     .iter()
-                    .find(|channel| !channel.title.is_empty() && channel.cards.contains(id));
-                Some((*id, self.project_card_chrome(card, channel)))
+                    .filter(|channel| channel.cards.contains(id));
+                let home = holding.next();
+                let titled = home
+                    .into_iter()
+                    .chain(holding)
+                    .find(|channel| !channel.title.is_empty());
+                Some((*id, self.project_card_chrome(card, titled, home)))
             })
             .collect::<Vec<_>>();
         self.install_card_chrome(updates);
