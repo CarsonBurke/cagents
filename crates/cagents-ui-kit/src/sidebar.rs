@@ -7054,29 +7054,31 @@ fn view_inner<'a>(
     ));
     content = content.width(Length::Fill).height(Length::Fill);
 
-    widget::container(crate::interaction::layer(
-        widget::container(content)
+    design::docked_primary_layer(
+        crate::interaction::layer(
+            widget::container(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            // The compact rail has one width, so its edge is a rule and
+            // nothing more: a drag there would silently retune a width the
+            // rail does not render.
+            widget::container(if compact {
+                Element::from(
+                    widget::container(crate::design::vertical_rule())
+                        .width(crate::splitter::WIDTH)
+                        .height(Length::Fill),
+                )
+            } else {
+                resize_handle(width, modal_open).into()
+            })
+            .align_x(Alignment::End)
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
-        // The compact rail has one width, so its edge is a rule and
-        // nothing more: a drag there would silently retune a width the
-        // rail does not render.
-        widget::container(if compact {
-            Element::from(
-                widget::container(crate::design::vertical_rule())
-                    .width(crate::splitter::WIDTH)
-                    .height(Length::Fill),
-            )
-        } else {
-            resize_handle(width, modal_open).into()
-        })
-        .align_x(Alignment::End)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into(),
-    ))
-    .class(design::docked_primary(corner.rounded))
+        ),
+        corner.rounded,
+    )
     .width(Length::Fixed(width))
     .height(Length::Fill)
     .into()
