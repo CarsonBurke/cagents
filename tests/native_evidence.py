@@ -3538,8 +3538,9 @@ class RemoteEvidence(unittest.TestCase):
         ])
         # The host takes the executables built here, of the edited files, and
         # what they were built with.
-        self.assertEqual((self.remote_task / "executables-after").read_text().strip(),
-                         str(self.remote_task / "upload-after"))
+        upload = Path((self.remote_task / "executables-after").read_text().strip())
+        self.assertEqual(upload.parent, self.remote_task)
+        self.assertTrue(upload.name.startswith("upload-after."), upload)
         took = (self.remote_task / "took-after").read_text()
         self.assertEqual(took.count("fn main() { edited(); }"), 3)
         self.assertIn("--profile dev-runtime --bin cagents-ui", took)
@@ -3556,12 +3557,15 @@ class RemoteEvidence(unittest.TestCase):
     def test_what_was_sent_for_a_failed_build_does_not_stay(self) -> None:
         checkout = self.checkout("after", {"src.rs": "\n"})
         self.run_tool("build", "after", str(checkout))
+        first_upload = (self.remote_task / "executables-after").read_text().strip()
         (self.remote_task / "build-fails").touch()
         result = self.run_tool("build", "after", str(checkout), check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"build after {self.remote_repository}/.worktrees/cev-mytask-after --executables "
-                      f"{self.remote_task}/upload-after", self.tool_calls())
-        self.assertFalse((self.remote_task / "upload-after").exists(), result.stderr)
+        command = [call for call in self.tool_calls() if call.startswith("build after ")][-1]
+        _, upload = command.split(" --executables ")
+        self.assertTrue(upload.startswith(f"{self.remote_task}/upload-after."), command)
+        self.assertNotEqual(upload, first_upload)
+        self.assertFalse(Path(upload).exists(), result.stderr)
 
     def test_an_in_flight_build_excludes_other_task_operations_until_it_records_its_source(self) -> None:
         before = self.checkout("before", {"src.rs": "old\n"})
@@ -3619,6 +3623,20 @@ class RemoteEvidence(unittest.TestCase):
         self.run_tool("build", "after", str(second))
         self.run_tool("start", "after")
 
+    def test_a_retry_leaves_a_task_with_an_active_host_lock_alone(self) -> None:
+        checkout = self.checkout("before", {"src.rs": "old\n"})
+        self.run_tool("build", "before", str(checkout))
+        remote_lock = self.remote_home / ".local/state/cev-locks/mytask"
+        calls = self.tool_calls()
+        with remote_lock.open("r+") as active_host:
+            fcntl.flock(active_host, fcntl.LOCK_EX)
+            for command in (("build", "after", str(checkout)), ("start", "before"), ("clean",)):
+                result = self.run_tool(*command, check=False)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("task mytask is still in use on the host", result.stderr)
+        self.assertEqual(self.tool_calls(), calls)
+        self.run_tool("start", "before")
+
     def test_a_main_commit_the_host_has_built_is_not_built_again(self) -> None:
         checkout = self.checkout("before", {"src.rs": "fn main() {}\n"})
         head = self.git(checkout, "rev-parse", "HEAD")
@@ -3640,8 +3658,9 @@ class RemoteEvidence(unittest.TestCase):
         self.run_tool("build", "before", str(checkout),
                       extra={"RUSTFLAGS": "-C force-frame-pointers=yes"})
         self.assertTrue((self.logs / "gate").exists())
-        self.assertIn(f"build before {self.remote_repository}/.worktrees/cev-mytask-before --executables "
-                      f"{self.remote_task}/upload-before", self.tool_calls())
+        self.assertTrue(any(call.startswith(f"build before {self.remote_repository}/.worktrees/cev-mytask-before "
+                                            f"--executables {self.remote_task}/upload-before.")
+                            for call in self.tool_calls()))
 
     def test_sides_built_from_the_tool_keep_their_own_sources(self) -> None:
         (self.tool / "src.rs").write_text("before\n")
