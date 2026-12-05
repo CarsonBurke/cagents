@@ -64,7 +64,7 @@ both use the same fixture data and selected providers.
                   while the disk is low.
   start SIDE [--width PX] [--height PX] [--keep-state] [--wait-lock SECONDS] [--limit SECONDS]
         [--startup-timeout SECONDS]
-        [--portal gtk|kde|gnome|cosmic] [--codex tool-rows|child-errors|terminal-escape|usage-resets]
+        [--portal gtk|kde|gnome|cosmic] [--codex tool-rows|child-errors|terminal-escape|usage-resets|permission-review]
         [--acp] [--omp] [--instance NAME] [--ui-trace] [--workspace-trace] [--daemon-trace FILTER]
         [--ui-scoped-fixture]
         [--projection-oracle] [--wayland-debug] [--restore-existing-only]
@@ -868,7 +868,7 @@ install_codex() {
     [ -n "$peer" ] || return 0
     mkdir -p -- "$peers" "$fixture/home/.codex"
     # The peers load their transport from beside them.
-    install -m 644 -t "$peers" -- "$tool_root"/tests/fixtures/{terminal-escape-codex,codex-tool-rows,codex-child-errors,codex-usage-resets,usage-reset-fixture}.py
+    install -m 644 -t "$peers" -- "$tool_root"/tests/fixtures/{terminal-escape-codex,codex-tool-rows,codex-child-errors,codex-usage-resets,usage-reset-fixture,codex-permission-review}.py
     printf '%s\n' "$peer" >"$peers/peer"
     install -m 755 "$tool_root/tests/fixtures/fixture-codex.sh" "$fixture/bin/codex"
     # Its interactive terminal form, which it runs under node in a terminal pane.
@@ -1686,7 +1686,7 @@ cmd_start() {
                 [ "$#" -ge 2 ] || die '--startup-timeout needs seconds' 2
                 startup_timeout=$2; shift 2 ;;
             --portal) portal=${2:?--portal needs a backend: gtk, kde, gnome or cosmic}; shift 2 ;;
-            --codex) codex=${2:?--codex needs a peer: tool-rows, child-errors, terminal-escape or usage-resets}; shift 2 ;;
+            --codex) codex=${2:?--codex needs a peer: tool-rows, child-errors, terminal-escape, usage-resets or permission-review}; shift 2 ;;
             --codex-executable) codex_executable=${2:?--codex-executable needs an absolute ELF path}; shift 2 ;;
             --acp) acp=1; shift ;;
             --omp) omp=1; shift ;;
@@ -1710,8 +1710,8 @@ cmd_start() {
     require_startup_timeout "$startup_timeout"
     [[ -z $portal || $portal =~ ^(gtk|kde|gnome|cosmic)$ ]] ||
         die "unknown portal backend: $portal; use gtk, kde, gnome or cosmic" 2
-    [[ -z $codex || $codex =~ ^(tool-rows|child-errors|terminal-escape|usage-resets)$ ]] ||
-        die "unknown Codex peer: $codex; use tool-rows, child-errors, terminal-escape or usage-resets" 2
+    [[ -z $codex || $codex =~ ^(tool-rows|child-errors|terminal-escape|usage-resets|permission-review)$ ]] ||
+        die "unknown Codex peer: $codex; use tool-rows, child-errors, terminal-escape, usage-resets or permission-review" 2
     [[ -z $codex || -z $codex_executable ]] ||
         die '--codex and --codex-executable are mutually exclusive' 2
     [[ $self =~ ^/[A-Za-z0-9._/-]+$ ]] || die "the tool's path has unsupported characters: $self" 2

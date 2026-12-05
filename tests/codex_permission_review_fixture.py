@@ -1,0 +1,88 @@
+#!/usr/bin/python3
+"""The offline Codex peer the Permission reviewer's native evidence runs on.
+
+A person's prompt must stop on a command approval that its answer finishes, and
+the reviewer's prompt, as cagents writes it, must get one verdict per prompt in
+the shape cagents parses.
+"""
+import json
+from pathlib import Path
+import re
+import runpy
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PEER = runpy.run_path(str(ROOT / "tests/fixtures/codex-permission-review.py"))
+
+
+def instructions():
+    """The reviewer's instructions, as src/permission_review.rs states them."""
+    source = (ROOT / "src/permission_review.rs").read_text()
+    match = re.search(r'pub const INSTRUCTIONS: &str = "(.*?)";\n', source, re.S)
+    assert match, "INSTRUCTIONS moved"
+    return match.group(1).replace('\\"', '"')
+
+
+def section(reference, command):
+    """One prompt as review_prompt describes a Codex command approval."""
+    return (f"\n\n## Prompt {reference}\nSession: Fix the tests\nProvider: Codex\n"
+            f"Worktree: /work\nPermission mode: on-request\n"
+            f"Task (written by the person):\n```\nFix the failing tests\n```\n"
+            f"Kind: permission request\nTitle: Command approval\n"
+            f"Details:\n```\nRun it\n{command}\nWorking directory: /work\n```\n"
+            "Actions (choose one id):\n- `accept`: accept\n- `decline`: decline\n- `cancel`: cancel\n")
+
+
+class PermissionReviewPeer(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="codex-permission-review-", dir="/var/tmp")
+        self.scenario = PEER["Scenario"]()
+        started = self.scenario.request({"id": 1, "method": "thread/start", "params": {"cwd": "/work"}},
+                                        self.home)
+        self.thread = started[0]["result"]["thread"]["id"]
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.home)
+
+    def prompt(self, identifier, text):
+        return self.scenario.request({"id": identifier, "method": "turn/start", "params": {
+            "threadId": self.thread, "input": [{"type": "text", "text": text}]}}, self.home)
+
+    def test_a_persons_prompt_waits_on_the_approval_its_answer_finishes(self):
+        for words, command, accepted, text in (
+                ("Fix the failing tests", "cargo test --workspace", True, "All 214 tests pass."),
+                ("Clean up old builds", "rm -rf ~/old-builds", False, "The old builds were kept.")):
+            with self.subTest(words=words):
+                frames = self.prompt(2, words)
+                request = frames[-1]
+                self.assertEqual(request["method"], "item/commandExecution/requestApproval")
+                self.assertEqual(request["params"]["command"], command)
+                self.assertEqual(self.scenario.latest["status"], "inProgress")
+                decision = "accept" if accepted else "decline"
+                finished = self.scenario.request({"id": request["id"], "result": {"decision": decision}},
+                                                 self.home)
+                self.assertEqual(finished[-1]["method"], "turn/completed")
+                self.assertEqual(finished[-2]["params"]["item"]["text"], text)
+                # A second reply to the same request finishes nothing.
+                self.assertEqual(self.scenario.request(
+                    {"id": request["id"], "result": {"decision": decision}}, self.home), [])
+
+    def test_the_reviewers_prompt_gets_a_verdict_for_each_prompt(self):
+        text = instructions()
+        self.assertTrue(text.startswith(PEER["REVIEWER"]), "the peer must recognize the reviewer")
+        text += section("P1", "cargo test --workspace") + section("P2", "rm -rf ~/old-builds") \
+            + section("P3", "./scripts/deploy production")
+        frames = self.prompt(2, text)
+        self.assertEqual(frames[-1]["method"], "turn/completed")
+        reply = json.loads(frames[-2]["params"]["item"]["text"])
+        self.assertEqual([(verdict["ref"], verdict["decision"], verdict.get("action"))
+                          for verdict in reply["prompts"]],
+                         [("P1", "answer", "accept"), ("P2", "answer", "decline"), ("P3", "defer", None)])
+        self.assertTrue(all(verdict["reason"] for verdict in reply["prompts"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

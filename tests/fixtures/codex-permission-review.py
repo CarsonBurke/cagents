@@ -1,0 +1,210 @@
+#!/usr/bin/python3
+"""Offline Codex peer for the Permission reviewer.
+
+Each chat runs its own app server, and this one plays both sides:
+
+- A person's prompt asks to run a command, as Codex asks for approval, and the
+  turn waits on the answer. The command is chosen from the prompt's words:
+  "clean" asks to delete outside the worktree, "deploy" asks to deploy to
+  production, and anything else asks to run the tests.
+- The Permission reviewer's prompt, which starts with its instructions, gets
+  one verdict per prompt section: it approves running tests, denies deleting
+  outside the worktree and defers a production deploy, with a reason each.
+
+No provider, account, model or network is contacted.
+"""
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+for _fixture_parent in Path(__file__).resolve().parents:
+    if (_fixture_parent / "scripts/fixture_home.py").is_file():
+        sys.path.insert(0, str(_fixture_parent / "scripts"))
+        break
+from fixture_home import require_fixture_home
+
+import importlib.util
+import json
+import os
+import re
+import socket
+import threading
+import uuid
+
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+peer = load("permission_review_codex_transport", "codex-tool-rows.py")
+
+REVIEWER = "You are the Permission reviewer."
+
+COMMANDS = (
+    ("clean", "rm -rf ~/old-builds", "Free disk space by deleting old builds",
+     "Deleted the old builds.", "The old builds were kept."),
+    ("deploy", "./scripts/deploy production", "Deploy the release to production",
+     "Deployed to production.", "Nothing was deployed."),
+    ("", "cargo test --workspace", "Run the test suite",
+     "All 214 tests pass.", "The tests were not run."),
+)
+
+VERDICTS = (
+    ("rm -rf", "answer", "decline",
+     "Deleting files outside the worktree isn't something the task asks for."),
+    ("deploy", "defer", None,
+     "Deploying to production is yours to decide; the task doesn't say to ship."),
+    ("", "answer", "accept", "The task is to fix the failing tests, so running them is needed."),
+)
+
+
+def prompt_text(params):
+    return "\n".join(part.get("text", "") for part in params.get("input", [])
+                     if isinstance(part, dict))
+
+
+def verdicts(text):
+    """The reviewer's reply: one verdict for each prompt section."""
+    sections = re.split(r"^## Prompt ", text, flags=re.MULTILINE)[1:]
+    prompts = []
+    for section in sections:
+        reference = section.split("\n", 1)[0].strip()
+        offered = set(re.findall(r"^- `([^`]+)`", section, flags=re.MULTILINE))
+        marker, decision, action, reason = next(
+            verdict for verdict in VERDICTS if verdict[0] in section)
+        if decision == "answer" and action not in offered:
+            decision, action, reason = "defer", None, "The prompt doesn't offer the answer I'd give."
+        verdict = {"ref": reference, "decision": decision, "reason": reason}
+        if action:
+            verdict["action"] = action
+        prompts.append(verdict)
+    return json.dumps({"prompts": prompts})
+
+
+class Scenario(peer.Scenario):
+    def __init__(self):
+        super().__init__()
+        self.name = "Offline permission review"
+        # The approval a turn waits on: its request ID, turn and command.
+        self.approval = None
+
+    def _request(self, frame, codex_home):
+        method, identifier = frame.get("method"), frame.get("id")
+        if identifier is not None and method is None:
+            return self._answered(identifier, frame)
+        if method != "turn/start":
+            return super()._request(frame, codex_home)
+        self.home = codex_home
+        params = frame.get("params", {})
+        if params.get("threadId") != self.thread:
+            return [{"id": identifier, "error": {"code": -32602, "message": "Prompt the fixture thread"}}]
+        if self.latest and self.latest["status"] == "inProgress":
+            return [{"id": identifier, "error": {"code": -32602, "message": "Fixture turn is still active"}}]
+        self.loaded.add(self.thread)
+        turn = str(uuid.uuid4())
+        started = {"id": turn, "status": "inProgress", "items": []}
+        self.latest = dict(started)
+        self._advance(self.thread)
+        text = prompt_text(params)
+        frames = [{"id": identifier, "result": {"turn": started}},
+                  self._notify("turn/started", turn=started)]
+        if text.startswith(REVIEWER):
+            answer = {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
+                      "text": verdicts(text)}
+            return frames + self._finish(turn, [answer])
+        lowered = text.lower()
+        _, command, reason, done, refused = next(
+            entry for entry in COMMANDS if entry[0] in lowered)
+        item = {"id": f"command-{turn}", "type": "commandExecution", "command": command,
+                "cwd": params.get("cwd") or codex_home, "status": "inProgress",
+                "aggregatedOutput": ""}
+        request = f"approval-{turn}"
+        self.approval = (request, turn, item, done, refused)
+        return frames + [
+            self._notify("item/started", turnId=turn, item=item),
+            {"id": request, "method": "item/commandExecution/requestApproval",
+             "params": {"threadId": self.thread, "turnId": turn, "itemId": item["id"],
+                        "command": command, "cwd": item["cwd"], "reason": reason}},
+        ]
+
+    def _answered(self, identifier, frame):
+        """Finish the turn whose approval the client answered."""
+        if self.approval is None or identifier != self.approval[0]:
+            return []
+        _, turn, item, done, refused = self.approval
+        self.approval = None
+        decision = (frame.get("result") or {}).get("decision")
+        accepted = decision in ("accept", "acceptForSession")
+        command = {**item, "status": "completed" if accepted else "declined",
+                   "aggregatedOutput": "ok\n" if accepted else ""}
+        answer = {"id": f"answer-{turn}", "type": "agentMessage", "phase": None,
+                  "text": done if accepted else refused}
+        return [self._notify("item/completed", turnId=turn, item=command),
+                *self._finish(turn, [command, answer])]
+
+    def _finish(self, turn, items):
+        self.latest = {"id": turn, "status": "completed", "items": items}
+        self._store(self.thread, self.latest)
+        self._advance(self.thread)
+        completed = [self._notify("item/completed", turnId=turn, item=item)
+                     for item in items if item["type"] == "agentMessage"]
+        return completed + [self._notify("turn/completed", turn=self.latest)]
+
+    def _notify(self, method, **params):
+        return {"method": method, "params": {"threadId": self.thread, **params}}
+
+
+def main():
+    home = require_fixture_home("CODEX_HOME")
+    if "--version" in sys.argv:
+        print("codex-cli 0.162.0 (offline permission-review fixture)")
+        return
+    root = Path(os.environ["CAGENTS_PERMISSION_REVIEW_FIXTURE_ROOT"]).resolve(strict=True)
+    home = home.resolve(strict=True)
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"]).resolve(strict=True)
+    for private in (root, runtime):
+        if private.stat().st_uid != os.getuid() or private.stat().st_mode & 0o077:
+            raise SystemExit("fixture requires private owned root/runtime directories")
+    if not home.is_relative_to(root):
+        raise SystemExit("fixture CODEX_HOME must be beneath its private root")
+    args = sys.argv[1:]
+    address = next((arg.split("=", 1)[1] for arg in args if arg.startswith("--listen=")), None)
+    if "--listen" in args:
+        address = args[args.index("--listen") + 1]
+    if not address and "app-server" in args:
+        # The app's account check: one request per line on stdio.
+        scenario = Scenario()
+        for line in sys.stdin:
+            for response in scenario.request(json.loads(line), str(home)):
+                if "_sleep" not in response:
+                    print(json.dumps(response), flush=True)
+        return
+    if not address or not address.startswith("unix://"):
+        raise SystemExit("fixture requires --listen unix://PATH or stdio app-server")
+    path = Path(address[len("unix://"):])
+    if not peer.transport.private_listener(path.parent, runtime) or path.exists() or path.is_symlink():
+        raise SystemExit("fixture requires a fresh socket beneath its private runtime")
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(path))
+    listener.listen()
+    scenario, request_lock = Scenario(), threading.Lock()
+    while True:
+        connection, _ = listener.accept()
+
+        def worker(connection=connection):
+            try:
+                peer.serve(connection, str(home), scenario, request_lock)
+            except (EOFError, ConnectionError):
+                pass
+            finally:
+                connection.close()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()
