@@ -206,6 +206,30 @@ enum Follow {
 }
 
 impl Open {
+    fn items(&self) -> Vec<crate::ui_controls::MenuItem<'static, Message>> {
+        let message = |action| Message::BrowserMenu {
+            popup: self.popup,
+            action,
+        };
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| match *row {
+                Row::Divider => crate::ui_controls::menu_divider(),
+                Row::Entry(entry, enabled) => crate::ui_controls::menu_choice(
+                    entry.label(),
+                    entry.hint(),
+                    enabled.then_some(message(Action::Choose(index))),
+                    enabled.then(|| crate::ui_controls::Steer {
+                        highlighted: self.highlight == Some(index),
+                        on_enter: message(Action::Highlight(index)),
+                        on_exit: message(Action::Unhighlight(index)),
+                    }),
+                ),
+            })
+            .collect()
+    }
+
     /// Where the menu goes with the strip scrolled to `camera`, on a
     /// compositor that `repositions` popups or not.
     fn follow(&mut self, camera: f32, repositions: bool) -> Follow {
@@ -278,8 +302,6 @@ impl Cagents {
         // estimate of it, in the window's surface pixels, which the
         // interface scale enlarges the menu's own pixels to.
         let scale = self.settings.ui_scale;
-        let size =
-            crate::ui_controls::menu_frame_size(&self.browser_menu_items(&rows, None), scale);
         let popup = window::Id::unique();
         let mut open = Open {
             card,
@@ -290,6 +312,7 @@ impl Cagents {
             ui_scale: scale,
             placed_at: (0.0, 0.0),
         };
+        let size = crate::ui_controls::menu_frame_size(&open.items(), scale);
         let at = open.anchor(self.workspace.camera().offset());
         open.placed_at = at;
         self.browser_menu.open = Some(open);
@@ -328,29 +351,6 @@ impl Cagents {
         })
     }
 
-    fn browser_menu_items(
-        &self,
-        rows: &[Row],
-        highlight: Option<usize>,
-    ) -> Vec<crate::ui_controls::MenuItem<'static, Message>> {
-        rows.iter()
-            .enumerate()
-            .map(|(index, row)| match *row {
-                Row::Divider => crate::ui_controls::menu_divider(),
-                Row::Entry(entry, enabled) => crate::ui_controls::menu_choice(
-                    entry.label(),
-                    entry.hint(),
-                    enabled.then_some(Message::BrowserMenu(Action::Choose(index))),
-                    enabled.then(|| crate::ui_controls::Steer {
-                        highlighted: highlight == Some(index),
-                        on_enter: Message::BrowserMenu(Action::Highlight(index)),
-                        on_exit: Message::BrowserMenu(Action::Unhighlight(index)),
-                    }),
-                ),
-            })
-            .collect()
-    }
-
     /// The menu drawn in popup `popup`, while it is the open one's.
     fn browser_menu_view(&self, popup: window::Id) -> Element<'_, Message> {
         match self
@@ -359,10 +359,7 @@ impl Cagents {
             .as_ref()
             .filter(|open| open.popup == popup)
         {
-            Some(open) => crate::ui_controls::menu_frame(
-                self.browser_menu_items(&open.rows, open.highlight),
-                open.ui_scale,
-            ),
+            Some(open) => crate::ui_controls::menu_frame(open.items(), open.ui_scale),
             None => iced::widget::Space::new().into(),
         }
     }
@@ -373,8 +370,11 @@ impl Cagents {
         self.browser_menu
             .open
             .as_ref()
-            .is_some_and(|open| open.card == card)
-            .then_some(Message::BrowserMenu(Action::Dismiss))
+            .filter(|open| open.card == card)
+            .map(|open| Message::BrowserMenu {
+                popup: open.popup,
+                action: Action::Dismiss,
+            })
     }
 
     /// Closes the open menu, if any, telling its page `command`, and takes
@@ -476,6 +476,7 @@ impl Cagents {
         let keyboard::Event::KeyPressed { key, .. } = event else {
             return None;
         };
+        let popup = open.popup;
         let moved = match key {
             keyboard::Key::Named(Named::ArrowDown) => step(&open.rows, open.highlight, 1),
             keyboard::Key::Named(Named::ArrowUp) => step(&open.rows, open.highlight, -1),
@@ -486,13 +487,13 @@ impl Cagents {
             }
             keyboard::Key::Named(Named::Enter) => {
                 return Some(match open.highlight {
-                    Some(index) => self.update_browser_menu(Action::Choose(index)),
+                    Some(index) => self.update_browser_menu(popup, Action::Choose(index)),
                     None => Task::none(),
                 });
             }
             keyboard::Key::Character(text) if text.as_str() == " " => {
                 return Some(match open.highlight {
-                    Some(index) => self.update_browser_menu(Action::Choose(index)),
+                    Some(index) => self.update_browser_menu(popup, Action::Choose(index)),
                     None => Task::none(),
                 });
             }
@@ -504,30 +505,33 @@ impl Cagents {
         Some(Task::none())
     }
 
-    pub(super) fn update_browser_menu(&mut self, action: Action) -> Task<Message> {
+    pub(super) fn update_browser_menu(
+        &mut self,
+        popup: window::Id,
+        action: Action,
+    ) -> Task<Message> {
+        // Row indices and dismissals belong to the surface that emitted them.
+        let Some(open) = self
+            .browser_menu
+            .open
+            .as_mut()
+            .filter(|open| open.popup == popup)
+        else {
+            return Task::none();
+        };
         match action {
             Action::Highlight(index) => {
-                if let Some(open) = &mut self.browser_menu.open {
-                    open.highlight = Some(index);
-                }
+                open.highlight = Some(index);
                 Task::none()
             }
             Action::Unhighlight(index) => {
-                if let Some(open) = self
-                    .browser_menu
-                    .open
-                    .as_mut()
-                    .filter(|open| open.highlight == Some(index))
-                {
+                if open.highlight == Some(index) {
                     open.highlight = None;
                 }
                 Task::none()
             }
             Action::Dismiss => self.close_browser_menu(ContextMenuCommand::Dismiss),
             Action::Choose(index) => {
-                let Some(open) = &self.browser_menu.open else {
-                    return Task::none();
-                };
                 let Some(Row::Entry(entry, true)) = open.rows.get(index).copied() else {
                     return Task::none();
                 };
@@ -817,6 +821,122 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn queued_pointer_actions_cannot_act_on_a_replacement_menu() {
+        use iced::advanced::clipboard;
+        use iced::futures::{StreamExt, executor::block_on};
+        use iced::runtime::user_interface::{Cache, UserInterface};
+        use iced::{Event, Point, Size, mouse};
+        use keyboard::key::Named;
+
+        let (mut app, card) = app_with_page();
+        drop(app.open_browser_menu(
+            card,
+            ContextMenu {
+                link: Some(Url::parse("https://example.test/first").unwrap()),
+                ..menu()
+            },
+        ));
+        let first = menu_surface(&app);
+        let mut renderer = super::super::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            app.browser_menu_view(first),
+            Size::new(500.0, 300.0),
+            Cache::default(),
+            &mut renderer,
+        );
+        let mut queued = Vec::new();
+        let pointer = Point::new(60.0, 18.0);
+        ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: pointer }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(pointer),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut queued,
+        );
+        ui.update(
+            &[Event::Mouse(mouse::Event::CursorLeft)],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut queued,
+        );
+        drop(ui);
+        let unhighlight = queued.pop().expect("leaving the row publishes an action");
+        let choose = queued.pop().expect("clicking the row publishes an action");
+        assert!(matches!(
+            choose,
+            Message::BrowserMenu {
+                action: Action::Choose(0),
+                ..
+            }
+        ));
+        assert!(matches!(
+            unhighlight,
+            Message::BrowserMenu {
+                action: Action::Unhighlight(0),
+                ..
+            }
+        ));
+        assert!(!queued.is_empty(), "hovering the row publishes an action");
+        assert!(queued.iter().all(|message| matches!(
+            message,
+            Message::BrowserMenu {
+                action: Action::Highlight(0),
+                ..
+            }
+        )));
+        let dismiss = app
+            .browser_menu_close(card)
+            .expect("the first pane's anchor can dismiss it");
+
+        let second_link = Url::parse("https://example.test/second").unwrap();
+        drop(app.open_browser_menu(
+            card,
+            ContextMenu {
+                id: 2,
+                link: Some(second_link.clone()),
+                ..menu()
+            },
+        ));
+        for highlight in queued {
+            drop(app.update(highlight));
+        }
+        assert_eq!(app.browser_menu.open.as_ref().unwrap().highlight, None);
+        drop(app.update(choose));
+        drop(app.update(dismiss));
+        assert_eq!(open_id(&app), Some(2));
+        assert_eq!(answers(&app, card), [(1, ContextMenuCommand::Dismiss)]);
+
+        drop(app.browser_menu_key(&named(Named::ArrowDown)));
+        drop(app.update(unhighlight));
+        assert_eq!(app.browser_menu.open.as_ref().unwrap().highlight, Some(0));
+        let space = press(keyboard::Key::Character(" ".into()));
+        let task = app
+            .browser_menu_key(&space)
+            .expect("the replacement handles Space");
+        assert_eq!(open_id(&app), None);
+        assert_eq!(answers(&app, card), [(2, ContextMenuCommand::Dismiss)]);
+        let mut effects = iced::runtime::task::into_stream(task).unwrap();
+        let opened = block_on(async {
+            let mut urls = Vec::new();
+            while let Some(effect) = effects.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    Message::OpenBrowserFromPage(url),
+                )) = effect
+                {
+                    urls.push(url);
+                }
+            }
+            urls
+        });
+        assert_eq!(opened, [second_link]);
+    }
+
+    #[test]
     fn a_page_no_longer_the_persons_closes_its_menu() {
         let changes: [(&str, fn(&mut Cagents, CardId)); 3] = [
             ("its agent took it back", |app, card| {
@@ -922,7 +1042,14 @@ pub(super) mod tests {
             ..menu()
         };
         let (mut app, card) = app_with_page();
-        drop(app.open_browser_menu(card, field.clone()));
+        drop(app.open_browser_menu(card, menu()));
+        drop(app.open_browser_menu(
+            card,
+            ContextMenu {
+                id: 2,
+                ..field.clone()
+            },
+        ));
         // Cut and Copy are dimmed: Down comes to Paste.
         assert!(app.browser_menu_key(&named(Named::ArrowDown)).is_some());
         assert!(
@@ -943,24 +1070,31 @@ pub(super) mod tests {
         );
         drop(app.browser_menu_key(&named(Named::Enter)));
         assert_eq!(open_id(&app), None);
-        assert_eq!(answers(&app, card), [(1, ContextMenuCommand::Paste)]);
+        assert_eq!(
+            answers(&app, card),
+            [
+                (1, ContextMenuCommand::Dismiss),
+                (2, ContextMenuCommand::Paste)
+            ],
+        );
         assert!(app.browser_menu_key(&named(Named::Escape)).is_none());
 
-        drop(app.open_browser_menu(card, ContextMenu { id: 2, ..field }));
+        drop(app.open_browser_menu(card, ContextMenu { id: 3, ..field }));
         drop(app.browser_menu_key(&named(Named::Escape)));
         assert_eq!(open_id(&app), None);
-        assert_eq!(answers(&app, card), [(2, ContextMenuCommand::Dismiss)]);
+        assert_eq!(answers(&app, card), [(3, ContextMenuCommand::Dismiss)]);
     }
 
     #[test]
     fn the_pointer_leaving_a_row_takes_its_highlight_and_no_other() {
         let (mut app, card) = app_with_page();
         drop(app.open_browser_menu(card, menu()));
+        let popup = menu_surface(&app);
         let highlight = |app: &Cagents| app.browser_menu.open.as_ref().unwrap().highlight;
-        drop(app.update_browser_menu(Action::Highlight(2)));
-        drop(app.update_browser_menu(Action::Unhighlight(1)));
+        drop(app.update_browser_menu(popup, Action::Highlight(2)));
+        drop(app.update_browser_menu(popup, Action::Unhighlight(1)));
         assert_eq!(highlight(&app), Some(2));
-        drop(app.update_browser_menu(Action::Unhighlight(2)));
+        drop(app.update_browser_menu(popup, Action::Unhighlight(2)));
         assert_eq!(highlight(&app), None);
     }
 
