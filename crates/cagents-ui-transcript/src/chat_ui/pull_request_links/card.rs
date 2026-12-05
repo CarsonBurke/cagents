@@ -598,7 +598,23 @@ impl Labels {
         card.head = first(&|details| details.head.is_some()).and_then(|d| d.head.clone());
         card.base = first(&|details| details.base.is_some()).and_then(|d| d.base.clone());
         card.updated_at = first(&|details| details.updated_at.is_some()).and_then(|d| d.updated_at);
-        card.size = first(&|details| details.size.is_some()).and_then(|d| d.size);
+        // The inspector's diff does not count files; a source that reads the
+        // same lines changed does.
+        card.size = first(&|details| details.size.is_some())
+            .and_then(|d| d.size)
+            .map(|size| Size {
+                files: size.files.or_else(|| {
+                    first(&|details| {
+                        details.size.is_some_and(|other| {
+                            other.files.is_some()
+                                && (other.additions, other.deletions)
+                                    == (size.additions, size.deletions)
+                        })
+                    })
+                    .and_then(|d| d.size?.files)
+                }),
+                ..size
+            });
         card.relation = self
             .conversation
             .get(&id)
@@ -853,6 +869,49 @@ mod tests {
         assert_eq!(
             card.status.checks,
             Some(Checks::Verdict(CheckOutcome::Passing))
+        );
+    }
+
+    #[test]
+    fn a_fresher_diff_keeps_the_file_count_of_the_same_lines() {
+        let acme = repository("acme", "widgets");
+        let key = pull_request(ADDRESS).unwrap();
+        // The conversation reads +10 -2 after the poll, without files.
+        let mut inspected = Inspected::default();
+        inspected.accept(CONVERSATION, &listed(PullRequestState::Open, 1_500), 1_500);
+        let size_polled_as = |additions, deletions| {
+            let mut project = project();
+            project.replace_pull_requests(vec![SidebarPullRequest {
+                size: Some(PullRequestSize {
+                    additions,
+                    deletions,
+                    files: Some(2),
+                }),
+                ..polled_row(project.id)
+            }]);
+            let mut board = Board::default();
+            board.refresh(&[project], |_| Some(&acme), |_| Some(1_000), 2_000);
+            board
+                .labels(None, &inspected, &Tooled::default(), true)
+                .card(&key)
+                .size
+        };
+        assert_eq!(
+            size_polled_as(10, 2),
+            Some(Size {
+                additions: 10,
+                deletions: 2,
+                files: Some(2)
+            })
+        );
+        // The poll counted other lines, so its files may be other files.
+        assert_eq!(
+            size_polled_as(3, 1),
+            Some(Size {
+                additions: 10,
+                deletions: 2,
+                files: None
+            })
         );
     }
 
