@@ -1391,13 +1391,11 @@ impl Cagents {
                 ));
             }
         }
-        if resume_ui::available() {
-            entries.push((
-                "Resume conversation".into(),
-                "Search saved native chats".into(),
-                Message::ResumeConversation(resume_ui::Action::Open),
-            ));
-        }
+        entries.push((
+            "Resume conversation".into(),
+            "Search saved native chats".into(),
+            Message::ResumeConversation(resume_ui::Action::Open),
+        ));
         entries.push((
             "Open Work board".into(),
             "Every worktree and branch in progress".into(),

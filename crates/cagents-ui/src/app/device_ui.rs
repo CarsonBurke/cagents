@@ -5499,9 +5499,10 @@ mod tests {
     }
 
     #[test]
-    fn device_windows_do_not_offer_to_resume_this_computers_conversations() {
+    fn device_windows_offer_to_resume_the_devices_conversations() {
         const CHILD: &str = "CAGENTS_TEST_REMOTE_RESUME";
-        const TEST: &str = "app::device_ui::tests::device_windows_do_not_offer_to_resume_this_computers_conversations";
+        const TEST: &str =
+            "app::device_ui::tests::device_windows_offer_to_resume_the_devices_conversations";
         let resume = |entries: &[(String, String, Message)]| {
             entries
                 .iter()
@@ -5539,35 +5540,14 @@ mod tests {
         })
         .unwrap();
         crate::device::select(Some("resume-test")).unwrap();
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        assert!(!resume(&app.palette_entries()));
+        // The device's daemon reads its histories (#688), so a device window
+        // offers Resume conversation wherever a local one does.
+        let app = super::super::tests::context_inspector_test_app(false);
+        assert!(resume(&app.palette_entries()));
         assert!(
-            !chrome_ui::new_tab_choices()
+            chrome_ui::new_tab_choices()
                 .any(|(_, _, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
         );
-        // A shortcut or stale menu that still asks says why, by name.
-        for message in [
-            Message::ChromeUi(chrome_ui::Action::Launch(chrome_ui::NewTab::Resume)),
-            Message::ResumeConversation(resume_ui::Action::Open),
-        ] {
-            app.status = None;
-            let reported = app.notices.len();
-            drop(app.update(message));
-            assert!(!app.device_ui.open);
-            // Reported either still standing or already moved to the log.
-            let shown = app
-                .status
-                .as_ref()
-                .map(|notice| notice.message.clone())
-                .or_else(|| {
-                    (app.notices.len() > reported)
-                        .then(|| app.notices.recent().next().unwrap().notice.message.clone())
-                });
-            assert_eq!(
-                shown.as_deref(),
-                Some(resume_ui::unavailable_message().as_str())
-            );
-        }
     }
 
     #[test]

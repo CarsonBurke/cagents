@@ -2074,6 +2074,23 @@ fn process_admitted_request(
                         Operation::Repository(request) => {
                             cagents_source_control::device::execute(request)
                         }
+                        // A page reads up to hundreds of transcripts, and an
+                        // agent's listing starts the agent, which must not
+                        // hold back shutdown or an upgrade.
+                        Operation::ConversationHistory(request) => {
+                            cagents_conversation_history::device::execute(&request, |account| {
+                                if let Some(account) = account {
+                                    super::account_lifecycle::ensure_paths(
+                                        host,
+                                        account.resolved_home(),
+                                    )
+                                    .map_err(|error| error.message)?;
+                                }
+                                drop(_shared);
+                                Ok(())
+                            })
+                            .map(device_service::Reply::ConversationHistory)
+                        }
                         operation => device_service::execute(operation),
                     };
                     reply.map_err(|message| {

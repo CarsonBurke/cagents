@@ -7,30 +7,12 @@ use crate::agent::Provider;
 use crate::chat;
 use crate::model::{ConfirmedQueueSource, ExitedQueueKey};
 use crate::persistence::SavedConversation;
+use cagents_conversation_history::{self as history, catalog, scan};
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-mod catalog;
-mod scan;
 mod view;
-pub(super) use scan::{HEAD_BYTES, first_prompt};
-
-/// Why a device window can't resume a conversation, naming the device.
-pub(super) fn unavailable_message() -> String {
-    let device = crate::device::selected()
-        .map(|device| device.name.clone())
-        .unwrap_or_else(|| "this device".into());
-    format!(
-        "Resuming an earlier conversation isn't available for {device} yet. Start a new \
-         conversation, or resume it in cagents on {device}."
-    )
-}
-
-/// Whether this window can search for saved conversations. The search reads
-/// this computer's provider histories, so a device window has none (#688).
-pub(super) fn available() -> bool {
-    !crate::device::is_remote()
-}
+pub(super) use history::{HEAD_BYTES, first_prompt};
 
 /// Conversations read before the first found ones are listed, so the newest
 /// appear at once, and between later listings.
@@ -410,6 +392,32 @@ impl Scope {
         }
     }
 
+    /// Every directory it looks in.
+    fn directories(&self) -> Vec<PathBuf> {
+        let mut directories = self.roots.clone();
+        if let Some(worktree) = &self.worktree {
+            directories.extend(worktree.roots.iter().chain(&worktree.nested).cloned());
+        }
+        directories
+    }
+
+    /// Adds what each directory it looks in resolves to, as the providers
+    /// that ran there recorded it.
+    fn resolve(&mut self, resolved: &[(PathBuf, PathBuf)]) {
+        let extend = |paths: &mut Vec<PathBuf>| {
+            for (path, resolved) in resolved {
+                if paths.contains(path) && !paths.contains(resolved) {
+                    paths.push(resolved.clone());
+                }
+            }
+        };
+        extend(&mut self.roots);
+        if let Some(worktree) = &mut self.worktree {
+            extend(&mut worktree.roots);
+            extend(&mut worktree.nested);
+        }
+    }
+
     /// The reaches the reader can choose between.
     fn reaches(&self) -> impl Iterator<Item = Reach> + '_ {
         Reach::ALL
@@ -438,14 +446,16 @@ fn folder_name(directory: &Path) -> String {
 }
 
 /// Each path, and the path its provider would have recorded when that
-/// differs, such as through a symbolic link.
+/// differs, such as through a symbolic link. A device's paths are resolved
+/// on the device as the picker opens ([`Progress::Resolved`]).
 fn with_resolved(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let remote = crate::device::is_remote();
     paths
         .into_iter()
         .flat_map(|path| {
-            let resolved = path
-                .canonicalize()
-                .ok()
+            let resolved = (!remote)
+                .then(|| path.canonicalize().ok())
+                .flatten()
                 .filter(|resolved| *resolved != path);
             std::iter::once(path).chain(resolved)
         })
@@ -616,6 +626,12 @@ pub enum Progress {
     Counted(usize),
     /// Directories listed conversations ran in that no longer exist.
     Missing(Vec<PathBuf>),
+    /// Directories the picker looks in, and what each resolves to where
+    /// the histories are kept, when that differs.
+    Resolved(Vec<(PathBuf, PathBuf)>),
+    /// Why the providers' histories could not be read, or not to the end.
+    /// What was listed before stays listed.
+    Failed(String),
     /// Nothing more is coming.
     Finished,
     /// Conversations found among the next transcripts, and the transcripts
@@ -709,73 +725,98 @@ fn conversation_home(provider: Provider, recipe: &LaunchRecipe) -> Option<PathBu
             .filter(|home| !home.is_empty())
             .map(PathBuf::from)
     })?;
+    // A device's path means nothing here; both sides of a comparison keep
+    // it as the launch names it.
+    if crate::device::is_remote() {
+        return Some(root);
+    }
     Some(root.canonicalize().unwrap_or(root))
 }
 
-/// Which of `directories` no longer exist, each looked at once.
-fn missing_directories<'a>(
-    directories: impl IntoIterator<Item = &'a Path>,
-    checked: &mut HashSet<PathBuf>,
-) -> Vec<PathBuf> {
-    directories
-        .into_iter()
-        .filter(|directory| checked.insert(directory.to_path_buf()))
-        .filter(|directory| {
-            matches!(std::fs::metadata(directory), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        })
-        .map(Path::to_path_buf)
-        .collect()
+/// Where the picker reads the providers' histories: this computer's, with
+/// what earlier openings read and, outside tests, the catalog a run saves
+/// for the next; or, in a device window, the device's, which its daemon
+/// reads (#688).
+pub(super) enum Histories {
+    Local(Arc<catalog::Cache>, Option<PathBuf>),
+    Device,
 }
 
-/// Lists saved conversations, then every conversation the seeds' providers
-/// keep, newest first, until `send` reports that nobody is listening or
-/// `cancel` is set. What was read is saved to `store` for the next run.
-fn index(
-    saved: Result<Vec<SavedConversation>, String>,
-    recoverable: &HashSet<CardId>,
-    seeds: Vec<(chat::Session, Account)>,
-    cache: &catalog::Cache,
-    store: Option<&Path>,
-    cancel: &AtomicBool,
-    mut send: impl FnMut(Progress) -> bool,
-) {
-    if let Some(store) = store {
-        cache.restore(store);
+/// A listing open on [`Histories`].
+enum Reading {
+    Local(history::Listing),
+    // A device's holds its connection, which a local listing has no use for.
+    Device(Box<history::remote::Listing>),
+}
+
+impl Reading {
+    /// Opens a listing of the seeds' transcripts, and says which of `check`
+    /// no longer exist and what each of `resolve` resolves to there.
+    fn open(
+        histories: Histories,
+        seeds: Vec<chat::Launch>,
+        check: Vec<PathBuf>,
+        resolve: Vec<PathBuf>,
+        cancel: &AtomicBool,
+    ) -> Result<(Self, Vec<PathBuf>, Vec<(PathBuf, PathBuf)>), String> {
+        match histories {
+            Histories::Local(cache, store) => {
+                let (listing, missing) =
+                    history::Listing::open(seeds, cache, store, &check, cancel);
+                Ok((Self::Local(listing), missing, Vec::new()))
+            }
+            Histories::Device => {
+                let opened = history::remote::Listing::open(seeds, check, resolve)?;
+                Ok((
+                    Self::Device(Box::new(opened.listing)),
+                    opened.missing,
+                    opened.resolved,
+                ))
+            }
+        }
     }
-    let mut candidates = Vec::new();
-    let complete = list(
-        saved,
-        recoverable,
-        seeds,
-        cache,
-        cancel,
-        &mut candidates,
-        &mut send,
-    );
-    if let Some(store) = store {
-        // Only a reading of every transcript knows which are gone.
-        let live = complete.then(|| {
-            candidates
-                .iter()
-                .map(|candidate| candidate.path.as_path())
-                .collect::<HashSet<_>>()
-        });
-        if let Err(error) = cache.save(store, live.as_ref()) {
-            tracing::warn!(%error, path = %store.display(), "Could not save the conversation catalog");
+
+    fn total(&self) -> usize {
+        match self {
+            Self::Local(listing) => listing.total(),
+            Self::Device(listing) => listing.total(),
+        }
+    }
+
+    fn read(
+        &mut self,
+        from: usize,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<history::Page, String> {
+        match self {
+            Self::Local(listing) => Ok(listing.read(from, limit, None, cancel)),
+            Self::Device(listing) => listing.read(from, limit),
+        }
+    }
+
+    /// Keeps what was read for the next run, or lets the device drop it.
+    fn finish(self) {
+        match self {
+            Self::Local(mut listing) => listing.finish(),
+            Self::Device(listing) => listing.close(),
         }
     }
 }
 
-/// [`index`]'s listing, which answers whether it read every transcript.
-fn list(
+/// Lists saved conversations, then every conversation the seeds' providers
+/// keep in `histories`, newest first, until `send` reports that nobody is
+/// listening or `cancel` is set. `resolve` are the directories the picker
+/// looks in, which a device resolves as its providers record them.
+fn index(
     saved: Result<Vec<SavedConversation>, String>,
     recoverable: &HashSet<CardId>,
     seeds: Vec<(chat::Session, Account)>,
-    cache: &catalog::Cache,
+    histories: Histories,
+    resolve: Vec<PathBuf>,
     cancel: &AtomicBool,
-    candidates: &mut Vec<catalog::Candidate>,
-    send: &mut impl FnMut(Progress) -> bool,
-) -> bool {
+    mut send: impl FnMut(Progress) -> bool,
+) {
     let (mut entries, error) = match saved {
         Ok(entries) => (entries, None),
         Err(error) => (Vec::new(), Some(error)),
@@ -806,13 +847,15 @@ fn list(
             (first || recoverable.contains(&entry.card)).then_some((entry, key))
         })
         .collect::<Vec<_>>();
-    let mut checked = HashSet::new();
-    let missing = missing_directories(
-        entries
-            .iter()
-            .map(|(entry, _)| entry.session.launch.recipe.working_directory.as_path()),
-        &mut checked,
-    );
+    // Where saved conversations ran, each asked about once, where they ran.
+    let mut check = Vec::new();
+    let mut asked = HashSet::new();
+    for (entry, _) in &entries {
+        let directory = &entry.session.launch.recipe.working_directory;
+        if asked.insert(directory.as_path()) {
+            check.push(directory.clone());
+        }
+    }
     // Each seed's account home, resolved once rather than per conversation.
     let (seeds, homes): (Vec<_>, Vec<_>) = seeds
         .into_iter()
@@ -831,45 +874,49 @@ fn list(
         seeds: seeds.clone(),
         homes,
         error,
-    }) || !missing.is_empty() && !send(Progress::Missing(missing))
+    }) {
+        return;
+    }
+    let launches = seeds.iter().map(|seed| seed.launch.clone()).collect();
+    let (mut reading, missing, resolved) =
+        match Reading::open(histories, launches, check, resolve, cancel) {
+            Ok(opened) => opened,
+            Err(error) => {
+                send(Progress::Failed(error));
+                return;
+            }
+        };
+    let total = reading.total();
+    if !missing.is_empty() && !send(Progress::Missing(missing))
+        || !resolved.is_empty() && !send(Progress::Resolved(resolved))
+        || !send(Progress::Counted(total))
     {
-        return false;
+        reading.finish();
+        return;
     }
-    *candidates = catalog::candidates(&seeds, cancel);
-    if !send(Progress::Counted(candidates.len())) {
-        return false;
-    }
-    let names = catalog::names(&seeds);
     let homes = homes_only;
-    // Transcripts are many small reads, which a cold disk answers faster
-    // side by side.
-    let workers = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZero::get)
-        .min(8);
     let mut read = 0;
-    while read < candidates.len() {
+    while read < total && !cancel.load(Ordering::Relaxed) {
+        let page = match reading.read(read, if read == 0 { FIRST_BATCH } else { BATCH }, cancel) {
+            Ok(page) => page,
+            Err(error) => {
+                send(Progress::Failed(error));
+                break;
+            }
+        };
         if cancel.load(Ordering::Relaxed) {
-            return false;
+            break;
         }
-        let batch = &candidates[read..candidates
-            .len()
-            .min(read + if read == 0 { FIRST_BATCH } else { BATCH })];
-        read += batch.len();
+        read = page.read;
         let mut conversations = Vec::new();
         let mut titles = Vec::new();
         let mut matched = Vec::new();
-        for mut found in catalog::find_all(cache, &seeds, batch, workers, cancel) {
-            if let Some(name) = names
-                .get(found.seed)
-                .and_then(|names| names.get(found.id()))
-            {
-                found.title = name.clone();
-                found.titled = true;
-                found.named = true;
-            }
-            let provider = seeds[found.seed].launch.provider;
+        for found in page.conversations {
+            let Some(seed) = seeds.get(found.seed) else {
+                continue;
+            };
             match seen.entry((
-                provider,
+                seed.launch.provider,
                 Some(found.id().to_owned()),
                 homes[found.seed].clone(),
             )) {
@@ -890,12 +937,8 @@ fn list(
                 }
             }
         }
-        let missing = missing_directories(
-            conversations.iter().map(catalog::Found::directory),
-            &mut checked,
-        );
-        if !missing.is_empty() && !send(Progress::Missing(missing)) {
-            return false;
+        if !page.missing.is_empty() && !send(Progress::Missing(page.missing)) {
+            break;
         }
         if !send(Progress::Found {
             conversations,
@@ -903,10 +946,10 @@ fn list(
             matched,
             read,
         }) {
-            return false;
+            break;
         }
     }
-    !cancel.load(Ordering::Relaxed)
+    reading.finish();
 }
 
 /// The conversation `source` resumed without the service's preparation,
@@ -994,14 +1037,6 @@ impl iced::advanced::widget::Operation<Message> for RevealSelection {
 }
 
 impl Cagents {
-    fn resume_history_is_available(&mut self) -> bool {
-        if !available() {
-            self.status = Some(TransientNotice::warning(unavailable_message()));
-            return false;
-        }
-        true
-    }
-
     pub(super) fn resume_key_event(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
         if !self.resume_ui.open {
             return None;
@@ -1174,11 +1209,6 @@ impl Cagents {
         card: CardId,
         query: String,
     ) -> Option<Task<Message>> {
-        // The composer calls this directly, before the normal message gate.
-        // Refuse before interpreting any host path on the displaying device.
-        if !self.resume_history_is_available() {
-            return None;
-        }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
         };
@@ -1202,8 +1232,7 @@ impl Cagents {
 
     /// Opens the picker once no resume or other dialog is pending.
     fn open_resume(&mut self, scope: Option<Scope>) -> Option<Task<Message>> {
-        if !self.resume_history_is_available() || self.modal_is_open() || self.refuse_busy_resume()
-        {
+        if self.modal_is_open() || self.refuse_busy_resume() {
             return None;
         }
         self.chrome_ui.close();
@@ -1240,7 +1269,6 @@ impl Cagents {
         state.scroll = 0.0;
         state.selected = None;
         let generation = state.generation;
-        let cache = state.cache.clone();
         state.cancel = Arc::default();
         let cancel = state.cancel.clone();
         let store = self.session.as_ref().map(SessionRuntime::operation_store);
@@ -1275,12 +1303,33 @@ impl Cagents {
             })
             .collect();
         let accounts = self.resume_catalog_accounts();
-        let directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        // Tests never read or write the reader's own catalog.
-        let catalog_store = (!cfg!(test))
-            .then(crate::instance::project_dirs)
-            .flatten()
-            .map(|dirs| dirs.cache_dir().join("resume-catalog"));
+        // A device window reads the device's histories, which its daemon
+        // reads; its seeds start in the device's home, never this computer's.
+        let remote = crate::device::is_remote();
+        let directory = if remote {
+            crate::device::home().cloned()
+        } else {
+            std::env::current_dir().ok()
+        }
+        .unwrap_or_else(|| PathBuf::from("/"));
+        let histories = if remote {
+            Histories::Device
+        } else {
+            // Tests never read or write the reader's own catalog.
+            Histories::Local(
+                self.resume_ui.cache.clone(),
+                (!cfg!(test)).then(history::store_path).flatten(),
+            )
+        };
+        let resolve = if remote {
+            self.resume_ui
+                .scope
+                .as_ref()
+                .map(Scope::directories)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let (sender, receiver) = async_channel::bounded(2);
         let spawned = std::thread::Builder::new()
             .name("resume-index".into())
@@ -1347,8 +1396,8 @@ impl Cagents {
                     saved,
                     &recovery_ids,
                     seeds,
-                    &cache,
-                    catalog_store.as_deref(),
+                    histories,
+                    resolve,
                     &cancel,
                     |progress| sender.send_blocking(progress).is_ok(),
                 );
@@ -1645,6 +1694,20 @@ impl Cagents {
                 self.resume_ui.missing.extend(directories);
                 return Task::none();
             }
+            Progress::Resolved(resolved) => {
+                if let Some(scope) = &mut self.resume_ui.scope {
+                    scope.resolve(&resolved);
+                }
+                // The matches are recounted below, keeping the choice.
+            }
+            Progress::Failed(error) => {
+                let state = &mut self.resume_ui;
+                state.error = Some(match state.error.take() {
+                    Some(earlier) => format!("{earlier} {error}"),
+                    None => error,
+                });
+                state.indexing = None;
+            }
             Progress::Found {
                 conversations,
                 titles,
@@ -1704,10 +1767,9 @@ impl Cagents {
     /// listing at once what it listed before. One asked recently is not
     /// asked again; only whether something holds its conversations is.
     fn ask_agents(&mut self) -> Task<Message> {
-        // A remote device's agents keep their conversations there.
-        if crate::device::is_remote() {
-            return Task::none();
-        }
+        // A device's agents keep their conversations there, so the device
+        // asks them.
+        let remote = crate::device::is_remote();
         let waiting_for_workspace = self.workspace_write_held();
         let mut tasks = Vec::new();
         for seed in 0..self.resume_ui.seed_homes.len() {
@@ -1743,6 +1805,44 @@ impl Cagents {
                 self.resume_ui.in_flight.insert(id.clone());
             }
             let known = cached.conversations;
+            if remote {
+                let (known_held, known_missing) = (cached.held, cached.missing);
+                tasks.push(cosmic::task::future(async move {
+                    let asked = (!fresh).then(|| {
+                        let account = account.clone();
+                        tokio::task::spawn_blocking(move || {
+                            history::remote::agent(account, home)
+                        })
+                    });
+                    let answer = match asked {
+                        Some(asked) => Some(asked.await.unwrap_or_else(|error| Err(error.to_string()))),
+                        None => None,
+                    };
+                    let listened = match answer {
+                        Some(Ok(agent)) => Listened {
+                            account: id,
+                            listed: Some(agent.listed),
+                            held: agent.held.into_iter().collect(),
+                            missing: agent.missing,
+                        },
+                        // The device could not be asked: what it listed
+                        // before stays listed, said to be out of date.
+                        failed => {
+                            if let Some(Err(error)) = &failed {
+                                tracing::warn!(%error, "the device's agent could not be asked for its conversations");
+                            }
+                            Listened {
+                                account: id,
+                                listed: failed.map(|_| Err(Unlisted::Failed)),
+                                held: (*known_held).clone(),
+                                missing: known_missing.to_vec(),
+                            }
+                        }
+                    };
+                    Message::ResumeConversation(Action::Listed(Box::new(listened)))
+                }));
+                continue;
+            }
             tasks.push(cosmic::task::future(async move {
                 let listed = if fresh {
                     None
@@ -1776,7 +1876,7 @@ impl Cagents {
                             listing.iter().map(|(id, _)| id.as_str()),
                         )
                     });
-                    let missing = missing_directories(
+                    let missing = history::missing_directories(
                         listing.iter().map(|(_, directory)| directory.as_path()),
                         &mut HashSet::new(),
                     );
@@ -4709,8 +4809,8 @@ mod tests {
             Ok(vec![winner_row, entry.clone()]),
             &HashSet::from([entry.card]),
             Vec::new(),
-            &catalog::Cache::default(),
-            None,
+            Histories::Local(Default::default(), None),
+            Vec::new(),
             &AtomicBool::new(false),
             |progress| {
                 if let Progress::Saved { entries, .. } = progress {
@@ -5704,8 +5804,8 @@ mod tests {
             Ok(vec![entry.clone(), named]),
             &HashSet::new(),
             vec![(seed, account)],
-            &catalog::Cache::default(),
-            None,
+            Histories::Local(Default::default(), None),
+            Vec::new(),
             &AtomicBool::new(false),
             |step| {
                 progress.push(step);
@@ -5743,8 +5843,8 @@ mod tests {
             Ok(Vec::new()),
             &HashSet::new(),
             Vec::new(),
-            &catalog::Cache::default(),
-            None,
+            Histories::Local(Default::default(), None),
+            Vec::new(),
             &AtomicBool::new(false),
             |_| {
                 steps += 1;
