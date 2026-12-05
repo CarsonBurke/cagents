@@ -1725,7 +1725,7 @@ class ChatViews(unittest.TestCase):
                 db.commit()
                 self.assertIsNone(scenario.selected_chat(root,'main','exact-card','exact-channel',descriptor))
 
-    def test_known_sources_can_use_the_exact_codex_thread_from_the_shared_pane(self):
+    def test_source_builds_can_use_the_exact_codex_thread_from_the_shared_pane(self):
         scenario = self.module()
         with tempfile.TemporaryDirectory(prefix='ru-shared-thread-',dir='/var/tmp') as directory:
             root = Path(directory)
@@ -1755,15 +1755,16 @@ class ChatViews(unittest.TestCase):
                 db.execute('INSERT INTO view_scopes VALUES (?,?)', (1,'channel'))
                 db.execute('INSERT INTO panes VALUES (?,?,?,?,?)',
                            ('agent',1,'chat',1,json.dumps({'kind':'chat',**expected})))
-            for version in ('0.2.4', '0.2.7', '0.2.7+local.9b007edb2'):
+            # Published 0.2.6 keeps the early window copy too (the 0.2.8
+            # rehearsal's before capture); no source release is exempt.
+            for version in ('0.2.4', '0.2.6', '0.2.7', '0.2.7+local.9b007edb2', '0.2.8'):
                 with self.subTest(source_version=version):
                     bound = selected('known-thread', source_version=version)
                     self.assertEqual(bound['session'],expected)
                     self.assertEqual(bound['thread_source'],'workspace-model.sqlite3')
                     self.assertIsNone(selected('different-thread', source_version=version))
-            for source_version in (None, '0.2.3', '0.2.6', '0.2.6+local.aaaaaaaaa', '0.2.8'):
-                with self.subTest(source_version=source_version):
-                    self.assertIsNone(selected('known-thread', source_version=source_version))
+            # The build under test must name the thread in its own window.
+            self.assertIsNone(selected('known-thread', source_version=None))
             with closing(sqlite3.connect(local)) as db:
                 # The shared pane cannot repair a foreign local chat or proof.
                 for foreign in ({**local_chat,'id':'other'},
