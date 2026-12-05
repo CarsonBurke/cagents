@@ -88,6 +88,30 @@ pub struct Draft {
     pub text: String,
 }
 
+/// What the person wrote on a page and has not sent, kept while they look
+/// elsewhere so that leaving a page never loses it.
+#[derive(Debug)]
+pub(super) struct Unsent {
+    composer: String,
+    destination: Option<Destination>,
+    drafts: Vec<Draft>,
+    failed: Option<(Outgoing, String)>,
+}
+
+impl Unsent {
+    pub(super) fn has_drafts(&self) -> bool {
+        !self.drafts.is_empty()
+    }
+}
+
+/// Whether a draft is the inline comment a review sent.
+fn sent_as(draft: &Draft, comment: &InlineComment) -> bool {
+    draft.file == comment.file
+        && draft.line == comment.line
+        && draft.commit == comment.commit
+        && draft.text == comment.text
+}
+
 /// Feedback on its way, kept whole so a retry is the same request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outgoing {
@@ -480,6 +504,11 @@ impl Page {
         self.editing.is_some()
     }
 
+    /// The opener of the menu open on the page, if any.
+    pub(super) fn open_menu(&self) -> Option<&'static str> {
+        self.menu
+    }
+
     /// Closes the open menu or line comment; whether there was one.
     pub(super) fn dismiss(&mut self) -> bool {
         self.menu.take().is_some()
@@ -512,7 +541,8 @@ impl Page {
                 }
                 self.reading = None;
                 match result {
-                    Ok(shown) => self.take(*shown, local),
+                    Ok(shown) if shown.candidate.id == self.id => self.take(*shown, local),
+                    Ok(_) => Vec::new(),
                     Err(error) => {
                         self.error = Some(error);
                         Vec::new()
@@ -718,12 +748,9 @@ impl Page {
                             }
                             Feedback::Review(comments) => {
                                 for comment in comments {
-                                    if let Some(index) = self.drafts.iter().position(|draft| {
-                                        draft.file == comment.file
-                                            && draft.line == comment.line
-                                            && draft.commit == comment.commit
-                                            && draft.text == comment.text
-                                    }) {
+                                    if let Some(index) =
+                                        self.drafts.iter().position(|draft| sent_as(draft, comment))
+                                    {
                                         self.remove_draft(index);
                                     }
                                 }
@@ -1115,6 +1142,41 @@ impl Page {
         self.diffs.clear();
         self.rendering = false;
         self.render_ticket = self.render_ticket.wrapping_add(1);
+    }
+
+    /// Takes what the person wrote and has not sent, as the page is left.
+    /// A line comment being written is kept as a draft. Feedback on its way
+    /// is not kept: its answer may still record it, and keeping it would
+    /// send it twice.
+    pub(super) fn take_unsent(&mut self) -> Option<Unsent> {
+        self.update(Action::SaveDraft, false);
+        let mut composer = self.composer.text().trim().to_owned();
+        let mut drafts = std::mem::take(&mut self.drafts);
+        match self.sending.as_ref().map(|outgoing| &outgoing.feedback) {
+            Some(Feedback::Comment(_)) => composer.clear(),
+            Some(Feedback::Review(comments)) => {
+                drafts.retain(|draft| !comments.iter().any(|comment| sent_as(draft, comment)));
+            }
+            None => {}
+        }
+        let unsent = Unsent {
+            composer,
+            destination: self.destination,
+            drafts,
+            failed: self.failed.take(),
+        };
+        (!unsent.composer.is_empty() || !unsent.drafts.is_empty() || unsent.failed.is_some())
+            .then_some(unsent)
+    }
+
+    /// Restores what was written on this candidate's page before it was
+    /// left.
+    pub(super) fn restore(&mut self, unsent: Unsent) {
+        self.composer = text_editor::Content::with_text(&unsent.composer);
+        self.destination = unsent.destination;
+        self.drafts = unsent.drafts;
+        self.failed = unsent.failed;
+        self.relines();
     }
 
     /// Removes a draft, keeping the one being edited pointed at.

@@ -623,8 +623,8 @@ impl Page {
                 let mut parts = vec![
                     design::caption(session_name(*session)).into(),
                     muted(match status {
-                        SessionStatus::Pending => "is starting on this",
-                        SessionStatus::Running => "is working on this",
+                        SessionStatus::Pending => "was started for this",
+                        SessionStatus::Running => "joined this candidate",
                         SessionStatus::Ended => "worked on this; its session has ended",
                     })
                     .into(),
@@ -855,9 +855,10 @@ impl Page {
                     .then_some(Action::Send)
                     .and_then(|action| self.gated(context, action)),
             );
+        let (picker, menu) = self.destination_picker(candidate, context);
         let mut footer: Vec<Element<'a, Action>> = vec![
             muted("To").into(),
-            self.destination_picker(candidate, context),
+            picker,
             widget::Space::new().width(Length::Fill).into(),
         ];
         if !self.drafts.is_empty() {
@@ -909,10 +910,16 @@ impl Page {
                     .into(),
             );
         }
-        widget::container(widget::column::with_children(rows).spacing(space::S))
-            .padding(Padding::from([space::S, space::L]))
-            .width(Length::Fill)
-            .into()
+        // The menu opens above the composer, over the timeline, as the
+        // conversation's own composer menu does, rather than over the text
+        // being written.
+        crate::interaction::composer_popover(
+            widget::container(widget::column::with_children(rows).spacing(space::S))
+                .padding(Padding::from([space::S, space::L]))
+                .width(Length::Fill),
+            menu,
+            Action::DestinationMenu(false),
+        )
     }
 
     fn destination_label(&self, candidate: &Candidate, destination: Destination) -> String {
@@ -935,11 +942,12 @@ impl Page {
         }
     }
 
+    /// The control that names who feedback goes to, and its menu while open.
     fn destination_picker<'a>(
         &'a self,
         candidate: &'a Candidate,
         context: Context<'a>,
-    ) -> Element<'a, Action> {
+    ) -> (Element<'a, Action>, Option<Element<'a, Action>>) {
         let open = self.menu == Some(DESTINATION_CONTROL_ID);
         let destination = self.destination();
         let anchor = widget::button::custom(
@@ -992,7 +1000,7 @@ impl Page {
                 popover_item(
                     Icon::Plus.handle(),
                     "A new session",
-                    "In its worktree and channel, on the provider and account cagents picks",
+                    "In its worktree and channel, on a provider chosen for you",
                     Action::Destination(Destination::New(None)),
                 )
                 .selected(destination == Destination::New(None))
@@ -1014,16 +1022,7 @@ impl Page {
                 .width(DESTINATION_WIDTH)
                 .into()
         });
-        popover(
-            anchor,
-            content,
-            widget::popover::Position::Top,
-            Close::new(
-                Action::DestinationMenu(false),
-                widget::Id::new(DESTINATION_CONTROL_ID),
-                Action::Dismiss,
-            ),
-        )
+        (anchor.into(), content)
     }
 
     /// The commits its base does not have, newest first.

@@ -342,6 +342,9 @@ pub struct State {
     page: Option<Page>,
     /// Counts the pages opened, naming the one shown for its answers.
     visit: u64,
+    /// What was written on each candidate's page and not sent, while the
+    /// page is not shown.
+    unsent: HashMap<CandidateId, page::Unsent>,
     /// Whether the window can read the candidates' Git repositories: not
     /// while it shows another device's projects.
     local: bool,
@@ -354,6 +357,8 @@ impl State {
     /// Forgets the view when the pane closes; the filters it was left with
     /// stay, as the board's do.
     pub fn reset(&mut self) {
+        self.leave_page();
+        let unsent = std::mem::take(&mut self.unsent);
         let (tab, project, sort, pull_requests, local, theme) = (
             self.tab,
             self.project.take(),
@@ -370,6 +375,9 @@ impl State {
             local,
             theme,
             ticket: self.ticket,
+            // Answers to the pages of before name visits that stay outdated.
+            visit: self.visit,
+            unsent,
             ..Self::default()
         };
     }
@@ -585,7 +593,7 @@ impl State {
             },
             Action::Open(id) => self.open(id),
             Action::Back | Action::Page(page::Action::Back) => {
-                let Some(page) = self.page.take() else {
+                let Some(page) = self.leave_page() else {
                     return Vec::new();
                 };
                 // The keyboard returns to the row it left.
@@ -639,11 +647,24 @@ impl State {
         Vec::new()
     }
 
+    /// Takes the page shown, keeping what was written on it and not sent.
+    fn leave_page(&mut self) -> Option<Page> {
+        let mut page = self.page.take()?;
+        if let Some(unsent) = page.take_unsent() {
+            self.unsent.insert(page.id(), unsent);
+        }
+        Some(page)
+    }
+
     fn open(&mut self, id: CandidateId) -> Vec<Effect> {
+        self.leave_page();
         self.menu = None;
         self.cursor = Some(id);
         let candidate = self.candidates.iter().find(|candidate| candidate.id == id);
         let mut page = Page::new(id, candidate.cloned(), self.sessions.clone());
+        if let Some(unsent) = self.unsent.remove(&id) {
+            page.restore(unsent);
+        }
         let mut effects = page.set_theme(self.theme);
         effects.extend(page.refresh());
         self.page = Some(page);
@@ -845,7 +866,15 @@ impl State {
         }
         if let Some(page) = &self.page {
             return match key.as_ref() {
-                Key::Named(Named::Escape) if !page.busy_with_input() => Some(Action::Back),
+                // Escape closes the page's open menu first, its focus going
+                // back to the control that opened it.
+                Key::Named(Named::Escape) => match page.open_menu() {
+                    Some(opener) => {
+                        Some(Action::Page(page::Action::Dismiss(widget::Id::new(opener))))
+                    }
+                    None if !page.busy_with_input() => Some(Action::Back),
+                    None => None,
+                },
                 Key::Character("c") => Some(Action::Page(page::Action::FocusComposer)),
                 _ => None,
             };
@@ -1547,6 +1576,16 @@ impl<'a> View<'a> {
                 )),
                 Seen::Current => {}
             }
+        }
+        if let Some(unsent) = state.unsent.get(&candidate.id) {
+            marks.push(crate::interaction::tooltip(
+                badge("Draft", Tone::Themed(design::muted_color)),
+                if unsent.has_drafts() {
+                    "You have review comments you haven’t sent"
+                } else {
+                    "You have feedback you haven’t sent"
+                },
+            ));
         }
         if let Some(pull_request) = state.facts.pull_requests.get(&candidate.worktree) {
             marks.push(crate::interaction::tooltip(

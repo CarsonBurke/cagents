@@ -239,14 +239,17 @@ impl Cagents {
                 files,
                 theme,
                 ticket,
-            } => blocking(
-                move || git::render(&comparison, &files, theme),
-                move |rendered| page(PageAction::Rendered(ticket, rendered)),
-                // Rendering the same files again would fail the same way:
-                // the files stay unrendered until the comparison is read
-                // again.
-                Action::Refresh,
-            ),
+            } => {
+                // Files that failed to render say so, rather than reading
+                // forever or being rendered again to fail the same way.
+                let failed = Arc::new(crate::diff_view::RenderedDiff::Error(GIT_FAILED.to_owned()));
+                let failed = files.iter().map(|file| (*file, failed.clone())).collect();
+                blocking(
+                    move || git::render(&comparison, &files, theme),
+                    move |rendered| page(PageAction::Rendered(ticket, rendered)),
+                    page(PageAction::Rendered(ticket, failed)),
+                )
+            }
             PageEffect::MarkViewed { id, through_ms } => candidates_read(
                 super::request_failure::Activity::ViewCandidates,
                 move |client, authority| {

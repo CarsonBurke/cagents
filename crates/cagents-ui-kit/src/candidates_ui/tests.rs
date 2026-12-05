@@ -532,3 +532,53 @@ fn a_session_that_failed_to_start_is_tried_again_as_new_feedback() {
     assert_ne!(again.id, feedback_id);
     assert_eq!(again.feedback, Feedback::Comment("Add a test".into()));
 }
+
+#[test]
+fn feedback_written_and_not_sent_survives_leaving_the_page() {
+    let first = candidate(1, "First", 100);
+    let mut state = page_on(first.clone(), Vec::new());
+    write(&mut state, "Split this function");
+    // Escape twice: the composer lets go of the keyboard, then the page.
+    state.update(Action::Back);
+    assert!(state.page().is_none());
+    state.update(Action::Open(first.id));
+    assert_eq!(
+        state.page().unwrap().composer_text().trim(),
+        "Split this function"
+    );
+
+    // What is on its way is not kept, so it is never sent twice.
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    assert_eq!(
+        outgoing.feedback,
+        Feedback::Comment("Split this function".into())
+    );
+    state.update(Action::Back);
+    state.update(Action::Open(first.id));
+    assert_eq!(state.page().unwrap().composer_text().trim(), "");
+}
+
+#[test]
+fn escape_closes_a_page_menu_before_leaving_the_page() {
+    let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
+    state.update(Action::Page(page::Action::DestinationMenu(true)));
+    let escape = cosmic::iced::keyboard::Event::KeyPressed {
+        key: cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Escape),
+        modified_key: cosmic::iced::keyboard::Key::Named(
+            cosmic::iced::keyboard::key::Named::Escape,
+        ),
+        physical_key: cosmic::iced::keyboard::key::Physical::Unidentified(
+            cosmic::iced::keyboard::key::NativeCode::Unidentified,
+        ),
+        location: cosmic::iced::keyboard::Location::Standard,
+        modifiers: cosmic::iced::keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    };
+    assert!(matches!(
+        state.key(&escape),
+        Some(Action::Page(page::Action::Dismiss(_)))
+    ));
+    state.update(state.key(&escape).unwrap());
+    assert!(matches!(state.key(&escape), Some(Action::Back)));
+}
