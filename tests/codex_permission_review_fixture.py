@@ -58,6 +58,9 @@ class PermissionReviewPeer(unittest.TestCase):
             with self.subTest(words=words):
                 frames = self.prompt(2, words)
                 request = frames[-1]
+                # The thread is named after its first prompt, and only that.
+                self.assertEqual(frames[2].get("params", {}).get("threadName"),
+                                 "Fix the failing tests" if accepted else None)
                 self.assertEqual(request["method"], "item/commandExecution/requestApproval")
                 self.assertEqual(request["params"]["command"], command)
                 self.assertEqual(self.scenario.latest["status"], "inProgress")

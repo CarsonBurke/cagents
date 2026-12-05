@@ -43,6 +43,7 @@ def load(name, filename):
 peer = load("permission_review_codex_transport", "codex-tool-rows.py")
 
 REVIEWER = "You are the Permission reviewer."
+SCENARIO = "Offline permission review"
 
 COMMANDS = (
     ("clean", "rm -rf ~/old-builds", "Free disk space by deleting old builds",
@@ -88,7 +89,7 @@ def verdicts(text):
 class Scenario(peer.Scenario):
     def __init__(self):
         super().__init__()
-        self.name = "Offline permission review"
+        self.name = SCENARIO
         # The approval a turn waits on: its request ID, turn and command.
         self.approval = None
 
@@ -119,6 +120,12 @@ class Scenario(peer.Scenario):
         lowered = text.lower()
         _, command, reason, done, refused = next(
             entry for entry in COMMANDS if entry[0] in lowered)
+        if self.name == SCENARIO:
+            # Codex names a thread after its first prompt, which tells the
+            # sessions apart in the sidebar.
+            self.name = text.strip().splitlines()[0][:60]
+            frames.append({"method": "thread/name/updated",
+                           "params": {"threadId": self.thread, "threadName": self.name}})
         item = {"id": f"command-{turn}", "type": "commandExecution", "command": command,
                 "cwd": params.get("cwd") or codex_home, "status": "inProgress",
                 "aggregatedOutput": ""}
