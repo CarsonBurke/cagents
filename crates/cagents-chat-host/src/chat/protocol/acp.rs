@@ -426,6 +426,8 @@ struct Turn {
     /// which ends with the reply to the last.
     requests: Vec<u64>,
     first_request: u64,
+    /// The steer that was the sole outstanding prompt when new work arrived.
+    observed_steer: Option<u64>,
     /// A later steer may be refused. Hold the newest result from a prompt
     /// that did run until we know what happened to the later requests.
     latest_result: Option<PromptResult>,
@@ -449,15 +451,10 @@ enum TurnPhase {
 
 struct PromptResult {
     request: u64,
-    outcome: TurnOutcome,
+    outcome: Kind,
     /// The provider reported a stop reason, so no earlier prompt still
     /// owns foreground work once all later requests have answered.
     has_stop_reason: bool,
-}
-
-struct TurnOutcome {
-    kind: Kind,
-    notice: Option<String>,
 }
 
 /// Why the queue cannot be sent into a turn that answers a correlated run:
@@ -1551,6 +1548,7 @@ impl Acp {
         self.turn = Some(Turn {
             requests: vec![id],
             first_request: id,
+            observed_steer: None,
             latest_result: None,
             queue_blocked_at: None,
             key: format!("acp-prompt:{}:{id}", self.session_id()),
@@ -1567,6 +1565,18 @@ impl Acp {
     fn confirm_turn_start(activity: &mut ParentActivity, events: &mut Vec<Event>) {
         if activity.confirm_turn() {
             TurnBoundary::StartConfirmed.publish(events);
+        }
+    }
+
+    fn observe_prompt_work(&mut self, events: &mut Vec<Event>) {
+        Self::confirm_turn_start(&mut self.activity, events);
+        // Updates carry a session ID, but no prompt ID. Once older prompts
+        // have replied, fresh parent work can establish the remaining steer.
+        if let Some(turn) = &mut self.turn
+            && let [request] = turn.requests.as_slice()
+            && *request != turn.first_request
+        {
+            turn.observed_steer = Some(*request);
         }
     }
 
@@ -1741,11 +1751,19 @@ impl Acp {
             Self::confirm_turn_start(&mut self.activity, &mut step.events);
         }
         let cancelling = turn.phase == TurnPhase::Cancelling;
-        let refused_steer = request != turn.first_request && outcome.is_err();
         let blocks_queue = outcome
             .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
+        let refused_steer = request != turn.first_request
+            && outcome.is_err()
+            && (blocks_queue || turn.observed_steer != Some(request));
         let has_stop_reason = outcome.is_ok_and(|result| result["stopReason"].is_string());
-        let outcome = self.turn_outcome(outcome, cancelling);
+        let (outcome, notice) = self.turn_outcome(outcome, cancelling);
+        if let Some(message) = notice {
+            step.events.push(Event::Error {
+                message,
+                fatal: false,
+            });
+        }
         let turn = self.turn.as_mut().expect("active prompt");
         turn.requests.retain(|pending| *pending != request);
         if blocks_queue {
@@ -1753,20 +1771,14 @@ impl Acp {
         }
         // Antigravity may answer only one of several prompts after
         // session/cancel. The first exact cancellation confirms the Stop.
-        if cancelling && outcome.kind == Kind::Cancelled {
+        if cancelling && outcome == Kind::Cancelled {
             return self.end_turn(request, outcome, step);
         }
-        if refused_steer {
-            if let Some(message) = outcome.notice {
-                step.events.push(Event::Error {
-                    message,
-                    fatal: false,
-                });
-            }
-        } else if turn
-            .latest_result
-            .as_ref()
-            .is_none_or(|latest| latest.request < request)
+        if !refused_steer
+            && turn
+                .latest_result
+                .as_ref()
+                .is_none_or(|latest| latest.request < request)
         {
             turn.latest_result = Some(PromptResult {
                 request,
@@ -1784,8 +1796,12 @@ impl Acp {
         }
     }
 
-    fn turn_outcome(&self, outcome: Result<&Value, &Value>, cancelling: bool) -> TurnOutcome {
-        let (kind, notice) = match outcome {
+    fn turn_outcome(
+        &self,
+        outcome: Result<&Value, &Value>,
+        cancelling: bool,
+    ) -> (Kind, Option<String>) {
+        match outcome {
             Ok(result) => match result["stopReason"].as_str() {
                 Some("end_turn") => (Kind::Succeeded, None),
                 Some("cancelled") => (Kind::Cancelled, None),
@@ -1822,17 +1838,15 @@ impl Acp {
                 (Kind::Cancelled, None)
             }
             Err(error) => (Kind::Failed, Some(self.failure(error))),
-        };
-        TurnOutcome { kind, notice }
+        }
     }
 
-    fn end_turn(&mut self, request: u64, outcome: TurnOutcome, step: &mut Step) {
+    fn end_turn(&mut self, request: u64, kind: Kind, step: &mut Step) {
         let Some(turn) = self.turn.take() else {
             return;
         };
         self.activity.end_turn();
         self.segment = None;
-        let TurnOutcome { kind, notice } = outcome;
         let cancelling = turn.phase == TurnPhase::Cancelling;
         // Ending a steered turn can settle it through a different
         // prompt's receipt. The provider may never reply to the original.
@@ -1880,12 +1894,6 @@ impl Acp {
             if let Some(owner) = self.subagents.owner(&permission.call) {
                 permission.subagent = Some(owner.to_owned());
             }
-        }
-        if let Some(message) = notice {
-            step.events.push(Event::Error {
-                message,
-                fatal: false,
-            });
         }
         TurnBoundary::Settled.publish(&mut step.events);
         // Keep the busy projection while a queued turn waits behind this
@@ -2213,7 +2221,7 @@ impl Acp {
             step.events.extend(self.subagents.reopen_request(&call_id));
         }
         if live && !call_id.is_empty() && subagent.is_none() && !known_parent_call {
-            Self::confirm_turn_start(&mut self.activity, &mut step.events);
+            self.observe_prompt_work(&mut step.events);
         }
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);
@@ -2609,7 +2617,7 @@ impl Acp {
                         .iter()
                         .any(|event| matches!(event, Event::Item(_) | Event::TextDelta { .. }))
                 {
-                    Self::confirm_turn_start(&mut self.activity, &mut step.events);
+                    self.observe_prompt_work(&mut step.events);
                 }
             }
             "tool_call" | "tool_call_update" => {
@@ -2641,20 +2649,20 @@ impl Acp {
                 } else {
                     // Only an actual new parent call can establish this
                     // turn. Earlier calls and child work can continue here.
-                    if live
+                    let new_parent_call = live
                         && update["sessionUpdate"] == "tool_call"
                         && update["toolCallId"]
                             .as_str()
-                            .is_some_and(|id| !id.is_empty() && !self.calls.contains(id))
-                    {
-                        Self::confirm_turn_start(&mut self.activity, &mut step.events);
-                    }
+                            .is_some_and(|id| !id.is_empty() && !self.calls.contains(id));
                     if self.profile.subagents {
                         events.extend(self.subagents.invoked(update, live));
                     }
                     if let Some((id, content)) = self.calls.merge(true, update, questions) {
                         self.segment = None;
                         events.push(Event::Item(tool_item(id, content)));
+                    }
+                    if new_parent_call {
+                        self.observe_prompt_work(&mut step.events);
                     }
                     // A background command's own progress is not the agent
                     // at work; its end, or any other step, is.

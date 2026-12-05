@@ -1153,6 +1153,10 @@ impl Codex {
         }
     }
 
+    fn adopted_parent_turn(&self) -> bool {
+        !self.is_child && matches!(self.turn_boundary, NamedTurnBoundary::Adopted { .. })
+    }
+
     fn publish_released_start(&self, step: &mut Step) {
         if self.activity.is_busy() {
             return;
@@ -5125,7 +5129,9 @@ impl Codex {
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
-                        TurnBoundary::Settled.publish(&mut step.events);
+                        if !self.adopted_parent_turn() || self.activity.turn_is_busy() {
+                            TurnBoundary::Settled.publish(&mut step.events);
+                        }
                     }
                     self.lifecycle_revision = self.lifecycle_revision.saturating_add(1);
                     if method == "turn/completed" {
@@ -5620,9 +5626,12 @@ impl Codex {
         {
             return false;
         }
-        // Scalar status has no turn identity. An idle sample cannot release
-        // admission or clear a wait while exact parent evidence is outstanding.
-        if !self.is_child && self.turn_boundary.current().is_some() && kind == Some("idle") {
+        // Scalar status has no turn identity and cannot retire a live start.
+        let adopted = self.adopted_parent_turn();
+        if !self.is_child
+            && matches!(self.turn_boundary, NamedTurnBoundary::Started(_))
+            && kind == Some("idle")
+        {
             return false;
         }
         let lost_parent = !self.is_child && matches!(kind, Some("notLoaded" | "systemError"));
@@ -5637,6 +5646,10 @@ impl Codex {
         }
         self.lifecycle_revision = self.lifecycle_revision.saturating_add(1);
         let active = kind == Some("active");
+        if active && adopted && !self.activity.turn_is_busy() {
+            // Work observed after idle can belong to a different turn.
+            self.turn_boundary.retire();
+        }
         if lost_parent {
             self.notification_revision = self.notification_revision.wrapping_add(1);
             if let Some(turn) = self.turn_boundary.current() {
@@ -5645,7 +5658,9 @@ impl Codex {
                 }
                 self.turn_diffs.remove(turn);
                 self.turn_boundary.retire();
-                TurnBoundary::Settled.publish(&mut step.events);
+                if !adopted || self.activity.turn_is_busy() {
+                    TurnBoundary::Settled.publish(&mut step.events);
+                }
                 self.stop_active_items(step);
             }
             // Thread loss ends activity. An unanswered local start and an
@@ -5653,6 +5668,15 @@ impl Codex {
             self.activity.end_turn();
             self.suggestion_turn = None;
             self.prediction_turn = None;
+        } else if adopted && kind == Some("idle") {
+            if self.activity.turn_is_busy() {
+                // Release admission while retaining the attached turn's ID
+                // for its exact completion, until newer work takes over.
+                self.activity.end_turn();
+                self.model_turn_settled = true;
+                TurnBoundary::Settled.publish(&mut step.events);
+                self.stop_active_items(step);
+            }
         } else {
             self.observe_scalar_busy(active);
         }

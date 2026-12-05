@@ -42,6 +42,8 @@ instead of the usual pause, so a slow capture still finds it running.
 CODEX_HOME/fixture-turn-start-delay may hold seconds, up to 30, to hold each
 turn/start response and the turn's notifications, so a prompt can be seen
 accepted before its turn has begun. A steer of the active turn is accepted.
+With CODEX_HOME/fixture-adopted-idle present, the first attachment sees an
+active turn in history. The server then reports idle without a turn receipt.
 With CODEX_HOME/fixture-user-items present, each prompt and steer is reported
 as a userMessage item of its turn, as Codex reports them.
 With CODEX_HOME/fixture-turn.json present, the thread takes its "name" and
@@ -803,6 +805,14 @@ class Scenario:
                          "is not loaded; resume the parent first"}}]
             self.loaded.add(thread)
             latest = self._latest(thread)
+            adopted_idle = thread == self.thread and latest is None and (
+                Path(codex_home) / "fixture-adopted-idle").is_file()
+            if adopted_idle:
+                latest = {"id": "adopted-turn", "status": "inProgress", "items": [
+                    {"id": "review-notes", "type": "agentMessage",
+                     "text": "Here are the notes from the earlier review."}]}
+                self._store(thread, latest)
+                self._advance(thread)
             if settled and latest is None and thread == self.thread:
                 latest = self._spawning_turn()
             if method == "thread/start":
@@ -815,6 +825,10 @@ class Scenario:
                       "reasoningEffort": self.reasoning,
                       "approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
                       "initialTurnsPage": {"data": [latest] if latest else [], "nextCursor": None}}
+            if adopted_idle:
+                self._store(thread, {**latest, "status": "completed"})
+                after = [{"method": "thread/status/changed", "params": {
+                    "threadId": thread, "status": {"type": "idle"}}}]
             if (Path(codex_home) / "fixture-unconfirmed-model").is_file():
                 del result["model"]
             resume_audit = Path(codex_home) / "fixture-resume-audit"

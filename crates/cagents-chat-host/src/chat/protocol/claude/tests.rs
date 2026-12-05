@@ -3033,8 +3033,7 @@ fn a_turn_reads_as_stopping_from_the_stop_until_it_ends() {
         async_input: true,
         ..Default::default()
     };
-    adapter.turn_start.confirm();
-    adapter.turn_start.begin();
+    confirm_courier_turn(&mut adapter);
     let progress = json!({"type":"tool_progress","tool_name":"Bash","elapsed_time_seconds":3});
     let answer = |request: &Value, subtype: &str| {
         json!({"type":"control_response","response":{"subtype":subtype,"request_id":request,
@@ -3087,8 +3086,7 @@ fn a_stop_between_turns_never_stops_the_next_one() {
         async_input: true,
         ..Default::default()
     };
-    adapter.turn_start.confirm();
-    adapter.turn_start.begin();
+    confirm_courier_turn(&mut adapter);
     let id = adapter
         .courier_steer(Command::Prompt {
             text: "[Message from Release notes]".into(),
@@ -3159,8 +3157,7 @@ fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone
             async_input: true,
             ..Default::default()
         };
-        adapter.turn_start.begin();
-        adapter.turn_start.confirm();
+        confirm_courier_turn(&mut adapter);
         let id = adapter
             .courier_steer(Command::Prompt {
                 text: "[Message from Release notes]".into(),
@@ -3498,8 +3495,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             async_input: true,
             ..Default::default()
         };
-        adapter.turn_start.begin();
-        adapter.turn_start.confirm();
+        confirm_courier_turn(&mut adapter);
         let id = adapter
             .courier_steer(Command::Prompt {
                 text: "[Message from Release notes]".into(),
@@ -16191,14 +16187,219 @@ fn an_idle_observation_does_not_release_a_submitted_claude_prompt() {
             .unwrap();
         assert_eq!(last_status(&idle), None);
         assert!(send(&mut adapter).is_err());
+        let deadline = adapter.outcome_deadline().unwrap();
+        assert!(
+            adapter
+                .expire_outcome(deadline - Duration::from_millis(1))
+                .is_none()
+        );
 
         let result = json!({"type":"result","uuid":"done","subtype":"success","is_error":false});
         assert_eq!(
             last_status(&adapter.receive(result).unwrap()),
             Some((false, "Claude turn complete"))
         );
+        assert!(adapter.expire_outcome(deadline).is_none());
         assert!(send(&mut adapter).is_ok());
     }
+}
+
+#[test]
+fn idle_without_a_result_eventually_releases_the_claude_run() {
+    use crate::{agent_execution::ProviderEvent, model::RunId, notifications::Kind};
+
+    for started in [false, true] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Default::default()
+        };
+        let prompt = |text: &str| Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+        let run = RunId::new();
+        let sent = adapter
+            .command_for_run(run, prompt("Check the report"))
+            .unwrap();
+        let id = &sent.writes[0]["uuid"];
+        let lifecycle = |state| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+        if started {
+            adapter.receive(lifecycle("started")).unwrap();
+        } else {
+            adapter.receive(lifecycle("queued")).unwrap();
+        }
+        let queued = adapter
+            .send_prompt("Keep me queued".into(), Vec::new(), PromptMode::Queue)
+            .unwrap();
+        let idle = json!({"type":"system","subtype":"session_state_changed","state":"idle"});
+        let mut child_idle = idle.clone();
+        child_idle["parent_tool_use_id"] = json!("child");
+        adapter.receive(child_idle).unwrap();
+        assert_eq!(adapter.outcome_deadline(), None);
+
+        assert_eq!(last_status(&adapter.receive(idle.clone()).unwrap()), None);
+        let deadline = adapter.outcome_deadline().unwrap();
+        adapter.receive(idle).unwrap();
+        assert_eq!(adapter.outcome_deadline(), Some(deadline));
+        let recovered = adapter.expire_outcome(deadline).unwrap();
+        assert!(recovered.events.contains(&Event::TurnSettled));
+        assert!(recovered.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished {
+                outcome: Kind::Interrupted
+            },
+        }));
+        assert_eq!(recovered.execution_without_usage, (!started).then_some(run));
+        assert_eq!(last_status(&recovered), Some((false, "Claude is idle")));
+        assert!(!adapter.submissions.contains_key(id.as_str().unwrap()));
+        assert_eq!(adapter.queued.len(), 1);
+        assert_eq!(queued.writes[0]["uuid"], adapter.queued[0].id.as_str());
+
+        let mut late_stream = stream(json!({"type":"message_start","message":{"id":"late-model"}}));
+        late_stream["command_uuid"] = id.clone();
+        for late in [
+            late_stream,
+            json!({"type":"assistant","uuid":"late-assistant","command_uuid":id,
+                "message":{"id":"late-model","role":"assistant","content":[{"type":"text","text":"Late output"}]}}),
+            json!({"type":"system","subtype":"session_state_changed","command_uuid":id,"state":"working"}),
+            lifecycle("started"),
+        ] {
+            assert!(adapter.receive(late).unwrap().events.is_empty());
+        }
+        assert!(!adapter.activity.is_busy());
+        let next = RunId::new();
+        adapter.command_for_run(next, prompt("Next")).unwrap();
+        let late = adapter
+            .receive(json!({"type":"result","uuid":"late","command_uuid":id,"is_error":false}))
+            .unwrap();
+        assert!(late.events.is_empty());
+        assert!(adapter.activity.is_busy());
+    }
+}
+
+#[test]
+fn claudes_result_cannot_settle_another_commands_run() {
+    use crate::{agent_execution::ProviderEvent, model::RunId, notifications::Kind};
+
+    for started in [false, true] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Default::default()
+        };
+        let run = RunId::new();
+        let sent = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Report".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let id = &sent.writes[0]["uuid"];
+        let idle = json!({"type":"system","subtype":"session_state_changed","state":"idle"});
+        adapter.receive(idle).unwrap();
+        let deadline = adapter.outcome_deadline().unwrap();
+        if started {
+            adapter
+                .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"started"}))
+                .unwrap();
+            assert!(adapter.expire_outcome(deadline).is_none());
+        } else {
+            let mut other = stream(json!({"type":"message_start","message":{"id":"other-model"}}));
+            other["command_uuid"] = json!("other-prompt");
+            let other = adapter.receive(other).unwrap();
+            assert!(!other.events.contains(&Event::TurnStartConfirmed));
+            assert_eq!(adapter.outcome_deadline(), Some(deadline));
+        }
+        let unrelated = adapter.receive(json!({"type":"result","uuid":"unrelated","command_uuid":"other-prompt","is_error":true,"usage":{"input_tokens":99}})).unwrap();
+        assert!(unrelated.events.is_empty());
+        assert!(adapter.activity.is_busy());
+        assert_eq!(adapter.usage.input_tokens, 0);
+
+        let exact = adapter.receive(json!({"type":"result","uuid":"exact","command_uuid":id,"subtype":"success","is_error":false})).unwrap();
+        assert!(exact.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished {
+                outcome: Kind::Succeeded
+            },
+        }));
+        assert!(!adapter.activity.is_busy());
+        assert!(adapter.expire_outcome(deadline).is_none());
+    }
+}
+
+#[test]
+fn a_claude_send_now_handover_waits_for_the_replacement_commands_result() {
+    use crate::{agent_execution::ProviderEvent, model::RunId, notifications::Kind};
+
+    let mut adapter = Claude {
+        ready: true,
+        async_input: true,
+        send_now_advertised: true,
+        ..Default::default()
+    };
+    let run = RunId::new();
+    let sent = adapter
+        .command_for_run(
+            run,
+            Command::Prompt {
+                text: "First".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        )
+        .unwrap();
+    let lifecycle =
+        |id: &Value, state| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let first = &sent.writes[0]["uuid"];
+    adapter.receive(lifecycle(first, "started")).unwrap();
+    let queued = adapter
+        .send_prompt("Now".into(), Vec::new(), PromptMode::Queue)
+        .unwrap();
+    let replacement = &queued.writes[0]["uuid"];
+    adapter.receive(lifecycle(replacement, "queued")).unwrap();
+    assert_eq!(
+        adapter
+            .command(Command::SendQueuedNow)
+            .unwrap()
+            .writes
+            .len(),
+        1
+    );
+
+    adapter
+        .receive(
+            json!({"type":"result","uuid":"made-way","command_uuid":first,
+        "subtype":"success","is_error":false,"terminal_reason":"aborted_tools"}),
+        )
+        .unwrap();
+    assert!(adapter.hand_over.is_some());
+    assert!(adapter.activity.is_busy());
+    adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+        .unwrap();
+    assert_eq!(adapter.outcome_deadline(), None);
+
+    adapter.receive(lifecycle(replacement, "started")).unwrap();
+    let old = adapter
+        .receive(json!({"type":"result","uuid":"older","command_uuid":first,"is_error":false}))
+        .unwrap();
+    assert!(old.events.is_empty());
+    let final_result = adapter
+        .receive(json!({"type":"result","uuid":"done","command_uuid":replacement,"is_error":false}))
+        .unwrap();
+    assert!(final_result.events.contains(&Event::Execution {
+        run,
+        event: ProviderEvent::Finished {
+            outcome: Kind::Succeeded
+        },
+    }));
+    assert!(!adapter.activity.is_busy());
 }
 
 #[test]
@@ -16505,8 +16706,7 @@ fn a_refused_stop_and_a_compaction_each_end_on_the_turns_own_status() {
         async_input: true,
         ..Default::default()
     };
-    adapter.turn_start.confirm();
-    adapter.turn_start.begin();
+    confirm_courier_turn(&mut adapter);
     let compacting = || json!({"type":"system","subtype":"status","status":"compacting"});
     let compacted =
         || json!({"type":"system","subtype":"status","status":null,"compact_result":"success"});
@@ -16588,8 +16788,7 @@ fn a_compaction_ends_only_on_its_own_report() {
         async_input: true,
         ..Default::default()
     };
-    adapter.turn_start.confirm();
-    adapter.turn_start.begin();
+    confirm_courier_turn(&mut adapter);
     let compacting = || json!({"type":"system","subtype":"status","status":"compacting"});
     let failed = || {
         json!({"type":"system","subtype":"status","status":null,

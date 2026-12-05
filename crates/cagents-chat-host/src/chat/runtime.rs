@@ -5679,6 +5679,23 @@ impl Actor {
         self.receipt_retries.observe_lookup(lookup, Instant::now());
     }
 
+    fn settle_execution(
+        &mut self,
+        run: crate::model::RunId,
+        without_usage: Option<crate::model::RunId>,
+    ) -> Result<(), String> {
+        let usage = if without_usage == Some(run) {
+            Default::default()
+        } else {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .usage
+                .clone()
+        };
+        self.execution.settle(run, usage)
+    }
+
     /// Applies one frame. `confirmed` is the conversation identity the
     /// provider left the frame with, when the frame changed it.
     fn apply_step(
@@ -5763,6 +5780,7 @@ impl Actor {
             _ => None,
         });
         let mut execution_events = Vec::new();
+        let mut interrupted_executions = HashSet::new();
         let mut addresses = Vec::new();
         let mut frame_contents = if !suppress_current_notification
             && step
@@ -5846,14 +5864,9 @@ impl Actor {
                     } => {
                         // Capture the old conversation's usage before a
                         // following Reset or Session can replace it.
-                        let usage = self
-                            .state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .usage
-                            .clone();
-                        self.execution.settle(run, usage)?;
+                        self.settle_execution(run, step.execution_without_usage)?;
                         let update = self.execution.finish(run, Kind::Interrupted)?;
+                        interrupted_executions.insert(run);
                         (self.notify)(Update::Execution { run, update });
                     }
                     event => execution_events.push((run, event)),
@@ -6035,16 +6048,10 @@ impl Actor {
         for (run, event) in execution_events {
             match event {
                 crate::agent_execution::ProviderEvent::Settled => {
-                    let usage = if step.execution_without_usage == Some(run) {
-                        Default::default()
-                    } else {
-                        self.state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .usage
-                            .clone()
-                    };
-                    self.execution.settle(run, usage)?;
+                    // An inline interruption already froze and published this run.
+                    if !interrupted_executions.contains(&run) {
+                        self.settle_execution(run, step.execution_without_usage)?;
+                    }
                 }
                 crate::agent_execution::ProviderEvent::Finished { outcome } => {
                     let update = self.execution.finish(run, outcome)?;
