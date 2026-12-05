@@ -121,6 +121,32 @@ inline_padding_survives_a_same_font_ligature_edge and
 inline_padding_of_ltr_code_in_an_rtl_paragraph cover it. Monospace width matching rounds advances to the cell width, so the
 room is not meant for monospace-matched editors.
 
+Inline box (cagents#6610)
+
+Attrs::inline_box lays a span out as one atomic box of a width in EM, like a
+CSS inline replaced element. cagents uses it for inline LaTeX math in chat:
+the span holds the formula's source, which stays selectable, copyable and
+findable, and the application draws the typeset formula over the box. The
+span forms one non-blank word: break opportunities inside it are skipped and
+its whitespace neither hangs nor counts as a blank, so the box wraps as a
+unit and never inside. ShapeWord::atomic marks the box's word, which glyph
+wrapping (Wrap::Glyph, and WordOrGlyph for a word wider than the line) never
+splits: an overwide box takes a line of its own and overflows it. Shaping runs break at
+its edges, as for inline padding. ShapeLine::build then gives the glyph at the
+box's logical start the whole width and every other glyph in it none, before
+inline padding is added, so the room lies inside that glyph's box and glyph
+bounds cover exactly the box. Glyphs keep their source ranges and metadata,
+so a hit in the box's left half lands before it and one in its right half
+after its first character. The box does not change vertical metrics; callers
+set the span's line height. Lines with box attrs skip word reuse, as any line
+with spans does, and the defaults' box disables it too. A box crossing a bidi
+level run is shaped in each run separately and so can break at that edge.
+tests/richtext_layout.rs inline_box_lays_out_exactly_its_width_in_its_first_glyph,
+inline_box_wraps_as_a_unit_and_never_inside, inline_box_hits_map_into_its_source
+and inline_box_keeps_its_room_in_a_right_to_left_paragraph cover it; the
+workspace package cagents-cosmic-text-contracts runs richtext_layout
+(`mise run test:contracts`).
+
 All upstream targets and reference images still pass.
 
 Linear multiline insertion and deletion (cagents #3001)

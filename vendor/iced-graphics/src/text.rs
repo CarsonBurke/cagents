@@ -310,6 +310,9 @@ pub fn to_span_attributes<Link>(
     if span.inline_padding != 0.0 && span_size.0 > 0.0 {
         attrs = attrs.inline_padding(span.inline_padding / span_size.0);
     }
+    if let Some(width) = span.inline_box {
+        attrs = attrs.inline_box(width);
+    }
     attrs
 }
 

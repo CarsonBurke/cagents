@@ -12,3 +12,7 @@ cosmic-text = { version = "0.19.0", default-features = false, features = ["std"]
 [[test]]
 name = "wrapped_ellipsis"
 path = "../../vendor/cosmic-text/tests/wrapped_ellipsis.rs"
+
+[[test]]
+name = "richtext_layout"
+path = "../../vendor/cosmic-text/tests/richtext_layout.rs"

@@ -261,3 +261,136 @@ fn inline_padding_of_ltr_code_in_an_rtl_paragraph() {
     assert!((first.4 * 20.0 - room).abs() < 0.01, "{padded:?}");
     assert!((padded_w - plain_w - 2.0 * room).abs() < 0.01);
 }
+
+/// Lays out `before`, a box over `boxed` `width` EM wide, and `after` at 20px
+/// in `wrap_width`, returning each glyph's line, metadata, start, x and width.
+fn boxed_layout(
+    font_system: &mut FontSystem,
+    before: &str,
+    boxed: &str,
+    after: &str,
+    width: f32,
+    wrap_width: f32,
+) -> (Buffer, Vec<(usize, usize, usize, f32, f32)>) {
+    let mut buffer = Buffer::new(font_system, Metrics::new(20.0, 28.0));
+    let attrs = Attrs::new();
+    buffer.set_rich_text(
+        [
+            (before, attrs.clone().metadata(0)),
+            (boxed, attrs.clone().metadata(1).inline_box(width)),
+            (after, attrs.clone().metadata(2)),
+        ],
+        &attrs,
+        Shaping::Advanced,
+        None,
+    );
+    buffer.set_size(Some(wrap_width), None);
+    buffer.shape_until_scroll(font_system, false);
+    let glyphs = buffer
+        .layout_runs()
+        .enumerate()
+        .flat_map(|(line, run)| {
+            run.glyphs
+                .iter()
+                .map(move |glyph| (line, glyph.metadata, glyph.start, glyph.x, glyph.w))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    (buffer, glyphs)
+}
+
+// An inline box is laid out exactly its width wide, all of it in its first
+// glyph's box, and keeps every glyph's metadata and source range (cagents#6610).
+#[test]
+fn inline_box_lays_out_exactly_its_width_in_its_first_glyph() {
+    let mut font_system = FontSystem::new();
+    let (_, glyphs) = boxed_layout(&mut font_system, "a ", r"\frac{a}{b}", ". b", 3.0, 1000.0);
+    let boxed = glyphs
+        .iter()
+        .filter(|glyph| glyph.1 == 1)
+        .collect::<Vec<_>>();
+    // Every source byte keeps a glyph, in order, carrying the span's metadata.
+    assert_eq!(
+        boxed.iter().map(|glyph| glyph.2).collect::<Vec<_>>(),
+        (2..2 + r"\frac{a}{b}".len()).collect::<Vec<_>>()
+    );
+    let first = boxed[0];
+    assert!((first.4 - 60.0).abs() < 0.01, "{first:?}");
+    for glyph in &boxed[1..] {
+        assert_eq!(glyph.4, 0.0);
+        assert!((glyph.3 - (first.3 + 60.0)).abs() < 0.01);
+    }
+    // The text after the box starts where the room ends.
+    let after = glyphs.iter().find(|glyph| glyph.1 == 2).unwrap();
+    assert!((after.3 - (first.3 + 60.0)).abs() < 0.01);
+    // The text before it is where it is without the box.
+    let before = glyphs.iter().filter(|glyph| glyph.1 == 0).last().unwrap();
+    assert!((before.3 + before.4 - first.3).abs() < 0.01);
+}
+
+// A box's spaces are neither break opportunities nor hanging blanks: it wraps
+// as one unit, never inside.
+#[test]
+fn inline_box_wraps_as_a_unit_and_never_inside() {
+    let mut font_system = FontSystem::new();
+    let boxed = "x + y = z ";
+    // Room on the first line for the text before but not for the box.
+    let (_, glyphs) = boxed_layout(&mut font_system, "word ", boxed, " tail", 6.0, 100.0);
+    let lines = glyphs
+        .iter()
+        .filter(|glyph| glyph.1 == 1)
+        .map(|glyph| glyph.0)
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), boxed.len());
+    assert!(lines.iter().all(|line| *line == 1), "{glyphs:?}");
+    let first = glyphs.iter().find(|glyph| glyph.1 == 1).unwrap();
+    assert_eq!(first.3, 0.0);
+    // A box wider than the line still stays whole, on a line of its own.
+    let (_, glyphs) = boxed_layout(&mut font_system, "word ", boxed, " tail", 20.0, 100.0);
+    let lines = glyphs
+        .iter()
+        .filter(|glyph| glyph.1 == 1)
+        .map(|glyph| glyph.0)
+        .collect::<Vec<_>>();
+    assert!(
+        lines.windows(2).all(|pair| pair[0] == pair[1]),
+        "{glyphs:?}"
+    );
+}
+
+// A hit in the box's left half lands before it, one in its right half after
+// its first character, as for any glyph.
+#[test]
+fn inline_box_hits_map_into_its_source() {
+    let mut font_system = FontSystem::new();
+    let (buffer, glyphs) = boxed_layout(&mut font_system, "a ", "xyz", " b", 4.0, 1000.0);
+    let first = glyphs.iter().find(|glyph| glyph.1 == 1).unwrap();
+    let left = buffer.hit(first.3 + 10.0, 10.0).expect("hit");
+    assert_eq!(left.index, 2);
+    let right = buffer.hit(first.3 + 70.0, 10.0).expect("hit");
+    assert_eq!(right.index, 3);
+}
+
+// In a right-to-left paragraph the box keeps its width in its first glyph's
+// box and its glyphs' source ranges.
+#[test]
+fn inline_box_keeps_its_room_in_a_right_to_left_paragraph() {
+    let mut font_system = FontSystem::new();
+    let (_, glyphs) = boxed_layout(&mut font_system, "שלום ", "x^2", " עולם", 2.5, 1000.0);
+    let boxed = glyphs
+        .iter()
+        .filter(|glyph| glyph.1 == 1)
+        .collect::<Vec<_>>();
+    assert_eq!(boxed.len(), 3);
+    let wide = boxed
+        .iter()
+        .filter(|glyph| glyph.4 > 0.0)
+        .collect::<Vec<_>>();
+    assert_eq!(wide.len(), 1);
+    assert_eq!(wide[0].2, "שלום ".len());
+    assert!((wide[0].4 - 50.0).abs() < 0.01);
+    let mut starts = boxed.iter().map(|glyph| glyph.2).collect::<Vec<_>>();
+    starts.sort_unstable();
+    let start = "שלום ".len();
+    assert_eq!(starts, vec![start, start + 1, start + 2]);
+}

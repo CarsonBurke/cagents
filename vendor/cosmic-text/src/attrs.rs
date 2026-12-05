@@ -244,6 +244,29 @@ impl Hash for InlinePadding {
     }
 }
 
+/// The width in EM of a span laid out as one atomic box, like a CSS replaced
+/// inline element.
+///
+/// The span's text keeps its glyphs and source ranges for hit testing and
+/// selection, but forms one unbreakable word whose first glyph takes the whole
+/// width and whose other glyphs take none. The caller draws the box's content.
+#[derive(Clone, Copy, Debug)]
+pub struct InlineBox(pub f32);
+
+impl PartialEq for InlineBox {
+    fn eq(&self, other: &Self) -> bool {
+        LetterSpacing(self.0) == LetterSpacing(other.0)
+    }
+}
+
+impl Eq for InlineBox {}
+
+impl Hash for InlineBox {
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
+        LetterSpacing(self.0).hash(hasher);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum UnderlineStyle {
     #[default]
@@ -318,6 +341,8 @@ pub struct Attrs<'a> {
     pub letter_spacing_opt: Option<LetterSpacing>,
     /// Room reserved at the span's start and end, in EM
     pub inline_padding_opt: Option<InlinePadding>,
+    /// Width in EM of the atomic box the span is laid out as
+    pub inline_box_opt: Option<InlineBox>,
     pub font_features: FontFeatures,
     pub text_decoration: TextDecoration,
 }
@@ -338,6 +363,7 @@ impl<'a> Attrs<'a> {
             metrics_opt: None,
             letter_spacing_opt: None,
             inline_padding_opt: None,
+            inline_box_opt: None,
             font_features: FontFeatures::new(),
             text_decoration: TextDecoration::new(),
         }
@@ -400,6 +426,12 @@ impl<'a> Attrs<'a> {
     /// Reserve room in EM at the span's start and end, like CSS inline padding
     pub const fn inline_padding(mut self, inline_padding: f32) -> Self {
         self.inline_padding_opt = Some(InlinePadding(inline_padding));
+        self
+    }
+
+    /// Lay the span out as one atomic box `width` EM wide; see [`InlineBox`]
+    pub const fn inline_box(mut self, width: f32) -> Self {
+        self.inline_box_opt = Some(InlineBox(width));
         self
     }
 
@@ -484,6 +516,8 @@ pub struct AttrsOwned {
     pub letter_spacing_opt: Option<LetterSpacing>,
     /// Room reserved at the span's start and end, in EM
     pub inline_padding_opt: Option<InlinePadding>,
+    /// Width in EM of the atomic box the span is laid out as
+    pub inline_box_opt: Option<InlineBox>,
     pub font_features: FontFeatures,
     pub text_decoration: TextDecoration,
 }
@@ -501,6 +535,7 @@ impl AttrsOwned {
             metrics_opt: attrs.metrics_opt,
             letter_spacing_opt: attrs.letter_spacing_opt,
             inline_padding_opt: attrs.inline_padding_opt,
+            inline_box_opt: attrs.inline_box_opt,
             font_features: attrs.font_features.clone(),
             text_decoration: attrs.text_decoration,
         }
@@ -518,6 +553,7 @@ impl AttrsOwned {
             metrics_opt: self.metrics_opt,
             letter_spacing_opt: self.letter_spacing_opt,
             inline_padding_opt: self.inline_padding_opt,
+            inline_box_opt: self.inline_box_opt,
             font_features: self.font_features.clone(),
             text_decoration: self.text_decoration,
         }

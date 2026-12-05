@@ -2510,8 +2510,8 @@ changing the tree contract or UI integration:
 scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test shared_contracts iced_tree_reconciliation::
 ```
 
-The vendored cosmic-text `wrapped_ellipsis` regressions run through the workspace
-member package `cagents-cosmic-text-contracts` (`mise run test:contracts`). Cargo
+The vendored cosmic-text `wrapped_ellipsis` and `richtext_layout` regressions run
+through the workspace member package `cagents-cosmic-text-contracts` (`mise run test:contracts`). Cargo
 refuses to test a crate under the workspace that is not a member.
 
 ### Integration test binaries

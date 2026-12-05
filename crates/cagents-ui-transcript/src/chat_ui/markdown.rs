@@ -24,7 +24,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
-use super::pull_request_links;
+use super::{math, pull_request_links};
 use crate::ui_controls::WorktreePullRequestState;
 use cosmic::iced::widget::{span, text};
 use cosmic::iced::{Font, font};
@@ -767,23 +767,33 @@ struct Run {
     end: usize,
     link: Option<Uri>,
     attributes: Attributes,
-    /// What this run is of a pull request link shown by its label.
+    /// What this run is of a pull request link shown by its label, or the
+    /// formula it is.
     inline: Option<Inline>,
 }
 
-/// The parts of a pull request link that its label replaces the address
-/// with. See [`super::pull_request_links`].
+/// Runs drawn as something other than their text: the parts of a pull
+/// request link that its label replaces the address with (see
+/// [`super::pull_request_links`]), and math.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Inline {
     /// The room the link's state glyph is drawn in, when its state is known.
     Glyph(WorktreePullRequestState),
     /// The reference and title that stand for the address.
     Label,
+    /// A formula, drawn typeset in a box as wide as it is. The run's text is
+    /// its TeX on one line, which Find and selection read; see
+    /// [`SpanBuffer::push_math`]. The formula itself is the paragraph's
+    /// [`Inlines::formulas`] entry for the run, which keeps runs small.
+    Math {
+        /// Whether it was written `$$…$$`, which it copies as.
+        display: bool,
+    },
 }
 
 /// Where a paragraph's pull request links put their glyphs, and what Copy
 /// gives for the text that stands in for their addresses.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Inlines {
     /// The span each glyph is drawn over, in span order.
     pub glyphs: Box<[(usize, WorktreePullRequestState)]>,
@@ -793,6 +803,9 @@ pub struct Inlines {
     pub(crate) copies: Box<[(Range<usize>, Uri)]>,
     /// The spans of each link and what hovering it opens, in span order.
     pub tips: Box<[(Range<usize>, Arc<pull_request_links::LinkTip>)]>,
+    /// The span each formula is drawn over, in span order. A formula copies
+    /// as its TeX in the delimiters it was written in.
+    pub formulas: Box<[(usize, Arc<math::Formula>)]>,
 }
 
 impl Inlines {
@@ -918,9 +931,20 @@ impl Spans {
             self.runs[index - 1].end
         };
         let run = &self.runs[index];
+        let formula = match run.inline {
+            Some(Inline::Math { .. }) => self.inlines.as_ref().and_then(|inlines| {
+                let at = inlines
+                    .formulas
+                    .binary_search_by_key(&index, |(span, _)| *span)
+                    .ok()?;
+                Some(&inlines.formulas[at].1)
+            }),
+            _ => None,
+        };
         SpanRef {
             text: &self.text[start..run.end],
             run,
+            formula,
         }
     }
     fn iter(&self) -> impl ExactSizeIterator<Item = SpanRef<'_>> {
@@ -942,6 +966,8 @@ impl Drop for Spans {
 struct SpanRef<'a> {
     text: &'a str,
     run: &'a Run,
+    /// The formula a math run draws.
+    formula: Option<&'a Arc<math::Formula>>,
 }
 impl std::fmt::Debug for SpanRef<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1207,6 +1233,26 @@ impl Text {
         self.spans.inlines.clone()
     }
 
+    /// The formula this text is when it is display math set apart from the
+    /// paragraph it was written in, which is shown as a centered block.
+    pub fn display_formula(&self) -> Option<&Arc<math::Formula>> {
+        match (&*self.spans.runs, self.spans.inlines.as_deref()) {
+            (
+                [
+                    Run {
+                        inline: Some(Inline::Math { .. }),
+                        ..
+                    },
+                ],
+                Some(Inlines { formulas, .. }),
+            ) => formulas
+                .first()
+                .map(|(_, formula)| formula)
+                .filter(|formula| formula.display),
+            _ => None,
+        }
+    }
+
     /// Style just a bounded rendered byte range; hidden chunks never populate
     /// the AST's whole-paragraph styled-spans cache.
     #[cfg(any(test, feature = "test-support"))]
@@ -1299,6 +1345,23 @@ impl SpanRef<'_> {
             code,
         } = &self.run.attributes;
         let link = &self.run.link;
+        if let Some(formula) = self.formula {
+            // The TeX is laid out as a box the formula's width, which the
+            // formula is drawn over, and its own glyphs are drawn clear.
+            let line = match text::LineHeight::default() {
+                text::LineHeight::Relative(line) => line,
+                text::LineHeight::Absolute(_) => 1.3,
+            };
+            let span = span(text[range].to_owned())
+                .font(style.font)
+                .inline_box(formula.advance())
+                .line_height(text::LineHeight::Relative(formula.line_height(line)))
+                .color(math::clear(link.as_ref().map(|_| style.link_color)));
+            return match link {
+                Some(link) => span.link(link.clone()),
+                None => span,
+            };
+        }
         let span = span(text[range].to_owned()).strikethrough(*strikethrough);
 
         let span = if *code {
@@ -1487,6 +1550,8 @@ fn collect_images(items: &[Item], images: &mut HashSet<Uri>) {
 struct SpanBuffer {
     text: String,
     runs: Vec<Run>,
+    /// The formulas of the math runs, in order.
+    formulas: Vec<Arc<math::Formula>>,
     labels: Arc<pull_request_links::Labels>,
     scope: Arc<pull_request_links::Scope>,
 }
@@ -1515,15 +1580,59 @@ impl SpanBuffer {
         });
     }
 
+    /// `formula`, written in `$$` when `display`, as a run of its TeX on
+    /// one line.
+    fn push_math(
+        &mut self,
+        formula: Arc<math::Formula>,
+        display: bool,
+        attributes: Attributes,
+        link: Option<Uri>,
+    ) {
+        self.text
+            .extend(formula.source.trim().chars().map(|character| {
+                if character.is_whitespace() {
+                    ' '
+                } else {
+                    character
+                }
+            }));
+        self.runs.push(Run {
+            end: self.text.len(),
+            link,
+            attributes: Attributes {
+                strikethrough: false,
+                code: false,
+                ..attributes
+            },
+            inline: Some(Inline::Math { display }),
+        });
+        self.formulas.push(formula);
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.runs.clear();
+        self.formulas.clear();
+    }
+
+    /// Whether the text so far is nothing but white space.
+    fn is_blank(&self) -> bool {
+        self.text.trim().is_empty() && self.runs.iter().all(|run| run.inline.is_none())
+    }
+
     fn finish(&mut self, linkify: bool) -> Text {
         let text = mem::take(&mut self.text);
         let mut runs = mem::take(&mut self.runs);
+        let formulas = mem::take(&mut self.formulas);
         if linkify {
             // Match the existing bare-reference rule: only adjacent unlinked,
             // non-code fragments in the same style can form one reference.
             runs.dedup_by(|next, previous| {
                 if next.link.is_none()
                     && previous.link.is_none()
+                    && next.inline.is_none()
+                    && previous.inline.is_none()
                     && !next.attributes.code
                     && next.attributes == previous.attributes
                 {
@@ -1540,7 +1649,10 @@ impl SpanBuffer {
                 if run.link.is_none() && run.attributes.code {
                     run.link = destination(fragment, true);
                     None
-                } else if run.link.is_none() && references(fragment).next().is_some() {
+                } else if run.link.is_none()
+                    && run.inline.is_none()
+                    && references(fragment).next().is_some()
+                {
                     Some(index)
                 } else {
                     None
@@ -1556,7 +1668,7 @@ impl SpanBuffer {
                     if run.link.is_none() && run.attributes.code {
                         run.link = destination(fragment, true);
                         linked.push(run);
-                    } else if run.link.is_none() {
+                    } else if run.link.is_none() && run.inline.is_none() {
                         let mut copied = 0;
                         for (from, to, destination) in references(fragment) {
                             if copied < from {
@@ -1596,6 +1708,7 @@ impl SpanBuffer {
         } else {
             (text, runs, None)
         };
+        let inlines = with_formulas(&runs, formulas, inlines);
         Text::from_spans(Spans {
             text,
             runs: runs.into_boxed_slice(),
@@ -1628,7 +1741,7 @@ fn labelled(
     labels: &pull_request_links::Labels,
     scope: &pull_request_links::Scope,
 ) -> (String, Vec<Run>, Option<Arc<Inlines>>) {
-    let plain = |run: &Run| run.link.is_none() && !run.attributes.code;
+    let plain = |run: &Run| run.link.is_none() && !run.attributes.code && run.inline.is_none();
     // A reference is only ever to a pull request the labels know, so a
     // paragraph with a `#` but no known number is left as it is.
     let known_reference = |start: usize, run: &Run| {
@@ -1791,8 +1904,49 @@ fn labelled(
         glyphs: shown.glyphs.into_boxed_slice(),
         copies: shown.copies.into_boxed_slice(),
         tips: shown.tips.into_boxed_slice(),
+        formulas: Box::default(),
     };
     (shown.text, shown.runs, Some(Arc::new(inlines)))
+}
+
+/// `inlines` with where `runs` draw `formulas`, one for each math run in
+/// order, and their TeX copying as it was written, in its delimiters.
+fn with_formulas(
+    runs: &[Run],
+    formulas: Vec<Arc<math::Formula>>,
+    inlines: Option<Arc<Inlines>>,
+) -> Option<Arc<Inlines>> {
+    if formulas.is_empty() {
+        return inlines;
+    }
+    let mut formulas = formulas.into_iter();
+    let mut placed = Vec::with_capacity(formulas.len());
+    let mut copies = Vec::with_capacity(formulas.len());
+    let mut start = 0;
+    for (index, run) in runs.iter().enumerate() {
+        let from = mem::replace(&mut start, run.end);
+        let Some(Inline::Math { display }) = run.inline else {
+            continue;
+        };
+        let Some(formula) = formulas.next() else {
+            break;
+        };
+        let delimiter = if display { "$$" } else { "$" };
+        copies.push((
+            from..run.end,
+            Uri::from(format!("{delimiter}{}{delimiter}", formula.source)),
+        ));
+        placed.push((index, formula));
+    }
+    let inlines = inlines.map(Arc::unwrap_or_clone).unwrap_or_default();
+    let mut merged = inlines.copies.into_vec();
+    merged.extend(copies);
+    merged.sort_by_key(|(range, _)| range.start);
+    Some(Arc::new(Inlines {
+        copies: merged.into_boxed_slice(),
+        formulas: placed.into_boxed_slice(),
+        ..inlines
+    }))
 }
 
 /// A paragraph's text and runs as [`labelled`] shows them, with where its
@@ -1905,6 +2059,9 @@ fn parse_with<'a>(
     let mut link = None;
     let mut image = None;
     let mut stack = Vec::new();
+    // Display math was just set apart from its paragraph, whose text resumes
+    // after it on a line of its own.
+    let mut after_display = false;
 
     let inherited: Arc<HashMap<ReferenceLabel, Reference>> = match origin {
         Some(origin) => Arc::new(
@@ -2003,6 +2160,7 @@ fn parse_with<'a>(
             }
             pulldown_cmark::Tag::Paragraph if !metadata => {
                 inline_heading = None;
+                after_display = false;
                 None
             }
             pulldown_cmark::Tag::Strong if !metadata => {
@@ -2058,8 +2216,10 @@ fn parse_with<'a>(
                 None
             }
             pulldown_cmark::Tag::List(first_item) if !metadata => {
+                // Blocks already set apart from a paragraph, such as display
+                // math, belong before the new scope, not in it.
                 let prev = if spans.is_empty() {
-                    None
+                    flush_inline(state.borrow_mut(), &mut stack, source)
                 } else {
                     produce(
                         state.borrow_mut(),
@@ -2077,6 +2237,7 @@ fn parse_with<'a>(
                 prev
             }
             pulldown_cmark::Tag::Item => {
+                after_display = false;
                 if let Some(Scope::List(list)) = stack.last_mut() {
                     list.bullets.push(Bullet::Point { items: Vec::new() });
                 }
@@ -2084,8 +2245,10 @@ fn parse_with<'a>(
                 None
             }
             pulldown_cmark::Tag::BlockQuote(_kind) if !metadata => {
+                // Blocks already set apart from a paragraph, such as display
+                // math, belong before the new scope, not in it.
                 let prev = if spans.is_empty() {
-                    None
+                    flush_inline(state.borrow_mut(), &mut stack, source)
                 } else {
                     produce(
                         state.borrow_mut(),
@@ -2328,6 +2491,16 @@ fn parse_with<'a>(
                 code.push_str(&text);
                 return None;
             }
+            let text = if after_display && spans.is_empty() {
+                let rest = text.trim_start();
+                if rest.is_empty() {
+                    return None;
+                }
+                pulldown_cmark::CowStr::from(rest.to_owned())
+            } else {
+                text
+            };
+            after_display = false;
             spans.push(
                 text,
                 Attributes {
@@ -2341,6 +2514,7 @@ fn parse_with<'a>(
             None
         }
         pulldown_cmark::Event::Code(code) if !metadata => {
+            after_display = false;
             spans.push(
                 code,
                 Attributes {
@@ -2355,6 +2529,77 @@ fn parse_with<'a>(
         }
         // An HTML break (including its newline entity spelling) already
         // advanced the line. The source newline adds no visible space.
+        pulldown_cmark::Event::SoftBreak | pulldown_cmark::Event::HardBreak
+            if after_display && spans.is_empty() =>
+        {
+            None
+        }
+        pulldown_cmark::Event::InlineMath(tex) if !metadata => {
+            after_display = false;
+            let attributes = Attributes {
+                strong,
+                emphasis,
+                strikethrough,
+                code: false,
+            };
+            let tex = unescaped(&tex);
+            // A closing dollar sign straight before a digit is a price, as
+            // in "from $5 to $10" written "$5-$10" (Pandoc's rule), and one
+            // straight before a letter is a shell variable, as in
+            // "$PATH:$HOME"; math ends a word.
+            let not_math = markdown[source.end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+            // Alt text is plain text.
+            if not_math || image.is_some() {
+                spans.push(format!("${tex}$").into(), attributes, link.clone());
+            } else {
+                push_formula(&mut spans, &tex, false, false, attributes, link.clone());
+            }
+            None
+        }
+        pulldown_cmark::Event::DisplayMath(tex) if !metadata => {
+            after_display = false;
+            let attributes = Attributes {
+                strong,
+                emphasis,
+                strikethrough,
+                code: false,
+            };
+            let tex = unescaped(&tex);
+            if image.is_some() {
+                spans.push(format!("$${tex}$$").into(), attributes, link.clone());
+                return None;
+            }
+            // A heading, a table cell or a link has no room for a block of its
+            // own, so the formula stays in its line there, in text style.
+            let in_line = inline_heading.is_some()
+                || link.is_some()
+                || matches!(stack.last(), Some(Scope::Table { .. }));
+            if in_line {
+                push_formula(&mut spans, &tex, false, true, attributes, link.clone());
+                return None;
+            }
+            let Some(formula) = math::typeset(&tex, true) else {
+                push_formula(&mut spans, &tex, true, true, attributes, None);
+                return None;
+            };
+            // Display math is a block of its own, wherever in a paragraph
+            // it was written: the text before it ends there, and the text
+            // after it follows below.
+            if spans.is_blank() {
+                spans.clear();
+            } else {
+                let text = spans.finish(true);
+                RefCell::borrow_mut(&inline_items).push(Item::Paragraph(text));
+            }
+            spans.push_math(formula, true, attributes, None);
+            let text = spans.finish(true);
+            RefCell::borrow_mut(&inline_items).push(Item::Paragraph(text));
+            after_display = true;
+            None
+        }
         pulldown_cmark::Event::SoftBreak if !metadata && !spans.text.ends_with('\n') => {
             spans.push(
                 " ".into(),
@@ -2410,6 +2655,59 @@ fn parse_with<'a>(
         }
         _ => None,
     })
+}
+
+/// `tex`, written in `$$` when `written_display`, typeset in display or
+/// text style, or its source in its delimiters set as code when it cannot
+/// be typeset.
+fn push_formula(
+    spans: &mut SpanBuffer,
+    tex: &str,
+    display: bool,
+    written_display: bool,
+    attributes: Attributes,
+    link: Option<Uri>,
+) {
+    match math::typeset(tex, display) {
+        Some(formula) => spans.push_math(formula, written_display, attributes, link),
+        None => {
+            let delimiter = if written_display { "$$" } else { "$" };
+            spans.push(
+                format!("{delimiter}{tex}{delimiter}").into(),
+                Attributes {
+                    code: true,
+                    ..attributes
+                },
+                link,
+            );
+        }
+    }
+}
+
+/// `tex` without the backslash [`super::markdown_source`] escapes each
+/// `<` outside code with, which math, read verbatim, would otherwise keep.
+///
+/// The rewrite leaves a `<` after an odd run of backslashes: one it escaped
+/// had an even run, and one already escaped an odd run. TeX has no `\<`, so
+/// the odd run is taken to be the rewrite's.
+fn unescaped(tex: &str) -> std::borrow::Cow<'_, str> {
+    if !tex.contains("\\<") {
+        return std::borrow::Cow::Borrowed(tex);
+    }
+    let mut out = String::with_capacity(tex.len());
+    let mut backslashes = 0;
+    for character in tex.chars() {
+        if character == '<' && backslashes % 2 == 1 {
+            out.pop();
+        }
+        backslashes = if character == '\\' {
+            backslashes + 1
+        } else {
+            0
+        };
+        out.push(character);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// A paragraph's spans with its bare web addresses and file positions made
@@ -2710,6 +3008,266 @@ mod tests {
     use super::*;
     use crate::chat_ui::markdown as native;
     use cosmic::widget::markdown as original;
+
+    /// The paragraphs `markdown` is shown as: each one's text, and its
+    /// text as Copy gives it.
+    fn math_paragraphs(markdown: &str) -> Vec<(String, String, usize, bool)> {
+        Content::parse(markdown)
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::Paragraph(text) | Item::Heading(_, text) => Some(text),
+                _ => None,
+            })
+            .map(|text| {
+                let plain = text.plain();
+                let copied = text.inlines().map_or_else(
+                    || plain.to_string(),
+                    |inlines| inlines.copy(&plain, 0..plain.len()),
+                );
+                let formulas = text.inlines().map_or(0, |inlines| inlines.formulas.len());
+                (
+                    plain.to_string(),
+                    copied,
+                    formulas,
+                    text.display_formula().is_some(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inline_math_is_typeset_in_its_line_and_copies_as_written() {
+        let paragraphs = math_paragraphs("Energy is $E = mc^2$, and $\\alpha_i$ too.");
+        assert_eq!(
+            paragraphs,
+            [(
+                "Energy is E = mc^2, and \\alpha_i too.".to_owned(),
+                "Energy is $E = mc^2$, and $\\alpha_i$ too.".to_owned(),
+                2,
+                false
+            )]
+        );
+        let content = Content::parse("Energy is $E = mc^2$.");
+        let Item::Paragraph(text) = &content.items()[0] else {
+            panic!("a paragraph");
+        };
+        let style = crate::design::markdown_settings(&cosmic::Theme::dark(), 14.0).style;
+        let spans = text.spans(style);
+        let formula = spans
+            .iter()
+            .find(|span| span.inline_box.is_some())
+            .expect("the formula is laid out as a box");
+        assert_eq!(formula.text.as_ref(), "E = mc^2");
+        assert_eq!(formula.color.map(|color| color.a), Some(0.0));
+        // A part of the formula selected copies all of it.
+        let inlines = text.inlines().expect("formulas");
+        assert_eq!(inlines.copy(&text.plain(), 12..14), "$E = mc^2$");
+    }
+
+    /// Parsing a long answer full of math, against the same answer with its
+    /// formulas set as code: what typesetting adds to the preparation worker.
+    #[test]
+    #[ignore = "performance measurement; run with --ignored --nocapture"]
+    fn measure_parsing_math() {
+        let paragraph = |round: usize, open: &str, close: &str| {
+            format!(
+                "Step {round}: the policy maximizes {open}\\mathbb{{E}}[r_{{{round}}}]{close} where \
+                 {open}a_t \\sim \\pi_\\Phi(\\mathcal{{H}}_{{1:t}}) + {round}{close}, and \
+                 {open}\\frac{{n(n+1)}}{{{round}}}{close} grows.\n\n"
+            )
+        };
+        let math = (0..300)
+            .map(|round| paragraph(round, "$", "$"))
+            .collect::<String>();
+        let code = (0..300)
+            .map(|round| paragraph(round, "`", "`"))
+            .collect::<String>();
+        let time = |markdown: &str| {
+            let start = std::time::Instant::now();
+            std::hint::black_box(Content::parse(markdown));
+            start.elapsed()
+        };
+        let first = time(&math);
+        let again = time(&math);
+        let baseline = time(&code);
+        println!(
+            "{} bytes, 900 formulas: math {first:?} first, {again:?} cached; as code {baseline:?}",
+            math.len()
+        );
+    }
+
+    #[test]
+    fn prices_code_and_unclosed_dollars_are_not_math() {
+        for markdown in [
+            "It costs $5 and $10.",
+            "From $5-$10 a month.",
+            "Set $PATH:$HOME and $HOME/$USER first.",
+            "Between $20,000 and $30,000",
+            "Use `$x$` or `$$y$$` literally.",
+            "```\n$$a^2$$\n```",
+            "A lone $ sign, and $ spaced $.",
+            "Still streaming $\\frac{a}{b",
+        ] {
+            let paragraphs = math_paragraphs(markdown);
+            assert!(
+                paragraphs.iter().all(|(_, _, formulas, _)| *formulas == 0),
+                "{markdown:?}: {paragraphs:?}"
+            );
+        }
+        assert_eq!(
+            math_paragraphs("From $5-$10 a month.")[0].0,
+            "From $5-$10 a month."
+        );
+        assert_eq!(
+            math_paragraphs("Still streaming $\\frac{a}{b")[0].0,
+            "Still streaming $\\frac{a}{b"
+        );
+    }
+
+    #[test]
+    fn a_formula_streams_in_as_source_until_it_closes() {
+        let mut content = Content::parse("Area is $\\pi r");
+        assert_eq!(
+            content.items().len(),
+            1,
+            "the open formula is the paragraph's text"
+        );
+        let Item::Paragraph(text) = &content.items()[0] else {
+            panic!("a paragraph");
+        };
+        assert_eq!(text.plain().as_ref(), "Area is $\\pi r");
+        content.push_str("^2$ exactly.");
+        let Item::Paragraph(text) = &content.items()[0] else {
+            panic!("a paragraph");
+        };
+        assert_eq!(text.plain().as_ref(), "Area is \\pi r^2 exactly.");
+        assert_eq!(text.inlines().expect("a formula").formulas.len(), 1);
+    }
+
+    #[test]
+    fn display_math_is_a_block_of_its_own_wherever_it_was_written() {
+        assert_eq!(
+            math_paragraphs("The sum $$\\sum_{i=1}^n i$$ is quadratic."),
+            [
+                ("The sum ".to_owned(), "The sum ".to_owned(), 0, false),
+                (
+                    "\\sum_{i=1}^n i".to_owned(),
+                    "$$\\sum_{i=1}^n i$$".to_owned(),
+                    1,
+                    true
+                ),
+                (
+                    "is quadratic.".to_owned(),
+                    "is quadratic.".to_owned(),
+                    0,
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            math_paragraphs("Objective:\n\n$$\n\\max_\\Phi \\; J\n$$\n\nwhere $J$ is the return."),
+            [
+                ("Objective:".to_owned(), "Objective:".to_owned(), 0, false),
+                (
+                    "\\max_\\Phi \\; J".to_owned(),
+                    "$$\n\\max_\\Phi \\; J\n$$".to_owned(),
+                    1,
+                    true
+                ),
+                (
+                    "where J is the return.".to_owned(),
+                    "where $J$ is the return.".to_owned(),
+                    1,
+                    false
+                ),
+            ]
+        );
+        // In a heading it stays in the line, in text style.
+        let paragraphs = math_paragraphs("## Bound $$O(n^2)$$");
+        assert_eq!(paragraphs.len(), 1);
+        assert_eq!(paragraphs[0].1, "Bound $$O(n^2)$$");
+        assert_eq!((paragraphs[0].2, paragraphs[0].3), (1, false));
+    }
+
+    #[test]
+    fn display_math_in_a_tight_list_item_stays_in_its_item() {
+        let content = Content::parse("- Objective: $$J = \\sum r$$\n  - where r is the reward\n");
+        let Some(Item::List { bullets, .. }) = content.items().first() else {
+            panic!("a list");
+        };
+        let shown = bullets[0]
+            .items()
+            .iter()
+            .map(|item| match item {
+                Item::Paragraph(text) => format!("paragraph {}", text.plain()),
+                Item::List { bullets, .. } => format!("list of {}", bullets.len()),
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shown,
+            [
+                "paragraph Objective: ",
+                "paragraph J = \\sum r",
+                "list of 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn tex_that_cannot_be_typeset_is_shown_as_code() {
+        let content = Content::parse("Bad $\\notacommand{x}$ and $$\\alsonot$$ here.");
+        let Item::Paragraph(text) = &content.items()[0] else {
+            panic!("a paragraph");
+        };
+        assert_eq!(
+            text.plain().as_ref(),
+            "Bad $\\notacommand{x}$ and $$\\alsonot$$ here."
+        );
+        assert!(text.inlines().is_none());
+        let style = crate::design::markdown_settings(&cosmic::Theme::dark(), 14.0).style;
+        let spans = text.spans(style);
+        let code = spans
+            .iter()
+            .filter(|span| span.font == Some(style.inline_code_font))
+            .map(|span| span.text.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(code, ["$\\notacommand{x}$", "$$\\alsonot$$"]);
+    }
+
+    #[test]
+    fn a_less_than_sign_escaped_for_the_parser_is_tex_again() {
+        assert_eq!(unescaped("a \\< b"), "a < b");
+        assert_eq!(unescaped("a \\\\\\< b"), "a \\\\< b");
+        assert_eq!(unescaped("\\{a\\}"), "\\{a\\}");
+        let paragraphs = math_paragraphs("If $a \\< b$ then.");
+        assert_eq!(paragraphs[0].1, "If $a < b$ then.");
+        assert_eq!(paragraphs[0].2, 1);
+    }
+
+    #[test]
+    fn math_in_links_and_alt_text() {
+        let content = Content::parse("See [$$x^2$$](https://example.com) now.");
+        let Item::Paragraph(text) = &content.items()[0] else {
+            panic!("a paragraph");
+        };
+        let style = crate::design::markdown_settings(&cosmic::Theme::dark(), 14.0).style;
+        assert!(
+            text.spans(style)
+                .iter()
+                .any(|span| span.inline_box.is_some() && span.link.is_some()),
+            "display math in a link stays in the line, linked"
+        );
+        let paragraphs = math_paragraphs("See [$x^2$](https://example.com) now.");
+        assert_eq!(paragraphs[0].2, 1);
+        assert_eq!(paragraphs[0].1, "See $x^2$ now.");
+        let content = Content::parse("![plot of $y = x$](plot.png)");
+        let Some(Item::Image { alt, .. }) = content.items().first() else {
+            panic!("an image");
+        };
+        assert_eq!(alt.plain().as_ref(), "plot of $y = x$");
+    }
 
     macro_rules! outline {
         ($name:ident, $module:ident, $plain:expr) => {

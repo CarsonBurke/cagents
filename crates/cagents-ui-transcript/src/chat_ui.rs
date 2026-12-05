@@ -15,6 +15,7 @@ pub mod image_preview;
 pub mod layout;
 pub mod markdown;
 pub mod markdown_source;
+pub mod math;
 pub mod monospace;
 pub mod patch_view;
 pub mod prose_document;

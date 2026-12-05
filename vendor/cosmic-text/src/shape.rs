@@ -6,7 +6,7 @@ use crate::fallback::FontFallbackIter;
 use crate::{
     math, Align, Attrs, AttrsList, CacheKeyFlags, Color, DecorationMetrics, DecorationSpan,
     Ellipsize, EllipsizeHeightLimit, Family, Font, FontSystem, GlyphDecorationData, Hinting,
-    InlinePadding, LayoutGlyph, LayoutLine, Metrics, Wrap,
+    InlineBox, InlinePadding, LayoutGlyph, LayoutLine, Metrics, Wrap,
 };
 #[cfg(not(feature = "std"))]
 use alloc::{format, vec, vec::Vec};
@@ -698,12 +698,49 @@ impl ShapeGlyph {
 /// Whether text in `other` can be shaped in one run with text in `attrs`.
 ///
 /// Beyond [`Attrs::compatible`], a run breaks at the edges of a span with inline
-/// padding, so no ligature or cluster crosses them and the room lands on the span's
-/// own edge glyphs.
+/// padding or an inline box, so no ligature or cluster crosses them and the room
+/// lands on the span's own edge glyphs.
 fn shapes_with(attrs: &Attrs, other: &Attrs) -> bool {
     attrs.compatible(other)
         && (attrs == other
-            || (attrs.inline_padding_opt.is_none() && other.inline_padding_opt.is_none()))
+            || (attrs.inline_padding_opt.is_none()
+                && other.inline_padding_opt.is_none()
+                && attrs.inline_box_opt.is_none()
+                && other.inline_box_opt.is_none()))
+}
+
+/// The byte ranges of `line` laid out as inline boxes, with their widths in EM,
+/// in source order. Spans without a box between them take the defaults'.
+fn inline_boxes(attrs_list: &AttrsList, line_len: usize) -> Vec<(Range<usize>, f32)> {
+    let default = attrs_list.defaults().inline_box_opt;
+    let spans = attrs_list.spans_iter();
+    if default.is_none()
+        && attrs_list
+            .spans_iter()
+            .all(|(_, attrs)| attrs.inline_box_opt.is_none())
+    {
+        return Vec::new();
+    }
+    let mut boxes = Vec::new();
+    let mut at = 0;
+    for (range, attrs) in spans {
+        if let Some(InlineBox(width)) = default {
+            if at < range.start {
+                boxes.push((at..range.start.min(line_len), width));
+            }
+        }
+        if let Some(InlineBox(width)) = attrs.inline_box_opt {
+            boxes.push((range.start..range.end.min(line_len), width));
+        }
+        at = range.end;
+    }
+    if let Some(InlineBox(width)) = default {
+        if at < line_len {
+            boxes.push((at..line_len, width));
+        }
+    }
+    boxes.retain(|(range, _)| range.start < range.end);
+    boxes
 }
 
 fn decoration_metrics(font: &Font) -> (DecorationMetrics, DecorationMetrics, f32) {
@@ -775,6 +812,8 @@ fn shape_ellipsis(
 #[derive(Clone, Debug)]
 pub struct ShapeWord {
     pub blank: bool,
+    /// Whether the word holds an inline box, which glyph wrapping never splits.
+    pub atomic: bool,
     pub glyphs: Vec<ShapeGlyph>,
 }
 
@@ -785,6 +824,7 @@ impl ShapeWord {
     pub(crate) fn empty() -> Self {
         Self {
             blank: true,
+            atomic: false,
             glyphs: Vec::default(),
         }
     }
@@ -897,6 +937,7 @@ impl ShapeWord {
         }
 
         self.blank = blank;
+        self.atomic = false;
         self.glyphs = glyphs;
     }
 
@@ -1127,8 +1168,19 @@ impl ShapeSpan {
             word
         };
 
+        // An inline box is one word: no break inside it, and its whitespace
+        // neither hangs nor counts as blank.
+        let boxes = inline_boxes(attrs_list, line.len());
         let mut start_word = 0;
         for (end_lb, _) in unicode_linebreak::linebreaks(span) {
+            let at = span_range.start + end_lb;
+            if end_lb < span.len()
+                && boxes
+                    .iter()
+                    .any(|(range, _)| range.start < at && at < range.end)
+            {
+                continue;
+            }
             // Check if this break opportunity splits a likely ligature (e.g. "|>" or "!=")
             if end_lb > 0 && end_lb < span.len() {
                 let start_idx = span_range.start;
@@ -1197,7 +1249,19 @@ impl ShapeSpan {
             }
 
             let mut start_lb = end_lb;
-            for (i, c) in span[start_word..end_lb].char_indices().rev() {
+            // Whitespace ending a box is part of the box's word.
+            let blank_from = boxes
+                .iter()
+                .filter(|(range, _)| {
+                    range.start < span_range.start + end_lb
+                        && range.end > span_range.start + start_word
+                })
+                .map(|(range, _)| range.end.saturating_sub(span_range.start))
+                .max()
+                .unwrap_or(0)
+                .clamp(start_word, end_lb);
+            for (i, c) in span[blank_from..end_lb].char_indices().rev() {
+                let i = i + blank_from - start_word;
                 // TODO: Not all whitespace characters are linebreakable, e.g. 00A0 (No-break
                 // space)
                 // https://www.unicode.org/reports/tr14/#GL
@@ -1517,6 +1581,40 @@ impl ShapeLine {
         }
     }
 
+    /// Lay each inline box out as one room `width` EM wide: the glyph at the box's
+    /// logical start takes the whole width and every other glyph in it none, so the
+    /// first glyph's box covers the room. Glyphs keep their source ranges, so hit
+    /// testing and selection still map into the box's text. Runs break at boxes'
+    /// edges (see [`shapes_with`]) and a box is one word, so it never wraps inside.
+    fn fill_inline_boxes(spans: &mut [ShapeSpan], attrs_list: &AttrsList, line_len: usize) {
+        let boxes = inline_boxes(attrs_list, line_len);
+        if boxes.is_empty() {
+            return;
+        }
+        let mut started = vec![false; boxes.len()];
+        for span in spans.iter_mut() {
+            for word in &mut span.words {
+                for glyph in &mut word.glyphs {
+                    let index = boxes.partition_point(|(range, _)| range.end <= glyph.start);
+                    let Some((range, width)) = boxes.get(index) else {
+                        continue;
+                    };
+                    if glyph.start < range.start {
+                        continue;
+                    }
+                    word.atomic = true;
+                    if glyph.start == range.start && !started[index] {
+                        started[index] = true;
+                        glyph.x_advance = *width;
+                    } else {
+                        glyph.x_advance = 0.0;
+                    }
+                    glyph.x_offset = 0.0;
+                }
+            }
+        }
+    }
+
     /// Creates an empty line.
     ///
     /// The returned line is in an invalid state until [`Self::build_in_buffer`] is called.
@@ -1624,6 +1722,7 @@ impl ShapeLine {
             && line.len() >= MIN_WORD_REUSE_BYTES
             && attrs_list.spans.is_empty()
             && attrs_list.defaults().inline_padding_opt.is_none()
+            && attrs_list.defaults().inline_box_opt.is_none()
             && !line.as_bytes().contains(&b'\t');
         let unchanged = self
             .word_reuse
@@ -1705,6 +1804,7 @@ impl ShapeLine {
             spans.push(span);
         }
 
+        Self::fill_inline_boxes(&mut spans, attrs_list, line.len());
         Self::pad_span_edges(&mut spans, attrs_list);
 
         // Adjust for tabs
@@ -1773,6 +1873,7 @@ impl ShapeLine {
             }
             let word = ShapeWord {
                 blank: false,
+                atomic: false,
                 glyphs,
             };
             // The level here is a placeholder; the actual level used for BiDi reordering
@@ -2749,9 +2850,10 @@ impl ShapeLine {
                                     width_before_last_blank = word_range_width;
                                 }
                                 word_range_width += word_width;
-                            } else if wrap == Wrap::Glyph
+                            } else if !word.atomic
+                                && (wrap == Wrap::Glyph
                             // Make sure that the word is able to fit on it's own line, if not, fall back to Glyph wrapping.
-                            || (wrap == Wrap::WordOrGlyph && word_width > width_opt.unwrap_or(f32::INFINITY))
+                            || (wrap == Wrap::WordOrGlyph && word_width > width_opt.unwrap_or(f32::INFINITY)))
                             {
                                 // Commit the current line so that the word starts on the next line.
                                 if word_range_width > 0.
@@ -2932,9 +3034,10 @@ impl ShapeLine {
                                     width_before_last_blank = word_range_width;
                                 }
                                 word_range_width += word_width;
-                            } else if wrap == Wrap::Glyph
+                            } else if !word.atomic
+                                && (wrap == Wrap::Glyph
                             // Make sure that the word is able to fit on it's own line, if not, fall back to Glyph wrapping.
-                            || (wrap == Wrap::WordOrGlyph && word_width > width_opt.unwrap_or(f32::INFINITY))
+                            || (wrap == Wrap::WordOrGlyph && word_width > width_opt.unwrap_or(f32::INFINITY)))
                             {
                                 // Commit the current line so that the word starts on the next line.
                                 if word_range_width > 0.

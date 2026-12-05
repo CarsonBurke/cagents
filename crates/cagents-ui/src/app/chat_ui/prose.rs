@@ -934,6 +934,25 @@ pub(super) fn paragraph(
     logical: Option<selectable_prose::Logical>,
     flow_cache: Option<&flow_layout::Cache>,
 ) -> Element<'static, Message> {
+    let shown = paragraph_text(settings, text, target, find, logical, flow_cache);
+    // Display math is set apart and centered, as on a page.
+    if text.display_formula().is_some() {
+        return widget::container(shown)
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .into();
+    }
+    shown
+}
+
+fn paragraph_text(
+    settings: markdown::Settings,
+    text: &markdown::Text,
+    target: Target,
+    find: Option<&str>,
+    logical: Option<selectable_prose::Logical>,
+    flow_cache: Option<&flow_layout::Cache>,
+) -> Element<'static, Message> {
     if text.len() > 2048
         && let Some(cache) = flow_cache
         && let Some(logical) = logical.clone()

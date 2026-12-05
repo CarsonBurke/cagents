@@ -99,7 +99,7 @@ macro_rules! application_atomic {
 pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
     artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
-    find, fold, hover, layout, markdown, markdown_source, prose_document, pull_request_links,
+    find, fold, hover, layout, markdown, markdown_source, math, prose_document, pull_request_links,
     reader_source, reasoning, retained, revised, row_owners, syntax_fences, tool_title, unloaded,
     virtualized,
 };
@@ -178,6 +178,15 @@ pub(super) fn invalidate_copy_intent() {
 
 pub(super) fn prune_pasted_images() {
     clipboard_image::prune_cache();
+}
+
+/// [`Action::MathRendered`] each time the rasterizer has made formulas.
+fn math_rendered() -> impl iced::futures::Stream<Item = Message> + Send {
+    iced::futures::stream::unfold(math::rendered(), |mut receiver| async move {
+        receiver.changed().await.ok()?;
+        receiver.borrow_and_update();
+        Some((action(Action::MathRendered), receiver))
+    })
 }
 
 fn action(action: Action) -> Message {
@@ -455,6 +464,9 @@ pub enum Action {
     /// `blocked_recovery::Reopen::UpdateStopped`).
     ReopenStopped(CardId),
     FlowAvailable,
+    /// Formulas have been rasterized, which drawing the visible
+    /// conversations again shows; see [`math`].
+    MathRendered,
     FlowRequest(Target, flow_layout::Request),
     FlowReady(
         Target,
@@ -1132,6 +1144,7 @@ impl Action {
             // panes waiting on it say; releasing them is its own action.
             Self::PreparationAvailable
             | Self::FlowAvailable
+            | Self::MathRendered
             | Self::FindAvailable
             | Self::RefreshDraftPermissions
             | Self::ChatCloseAcknowledgementsFinished { .. }
@@ -1166,6 +1179,7 @@ impl Action {
             Self::SendAgain(..) => "SendAgain",
             Self::ReopenStopped(..) => "ReopenStopped",
             Self::FlowAvailable => "FlowAvailable",
+            Self::MathRendered => "MathRendered",
             Self::FlowRequest(..) => "FlowRequest",
             Self::FlowReady(..) => "FlowReady",
             Self::DraftModel(..) => "DraftModel",
@@ -1412,6 +1426,7 @@ impl Action {
                 | Self::FindLocated(..)
                 | Self::PreparationAvailable
                 | Self::FlowAvailable
+                | Self::MathRendered
                 | Self::FlowRequest(..)
                 | Self::FlowReady(..)
                 | Self::AccountCommitted(..)
@@ -12975,6 +12990,9 @@ impl Cagents {
         if visible().any(|runtime| runtime.find.is_some()) {
             subscriptions.push(find_navigation::availability());
         }
+        if visible().next().is_some() {
+            subscriptions.push(Subscription::run(math_rendered));
+        }
         if visible().any(|runtime| runtime.inherits_antigravity_permissions()) {
             // Device reads carry the whole account list over the connection.
             let refresh_seconds = if crate::device::is_remote() { 12 } else { 3 };
@@ -17531,6 +17549,8 @@ impl Cagents {
                     }
                 }
             }
+            // Only a redraw, which every update brings.
+            Action::MathRendered => {}
             Action::FlowAvailable => {
                 let targets: Vec<_> = self
                     .cards

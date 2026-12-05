@@ -17638,6 +17638,11 @@ impl Application for Cagents {
 
     fn view(&self) -> Element<'_, Message> {
         let _trace = crate::performance::ui_trace::scope(crate::performance::ui_trace::Phase::View);
+        // Formulas are rasterized a texel to a device pixel of this window.
+        cagents_ui_transcript::chat_ui::math::set_pixel_scale(effective_surface_scale(
+            self.window_scale_factor,
+            self.settings.ui_scale,
+        ));
         let sidebar_mode = self.projects_sidebar_mode();
         let sidebar_part = crate::performance::ui_trace::part(
             crate::performance::ui_trace::Phase::View,

@@ -30,6 +30,8 @@ bench = false
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
+# Glyph outlines for math, from the KaTeX fonts; the UI graph already has it.
+ab_glyph = "0.2.32"
 blake3 = "1.8"
 iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
 jiff = "0.2.35"
@@ -37,8 +39,17 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 libc = "0.2.189"
 libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"] }
 pulldown-cmark = { version = "0.12.2", default-features = false }
+# Math typesetting: RaTeX, a Rust port of KaTeX, with KaTeX's fonts embedded.
+# Without mhchem, whose chemistry notation brings two regex engines.
+ratex-font = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-types = "0.1.16"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
+# Math rasters; the UI graph already has it, through libcosmic.
+tiny-skia = "0.11.4"
 # `signal` only as the application selects it: built alone, this crate then
 # shares tokio, and libcosmic above it, with the application's lane.
 tokio = { version = "1.47", features = ["signal", "sync"] }
