@@ -2216,8 +2216,10 @@ fn parse_with<'a>(
                 None
             }
             pulldown_cmark::Tag::List(first_item) if !metadata => {
+                // Blocks already set apart from a paragraph, such as display
+                // math, belong before the new scope, not in it.
                 let prev = if spans.is_empty() {
-                    None
+                    flush_inline(state.borrow_mut(), &mut stack, source)
                 } else {
                     produce(
                         state.borrow_mut(),
@@ -2243,8 +2245,10 @@ fn parse_with<'a>(
                 None
             }
             pulldown_cmark::Tag::BlockQuote(_kind) if !metadata => {
+                // Blocks already set apart from a paragraph, such as display
+                // math, belong before the new scope, not in it.
                 let prev = if spans.is_empty() {
-                    None
+                    flush_inline(state.borrow_mut(), &mut stack, source)
                 } else {
                     produce(
                         state.borrow_mut(),
@@ -2540,13 +2544,15 @@ fn parse_with<'a>(
             };
             let tex = unescaped(&tex);
             // A closing dollar sign straight before a digit is a price, as
-            // in "from $5 to $10" written "$5-$10" (Pandoc's rule).
-            let price = markdown
-                .as_bytes()
-                .get(source.end)
-                .is_some_and(u8::is_ascii_digit);
+            // in "from $5 to $10" written "$5-$10" (Pandoc's rule), and one
+            // straight before a letter is a shell variable, as in
+            // "$PATH:$HOME"; math ends a word.
+            let not_math = markdown[source.end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
             // Alt text is plain text.
-            if price || image.is_some() {
+            if not_math || image.is_some() {
                 spans.push(format!("${tex}$").into(), attributes, link.clone());
             } else {
                 push_formula(&mut spans, &tex, false, false, attributes, link.clone());
@@ -2572,7 +2578,7 @@ fn parse_with<'a>(
                 || link.is_some()
                 || matches!(stack.last(), Some(Scope::Table { .. }));
             if in_line {
-                push_formula(&mut spans, &tex, false, true, attributes, None);
+                push_formula(&mut spans, &tex, false, true, attributes, link.clone());
                 return None;
             }
             let Some(formula) = math::typeset(&tex, true) else {
@@ -3096,6 +3102,7 @@ mod tests {
         for markdown in [
             "It costs $5 and $10.",
             "From $5-$10 a month.",
+            "Set $PATH:$HOME and $HOME/$USER first.",
             "Between $20,000 and $30,000",
             "Use `$x$` or `$$y$$` literally.",
             "```\n$$a^2$$\n```",
@@ -3184,6 +3191,31 @@ mod tests {
     }
 
     #[test]
+    fn display_math_in_a_tight_list_item_stays_in_its_item() {
+        let content = Content::parse("- Objective: $$J = \\sum r$$\n  - where r is the reward\n");
+        let Some(Item::List { bullets, .. }) = content.items().first() else {
+            panic!("a list");
+        };
+        let shown = bullets[0]
+            .items()
+            .iter()
+            .map(|item| match item {
+                Item::Paragraph(text) => format!("paragraph {}", text.plain()),
+                Item::List { bullets, .. } => format!("list of {}", bullets.len()),
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shown,
+            [
+                "paragraph Objective: ",
+                "paragraph J = \\sum r",
+                "list of 1"
+            ]
+        );
+    }
+
+    #[test]
     fn tex_that_cannot_be_typeset_is_shown_as_code() {
         let content = Content::parse("Bad $\\notacommand{x}$ and $$\\alsonot$$ here.");
         let Item::Paragraph(text) = &content.items()[0] else {
@@ -3216,6 +3248,17 @@ mod tests {
 
     #[test]
     fn math_in_links_and_alt_text() {
+        let content = Content::parse("See [$$x^2$$](https://example.com) now.");
+        let Item::Paragraph(text) = &content.items()[0] else {
+            panic!("a paragraph");
+        };
+        let style = crate::design::markdown_settings(&cosmic::Theme::dark(), 14.0).style;
+        assert!(
+            text.spans(style)
+                .iter()
+                .any(|span| span.inline_box.is_some() && span.link.is_some()),
+            "display math in a link stays in the line, linked"
+        );
         let paragraphs = math_paragraphs("See [$x^2$](https://example.com) now.");
         assert_eq!(paragraphs[0].2, 1);
         assert_eq!(paragraphs[0].1, "See $x^2$ now.");

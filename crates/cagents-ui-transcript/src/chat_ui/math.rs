@@ -51,7 +51,8 @@ const MAX_HEIGHT: f64 = 120.0;
 const TYPESET_ENTRIES: usize = 4096;
 /// Raster bytes kept, about a hundred screens of formulas.
 const RASTER_BYTES: usize = 48 << 20;
-/// The largest raster made, in pixels; larger draws are scaled from it.
+/// The largest raster made, in pixels; a formula that would be larger is
+/// rasterized smaller and drawn scaled up.
 const MAX_PIXELS: u64 = 4096 * 1024;
 
 /// A typeset formula.
@@ -180,8 +181,33 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Whether `source` defines macros. A formula in an answer has no use for
+/// them, and a definition expanding into itself is the one way a short
+/// source makes typesetting slow, which streaming does on the UI thread.
+fn defines_macros(source: &str) -> bool {
+    const DEFINING: [&str; 10] = [
+        "def",
+        "gdef",
+        "edef",
+        "xdef",
+        "let",
+        "futurelet",
+        "newcommand",
+        "renewcommand",
+        "providecommand",
+        "global",
+    ];
+    source.match_indices('\\').any(|(at, _)| {
+        let name = source[at + 1..]
+            .split(|character: char| !character.is_ascii_alphabetic())
+            .next()
+            .unwrap_or_default();
+        DEFINING.contains(&name)
+    })
+}
+
 fn typeset_uncached(source: &str, display: bool) -> Option<Formula> {
-    if source.len() > MAX_SOURCE || source.trim().is_empty() {
+    if source.len() > MAX_SOURCE || source.trim().is_empty() || defines_macros(source) {
         return None;
     }
     // A layout failure the engine does not report as an error must show the
@@ -498,6 +524,8 @@ struct RasterState {
     worker: bool,
     /// Rasters made since the application was last woken.
     unseen: u32,
+    /// Rasters that could not be made.
+    failed: HashSet<Key>,
 }
 
 static RASTERS: LazyLock<Rasters> = LazyLock::new(|| Rasters {
@@ -516,7 +544,7 @@ impl Rasters {
             *used = clock;
             return Some(raster.clone());
         }
-        if state.queued.insert(key) {
+        if !state.failed.contains(&key) && state.queued.insert(key) {
             state.queue.push((key, formula.clone()));
             // The rasterizer serves what is on screen: a long scroll leaves
             // a backlog that no longer is, so the oldest requests go first.
@@ -558,19 +586,27 @@ impl Rasters {
                 .flatten();
             let mut state = lock(&rasters.state);
             state.queued.remove(&key);
-            let Some(raster) = raster else {
-                continue;
-            };
-            let bytes = raster.width as usize * raster.height as usize * 4;
-            state.clock += 1;
-            let clock = state.clock;
-            state.bytes += bytes;
-            state.made.insert(key, (Arc::new(raster), clock));
-            state.latest.insert(key.formula, key);
-            if state.bytes > RASTER_BYTES {
-                state.evict();
+            match raster {
+                Some(raster) => {
+                    let bytes = raster.width as usize * raster.height as usize * 4;
+                    state.clock += 1;
+                    let clock = state.clock;
+                    state.bytes += bytes;
+                    state.made.insert(key, (Arc::new(raster), clock));
+                    state.latest.insert(key.formula, key);
+                    if state.bytes > RASTER_BYTES {
+                        state.evict();
+                    }
+                    state.unseen += 1;
+                }
+                // Not asked for again on every frame it is in sight.
+                None => {
+                    if state.failed.len() >= 4096 {
+                        state.failed.clear();
+                    }
+                    state.failed.insert(key);
+                }
             }
-            state.unseen += 1;
             // Wake the application once the backlog is drained, or now and
             // then while it is long, rather than once for every formula.
             let wake = state.queue.is_empty() || state.unseen >= 16;
@@ -613,13 +649,26 @@ impl RasterState {
 fn rasterize(formula: &Formula, key: Key) -> Option<Raster> {
     use ab_glyph::Font as _;
     use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
-    let ppem = key.quarter_ppem as f32 / 4.0;
-    let pad = (ppem * 0.25).ceil() + 1.0;
-    let width = (formula.width * ppem + 2.0 * pad).ceil().max(1.0);
-    let height = ((formula.height + formula.depth) * ppem + 2.0 * pad)
-        .ceil()
-        .max(1.0);
-    if !width.is_finite() || !height.is_finite() || (width as u64) * (height as u64) > MAX_PIXELS {
+    // A raster larger than the cap is made smaller, and drawn scaled up.
+    let size = |ppem: f32| {
+        let pad = (ppem * 0.25).ceil() + 1.0;
+        let width = (formula.width * ppem + 2.0 * pad).ceil().max(1.0);
+        let height = ((formula.height + formula.depth) * ppem + 2.0 * pad)
+            .ceil()
+            .max(1.0);
+        (pad, width, height)
+    };
+    let mut quarter_ppem = key.quarter_ppem;
+    let (mut pad, mut width, mut height) = size(quarter_ppem as f32 / 4.0);
+    let pixels = width as f64 * height as f64;
+    if pixels > MAX_PIXELS as f64 {
+        let shrink = (MAX_PIXELS as f64 / pixels).sqrt() * 0.95;
+        quarter_ppem = ((quarter_ppem as f64 * shrink).floor() as u32).max(1);
+        (pad, width, height) = size(quarter_ppem as f32 / 4.0);
+    }
+    let ppem = quarter_ppem as f32 / 4.0;
+    if !width.is_finite() || !height.is_finite() || width as f64 * height as f64 > MAX_PIXELS as f64
+    {
         return None;
     }
     let mut pixmap = Pixmap::new(width as u32, height as u32)?;
@@ -827,7 +876,7 @@ fn rasterize(formula: &Formula, key: Key) -> Option<Raster> {
         width: pixmap.width(),
         height: pixmap.height(),
         pad,
-        quarter_ppem: key.quarter_ppem,
+        quarter_ppem,
     })
 }
 
@@ -861,6 +910,13 @@ mod tests {
             );
         }
         assert!(typeset(&"x+".repeat(MAX_SOURCE), false).is_none());
+        for source in [r"\def\a{x}\a", r"\newcommand{\b}{y}\b", r"\let\c=\alpha \c"] {
+            assert!(
+                typeset(source, false).is_none(),
+                "{source:?} defines macros"
+            );
+        }
+        assert!(typeset(r"\delta + \left( x \right)", false).is_some());
     }
 
     #[test]
@@ -988,10 +1044,41 @@ mod tests {
             std::hint::black_box(Rasters::get(formula, key));
         }
         let lookup = per(start.elapsed(), lookups);
+        // The heaviest formulas a source within the limits can be.
+        let nested = (0..30).fold("x".to_owned(), |inner, _| format!(r"\frac{{{inner}}}{{y}}"));
+        let matrix = format!(
+            r"\begin{{pmatrix}} {} \end{{pmatrix}}",
+            vec![vec!["a_{ij}"; 20].join(" & "); 20].join(r" \\ ")
+        );
+        let long = r"\sqrt{x_i^2} + ".repeat(MAX_SOURCE / 16);
+        let heavy = [nested, matrix, long]
+            .iter()
+            .filter(|source| source.len() <= MAX_SOURCE)
+            .map(|source| {
+                let start = Instant::now();
+                let typeset = typeset_uncached(source, true).is_some();
+                format!("{} bytes ({typeset}): {:?}", source.len(), start.elapsed())
+            })
+            .collect::<Vec<_>>();
+        println!("heaviest typesets: {}", heavy.join("; "));
         println!(
             "typeset cold: {cold:?} each; cached: {warm:?} each\n{}\ndraw lookup: {lookup:?} each",
             rasters.join("\n")
         );
+    }
+
+    #[test]
+    fn a_formula_too_large_to_rasterize_at_its_size_is_made_smaller() {
+        let formula =
+            typeset(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}", true).expect("typesets");
+        let key = Key {
+            formula: formula.id,
+            quarter_ppem: 4 * 4000,
+            color: [255, 255, 255, 255],
+        };
+        let raster = rasterize(&formula, key).expect("rasterizes smaller");
+        assert!(raster.quarter_ppem < key.quarter_ppem);
+        assert!(u64::from(raster.width) * u64::from(raster.height) <= MAX_PIXELS);
     }
 
     #[test]
