@@ -9151,10 +9151,6 @@ impl WorktreeRowState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GlyphTone {
     Ink(RowInk),
-    /// A draft pull request. Its cue is being quieter than its neighbours,
-    /// which no fixed color can say beside glyphs that are themselves either
-    /// full or quiet, so it stays one step below whatever the row's glyph is.
-    Draft(RowInk),
     PullRequest(PullRequestTone),
 }
 
@@ -9162,8 +9158,6 @@ impl GlyphTone {
     fn color(self, theme: &cosmic::Theme) -> cosmic::iced::Color {
         match self {
             Self::Ink(ink) => ink.icon_color(theme),
-            Self::Draft(ink) if ink.quiet_glyph() => PullRequestTone::Draft.color(theme),
-            Self::Draft(_) => design::muted_icon_color(theme),
             Self::PullRequest(tone) => tone.color(theme),
         }
     }
@@ -9297,12 +9291,12 @@ fn toned_glyph<'a, Message: 'a>(
 }
 
 /// A neutral pull request carries no news, so its glyph follows the row's ink
-/// like the plain worktree glyph it stands in for; a draft follows it one step
-/// quieter.
+/// like the plain worktree glyph it stands in for. A draft is always drawn
+/// quiet: beside open rows that sets it apart, and beside idle rows, whose
+/// glyphs are just as quiet, its draft glyph's shape is what tells it apart.
 fn worktree_glyph_tone(pull_request: Option<PullRequestTone>, ink: RowInk) -> GlyphTone {
     match pull_request {
         None | Some(PullRequestTone::Neutral) => GlyphTone::Ink(ink),
-        Some(PullRequestTone::Draft) => GlyphTone::Draft(ink),
         Some(tone) => GlyphTone::PullRequest(tone),
     }
 }
