@@ -3181,6 +3181,10 @@ impl Cagents {
                 .collect::<HashSet<_>>();
             self.channel_ui.failed.retain(|id, _| live.contains(id));
         }
+        // The active channel's strip can run ahead of its saved card list: a
+        // pane inserted mid-strip is appended there until the next save. Its
+        // panes are read in strip order, so the leftmost agent leads at once.
+        let active_order = self.active_channel_order();
         let channel_ui = &self.channel_ui;
         let state = &self.sidebar_state;
         // The rows are compared through a shared borrow and written only
@@ -3231,7 +3235,11 @@ impl Cagents {
                 let mut members = sidebar::ChannelMembers::default();
                 let mut notification_preview: Option<&super::notification_ui::Preview> = None;
                 let mut session_channel_title = None;
-                for (pane, id) in channel.cards.iter().enumerate() {
+                let panes = match &active_order {
+                    Some((active, order)) if *active == channel.id => order.as_slice(),
+                    _ => channel.cards.as_slice(),
+                };
+                for (pane, id) in panes.iter().enumerate() {
                     // A visiting utility pane is not what the channel holds.
                     let Some(card) = cards.get(id) else {
                         continue;
@@ -4383,8 +4391,9 @@ pub(in crate::app) mod tests {
         assert_eq!(place(&app), None);
     }
 
-    /// The row counts who is at work in the channel: each live
-    /// agent by its provider, working first, then each open shell. A chat
+    /// The row counts who is at work in the channel: each live agent by its
+    /// provider, the leftmost agent's kind first and the rest working first,
+    /// then each open shell. A chat
     /// whose provider has not started shows nothing, and an ended shell drops
     /// out, as does an agent whose activity ends.
     #[test]
@@ -4448,15 +4457,15 @@ pub(in crate::app) mod tests {
         let row = &app.sidebar_model.projects[0].channels[0];
         assert_eq!(
             row.members.description(),
-            "Claude Code, working; Codex, idle; Terminal"
+            "Codex, idle; Claude Code, working; Terminal"
         );
         assert!(
             row.tooltip_for_test()
-                .contains("Claude Code, working; Codex, idle; Terminal")
+                .contains("Codex, idle; Claude Code, working; Terminal")
         );
         assert!(
             row.accessible_name_for_test()
-                .contains("Claude Code, working; Codex, idle; Terminal")
+                .contains("Codex, idle; Claude Code, working; Terminal")
         );
         // The members say who is working; the attention line doesn't again.
         assert_eq!(row.attention.working, 1);
@@ -4484,7 +4493,7 @@ pub(in crate::app) mod tests {
             app.sidebar_model.projects[0].channels[0]
                 .members
                 .description(),
-            "Claude Code, working; Codex, idle"
+            "Codex, idle; Claude Code, working"
         );
 
         let durable = Arc::make_mut(&mut app.durable);
@@ -4592,6 +4601,43 @@ pub(in crate::app) mod tests {
         assert_eq!(
             app.sidebar_model.projects[0].channels[0].members.lead(),
             Some(ChannelMember::Terminal)
+        );
+
+        // The channel on screen is read in its strip's order, which runs
+        // ahead of its saved cards: a pane put at the front of the strip
+        // leads before the next save moves it there in the saved list.
+        for (card, provider, state) in [
+            (terminal_agent, Provider::Antigravity, ActivityState::Idle),
+            (chat, Provider::Claude, ActivityState::Working),
+        ] {
+            app.sidebar_state
+                .set_card_activity(card, Activity { provider, state });
+        }
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.channels[0].cards = vec![shell, terminal_agent, chat];
+        durable.active_channel = Some(durable.channels[0].id);
+        app.workspace
+            .add_card(
+                WorkspaceCard::new(chat, "halfcheetah", CardWidth::Fraction(0.5)).unwrap(),
+                0,
+                false,
+            )
+            .unwrap();
+        app.refresh_sidebar_channels();
+        let row = &app.sidebar_model.projects[0].channels[0];
+        assert_eq!(
+            row.members.lead(),
+            Some(ChannelMember::Agent(
+                Provider::Claude,
+                ChannelMemberState::Working
+            ))
+        );
+        assert!(
+            row.members
+                .description()
+                .starts_with("Claude Code, working"),
+            "the tooltip opens with the member the mark shows: {}",
+            row.members.description()
         );
     }
 

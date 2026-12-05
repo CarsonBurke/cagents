@@ -4642,14 +4642,20 @@ fn rows_without_panes_quiet_their_glyph_and_channel_glyphs_stay_neutral() {
     );
     assert_eq!(
         worktree_glyph_tone(Some(PullRequestTone::Draft), RowInk::of(true, false)),
-        GlyphTone::Draft(RowInk::Full),
-        "a draft stays a step quieter than its row, whichever the row is"
+        GlyphTone::PullRequest(PullRequestTone::Draft),
+        "a draft stays quiet on a row with work open"
     );
+    let theme = cosmic::Theme::dark();
     assert_eq!(
-        worktree_glyph_tone(Some(PullRequestTone::Draft), RowInk::of(false, false)),
-        GlyphTone::Draft(RowInk::Idle)
+        GlyphTone::PullRequest(PullRequestTone::Draft).color(&theme),
+        GlyphTone::Ink(RowInk::Idle).color(&theme),
+        "a draft's glyph is as quiet as an idle row's, its shape telling it apart"
     );
-    for tone in [PullRequestTone::Merged, PullRequestTone::Danger] {
+    for tone in [
+        PullRequestTone::Draft,
+        PullRequestTone::Merged,
+        PullRequestTone::Danger,
+    ] {
         assert_eq!(
             worktree_glyph_tone(Some(tone), RowInk::of(false, false)),
             GlyphTone::PullRequest(tone)

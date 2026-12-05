@@ -201,10 +201,17 @@ impl Members {
 
     /// The members named for a tooltip or a screen reader: "Claude Code,
     /// working; Codex, idle; Terminal". Repeats are counted rather than listed, so a
-    /// busy channel's name stays short enough to hear.
+    /// busy channel's name stays short enough to hear. The lead's kind comes
+    /// first, so the list opens with the member the mark shows; the rest
+    /// keep display order.
     pub fn description(&self) -> String {
+        let lead = self.lead();
+        let groups = self
+            .groups()
+            .filter(|(member, _)| Some(*member) == lead)
+            .chain(self.groups().filter(|(member, _)| Some(*member) != lead));
         let mut parts = Vec::new();
-        for (member, count) in self.groups() {
+        for (member, count) in groups {
             let (name, state) = match member {
                 Member::Agent(provider, state) => (provider.label(), Some(state.label())),
                 Member::Terminal => ("Terminal", None),
@@ -760,6 +767,11 @@ mod tests {
         );
         assert_eq!(named.peek(), Some(Codex));
         assert_eq!(named.len(), 2);
+        assert_eq!(
+            named.description(),
+            "Claude Code, waiting for your permission; Codex, working",
+            "the list opens with the member the mark shows"
+        );
     }
 
     /// The bounds of each layer `members` draw on `ground`, bottom first,
