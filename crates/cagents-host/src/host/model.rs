@@ -85,7 +85,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 47;
+const SCHEMA_VERSION: u32 = 48;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -1631,6 +1631,10 @@ fn migrate_through(
     if version < 47 && target >= 47 {
         pane_chat_starts::migrate_prepared_resumes(tx)?;
         schema::migration_checkpoint(47)?;
+    }
+    if version < 48 && target >= 48 {
+        pane_chat_starts::migrate_allocation_index(tx)?;
+        schema::migration_checkpoint(48)?;
     }
     Ok(())
 }

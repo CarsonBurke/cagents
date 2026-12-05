@@ -238,6 +238,9 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            48 => tx
+                .execute_batch("DROP INDEX pane_chat_allocations_by_pane;")
+                .map_err(|error| error.to_string())?,
             // Schema 46 expects every pane binding to record a first send.
             // The saved views still describe legacy panes. Keep a nonempty
             // owner for typed panes: the receipt alone cannot prove it never ran.
@@ -492,6 +495,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -529,6 +533,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         45 => &FORTY_FIVE,
         46 => &FORTY_SIX,
         47 => &FORTY_SEVEN,
+        48 => &FORTY_EIGHT,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1481,6 +1486,7 @@ mod tests {
             // carry on a turn an update stopped. Schema 42 remembers which
             // local draft each first send consumed. Schema 47 records prepared
             // and refused resumes separately from first-send candidates.
+            // Schema 48 indexes the allocations a pane has held.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1497,6 +1503,7 @@ mod tests {
                 "terminal_pane_bindings",
                 "pane_chat_starts",
                 "pane_chat_allocations",
+                "pane_chat_allocations_by_pane",
                 "local_pane_chat_drafts",
                 "pane_chat_prepared_resumes",
                 "deleted_channels",
@@ -2025,6 +2032,7 @@ mod tests {
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
             26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+            48,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");
