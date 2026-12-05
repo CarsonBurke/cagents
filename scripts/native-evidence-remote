@@ -515,7 +515,9 @@ send_executables() {
 }
 
 discard_upload() {
-    on_host "$locked_prelude"'rm -rf -- "$1"' "$1" || :
+    on_host "$locked_prelude"'
+        rm -rf -- "$1"
+    ' "$1" || :
 }
 
 receive_shots() {
