@@ -181,7 +181,11 @@ where
         is_wayland: bool,
     }
     struct Runner<Message: 'static, F> {
-        instance: std::pin::Pin<Box<F>>,
+        /// The application, until it completes: an `async fn` must not be
+        /// polled again, and events, including those `process_event`
+        /// delivers to itself while polling, can still arrive between its
+        /// end and the event loop's.
+        instance: Option<std::pin::Pin<Box<F>>>,
         context: task::Context<'static>,
         id: Option<String>,
         boot: Option<BootConfig>,
@@ -210,7 +214,7 @@ where
     }
 
     let runner = Runner {
-        instance,
+        instance: Some(instance),
         context,
         boot: Some(BootConfig {
             sender: boot_sender,
@@ -384,7 +388,7 @@ where
             event_loop: &dyn winit::event_loop::ActiveEventLoop,
             event: Option<Event<Message>>,
         ) {
-            if event_loop.exiting() {
+            if self.instance.is_none() || event_loop.exiting() {
                 return;
             }
 
@@ -392,7 +396,11 @@ where
                 self.sender.start_send(event).expect("Send event");
             }
             loop {
-                let poll = self.instance.as_mut().poll(&mut self.context);
+                // A nested call may have completed the instance.
+                let Some(instance) = self.instance.as_mut() else {
+                    break;
+                };
+                let poll = instance.as_mut().poll(&mut self.context);
 
                 match poll {
                     task::Poll::Pending => match self.receiver.try_next() {
@@ -659,6 +667,7 @@ where
                         }
                     },
                     task::Poll::Ready(_) => {
+                        self.instance = None;
                         event_loop.exit();
                         break;
                     }
