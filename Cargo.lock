@@ -1737,6 +1737,7 @@ dependencies = [
  "cagents-ui-kit",
  "iced_accessibility",
  "image",
+ "jiff",
  "libc",
  "libcosmic",
  "pulldown-cmark",

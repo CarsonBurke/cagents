@@ -1884,6 +1884,11 @@ mod tests {
                 review_requested_again: false,
                 head_oid: None,
                 reader: None,
+                base_ref: "main".into(),
+                updated_at_unix_ms: None,
+                review: None,
+                merges_cleanly: None,
+                size: None,
             });
         let mut state = State::default();
         state.refresh(1, &projects);

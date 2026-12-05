@@ -3358,7 +3358,13 @@ pub fn parse_pull_request(
 /// GraphQL selection for one browser row. Every source of browser rows (open
 /// pages, repository search, exact number) selects the same fields so a row's
 /// check summary and filter membership do not depend on how it was found.
-pub(crate) const BROWSER_PULL_REQUEST_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url reviewDecision headRepository{name owner{login}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
+///
+/// A pull request's hover card in a chat reads its mergeability and size from
+/// here. GitHub prices a query by the connections it pages through, so these
+/// scalars cost the shared account nothing; the checks' own names and counts
+/// would be another connection on every row, and stay with the reads that
+/// need them.
+pub(crate) const BROWSER_PULL_REQUEST_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url reviewDecision mergeable additions deletions changedFiles headRepository{name owner{login}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
 
 /// Decode a row selected with [`BROWSER_PULL_REQUEST_FIELDS`].
 pub(crate) fn decode_browser_pull_request(

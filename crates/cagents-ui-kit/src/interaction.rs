@@ -19,6 +19,8 @@ mod composer_popover;
 pub use composer_popover::composer_popover;
 mod footed;
 pub use footed::footed;
+mod hover_card;
+pub use hover_card::HoverCard;
 pub mod hover_hold;
 pub use hover_hold::hover_region;
 mod context_menu;
@@ -2766,60 +2768,6 @@ fn tip_label_surface<'a, Message: 'a>(label: Cow<'a, str>) -> Element<'a, Messag
         .padding([space::XS, space::S])
         .max_width(TIP_MAX_WIDTH)
         .into()
-}
-
-/// A tooltip for part of a widget rather than a whole control, such as one
-/// link among a paragraph's words, with the surface, delay and fade of
-/// [`tooltip`]. Its owner keeps it while the pointer stays on that part and
-/// drops it when the pointer leaves, and asks for frames until it
-/// [settles](Self::settles_at).
-pub struct PartTip<Message> {
-    label: Arc<str>,
-    content: Element<'static, Message>,
-    tree: Tree,
-    hovered: Instant,
-}
-
-impl<Message: 'static> PartTip<Message> {
-    pub fn new(label: Arc<str>, hovered: Instant) -> Self {
-        let content = tip_label_surface(Cow::Owned(label.to_string()));
-        let tree = Tree::new(&content);
-        Self {
-            label,
-            content,
-            tree,
-            hovered,
-        }
-    }
-    pub fn label(&self) -> &Arc<str> {
-        &self.label
-    }
-    /// When the tip starts to fade in.
-    pub fn opens_at(&self) -> Instant {
-        self.hovered + TOOLTIP_DELAY
-    }
-    /// When the tip has finished fading in.
-    pub fn settles_at(&self) -> Instant {
-        self.hovered + TOOLTIP_DELAY + HOVER_DURATION
-    }
-    /// The tip beside `anchor`, the part's bounds in the overlay's frame,
-    /// once the pointer has rested there long enough.
-    pub fn overlay(
-        &mut self,
-        anchor: Rectangle,
-        now: Instant,
-    ) -> Option<overlay::Element<'_, Message, Theme, Renderer>> {
-        let shown = now.checked_duration_since(self.hovered + TOOLTIP_DELAY)?;
-        let progress = (shown.as_secs_f32() / HOVER_DURATION.as_secs_f32()).min(1.0);
-        Some(overlay::Element::new(Box::new(TipOverlay {
-            content: &mut self.content,
-            tree: &mut self.tree,
-            anchor,
-            progress,
-            placement: TipPlacement::Below,
-            pointer: None,
-        })))
-    }
 }
 
 // Distinct tags prevent a positional diff from reusing a tooltip's clock as a
