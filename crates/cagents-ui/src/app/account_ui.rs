@@ -7174,29 +7174,38 @@ impl Cagents {
                             .into(),
                     ),
                 }
+                // The login has the row's whole width, and its origin and
+                // usage share the line under it: an address has no spaces
+                // to wrap at, so beside the usage it ran under it.
+                let origin = match &conflict {
+                    Some(_) => state.account_origin(account).to_owned(),
+                    None if !account.usage().present => {
+                        format!("{} · Unavailable", state.account_origin(account))
+                    }
+                    None => state.account_origin(account).to_owned(),
+                };
+                let usage = conflict
+                    .as_ref()
+                    .map_or_else(|| summary.text, |conflict| conflict.label().to_owned());
                 items.push(
                     widget::column::with_children(vec![
-                        design::body(state.display_name(account)).into(),
-                        design::caption(match &conflict {
-                            Some(_) => state.account_origin(account).to_owned(),
-                            None if !account.usage().present => {
-                                format!("{} · Unavailable", state.account_origin(account))
-                            }
-                            None => state.account_origin(account).to_owned(),
-                        })
+                        crate::ui_controls::fade_text(state.display_name(account).to_owned())
+                            .width(Length::Fill)
+                            .into(),
+                        widget::row::with_children(vec![
+                            crate::ui_controls::FadeText::caption(origin)
+                                .width(Length::Fill)
+                                .into(),
+                            design::caption(usage)
+                                .class(summary.tone.text_class())
+                                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                                .into(),
+                        ])
+                        .spacing(space::S)
+                        .align_y(Alignment::Center)
                         .into(),
                     ])
                     .width(Length::Fill)
-                    .into(),
-                );
-                items.push(
-                    design::caption(
-                        conflict
-                            .as_ref()
-                            .map_or_else(|| summary.text, |conflict| conflict.label().to_owned()),
-                    )
-                    .class(summary.tone.text_class())
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into(),
                 );
                 widget::button::custom(
