@@ -1170,8 +1170,11 @@ fn resolve_source(
         Provider::Codex => "This terminal is not associated with a managed thread. Open New thread to use native and CLI views of one conversation.",
         Provider::Claude => "Claude has not published an exact live conversation yet. Retry once its live session is available; the terminal has not been stopped.",
         Provider::Omp => "OMP has not published an exact live conversation or fresh-session boundary for this terminal. The terminal has not been stopped; no recent history will be selected.",
-        // Antigravity holds its conversation from the first message on.
-        Provider::Antigravity => "Antigravity hasn't started a conversation in this terminal yet. Send it a message, then switch.",
+        // Antigravity holds its conversation from the first message on, which
+        // only Linux lets the daemon see; elsewhere the command line must
+        // name it.
+        Provider::Antigravity if cfg!(target_os = "linux") => "Antigravity hasn't started a conversation in this terminal yet. Send it a message, then switch.",
+        Provider::Antigravity => "This terminal does not name its Antigravity conversation. Resume it with `agy --conversation ID` in the terminal, then switch.",
         // Muse publishes no live conversation of its own.
         Provider::Muse => "This terminal does not name its conversation, so it cannot switch to chat. Resume a conversation by its ID in the terminal, then retry.",
         };

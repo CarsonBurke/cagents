@@ -928,8 +928,13 @@ pub fn antigravity_live_conversation(
 ) -> Result<Option<String>, &'static str> {
     #[cfg(target_os = "linux")]
     {
+        // A pid reused since it was observed settles on the next look.
         const UNSETTLED: &str =
-            "Cagents couldn't tell which conversation Antigravity is in. Retry in a moment.";
+            "The terminal's Antigravity process changed while it was read. Retry in a moment.";
+        // Held locks that name no single conversation stay that way until
+        // the CLI is restarted on one.
+        const AMBIGUOUS: &str = "Cagents couldn't tell which conversation Antigravity is in. \
+             Quit it and resume the one you want with `agy --conversation ID`, then switch.";
         let root = std::path::PathBuf::from(format!("/proc/{}", process.pid));
         let view = ProcessView::Proc(root.clone());
         let Some(cli_home) = Provider::Antigravity.session_root(&process.launch) else {
@@ -942,7 +947,7 @@ pub fn antigravity_live_conversation(
         }
         match identity {
             Some(SessionIdentity::Exact(id)) => Ok(Some(id)),
-            Some(_) => Err(UNSETTLED),
+            Some(_) => Err(AMBIGUOUS),
             None => Ok(None),
         }
     }
