@@ -3072,16 +3072,14 @@ impl UiUpdateGuard {
         self.release_launch_fence()?;
         self.closed.clear();
         let mut failures = Vec::new();
-        for slot in planned {
-            match self.launch_saved_window(executable, slot) {
-                Ok(note) => {
-                    outcomes
-                        .by_slot
-                        .insert(slot.clone(), Ok(RestoredWindow::Ready(note)));
-                }
-                Err(error) => failures.push((slot, error)),
+        self.launch_saved_windows(executable, &planned, |slot, outcome| match outcome {
+            Ok(note) => {
+                outcomes
+                    .by_slot
+                    .insert(slot.clone(), Ok(RestoredWindow::Ready(note)));
             }
-        }
+            Err(error) => failures.push((slot, error)),
+        });
         for (slot, error) in failures {
             let device = window_device_identity(
                 &self.runtime,
@@ -3098,8 +3096,65 @@ impl UiUpdateGuard {
         Ok(outcomes)
     }
 
+    fn launch_saved_windows<'a>(
+        &self,
+        executable: &Path,
+        slots: &[&'a String],
+        mut record: impl FnMut(&'a String, io::Result<Option<String>>),
+    ) {
+        #[cfg(target_os = "linux")]
+        if can_overlap_window_recovery(slots) {
+            // Bound simultaneous UI starts, and wait for each window to take
+            // its lease and load saved state before starting the next one.
+            for batch in slots.chunks(2) {
+                std::thread::scope(|scope| {
+                    let mut attempts = Vec::with_capacity(batch.len());
+                    for &slot in batch {
+                        let (recovering, started) = std::sync::mpsc::channel();
+                        let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let mut command = self.saved_window_command(executable, slot)?;
+                            crate::control::spawn_ui_process_with_progress(
+                                &mut command,
+                                &mut || {
+                                    let _ = recovering.send(());
+                                },
+                            )
+                        });
+                        let result = match worker {
+                            Ok(worker) => {
+                                // A legacy UI sends no progress announcement.
+                                // The channel closes when its launch finishes.
+                                let _ = started.recv();
+                                Ok(worker)
+                            }
+                            Err(_) => Err(self.launch_saved_window(executable, slot)),
+                        };
+                        attempts.push((slot, result));
+                    }
+                    for (slot, result) in attempts {
+                        let outcome = match result {
+                            Ok(worker) => worker.join().unwrap_or_else(|_| {
+                                Err(io::Error::other("window startup worker panicked"))
+                            }),
+                            Err(outcome) => outcome,
+                        };
+                        record(slot, outcome);
+                    }
+                });
+            }
+            return;
+        }
+        for &slot in slots {
+            record(slot, self.launch_saved_window(executable, slot));
+        }
+    }
+
     fn launch_saved_window(&self, executable: &Path, slot: &str) -> io::Result<Option<String>> {
-        launch_window_at(
+        crate::control::spawn_ui_process(&mut self.saved_window_command(executable, slot)?)
+    }
+
+    fn saved_window_command(&self, executable: &Path, slot: &str) -> io::Result<process::Command> {
+        window_launch_command(
             executable,
             false,
             Some(slot),
@@ -3121,6 +3176,21 @@ impl UiUpdateGuard {
         self.lock.take();
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn can_overlap_window_recovery(slots: &[&String]) -> bool {
+    // A window without a store may need to snapshot the primary window after
+    // recovery. Only overlap windows with independent existing databases.
+    let mut stores = std::collections::BTreeSet::new();
+    slots.len() > 1
+        && slots.iter().all(|slot| {
+            window_database_path(slot)
+                .and_then(fs::symlink_metadata)
+                .is_ok_and(|metadata| {
+                    metadata.is_file() && stores.insert((metadata.dev(), metadata.ino()))
+                })
+        })
 }
 
 fn request_cutover_window(
@@ -3546,6 +3616,25 @@ fn launch_window_at(
     restore_policy: WindowRestorePolicy,
     #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
 ) -> io::Result<Option<String>> {
+    crate::control::spawn_ui_process(&mut window_launch_command(
+        executable,
+        new_window,
+        slot,
+        source,
+        restore_policy,
+        #[cfg(target_os = "linux")]
+        display,
+    )?)
+}
+
+fn window_launch_command(
+    executable: &Path,
+    new_window: bool,
+    slot: Option<&str>,
+    source: Option<&str>,
+    restore_policy: WindowRestorePolicy,
+    #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
+) -> io::Result<process::Command> {
     if let Some(slot) = slot {
         validate_window_slot(slot)?;
     }
@@ -3576,7 +3665,7 @@ fn launch_window_at(
     if let Some(source) = source {
         command.args(["--from-window", source]);
     }
-    crate::control::spawn_ui_process(&mut command)
+    Ok(command)
 }
 
 #[derive(Debug, Error)]
@@ -6199,6 +6288,124 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relaunch_overlaps_only_announced_recovery_for_independent_stores() {
+        const FIXTURE: &str = "CAGENTS_TEST_RELAUNCH_FIXTURE";
+        const MODE: &str = "CAGENTS_TEST_RELAUNCH_MODE";
+        if let Some(directory) = env::var_os(FIXTURE) {
+            let executable = PathBuf::from(directory).join("fake-ui");
+            let slots = ["primary", "window-2", "window-3"].map(str::to_owned);
+            let mode = env::var(MODE).unwrap();
+            let source = window_database_path(PRIMARY_WINDOW).unwrap();
+            for slot in &slots {
+                let database = window_database_path(slot).unwrap();
+                fs::create_dir_all(database.parent().unwrap()).unwrap();
+                match (mode.as_str(), slot.as_str()) {
+                    ("missing-store", "window-3") => (),
+                    ("shared-store", "window-3") => fs::hard_link(&source, database).unwrap(),
+                    _ => {
+                        File::create(database).unwrap();
+                    }
+                }
+            }
+            assert_eq!(
+                can_overlap_window_recovery(&slots.iter().collect::<Vec<_>>()),
+                matches!(mode.as_str(), "legacy" | "recovery")
+            );
+            let result = UiUpdateGuard::acquire()
+                .unwrap()
+                .relaunch_windows_with_notes(&slots, &executable);
+            assert_eq!(
+                result.unwrap().as_deref(),
+                Some("primary: Slow pane; window-2: Second pane; window-3: Third pane")
+            );
+            return;
+        }
+
+        let root = tempdir().unwrap();
+        let executable = root.path().join("fake-ui");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+[ "$1" = --window ]
+cd "$CAGENTS_TEST_RELAUNCH_FIXTURE/$CAGENTS_TEST_RELAUNCH_MODE"
+case "$2" in
+    primary) note='slow pane'; previous= ;;
+    window-2) note='second pane'; previous=primary ;;
+    window-3) note='third pane'; previous=window-2 ;;
+    *) exit 1 ;;
+esac
+if [ "$CAGENTS_TEST_RELAUNCH_MODE" != legacy ]; then
+    printf 'recovering: 0\n'
+fi
+if [ "$CAGENTS_TEST_RELAUNCH_MODE" = recovery ]; then
+    : > "$2.started"
+    if [ "$2" = primary ]; then
+        remaining=100
+        until [ -f window-2.started ]; do
+            if [ "$remaining" -eq 0 ]; then
+                printf 'error: second window did not start during primary recovery\n'
+                exit 0
+            fi
+            remaining=$((remaining - 1))
+            sleep 0.05
+        done
+    elif [ "$2" = window-3 ] && { [ ! -f primary.finished ] || [ ! -f window-2.finished ]; }; then
+        printf 'error: third window started before the first batch finished\n'
+        exit 0
+    fi
+else
+    if [ -n "$previous" ] && [ ! -f "$previous.finished" ]; then
+        printf 'error: window started before the previous serial handshake finished\n'
+        exit 0
+    fi
+    sleep 0.1
+fi
+: > "$2.finished"
+printf 'ready-with-pane-notes: %s\n' "$note"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        for directory in [
+            "home",
+            "runtime",
+            "config",
+            "cache",
+            "recovery",
+            "legacy",
+            "missing-store",
+            "shared-store",
+        ] {
+            fs::create_dir(root.path().join(directory)).unwrap();
+        }
+        let test = std::thread::current().name().unwrap().to_owned();
+        for mode in ["recovery", "legacy", "missing-store", "shared-store"] {
+            let output = process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root.path().join("home"))
+                .env("XDG_RUNTIME_DIR", root.path().join("runtime"))
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join(mode))
+                .env("XDG_CACHE_HOME", root.path().join("cache"))
+                .env(FIXTURE, root.path())
+                .env(MODE, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
     }
 
     #[test]

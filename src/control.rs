@@ -54,7 +54,9 @@ pub use launch::{
     MAX_UI_LAUNCH_HANDSHAKE_BYTES, spawn_ui_process, staged_editor_executable, staged_ui_executable,
 };
 #[cfg(target_os = "linux")]
-pub(crate) use launch::{read_ui_launch_handshake, ui_launch_timeout};
+pub(crate) use launch::{
+    read_ui_launch_handshake, spawn_ui_process_with_progress, ui_launch_timeout,
+};
 pub use transcript_output::{Arrival, PlacedIn};
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
