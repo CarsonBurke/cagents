@@ -4267,7 +4267,7 @@ fn draw_tip<Message>(
                 },
                 ..Default::default()
             },
-            fade(component.base.into()),
+            fade(crate::design::floating_fill(theme)),
         );
         content.as_widget().draw(
             tree,
