@@ -2431,7 +2431,7 @@ mod tests {
             .expect("the reference stands for the address");
         assert!(inlines.glyphs.is_empty(), "{:?}", inlines.glyphs);
         assert_eq!(
-            &*inlines.tips[0].1,
+            inlines.tips[0].1.text(),
             "#30\nState unknown · https://github.com/acme/widgets/pull/30"
         );
     }
@@ -2768,6 +2768,7 @@ mod tests {
                     title: format!("Twenty in {name}"),
                     glyph: Some(WorktreePullRequestState::Open),
                     address: Arc::from(address),
+                    details: card::Details::default(),
                 },
             )
         };

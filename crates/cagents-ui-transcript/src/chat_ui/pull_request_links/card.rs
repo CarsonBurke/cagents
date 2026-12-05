@@ -443,8 +443,10 @@ impl PartialEq for Live {
 impl Eq for Live {}
 
 /// A pull request link in a laid-out message: which pull request it is, what
-/// its label said, and where to read its card.
-#[derive(Debug)]
+/// its label said, and where to read its card. Two tips are equal when they
+/// say the same of the same pull request; where they read their cards from
+/// changes how neither reads.
+#[derive(Debug, PartialEq, Eq)]
 pub struct LinkTip {
     key: PullRequestKey,
     address: Arc<str>,

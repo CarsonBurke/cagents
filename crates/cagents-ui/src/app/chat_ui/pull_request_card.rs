@@ -11,6 +11,7 @@
 //! worked on, and copy its link.
 
 use super::*;
+use cosmic::theme;
 use crate::sidebar::{AttentionState, SidebarAction, attention_mark};
 use crate::ui_controls::{
     ChecksSummary, Icon, WorktreePullRequestState, check_state_look, review_label, review_look,
