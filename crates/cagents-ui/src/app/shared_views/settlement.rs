@@ -21,8 +21,8 @@ use std::ops::Deref;
 use crate::revision::next_revision;
 use crate::workspace_model::views::Scope;
 
-/// Scopes recorded before a journal gives up and says only that it lost
-/// track, which a rediscovery costs no more than replaying.
+/// Scopes recorded before it is cheaper to recheck every discovered scope
+/// for settlement than to keep recording individual changes.
 pub(super) const JOURNAL_LIMIT: usize = 1024;
 
 /// The scopes a key set gained or lost since they were last taken.

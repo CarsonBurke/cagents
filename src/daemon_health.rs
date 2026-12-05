@@ -270,10 +270,8 @@ pub fn retry_delay() -> Duration {
         Duration::from_secs(2)
     }
 }
-/// Suppress only transport diagnostics replaced by the persistent banner.
-/// A provider or filesystem error remains a feature-level notice; a confirmed
-/// protocol mismatch has its own persistent explanation and recovery action.
-pub fn replaces_notice(state: &State, message: &str) -> bool {
+/// Whether a stringified daemon error describes a failed connection or reply.
+pub fn is_transport_failure(message: &str) -> bool {
     let ipc_failure = message
         .split_once("I/O error while transferring IPC frame: ")
         .is_some_and(|(_, error)| {
@@ -288,17 +286,22 @@ pub fn replaces_notice(state: &State, message: &str) -> bool {
             .iter()
             .any(|transport| error.starts_with(transport))
         });
+    ipc_failure
+        || message.contains("Timed out waiting for the daemon response")
+        || message.contains("the daemon did not answer within")
+        || message.contains("could not connect to the daemon: Connection refused")
+        || message.contains("the daemon closed the connection before responding")
+        || message.contains("Daemon disconnected")
+}
+
+/// Suppress only transport diagnostics replaced by the persistent banner.
+/// A provider or filesystem error remains a feature-level notice; a confirmed
+/// protocol mismatch has its own persistent explanation and recovery action.
+pub fn replaces_notice(state: &State, message: &str) -> bool {
     let protocol_failure = matches!(state, State::Incompatible { .. })
         && (message.contains("daemon protocol version")
             || message.contains("Daemon version mismatch"));
-    protocol_failure
-        || state.unavailable()
-            && (ipc_failure
-                || message.contains("Timed out waiting for the daemon response")
-                || message.contains("the daemon did not answer within")
-                || message.contains("could not connect to the daemon: Connection refused")
-                || message.contains("the daemon closed the connection before responding")
-                || message.contains("Daemon disconnected"))
+    protocol_failure || state.unavailable() && is_transport_failure(message)
 }
 
 #[cfg(test)]

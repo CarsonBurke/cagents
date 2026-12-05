@@ -15,6 +15,7 @@ use crate::work::{
     Check, ConversationPullRequest, ConversationPullRequests, ConversationWorktree,
     TranscriptCoverage,
 };
+use cagents_work_client as work_client;
 use cosmic::iced::futures::SinkExt;
 
 /// A chosen pull request lists this many of its checks, the ones most in
@@ -715,7 +716,8 @@ fn watch(
     if sender.is_closed() {
         return Ok(());
     }
-    let (mut revision, list) = client.watch_conversation_pull_requests(conversation)?;
+    let (mut revision, list) =
+        work_client::watch_conversation_pull_requests(&mut client, conversation)?;
     let mut first = true;
     let mut list = list;
     loop {
@@ -731,7 +733,7 @@ fn watch(
             return Ok(());
         }
         first = false;
-        (revision, list) = client.next_conversation_pull_requests(revision)?;
+        (revision, list) = work_client::next_conversation_pull_requests(&mut client, revision)?;
     }
 }
 

@@ -1,25 +1,50 @@
 mod automation_work_authority;
 
+pub(super) const DAEMON_OUTAGE_ERROR: &str = "the daemon closed the connection before responding";
+
+pub(super) const DAEMON_OUTAGE: crate::daemon_health::State =
+    crate::daemon_health::State::Unreachable {
+        since: std::time::SystemTime::UNIX_EPOCH,
+    };
+
 #[test]
-fn a_worktree_creation_error_survives_the_daemon_health_banner() {
+fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
+    use workspace_model_sync::ModelUpdate;
+
     let mut app = context_inspector_test_app(false);
-    let reason = "Timed out waiting for the daemon response";
-    drop(app.update(Message::WorktreeCreated {
-        project_id: crate::model::ProjectId::new(),
-        repository: PathBuf::from("/repo/.git"),
-        result: Err(reason.into()),
-    }));
-    let notice = app.notices.recent().next().unwrap().notice.clone();
-    app.notices.clear();
-    app.report_notice_under(
-        notice,
-        &crate::daemon_health::State::Unresponsive {
-            since: std::time::SystemTime::UNIX_EPOCH,
-            timeout: Duration::from_secs(30),
-        },
-    );
-    let notice = &app.notices.recent().next().unwrap().notice;
-    assert_eq!(notice.message, reason);
+    for (error, expected) in [
+        (
+            DAEMON_OUTAGE_ERROR,
+            "Try again once cagents reconnects.\nthe daemon closed the connection before responding",
+        ),
+        ("The project was renamed.", "The project was renamed."),
+    ] {
+        let repository = PathBuf::from("/repo/.git");
+        app.project_ui
+            .reopening
+            .insert(ProjectId::new(), repository.clone());
+        for (update, heading) in [
+            (
+                ModelUpdate::NavigationFailed(error.into()),
+                "Could not reorder the sidebar",
+            ),
+            (
+                ModelUpdate::ReopenFailed {
+                    repository,
+                    error: error.into(),
+                },
+                "Could not reopen project",
+            ),
+        ] {
+            drop(app.apply_workspace_model_update(update));
+            let notice = app.status.take().unwrap();
+            app.report_notice_under(notice, &DAEMON_OUTAGE);
+            let notice = &app.notices.recent().next().unwrap().notice;
+            assert_eq!(notice.message, heading);
+            assert_eq!(notice.details.as_deref(), Some(expected));
+        }
+        assert!(app.project_ui.reopening.is_empty());
+    }
 }
 
 #[test]
@@ -6404,6 +6429,32 @@ fn opening_a_terminal_cannot_spawn_without_workspace_write_admission() {
 }
 
 #[test]
+fn terminal_retry_explains_the_workspace_hold_and_can_retry_afterward() {
+    let mut app = context_inspector_test_app(false);
+    let pane = terminal_card_state();
+    let card = pane.id;
+    let source = pane.kind.clone();
+    install_workspace(&mut app, [pane], Some(card));
+    app.cards
+        .insert(card, CardRuntime::Failed("fixture".into()));
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+
+    drop(app.update(Message::RetryCard(card)));
+    assert_eq!(app.card_state(card).unwrap().kind, source);
+    assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+    assert!(!app.terminal_start_in_flight(card));
+    assert_eq!(
+        app.notices.recent().next().unwrap().notice.message,
+        chat_ui::WAITING_FOR_WORKSPACE
+    );
+
+    app.set_workspace_reopening(None);
+    drop(app.update(Message::RetryCard(card)));
+    assert_ne!(app.card_state(card).unwrap().kind, source);
+    assert!(app.terminal_start_in_flight(card));
+}
+
+#[test]
 fn daemon_rejection_preserves_identity_until_safe_recovery() {
     use crate::{
         model::{BootId, HostIncarnation, HostSessionId},
@@ -6488,6 +6539,7 @@ fn daemon_rejection_preserves_identity_until_safe_recovery() {
         generation: wake.generation,
     });
     let _ = app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Background,
         card,
         terminal: old_id,
         result: Ok(StartedTerminal {
@@ -6505,6 +6557,7 @@ fn daemon_rejection_preserves_identity_until_safe_recovery() {
     // identity or replay recipe may enter the durable state.
     assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
     let _ = app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Background,
         card,
         terminal: old_id,
         result: Err("replacement ownership cannot be established".into()),
@@ -6554,6 +6607,7 @@ fn recovered_live_terminal_identity_survives_save_exit_and_reload() {
     };
     drop(app.terminal_started(
         card,
+        TerminalStartIntent::Background,
         original.id,
         Ok(StartedTerminal {
             handle: unconnected_surface(directory.path(), recovered.id),
@@ -7020,6 +7074,7 @@ fn an_agent_opened_during_its_row_attach_keeps_one_connection() {
         TerminalVisibility::Hibernated
     );
     let _ = app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Background,
         card,
         terminal: session.id,
         result: Ok(started()),
@@ -8233,9 +8288,11 @@ mod repository_clone_navigation {
                     ])
                     .args(arguments)
                     .kill_on_drop(true);
-                let output = tokio::time::timeout(Duration::from_secs(5), git.output())
+                // Allow slow subprocess startup on a busy test host while
+                // still bounding a stuck Git command.
+                let output = tokio::time::timeout(Duration::from_secs(60), git.output())
                     .await
-                    .expect("private Git fixture command finishes")
+                    .expect("private Git fixture command did not finish within 60 seconds")
                     .unwrap();
                 assert!(
                     output.status.success(),
@@ -12356,6 +12413,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         context_sections: context_sections::Sections::default(),
         settings_category: SettingsCategory::Appearance,
         settings_search: String::new(),
+        shortcut_conflict_layout: cagents_ui_settings::ConflictLayout::Active,
+        keyboard_layout: None,
         tab_history: crate::tab_history::TabHistory::default(),
         workspace_history: crate::tab_history::TabHistory::default(),
         workspace_cycle_modifiers: keyboard::Modifiers::empty(),

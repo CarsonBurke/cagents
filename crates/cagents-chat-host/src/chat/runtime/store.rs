@@ -33,36 +33,35 @@ pub use unread::Unread;
 pub(super) enum StoreError {
     Invalid(String),
     Unavailable(String),
+    Contended(String),
 }
 impl std::fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(message) | Self::Unavailable(message) => message.fmt(formatter),
+            Self::Invalid(message) | Self::Unavailable(message) | Self::Contended(message) => {
+                message.fmt(formatter)
+            }
         }
     }
 }
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
         use rusqlite::ErrorCode;
-        let repairable = matches!(
-            error.sqlite_error_code(),
+        match error.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                Self::Contended(error.to_string())
+            }
             Some(
                 ErrorCode::PermissionDenied
-                    | ErrorCode::DatabaseBusy
-                    | ErrorCode::DatabaseLocked
-                    | ErrorCode::OutOfMemory
-                    | ErrorCode::ReadOnly
-                    | ErrorCode::OperationInterrupted
-                    | ErrorCode::SystemIoFailure
-                    | ErrorCode::DiskFull
-                    | ErrorCode::CannotOpen
-                    | ErrorCode::FileLockingProtocolFailed
-            )
-        );
-        if repairable {
-            Self::Unavailable(error.to_string())
-        } else {
-            Self::Invalid(error.to_string())
+                | ErrorCode::OutOfMemory
+                | ErrorCode::ReadOnly
+                | ErrorCode::OperationInterrupted
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DiskFull
+                | ErrorCode::CannotOpen
+                | ErrorCode::FileLockingProtocolFailed,
+            ) => Self::Unavailable(error.to_string()),
+            _ => Self::Invalid(error.to_string()),
         }
     }
 }
@@ -95,7 +94,9 @@ impl From<StoreError> for crate::chat::protocol::SetupError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Invalid(message) => Self::Invalid(message),
-            StoreError::Unavailable(message) => Self::Unavailable(message),
+            StoreError::Unavailable(message) | StoreError::Contended(message) => {
+                Self::Unavailable(message)
+            }
         }
     }
 }
@@ -153,6 +154,7 @@ enum ItemOrigin {
     Live,
     History,
     RecoveredTail { settles_tools: bool },
+    RecognizedReceipt,
 }
 
 /// A page request that slides the window: it keeps the half the reader is in
@@ -327,8 +329,9 @@ pub struct Store {
     opening_title: Option<crate::chat::OpeningTitle>,
     opening_history_complete: bool,
     history_opening: Option<crate::chat::OpeningTitle>,
-    /// Recognizes delivered messages as they enter the transcript.
-    messages: Option<std::sync::Arc<crate::agent_execution::mailbox::Recognizer>>,
+    /// Items whose receipts were busy during preflight. The actor takes
+    /// these when it starts.
+    pub(super) startup_receipt_retries: HashSet<String>,
     #[cfg(test)]
     after_history_item_commit: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -339,6 +342,8 @@ pub struct Store {
 pub(super) struct CacheReader {
     path: PathBuf,
     epoch: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(super) receipt_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl CacheReader {
     pub(super) fn epoch(&self) -> u64 {
@@ -349,7 +354,12 @@ impl CacheReader {
         &self,
         command: &Command,
     ) -> Result<Option<crate::chat::FileChangeReply>, String> {
-        self.read(|db| file_changes::FileIndex(db).query(command))
+        self.read(|db| {
+            file_changes::FileIndex(db)
+                .query(command)
+                .map_err(StoreError::from)
+        })
+        .map_err(String::from)
     }
 
     pub(super) fn text_copy(
@@ -358,25 +368,86 @@ impl CacheReader {
         offset: u64,
     ) -> Result<crate::chat::TextCopyPage, String> {
         self.read(|db| {
-            let cache = db
-                .query_row("SELECT id FROM copy_cache", [], |row| {
-                    row.get::<_, Vec<u8>>(0)
-                })
-                .map_err(|error| error.to_string())?;
+            let cache = db.query_row("SELECT id FROM copy_cache", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?;
             let cache = uuid::Uuid::from_slice(&cache).map_err(|error| error.to_string())?;
-            text_copy::text_copy(db, cache, source, offset)
+            text_copy::text_copy(db, cache, source, offset).map_err(StoreError::from)
+        })
+        .map_err(String::from)
+    }
+
+    pub(super) fn receipt_candidates(
+        &self,
+        pending: &HashSet<String>,
+        checked: &mut Vec<String>,
+    ) -> Result<Vec<Item>, StoreError> {
+        #[cfg(test)]
+        self.receipt_reads.fetch_add(1, Ordering::Relaxed);
+        self.read(|db| {
+            let mut query = db.prepare_cached("SELECT metadata,len0 FROM items WHERE id=?1")?;
+            let mut items = Vec::new();
+            let mut bytes = 0;
+            for id in pending.iter().take(WINDOW_ITEMS) {
+                let mut read = || -> Result<_, StoreError> {
+                    let row: Option<(Vec<u8>, usize)> = query
+                        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()?;
+                    let Some((metadata, length)) = row else {
+                        return Ok(true);
+                    };
+                    let mut item: Item = postcard::from_bytes(&metadata)?;
+                    if item.role == Role::User
+                        && let ItemContent::Text {
+                            text,
+                            thinking: false,
+                            ..
+                        } = &mut item.content
+                    {
+                        if length > super::FRAME_LIMIT {
+                            return Err("Courier prompt exceeds the provider frame limit".into());
+                        }
+                        // A prompt can span multiple displayed rows. Read it
+                        // whole, while bounding the size of a retry batch.
+                        if bytes != 0 && length > WINDOW_BYTES.saturating_sub(bytes) {
+                            return Ok(false);
+                        }
+                        let data = read_field(db, id, 0, 0, length)?;
+                        if data.len() != length {
+                            return Err("Courier prompt has incomplete cached text".into());
+                        }
+                        *text = String::from_utf8(data).map_err(|error| error.to_string())?;
+                        bytes += length;
+                        items.push(item);
+                    }
+                    Ok(true)
+                };
+                match read() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error @ (StoreError::Contended(_) | StoreError::Unavailable(_))) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, item_id = %brief(id), "skipping unreadable courier prompt in transcript cache");
+                    }
+                }
+                checked.push(id.clone());
+            }
+            Ok(items)
         })
     }
 
-    fn read<T>(&self, read: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+    fn read<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let mut db =
-            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|error| error.to_string())?;
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         // WAL readers normally proceed while persistence writes. Keep
         // SQLite's own wait bounded if it needs to recover the WAL.
-        db.busy_timeout(std::time::Duration::from_millis(100))
-            .map_err(|error| error.to_string())?;
-        let snapshot = db.transaction().map_err(|error| error.to_string())?;
+        db.busy_timeout(std::time::Duration::from_millis(100))?;
+        let snapshot = db.transaction()?;
         read(&snapshot)
     }
 }
@@ -670,6 +741,8 @@ impl Store {
                 reader: CacheReader {
                     path,
                     epoch: Arc::default(),
+                    #[cfg(test)]
+                    receipt_reads: Arc::default(),
                 },
                 directory: directory.clone(),
                 _lease: lease,
@@ -695,7 +768,7 @@ impl Store {
                 fill: Fill::Idle,
                 latest_boundary: None,
                 opening_history_end: None,
-                messages: None,
+                startup_receipt_retries: HashSet::new(),
                 dirty: true,
                 changed: Some(Default::default()),
                 following: Default::default(),
@@ -751,15 +824,16 @@ impl Store {
         } else {
             ItemOrigin::Live
         };
-        self.put_at(item, origin, None)
+        self.put_at(item, origin, None).map(|(warning, _)| warning)
     }
     fn put_at(
         &mut self,
         item: Item,
         origin: ItemOrigin,
         assigned: Option<i64>,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<(Option<String>, bool), StoreError> {
         let (warning, written) = self.write_item_at(item, origin, assigned)?;
+        let changed = written.is_some();
         if let Some(write) = written {
             self.account_item_write(&write);
             if let Some(error) = write.index_error {
@@ -774,7 +848,7 @@ impl Store {
                 observe();
             }
         }
-        Ok(warning)
+        Ok((warning, changed))
     }
 
     /// Writes the row, body and indexes. The caller publishes the resident
@@ -794,6 +868,9 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
+        if origin == ItemOrigin::RecognizedReceipt && previous.is_none() {
+            return Ok((None, None));
+        }
         if older && let Some((_, metadata, input_bytes)) = &previous {
             let cached: Item = postcard::from_bytes(metadata)?;
             // Completing the pending saved record supplies an outcome for a
@@ -823,9 +900,18 @@ impl Store {
             };
             let classifies_fallback =
                 unclassified && classified && cached.content.status() == item.content.status();
+            let recognizes_receipt = origin == ItemOrigin::RecognizedReceipt
+                && matches!(
+                    cached.content,
+                    ItemContent::Text {
+                        thinking: false,
+                        ..
+                    }
+                )
+                && matches!(item.content, ItemContent::Delivery { .. });
             if cached.id != item.id
                 || cached.role != item.role
-                || !(settles_tail || classifies_fallback)
+                || !(settles_tail || classifies_fallback || recognizes_receipt)
             {
                 return Ok((None, None));
             }
@@ -1264,7 +1350,7 @@ impl Store {
                         let ordinals =
                             self.history_ordinals(Some(&item.id), after.as_deref(), run.len())?;
                         for (item, ordinal) in run.drain(..).zip(ordinals) {
-                            if let Some(warning) = self.put_at(item, origin, Some(ordinal))? {
+                            if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
                                 warnings.push(warning);
                             }
                         }
@@ -1273,7 +1359,7 @@ impl Store {
                 }
                 // Keep the existing ordinal even when the recovered tail
                 // settles a tool or replay classifies a fallback row.
-                if let Some(warning) = self.put_at(item, origin, Some(ordinal))? {
+                if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
                     warnings.push(warning);
                 }
             } else {
@@ -1291,7 +1377,7 @@ impl Store {
                 self.history_ordinals(None, after.as_deref(), run.len())?
             };
             for (item, ordinal) in run.into_iter().zip(ordinals) {
-                if let Some(warning) = self.put_at(item, origin, Some(ordinal))? {
+                if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
                     warnings.push(warning);
                 }
             }
@@ -1304,7 +1390,9 @@ impl Store {
         mut append: super::super::protocol::HistoryAppend,
     ) -> Result<Vec<String>, String> {
         self.flush_text()?;
-        self.recognize_history(&mut append.items);
+        for item in &mut append.items {
+            crate::chat::recognize_internal_prompt(item);
+        }
         let after = if let Some(id) = append.after {
             if self.ordinal(&id)?.is_some() {
                 Some(id)
@@ -1438,32 +1526,29 @@ impl Store {
         Ok(())
     }
 
-    /// Shows the prompts `seal` sealed as the messages they deliver, from the
-    /// next event on.
-    pub(crate) fn recognize_messages(
-        &mut self,
-        seal: Option<std::sync::Arc<crate::agent_execution::mailbox::Recognizer>>,
-    ) {
-        self.messages = seal;
-    }
-    /// What the daemon or the courier sent in the user's slot, as the
-    /// delivery that reads as theirs rather than the person's message.
-    /// Recognizing an item twice changes nothing.
-    pub(super) fn recognize(&self, item: &mut crate::chat::Item) {
-        if !crate::chat::recognize_internal_prompt(item)
-            && let Some(seal) = &self.messages
-        {
-            seal.recognize(item);
+    /// Rewrite only rows still present after a receipt retry, preserving their
+    /// position and timestamps. Publish the replacement through the normal
+    /// transcript and copy-source invalidation paths.
+    pub(super) fn replace_recognized_receipt(&mut self, item: Item) -> Result<bool, String> {
+        let (_, changed) = self.put_at(item, ItemOrigin::RecognizedReceipt, None)?;
+        if changed {
+            self.trim_wal();
         }
+        Ok(changed)
     }
 
-    fn recognize_history(&self, items: &mut [crate::chat::Item]) {
-        for item in &mut *items {
-            crate::chat::recognize_internal_prompt(item);
-        }
-        if let Some(seal) = &self.messages {
-            seal.recognize_history(items);
-        }
+    /// Notification labels only need the sender and summary from the cached row.
+    pub(super) fn recognized_receipt_content(&self, id: &str) -> Option<ItemContent> {
+        let item = self
+            .db
+            .query_row("SELECT metadata FROM items WHERE id=?1", [id], |row| {
+                let bytes = row.get_ref(0)?.as_blob()?;
+                Ok(postcard::from_bytes::<Item>(bytes).ok())
+            })
+            .ok()
+            .flatten()?;
+        (item.role == Role::User && matches!(item.content, ItemContent::Delivery { .. }))
+            .then_some(item.content)
     }
 
     /// Returns the events the store does not own, plus any non-fatal warning raised
@@ -1479,7 +1564,7 @@ impl Store {
         &mut self,
         events: Vec<Event>,
         mut observe: impl FnMut(&Event),
-    ) -> Result<(Vec<crate::chat::QueuedMessage>, Vec<Event>), String> {
+    ) -> Result<(Vec<crate::chat::QueuedMessage>, Vec<Event>, Vec<String>), String> {
         let mut events = events.into_iter();
         let Some(Event::QueueChanged(queue)) = events.next() else {
             return Err("Missing queue update for the ACP queued turn".into());
@@ -1499,7 +1584,7 @@ impl Store {
             let mut projected = Vec::new();
             for mut event in events {
                 if let Event::Item(item) = &mut event {
-                    store.recognize(item);
+                    crate::chat::recognize_internal_prompt(item);
                     store.observe_opening(&event, &mut projected);
                 }
                 observe(&event);
@@ -1533,16 +1618,20 @@ impl Store {
                 return Err(error.into());
             }
         };
-        for write in writes {
-            self.account_item_write(&write);
-            self.changed(&write.id);
-            self.dirty = true;
-        }
+        let item_ids = writes
+            .into_iter()
+            .map(|write| {
+                self.account_item_write(&write);
+                self.changed(&write.id);
+                self.dirty = true;
+                write.id
+            })
+            .collect();
         if let Some(warning) = self.pending_text_warning.take() {
             projected.insert(0, nonfatal(warning));
         }
         self.trim_wal();
-        Ok((queue, projected))
+        Ok((queue, projected, item_ids))
     }
 
     /// Startup preserves whether a private-cache failure can be repaired
@@ -1647,10 +1736,16 @@ impl Store {
 
     fn apply_event(&mut self, mut event: Event) -> Result<Vec<Event>, StoreError> {
         self.diagnostics.observe(&mut event);
+        // Built-in notes are recognized from their text alone. Any
+        // lookup for a courier receipt must happen before entering Store.
         match &mut event {
-            Event::Item(item) => self.recognize(item),
+            Event::Item(item) => {
+                crate::chat::recognize_internal_prompt(item);
+            }
             Event::History { items, .. } | Event::LatestHistory { items, .. } => {
-                self.recognize_history(items);
+                for item in items {
+                    crate::chat::recognize_internal_prompt(item);
+                }
             }
             _ => {}
         }
@@ -2848,6 +2943,12 @@ impl Store {
             self.forward = Some(from);
             return self.window_reusing(previous);
         }
+        // A deleted tail can leave a forward window beyond every remaining
+        // row. Recover the newest page before publishing an empty transcript.
+        if items.is_empty() && self.forward.is_some() && self.item_count != 0 {
+            self.latest();
+            return self.window_reusing(previous);
+        }
         if self.forward.is_none() {
             items.reverse();
             copy_projection.reverse();
@@ -3167,6 +3268,58 @@ mod tests {
                 .apply(Event::Item(opening_item("next", "Commit the changes")))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_corrupt_courier_candidate_does_not_block_its_batch() {
+        let mut store = Store::new().unwrap();
+        for id in ["bad-metadata", "bad-length", "missing-text", "healthy"] {
+            store
+                .put(opening_item(id, "Release approved."), false)
+                .unwrap();
+        }
+        store
+            .db
+            .execute(
+                "UPDATE items SET metadata=x'FF' WHERE id='bad-metadata'",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE items SET len0=?1 WHERE id='bad-length'",
+                [super::super::FRAME_LIMIT + 1],
+            )
+            .unwrap();
+        store
+            .db
+            .execute("DELETE FROM chunks WHERE id='missing-text'", [])
+            .unwrap();
+        let pending = [
+            "bad-metadata",
+            "bad-length",
+            "missing-text",
+            "healthy",
+            "missing",
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect();
+        let mut checked = Vec::new();
+        let items = store
+            .reader()
+            .receipt_candidates(&pending, &mut checked)
+            .unwrap();
+        assert_eq!(checked.into_iter().collect::<HashSet<_>>(), pending);
+        let [healthy] = items.as_slice() else {
+            panic!("expected only the healthy candidate, got {items:?}");
+        };
+        assert_eq!(healthy.id, "healthy");
+        assert_eq!(
+            healthy.content,
+            opening_item("healthy", "Release approved.").content,
         );
     }
 
@@ -4167,6 +4320,42 @@ mod tests {
             full.history.total(full.items.len()),
             WINDOW_ITEMS as u64 + 10
         );
+    }
+
+    #[test]
+    fn deleting_the_tail_reanchors_a_forward_window() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        store
+            .put(history_item("completed", "The previous reply"), false)
+            .unwrap();
+        store
+            .put(
+                history_item("undelivered", &"x".repeat(WINDOW_BYTES * 4)),
+                false,
+            )
+            .unwrap();
+        store.window().unwrap();
+        for _ in 0..2 {
+            store.earlier().unwrap();
+            store.window().unwrap();
+        }
+        store.later().unwrap();
+        let draft = store.window().unwrap();
+        assert!(draft.has_later);
+        assert_eq!(
+            store.forward.unwrap().0,
+            store.ordinal("undelivered").unwrap().unwrap()
+        );
+
+        store
+            .apply(Event::ItemsRemoved {
+                ids: vec!["undelivered".into()],
+            })
+            .unwrap();
+        let remaining = store.window().unwrap();
+        assert_eq!(remaining.items.len(), 1);
+        assert_eq!(remaining.items[0].id, "completed");
+        assert!(!remaining.has_earlier && !remaining.has_later);
     }
 
     #[test]

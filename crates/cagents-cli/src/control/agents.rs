@@ -423,6 +423,22 @@ fn observe_wait_turn(
     Ok(())
 }
 
+/// Read new messages with the caller's capability and acknowledge their receipt.
+pub(super) fn read_wait_mail(
+    client: &mut ControlClient,
+    authority: &Authority,
+    deadline: Instant,
+) -> Result<Vec<cagents::agent_execution::mailbox::Message>, ControlError> {
+    let inbox = Operation::Inbox(cagents::agent_execution::mailbox::Inbox {
+        all: false,
+        replies_to: None,
+    });
+    match client.agent_before(authority.clone(), inbox, Some(deadline))? {
+        Reply::Inbox(messages) => Ok(messages),
+        _ => Ok(Vec::new()),
+    }
+}
+
 trait WaitAgents {
     fn wait_agents(
         &mut self,
@@ -498,12 +514,8 @@ impl WaitAgents for ControlClient {
                 return waited(statuses, false, Vec::new());
             }
             if messages {
-                let inbox = Operation::Inbox(cagents::agent_execution::mailbox::Inbox {
-                    all: false,
-                    replies_to: None,
-                });
-                match self.agent_before(authority.clone(), inbox, Some(deadline)) {
-                    Ok(Reply::Inbox(new)) if !new.is_empty() => {
+                match read_wait_mail(self, &authority, deadline) {
+                    Ok(new) if !new.is_empty() => {
                         return waited(statuses, false, new);
                     }
                     Ok(_) => {}
@@ -2049,7 +2061,7 @@ fn accepted_wait_error(
     error
 }
 
-fn run_outcome(state: cagents::agent_execution::State) -> WaitOutcome {
+pub(super) fn run_outcome(state: cagents::agent_execution::State) -> WaitOutcome {
     use cagents::agent_execution::State;
     match state {
         State::Succeeded => WaitOutcome::Succeeded,
@@ -2181,7 +2193,7 @@ fn arrived_steps(
     ]
 }
 
-fn arrived_lines(messages: &[cagents::agent_execution::mailbox::Message]) -> String {
+pub(super) fn arrived_lines(messages: &[cagents::agent_execution::mailbox::Message]) -> String {
     if messages.is_empty() {
         return String::new();
     }

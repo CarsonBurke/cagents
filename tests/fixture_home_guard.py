@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import re
 import select
 import shutil
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from threading import Thread
 import time
 import unittest
 from unittest import mock
@@ -92,7 +94,8 @@ CASES = (
 )
 
 SCENES = (
-    "account-switch-busy-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh", "live-agent-status-scene.sh",
+    "account-switch-busy-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
+    "live-agent-status-scene.sh",
     "message-card-scene.sh", "nested-agents-scene.sh", "reasoning-row-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
     "spawn-placement-scene.sh", "transcript-rhythm-scene.sh", "unnamed-agent-thread-scene.sh",
@@ -130,6 +133,7 @@ EXTERNAL_GUARDED = {
     "claude-terminal.js": "NewWriterContracts",
     "codex-terminal.js": "NewWriterContracts",
     "cleared-terminal-recovery.py": "NewWriterContracts",
+    "courier-receipt-lock.py": "NewWriterContracts",
     "stale-chat-copy.py": "NewWriterContracts",
     "pull-request-reference-scope.py": "NewWriterContracts",
     "offline-review-cache.py": "NewWriterContracts and tests/offline_review_cache_fixture.py",
@@ -773,8 +777,13 @@ class Inventory(unittest.TestCase):
         for filename in sorted(guarded):
             with self.subTest(fixture=filename):
                 source = (FIXTURES / filename).read_text()
-                check = "requireFixtureHome" if filename.endswith(".js") else "require_fixture_home"
-                self.assertIn(check, source, "provider/app-state fixture must call the shared helper")
+                if filename.endswith(".js"):
+                    check = r"\brequireFixtureHome\b"
+                elif filename.endswith(".py"):
+                    check = r"\b(?:require_fixture_home|require_fixture_write_target)\b"
+                else:
+                    check = r"\brequire_fixture_home\b"
+                self.assertRegex(source, check, "provider/app-state fixture must call the shared helper")
                 helper = "fixture-home" if filename.endswith((".sh", ".js")) else "fixture_home"
                 self.assertIn(helper, source)
         # Reference scanning also catches a provider fixture whose name does
@@ -1152,6 +1161,50 @@ class ResolvedProviderWrites(Home):
                 if agent.poll() is None:
                     agent.kill()
 
+    def test_acp_fixture_settles_after_closing_its_prompt_pipe(self):
+        self.marked()
+        command = self.prepare_case(Case("fixture-acp.sh", "HOME", "acp", "agy"))
+        with self.running_acp(command) as (agent, session):
+            state = Path(self.env["FAKE_ACP_STATE"])
+            hold_exit = state / "hold-broken-pipe-exit"
+            hold_exit.touch()
+            frames = Queue()
+
+            def collect():
+                for line in agent.stdout:
+                    frames.put(json.loads(line))
+
+            reader = Thread(target=collect, daemon=True)
+            reader.start()
+            prompt = [{"type": "text", "text": "Reproduce a broken ACP pipe."}]
+            request = {"id": 2, "method": "session/prompt",
+                       "params": {"sessionId": session, "prompt": prompt}}
+            agent.stdin.write(json.dumps(request) + "\n")
+            agent.stdin.flush()
+            for _ in range(8):
+                frame = frames.get(timeout=10)
+                update = frame.get("params", {}).get("update", {})
+                if update.get("content", {}).get("text") == "Ready for a queued follow-up.":
+                    break
+            else:
+                self.fail("ACP never reached the broken-pipe gate")
+            self.assertIsNone(agent.poll())
+
+            (state / "release-broken-pipe").touch()
+            for _ in range(8):
+                reply = frames.get(timeout=10)
+                if reply.get("id") == 2:
+                    break
+            else:
+                self.fail("ACP never settled the first turn")
+            self.assertEqual(reply["result"]["stopReason"], "end_turn")
+            self.assertIsNone(agent.poll(), "the peer must still be running after it settles")
+            with self.assertRaises(BrokenPipeError):
+                os.write(agent.stdin.fileno(), b"queued follow-up\n")
+            hold_exit.unlink()
+            self.assertEqual(agent.wait(timeout=10), 0, agent.stderr.read())
+            reader.join(timeout=10)
+
     def test_codex_peers_refuse_a_redirected_rollout_directory(self):
         self.marked()
         (self.home / ".cagents-reset-fixture").touch()
@@ -1287,6 +1340,19 @@ class NewWriterContracts(Home):
         before = snapshot(self.base)
         self.assert_refusal(self.run_command(command), variable, path)
         self.assertEqual(snapshot(self.base), before)
+
+    def test_courier_receipt_lock_checks_both_paths_before_opening_sqlite(self):
+        self.marked()
+        command = [sys.executable, "-I", "-B", str(FIXTURES / "courier-receipt-lock.py")]
+        database = self.home / "data/frames.sqlite3"
+        release = self.home / "home/.claude/fixture-release.steered"
+        outside = self.account / "frames.sqlite3"
+        for arguments, variable, destination in (
+            ([outside, release], "courier receipt database", outside),
+            ([database, outside], "Claude fixture echo gate", outside),
+        ):
+            with self.subTest(variable=variable):
+                self.assert_untouched([*command, *map(str, arguments)], variable, destination)
 
     def test_terminal_claude_checks_its_effective_home_before_starting(self):
         self.marked()

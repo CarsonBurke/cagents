@@ -181,7 +181,7 @@ fn human(report: &Report) -> String {
             }
             let now_secs = i64::try_from(report.sampled_at / 1000).unwrap_or(i64::MAX);
             lines.extend(
-                cagents::account::resets::inventory_lines(&usage.resets, now_secs)
+                cagents::account::resets::cli_inventory_lines(&usage.resets, now_secs)
                     .into_iter()
                     .map(|line| format!("  {line}")),
             );

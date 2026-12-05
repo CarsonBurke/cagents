@@ -461,7 +461,7 @@ fn output(request: &ConsumeRequest, outcome: &ConsumeOutcome) -> CommandOutput {
         }
         let now_secs = i64::try_from(snapshot.observed_at / 1000).unwrap_or(i64::MAX);
         lines.extend(
-            cagents::account::resets::inventory_lines(&snapshot.resets, now_secs)
+            cagents::account::resets::cli_inventory_lines(&snapshot.resets, now_secs)
                 .into_iter()
                 .map(|line| format!("  {line}")),
         );
@@ -491,6 +491,7 @@ mod tests {
             expires_at: Some(200),
             usable: true,
             unused_limit_hold: None,
+            restriction: None,
             claude_usage: None,
         }
     }
@@ -1107,7 +1108,7 @@ mod tests {
             snapshot: Some(snapshot.clone()),
         };
         let result = output(&request, &outcome);
-        let inventory = cagents::account::resets::inventory_lines(&snapshot.resets, 100);
+        let inventory = cagents::account::resets::cli_inventory_lines(&snapshot.resets, 100);
         assert_eq!(
             inventory.len(),
             3,

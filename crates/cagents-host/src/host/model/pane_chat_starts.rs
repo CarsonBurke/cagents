@@ -844,7 +844,7 @@ mod tests {
         drop(registry);
 
         let path = directory.path().join("model.sqlite3");
-        assert_eq!(schema::downgrade(&path, 43).unwrap(), Some(SCHEMA_VERSION));
+        assert_eq!(schema::downgrade(&path, 46).unwrap(), Some(SCHEMA_VERSION));
         let registry = Registry::at(&path).unwrap();
         assert!(registry.pane_chat_start(legacy).unwrap().is_none());
         assert_eq!(
@@ -876,7 +876,7 @@ mod tests {
         drop(registry);
 
         let path = directory.path().join("model.sqlite3");
-        assert_eq!(schema::downgrade(&path, 43).unwrap(), Some(SCHEMA_VERSION));
+        assert_eq!(schema::downgrade(&path, 46).unwrap(), Some(SCHEMA_VERSION));
         let registry = Registry::at(&path).unwrap();
         assert_eq!(
             registry.pane_chat_start(pane).unwrap(),

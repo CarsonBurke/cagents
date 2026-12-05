@@ -17,6 +17,37 @@ PEER = runpy.run_path(str(FIXTURES / "codex-child-errors.py"))
 
 
 class BusyButtonsFixture(unittest.TestCase):
+    def test_late_child_approval_replays_before_success_and_accepts_a_refusal(self):
+        scenario = PEER["Scenario"]()
+        replies = scenario.request({"id": 17, "method": "turn/start", "params": {
+            "threadId": scenario.parent,
+            "input": [{"type": "text", "text": "delete-with-late-approval"}],
+        }}, "/fixture/home/.codex")
+        approval, deletion, late, _, completion = replies[-5:]
+        self.assertEqual((approval["id"], deletion["method"], late["id"]),
+                         (71, "thread/deleted", 72))
+        self.assertTrue(all(frame["params"]["threadId"] == scenario.child
+                            for frame in (approval, deletion, late)))
+        self.assertEqual(completion["method"], "turn/completed")
+        self.assertEqual(completion["params"]["threadId"], scenario.parent)
+        self.assertEqual(completion["params"]["turn"]["status"], "completed")
+        self.assertEqual(scenario.request({"id": 72, "error": {
+            "code": -32602, "message": "This Codex subagent is no longer available",
+        }}, "/fixture/home/.codex"), [])
+
+    def test_request_limit_leaves_more_parent_approvals_pending_than_cagents_holds(self):
+        scenario = PEER["Scenario"]()
+        replies = scenario.request({"id": 17, "method": "turn/start", "params": {
+            "threadId": scenario.parent,
+            "input": [{"type": "text", "text": "request-limit"}],
+        }}, "/fixture/home/.codex")
+        approvals = [frame for frame in replies
+                     if frame.get("method") == "item/commandExecution/requestApproval"]
+        self.assertEqual(len({frame["id"] for frame in approvals}), 130)
+        self.assertTrue(all(frame["params"]["threadId"] == scenario.parent for frame in approvals))
+        self.assertFalse(any(frame.get("method") == "turn/completed"
+                             and frame["params"]["threadId"] == scenario.parent for frame in replies))
+
     def test_authentication_refusal_is_a_parent_rpc_error_without_child_activity(self):
         scenario = PEER["Scenario"]()
         replies = scenario.request({"id": 17, "method": "turn/start", "params": {

@@ -26,6 +26,8 @@ mod authored;
 #[cfg(feature = "ui")]
 pub mod avatar;
 pub mod checkout;
+#[cfg(feature = "host")]
+mod command_context;
 mod conditional;
 pub mod polling;
 pub use crate::github_status as pr_status;

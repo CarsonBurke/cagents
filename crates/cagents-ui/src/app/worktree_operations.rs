@@ -2,8 +2,8 @@ use super::*;
 use crate::{
     model::OperationId,
     repository::{
-        WorktreeOperationReport, WorktreeOperationState, WorktreeProgressEvent,
-        WorktreeProgressStage,
+        WorktreeCreationOutcome, WorktreeOperationReport, WorktreeOperationState,
+        WorktreeProgressEvent, WorktreeProgressStage,
     },
     sidebar::{WorktreeOperationPhase, WorktreeOperationRow},
 };
@@ -367,7 +367,7 @@ impl Cagents {
         };
         self.sync_worktree_operation_rows();
         let close = self.complete_closed_projects();
-        if let (Some(repository), Some(outcome @ WorktreeCreationOutcome::Created { .. })) =
+        if let (Some(repository), Some(WorktreeCreationOutcome::Created { worktree, warnings })) =
             (repository, outcome)
         {
             if let Some(origin) = origin {
@@ -376,7 +376,8 @@ impl Cagents {
                     cosmic::task::message(Message::PrWorktreeCreated {
                         origin,
                         repository,
-                        outcome,
+                        worktree,
+                        warnings,
                     }),
                 ]);
             }
@@ -385,7 +386,8 @@ impl Cagents {
                 cosmic::task::message(Message::WorktreeCreated {
                     project_id,
                     repository,
-                    result: Ok(outcome),
+                    worktree,
+                    warnings,
                 }),
             ]);
         }

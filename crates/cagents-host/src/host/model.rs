@@ -41,6 +41,9 @@ pub(super) mod browser_owners;
 #[cfg(test)]
 mod channel_replay_tests;
 mod channel_retirement;
+pub(super) mod command_runs;
+mod command_schema;
+mod commands;
 pub(super) use automations::{Claimed, SlotRetry};
 pub(super) mod console_relaunch;
 mod execution;
@@ -55,7 +58,7 @@ pub(super) use execution::{
     AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(crate) use mailbox::DeliveredFrames;
-pub(super) use mailbox::{ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
+pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 mod native_actor;
 mod native_actor_retirement;
 mod pane_chat_starts;
@@ -81,7 +84,14 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 44;
+const SCHEMA_VERSION: u32 = 47;
+#[cfg(test)]
+const COMMAND_RUNTIME_TABLES: &[&str] = &[
+    "command_project_defaults",
+    "command_edit_receipts",
+    "command_runs",
+    "command_run_receipts",
+];
 const BROWSER_OWNERS_SCHEMA: u32 = 39;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -1604,8 +1614,22 @@ fn migrate_through(
         schema::migration_checkpoint(43)?;
     }
     if version < 44 && target >= 44 {
-        pane_chat_starts::migrate_prepared_resumes(tx)?;
+        command_schema::migrate(tx)?;
         schema::migration_checkpoint(44)?;
+    }
+    if version < 45 && target >= 45 {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN exact_recipient TEXT;")
+            .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(45)?;
+    }
+    if version < 46 && target >= 46 {
+        commands::migrate(tx)?;
+        command_runs::migrate(tx)?;
+        schema::migration_checkpoint(46)?;
+    }
+    if version < 47 && target >= 47 {
+        pane_chat_starts::migrate_prepared_resumes(tx)?;
+        schema::migration_checkpoint(47)?;
     }
     Ok(())
 }

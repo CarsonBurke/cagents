@@ -311,7 +311,7 @@ fn paired_source(mode: &str) -> PairedSource {
         .unwrap()
         .keep();
     let cwd = root.canonicalize().unwrap();
-    if mode == "settling-input" {
+    if matches!(mode, "settling-input" | "unrelated-job") {
         fs::write(cwd.join("hold-input"), b"").unwrap();
     }
     let executable = executable(&cwd);
@@ -1221,6 +1221,7 @@ fn a_paired_terminal_running_an_unrelated_job_blocks_the_review() {
         actor,
         ..
     } = paired_source("unrelated-job");
+    queue_input(&cwd, &terminal);
     let impact =
         super::update::inspect(&host, crate::update::impact::Policy::Interrupt, false).unwrap();
     let chat = impact
@@ -1228,6 +1229,7 @@ fn a_paired_terminal_running_an_unrelated_job_blocks_the_review() {
         .iter()
         .find(|session| session.id == id)
         .expect("the conversation is reviewed");
+    release_input(&cwd, &terminal);
     let prepared = prepare_preserving_upgrade(&host, impact.capability.clone(), false);
     let refusal = prepared.expect_err("an unrelated job cannot be checkpointed");
     assert!(
@@ -1246,7 +1248,9 @@ fn a_paired_terminal_running_an_unrelated_job_blocks_the_review() {
 }
 
 #[test]
-fn settling_input_in_a_paired_terminal_asks_the_confirmed_update_to_retry() {
+fn settling_input_in_a_paired_terminal_delays_review_and_preparation() {
+    use crate::update::impact::{Policy, WaitReason};
+
     if isolated() {
         return;
     }
@@ -1259,9 +1263,39 @@ fn settling_input_in_a_paired_terminal_asks_the_confirmed_update_to_retry() {
         actor,
         ..
     } = paired_source("settling-input");
-    let confirmed =
-        super::update::inspect(&host, crate::update::impact::Policy::Interrupt, false).unwrap();
+    let confirmed = super::update::inspect(&host, Policy::Interrupt, false).unwrap();
     assert!(confirmed.ready());
+    queue_input(&cwd, &terminal);
+    let waiting = super::update::inspect(&host, Policy::Interrupt, false).unwrap();
+    let refusal = prepare_preserving_upgrade(&host, confirmed.capability, false)
+        .expect_err("preparation must leave unread input with its original terminal");
+    assert!(!terminal.is_completed() && !actor.is_completed());
+    release_input(&cwd, &terminal);
+    let settled = super::update::inspect(&host, Policy::Interrupt, false).unwrap();
+    host.lock()
+        .unwrap()
+        .install_model(crate::host::model::Registry::at(&cwd.join("model.sqlite3")).unwrap());
+    close_pair(&host, id, &terminal, &actor);
+    peer.finish();
+    assert!(waiting.settling_terminal_input(), "{waiting:?}");
+    assert_eq!(waiting.sessions.len(), 1, "{waiting:?}");
+    assert_eq!(waiting.sessions[0].id, id);
+    assert!(waiting.sessions[0].paired_input_pending);
+    assert_eq!(
+        waiting.sessions[0].wait_reason(),
+        Some(WaitReason::TerminalInput)
+    );
+    assert!(settled.ready() && waiting.preserves_consent(&settled));
+    assert!(
+        refusal
+            .message
+            .contains("input it was sent is still pending"),
+        "{refusal:?}"
+    );
+    assert!(refusal.is_daemon_busy(), "{refusal:?}");
+}
+
+fn queue_input(cwd: &Path, terminal: &crate::terminal::TerminalHandle) {
     crate::test_timing::eventually("the paired terminal to hold its input", || {
         cwd.join("input-ready").is_file()
     });
@@ -1274,25 +1308,13 @@ fn settling_input_in_a_paired_terminal_asks_the_confirmed_update_to_retry() {
     crate::test_timing::eventually("input to queue on the paired terminal", || {
         terminal.input_settling().is_some()
     });
-    let refusal = prepare_preserving_upgrade(&host, confirmed.capability, false)
-        .expect_err("preparation must leave unread input with its original terminal");
-    assert!(!terminal.is_completed() && !actor.is_completed());
+}
+
+fn release_input(cwd: &Path, terminal: &crate::terminal::TerminalHandle) {
     fs::write(cwd.join("read-gate"), b"").unwrap();
     crate::test_timing::eventually("the original paired terminal to read its input", || {
         terminal.input_settling().is_none()
     });
-    host.lock()
-        .unwrap()
-        .install_model(crate::host::model::Registry::at(&cwd.join("model.sqlite3")).unwrap());
-    close_pair(&host, id, &terminal, &actor);
-    peer.finish();
-    assert!(
-        refusal
-            .message
-            .contains("input it was sent is still pending"),
-        "{refusal:?}"
-    );
-    assert!(refusal.is_daemon_busy(), "{refusal:?}");
 }
 
 fn close_pair(

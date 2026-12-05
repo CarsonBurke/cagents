@@ -595,9 +595,17 @@ fn issue(
             .collect();
         for command in commands {
             let current = fence(client, consent, deadline)?;
+            let reported = current.sessions.iter().find(|item| item.id == *id);
+            // The input wait takes the place of this row's work warning.
+            // Use a later observation to choose how to interrupt the turn.
+            if reported.is_some_and(|item| {
+                item.disposition == impact::Disposition::WaitsForIdle
+                    && item.reason == impact::SessionCause::TerminalInputSettling
+            }) {
+                break;
+            }
             observed.observe_run(&directory(client, deadline)?)?;
             let interrupt = matches!(command, Command::Interrupt);
-            let reported = current.sessions.iter().find(|item| item.id == *id);
             let agent_run = agent_run(reported, suspension);
             // As reviewed, the update waits for background subagents it
             // cannot stop, then interrupts the turn.
@@ -765,9 +773,8 @@ fn poll_with(
         let mut compared = idle.clone();
         compared.policy = impact::Policy::Interrupt;
         for item in &mut compared.sessions {
-            if item.disposition == impact::Disposition::WaitsForIdle
-                && item.kind == impact::SessionKind::NativeChat
-                && item.reason != impact::SessionCause::PendingDelivery
+            if item.kind == impact::SessionKind::NativeChat
+                && item.wait_reason() == Some(impact::WaitReason::FinishingTurn)
             {
                 item.disposition = impact::Disposition::Interrupted;
             }
@@ -779,7 +786,9 @@ fn poll_with(
             }
             match observations.get_mut(&item.id) {
                 Some(observed) => {
-                    if item.disposition == impact::Disposition::WaitsForIdle {
+                    if item.disposition == impact::Disposition::WaitsForIdle
+                        && item.wait_reason() != Some(impact::WaitReason::TerminalInput)
+                    {
                         observed.late_turn = true;
                         pending.push(item.id);
                     } else if item.reason.unconfirmed_agent_run()
@@ -789,9 +798,7 @@ fn poll_with(
                         pending.push(item.id);
                     }
                 }
-                None if item.disposition == impact::Disposition::WaitsForIdle
-                    && item.reason != impact::SessionCause::PendingDelivery =>
-                {
+                None if item.wait_reason() == Some(impact::WaitReason::FinishingTurn) => {
                     pending.push(item.id);
                 }
                 None => {}
@@ -804,7 +811,7 @@ fn poll_with(
         // blocked owners and blockers still need the floor's explicit stop
         // review; they are not evidence that these target turns remain busy.
         // check_scope above rejects any new blocker or unrelated work.
-        if !idle.ready() && !consent.blocked() {
+        if !idle.ready() && !idle.settling_terminal_input() && !consent.blocked() {
             return Err(invalid(
                 "The source cannot confirm an idle preparation boundary; inspect its conversations before updating",
             ));
@@ -911,6 +918,8 @@ mod tests {
                 identity: "exact-owner".into(),
                 disposition: impact::Disposition::Interrupted,
                 reason: "".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             }],
             blockers: Vec::new(),
@@ -1010,6 +1019,8 @@ mod tests {
                 identity: "exact-blocked-owner".into(),
                 disposition: impact::Disposition::Blocked,
                 reason: "Needs the floor's explicit stop review".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: Vec::new(),
             });
             daemon
@@ -1776,6 +1787,37 @@ mod tests {
             );
             source.finish();
         }
+    }
+
+    #[test]
+    fn an_observed_turn_is_not_interrupted_while_paired_input_hides_its_work_warning() {
+        let (session, mut consent, entry) = fixture();
+        consent.sessions[0].reason = impact::SessionCause::AgentRunUnconfirmed {
+            queued_prompts: impact::QueuedPrompts::Kept,
+        };
+        let mut waiting = consent.clone();
+        waiting.sessions[0].disposition = impact::Disposition::WaitsForIdle;
+        waiting.sessions[0].reason = impact::SessionCause::TerminalInputSettling;
+        let publication = with_child(&session, 2, false, true);
+        let mut observed = observation(&session, &entry);
+        observed.project(publication.clone(), false).unwrap();
+        let mut observations = BTreeMap::from([(session.id, observed)]);
+        let mut source = FakeSource::serve(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            &session,
+            waiting,
+            publication,
+            entry,
+        );
+        issue(
+            &mut source.client,
+            &consent,
+            &mut observations,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(source.received(), (Vec::new(), 0, 0));
+        source.finish();
     }
 
     /// Where the provider stops each subagent on its own, the update does

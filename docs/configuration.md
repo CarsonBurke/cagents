@@ -182,7 +182,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace a new pane takes |
 | `terminal_scrollback_mib` | integer | `16` | `0` through `1024` MiB, allocated lazily. Applies to terminals started after the change. Legacy line preferences migrate at 1 KiB per requested line, rounded up to MiB; an explicit MiB value wins |
 | `link_open_destination` | string | `"integrated_browser"` | Where an ordinary link click opens: `"integrated_browser"` or `"system_default"` |
-| `link_open_gesture` | string | `"control_click"` | The gesture that always opens the system browser: `"control_click"` or `"control_shift_click"`. The other gesture always opens the in-app browser |
+| `link_open_gesture` | string | `"control_click"` | The gesture that always opens a link in the system browser, and a file link in a chat in the file's default application: `"control_click"` or `"control_shift_click"`. The other gesture always opens a link in the in-app browser and a file in the app |
 | `pull_request_open_target` | string | `"review"` | What opening a pull request in the sidebar does: `"review"` opens the in-app review pane, and `"link"` opens the pull request's web page as a link, using the settings above |
 | `managed_worktree_directory` | string | `".worktrees/"` | A path that is not blank and has no control characters. It can be absolute or relative to the repository root; an in-checkout destination is excluded clone-locally on creation |
 | `worktree_sort` | string | `"newest"` | `"newest"`, `"oldest"`, or `"alphabetical"`. The main worktree always comes first. Imported worktrees with no known creation date come after dated ones, sorted by path |

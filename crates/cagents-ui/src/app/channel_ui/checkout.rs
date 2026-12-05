@@ -1202,9 +1202,7 @@ mod tests {
         let main_row = row(&fixture, main);
         assert!(main_row.main_checkout);
         assert!(
-            main_row
-                .tooltip_for_test()
-                .starts_with("main · main checkout · "),
+            main_row.tooltip_for_test().starts_with("Main checkout · "),
             "{}",
             main_row.tooltip_for_test()
         );
@@ -1218,7 +1216,7 @@ mod tests {
         for id in [task, feature] {
             let other = row(&fixture, id);
             assert!(!other.main_checkout, "{}", other.title);
-            assert!(!other.tooltip_for_test().contains("main checkout"));
+            assert!(!other.tooltip_for_test().contains("Main checkout"));
         }
 
         // A later channel the user titled the same is not the checkout's:

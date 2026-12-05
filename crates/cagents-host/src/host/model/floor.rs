@@ -201,14 +201,10 @@ pub(in crate::host) fn restore_rollback_history(
 /// Pruning is maintenance, never a condition for opening the app. If a saved
 /// store cannot be inspected, keep the evidence until its next successful read.
 fn prune_history(recovering: Option<&HostSessionProof>) {
-    let result = (|| -> Result<(), String> {
-        if crate::upgrade::floor::load()?.records.is_empty() {
-            return Ok(());
-        }
-        let registry = Registry::open()?;
-        let referenced = registry.session_inventory(true)?;
-        crate::upgrade::floor::prune_unreferenced(&referenced, recovering)
-    })();
+    let result = crate::upgrade::floor::prune_unreferenced(
+        || Registry::open()?.session_inventory(true),
+        recovering,
+    );
     if let Err(error) = result {
         tracing::warn!(%error, "Stopped update history was kept until its panes can be inspected");
     }

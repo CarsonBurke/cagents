@@ -52,11 +52,6 @@ mod subagents;
 mod tests;
 mod tools;
 
-pub(super) fn hosted_transcript_scope(path: &std::path::Path, launch: &Launch) -> Option<String> {
-    antigravity_records::Records::for_launch_at(path.to_owned(), &launch.recipe)?
-        .scope(launch.session_id.as_deref()?)
-}
-
 /// What an agent calls a conversation it has not named yet, as Muse's own
 /// session list does.
 const PLACEHOLDER_TITLES: &[&str] = &["New session"];
@@ -75,8 +70,7 @@ const MAX_SEGMENT_IDS: usize = 4096;
 /// The approvals that may be open at once; an agent asking for more is
 /// refused rather than piling them up in front of the reader.
 const MAX_PERMISSIONS: usize = 64;
-/// The messages that may wait for the next turn, and the bytes their
-/// prompts may hold between them, inline images included.
+/// Bound recoverable input until it reaches the transport, including inline images.
 const MAX_QUEUED: usize = 32;
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 /// Let the actor retire an unconfirmed start before its command wait expires.
@@ -230,17 +224,24 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
 pub(super) fn create_antigravity_for_start(
     launch: &Launch,
     restore_confirmed: bool,
+    follows_choice: bool,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
-    create_antigravity_with_policy(launch, restore_confirmed, None)
+    create_antigravity_with_policy(launch, restore_confirmed, follows_choice, None)
 }
 
 pub(super) fn create_antigravity_with_policy(
     launch: &Launch,
     restore_confirmed: bool,
+    follows_choice: bool,
     previous: Option<&antigravity::StartupPermissionPolicy>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let records = antigravity_records::Records::for_launch(&launch.recipe);
-    let startup = antigravity::startup_for_chat(launch, records.as_ref(), restore_confirmed)?;
+    let startup = antigravity::startup_following_choice(
+        launch,
+        records.as_ref(),
+        restore_confirmed,
+        follows_choice,
+    )?;
     let mode = if startup.bypass {
         BYPASS
     } else {
@@ -258,11 +259,17 @@ pub(super) fn create_antigravity_with_policy(
     }
     let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
     if !adapter.bypass {
+        let start = spec.arguments.len();
         adapter.permission_settings = Some(antigravity::pin_permission_settings(
             launch,
             &mut spec.arguments,
             previous.and_then(|policy| policy.pinned.as_deref()),
         )?);
+        adapter.permission_arguments = spec.arguments[start..].to_vec();
+        adapter.asking_settings = adapter
+            .permission_settings
+            .as_ref()
+            .map(|settings| settings.document.clone());
     }
     adapter.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
         mode,
@@ -309,10 +316,12 @@ fn prepare_startup(
     spec.program = startup.program;
     spec.arguments = startup.arguments;
     let bypass = startup.bypass;
-    if bypass {
-        spec.arguments
-            .push(crate::agent::antigravity::BYPASS_SWITCH.into());
-    }
+    let permission_arguments = if bypass {
+        vec![crate::agent::antigravity::BYPASS_SWITCH.to_owned()]
+    } else {
+        Vec::new()
+    };
+    spec.arguments.extend(permission_arguments.iter().cloned());
     // An agent's launcher or shell startup may print to stdout; such a line
     // is skipped unless it hides a protocol frame.
     spec.stdout_noise = Some(rpc::embedded_frame);
@@ -340,6 +349,9 @@ fn prepare_startup(
             separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
                 && crate::agent::antigravity::selected_home(&launch.recipe.arguments)?.is_some(),
             bypass,
+            antigravity_launch: (launch.provider == crate::agent::Provider::Antigravity)
+                .then(|| launch.clone()),
+            permission_arguments,
             settings: [selection, mode.map(Setting::Mode)]
                 .into_iter()
                 .flatten()
@@ -414,6 +426,8 @@ struct Turn {
     /// which ends with the reply to the last.
     requests: Vec<u64>,
     first_request: u64,
+    /// The steer that was the sole outstanding prompt when new work arrived.
+    observed_steer: Option<u64>,
     /// A later steer may be refused. Hold the newest result from a prompt
     /// that did run until we know what happened to the later requests.
     latest_result: Option<PromptResult>,
@@ -437,15 +451,10 @@ enum TurnPhase {
 
 struct PromptResult {
     request: u64,
-    outcome: TurnOutcome,
+    outcome: Kind,
     /// The provider reported a stop reason, so no earlier prompt still
     /// owns foreground work once all later requests have answered.
     has_stop_reason: bool,
-}
-
-struct TurnOutcome {
-    kind: Kind,
-    notice: Option<String>,
 }
 
 /// Why the queue cannot be sent into a turn that answers a correlated run:
@@ -463,9 +472,9 @@ struct Queued {
     bytes: usize,
 }
 
-enum QueuedTurn {
-    AfterSettlement,
-    Staging(Vec<QueuedInput>),
+struct StagedQueue {
+    inputs: Vec<QueuedInput>,
+    bytes: usize,
 }
 
 /// A text stream being written into one item.
@@ -586,6 +595,8 @@ struct Acp {
     replay: Option<history::Replay>,
     antigravity_records: Option<antigravity_records::Records>,
     last_saved_antigravity_mode: Option<String>,
+    /// Whether that receipt says the reader chose the mode.
+    last_saved_chosen: bool,
     permission_settings: Option<antigravity::PermissionSettings>,
     antigravity_startup_policy: Option<antigravity::StartupPermissionPolicy>,
     /// Set once ready, then advanced only by an acknowledged mode request.
@@ -593,6 +604,25 @@ struct Acp {
     /// Whether the agent approves every tool request itself, which it shows
     /// no sign of: its mode stays the one it started in.
     bypass: bool,
+    /// The conversation's launch, kept to start Antigravity again with or
+    /// without its bypass switch, which lasts as long as the process.
+    antigravity_launch: Option<Launch>,
+    /// What this process's command line carries for its permission policy:
+    /// the bypass switch, or the private settings directory pinning Ask.
+    permission_arguments: Vec<String>,
+    /// The mode, by its meaning, the reader chose last, so a saved receipt
+    /// of it says it was their choice rather than the agent's own change.
+    chosen_mode: Option<String>,
+    /// A chosen mode across the bypass boundary, which takes a new process:
+    /// it is started once the running one is idle.
+    restart_to: Option<String>,
+    /// This adapter took over a conversation from a process it replaced in
+    /// place: the transcript already shows what `session/load` replays.
+    resumed_in_place: bool,
+    /// The private settings the conversation last asked under, which a
+    /// return from Always proceed keeps rather than reading the account's
+    /// settings again.
+    asking_settings: Option<std::sync::Arc<antigravity::SettingsDocument>>,
     calls: tools::Calls,
     subagents: subagents::Subagents,
     segment: Option<Segment>,
@@ -607,7 +637,10 @@ struct Acp {
     next_permission: u64,
     usage: chat::Usage,
     queued: Vec<Queued>,
-    queued_turn: Option<QueuedTurn>,
+    queued_turn_reserved: bool,
+    /// A reply can arrive before its request is fully written. Keep transport
+    /// custody separate from settlement, ordered by ACP request ID.
+    staged_queue: BTreeMap<u64, StagedQueue>,
     next_queued: u64,
     /// Names this adapter's queued messages apart from those of the one
     /// before it, whose queue went with its process: removing one of those
@@ -643,10 +676,17 @@ impl Acp {
             replay: None,
             antigravity_records: None,
             last_saved_antigravity_mode: None,
+            last_saved_chosen: false,
             permission_settings: None,
             antigravity_startup_policy: None,
             antigravity_authorized_mode: None,
             bypass: false,
+            antigravity_launch: None,
+            permission_arguments: Vec::new(),
+            chosen_mode: None,
+            restart_to: None,
+            resumed_in_place: false,
+            asking_settings: None,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
             segment: None,
@@ -659,7 +699,8 @@ impl Acp {
             next_permission: 0,
             usage: chat::Usage::default(),
             queued: Vec::new(),
-            queued_turn: None,
+            queued_turn_reserved: false,
+            staged_queue: BTreeMap::new(),
             next_queued: 0,
             queue_tag: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
         }
@@ -800,12 +841,21 @@ impl Acp {
     /// The modes the session offers, by what each means, in the profile's
     /// order; a mode the profile does not know follows in the agent's own.
     fn permission_modes(&self) -> Vec<String> {
-        // A conversation that approves everything cannot be put back to
-        // asking, since the switch lasts as long as the process.
-        if self.bypass {
+        // The bypass switch lasts as long as the process. Only a conversation
+        // that can be started again with or without it offers both sides.
+        let restarts = self.restarts();
+        if self.bypass && !restarts {
             return vec![BYPASS.to_owned()];
         }
         let mut modes = self.config.mode_ids();
+        if modes.is_empty() && self.bypass {
+            modes = self
+                .profile
+                .modes
+                .iter()
+                .map(|(own, _)| (*own).to_owned())
+                .collect();
+        }
         modes.sort_by_key(|mode| {
             self.profile
                 .modes
@@ -816,7 +866,162 @@ impl Acp {
         modes
             .iter()
             .map(|mode| self.profile.mode_meaning(mode).to_owned())
+            .chain(restarts.then(|| BYPASS.to_owned()))
             .collect()
+    }
+
+    /// Whether the conversation can move to a new process with or without
+    /// Antigravity's bypass switch: it is Antigravity's, named, and was
+    /// started from a launch this adapter kept.
+    fn restarts(&self) -> bool {
+        std::ptr::eq(self.profile, &antigravity::PROFILE)
+            && self.antigravity_launch.is_some()
+            && self.session.is_some()
+    }
+
+    /// Whether the running process has work that a restart must wait for.
+    fn restart_waits(&self) -> bool {
+        self.stage != Stage::Ready
+            || self.turn.is_some()
+            || self.activity.is_busy()
+            || !self.permissions.is_empty()
+            || self.subagents.working()
+            || self.setting_in_flight
+            || !self.settings.is_empty()
+            || self.queued_turn_reserved
+            || !self.staged_queue.is_empty()
+            || self.tracked_compaction.is_some()
+            || self.first_model_deadline.is_some()
+            || self
+                .pending
+                .values()
+                .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+    }
+
+    /// The status that says a mode change waits on the running turn.
+    fn restart_status(&self) -> Option<Event> {
+        Some(self.activity.status(self.restart_notice()?))
+    }
+
+    /// While a mode change waits on the turn, the turn's plain working
+    /// status says so; a more specific one, such as waiting on background
+    /// work, is kept.
+    fn annotate_restart(&self, step: &mut Step) {
+        let Some(notice) = self.restart_notice() else {
+            return;
+        };
+        for event in &mut step.events {
+            if let Event::Status { busy: true, detail } = event
+                && detail == "Working"
+            {
+                detail.clone_from(&notice);
+            }
+        }
+    }
+
+    /// What the reader is told while a mode change waits on the turn.
+    fn restart_notice(&self) -> Option<String> {
+        let mode = self.restart_to.as_deref()?;
+        Some(format!(
+            "{} switches to {} when this turn ends",
+            self.profile.label,
+            restart_mode_label(mode)
+        ))
+    }
+
+    /// Prepares the adapter for a new process in `restart_to`'s mode, handing
+    /// it what this one holds that outlives its process: the queue, the
+    /// conversation's name, usage and item numbering.
+    fn restarted(&mut self, target: &str) -> Result<super::ProviderRestart, String> {
+        let label = self.profile.label;
+        let mut launch = self
+            .antigravity_launch
+            .clone()
+            .ok_or_else(|| format!("{label} cannot be restarted from this conversation."))?;
+        let session = self
+            .session
+            .clone()
+            .ok_or_else(|| format!("{label} has not named this conversation yet."))?;
+        launch.session_id = Some(session);
+        let bypass = target == BYPASS;
+        if !bypass {
+            // Should the new process never confirm it, the saved receipt
+            // already asks, so a reopened conversation does not bypass.
+            self.guard_antigravity_mode_change(self.profile.own_mode(target))
+                .map_err(|error| {
+                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
+                })?;
+        }
+        let mut startup = (self.profile.launch)(&launch)?;
+        startup.bypass = bypass;
+        startup.settings = Settings {
+            model: self.config.current_model().map(str::to_owned),
+            reasoning: self.config.current_reasoning().map(str::to_owned),
+            mode: (!bypass).then(|| self.profile.own_mode(target).to_owned()),
+        };
+        let base = startup.arguments.clone();
+        let (_, mut fresh) = prepare_startup(
+            self.profile,
+            &launch,
+            startup,
+            self.antigravity_records.clone(),
+        )?;
+        fresh.asking_settings = self.asking_settings.clone();
+        if !bypass {
+            let mut arguments = base;
+            let start = arguments.len();
+            let settings = antigravity::pin_permission_settings(
+                &launch,
+                &mut arguments,
+                self.asking_settings.as_deref(),
+            )?;
+            fresh.asking_settings = Some(settings.document.clone());
+            fresh.permission_settings = Some(settings);
+            fresh.permission_arguments = arguments.split_off(start);
+        }
+        fresh.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
+            mode: target.to_owned(),
+            pinned: fresh
+                .permission_settings
+                .as_ref()
+                .map(|settings| settings.document.clone()),
+        });
+        fresh.resumed_in_place = true;
+        fresh.chosen_mode = Some(target.to_owned());
+        fresh.title = self.title.clone();
+        fresh.usage = self.usage.clone();
+        fresh.next_item = self.next_item;
+        fresh.first_prompt_started = self.first_prompt_started;
+        fresh.last_saved_antigravity_mode = self.last_saved_antigravity_mode.clone();
+        fresh.last_saved_chosen = self.last_saved_chosen;
+        fresh.commands = self.commands.clone();
+        fresh.next_queued = self.next_queued;
+        fresh.queue_tag = self.queue_tag.clone();
+        let mut initial = fresh.initialize()?;
+        // Nothing fallible follows: what moves cannot be lost to a failure.
+        fresh.segment_ids = std::mem::take(&mut self.segment_ids);
+        fresh.queued = std::mem::take(&mut self.queued);
+        // The process starts over; the queue it takes on does not.
+        initial
+            .events
+            .retain(|event| !matches!(event, Event::QueueChanged(_) | Event::Status { .. }));
+        initial.events.splice(
+            0..0,
+            [
+                Event::Ready(false),
+                fresh.activity.status(format!(
+                    "Restarting {label} in {}",
+                    restart_mode_label(target)
+                )),
+            ],
+        );
+        fresh.queue_changed(&mut initial);
+        Ok(super::ProviderRestart {
+            remove: self.permission_arguments.clone(),
+            add: fresh.permission_arguments.clone(),
+            adapter: Box::new(fresh),
+            initial,
+        })
     }
 
     /// What the reader is told the agent's mode `own` means: that nothing
@@ -845,8 +1050,9 @@ impl Acp {
             "default"
         };
         self.last_saved_antigravity_mode = records
-            .save_permission_mode(session, fallback)?
+            .save_permission_mode(session, fallback, false)?
             .then(|| fallback.into());
+        self.last_saved_chosen = false;
         Ok(())
     }
 
@@ -855,8 +1061,10 @@ impl Acp {
         else {
             return;
         };
+        let chosen = self.chosen_mode.as_deref() == Some(mode);
         if self.stage != Stage::Ready
             || self.last_saved_antigravity_mode.as_deref() == Some(mode)
+                && self.last_saved_chosen == chosen
             || self.setting_in_flight
                 && self.pending.values().any(|pending| {
                     matches!(
@@ -871,15 +1079,17 @@ impl Acp {
             return;
         }
 
-        let error = match records.save_permission_mode(session, mode) {
+        let error = match records.save_permission_mode(session, mode, chosen) {
             Ok(saved) => {
                 self.last_saved_antigravity_mode = saved.then(|| mode.to_owned());
+                self.last_saved_chosen = saved && chosen;
                 return;
             }
             Err(error) => error,
         };
         let fallback = if mode == "plan" { "plan" } else { "default" };
         let previous = self.last_saved_antigravity_mode.take();
+        self.last_saved_chosen = false;
         let protected = match previous.as_deref() {
             Some("plan") => true,
             Some("default") => fallback == "default",
@@ -891,7 +1101,7 @@ impl Acp {
             // An unsolicited change had no guard. Try to replace or clear the
             // older receipt before reporting a failure to save the new mode.
             if records
-                .save_permission_mode(session, fallback)
+                .save_permission_mode(session, fallback, false)
                 .is_ok_and(|saved| saved)
             {
                 self.last_saved_antigravity_mode = Some(fallback.into());
@@ -1253,6 +1463,11 @@ impl Acp {
             .map(|policy| policy.mode().to_owned());
         step.events.push(self.capabilities());
         step.events.push(Event::Ready(true));
+        // What was queued behind the turn the restart waited on goes now.
+        if self.resumed_in_place && !self.queued.is_empty() {
+            self.activity.set_reserved(true);
+            self.queued_turn_reserved = true;
+        }
         step.events.push(self.activity.status("Ready"));
     }
 
@@ -1272,6 +1487,12 @@ impl Acp {
         if busy {
             return Err(format!(
                 "{} is still working on the last message; wait for it or stop it.",
+                self.profile.label
+            ));
+        }
+        if self.restart_to.is_some() {
+            return Err(format!(
+                "{} is restarting to change its permission mode.",
                 self.profile.label
             ));
         }
@@ -1312,7 +1533,7 @@ impl Acp {
         Ok(step)
     }
 
-    fn begin_turn(&mut self, blocks: Vec<Value>, items: Vec<Item>, step: &mut Step) {
+    fn begin_turn(&mut self, blocks: Vec<Value>, items: Vec<Item>, step: &mut Step) -> u64 {
         let params = json!({"sessionId": self.session_id(), "prompt": blocks});
         let (id, frame) = self.request("session/prompt", params, Pending::Prompt);
         step.writes.push(frame);
@@ -1327,6 +1548,7 @@ impl Acp {
         self.turn = Some(Turn {
             requests: vec![id],
             first_request: id,
+            observed_steer: None,
             latest_result: None,
             queue_blocked_at: None,
             key: format!("acp-prompt:{}:{id}", self.session_id()),
@@ -1337,11 +1559,24 @@ impl Acp {
         step.events.extend(items.into_iter().map(Event::Item));
         TurnBoundary::Started.publish(&mut step.events);
         step.events.push(self.activity.status("Working"));
+        id
     }
 
     fn confirm_turn_start(activity: &mut ParentActivity, events: &mut Vec<Event>) {
         if activity.confirm_turn() {
             TurnBoundary::StartConfirmed.publish(events);
+        }
+    }
+
+    fn observe_prompt_work(&mut self, events: &mut Vec<Event>) {
+        Self::confirm_turn_start(&mut self.activity, events);
+        // Updates carry a session ID, but no prompt ID. Once older prompts
+        // have replied, fresh parent work can establish the remaining steer.
+        if let Some(turn) = &mut self.turn
+            && let [request] = turn.requests.as_slice()
+            && *request != turn.first_request
+        {
+            turn.observed_steer = Some(*request);
         }
     }
 
@@ -1410,8 +1645,14 @@ impl Acp {
             .iter()
             .map(|block| encoded_len(block, usize::MAX).unwrap_or_default())
             .sum::<usize>();
-        let held = self.queued.iter().map(|queued| queued.bytes).sum::<usize>();
-        if self.queued.len() >= MAX_QUEUED || held + bytes > MAX_QUEUED_BYTES {
+        let (count, held) = self.staged_queue.values().fold(
+            (
+                self.queued.len(),
+                self.queued.iter().map(|queued| queued.bytes).sum::<usize>(),
+            ),
+            |(count, held), staged| (count + staged.inputs.len(), held + staged.bytes),
+        );
+        if count >= MAX_QUEUED || held + bytes > MAX_QUEUED_BYTES {
             return Err(format!(
                 "{} has as many messages waiting as it can hold; wait for them to go, or remove one.",
                 self.profile.label
@@ -1510,11 +1751,19 @@ impl Acp {
             Self::confirm_turn_start(&mut self.activity, &mut step.events);
         }
         let cancelling = turn.phase == TurnPhase::Cancelling;
-        let refused_steer = request != turn.first_request && outcome.is_err();
         let blocks_queue = outcome
             .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
+        let refused_steer = request != turn.first_request
+            && outcome.is_err()
+            && (blocks_queue || turn.observed_steer != Some(request));
         let has_stop_reason = outcome.is_ok_and(|result| result["stopReason"].is_string());
-        let outcome = self.turn_outcome(outcome, cancelling);
+        let (outcome, notice) = self.turn_outcome(outcome, cancelling);
+        if let Some(message) = notice {
+            step.events.push(Event::Error {
+                message,
+                fatal: false,
+            });
+        }
         let turn = self.turn.as_mut().expect("active prompt");
         turn.requests.retain(|pending| *pending != request);
         if blocks_queue {
@@ -1522,20 +1771,14 @@ impl Acp {
         }
         // Antigravity may answer only one of several prompts after
         // session/cancel. The first exact cancellation confirms the Stop.
-        if cancelling && outcome.kind == Kind::Cancelled {
+        if cancelling && outcome == Kind::Cancelled {
             return self.end_turn(request, outcome, step);
         }
-        if refused_steer {
-            if let Some(message) = outcome.notice {
-                step.events.push(Event::Error {
-                    message,
-                    fatal: false,
-                });
-            }
-        } else if turn
-            .latest_result
-            .as_ref()
-            .is_none_or(|latest| latest.request < request)
+        if !refused_steer
+            && turn
+                .latest_result
+                .as_ref()
+                .is_none_or(|latest| latest.request < request)
         {
             turn.latest_result = Some(PromptResult {
                 request,
@@ -1553,8 +1796,12 @@ impl Acp {
         }
     }
 
-    fn turn_outcome(&self, outcome: Result<&Value, &Value>, cancelling: bool) -> TurnOutcome {
-        let (kind, notice) = match outcome {
+    fn turn_outcome(
+        &self,
+        outcome: Result<&Value, &Value>,
+        cancelling: bool,
+    ) -> (Kind, Option<String>) {
+        match outcome {
             Ok(result) => match result["stopReason"].as_str() {
                 Some("end_turn") => (Kind::Succeeded, None),
                 Some("cancelled") => (Kind::Cancelled, None),
@@ -1591,17 +1838,15 @@ impl Acp {
                 (Kind::Cancelled, None)
             }
             Err(error) => (Kind::Failed, Some(self.failure(error))),
-        };
-        TurnOutcome { kind, notice }
+        }
     }
 
-    fn end_turn(&mut self, request: u64, outcome: TurnOutcome, step: &mut Step) {
+    fn end_turn(&mut self, request: u64, kind: Kind, step: &mut Step) {
         let Some(turn) = self.turn.take() else {
             return;
         };
         self.activity.end_turn();
         self.segment = None;
-        let TurnOutcome { kind, notice } = outcome;
         let cancelling = turn.phase == TurnPhase::Cancelling;
         // Ending a steered turn can settle it through a different
         // prompt's receipt. The provider may never reply to the original.
@@ -1650,12 +1895,6 @@ impl Acp {
                 permission.subagent = Some(owner.to_owned());
             }
         }
-        if let Some(message) = notice {
-            step.events.push(Event::Error {
-                message,
-                fatal: false,
-            });
-        }
         TurnBoundary::Settled.publish(&mut step.events);
         // Keep the busy projection while a queued turn waits behind this
         // settlement. The actor cannot admit other work in that gap.
@@ -1664,10 +1903,15 @@ impl Acp {
         let queue_blocked = turn
             .queue_blocked_at
             .is_some_and(|blocked| request <= blocked || kind != Kind::Succeeded);
-        let follows = !queue_blocked && kind != Kind::Cancelled && !self.queued.is_empty();
+        // A mode change waiting on this turn goes first: the new process
+        // takes the queue and starts it once it is ready.
+        let follows = !queue_blocked
+            && kind != Kind::Cancelled
+            && !self.queued.is_empty()
+            && self.restart_to.is_none();
         if follows {
             self.activity.set_reserved(true);
-            self.queued_turn = Some(QueuedTurn::AfterSettlement);
+            self.queued_turn_reserved = true;
         } else {
             step.events
                 .push(self.activity.status(if kind == Kind::Cancelled {
@@ -1822,7 +2066,9 @@ impl Acp {
                 }
                 self.session = Some(id.clone());
                 self.replay = Some(history::Replay::default());
-                step.events.push(Event::HistoryLoading(true));
+                if !self.resumed_in_place {
+                    step.events.push(Event::HistoryLoading(true));
+                }
                 let (_, frame) = self.request(
                     "session/load",
                     json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
@@ -1853,6 +2099,11 @@ impl Acp {
                 );
             };
             self.session = Some(id.to_owned());
+        }
+        if self.resumed_in_place {
+            // The transcript already holds what was replayed.
+            self.replay = None;
+            self.calls.stop_running();
         }
         if let Some(mut replay) = self.replay.take() {
             // A step the saved conversation left running ended with the
@@ -1970,7 +2221,7 @@ impl Acp {
             step.events.extend(self.subagents.reopen_request(&call_id));
         }
         if live && !call_id.is_empty() && subagent.is_none() && !known_parent_call {
-            Self::confirm_turn_start(&mut self.activity, &mut step.events);
+            self.observe_prompt_work(&mut step.events);
         }
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);
@@ -2366,7 +2617,7 @@ impl Acp {
                         .iter()
                         .any(|event| matches!(event, Event::Item(_) | Event::TextDelta { .. }))
                 {
-                    Self::confirm_turn_start(&mut self.activity, &mut step.events);
+                    self.observe_prompt_work(&mut step.events);
                 }
             }
             "tool_call" | "tool_call_update" => {
@@ -2398,20 +2649,20 @@ impl Acp {
                 } else {
                     // Only an actual new parent call can establish this
                     // turn. Earlier calls and child work can continue here.
-                    if live
+                    let new_parent_call = live
                         && update["sessionUpdate"] == "tool_call"
                         && update["toolCallId"]
                             .as_str()
-                            .is_some_and(|id| !id.is_empty() && !self.calls.contains(id))
-                    {
-                        Self::confirm_turn_start(&mut self.activity, &mut step.events);
-                    }
+                            .is_some_and(|id| !id.is_empty() && !self.calls.contains(id));
                     if self.profile.subagents {
                         events.extend(self.subagents.invoked(update, live));
                     }
                     if let Some((id, content)) = self.calls.merge(true, update, questions) {
                         self.segment = None;
                         events.push(Event::Item(tool_item(id, content)));
+                    }
+                    if new_parent_call {
+                        self.observe_prompt_work(&mut step.events);
                     }
                     // A background command's own progress is not the agent
                     // at work; its end, or any other step, is.
@@ -2512,6 +2763,13 @@ impl Acp {
             _ => {}
         }
         match &mut self.replay {
+            // A replay into a transcript that already shows it adds only
+            // what the session says of itself now.
+            Some(_) if self.resumed_in_place => step.events.extend(
+                events
+                    .into_iter()
+                    .filter(|event| matches!(event, Event::Commands(_) | Event::Session { .. })),
+            ),
             Some(replay) => step
                 .events
                 .extend(events.into_iter().filter_map(|event| replay.absorb(event))),
@@ -2704,236 +2962,8 @@ fn tool_item(id: String, content: ItemContent) -> Item {
     }
 }
 
-impl Adapter for Acp {
-    fn expendable_write(&self, frame: &Value) -> bool {
-        frame["method"] == "session/list"
-            && frame["id"]
-                .as_u64()
-                .and_then(|id| self.pending.get(&id))
-                .is_some_and(|request| matches!(request, Pending::ListTitle { .. }))
-    }
-
-    fn antigravity_startup_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
-        self.antigravity_startup_policy.clone()
-    }
-
-    fn stopped_antigravity_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
-        let mut policy = self.antigravity_startup_policy.clone()?;
-        if let Some(mode) = self.antigravity_authorized_mode.as_ref() {
-            if !self.bypass
-                && self
-                    .config
-                    .current_mode()
-                    .map(|mode| self.shown_mode(mode))
-                    .as_ref()
-                    != Some(mode)
-            {
-                return None;
-            }
-            policy.mode.clone_from(mode);
-        }
-        Some(policy)
-    }
-
-    fn delegation_restriction(&self) -> Option<&'static str> {
-        self.permission_settings
-            .as_ref()
-            .and_then(|settings| settings.delegation_restriction)
-    }
-
-    fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
-        // ACP's queue lives here. A successor prompt cannot reach the
-        // provider before this actor processes the current turn's result.
-        self.command(Command::Interrupt)
-    }
-
-    fn queued_turn_pending(&self) -> bool {
-        matches!(self.queued_turn, Some(QueuedTurn::AfterSettlement))
-    }
-
-    fn defer_queued_turn(&mut self) {
-        debug_assert!(self.queued_turn_pending());
-        self.queued_turn = None;
-        self.activity.set_reserved(false);
-    }
-
-    fn prepare_queued_turn(&mut self) -> Result<Step, String> {
-        if !self.queued_turn_pending() || self.queued.is_empty() {
-            return Err("ACP has no reserved queued turn to prepare".into());
-        }
-        // Only this transition can consume the queue's admission reservation.
-        self.check_turn_admission(self.activity.turn_is_busy())?;
-        let (mut blocks, mut items) = (Vec::new(), Vec::new());
-        let mut staged = Vec::with_capacity(self.queued.len());
-        for queued in std::mem::take(&mut self.queued) {
-            blocks.extend(queued.blocks);
-            items.extend(queued.items);
-            staged.push(queued.input);
-        }
-        self.queued_turn = Some(QueuedTurn::Staging(staged));
-
-        let mut step = Step::default();
-        self.queue_changed(&mut step);
-        self.begin_turn(blocks, items, &mut step);
-        self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, &mut step);
-        Ok(step)
-    }
-
-    fn queued_turn_written(&mut self) {
-        debug_assert!(matches!(self.queued_turn, Some(QueuedTurn::Staging(_))));
-        self.queued_turn = None;
-    }
-
-    fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
-        let staged = match &self.queued_turn {
-            Some(QueuedTurn::Staging(inputs)) => inputs.as_slice(),
-            _ => &[],
-        };
-        Some(
-            staged
-                .iter()
-                .chain(self.queued.iter().map(|queued| &queued.input))
-                .map(QueuedInput::recovery)
-                .collect(),
-        )
-    }
-
-    fn initialize(&mut self) -> Result<Step, String> {
-        let (_, frame) = self.request(
-            "initialize",
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                // The agent works with its own tools; it asks cagents only
-                // to approve what its permission mode leaves to the reader.
-                "clientCapabilities": {
-                    "fs": {"readTextFile": false, "writeTextFile": false},
-                    "terminal": false,
-                    // Without forms, Antigravity 1.5.20 writes its questions
-                    // into the chat as numbered prose and ends the turn.
-                    "elicitation": {"form": {}},
-                },
-                "clientInfo": {
-                    "name": "cagents",
-                    "title": "cagents",
-                    "version": crate::build_version::PRODUCT,
-                },
-            }),
-            Pending::Initialize,
-        );
-        Ok(Step {
-            writes: vec![frame],
-            events: vec![
-                self.activity.status("Starting"),
-                // A new process starts with nothing queued: what an earlier
-                // one held went with it.
-                Event::QueueChanged(Vec::new()),
-            ],
-            ..Step::default()
-        })
-    }
-
-    fn initialization_pending(&self) -> bool {
-        !matches!(self.stage, Stage::Ready | Stage::Failed)
-    }
-
-    fn antigravity_login_version(&self) -> Option<&str> {
-        self.profile.rereads_sign_in.then_some(())?;
-        self.agent_version.as_deref()
-    }
-
-    fn first_model_pending(&self) -> bool {
-        self.first_model_deadline.is_some()
-    }
-
-    fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
-        self.first_model_deadline.map(MetadataWake::retry)
-    }
-
-    fn refresh_metadata(&mut self) -> Option<Step> {
-        self.first_model_deadline
-            .filter(|at| *at <= Instant::now())?;
-        let mut step = Step::default();
-        // A late reply could apply the settings after a prompt. Retire the
-        // session so the draft can retry with a fresh one.
-        self.fail_settings(
-            format!(
-                "{} did not confirm the first message's model settings in time.",
-                self.profile.label
-            ),
-            &mut step,
-        );
-        Some(step)
-    }
-
-    fn outcome_pending(&self) -> bool {
-        self.turn
-            .as_ref()
-            .is_some_and(|turn| turn.phase == TurnPhase::Cancelling)
-    }
-
-    fn answer_declines(&self, request_id: &str, action: &str) -> bool {
-        // The same reading of the action as answering it: an offered option
-        // by its kind, and otherwise the request cancelled.
-        self.permissions
-            .get(request_id)
-            .is_some_and(|permission| match &permission.asks {
-                Asks::Approval(options) => {
-                    match options.iter().find(|(option, _)| option == action) {
-                        Some((_, kind)) => kind.starts_with("reject"),
-                        None => action == "cancel",
-                    }
-                }
-                // Skipping a form refuses nothing the agent would do; it
-                // goes on without the answers.
-                Asks::Form { .. } => matches!(action, "decline" | "cancel"),
-            })
-    }
-
-    fn command_for_run(
-        &mut self,
-        run: crate::model::RunId,
-        command: Command,
-    ) -> Result<Step, String> {
-        if !matches!(
-            &command,
-            Command::Prompt {
-                mode: PromptMode::Send,
-                ..
-            }
-        ) {
-            return Err(format!(
-                "A correlated {} run requires one idle direct prompt",
-                self.profile.label
-            ));
-        }
-        // A prompt sent now takes what the reader's queue holds with it;
-        // the run must not answer for messages the reader never sent it.
-        if !self.queued.is_empty() {
-            return Err(format!(
-                "{} has the reader's queued messages to send first",
-                self.profile.label
-            ));
-        }
-        self.require_first_run_mode()?;
-        let mut step = self.command(command)?;
-        let turn = self
-            .turn
-            .as_mut()
-            .ok_or("The prompt did not start a turn")?;
-        turn.run = Some(run);
-        step.events.insert(
-            0,
-            RunActivity::Started {
-                key: turn.key.clone(),
-            }
-            .event(run),
-        );
-        // While it answers the run, the turn takes nothing steered into it.
-        step.events.push(self.capabilities());
-        Ok(step)
-    }
-
-    fn command(&mut self, command: Command) -> Result<Step, String> {
+impl Acp {
+    fn dispatch_command(&mut self, command: Command) -> Result<Step, String> {
         let label = self.profile.label;
         match command {
             Command::Prompt {
@@ -3146,21 +3176,56 @@ impl Adapter for Acp {
                 if self.stage != Stage::Ready {
                     return Err(format!("{label} is still starting its conversation."));
                 }
+                let mut step = Step::default();
+                // Antigravity takes bypass only as a switch of its process:
+                // crossing it starts the conversation again in a new one,
+                // once the running one is idle.
+                if (mode == BYPASS) != self.bypass {
+                    if !self.restarts() {
+                        return Err(if self.bypass {
+                            format!(
+                                "{label} was started to approve every action itself and can't be put back to asking. Start a new conversation to change that."
+                            )
+                        } else {
+                            format!("{label} does not offer the mode {mode:?}.")
+                        });
+                    }
+                    if mode != BYPASS
+                        && !self
+                            .profile
+                            .modes
+                            .iter()
+                            .any(|(_, meaning)| *meaning == mode)
+                    {
+                        return Err(format!("{label} does not offer the mode {mode:?}."));
+                    }
+                    // The new process records the choice once it confirms it.
+                    self.restart_to = Some(mode);
+                    if self.restart_waits() {
+                        step.events.extend(self.restart_status());
+                    }
+                    return Ok(step);
+                }
+                // Choosing the side the process is on withdraws a change
+                // still waiting for the turn to end.
+                let withdrawn = self.restart_to.take().is_some();
+                if withdrawn {
+                    step.events
+                        .push(self.activity.status(if self.activity.is_busy() {
+                            "Working"
+                        } else {
+                            "Ready"
+                        }));
+                }
+                self.chosen_mode = Some(mode.clone());
                 if self.bypass {
-                    return if mode == BYPASS {
-                        Ok(Step::default())
-                    } else {
-                        Err(format!(
-                            "{label} was started to approve every action itself and can't be put back to asking. Start a new conversation to change that."
-                        ))
-                    };
+                    return Ok(step);
                 }
                 let own = self.profile.own_mode(&mode).to_owned();
                 if !self.config.offers_mode(&own) {
                     return Err(format!("{label} does not offer the mode {mode:?}."));
                 }
                 self.settings.push_back(Setting::Mode(own));
-                let mut step = Step::default();
                 self.advance_settings(&mut step);
                 Ok(step)
             }
@@ -3296,6 +3361,243 @@ impl Adapter for Acp {
             }
         }
     }
+}
+
+impl Adapter for Acp {
+    fn expendable_write(&self, frame: &Value) -> bool {
+        frame["method"] == "session/list"
+            && frame["id"]
+                .as_u64()
+                .and_then(|id| self.pending.get(&id))
+                .is_some_and(|request| matches!(request, Pending::ListTitle { .. }))
+    }
+
+    fn antigravity_startup_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
+        self.antigravity_startup_policy.clone()
+    }
+
+    fn stopped_antigravity_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
+        let mut policy = self.antigravity_startup_policy.clone()?;
+        if let Some(mode) = self.antigravity_authorized_mode.as_ref() {
+            if !self.bypass
+                && self
+                    .config
+                    .current_mode()
+                    .map(|mode| self.shown_mode(mode))
+                    .as_ref()
+                    != Some(mode)
+            {
+                return None;
+            }
+            policy.mode.clone_from(mode);
+        }
+        Some(policy)
+    }
+
+    fn delegation_restriction(&self) -> Option<&'static str> {
+        self.permission_settings
+            .as_ref()
+            .and_then(|settings| settings.delegation_restriction)
+    }
+
+    fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
+        // ACP's queue lives here. A successor prompt cannot reach the
+        // provider before this actor processes the current turn's result.
+        self.command(Command::Interrupt)
+    }
+
+    fn queued_turn_pending(&self) -> bool {
+        self.queued_turn_reserved
+    }
+
+    fn defer_queued_turn(&mut self) {
+        debug_assert!(self.queued_turn_pending());
+        self.queued_turn_reserved = false;
+        self.activity.set_reserved(false);
+    }
+
+    fn prepare_queued_turn(&mut self) -> Result<Step, String> {
+        if !self.queued_turn_pending() || self.queued.is_empty() {
+            return Err("ACP has no reserved queued turn to prepare".into());
+        }
+        // Only this transition can consume the queue's admission reservation.
+        self.check_turn_admission(self.activity.turn_is_busy())?;
+        let (mut blocks, mut items) = (Vec::new(), Vec::new());
+        let mut staged = StagedQueue {
+            inputs: Vec::with_capacity(self.queued.len()),
+            bytes: 0,
+        };
+        for queued in std::mem::take(&mut self.queued) {
+            blocks.extend(queued.blocks);
+            items.extend(queued.items);
+            staged.inputs.push(queued.input);
+            staged.bytes += queued.bytes;
+        }
+        self.queued_turn_reserved = false;
+
+        let mut step = Step::default();
+        self.queue_changed(&mut step);
+        let request = self.begin_turn(blocks, items, &mut step);
+        self.staged_queue.insert(request, staged);
+        self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, &mut step);
+        Ok(step)
+    }
+
+    fn queued_turn_written(&mut self, request: u64) {
+        self.staged_queue.remove(&request);
+    }
+
+    fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
+        Some(
+            self.staged_queue
+                .values()
+                .flat_map(|staged| &staged.inputs)
+                .chain(self.queued.iter().map(|queued| &queued.input))
+                .map(QueuedInput::recovery)
+                .collect(),
+        )
+    }
+
+    fn initialize(&mut self) -> Result<Step, String> {
+        let (_, frame) = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                // The agent works with its own tools; it asks cagents only
+                // to approve what its permission mode leaves to the reader.
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "terminal": false,
+                    // Without forms, Antigravity 1.5.20 writes its questions
+                    // into the chat as numbered prose and ends the turn.
+                    "elicitation": {"form": {}},
+                },
+                "clientInfo": {
+                    "name": "cagents",
+                    "title": "cagents",
+                    "version": crate::build_version::PRODUCT,
+                },
+            }),
+            Pending::Initialize,
+        );
+        Ok(Step {
+            writes: vec![frame],
+            events: vec![
+                self.activity.status("Starting"),
+                // A new process starts with nothing queued: what an earlier
+                // one held went with it.
+                Event::QueueChanged(Vec::new()),
+            ],
+            ..Step::default()
+        })
+    }
+
+    fn initialization_pending(&self) -> bool {
+        !matches!(self.stage, Stage::Ready | Stage::Failed)
+    }
+
+    fn antigravity_login_version(&self) -> Option<&str> {
+        self.profile.rereads_sign_in.then_some(())?;
+        self.agent_version.as_deref()
+    }
+
+    fn first_model_pending(&self) -> bool {
+        self.first_model_deadline.is_some()
+    }
+
+    fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
+        self.first_model_deadline.map(MetadataWake::retry)
+    }
+
+    fn refresh_metadata(&mut self) -> Option<Step> {
+        self.first_model_deadline
+            .filter(|at| *at <= Instant::now())?;
+        let mut step = Step::default();
+        // A late reply could apply the settings after a prompt. Retire the
+        // session so the draft can retry with a fresh one.
+        self.fail_settings(
+            format!(
+                "{} did not confirm the first message's model settings in time.",
+                self.profile.label
+            ),
+            &mut step,
+        );
+        Some(step)
+    }
+
+    fn outcome_pending(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| turn.phase == TurnPhase::Cancelling)
+    }
+
+    fn answer_declines(&self, request_id: &str, action: &str) -> bool {
+        // The same reading of the action as answering it: an offered option
+        // by its kind, and otherwise the request cancelled.
+        self.permissions
+            .get(request_id)
+            .is_some_and(|permission| match &permission.asks {
+                Asks::Approval(options) => {
+                    match options.iter().find(|(option, _)| option == action) {
+                        Some((_, kind)) => kind.starts_with("reject"),
+                        None => action == "cancel",
+                    }
+                }
+                // Skipping a form refuses nothing the agent would do; it
+                // goes on without the answers.
+                Asks::Form { .. } => matches!(action, "decline" | "cancel"),
+            })
+    }
+
+    fn command_for_run(
+        &mut self,
+        run: crate::model::RunId,
+        command: Command,
+    ) -> Result<Step, String> {
+        if !matches!(
+            &command,
+            Command::Prompt {
+                mode: PromptMode::Send,
+                ..
+            }
+        ) {
+            return Err(format!(
+                "A correlated {} run requires one idle direct prompt",
+                self.profile.label
+            ));
+        }
+        // A prompt sent now takes what the reader's queue holds with it;
+        // the run must not answer for messages the reader never sent it.
+        if !self.queued.is_empty() {
+            return Err(format!(
+                "{} has the reader's queued messages to send first",
+                self.profile.label
+            ));
+        }
+        self.require_first_run_mode()?;
+        let mut step = self.command(command)?;
+        let turn = self
+            .turn
+            .as_mut()
+            .ok_or("The prompt did not start a turn")?;
+        turn.run = Some(run);
+        step.events.insert(
+            0,
+            RunActivity::Started {
+                key: turn.key.clone(),
+            }
+            .event(run),
+        );
+        // While it answers the run, the turn takes nothing steered into it.
+        step.events.push(self.capabilities());
+        Ok(step)
+    }
+
+    fn command(&mut self, command: Command) -> Result<Step, String> {
+        let mut step = self.dispatch_command(command)?;
+        self.annotate_restart(&mut step);
+        Ok(step)
+    }
 
     fn tracked_compaction(&mut self) -> Result<Step, String> {
         let step = self.command(Command::Compact)?;
@@ -3386,7 +3688,34 @@ impl Adapter for Acp {
         if scoped && let Some(run) = run {
             RunActivity::Scope.publish(run, &mut step.events);
         }
+        self.annotate_restart(&mut step);
         Ok(step)
+    }
+
+    fn take_restart(&mut self) -> Option<Result<super::ProviderRestart, String>> {
+        if self.restart_to.is_none() || self.restart_waits() {
+            return None;
+        }
+        let target = self.restart_to.take()?;
+        let restarted = self.restarted(&target);
+        if restarted.is_err() && !self.queued.is_empty() {
+            // The turn this change waited on held the queue back for it.
+            self.activity.set_reserved(true);
+            self.queued_turn_reserved = true;
+        }
+        Some(restarted)
+    }
+}
+
+/// What the reader calls Antigravity's mode `meaning`, as its picker says.
+fn restart_mode_label(meaning: &str) -> &str {
+    match meaning {
+        BYPASS => "Always proceed",
+        "default" => "Ask before edits",
+        "acceptEdits" => "Auto-accept edits",
+        "auto" => "Auto",
+        "plan" => "Plan",
+        other => other,
     }
 }
 

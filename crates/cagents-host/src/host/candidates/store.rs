@@ -1,0 +1,468 @@
+//! Candidate records and their timeline share a transaction. The database is
+//! independent of the workspace registry so older daemons leave it intact.
+
+use std::{path::Path, time::Duration};
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
+use serde::{Serialize, de::DeserializeOwned};
+use uuid::Uuid;
+
+use crate::{
+    candidates::{
+        Candidate, CandidateId, Event, EventKind, FeedbackDelivery, FeedbackReceipt, ListPage,
+        TimelinePage,
+    },
+    model::ChannelId,
+};
+
+use super::git::Observation;
+
+const SCHEMA_VERSION: u32 = 1;
+
+type Result<T> = std::result::Result<T, String>;
+
+pub(super) struct Store(Connection);
+
+fn database(error: impl std::fmt::Display) -> String {
+    format!("Candidate store: {error}")
+}
+
+fn decode<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+    let json: String = row.get(index)?;
+    serde_json::from_str(&json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
+    })
+}
+
+fn encode(value: &impl Serialize) -> Result<String> {
+    serde_json::to_string(value).map_err(database)
+}
+
+impl Store {
+    pub(super) fn open(path: &Path) -> Result<Self> {
+        crate::secure_file::prepare_private_sqlite_file(path).map_err(database)?;
+        let mut db = Connection::open(path).map_err(database)?;
+        db.busy_timeout(Duration::from_secs(1)).map_err(database)?;
+        // Check before changing journal mode or touching any rows. A downgrade
+        // can operate the rest of the daemon with the candidate store closed.
+        let version = |db: &Connection| {
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .map_err(database)
+        };
+        let newer = || database("this database requires a newer version of cagents");
+        if version(&db)? > SCHEMA_VERSION {
+            return Err(newer());
+        }
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(database)?;
+        match version(&tx)? {
+            0 => {
+                tx.execute_batch(
+                    "CREATE TABLE candidates (
+                        sequence INTEGER PRIMARY KEY,
+                        id TEXT NOT NULL UNIQUE,
+                        project TEXT NOT NULL,
+                        record TEXT NOT NULL,
+                        create_key TEXT NOT NULL,
+                        channel TEXT UNIQUE,
+                        head TEXT,
+                        base TEXT
+                    );
+                    CREATE INDEX candidates_project ON candidates(project, sequence);
+                    CREATE TABLE events (
+                        sequence INTEGER PRIMARY KEY,
+                        candidate TEXT NOT NULL REFERENCES candidates(id),
+                        at_ms INTEGER NOT NULL,
+                        kind TEXT NOT NULL,
+                        commit_oid TEXT,
+                        feedback_id TEXT UNIQUE,
+                        UNIQUE(candidate, commit_oid)
+                    );
+                    CREATE INDEX events_candidate ON events(candidate, sequence);",
+                )
+                .map_err(database)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(database)?;
+            }
+            SCHEMA_VERSION => {}
+            _ => return Err(newer()),
+        }
+        tx.commit().map_err(database)?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+            .map_err(database)?;
+        Ok(Self(db))
+    }
+
+    pub(super) fn candidate(&self, id: CandidateId) -> Result<Candidate> {
+        candidate(&self.0, id)
+    }
+
+    pub(super) fn created(&self, id: CandidateId, key: &str) -> Result<Option<Candidate>> {
+        self.0
+            .query_row(
+                "SELECT record, create_key FROM candidates WHERE id=?1",
+                [id.to_string()],
+                |row| Ok((decode(row, 0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(database)?
+            .map(|(candidate, saved)| {
+                if key == saved {
+                    Ok(candidate)
+                } else {
+                    Err("That candidate ID already names different work".into())
+                }
+            })
+            .transpose()
+    }
+
+    pub(super) fn create(&mut self, candidate: Candidate, key: &str) -> Result<Candidate> {
+        if let Some(existing) = self.created(candidate.id, key)? {
+            return Ok(existing);
+        }
+        let tx = self.0.transaction().map_err(database)?;
+        tx.execute(
+            "INSERT INTO candidates(id, project, record, create_key) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                candidate.id.to_string(),
+                candidate
+                    .project
+                    .to_str()
+                    .ok_or("The project path must be UTF-8")?,
+                encode(&candidate)?,
+                key
+            ],
+        )
+        .map_err(database)?;
+        event(&tx, &candidate, &EventKind::Created, None, None)?;
+        if let Some(author) = &candidate.author {
+            event(
+                &tx,
+                &candidate,
+                &EventKind::SessionLinked {
+                    agent: None,
+                    session: Some(author.session),
+                    status: crate::candidates::SessionStatus::Running,
+                },
+                None,
+                None,
+            )?;
+        }
+        tx.commit().map_err(database)?;
+        Ok(candidate)
+    }
+
+    pub(super) fn list(
+        &self,
+        project: Option<&Path>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<ListPage> {
+        let project = project
+            .map(|path| path.to_str().ok_or("The project path must be UTF-8"))
+            .transpose()?;
+        let sql = if project.is_some() {
+            "SELECT sequence, record FROM candidates WHERE sequence < ?1 AND project = ?3
+             ORDER BY sequence DESC LIMIT ?2"
+        } else {
+            "SELECT sequence, record FROM candidates WHERE sequence < ?1 AND ?3 IS NULL
+             ORDER BY sequence DESC LIMIT ?2"
+        };
+        let mut statement = self.0.prepare_cached(sql).map_err(database)?;
+        let mut rows = statement
+            .query_map(
+                params![before.unwrap_or(i64::MAX), limit as i64 + 1, project],
+                |row| Ok((row.get::<_, i64>(0)?, decode(row, 1)?)),
+            )
+            .map_err(database)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(database)?;
+        let earlier = earlier(&mut rows, limit, |(cursor, _)| *cursor);
+        Ok(ListPage {
+            candidates: rows.into_iter().map(|(_, record)| record).collect(),
+            earlier,
+        })
+    }
+
+    pub(super) fn timeline(
+        &self,
+        id: CandidateId,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<TimelinePage> {
+        let candidate = self.candidate(id)?;
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT sequence, at_ms, kind FROM events
+                 WHERE candidate=?1 AND sequence < ?2 ORDER BY sequence DESC LIMIT ?3",
+            )
+            .map_err(database)?;
+        let mut events = statement
+            .query_map(
+                params![id.to_string(), before.unwrap_or(i64::MAX), limit as i64 + 1],
+                read_event,
+            )
+            .map_err(database)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(database)?;
+        let earlier = earlier(&mut events, limit, |event| event.sequence);
+        events.reverse();
+        Ok(TimelinePage {
+            events,
+            earlier,
+            through_ms: before.is_none().then_some(candidate.updated_ms),
+        })
+    }
+
+    /// Apply a record change and append its events together. Only new activity
+    /// advances the timestamp used by the last-viewed indicator.
+    pub(super) fn edit(
+        &mut self,
+        id: CandidateId,
+        edit: impl FnOnce(&mut Candidate) -> Result<Vec<EventKind>>,
+    ) -> Result<Candidate> {
+        let tx = self.0.transaction().map_err(database)?;
+        let mut candidate = candidate(&tx, id)?;
+        let events = edit(&mut candidate)?;
+        if !events.is_empty() {
+            touch(&mut candidate);
+            for kind in &events {
+                event(&tx, &candidate, kind, None, None)?;
+            }
+        }
+        save(&tx, &candidate)?;
+        tx.commit().map_err(database)?;
+        Ok(candidate)
+    }
+
+    pub(super) fn branch_tips(&self, id: CandidateId) -> Result<Option<(String, String)>> {
+        self.0
+            .query_row(
+                "SELECT head, base FROM candidates WHERE id=?1",
+                [id.to_string()],
+                |row| Ok(Option::zip(row.get(0)?, row.get(1)?)),
+            )
+            .map_err(database)
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        id: CandidateId,
+        previous: Option<&(String, String)>,
+        observed: Observation,
+    ) -> Result<()> {
+        if self.branch_tips(id)?.as_ref() != previous {
+            return Ok(());
+        }
+        let tx = self.0.transaction().map_err(database)?;
+        let mut candidate = candidate(&tx, id)?;
+        touch(&mut candidate);
+        let mut changed = false;
+        for oid in observed.commits {
+            let kind = EventKind::Commit { oid: oid.clone() };
+            changed |= event(&tx, &candidate, &kind, Some(&oid), None)?.is_some();
+        }
+        if changed {
+            save(&tx, &candidate)?;
+        }
+        tx.execute(
+            "UPDATE candidates SET head=?2, base=?3 WHERE id=?1",
+            params![id.to_string(), observed.head, observed.base],
+        )
+        .map_err(database)?;
+        tx.commit().map_err(database)
+    }
+
+    pub(super) fn by_channel(&self, channel: ChannelId) -> Result<Option<Candidate>> {
+        self.0
+            .query_row(
+                "SELECT record FROM candidates WHERE channel=?1",
+                [channel.to_string()],
+                |row| decode(row, 0),
+            )
+            .optional()
+            .map_err(database)
+    }
+
+    pub(super) fn reserve_channel(&mut self, id: CandidateId, channel: ChannelId) -> Result<()> {
+        let tx = self.0.transaction().map_err(database)?;
+        let mut candidate = candidate(&tx, id)?;
+        candidate.channel = Some(channel);
+        tx.execute(
+            "UPDATE candidates SET channel=?2, record=?3 WHERE id=?1",
+            params![id.to_string(), channel.to_string(), encode(&candidate)?],
+        )
+        .map_err(database)?;
+        tx.commit().map_err(database)
+    }
+
+    pub(super) fn begin_feedback(
+        &mut self,
+        id: CandidateId,
+        feedback_id: Uuid,
+        kind: EventKind,
+    ) -> Result<Event> {
+        let tx = self.0.transaction().map_err(database)?;
+        let mut candidate = candidate(&tx, id)?;
+        let existing = tx
+            .query_row(
+                "SELECT candidate, sequence, at_ms, kind FROM events WHERE feedback_id=?1",
+                [feedback_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        Event {
+                            sequence: row.get(1)?,
+                            at_ms: row.get(2)?,
+                            kind: decode(row, 3)?,
+                        },
+                    ))
+                },
+            )
+            .optional()
+            .map_err(database)?;
+        if let Some((owner, existing)) = existing {
+            let mut comparable = existing.kind.clone();
+            if let EventKind::Feedback { delivery, .. } = &mut comparable {
+                *delivery = FeedbackDelivery::Pending;
+            }
+            return if owner == id.to_string() && comparable == kind {
+                Ok(existing)
+            } else {
+                Err("That feedback ID already names different feedback".into())
+            };
+        }
+        touch(&mut candidate);
+        let sequence = event(&tx, &candidate, &kind, None, Some(feedback_id))?
+            .ok_or("The feedback event was not recorded")?;
+        save(&tx, &candidate)?;
+        tx.commit().map_err(database)?;
+        Ok(Event {
+            sequence,
+            at_ms: candidate.updated_ms,
+            kind,
+        })
+    }
+
+    pub(super) fn finish_feedback(
+        &mut self,
+        id: CandidateId,
+        mut written: Event,
+        delivery: FeedbackDelivery,
+    ) -> Result<FeedbackReceipt> {
+        let tx = self.0.transaction().map_err(database)?;
+        let mut candidate = candidate(&tx, id)?;
+        let EventKind::Feedback {
+            delivery: previous, ..
+        } = &mut written.kind
+        else {
+            return Err("The saved event is not feedback".into());
+        };
+        if *previous != delivery {
+            *previous = delivery.clone();
+            touch(&mut candidate);
+            tx.execute(
+                "UPDATE events SET kind=?2 WHERE sequence=?1",
+                params![written.sequence, encode(&written.kind)?],
+            )
+            .map_err(database)?;
+            use crate::candidates::SessionStatus;
+            let link = match &delivery {
+                FeedbackDelivery::Started { agent, session } => {
+                    Some((*agent, *session, SessionStatus::Pending))
+                }
+                FeedbackDelivery::FailedToStart { agent, .. } => {
+                    Some((*agent, None, SessionStatus::Ended))
+                }
+                _ => None,
+            };
+            if let Some((agent, session, status)) = link {
+                event(
+                    &tx,
+                    &candidate,
+                    &EventKind::SessionLinked {
+                        agent: Some(agent),
+                        session,
+                        status,
+                    },
+                    None,
+                    None,
+                )?;
+            }
+            save(&tx, &candidate)?;
+        }
+        tx.commit().map_err(database)?;
+        Ok(FeedbackReceipt {
+            event: written,
+            delivery,
+        })
+    }
+}
+
+fn earlier<T>(rows: &mut Vec<T>, limit: usize, cursor: impl FnOnce(&T) -> i64) -> Option<i64> {
+    if rows.len() <= limit {
+        return None;
+    }
+    rows.pop();
+    rows.last().map(cursor)
+}
+
+fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {
+    Ok(Event {
+        sequence: row.get(0)?,
+        at_ms: row.get(1)?,
+        kind: decode(row, 2)?,
+    })
+}
+
+fn candidate(db: &Connection, id: CandidateId) -> Result<Candidate> {
+    db.query_row(
+        "SELECT record FROM candidates WHERE id=?1",
+        [id.to_string()],
+        |row| decode(row, 0),
+    )
+    .optional()
+    .map_err(database)?
+    .ok_or_else(|| format!("Candidate {id} was not found"))
+}
+
+fn save(tx: &Transaction<'_>, candidate: &Candidate) -> Result<()> {
+    tx.execute(
+        "UPDATE candidates SET record=?2 WHERE id=?1",
+        params![candidate.id.to_string(), encode(candidate)?],
+    )
+    .map_err(database)?;
+    Ok(())
+}
+
+fn touch(candidate: &mut Candidate) {
+    candidate.updated_ms = crate::chat::now_ms()
+        .unwrap_or_default()
+        .max(candidate.updated_ms.saturating_add(1));
+}
+
+fn event(
+    tx: &Transaction<'_>,
+    candidate: &Candidate,
+    kind: &EventKind,
+    oid: Option<&str>,
+    feedback: Option<Uuid>,
+) -> Result<Option<i64>> {
+    let inserted = tx
+        .prepare_cached(
+            "INSERT INTO events(candidate, at_ms, kind, commit_oid, feedback_id)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(candidate, commit_oid) DO NOTHING",
+        )
+        .map_err(database)?
+        .execute(params![
+            candidate.id.to_string(),
+            candidate.updated_ms,
+            encode(kind)?,
+            oid,
+            feedback.map(|id| id.to_string())
+        ])
+        .map_err(database)?;
+    Ok((inserted > 0).then(|| tx.last_insert_rowid()))
+}

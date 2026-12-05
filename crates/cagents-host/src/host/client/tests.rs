@@ -3,6 +3,38 @@ use std::path::PathBuf;
 use super::*;
 use crate::model::TerminalId;
 
+#[test]
+fn command_run_refuses_an_unavailable_command_without_launching() {
+    let (_proof, host) = panic_test_host("command-core");
+    let directory = crate::fixture_tempdir().unwrap();
+    let registry =
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+    host.lock().unwrap().install_model(registry);
+    let command = uuid::Uuid::new_v4();
+    let request = ClientRequest::Command {
+        authority: crate::agent_execution::Authority::default(),
+        operation: crate::commands::Request::Run(crate::commands::RunRequest {
+            command,
+            revision: 1,
+            subject: None,
+            input: None,
+            project: None,
+            agent: None,
+            idempotency_key: uuid::Uuid::new_v4(),
+            account: None,
+        }),
+    };
+    let (response, events, shutdown) = process_request(&host, 1, request).unwrap();
+    assert_eq!(
+        response,
+        ServerResponse::Command(crate::commands::Response::Refused(
+            crate::commands::RunError::CommandUnavailable { command },
+        )),
+    );
+    assert!(events.is_empty());
+    assert!(!shutdown);
+}
+
 mod reconnect_output {
     use super::*;
     use crate::{
@@ -486,8 +518,13 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
         for request in [
             ClientRequest::ChatList,
             ClientRequest::ChatCloseRetained { session: source },
+            ClientRequest::ShutdownV1 {
+                version: SHUTDOWN_VERSION,
+                operation: ShutdownOperation::Preflight,
+            },
         ] {
             let startup = chat_startup_request(&request);
+            let shutdown = matches!(request, ClientRequest::ShutdownV1 { .. });
             let failure = process_request(&host, 0, request).unwrap_err();
             assert_eq!(failure.retryable, startup);
             assert_eq!(
@@ -500,8 +537,10 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
             );
             assert_eq!(
                 failure.message,
-                if ordinary_exit {
-                    "Ordinary daemon exit is waiting for exact original child cleanup; only inspection and explicit checked Close remain available"
+                if ordinary_exit && shutdown {
+                    "The daemon is already shutting down. It is waiting for its session processes to exit. Run `cagents daemon status` to check progress."
+                } else if ordinary_exit {
+                    "The daemon is already shutting down. It is waiting for its session processes to exit."
                 } else {
                     "Daemon upgrade/shutdown is committed; no further control mutations are accepted"
                 }
@@ -700,6 +739,49 @@ fn await_exclusive_queue(gate: &ControlGate) {
         );
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queued_account_switch_is_refused_if_the_workspace_is_reopening() {
+    let (proof, host) = panic_test_host("queued-account-switch");
+    let (source, mut replacement) = account_switch_sessions(proof);
+    replacement
+        .launch
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), "/alternate-account".into());
+    assert!(crate::chat::is_account_recovery(&source, &replacement));
+    let gate = control_gate(&host);
+    thread::scope(|scope| {
+        let slow = gate.shared();
+        let switch = scope.spawn(|| {
+            process_request(
+                &host,
+                1,
+                ClientRequest::ChatRecoverAccount {
+                    source,
+                    replacement,
+                    idle_generation: Some(3),
+                    execution_environment: Default::default(),
+                },
+            )
+        });
+        await_exclusive_queue(&gate);
+        host.lock().unwrap().workspace_reopening = true;
+        drop(slow);
+
+        let failure = switch.join().unwrap().unwrap_err();
+        assert_eq!(failure.code, ProtocolErrorCode::NotAdmitted);
+        assert!(failure.retryable);
+        assert_eq!(
+            failure.message,
+            crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE
+        );
+        let state = host.lock().unwrap();
+        assert!(state.chats.is_empty());
+        assert!(state.chat_spawning.is_empty());
+    });
 }
 
 #[test]

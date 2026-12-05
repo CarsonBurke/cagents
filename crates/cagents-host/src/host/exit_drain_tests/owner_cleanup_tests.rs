@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     terminal::TerminalHandle,
     terminal_ipc::{ShutdownState, TerminalCloseResult},
 };
@@ -16,6 +17,16 @@ static NEXT_WORKER: Mutex<Option<PausedWorker>> = Mutex::new(None);
 struct PausedWorker {
     arrived: mpsc::Sender<()>,
     resume: mpsc::Receiver<()>,
+}
+
+fn pause_next_worker() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (arrived, observed) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    *NEXT_WORKER.lock().unwrap() = Some(PausedWorker {
+        arrived,
+        resume: release,
+    });
+    (observed, resume)
 }
 
 pub(in crate::host) fn observe_owner_cleanup_spawn() -> io::Result<()> {
@@ -172,6 +183,94 @@ fn exhausted_cleanup_retries_after_cooldown() {
     );
 }
 
+#[test]
+fn cli_can_check_and_close_a_terminal_during_shutdown() {
+    use crate::host::{fixture_test, user_fixture};
+
+    const OWNER: &str = "CAGENTS_TEST_DRAIN_CLI_OWNER";
+    const TERMINAL: &str = "draining-terminal";
+    let helper = std::env::var_os(fixture_test::MATCHED_HELPER)
+        .expect("run the host test through the build gate");
+    let cli = PathBuf::from(&helper).with_file_name("cagents");
+    if let Ok(owner) = std::env::var(OWNER) {
+        let admission = fixture_test::synthetic_user_admission(owner.parse().unwrap(), &cli);
+        let paths = RuntimePaths::discover().unwrap();
+        let (host, completed, running) = run_host_with_admission(admission);
+        let mut rpc = Rpc::connect(&paths.socket);
+        let (terminal_id, mut root_pin, mut holder_pin) =
+            spawn_terminal(&std::env::current_dir().unwrap(), &host, &mut rpc);
+        let (observed, resume) = pause_next_worker();
+        assert_eq!(
+            rpc.request(ClientRequest::Shutdown).unwrap(),
+            ServerResponse::ShutdownAccepted
+        );
+        // Hold the first attempt before it closes the terminal. Neither the
+        // cooldown nor a race with the worker can supply CLI close success.
+        observed.recv_timeout(EVENTUALLY).unwrap();
+        fs::write("terminal.tmp", terminal_id.to_string()).unwrap();
+        fs::rename("terminal.tmp", TERMINAL).unwrap();
+        assert_eq!(io::stdin().read_line(&mut String::new()).unwrap(), 0);
+        let closed_during_drain = !host.lock().unwrap().terminals.contains_key(&terminal_id);
+        resume.send(()).unwrap();
+        completed.recv_timeout(EVENTUALLY).unwrap().unwrap();
+        running.join().unwrap();
+        root_pin.prove_reaped();
+        holder_pin.prove_reaped();
+        assert!(closed_during_drain, "the CLI did not retire the terminal");
+        return;
+    }
+    if !user_fixture::enter_with_env([(fixture_test::MATCHED_HELPER, helper)]) {
+        return;
+    }
+
+    let mut daemon = TestChild(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+            .env(OWNER, std::process::id().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| {
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        Path::new(TERMINAL).exists()
+    });
+    let terminal_id = fs::read_to_string(TERMINAL).unwrap();
+    let run_cli = |args: &[&str], timeout_secs| {
+        SystemProcessExecutor.execute(
+            &CommandSpec::new(&cli)
+                .args(args.iter().copied())
+                .timeout(Duration::from_secs(timeout_secs))
+                .output_limits(64 * 1024, 64 * 1024),
+            &CancellationToken::new(),
+        )
+    };
+    let status = run_cli(&["--json", "daemon", "status"], 10);
+    let stop = run_cli(&["daemon", "stop"], 10);
+    let close = run_cli(&["--json", "terminal", "close", &terminal_id], 30);
+    drop(daemon.0.stdin.take());
+    wait_for(|| daemon.0.try_wait().unwrap().is_some());
+
+    let status = status.unwrap();
+    assert!(status.success, "{status:?}");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["data"]["shutdown"]["state"], "draining");
+    let stop = stop.unwrap();
+    assert_eq!(stop.exit_code, Some(1), "{stop:?}");
+    let stderr = String::from_utf8(stop.stderr).unwrap();
+    assert!(
+        stderr.contains("The daemon is already shutting down. It is waiting for its session processes to exit. Run `cagents daemon status` to check progress."),
+        "{stderr}"
+    );
+    let close = close.unwrap();
+    assert!(close.success, "{close:?}");
+    let close: serde_json::Value = serde_json::from_slice(&close.stdout).unwrap();
+    assert_eq!(close["data"]["closed"], true);
+    assert_eq!(close["data"]["terminal_id"], terminal_id);
+    assert!(daemon.0.wait().unwrap().success());
+}
+
 #[derive(Clone, Copy)]
 enum Recovery {
     CheckedClose,
@@ -235,12 +334,7 @@ fn exhausted_cleanup_recovers(name: &str, recovery: Recovery) {
         fresh.request(ClientRequest::DaemonStatus).unwrap(),
         ServerResponse::DaemonStatus(status) if status.shutdown == Some(failed)
     ));
-    let (arrived, observed) = mpsc::channel();
-    let (resume, release) = mpsc::channel();
-    *NEXT_WORKER.lock().unwrap() = Some(PausedWorker {
-        arrived,
-        resume: release,
-    });
+    let (observed, resume) = pause_next_worker();
     match recovery {
         Recovery::CheckedClose | Recovery::TerminalClose => {
             assert!(matches!(
@@ -306,8 +400,14 @@ fn exhausted_cleanup_recovers(name: &str, recovery: Recovery) {
     observed.recv_timeout(EVENTUALLY).unwrap();
     let starts = ATTEMPT_STARTS.lock().unwrap().take().unwrap();
     assert_eq!(starts.len(), 4);
+    let retry_delay = starts[3] - starts[2];
     if matches!(recovery, Recovery::Cooldown) {
-        assert!(starts[3] - starts[2] >= Duration::from_secs(30));
+        assert!(retry_delay >= OwnerCleanupRetries::COOLDOWN);
+    } else {
+        assert!(
+            retry_delay < OwnerCleanupRetries::COOLDOWN,
+            "the trigger did not start a retry before the cooldown ({retry_delay:?})"
+        );
     }
     if matches!(recovery, Recovery::Retirement) {
         assert!(SAW_RETIREMENT_WAKE.load(Ordering::Relaxed));

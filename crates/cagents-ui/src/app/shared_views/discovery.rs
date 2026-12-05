@@ -455,8 +455,10 @@ impl Cagents {
             None,
             ScopeDiscovery {
                 scopes,
-                worktree_cards,
-                channeled,
+                cards: ScopeCards {
+                    worktree_cards,
+                    channeled,
+                },
             },
             true,
             phase,
@@ -642,8 +644,8 @@ impl Cagents {
     }
 
     /// Brings the kept worktree scopes up to date with what changed since
-    /// they were last followed, or says why they must be discovered again:
-    /// the topology or a key set was replaced, or a journal lost track.
+    /// they were last followed, or says which input was replaced. A journal
+    /// overflow loses which scopes settled, with their discovery still valid.
     fn follow_worktrees(
         &self,
         worktrees: &mut Worktrees,
@@ -651,12 +653,6 @@ impl Cagents {
         cards: &mut CardWorktrees,
         settlement: &Settlement,
     ) -> Result<(), &'static str> {
-        let (Some(initialized), Some(baseline)) = (
-            settlement.initialized.changed.as_ref(),
-            settlement.baseline.changed.as_ref(),
-        ) else {
-            return Err("too many seeded or settled scopes changed");
-        };
         if worktrees.topology != topology.revision {
             return Err("topology");
         }
@@ -672,8 +668,28 @@ impl Cagents {
                 worktrees.change(self, scope, |sources| sources.cards = held);
             }
         }
-        for scope in initialized.iter().chain(baseline) {
-            worktrees.settle(self, scope.clone());
+        match (
+            &settlement.initialized.changed,
+            &settlement.baseline.changed,
+        ) {
+            (Some(initialized), Some(baseline)) => {
+                for scope in initialized.iter().chain(baseline) {
+                    worktrees.settle(self, scope.clone());
+                }
+            }
+            _ => {
+                // A startup can admit thousands of views at once. Recheck
+                // settlement without reconstructing the paths or their sources.
+                worktrees.unsettled = worktrees
+                    .sources
+                    .keys()
+                    .filter(|scope| {
+                        !self.shared_views.initialized.contains(*scope)
+                            || !self.shared_views.baseline.contains_key(*scope)
+                    })
+                    .cloned()
+                    .collect();
+            }
         }
         Ok(())
     }
@@ -784,7 +800,7 @@ impl Cagents {
                 expected.entry(scope).or_default().1 = true;
             }
         }
-        for (_, path) in &rediscovered.worktree_cards {
+        for (_, path) in &rediscovered.cards.worktree_cards {
             if let Some(scope) = topology.worktree_scope(path) {
                 expected.entry(scope).or_default().2 = true;
             }
@@ -2040,11 +2056,8 @@ mod tests {
         assert_followed(&app, reused, &scope);
     }
 
-    /// Settling more scopes than a journal holds between two passes makes
-    /// the next discover every scope again, which then agrees with a
-    /// rediscovery as every pass must.
     #[test]
-    fn an_overflowing_journal_discovers_every_scope_again() {
+    fn an_overflowing_journal_rechecks_settlement_without_rediscovering_scopes() {
         let (mut app, _, _directory) = large_workspace(&SMALL);
         app.persist();
         let kept = app.shared_views.discovery.worktrees.as_ref().unwrap();
@@ -2054,7 +2067,7 @@ mod tests {
             app.shared_views.baseline.remove(scope);
         }
         project(&mut app);
-        app.shared_views.scope_discovery_count.set(0);
+        let reused = reset_discovery_counts(&app);
         let repository = app.sidebar_model.projects[0].repository.clone();
         let views = &mut app.shared_views;
         for index in 0..=settlement::JOURNAL_LIMIT {
@@ -2066,18 +2079,49 @@ mod tests {
                 Vec::new(),
             );
         }
-        // Past the journal's end, so only a rediscovery sees them settle.
+        // Past the journal's end, so the kept scopes must check their keys.
         for scope in unsettled {
             views.initialize(scope, Vec::new());
         }
         project(&mut app);
-        assert_eq!(app.shared_views.scope_discovery_count.get(), 1);
+        assert_eq!(app.shared_views.scope_discovery_count.get(), 0);
         project(&mut app);
-        assert_eq!(
-            app.shared_views.scope_discovery_count.get(),
-            1,
-            "then followed"
-        );
+        assert_eq!(app.shared_views.scope_discovery_count.get(), 0);
+        assert_eq!(app.shared_views.discovery.reused, reused + 2);
+    }
+
+    #[test]
+    fn startup_admission_compares_historical_views_without_discovery() {
+        let (mut app, channels, _directory) = large_workspace(&SMALL);
+        assert_eq!(app.durable.active_channel, Some(channels[0]));
+        let active = Scope::Channel(channels[0]);
+        let repository = app.sidebar_model.projects[0].repository.clone();
+        app.workspace_model
+            .views
+            .extend((0..=settlement::JOURNAL_LIMIT).map(|index| {
+                View::empty(Scope::Worktree {
+                    repository: repository.clone(),
+                    path: PathBuf::from(format!("/w/previous/{index}")),
+                })
+            }));
+        let historical = app.workspace_model.views.last().unwrap().scope.clone();
+        app.active_workspace = Some("/w/app".into());
+        app.shared_views.initialized = Default::default();
+        app.shared_views.baseline = Default::default();
+        app.shared_views.discovery = Default::default();
+        let panes = app.local_views().panes.remove(&active).unwrap();
+        app.shared_views.initialize(active, panes);
+        reset_discovery_counts(&app);
+
+        let kept = app.kept_view_topology();
+        app.admit_existing_views_with_topology(None, Some(&kept.scope_topology()));
+        assert!(app.shared_views.initialized.contains(&historical));
+        assert!(app.shared_views.initialized.len() > settlement::JOURNAL_LIMIT);
+        assert_eq!(app.shared_views.scope_discovery_count.get(), 0);
+
+        let projected = app.kept_local_views();
+        assert!(!projected.scopes.contains(&historical));
+        assert_eq!(app.shared_views.scope_discovery_count.get(), 1);
     }
 
     /// The save a channel click defers reuses what the last save discovered,

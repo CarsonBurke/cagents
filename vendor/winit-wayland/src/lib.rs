@@ -102,10 +102,15 @@ pub trait HasXdgSurfaceHandle {
     fn xdg_surface_handle(&self) -> Result<XdgSurfaceHandle<'_>, HandleError>;
 }
 
+pub use seat::keyboard::KeyboardLayout;
+
 /// Additional methods on [`Window`] that are specific to Wayland.
 ///
 /// [`Window`]: crate::window::Window
 pub trait WindowExtWayland {
+    /// Returns the active keyboard map last reported for the window.
+    fn keyboard_layout(&self) -> Option<KeyboardLayout>;
+
     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
 
@@ -115,6 +120,10 @@ pub trait WindowExtWayland {
 }
 
 impl WindowExtWayland for dyn CoreWindow + '_ {
+    fn keyboard_layout(&self) -> Option<KeyboardLayout> {
+        self.cast_ref::<Window>()?.keyboard_layout()
+    }
+
     #[inline]
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
         self.cast_ref::<Window>()?.xdg_toplevel()

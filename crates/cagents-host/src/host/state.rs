@@ -335,6 +335,7 @@ pub(crate) struct HostState {
     pub(super) automations: Option<super::automations::Handle>,
     /// Answers Work board reads; absent before startup and after shutdown.
     pub(super) work: Option<super::work::Handle>,
+    pub(super) candidates: Option<super::candidates::Handle>,
     /// Recent parsed Codex transcripts shared by the daemon's request workers.
     pub(super) rollouts: Arc<super::agent_execution::Rollouts>,
     /// The connections watching the device's load, and its sampler.
@@ -425,6 +426,8 @@ pub(crate) struct HostState {
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
     pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
+    /// Terminal handoffs may resolve a different transcript than the request named.
+    pub(super) transcript_handoffs: usize,
     /// Resident releases fence an allocation without advertising a new owner.
     pub(super) chat_releases: BTreeSet<TerminalId>,
     /// Subset of transition reservations that retire an exact original source.
@@ -614,6 +617,7 @@ impl HostState {
             peers: Default::default(),
             automations: None,
             work: None,
+            candidates: None,
             rollouts: Arc::default(),
             device_stats: Default::default(),
             mailbox: None,
@@ -660,6 +664,7 @@ impl HostState {
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
             chat_spawning: BTreeMap::new(),
+            transcript_handoffs: 0,
             chat_releases: BTreeSet::new(),
             chat_close_reservations: BTreeMap::new(),
             pane_chat_starts: BTreeMap::new(),
@@ -855,6 +860,12 @@ impl HostState {
         activation
     }
 
+    pub(super) fn command_window_open(&self) -> bool {
+        self.notification_watchers
+            .values()
+            .any(|presence| presence.application == crate::notifications::Application::Cagents)
+    }
+
     pub(super) fn window_claims_session(&self, session: TerminalId) -> bool {
         self.notification_watchers
             .values()
@@ -922,15 +933,19 @@ impl HostState {
     /// Tells every window watching notifications that `repository`'s pending
     /// automation requests changed, so one offering them reads them again.
     pub(in crate::host) fn automation_proposals_changed(&self, repository: &std::path::Path) {
+        self.notify_window_watchers(ServerMessage::AutomationProposalsChanged {
+            repository: repository.to_path_buf(),
+        });
+    }
+
+    pub(super) fn notify_window_watchers(&self, message: ServerMessage) {
         for client in self.notification_watchers.keys() {
             if let Some(delivery) = self.clients.get(client) {
                 let _ = delivery.push(ServerEnvelope {
                     version: PROTOCOL_VERSION,
                     request_id: None,
                     proof: self.proof().clone(),
-                    message: ServerMessage::AutomationProposalsChanged {
-                        repository: repository.to_path_buf(),
-                    },
+                    message: message.clone(),
                 });
             }
         }
@@ -3474,12 +3489,7 @@ fn prepare_upgrade_with_carry_policy(
         // A durable native holder also keeps its paired terminal alive. Its
         // exact environment remains only in the two holders' private memory.
         let carries = |id: &TerminalId, record: &TerminalRecord| {
-            (state
-                .chats
-                .get(id)
-                .is_some_and(|chat| chat.handle.native_continuity().retains_provider())
-                || (!state.chats.contains_key(id) && record.execution_environment.is_none()))
-                && holders.is_some()
+            holders.is_some() && state.terminal_keeps_running(id, record)
         };
         let carried = state
             .terminals
@@ -3627,10 +3637,7 @@ fn prepare_upgrade_with_carry_policy(
         // Input still reaching a terminal's program, or a reply to a query it
         // just made, settles in moments or once it reads. The terminal resumed
         // and every earlier cut rolls back as `prepared_input` drops, so busy
-        // asks the update to try again. That holds for a conversation's own
-        // terminal too, although the review shows only a standalone
-        // terminal's input: refusing would end the update after it
-        // interrupted every turn, over input that is about to settle.
+        // asks the update to try again if input arrived since the review.
         prepared_input
             .push(PreparedTerminalInput::prepare(handle).map_err(terminal_preparation_refusal)?);
     }

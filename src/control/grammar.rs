@@ -8,7 +8,9 @@ pub mod accounts;
 pub mod agents;
 pub mod automations;
 pub mod boot;
+pub mod candidates;
 pub mod chat;
+pub mod commands;
 pub mod compact;
 pub mod devices;
 pub mod gh;
@@ -25,7 +27,9 @@ pub use accounts::AccountCommand;
 pub use agents::AgentCommand;
 pub use automations::AutomationCommand;
 pub use boot::BootCommand;
+pub use candidates::CandidateCommand;
 pub use chat::ChatCommand;
+pub use commands::CommandCommand;
 pub use gh::GhCommand;
 pub use linear::LinearCommand;
 pub use messages::{AskArgs, InboxArgs, ReplyArgs, SendArgs};
@@ -52,7 +56,7 @@ pub const FIELDS_HELP: &str =
 #[command(
     name = "cagents",
     version = crate::version(),
-    about = "Manage cagents agents, sessions, automations, projects, channels, terminals, messaging, Linear and accounts",
+    about = "Manage cagents agents, sessions, commands, automations, projects, channels, terminals, messaging, Linear and accounts",
     mut_subcommands = quiet_global_options
 )]
 pub struct Cli {
@@ -243,11 +247,22 @@ pub enum TopCommand {
         #[command(flatten)]
         list: WorkListArgs,
     },
+    /// File and review candidates for pull requests.
+    Candidates {
+        #[command(subcommand)]
+        command: CandidateCommand,
+    },
     /// Manage recurring daemon-owned work and its durable run history.
     #[command(alias = "automations")]
     Automation {
         #[command(subcommand)]
         command: AutomationCommand,
+    },
+    /// Save reusable agent actions and run them on demand.
+    #[command(after_help = "Use commands only when the user asks you to.")]
+    Command {
+        #[command(subcommand)]
+        command: CommandCommand,
     },
     /// Start, message, inspect, wait for, and close owned provider agents.
     Agent {

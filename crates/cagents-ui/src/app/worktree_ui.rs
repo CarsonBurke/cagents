@@ -935,6 +935,7 @@ impl Cagents {
             channel
                 .checkout
                 .as_deref()
+                .filter(|_| !self.checkout_sharing_refused(id))
                 .and_then(|checkout| listed_worktree(project, &self.known_worktree_roots, checkout))
                 .map_or_else(|| project_main_checkout(project), Path::to_path_buf),
         )
@@ -2049,6 +2050,7 @@ impl Cagents {
 mod tests {
     use super::*;
     use crate::model::{BrowserId, BrowserRestoreFidelity, ProjectChannel};
+    use crate::repository::WorktreeCreationOutcome;
 
     /// A submodule keeps its Git directory inside the superproject's, which
     /// is never where its panes should start: its main checkout is the row
@@ -4209,20 +4211,18 @@ mod tests {
         let _ = app.update(Message::WorktreeCreated {
             project_id: project,
             repository: root.path().into(),
-            result: Ok(WorktreeCreationOutcome::Created {
-                worktree: WorktreeRecord {
-                    id: crate::model::WorktreeId::new(),
-                    path: nested.clone(),
-                    head_oid: None,
-                    branch: Some("refs/heads/topic".into()),
-                    detached: false,
-                    bare: false,
-                    lock: crate::repository::WorktreeLock::default(),
-                    prunable_reason: None,
-                    created_at_unix_ms: None,
-                },
-                warnings: Vec::new(),
-            }),
+            worktree: WorktreeRecord {
+                id: crate::model::WorktreeId::new(),
+                path: nested.clone(),
+                head_oid: None,
+                branch: Some("refs/heads/topic".into()),
+                detached: false,
+                bare: false,
+                lock: crate::repository::WorktreeLock::default(),
+                prunable_reason: None,
+                created_at_unix_ms: None,
+            },
+            warnings: Vec::new(),
         });
         // The parent's strip keeps its own pane, which is not the new
         // worktree's: the new worktree gets a channel of its own, which this
@@ -4367,12 +4367,14 @@ mod tests {
             Vec::new(),
         )];
         let _ = app.restore_worktree_scope();
+        let Some(WorktreeCreationOutcome::Created { worktree, warnings }) = report.outcome else {
+            panic!("a created operation reports its outcome");
+        };
         let _ = app.update(Message::WorktreeCreated {
             project_id: project,
             repository: repository.clone(),
-            result: Ok(report
-                .outcome
-                .expect("a created operation reports its outcome")),
+            worktree,
+            warnings,
         });
 
         let entry = &app.sidebar_model.projects[0];

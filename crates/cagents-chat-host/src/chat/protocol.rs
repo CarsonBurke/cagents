@@ -16,8 +16,38 @@ mod protobuf;
 mod saved;
 mod terminal_output;
 
-/// Collect instance-local transcript facts during daemon storage maintenance.
-pub fn prune_saved_transcripts(hosted: impl Fn() -> Option<Vec<Launch>>) -> std::io::Result<()> {
+#[derive(Default)]
+pub struct HostedTranscriptSessions {
+    pub claude: std::collections::HashSet<String>,
+    pub antigravity: std::collections::HashSet<uuid::Uuid>,
+    antigravity_hosted: bool,
+}
+
+impl HostedTranscriptSessions {
+    pub fn include(&mut self, provider: crate::agent::Provider, id: Option<&str>) {
+        match provider {
+            crate::agent::Provider::Claude => self.claude.extend(id.map(str::to_owned)),
+            crate::agent::Provider::Antigravity => {
+                self.antigravity_hosted = true;
+                self.antigravity
+                    .extend(id.and_then(|id| uuid::Uuid::try_parse(id).ok()));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscriptPrune {
+    Complete,
+    Deferred,
+}
+
+/// Collect instance-local facts. `hosted` returns the roster and the guard
+/// that keeps it stable through the final unlink of a conversation's facts.
+pub fn prune_saved_transcripts<G>(
+    hosted: impl Fn() -> Option<(HostedTranscriptSessions, G)>,
+) -> std::io::Result<TranscriptPrune> {
     saved::retention::collect(hosted)
 }
 
@@ -555,6 +585,33 @@ impl ProcessSpec {
         });
     }
 }
+/// A conversation's move to a new provider process, which an adapter asks
+/// for once its provider is idle: the actor ends the running process, then
+/// starts its command line with `remove` replaced by `add` and hands the new
+/// process to `adapter`, starting with `initial`.
+pub struct ProviderRestart {
+    pub remove: Vec<String>,
+    pub add: Vec<String>,
+    pub adapter: Box<dyn Adapter>,
+    pub initial: Step,
+}
+
+impl ProviderRestart {
+    /// The running command line `arguments` with the old process's own
+    /// options replaced by the new one's.
+    pub fn apply(&self, arguments: &mut Vec<String>) -> Result<(), String> {
+        if !self.remove.is_empty() {
+            let at = arguments
+                .windows(self.remove.len())
+                .rposition(|window| window == self.remove.as_slice())
+                .ok_or("The running provider's permission options could not be found")?;
+            arguments.drain(at..at + self.remove.len());
+        }
+        arguments.extend(self.add.iter().cloned());
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Step {
     /// The decoder has not qualified this frame as the current turn. Its
@@ -567,6 +624,8 @@ pub struct Step {
     pub detached_turn_content: Option<crate::notifications::Content>,
     /// An exact run is settling without an attributable stream or usage.
     pub execution_without_usage: Option<crate::model::RunId>,
+    /// Some provider turns remain provisional until the exact request resolves.
+    pub execution_capture: Option<ExecutionCapture>,
     /// Bounded pre-acknowledgement context selected by the exact accepted
     /// provider turn. Restores only notification metadata, never transcript
     /// deltas that would otherwise be appended a second time.
@@ -581,6 +640,16 @@ pub struct Step {
     pub history_append: Option<HistoryAppend>,
     /// Private settlement of the adapter's current tracked compaction.
     pub compaction: Option<crate::agent_execution::CompactionOutcome>,
+}
+
+#[derive(Debug)]
+pub enum ExecutionCapture {
+    Provisional,
+    Confirm(crate::model::RunId),
+    Discard {
+        run: crate::model::RunId,
+        diagnostic: Option<&'static str>,
+    },
 }
 
 #[derive(Debug)]
@@ -805,7 +874,7 @@ pub trait Adapter: Send {
     }
     /// The transport accepted the full successor prompt frame. This makes
     /// the input ineligible for replay, independent of provider consumption.
-    fn queued_turn_written(&mut self) {}
+    fn queued_turn_written(&mut self, _request: u64) {}
     /// Optional provider work that may start when a conversation is shown.
     fn refresh_visible_context(&mut self, _observed: &dyn Fn() -> bool) -> Option<Step> {
         None
@@ -814,6 +883,13 @@ pub trait Adapter: Send {
         None
     }
     fn refresh_metadata(&mut self) -> Option<Step> {
+        None
+    }
+    /// A move to a new provider process this adapter has asked for and can
+    /// make now, its provider idle with nothing of its left to write. An
+    /// `Err` withdraws the request, saying why, and leaves the running
+    /// process as it was.
+    fn take_restart(&mut self) -> Option<Result<ProviderRestart, String>> {
         None
     }
     /// Whether `frame`, one of this adapter's queued writes, is a request it
@@ -897,7 +973,8 @@ pub fn create_for_terminal_handoff(
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     if launch.provider != crate::agent::Provider::Muse {
         let pinned_launch = pin_unreported_antigravity_terminal_mode(launch);
-        return create_for_start(pinned_launch.as_ref().unwrap_or(launch));
+        // The live terminal's mode is newer than any the chat saved.
+        return create_for_start_following(pinned_launch.as_ref().unwrap_or(launch), false);
     }
     let (spec, adapter) = acp::muse::create(launch, false)
         .map_err(SetupError::Invalid)
@@ -921,11 +998,21 @@ fn pin_unreported_antigravity_terminal_mode(launch: &Launch) -> Option<Launch> {
 }
 
 pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    create_for_start_following(launch, true)
+}
+
+/// Starts `launch`, where an Antigravity conversation `follows_choice` of a
+/// mode the person chose for it after it started, over its launch's.
+fn create_for_start_following(
+    launch: &Launch,
+    follows_choice: bool,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     match launch.provider {
         crate::agent::Provider::Codex => codex::create_for_start(launch),
         crate::agent::Provider::Claude => claude::create_for_start(launch),
         crate::agent::Provider::Antigravity => {
-            acp::create_antigravity_for_start(launch, false).map_err(SetupError::Invalid)
+            acp::create_antigravity_for_start(launch, false, follows_choice)
+                .map_err(SetupError::Invalid)
         }
         _ => return create(launch).map_err(SetupError::Invalid),
     }
@@ -937,7 +1024,7 @@ pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter
 pub fn create_for_antigravity_restart(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
-    acp::create_antigravity_for_start(launch, true)
+    acp::create_antigravity_for_start(launch, true, true)
         .map(|created| pinned(launch, created))
         .map_err(SetupError::Invalid)
 }
@@ -946,7 +1033,7 @@ pub fn create_for_antigravity_login_resume(
     launch: &Launch,
     policy: &acp::antigravity::StartupPermissionPolicy,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
-    acp::create_antigravity_with_policy(launch, false, Some(policy))
+    acp::create_antigravity_with_policy(launch, false, false, Some(policy))
         .map(|created| pinned(launch, created))
         .map_err(SetupError::Invalid)
 }

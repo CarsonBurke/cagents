@@ -133,7 +133,7 @@ impl Cagents {
         });
         // As tall as the pane, it shows its tooltip beside it, level with the
         // pointer, rather than above it at the window's top edge.
-        let button = crate::interaction::tooltip_beside(crate::interaction::hover(button), tip);
+        let button = crate::interaction::tooltip_beside(button, tip);
         widget::container(
             widget::row::with_children(vec![
                 design::vertical_rule(),

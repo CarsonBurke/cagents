@@ -122,8 +122,26 @@ pub(super) enum FirstSendAdmission {
     Admitted,
     /// The pane's scope is still loading or held back; the message waits.
     Waiting,
-    /// The registry refused the scope's view, so its panes are not shared.
+    /// The scope's saved checkout or view was refused.
     Refused,
+}
+
+/// Why a saved channel's checkout was not shared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::app) enum CheckoutRefusal {
+    /// This window found something at the saved path that is not one of
+    /// the project's worktrees.
+    Occupied,
+    /// The checkout couldn't be confirmed, here or by the daemon, for
+    /// `error`, the most precise reason known. `present` when this window
+    /// found something at the saved path, which then wasn't removed.
+    Failed { error: String, present: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SavedCheckoutWait {
+    Project,
+    Publication { attempt: uuid::Uuid, retry: bool },
 }
 
 /// Which scopes need local presentation projected. A selected pass still
@@ -257,10 +275,28 @@ impl ViewScopeAuthorities<'_> {
 
 struct ScopeDiscovery<'a> {
     scopes: Vec<Cow<'a, Scope>>,
+    cards: ScopeCards<'a>,
+}
+
+struct ScopeCards<'a> {
     worktree_cards: Vec<(&'a CardState, &'a Path)>,
     /// Every card a channel lists, by its identity, which is unique in a
     /// workspace.
     channeled: HashMap<CardId, &'a CardState>,
+}
+
+struct ScopeMembers<'a> {
+    worktrees: HashMap<&'a Path, Vec<&'a CardState>>,
+    channels: HashMap<crate::model::ChannelId, Vec<&'a CardState>>,
+}
+
+impl<'a> ScopeMembers<'a> {
+    fn get(&self, scope: &Scope) -> Option<&[&'a CardState]> {
+        match scope {
+            Scope::Channel(id) => self.channels.get(id).map(Vec::as_slice),
+            Scope::Worktree { path, .. } => self.worktrees.get(path.as_path()).map(Vec::as_slice),
+        }
+    }
 }
 
 /// Preserve durable-card order within each logical resource. Canonical and
@@ -371,7 +407,9 @@ fn view_scope_hold<'a>(
     mut scopes: impl Iterator<Item = &'a Scope>,
 ) -> Option<&'static str> {
     scopes.find_map(|scope| {
-        if !state.initialized.contains(scope) {
+        if state.refused_saved_checkouts.contains_key(scope) {
+            Some("its saved checkout could not be verified")
+        } else if !state.initialized.contains(scope) {
             Some("the shared workspace has not admitted its view")
         } else if state.seed_failures.contains_key(scope) {
             Some("the shared workspace refused its saved view")
@@ -526,7 +564,14 @@ pub(super) struct State {
     pub deferred_default: Option<(Scope, PathBuf)>,
     pub defaults: Revisioned<HashMap<CardId, TerminalSession>>,
     default_requests: HashSet<CardId>,
-    /// Scopes whose local aliases cannot yet adopt their canonical panes.
+    /// Saved channels waiting for their project or their registry row.
+    pub(super) awaiting_saved_checkouts: HashMap<Scope, SavedCheckoutWait>,
+    /// Saved channels held locally until checkout publication can be
+    /// retried, with why each was refused.
+    pub(super) refused_saved_checkouts: HashMap<Scope, CheckoutRefusal>,
+    /// Saved channels whose explicit Retry sharing attempt failed.
+    pub(super) saved_checkout_retry_failures: HashSet<Scope>,
+    /// Scopes waiting for channel publication or canonical pane adoption.
     pub blocked: HashSet<Scope>,
     /// Cards fenced from shared projection and publication, keeping their
     /// local presentation and saved evidence: managed panes that fail their
@@ -558,11 +603,36 @@ struct DeferredViewConflict {
 }
 
 impl State {
+    /// Holds saved channel `scope` in this window, for `refusal`, which
+    /// decides how the channel explains itself.
+    pub(super) fn refuse_saved_checkout(
+        &mut self,
+        scope: Scope,
+        retry: bool,
+        refusal: CheckoutRefusal,
+    ) {
+        if retry {
+            self.saved_checkout_retry_failures.insert(scope.clone());
+        }
+        self.refused_saved_checkouts.insert(scope, refusal);
+    }
+
+    pub(super) fn reset_blocked_scopes(&mut self) {
+        self.blocked.clear();
+        self.blocked.extend(
+            self.refused_saved_checkouts
+                .keys()
+                .chain(self.awaiting_saved_checkouts.keys())
+                .cloned(),
+        );
+    }
+
     /// Whether an empty local strip means `scope` is empty rather than not
-    /// yet loaded: its shared panes have been admitted, or the registry
-    /// refused its seed and this window keeps the scope's panes locally.
+    /// yet loaded: its shared panes have been admitted, or a refusal means
+    /// this window keeps the scope's panes locally.
     pub(super) fn scope_settled(&self, scope: &Scope) -> bool {
-        self.seed_failures.contains_key(scope)
+        self.refused_saved_checkouts.contains_key(scope)
+            || self.seed_failures.contains_key(scope)
             || (self.initialized.contains(scope)
                 && !self.seeding.contains(scope)
                 && !self.blocked.contains(scope))
@@ -764,6 +834,9 @@ impl State {
             deferred_default,
             defaults,
             default_requests,
+            awaiting_saved_checkouts,
+            refused_saved_checkouts,
+            saved_checkout_retry_failures,
             blocked,
             quarantined,
             detached_closes,
@@ -817,6 +890,9 @@ impl State {
             deferred_default: deferred_default.clone(),
             defaults: defaults.clone(),
             default_requests: default_requests.clone(),
+            awaiting_saved_checkouts: awaiting_saved_checkouts.clone(),
+            refused_saved_checkouts: refused_saved_checkouts.clone(),
+            saved_checkout_retry_failures: saved_checkout_retry_failures.clone(),
             blocked: blocked.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
@@ -1279,7 +1355,7 @@ impl Cagents {
         self.shared_views
             .refused_creations
             .insert(card, reason.to_owned());
-        self.fail_terminal_creation(card, reason);
+        self.fail_terminal_creation(card, reason, true);
     }
 
     /// Asks the registry again for a new terminal it refused. The pane waits
@@ -1572,7 +1648,20 @@ impl Cagents {
         };
         view_scope_hold(
             &self.shared_views,
-            discovery.scopes.iter().map(|scope| &**scope),
+            discovery
+                .scopes
+                .iter()
+                .map(|scope| &**scope)
+                .filter(|scope| {
+                    // A missing project may never load. Its saved channel's
+                    // own view waits without holding unrelated startup work.
+                    !self
+                        .shared_views
+                        .refused_saved_checkouts
+                        .contains_key(*scope)
+                        && self.shared_views.awaiting_saved_checkouts.get(*scope)
+                            != Some(&SavedCheckoutWait::Project)
+                }),
         )
     }
 
@@ -1735,22 +1824,7 @@ impl Cagents {
         self.shared_views
             .scope_discovery_count
             .set(self.shared_views.scope_discovery_count.get() + 1);
-        let channel_cards = self
-            .durable
-            .channels
-            .iter()
-            .flat_map(|channel| channel.cards.iter().copied())
-            .collect::<HashSet<_>>();
-        let mut channeled = HashMap::with_capacity(channel_cards.len());
-        let mut worktree_cards = Vec::new();
-        for card in self.durable.cards.iter() {
-            if channel_cards.contains(&card.id) {
-                channeled.insert(card.id, card);
-            } else if let Some(path) = self.unchanneled_card_worktree_indexed(card, &topology.roots)
-            {
-                worktree_cards.push((card, path));
-            }
-        }
+        let cards = self.classify_scope_cards(&topology.roots, self.durable.cards.iter());
         let mut channels = HashSet::new();
         let mut scopes = self
             .durable
@@ -1777,7 +1851,7 @@ impl Cagents {
             .iter()
             .map(PathBuf::as_path)
             .chain(self.active_workspace.as_deref())
-            .chain(worktree_cards.iter().map(|(_, path)| *path))
+            .chain(cards.worktree_cards.iter().map(|(_, path)| *path))
         {
             if let Some(repository) = topology.authorities.repository_for(path)
                 && worktrees.insert((repository, path))
@@ -1788,8 +1862,30 @@ impl Cagents {
                 }));
             }
         }
-        ScopeDiscovery {
-            scopes,
+        ScopeDiscovery { scopes, cards }
+    }
+
+    fn classify_scope_cards<'a>(
+        &'a self,
+        roots: &worktree_ui::WorktreeRoots<'a>,
+        cards: impl Iterator<Item = &'a CardState>,
+    ) -> ScopeCards<'a> {
+        let channel_cards = self
+            .durable
+            .channels
+            .iter()
+            .flat_map(|channel| channel.cards.iter().copied())
+            .collect::<HashSet<_>>();
+        let mut channeled = HashMap::with_capacity(channel_cards.len());
+        let mut worktree_cards = Vec::new();
+        for card in cards {
+            if channel_cards.contains(&card.id) {
+                channeled.insert(card.id, card);
+            } else if let Some(path) = self.unchanneled_card_worktree_indexed(card, roots) {
+                worktree_cards.push((card, path));
+            }
+        }
+        ScopeCards {
             worktree_cards,
             channeled,
         }
@@ -1820,12 +1916,9 @@ impl Cagents {
         {
             return Vec::new();
         }
-        let ScopeDiscovery {
-            scopes,
-            worktree_cards,
-            ..
-        } = self.discover_view_scopes_with(topology);
-        let worktree = worktree_cards
+        let ScopeDiscovery { scopes, cards } = self.discover_view_scopes_with(topology);
+        let worktree = cards
+            .worktree_cards
             .iter()
             .find(|(state, _)| state.id == card)
             .filter(|(state, _)| shows_in_worktree(state))
@@ -2024,6 +2117,44 @@ impl Cagents {
         self.project_local_views(selected, discovery, false, phase)
     }
 
+    fn scope_members<'a>(&'a self, cards: ScopeCards<'a>) -> ScopeMembers<'a> {
+        let mut worktrees = HashMap::<&Path, Vec<&CardState>>::new();
+        for (card, path) in cards.worktree_cards {
+            if shows_in_worktree(card) {
+                worktrees.entry(path).or_default().push(card);
+            }
+        }
+        let channels = self
+            .durable
+            .channels
+            .iter()
+            .map(|channel| {
+                // A closed card stays saved in its channel but is no pane.
+                let members = channel
+                    .cards
+                    .iter()
+                    .filter_map(|id| cards.channeled.get(id).copied())
+                    .filter(|card| card.existence.is_open())
+                    .collect::<Vec<_>>();
+                (channel.id, members)
+            })
+            .collect();
+        ScopeMembers {
+            worktrees,
+            channels,
+        }
+    }
+
+    fn listed_pending_terminal_starts(&self) -> HashSet<CardId> {
+        self.workspace_model
+            .views
+            .iter()
+            .flat_map(|view| &view.panes)
+            .filter(|pane| pane.pending_terminal_start)
+            .map(|pane| pane.id)
+            .collect()
+    }
+
     /// The local side of the `publishable` scopes among those discovered.
     /// With `settle`, a seeded scope whose panes equal its baseline is left
     /// out of `panes` and listed as settled instead.
@@ -2038,36 +2169,8 @@ impl Cagents {
         self.shared_views
             .local_projection_count
             .set(self.shared_views.local_projection_count.get() + 1);
-        let ScopeDiscovery {
-            scopes,
-            worktree_cards,
-            channeled,
-        } = discovery;
-        let mut by_path = HashMap::<&Path, Vec<&CardState>>::new();
-        for (card, path) in worktree_cards {
-            if shows_in_worktree(card) {
-                by_path.entry(path).or_default().push(card);
-            }
-        }
-        let channel_cards = self
-            .durable
-            .channels
-            .iter()
-            .map(|channel| {
-                // A closed card stays saved in its channel but is no pane.
-                let members = channel
-                    .cards
-                    .iter()
-                    .filter_map(|id| channeled.get(id).copied())
-                    .filter(|card| card.existence.is_open())
-                    .collect::<Vec<_>>();
-                (channel.id, members)
-            })
-            .collect::<HashMap<_, _>>();
-        let local_cards = |scope: &Scope| match scope {
-            Scope::Channel(id) => channel_cards.get(id).map(Vec::as_slice),
-            Scope::Worktree { path, .. } => by_path.get(path.as_path()).map(Vec::as_slice),
-        };
+        let ScopeDiscovery { scopes, cards } = discovery;
+        let local = self.scope_members(cards);
         // Why each kept scope is kept, for the trace: unseeded, unsettled,
         // published panes, local cards.
         let mut kept = [0usize; 4];
@@ -2078,7 +2181,7 @@ impl Cagents {
                 match self.shared_views.baseline.get(scope) {
                     None => 1,
                     Some(published) if !published.is_empty() => 2,
-                    Some(_) if local_cards(scope).is_some_and(|cards| !cards.is_empty()) => 3,
+                    Some(_) if local.get(scope).is_some_and(|cards| !cards.is_empty()) => 3,
                     Some(_) => return false,
                 }
             };
@@ -2095,20 +2198,13 @@ impl Cagents {
         tracing::debug!(target: "cagents::workspace_pipeline", stage = "local_scopes",
             discovered, projected = scopes.len(), unseeded = kept[0], unsettled = kept[1],
             published = kept[2], local = kept[3], "Selected the scopes to project");
-        let pending = self
-            .workspace_model
-            .views
-            .iter()
-            .flat_map(|view| &view.panes)
-            .filter(|pane| pane.pending_terminal_start)
-            .map(|pane| pane.id)
-            .collect::<HashSet<_>>();
+        let pending = self.listed_pending_terminal_starts();
         phase.mark("local_members");
         let mut members = HashMap::with_capacity(scopes.len());
         let mut panes = HashMap::with_capacity(scopes.len());
         let mut settled = HashSet::new();
         for scope in &scopes {
-            let listed = local_cards(scope).unwrap_or_default();
+            let listed = local.get(scope).unwrap_or_default();
             let projected = || {
                 listed
                     .iter()
@@ -2573,7 +2669,11 @@ impl Cagents {
             operation,
             change,
         }) {
-            self.reject_pane_transfer(operation, "The workspace connection is unavailable.".into());
+            self.reject_pane_transfer(
+                operation,
+                "The workspace connection is unavailable. Try again once cagents reconnects."
+                    .into(),
+            );
         }
         // Runtime and local placement remain authoritative until the daemon
         // acknowledges the atomic transfer. Reconciliation retains the actor.
@@ -2587,7 +2687,7 @@ impl Cagents {
         self.shared_views.refused(operation);
         self.report_notice(
             TransientNotice::warning("Could not move pane")
-                .with_details(error)
+                .with_workspace_error(error)
                 .answering_request(),
         );
     }
@@ -2681,6 +2781,13 @@ impl Cagents {
     /// held back or refused has not published it. Its start waits for the
     /// reconcile that admits the scope (see `release_admitted_first_sends`).
     pub(super) fn first_send_admission(&self, card: CardId, scope: &Scope) -> FirstSendAdmission {
+        if self
+            .shared_views
+            .refused_saved_checkouts
+            .contains_key(scope)
+        {
+            return FirstSendAdmission::Refused;
+        }
         // Without a registry there is no shared view to wait for.
         if self.shared_views.registry_unavailable {
             return FirstSendAdmission::Admitted;
@@ -3557,7 +3664,7 @@ impl Cagents {
         if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
             return;
         }
-        let candidates = self
+        let mut candidates = self
             .workspace_model
             .views
             .iter()
@@ -3574,68 +3681,70 @@ impl Cagents {
                         .get(&view.scope)
                         .is_none_or(Vec::is_empty)
             })
-            .map(|(index, view)| (index, view.scope.clone()))
+            .map(|(index, _)| index)
             .collect::<Vec<_>>();
         if candidates.is_empty() {
             return;
         }
-        // Eligibility reads the mounted order without taking a durable save
-        // snapshot. A repository's admission must not snapshot another scope
-        // or scan every saved card to normalize unrelated channel membership.
-        let mut projected = match topology {
-            Some(topology) => self.local_views_with_topology(selected, topology),
-            None => self.local_views_in(selected),
+        let borrowed;
+        let topology = if let Some(topology) = topology {
+            topology
+        } else {
+            borrowed = self.borrowed_view_scope_topology();
+            &borrowed
         };
-        if self.active_workspace.is_some()
-            && self.durable.active_channel.is_some_and(|id| {
-                selected.is_none_or(|selected| selected.contains(&Scope::Channel(id)))
-            })
-            && let Some((id, mut order)) = self.active_channel_order()
-        {
-            let scope = Scope::Channel(id);
-            if let Some(members) = projected.cards.get_mut(&scope) {
-                let open = members.iter().copied().collect::<HashSet<_>>();
-                order.retain(|id| open.contains(id));
-                let positions = order
-                    .iter()
-                    .enumerate()
-                    .map(|(index, id)| (*id, index))
-                    .collect::<HashMap<_, _>>();
-                projected
-                    .panes
-                    .get_mut(&scope)
-                    .unwrap()
-                    .sort_by_key(|pane| positions[&pane.id]);
-                *members = order;
-            }
-        }
+        // Admission already has the canonical list of candidate scopes. Read
+        // their local membership without building a publication for every
+        // historical worktree or cloning the descriptors just to compare them.
+        let open_cards = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open());
+        let local = self.scope_members(self.classify_scope_cards(&topology.roots, open_cards));
+        let visible_channels = self
+            .durable
+            .channels
+            .iter()
+            .filter(|channel| !self.project_ui.channel_is_parked(channel))
+            .map(|channel| channel.id)
+            .collect::<HashSet<_>>();
+        // The mounted strip can have a newer order than the saved membership.
+        let mounted_order = if self.active_workspace.is_some() {
+            self.active_channel_order()
+        } else {
+            None
+        };
+        let pending = self.listed_pending_terminal_starts();
         let mut pending_scopes = HashSet::new();
         for (_, source, change) in &self.shared_views.pending {
-            pending_scopes.insert(source.clone());
+            pending_scopes.insert(source);
             if let Change::Transfer { destination, .. } = change {
-                pending_scopes.insert(destination.clone());
+                pending_scopes.insert(destination);
             }
         }
         let candidate_count = candidates.len();
-        let mut admitted = 0;
-        for (index, scope) in candidates {
-            if pending_scopes.contains(&scope)
-                || matches!(&scope, Scope::Channel(id)
-                    if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
-            {
-                continue;
-            }
-            let (Some(members), Some(panes)) =
-                (projected.cards.get(&scope), projected.panes.get(&scope))
-            else {
-                continue;
+        candidates.retain(|&index| {
+            let view = &self.workspace_model.views[index];
+            let scope = &view.scope;
+            let discovered = match scope {
+                Scope::Channel(id) => {
+                    visible_channels.contains(id)
+                        && !self.channel_ui.was_deleted(*id)
+                        && !self.channel_ui.is_deleting(*id)
+                }
+                Scope::Worktree { repository, .. } => {
+                    topology.authorities.contains_repository(repository)
+                }
             };
-            if !members.iter().copied().eq(panes.iter().map(|pane| pane.id))
-                || *panes != self.workspace_model.views[index].panes
-            {
-                continue;
+            if !discovered || pending_scopes.contains(scope) {
+                return false;
             }
-            let active = match &scope {
+            let members = local.get(scope).unwrap_or_default();
+            if members.len() != view.panes.len() {
+                return false;
+            }
+            let active = match scope {
                 Scope::Channel(id) => self.durable.active_channel == Some(*id),
                 Scope::Worktree { path, .. } => {
                     self.durable.active_channel.is_none()
@@ -3646,14 +3755,41 @@ impl Cagents {
             // strip already shows this scope. Preserve its current focus until
             // ordinary migration settles a still-transitioning presentation.
             if active
-                && !panes.is_empty()
+                && !members.is_empty()
                 && !self
                     .workspace
                     .focused()
-                    .is_some_and(|id| members.contains(&id))
+                    .is_some_and(|id| members.iter().any(|card| card.id == id))
             {
-                continue;
+                return false;
             }
+            let ordered;
+            let listed = if let Some((channel, order)) = &mounted_order
+                && scope == &Scope::Channel(*channel)
+            {
+                let open = members
+                    .iter()
+                    .map(|&card| (card.id, card))
+                    .collect::<HashMap<_, _>>();
+                ordered = order
+                    .iter()
+                    .filter_map(|id| open.get(id).copied())
+                    .collect::<Vec<_>>();
+                if ordered.len() != members.len() {
+                    return false;
+                }
+                ordered.as_slice()
+            } else {
+                members
+            };
+            listed.iter().zip(&view.panes).all(|(card, pane)| {
+                self.local_pane(scope, card, |id| pending.contains(&id))
+                    .is_some_and(|local| local.matches(pane))
+            })
+        });
+        let admitted = candidates.len();
+        for index in candidates {
+            let View { scope, panes, .. } = &self.workspace_model.views[index];
             self.shared_views.attached.extend(
                 panes
                     .iter()
@@ -3663,8 +3799,7 @@ impl Cagents {
             self.shared_views
                 .baseline
                 .insert(scope.clone(), panes.clone());
-            self.shared_views.initialized.insert(scope);
-            admitted += 1;
+            self.shared_views.initialized.insert(scope.clone());
         }
         tracing::debug!(
             admitted,
@@ -3740,23 +3875,21 @@ impl Cagents {
                     .insert(Scope::Channel(channel.id));
             }
         }
-        let mut scopes_by_path = HashMap::<&Path, Vec<&Scope>>::new();
-        for scope in discovery.scopes.iter().map(|scope| &**scope) {
-            if let Scope::Worktree { path, .. } = scope {
-                scopes_by_path
-                    .entry(path.as_path())
-                    .or_default()
-                    .push(scope);
+        // Only paths that hold a local pane can contribute an ownership
+        // edge. Most discovered worktrees are empty historical views.
+        let mut local_cards_by_path = HashMap::<&Path, Vec<CardId>>::new();
+        for (card, path) in discovery.cards.worktree_cards {
+            if shows_in_worktree(card) {
+                local_cards_by_path.entry(path).or_default().push(card.id);
             }
         }
-        for (card, path) in discovery.worktree_cards {
-            if shows_in_worktree(card)
-                && let Some(scopes) = scopes_by_path.get(path)
+        for scope in discovery.scopes.iter().map(|scope| &**scope) {
+            if let Scope::Worktree { path, .. } = scope
+                && let Some(cards) = local_cards_by_path.get(path.as_path())
             {
-                owners
-                    .entry(card.id)
-                    .or_default()
-                    .extend(scopes.iter().map(|scope| (*scope).clone()));
+                for id in cards {
+                    owners.entry(*id).or_default().insert(scope.clone());
+                }
             }
         }
         for (scope, panes) in &self.shared_views.baseline {
@@ -4517,7 +4650,7 @@ impl Cagents {
         selected: Option<&HashSet<Scope>>,
         topology: &ViewScopeTopology<'_>,
     ) {
-        self.shared_views.blocked.clear();
+        self.shared_views.reset_blocked_scopes();
         let display_index = views::ManagedDisplayIndex::new(&self.workspace_model);
         let fenced_before = std::mem::replace(
             &mut self.shared_views.quarantined,
@@ -5152,7 +5285,12 @@ impl Cagents {
                     && let CardKind::Terminal(session) = &pane.kind
                 {
                     self.shared_views.attached.insert(pane.id);
-                    tasks.push(self.start_terminal(pane.id, session.clone(), true, false));
+                    let intent = if explicit {
+                        TerminalStartIntent::Open
+                    } else {
+                        TerminalStartIntent::Background
+                    };
+                    tasks.push(self.start_terminal(pane.id, session.clone(), true, intent));
                 }
             }
             // A terminal this window restored as its own saved terminal can be

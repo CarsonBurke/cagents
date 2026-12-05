@@ -3,6 +3,8 @@
 use super::*;
 use cagents::{
     automations::Request as AutomationRequest,
+    candidates::Request as CandidateRequest,
+    commands::Request as CommandRequest,
     model::{BootId, HostIncarnation, HostSessionId},
     terminal::ipc::ProtocolError,
     work::{Board, Column, Request as WorkRequest, Response as WorkResponse, Scope},
@@ -18,7 +20,7 @@ const ROLE: &str = "CAGENTS_TEST_AUTOMATION_WORK_ROLE";
 const ROOT: &str = "CAGENTS_TEST_AUTOMATION_WORK_ROOT";
 const SSH_MARKER: &str = "CAGENTS_TEST_AUTOMATION_WORK_SSH_MARKER";
 const TOKEN: &str = "synthetic-automation-work-original-scope";
-const REFUSAL: &str = "Private automation/Work business request refused";
+const REFUSAL: &str = "Private business request refused";
 
 fn proof() -> HostSessionProof {
     HostSessionProof {
@@ -50,9 +52,19 @@ fn next(peer: &mut UnixStream) -> ClientEnvelope {
 #[derive(Debug, Clone, Copy)]
 enum Business {
     Proposal,
+    Command,
     Pin,
     List,
+    CreateCandidate,
 }
+
+const BUSINESSES: [Business; 5] = [
+    Business::Proposal,
+    Business::Command,
+    Business::Pin,
+    Business::List,
+    Business::CreateCandidate,
+];
 
 struct Peer(Option<JoinHandle<UnixListener>>);
 impl Peer {
@@ -105,7 +117,7 @@ impl Peer {
             );
             let mut request = read_frame::<ClientEnvelope>(&mut peer)
                 .unwrap()
-                .expect("the same connection carries the Automation or Work request");
+                .expect("the same connection carries the business request");
             assert_eq!(request.proof.as_ref(), Some(&proof()));
             if matches!(business, Business::Pin) && authority.token().is_some() {
                 assert!(matches!(&request.request,
@@ -146,6 +158,9 @@ impl Peer {
                 Business::Proposal => assert!(matches!(&request.request,
                     ClientRequest::Automation { authority: actual, operation: AutomationRequest::Proposal { id } }
                         if actual == &authority && *id == proposal)),
+                Business::Command => assert!(matches!(&request.request,
+                    ClientRequest::Command { authority: actual, operation: CommandRequest::Show { id } }
+                        if actual == &authority && *id == proposal)),
                 Business::Pin => assert!(matches!(&request.request,
                     ClientRequest::Work(WorkRequest::Pin { scope: Scope::Project(actual), item, column: Some(Column::Active) })
                         if actual == &project && item == "topic")),
@@ -156,6 +171,9 @@ impl Peer {
                         fresh: false
                     })
                 )),
+                Business::CreateCandidate => assert!(matches!(&request.request,
+                    ClientRequest::Candidates { authority: actual, request: CandidateRequest::Create { id, title, description, directory: Some(directory), base_branch: Some(base) } }
+                        if actual == &authority && *id == proposal && title == "Prepared change" && description == "## What changed" && directory == &project && base == "main")),
             }
             if matches!(business, Business::List) {
                 reply(
@@ -214,6 +232,9 @@ fn arguments(business: Business, proposal: uuid::Uuid, project: &Path) -> Vec<Os
             "proposal".into(),
             proposal.to_string().into(),
         ]),
+        Business::Command => {
+            arguments.extend(["command".into(), "show".into(), proposal.to_string().into()])
+        }
         Business::Pin => arguments.extend([
             "work".into(),
             "pin".into(),
@@ -223,6 +244,19 @@ fn arguments(business: Business, proposal: uuid::Uuid, project: &Path) -> Vec<Os
             project.as_os_str().to_owned(),
         ]),
         Business::List => arguments.extend(["work".into(), "list".into()]),
+        Business::CreateCandidate => arguments.extend([
+            "candidates".into(),
+            "create".into(),
+            "Prepared change".into(),
+            "--id".into(),
+            proposal.to_string().into(),
+            "--description".into(),
+            "## What changed".into(),
+            "--directory".into(),
+            project.as_os_str().to_owned(),
+            "--base-branch".into(),
+            "main".into(),
+        ]),
     }
     arguments
 }
@@ -235,7 +269,7 @@ fn exercise_local(role: &str) {
     let scoped = authority.token().is_some();
     let no_start = role == "user-no-start";
     let mut routing = Vec::new();
-    for business in [Business::Proposal, Business::Pin, Business::List] {
+    for business in BUSINESSES {
         let proposal = uuid::Uuid::new_v4();
         let peer = Peer::new(business, proposal, project.clone(), authority.clone());
         let staged = Cell::new(0);
@@ -252,7 +286,10 @@ fn exercise_local(role: &str) {
             result,
             match business {
                 Business::List => ExitCode::SUCCESS,
-                Business::Proposal | Business::Pin => ExitCode::FAILURE,
+                Business::Proposal
+                | Business::Command
+                | Business::Pin
+                | Business::CreateCandidate => ExitCode::FAILURE,
             }
         );
         peer.finished();
@@ -260,7 +297,7 @@ fn exercise_local(role: &str) {
     }
     // Readiness hands its connection to the request, so each route shows in
     // how its command reports the daemon once it is gone.
-    for business in [Business::Proposal, Business::Pin, Business::List] {
+    for business in BUSINESSES {
         let mut args = arguments(business, uuid::Uuid::new_v4(), &project);
         if no_start {
             args.insert(1, "--no-start".into());
@@ -283,10 +320,7 @@ fn exercise_remote() {
     let devices = cagents::device::configuration_path().unwrap();
     fs::create_dir_all(devices.parent().unwrap()).unwrap();
     fs::write(devices, br#"{"devices":[{"name":"fixture-remote","host":"scope-fixture.invalid","executable":"cagents"}]}"#).unwrap();
-    for (index, business) in [Business::Proposal, Business::Pin, Business::List]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, business) in BUSINESSES.into_iter().enumerate() {
         let proposal = uuid::Uuid::new_v4();
         let mut args = arguments(business, proposal, &private.join("project"));
         // Device selection is immutable for this process. Later commands use
@@ -307,7 +341,7 @@ fn exercise_remote() {
 }
 
 #[test]
-fn public_automation_and_work_keep_captured_scope_before_routing_and_readiness() {
+fn services_keep_captured_scope_before_routing_and_readiness() {
     if let Some(role) = std::env::var_os(ROLE) {
         let role = role.to_str().unwrap();
         if role.starts_with("remote-") {
@@ -410,7 +444,7 @@ fn public_automation_and_work_keep_captured_scope_before_routing_and_readiness()
             // readiness stays intact.
             let route =
                 startup_route::Route::of(!role.starts_with("user"), role == "user-no-start");
-            startup_route::assert_absent_routes(&stderr, &[route; 3]);
+            startup_route::assert_absent_routes(&stderr, &[route; BUSINESSES.len()]);
         }
         let errors = stderr
             .lines()
@@ -419,7 +453,11 @@ fn public_automation_and_work_keep_captured_scope_before_routing_and_readiness()
             .collect::<Vec<_>>();
         assert_eq!(
             errors.len(),
-            if role.starts_with("remote-") { 3 } else { 2 }
+            if role.starts_with("remote-") {
+                BUSINESSES.len()
+            } else {
+                BUSINESSES.len() - 1
+            }
         );
         for error in errors {
             assert_eq!(error["ok"], false);

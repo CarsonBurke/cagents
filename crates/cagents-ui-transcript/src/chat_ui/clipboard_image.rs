@@ -58,13 +58,14 @@ const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub enum StagingError {
     Refused(String),
+    TimedOut(String),
     Failed(String),
 }
 
 impl StagingError {
     fn message(&self) -> &str {
         match self {
-            Self::Refused(message) | Self::Failed(message) => message,
+            Self::Refused(message) | Self::TimedOut(message) | Self::Failed(message) => message,
         }
     }
 }
@@ -218,6 +219,7 @@ pub fn stage_file_active(
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(&path)
         .map_err(|e| StagingError::Failed(format!("Cannot open image {}: {e}", path.display())))?;
+    ticket.check().map_err(StagingError::Refused)?;
     if !file
         .metadata()
         .map_err(|e| StagingError::Failed(e.to_string()))?
@@ -227,8 +229,10 @@ pub fn stage_file_active(
             "Attachment image is not a regular file.".into(),
         ));
     }
+    ticket.check().map_err(StagingError::Refused)?;
     let bytes = crate::fs_safety::read_bounded(&mut file, max_bytes.min(MAX_CLIPBOARD_IMAGE_BYTES))
         .map_err(|e| StagingError::Failed(format!("Cannot read image {}: {e}", path.display())))?;
+    ticket.check().map_err(StagingError::Refused)?;
     let actual = super::image_decode::validate_attachment(&bytes, max_bytes)
         .map_err(StagingError::Refused)?;
     let name = path

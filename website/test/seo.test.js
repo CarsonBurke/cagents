@@ -54,10 +54,14 @@ test("the built home page has a canonical preview and structured data matching i
   delete process.env.CAGENTS_SITE_OFFLINE;
   if (offline !== undefined) t.after(() => { process.env.CAGENTS_SITE_OFFLINE = offline; });
   // The release notes read GitHub's list once; the downloads, the latest release.
+  // The newest curated release is published, and so is a newer one nobody has
+  // summarized; a draft newer still stays out. Reading the curated list keeps
+  // this independent of which summary landed last.
+  const [{ tag: curated, date: curatedDate }] = JSON.parse(readFileSync(join(root, "releases.json"), "utf8"));
   const published = [
-    { tag_name: "v0.2.6", published_at: "2026-11-29T19:03:04Z", draft: false, prerelease: false },
-    { tag_name: "v0.3.0", published_at: "2026-12-04T10:00:00Z", draft: false, prerelease: false },
-    { tag_name: "v0.3.1", published_at: "2026-12-05T10:00:00Z", draft: true, prerelease: false },
+    { tag_name: curated, published_at: `${curatedDate}T19:03:04Z`, draft: false, prerelease: false },
+    { tag_name: "v99.0.0", published_at: "2099-01-04T10:00:00Z", draft: false, prerelease: false },
+    { tag_name: "v99.0.1", published_at: "2099-01-05T10:00:00Z", draft: true, prerelease: false },
   ];
   const request = t.mock.method(globalThis, "fetch", async (url) => {
     if (url === RELEASES_API) return new Response(JSON.stringify(published));
@@ -120,18 +124,18 @@ test("the built home page has a canonical preview and structured data matching i
   assert.ok(sitemap.includes(`<loc>${SITE}releases/</loc>`));
 
   // The release notes page and its feed, from releases.json and GitHub's list:
-  // the published, uncurated v0.3.0 joins the curated v0.2.6; the draft stays out.
+  // the published, uncurated v99.0.0 joins the newest curated one; the draft stays out.
   const notes = await readFile(join(outDir, "releases", "index.html"), "utf8");
   assert.ok(notes.includes(`<link rel="canonical" href="${SITE}releases/"`));
   assert.ok(notes.includes(`<link rel="alternate" type="application/atom+xml" title="cagents releases" href="${SITE}releases.xml"`));
-  assert.deepEqual([...notes.matchAll(/<article class="release[^"]*" id="([^"]+)"/g)].map(([, tag]) => tag).slice(0, 2), ["v0.3.0", "v0.2.6"]);
-  assert.doesNotMatch(notes, /v0\.3\.1/);
+  assert.deepEqual([...notes.matchAll(/<article class="release[^"]*" id="([^"]+)"/g)].map(([, tag]) => tag).slice(0, 2), ["v99.0.0", curated]);
+  assert.doesNotMatch(notes, /v99\.0\.1/);
   assert.ok(notes.includes('<a class="brand" href="/"'), "the release notes page links home");
   assert.ok(notes.includes('href="/releases.xml"'), "the feed link works from the page's own address");
   const feed = await readFile(join(outDir, "releases.xml"), "utf8");
   assert.match(feed, /^<\?xml version="1\.0" encoding="utf-8"\?>\n<feed xmlns="http:\/\/www\.w3\.org\/2005\/Atom">/);
-  assert.deepEqual([...feed.matchAll(/<title>cagents (v[^<]+)<\/title>/g)].map(([, tag]) => tag).slice(0, 2), ["v0.3.0", "v0.2.6"]);
-  assert.match(feed, /<updated>2026-12-04T10:00:00Z<\/updated>\n  <author>/, "the feed is as new as its newest release");
+  assert.deepEqual([...feed.matchAll(/<title>cagents (v[^<]+)<\/title>/g)].map(([, tag]) => tag).slice(0, 2), ["v99.0.0", curated]);
+  assert.match(feed, /<updated>2099-01-04T10:00:00Z<\/updated>\n  <author>/, "the feed is as new as its newest release");
   assert.ok(sitemap.includes(`<loc>${SITE}${HUB.path}</loc>`));
   const titles = new Set([html.match(/<title>([^<]+)<\/title>/)[1]]);
   const descriptions = new Set([html.match(/<meta name="description" content="([^"]+)"/)[1]]);

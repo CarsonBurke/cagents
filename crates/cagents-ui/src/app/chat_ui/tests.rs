@@ -5893,20 +5893,28 @@ fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft
 #[test]
 fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_account() {
     const REASON: &str = "The conversation history could not be prepared on the alternate account: Transcript diverged from the existing account-switch copy";
-    for (recovery, message, notice, guidance, explained) in [
+    for (recovery, message, notice, guidance, detail) in [
         (
             chat::Recovery::Busy,
             crate::terminal_ipc::DAEMON_BUSY,
             chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
             "Send again in a moment.",
-            true,
+            None,
         ),
         (
             chat::Recovery::NotAdmitted,
             REASON,
             chat::failure::account_switch_refused(REASON),
             chat::failure::ACCOUNT_SWITCH_REFUSED_ACTION,
-            false,
+            Some(REASON),
+        ),
+        // The daemon's internal reason for a held workspace is not shown.
+        (
+            chat::Recovery::NotAdmitted,
+            crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
+            chat::failure::account_switch_refused(SWITCH_WAITED_FOR_WORKSPACE),
+            chat::failure::ACCOUNT_SWITCH_REFUSED_ACTION,
+            Some(SWITCH_WAITED_FOR_WORKSPACE),
         ),
     ] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -5964,15 +5972,15 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
         assert!(notice.summary.starts_with("Your message wasn't sent."));
         // A fixed outcome has no details that would only repeat it; the
         // daemon's own reason is kept under Details.
-        assert_eq!(notice.explained, explained, "{recovery:?}");
+        assert_eq!(notice.explained, detail.is_none(), "{recovery:?}");
         assert!(!notice.summary.contains("diverged"));
-        if !explained {
+        if let Some(detail) = detail {
             // Details carry only what the notice doesn't already say.
             let key = notice.key.clone();
             let runtime = app.chat_runtime_mut(target).unwrap();
             runtime.failure_ui.expanded.edit().insert(key.clone());
             runtime.cache_failure_preview(&key);
-            assert_eq!(runtime.failure_preview(&key), Some((REASON, false)));
+            assert_eq!(runtime.failure_preview(&key), Some((detail, false)));
         }
 
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
@@ -7063,6 +7071,33 @@ fn presentation_text(id: &str, body: &str) -> Arc<chat::Item> {
     item(id, chat::Role::Assistant, text(body))
 }
 
+/// #4231: Antigravity streams only some of a subagent's steps, so its
+/// subagent's transcript says so, once, above them; other providers'
+/// subagents send their whole transcript and say nothing of the kind.
+#[test]
+fn an_antigravity_subagent_says_it_shows_only_some_of_its_steps() {
+    for provider in [Provider::Antigravity, Provider::Claude, Provider::Codex] {
+        let (mut app, card, target, handle) = history_app_for(provider);
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        let mut child = presentation_child("tool:release", child_find_tool("make check"));
+        child.kind = "Release Checker".into();
+        snapshot.subagents = vec![child];
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("tool:release".into()))));
+        let text = visible_text(&app, card);
+        let noted = text
+            .iter()
+            .filter(|line| line.as_str() == view::ANTIGRAVITY_CHILD_STEPS)
+            .count();
+        assert_eq!(
+            noted,
+            usize::from(provider == Provider::Antigravity),
+            "{provider:?}: {text:?}"
+        );
+    }
+}
+
 #[test]
 fn antigravity_role_resolution_keeps_the_open_transcript_step_and_scroll() {
     const PROVISIONAL: &str = "fda78ebe-9f8e-4b41-998a-937927675ef0";
@@ -7475,11 +7510,16 @@ fn selected_presentation_admits_only_current_child_and_prunes_old_backing() {
         })
         .collect();
     handle.publish_snapshot_for_test(snapshot.clone());
-    app.chat_runtime_mut(target).unwrap().refresh();
-    let runtime = chat_runtime(&app, card);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    // Switching tabs cancels unfinished preparation. Measure reuse of the
+    // completed parent presentation so its revision belongs to a prepared row.
+    preparation::drain_fixture(runtime);
     assert!(runtime.child_cache.is_empty());
     assert_eq!(runtime.cache.len(), 1);
-    let parent_revision = runtime.cache[&parent.id].revision;
+    let cached_parent = &runtime.cache[&parent.id];
+    assert!(!cached_parent.preparing && !cached_parent.placeholder);
+    let parent_revision = cached_parent.revision;
     let raw = runtime.snapshot.clone();
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child-0".into()))));
     drop(app.handle_chat_ui(Action::Toggle(target, tool.id.clone().into())));
@@ -7988,6 +8028,64 @@ fn chat_selection_commands_open_exclusive_pickers_without_changing_the_draft() {
         .unwrap();
     drop(app.open_chat_control(GlobalShortcut::ChatAccount));
     assert!(!chat_runtime(&app, card).account_picker);
+}
+
+/// A sole signed-in account has nothing to choose: its conversation shows
+/// its usage where the account would, but neither the account shortcut nor
+/// its command opens a picker.
+#[test]
+fn a_sole_account_shows_its_usage_and_its_shortcut_opens_nothing() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let system = crate::account::Account::system(Provider::Codex).id();
+    app.account_ui.set_session_usage_fixture(&system, Some(0.4));
+    let card = draft_chat(&mut app);
+    let launch = chat_runtime(&app, card).session.launch.clone();
+    let accounts = app
+        .chat_accounts(launch.provider, &launch.recipe)
+        .expect("a sole account's usage still shows");
+    assert!(!accounts.choosable);
+    assert_eq!(
+        accounts.gauge.map(|gauge| gauge.label.as_str()),
+        Some("Session usage: 60% left")
+    );
+    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
+    assert!(!chat_runtime(&app, card).account_picker);
+    drop(app.update(Message::RunCommand(GlobalShortcut::ChatAccount)));
+    assert!(!chat_runtime(&app, card).account_picker);
+    assert!(!app.chat_picker_owns_keyboard());
+}
+
+/// The account clock ticks for a footer's ring only while a conversation
+/// on screen shows one: not for an account's gauge that no visible chat
+/// draws.
+#[test]
+fn the_account_clock_ticks_only_for_a_ring_on_screen() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let system = crate::account::Account::system(Provider::Codex).id();
+    app.account_ui.set_session_usage_fixture(&system, Some(0.4));
+    assert!(
+        !app.footer_shows_account_usage(),
+        "no conversation draws the gauge"
+    );
+    let card = draft_chat(&mut app);
+    drop(app.workspace.resize_viewport(1_200.0));
+    assert_eq!(
+        app.workspace.visibility(card),
+        Some(VisibilityClass::Visible)
+    );
+    assert!(app.footer_shows_account_usage());
+    chat_runtime_mut(&mut app, card).connection = Connection::AwaitingAdmission;
+    assert!(
+        !app.footer_shows_account_usage(),
+        "the admission view has no composer"
+    );
+    chat_runtime_mut(&mut app, card).connection = Connection::Draft;
+    app.account_ui.set_session_usage_fixture(&system, None);
+    assert!(
+        !app.footer_shows_account_usage(),
+        "the conversation's account has no figure to draw"
+    );
 }
 
 #[test]
@@ -10113,6 +10211,7 @@ fn dropped_mentions_restart_completion_and_promote_the_recalled_prompt() {
             .begin(
                 &runtime.session.launch.recipe.working_directory,
                 Instant::now(),
+                false,
             )
             .is_none(),
         "the dropped mention already requested a listing"
@@ -11296,6 +11395,7 @@ fn a_paste_refusal_leaves_draft_and_ready_chat_states_unchanged() {
         drop(app.handle_chat_ui(Action::PasteRefused(
             ticket,
             "The current model cannot accept images.",
+            None,
         )));
         let runtime = chat_runtime(&app, card);
         assert_eq!(
@@ -12282,6 +12382,7 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
     let _ = app.update(Message::ChatUi(Action::PasteRefused(
         id,
         "The current model cannot accept images.",
+        None,
     )));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.attachment_inserts.count(), 0);
@@ -12395,6 +12496,7 @@ fn refuse_image_paste(app: &mut Cagents, target: Target) {
     drop(app.handle_chat_ui(Action::PasteRefused(
         ticket,
         "The current model cannot accept images.",
+        None,
     )));
     assert!(
         app.chat_runtime_mut(target)
@@ -15810,7 +15912,8 @@ fn a_queue_the_daemon_lost_comes_back_to_the_draft_unsent() {
         runtime.restored_waiting,
         Some(RestoredWaiting {
             count: 2,
-            whole: true
+            whole: true,
+            delivery: RecoveredDelivery::Uncertain,
         })
     );
     assert!(runtime.commands.is_idle());
@@ -15873,7 +15976,17 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 1,
-            whole: true
+            whole: true,
+            delivery: RecoveredDelivery::Undelivered,
+        }
+        .caption(),
+        "The agent didn’t receive a queued message. It’s back in your draft."
+    );
+    assert_eq!(
+        RestoredWaiting {
+            count: 1,
+            whole: true,
+            delivery: RecoveredDelivery::Uncertain,
         }
         .caption(),
         "Back in your draft: a message that was still queued when this conversation stopped. It has not been resent; the agent may already have received it."
@@ -15881,7 +15994,8 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 3,
-            whole: false
+            whole: false,
+            delivery: RecoveredDelivery::Uncertain,
         }
         .caption(),
         "Back in your draft: 3 messages that were still queued when this conversation stopped. They have not been resent; the agent may already have received some of them. Only part of what was queued could be restored; check it before sending."
@@ -15899,7 +16013,8 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
         runtime.restored_waiting,
         Some(RestoredWaiting {
             count: 1,
-            whole: false
+            whole: false,
+            delivery: RecoveredDelivery::Uncertain,
         })
     );
 }
@@ -15931,7 +16046,8 @@ fn a_queue_the_new_provider_still_lists_stays_with_the_provider() {
             runtime.restored_waiting,
             Some(RestoredWaiting {
                 count: 1,
-                whole: false
+                whole: false,
+                delivery: RecoveredDelivery::Uncertain,
             })
         );
     }
@@ -23124,6 +23240,58 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             CardKind::Chat(source.clone())
         );
         let system = Account::system(Provider::Codex).id();
+        app.set_workspace_reopening(Some(
+            super::super::shared_views::WorkspaceReopening::Unverified,
+        ));
+        drop(app.update(Message::ChatUi(Action::RecoverAccount(
+            card,
+            system.clone(),
+        ))));
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(source.clone())
+        );
+        assert!(app.chat_ui.removed_accounts.contains(&card));
+        assert_eq!(
+            app.notices.recent().next().unwrap().notice.message,
+            WORKSPACE_HOLDS_START
+        );
+        app.set_workspace_reopening(None);
+
+        // The window can learn about the hold before or after the refusal.
+        for observed_hold in [false, true] {
+            drop(app.update(Message::ChatUi(Action::RecoverAccount(
+                card,
+                system.clone(),
+            ))));
+            let target = chat_runtime_attempt(&app, card);
+            if observed_hold {
+                app.set_workspace_reopening(Some(
+                    super::super::shared_views::WorkspaceReopening::Unverified,
+                ));
+            }
+            fail_start(
+                &mut app,
+                target,
+                crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
+                chat::Recovery::NotAdmitted,
+            );
+            assert!(!app.chat_start_pending(card));
+            assert!(app.chat_ui.retiring.is_empty());
+            assert!(app.chat_ui.removed_accounts.contains(&card));
+            assert!(matches!(
+                app.cards.get(&card),
+                Some(CardRuntime::Failed(failure)) if failure.message() == "The saved account was removed"
+            ));
+            assert_eq!(
+                app.notices.recent().next().unwrap().notice.message,
+                WAITING_FOR_WORKSPACE
+            );
+            assert_eq!(saved(&app), CardKind::Chat(source.clone()));
+            app.set_workspace_reopening(None);
+        }
+
         let _ = app.update(Message::ChatUi(Action::RecoverAccount(
             card,
             system.clone(),
@@ -25030,8 +25198,8 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
 }
 
 #[test]
-fn a_switch_reports_a_changed_terminal_launch_and_keeps_the_current_pane() {
-    for started in [false, true] {
+fn a_switch_reports_a_changed_terminal_and_keeps_the_current_pane() {
+    for (replaced, started) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut app, card) = live_codex_terminal_app();
         drop(app.update(Message::ChatUi(Action::Switch(card))));
         let target = app.chat_ui.phases[&card].target();
@@ -25046,7 +25214,11 @@ fn a_switch_reports_a_changed_terminal_launch_and_keeps_the_current_pane() {
         let CardKind::Terminal(session) = &mut current.kind else {
             panic!("expected the switching terminal");
         };
-        session.launch.arguments.push("--no-alt-screen".into());
+        if replaced {
+            session.id = TerminalId::new();
+        } else {
+            session.launch.arguments.push("--no-alt-screen".into());
+        }
         let current = current.clone();
 
         let task = app.update(Message::ChatUi(Action::Ready(
@@ -29020,7 +29192,8 @@ fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
     let canonical = f.canonical.clone();
     assert!(f.app.durable.local_only_cards.is_empty());
     if returned == "without a runtime" {
-        f.app.restore_saved_exit_queue(f.card, canonical.id, &queue);
+        f.app
+            .restore_saved_exit_queue(f.card, canonical.id, &queue, RecoveredDelivery::Uncertain);
     }
 
     let (socket, peer) = exact_retry_peer(
@@ -31827,9 +32000,29 @@ fn early_completed_queues_recover_in_delivery_order() {
             answer_start(&mut app, target, Ok(handle.clone()));
             snapshot.generation += 1;
             snapshot.exited = true;
-            handle.publish_snapshot_for_test(snapshot);
+            let warning =
+                "The transcript may still show queued messages that did not reach the agent.";
+            snapshot.error = Some(format!("{warning}\n\nProvider stdin: Broken pipe"));
+            snapshot.items = vec![item(
+                "acp:3",
+                chat::Role::User,
+                text("The current actor's queued message"),
+            )];
+            show_chat_snapshot_for_test(&mut app, card, snapshot);
             drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
-            assert!(chat_runtime(&app, card).complete_exit_queue);
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.complete_exit_queue);
+            assert!(
+                runtime
+                    .failure_ui
+                    .incidents
+                    .iter()
+                    .any(|incident| incident.summary == warning)
+            );
+            assert_eq!(
+                runtime.restored_waiting.unwrap().caption(),
+                "The agent didn’t receive 2 queued messages. They’re back in your draft."
+            );
         }
         assert!(!app.chat_ui.completed_queues.contains_key(&card));
 
@@ -33070,4 +33263,268 @@ fn a_popover_that_would_open_itself_waits_for_a_picker_the_pointer_opened() {
     assert!(!app.open_chrome_popup_by_itself(crate::app::chrome_ui::Popup::Phone));
     drop(app.handle_chat_ui(Action::PermissionPicker(target, false)));
     assert!(app.open_chrome_popup_by_itself(crate::app::chrome_ui::Popup::Phone));
+}
+
+/// A model or permission choice a disconnected conversation can't take is
+/// said at the composer, pointing at the pane's way back, rather than the
+/// picker closing on nothing.
+#[test]
+fn a_choice_a_disconnected_conversation_cannot_take_says_why_at_the_composer() {
+    let (mut app, card, target) = live_app(Some("choices"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.model_selection = true;
+    snapshot.capabilities.permission_modes = vec!["manual".into(), "auto".into()];
+    snapshot.models = vec![
+        fixture_model("fixture-model", &["low", "high"]),
+        fixture_model("other-model", &[]),
+    ];
+    snapshot.selected_model = Some("fixture-model".into());
+    runtime.disconnected = true;
+    for action in [
+        Action::Model(target, "other-model".into()),
+        Action::Reasoning(target, "fixture-model".into(), Some("low".into())),
+        Action::PermissionMode(target, "auto".into()),
+    ] {
+        let name = action.name();
+        drop(app.handle_chat_ui(action));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer_note(),
+            Some("Press Reconnect above, then choose again."),
+            "{name}"
+        );
+        assert!(runtime.commands.is_idle(), "{name}");
+        assert!(runtime.model_picker.is_none(), "{name}");
+    }
+}
+
+/// A permission choice the conversation can't take changes nothing: plan
+/// mode refused keeps the mode leaving it would return to, and a mode the
+/// provider doesn't offer says so rather than closing the picker on nothing.
+#[test]
+fn a_refused_permission_choice_says_why_and_changes_nothing() {
+    let (mut app, card, target) = live_app(Some("choices"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.permission_modes = vec!["default".into(), PLAN_MODE.into()];
+    snapshot.permission_mode = Some("default".into());
+    runtime.mode_before_plan = Some("auto".into());
+    runtime.disconnected = true;
+    drop(app.handle_chat_ui(Action::PermissionMode(target, PLAN_MODE.into())));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        Some("Press Reconnect above, then choose again.")
+    );
+    assert_eq!(runtime.mode_before_plan.as_deref(), Some("auto"));
+    assert!(runtime.commands.is_idle());
+
+    app.chat_runtime_mut(target).unwrap().disconnected = false;
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "bypassPermissions".into())));
+    let runtime = chat_runtime(&app, card);
+    assert!(
+        runtime
+            .composer_note()
+            .is_some_and(|note| note.ends_with("doesn't offer that permission mode here.")),
+        "{:?}",
+        runtime.composer_note()
+    );
+    assert!(runtime.commands.is_idle());
+}
+
+/// A draft's model can't change while the file chooser is open; choosing
+/// one says so instead of closing the picker on nothing.
+#[test]
+fn a_draft_model_chosen_while_the_file_chooser_is_open_says_why() {
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = reasoning_app(Provider::Claude);
+    let _chooser = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .begin_attachment_choice()
+        .unwrap();
+    for action in [
+        Action::Model(target, "other-model".into()),
+        Action::Reasoning(target, "fixture-model".into(), Some("low".into())),
+    ] {
+        let name = action.name();
+        drop(app.handle_chat_ui(action));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer_note(),
+            Some("Finish or cancel the file chooser before changing the model."),
+            "{name}"
+        );
+        assert_eq!(
+            runtime.snapshot.selected_model.as_deref(),
+            Some("fixture-model")
+        );
+        assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("high"));
+    }
+}
+
+/// Fork, and the fork points it lists, are offered on the terms a press on
+/// them is taken: not while the fork points are still being asked for.
+#[test]
+fn fork_is_offered_on_the_terms_its_press_is_taken() {
+    let (mut app, card, target) = live_app(Some("fork"));
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.branch = true;
+    let fork = |app: &Cagents| {
+        chat_runtime(app, card)
+            .composer_action_rows(false)
+            .into_iter()
+            .find(|(row, _)| *row == ComposerRow::Fork)
+            .map(|(_, enabled)| enabled)
+    };
+    assert_eq!(fork(&app), Some(true));
+    assert_eq!(app.chat_fork_target(card), Some(target));
+    drop(app.handle_chat_ui(Action::BranchPicker(target, true)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.branch_picker);
+    assert!(!runtime.commands.is_idle(), "the fork points are asked for");
+    assert!(!runtime.can_fork(false));
+    assert_eq!(fork(&app), Some(false));
+    assert_eq!(app.chat_fork_target(card), None);
+}
+
+/// Removing a queued message that has already gone says so at the
+/// composer.
+#[test]
+fn removing_a_message_that_has_left_the_queue_says_so() {
+    let (mut app, card, target) = live_app(Some("queued"));
+    drop(app.handle_chat_ui(Action::RemoveQueued(
+        target,
+        QueueEntry::Provider("gone".into()),
+    )));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("That message has left the queue, so it can't be removed.")
+    );
+    drop(app.handle_chat_ui(Action::RemoveQueued(target, QueueEntry::Local(7))));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("That message has already been sent, so it can't be removed.")
+    );
+}
+
+/// A picker's shortcut on a pane that can't open it says why there.
+#[test]
+fn a_picker_shortcut_the_pane_cannot_answer_says_why() {
+    use crate::workspace_widget::GlobalShortcut;
+    let (mut app, card, target) = live_app(Some("shortcuts"));
+    assert_eq!(app.workspace.focused(), Some(card));
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.capabilities.model_selection = false;
+    snapshot.capabilities.permission_modes.clear();
+    for (shortcut, said) in [
+        (
+            GlobalShortcut::ChatModel,
+            "can't change this conversation's model.",
+        ),
+        (
+            GlobalShortcut::ChatPermissions,
+            "offers no permission modes here.",
+        ),
+        (
+            GlobalShortcut::ChatAccount,
+            "This conversation's account can't be changed from here.",
+        ),
+    ] {
+        drop(app.open_chat_control(shortcut));
+        let runtime = chat_runtime(&app, card);
+        assert!(
+            runtime
+                .composer_note()
+                .is_some_and(|note| note.ends_with(said)),
+            "{:?}",
+            runtime.composer_note()
+        );
+        assert!(runtime.model_picker.is_none() && !runtime.permission_picker);
+    }
+}
+
+#[test]
+fn a_settings_choice_racing_first_start_explains_the_wait_for_the_current_pane() {
+    let (mut app, card, target) = reasoning_app(Provider::Claude);
+    app.chat_ui
+        .phases
+        .insert(card, Phase::SavingDraft { target });
+    let stale = Target {
+        generation: target.generation.wrapping_add(1),
+        ..target
+    };
+    drop(app.handle_chat_ui(Action::Model(stale, "other-model".into())));
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+
+    drop(app.handle_chat_ui(Action::Model(target, "other-model".into())));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        Some("This conversation's settings can change once it is ready. Try again then.")
+    );
+    assert_eq!(
+        runtime.snapshot.selected_model.as_deref(),
+        Some("fixture-model")
+    );
+    assert!(runtime.commands.is_idle());
+}
+
+#[test]
+fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
+    let (mut app, card, target) = live_app_for(Provider::Codex, Some("choices"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.busy = true;
+    snapshot.capabilities.permission_modes = vec!["workspaceWrite".into(), "readOnly".into()];
+    snapshot.permission_mode = Some("workspaceWrite".into());
+    runtime.permission_picker = true;
+
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into())));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        Some(runtime.permission_change_turn_refusal().as_str())
+    );
+    assert!(runtime.commands.is_idle());
+    assert!(!runtime.permission_picker);
+    assert_eq!(runtime.chosen_permission_mode(), Some("workspaceWrite"));
+}
+
+#[test]
+fn a_choice_from_an_old_model_catalog_explains_what_changed() {
+    let (mut app, card, target) = live_app(Some("choices"));
+    drop(app.handle_chat_ui(Action::Model(target, "removed-model".into())));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("That model is no longer available. Choose a model again.")
+    );
+    drop(app.handle_chat_ui(Action::Reasoning(
+        target,
+        "removed-model".into(),
+        Some("low".into()),
+    )));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("The selected model has changed. Choose its reasoning effort again.")
+    );
+    assert!(chat_runtime(&app, card).commands.is_idle());
+}
+
+#[test]
+fn a_delayed_draft_model_choice_cannot_replace_a_started_conversation() {
+    let (mut app, card, target) = live_app(Some("choices"));
+    let session = chat_runtime(&app, card).session.clone();
+    drop(app.handle_chat_ui(Action::DraftModel(target, Provider::Codex, None)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.session, session);
+    assert_eq!(
+        runtime.composer_note(),
+        Some("This conversation has started. Choose from the models it offers now.")
+    );
 }

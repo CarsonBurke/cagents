@@ -355,7 +355,15 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
                     snapshot: Some(snapshot),
                 },
             );
-            assert_eq!(next_line(&lines), api::ServerLine::Ok { id: 1, page: None });
+            assert_eq!(
+                next_line(&lines),
+                api::ServerLine::Ok {
+                    id: 1,
+                    page: None,
+                    commands: None,
+                    session: None
+                }
+            );
         } else {
             daemon.send(
                 None,
@@ -436,7 +444,15 @@ fn a_slow_phone_gets_only_the_latest_queued_screen_before_the_end() {
         ));
     }
     publisher.finish(exited(0, None));
-    assert_eq!(next_line(&lines), api::ServerLine::Ok { id: 1, page: None });
+    assert_eq!(
+        next_line(&lines),
+        api::ServerLine::Ok {
+            id: 1,
+            page: None,
+            commands: None,
+            session: None
+        }
+    );
     assert_eq!(next_screen(&lines).lines, ["c"]);
     assert!(matches!(
         next_line(&lines),

@@ -95,9 +95,11 @@ impl<Message> Close<Message> {
 
 /// Focus `opener` again, as a dismissed popover's handler does, unless the
 /// reader closed it with the pointer: see [`Close`]. Focus returned after a
-/// click would ring the opener for a reader who isn't on the keyboard.
+/// click would ring the opener for a reader who isn't on the keyboard, so
+/// then a later Tab only continues from it, as it would from focus there.
 pub fn return_focus<T>(opener: widget::Id) -> iced::Task<T> {
     if crate::interaction::pointer_pressed_last() {
+        crate::interaction::continue_tab_from(opener);
         return iced::Task::none();
     }
     iced::widget::operation::focus(opener)

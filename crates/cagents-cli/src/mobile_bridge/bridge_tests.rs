@@ -121,6 +121,52 @@ fn every_op_the_api_names_is_known_to_the_bridge() {
 }
 
 #[test]
+fn saved_command_requests_allow_omitting_input_and_subject() {
+    let list = parse_request(br#"{"type":"request","id":1,"op":"list_commands"}"#).unwrap();
+    assert_eq!(list.call, api::Call::ListCommands {});
+
+    let run = parse_request(
+        br#"{"type":"request","id":2,"op":"run_command","params":{"command_id":"c","revision":2,"idempotency_key":"k","subject":{"host":"github.com","owner":"cli","repo":"cli","kind":"issue","number":10000}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run.call,
+        api::Call::RunCommand {
+            command_id: "c".into(),
+            revision: 2,
+            subject: Some(api::CommandSubject {
+                host: "github.com".into(),
+                owner: "cli".into(),
+                repo: "cli".into(),
+                kind: api::CommandSubjectKind::Issue,
+                number: 10_000,
+            }),
+            input: None,
+            idempotency_key: "k".into(),
+        },
+    );
+
+    let mut no_subject = serde_json::to_value(api::ClientLine::Request(run.clone())).unwrap();
+    no_subject["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("subject");
+    let no_subject = parse_request(&serde_json::to_vec(&no_subject).unwrap()).unwrap();
+    assert!(matches!(
+        no_subject.call,
+        api::Call::RunCommand { subject: None, .. }
+    ));
+
+    for key in ["command_id", "revision", "idempotency_key"] {
+        let mut line = serde_json::to_value(api::ClientLine::Request(run.clone())).unwrap();
+        line["params"].as_object_mut().unwrap().remove(key);
+        let (id, error) = parse_request(&serde_json::to_vec(&line).unwrap()).unwrap_err();
+        assert_eq!(id, Some(2));
+        assert_eq!(error.code, api::ErrorCode::BadRequest);
+    }
+}
+
+#[test]
 fn the_phone_reads_everything_sent_before_the_bridge_exits_and_nothing_after() {
     let (outbox, lines) = Outbox::new();
     outbox.ok(1);

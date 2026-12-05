@@ -35,6 +35,7 @@ use crate::{
 
 mod agent_client;
 mod automation_client;
+mod command_client;
 #[cfg(test)]
 mod device_peer_tests;
 pub mod grammar;
@@ -43,7 +44,6 @@ mod handshake;
 pub(crate) mod invocation;
 mod launch;
 pub mod transcript_output;
-mod work_client;
 
 #[cfg(test)]
 use handshake::HandshakePolicy;
@@ -55,7 +55,6 @@ pub use launch::{
 #[cfg(target_os = "linux")]
 pub(crate) use launch::{read_ui_launch_handshake, ui_launch_timeout};
 pub use transcript_output::{Arrival, PlacedIn};
-pub use work_client::{BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A complete paged inventory shares this budget, even while every page advances.
@@ -896,6 +895,35 @@ impl ControlClient {
         {
             return Ok((observed, stats));
         }
+        self.next_subscription_event(|message| match message {
+            ServerMessage::DeviceStats {
+                revision: observed,
+                stats,
+            } if observed > revision => Some((observed, stats)),
+            _ => None,
+        })
+    }
+
+    /// Takes the newest board that arrived during a correlated request.
+    pub fn take_work_board_update(&mut self) -> Option<(u64, Box<crate::work::Board>)> {
+        self.observed_work.take()
+    }
+
+    /// Takes the newest conversation list that arrived during a correlated request.
+    pub fn take_conversation_pull_request_update(
+        &mut self,
+    ) -> Option<(u64, Box<crate::work::ConversationPullRequests>)> {
+        self.observed_conversation.take()
+    }
+
+    /// Reads whole frames from a subscribed connection until one event matches.
+    /// Call after the subscribe reply, with no correlated request outstanding.
+    /// An idle subscription can wait indefinitely. Timing out during a frame
+    /// would leave its unread bytes in the stream.
+    pub fn next_subscription_event<T>(
+        &mut self,
+        mut select: impl FnMut(ServerMessage) -> Option<T>,
+    ) -> Result<T, ControlError> {
         self.stream
             .set_read_timeout(None)
             .map_err(ControlError::Configure)?;
@@ -903,12 +931,6 @@ impl ControlClient {
             let envelope = self.read_envelope()?;
             self.validate_pinned_envelope(&envelope)?;
             match envelope.message {
-                ServerMessage::DeviceStats {
-                    revision: observed,
-                    stats,
-                } if observed > revision => return Ok((observed, stats)),
-                // The daemon is about to close this connection; the watcher
-                // reconnects to its successor.
                 ServerMessage::HostShuttingDown => return Err(ControlError::ConnectionClosed),
                 ServerMessage::Error(error) => {
                     return Err(ControlError::Remote {
@@ -917,7 +939,11 @@ impl ControlClient {
                         retryable: error.retryable,
                     });
                 }
-                _ => {}
+                message => {
+                    if let Some(event) = select(message) {
+                        return Ok(event);
+                    }
+                }
             }
         }
     }
@@ -1311,6 +1337,15 @@ impl ControlClient {
                     return Ok(crate::notifications::Update::AutomationProposalsChanged(
                         repository,
                     ));
+                }
+                ServerMessage::CommandsChanged => {
+                    return Ok(crate::notifications::Update::CommandsChanged);
+                }
+                ServerMessage::CommandProposalsChanged => {
+                    return Ok(crate::notifications::Update::CommandProposalsChanged);
+                }
+                ServerMessage::CommandRunConfirmation { run } => {
+                    return Ok(crate::notifications::Update::CommandRunConfirmation(run));
                 }
                 ServerMessage::HostShuttingDown => return Err(ControlError::ConnectionClosed),
                 ServerMessage::Error(error) => {
@@ -2555,6 +2590,25 @@ impl ControlClient {
         }
     }
 
+    pub fn candidates(
+        &mut self,
+        authority: Authority,
+        request: crate::candidates::Request,
+    ) -> Result<crate::candidates::Response, ControlError> {
+        if self.protocol() < terminal::ipc::CANDIDATES_PROTOCOL {
+            return Err(ControlError::UnsupportedVersion {
+                actual: self.protocol(),
+            });
+        }
+        let deadline = Instant::now() + AGENT_SUBMIT_TIMEOUT;
+        match self
+            .request_with_deadline(ClientRequest::Candidates { authority, request }, deadline)?
+        {
+            ServerResponse::Candidates(response) => Ok(*response),
+            response => Err(unexpected_response("candidates", &response)),
+        }
+    }
+
     pub fn shutdown_with_policy(
         &mut self,
         require_empty: bool,
@@ -2947,6 +3001,7 @@ impl ControlClient {
         let session = match &request {
             ClientRequest::Agent { authority, .. }
             | ClientRequest::Automation { authority, .. }
+            | ClientRequest::Command { authority, .. }
             | ClientRequest::Authenticate { authority } => authority,
             _ => return Ok(request),
         };
@@ -2976,6 +3031,10 @@ impl ControlClient {
                 operation,
             },
             ClientRequest::Automation { operation, .. } => ClientRequest::Automation {
+                authority: peer,
+                operation,
+            },
+            ClientRequest::Command { operation, .. } => ClientRequest::Command {
                 authority: peer,
                 operation,
             },
@@ -3136,7 +3195,8 @@ impl ControlClient {
         self.request_inner(request, streaming_terminal, None)
     }
 
-    fn request_with_deadline(
+    /// Sends a correlated request within a caller's absolute I/O deadline.
+    pub fn request_with_deadline(
         &mut self,
         request: ClientRequest,
         deadline: Instant,
@@ -3403,6 +3463,24 @@ impl ControlClient {
                     self.observed_notifications.push_back(update);
                 }
             }
+            ServerMessage::CommandsChanged => {
+                let update = crate::notifications::Update::CommandsChanged;
+                if !self.observed_notifications.contains(&update) {
+                    self.observed_notifications.push_back(update);
+                }
+            }
+            ServerMessage::CommandProposalsChanged => {
+                let update = crate::notifications::Update::CommandProposalsChanged;
+                if !self.observed_notifications.contains(&update) {
+                    self.observed_notifications.push_back(update);
+                }
+            }
+            ServerMessage::CommandRunConfirmation { run } => {
+                if self.observed_notifications.len() < 32 {
+                    self.observed_notifications
+                        .push_back(crate::notifications::Update::CommandRunConfirmation(run));
+                }
+            }
             ServerMessage::WorkBoard { revision, board } => {
                 if self
                     .observed_work
@@ -3664,6 +3742,9 @@ fn message_targets(message: &ServerMessage, expected: TerminalId) -> bool {
         | ServerMessage::ChatLimit { .. }
         | ServerMessage::ChatAgentAddresses { .. }
         | ServerMessage::AutomationProposalsChanged { .. }
+        | ServerMessage::CommandsChanged
+        | ServerMessage::CommandProposalsChanged
+        | ServerMessage::CommandRunConfirmation { .. }
         | ServerMessage::ChatActiveModel { .. }
         | ServerMessage::ChatSideAnswer { .. }
         | ServerMessage::Error(_) => false,
@@ -3699,6 +3780,9 @@ fn message_name(message: &ServerMessage) -> &'static str {
         ServerMessage::DeviceStats { .. } => "device_stats",
         ServerMessage::ConversationPullRequests { .. } => "conversation_pull_requests",
         ServerMessage::AutomationProposalsChanged { .. } => "automation_proposals_changed",
+        ServerMessage::CommandsChanged => "commands_changed",
+        ServerMessage::CommandProposalsChanged => "command_proposals_changed",
+        ServerMessage::CommandRunConfirmation { .. } => "command_run_confirmation",
     }
 }
 
@@ -3706,6 +3790,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
     match response {
         ServerResponse::TerminalRemovalBasis(_) => "terminal_removal_basis",
         ServerResponse::Automation(_) => "automation",
+        ServerResponse::Command(_) => "command",
         ServerResponse::Agent(_) => "agent",
         ServerResponse::Notifications { .. } => "notifications",
         ServerResponse::NotificationTest { .. } => "notification_test",
@@ -3764,6 +3849,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::RetiredChannelWork => "channel_work",
         ServerResponse::StartupState(_) => "startup_state",
         ServerResponse::DaemonStatus(_) => "daemon_status",
+        ServerResponse::Candidates(_) => "candidates",
         ServerResponse::DeviceOperation { .. } => "device_operation",
         ServerResponse::DeviceTrust(_) => "device_trust",
         ServerResponse::PeerChallenge { .. } => "peer_challenge",

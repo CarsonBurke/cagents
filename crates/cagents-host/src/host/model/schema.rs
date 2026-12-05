@@ -238,10 +238,10 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
-            // Schema 43 expects every pane binding to record a first send.
+            // Schema 46 expects every pane binding to record a first send.
             // The saved views still describe legacy panes. Keep a nonempty
             // owner for typed panes: the receipt alone cannot prove it never ran.
-            44 => tx
+            47 => tx
                 .execute_batch(
                     "DELETE FROM pane_chat_starts WHERE candidate='null';
                      UPDATE pane_chat_starts SET current_allocation=json_extract(candidate,'$.id')
@@ -249,6 +249,19 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
                      DROP TABLE pane_chat_prepared_resumes;",
                 )
                 .map_err(|error| error.to_string())?,
+            46 => {
+                super::command_runs::downgrade(&tx)?;
+                super::commands::downgrade(&tx)?;
+            }
+            // A carried daemon has no exact-session routing or user-text
+            // delivery. The candidate timeline still has the feedback.
+            45 => tx
+                .execute_batch(
+                    "DELETE FROM messages WHERE exact_recipient IS NOT NULL;
+                     ALTER TABLE messages DROP COLUMN exact_recipient;",
+                )
+                .map_err(|error| error.to_string())?,
+            44 => super::command_schema::downgrade(&tx)?,
             43 => tx
                 .execute_batch("ALTER TABLE messages DROP COLUMN delivery_claim;")
                 .map_err(|error| error.to_string())?,
@@ -476,6 +489,9 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -510,6 +526,9 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         42 => &FORTY_TWO,
         43 => &FORTY_THREE,
         44 => &FORTY_FOUR,
+        45 => &FORTY_FIVE,
+        46 => &FORTY_SIX,
+        47 => &FORTY_SEVEN,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1460,7 +1479,7 @@ mod tests {
             // records agent browser panes, schema 40 records the agent
             // runs an update stops or carries, and schema 41 those that
             // carry on a turn an update stopped. Schema 42 remembers which
-            // local draft each first send consumed. Schema 44 records prepared
+            // local draft each first send consumed. Schema 47 records prepared
             // and refused resumes separately from first-send candidates.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
@@ -1511,6 +1530,13 @@ mod tests {
                     .unwrap();
                 inventory.remove(index);
             }
+            // Schemas 44 and 46 add command definitions, proposals and runs.
+            let command_tables = super::super::command_schema::TABLE_NAMES;
+            inventory.retain(|object| {
+                !command_tables.contains(&object.2.as_str())
+                    && !super::super::COMMAND_RUNTIME_TABLES.contains(&object.2.as_str())
+                    && object.1 != "command_run_activity"
+            });
             for table in [
                 "terminal_retention_pins",
                 "shared_terminal_retention_pins",
@@ -1532,7 +1558,10 @@ mod tests {
                 "agent_run_update_suspensions",
                 "agent_run_update_resumptions",
                 "agent_run_update_forgone",
-            ] {
+            ]
+            .into_iter()
+            .chain(command_tables)
+            {
                 assert_eq!(
                     registry
                         .db
@@ -1542,12 +1571,13 @@ mod tests {
                     0
                 );
             }
-            // Schemas 22, 30 and 43 extend existing tables. Strip the exact
+            // These migrations extend existing tables. Strip the exact
             // added columns and compare the remaining published DDL.
             for (table, added) in [
                 ("automation_firings", ", previous_firing TEXT"),
                 ("channels", ", checkout TEXT"),
                 ("messages", ", delivery_claim BLOB"),
+                ("messages", ", exact_recipient TEXT"),
             ] {
                 let ddl = &mut inventory
                     .iter_mut()
@@ -1891,11 +1921,110 @@ mod tests {
     }
 
     #[test]
+    fn published_forty_three_adds_empty_command_tables_and_can_downgrade() {
+        let directory = fixture_dir();
+        let path = directory.path().join("commands44.sqlite3");
+        let (identity, channel) = legacy(&path, 43);
+        let previous_layout = inspect(&connect(&path, true).unwrap()).unwrap().objects;
+        let registry = Registry::at(&path).unwrap();
+        require_current(&registry.db).unwrap();
+        for table in super::super::command_schema::TABLE_NAMES {
+            assert_eq!(
+                registry
+                    .db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0,
+                "{table}"
+            );
+        }
+        let model = registry.model().unwrap();
+        assert_eq!(model.identity.to_string(), identity);
+        assert_eq!(model.channel(channel).unwrap().title, "My channel");
+        drop(registry);
+
+        assert_eq!(downgrade(&path, 43).unwrap(), Some(SCHEMA_VERSION));
+        let previous = inspect(&connect(&path, true).unwrap()).unwrap();
+        assert_eq!(previous.version, 43);
+        assert_eq!(previous.objects, previous_layout);
+        assert_eq!(Registry::at(&path).unwrap().model().unwrap(), model);
+    }
+
+    #[test]
+    fn command_schema_protects_revisions_and_resolved_proposals() {
+        let directory = fixture_dir();
+        let path = directory.path().join("saved-commands44.sqlite3");
+        let mut registry = Registry::at(&path).unwrap();
+        let tx = registry.db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO commands(id,name_key,current_revision) VALUES('build','build',1)",
+            [],
+        )
+        .unwrap();
+        assert!(tx.commit().is_err(), "a command needs its current revision");
+
+        let tx = registry.db.transaction().unwrap();
+        tx.execute_batch(
+            "INSERT INTO commands(id,name_key,current_revision) VALUES('build','build',1);
+             INSERT INTO command_revisions VALUES('build',1,'{}','{}');
+             INSERT INTO command_proposals VALUES('proposal','owner',1,'{}','{}');
+             UPDATE command_proposals SET pending=0, record='resolved' WHERE id='proposal';",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(registry);
+
+        assert_eq!(downgrade(&path, 44).unwrap(), Some(SCHEMA_VERSION));
+        assert_eq!(stored_version(&path).unwrap(), Some(44));
+        assert!(downgrade(&path, 42).unwrap_err().contains("Saved command"));
+        let registry = Registry::at(&path).unwrap();
+        for sql in [
+            "UPDATE command_revisions SET record='retry' WHERE command='build'",
+            "UPDATE command_proposals SET record='retry' WHERE id='proposal'",
+            "UPDATE command_proposals SET pending=1 WHERE id='proposal'",
+        ] {
+            let error = registry.db.execute(sql, []).unwrap_err().to_string();
+            assert!(error.contains("are immutable"), "{error}");
+        }
+        require_current(&registry.db).unwrap();
+    }
+
+    #[test]
+    fn command_names_are_unique_until_the_command_is_removed() {
+        let directory = fixture_dir();
+        let path = directory.path().join("command-names44.sqlite3");
+        let mut registry = Registry::at(&path).unwrap();
+        let tx = registry.db.transaction().unwrap();
+        tx.execute_batch(
+            "INSERT INTO commands(id,name_key,current_revision) VALUES('first','build',1);
+             INSERT INTO command_revisions VALUES('first',1,'{}','{}');",
+        )
+        .unwrap();
+        assert!(
+            tx.execute(
+                "INSERT INTO commands(id,name_key,current_revision) VALUES('second','Build',1)",
+                [],
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("UNIQUE constraint failed: commands.name_key")
+        );
+        tx.execute_batch(
+            "UPDATE commands SET removed=1 WHERE id='first';
+             INSERT INTO commands(id,name_key,current_revision) VALUES('second','Build',1);
+             INSERT INTO command_revisions VALUES('second',1,'{}','{}');",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[test]
     fn each_actual_migration_failure_rolls_back_all_prior_steps_and_header() {
         let _clear = Clear;
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

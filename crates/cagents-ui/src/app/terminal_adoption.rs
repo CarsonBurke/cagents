@@ -257,7 +257,12 @@ impl Cagents {
             // Dropping the former handle also drops its queued input. No input
             // addressed to an old proof is replayed into the replacement.
             self.cards.insert(card, CardRuntime::Loading);
-            tasks.push(self.start_terminal(card, session, visible, false));
+            tasks.push(self.start_terminal(
+                card,
+                session,
+                visible,
+                TerminalStartIntent::Background,
+            ));
         }
         Task::batch(tasks)
     }

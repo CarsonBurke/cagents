@@ -64,13 +64,6 @@ fn items(preview: &Preview) -> Vec<Item> {
         .daemon
         .as_ref()
         .is_some_and(super::floor::needs_service_stop);
-    let delivering: BTreeSet<_> = preview
-        .daemon
-        .iter()
-        .flat_map(|daemon| &daemon.sessions)
-        .filter(|session| session.settles_terminal_input())
-        .map(|session| session.id)
-        .collect();
     let mut items: Vec<_> = ids
         .into_iter()
         .map(|id| {
@@ -99,9 +92,13 @@ fn items(preview: &Preview) -> Vec<Item> {
                 .unwrap_or(SessionKind::NativeChat);
             let mut outcome = live
                 .map(|session| match session.disposition {
+                    Disposition::Continues | Disposition::Resumes | Disposition::WaitsForIdle
+                        if session.wait_reason == Some(WaitReason::TerminalInput) =>
+                    {
+                        Outcome::Delivering
+                    }
                     Disposition::Continues => Outcome::KeepsRunning,
                     Disposition::Resumes => Outcome::Resumes,
-                    Disposition::WaitsForIdle if delivering.contains(&id) => Outcome::Delivering,
                     Disposition::WaitsForIdle => Outcome::Working,
                     Disposition::Interrupted => Outcome::Interrupted,
                     Disposition::ResumePicker => Outcome::Paused,
@@ -643,6 +640,8 @@ mod tests {
             identity: "reviewed-session".into(),
             disposition,
             reason: reason.into(),
+            paired_input_pending: false,
+            input_only_consent: None,
             interrupted_subagents: Vec::new(),
         }
     }

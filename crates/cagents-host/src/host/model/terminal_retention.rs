@@ -797,8 +797,8 @@ mod tests {
             // lineage predecessors, schema 34 project order, schema 35
             // chat-pane successions, schema 37 agent run continuations,
             // schema 39 agent browser panes and schema 42 local draft
-            // provenance. Schema 44 adds prepared-resume receipts. These
-            // start empty for this fixture.
+            // provenance. Schemas 44 and 46 add saved commands, and schema 47
+            // prepared-resume receipts. These start empty for this fixture.
             for table in [
                 "pane_chat_starts",
                 "pane_chat_allocations",
@@ -815,13 +815,21 @@ mod tests {
                 "agent_run_update_suspensions",
                 "agent_run_update_resumptions",
                 "agent_run_update_forgone",
-            ] {
+            ]
+            .into_iter()
+            .chain(super::super::command_schema::TABLE_NAMES)
+            .chain(super::super::COMMAND_RUNTIME_TABLES.iter().copied())
+            {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }
             // Schema 30 adds each channel's checkout, which a channel made
             // before it lacks: it works in the main checkout.
             for channel in after.get_mut("channels").unwrap() {
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
+            }
+            // Schema 43 adds a nullable courier claim to each message.
+            for message in after.get_mut("messages").unwrap() {
+                assert_eq!(message.pop(), Some(rusqlite::types::Value::Null));
             }
             assert_eq!(
                 after, before,

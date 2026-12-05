@@ -87,6 +87,8 @@ where
                     f64::from(resize_border),
                 ),
                 raw: window,
+                #[cfg(wayland_platform)]
+                keyboard_layout: None,
                 state,
                 exit_on_close_request,
                 surface,
@@ -103,6 +105,8 @@ where
                 viewport_version: 0,
                 redraw_requested: false,
                 resize_enabled: false,
+                on_resize_border: false,
+                cursor_stale: false,
             },
         );
 
@@ -196,6 +200,8 @@ where
     P::Theme: theme::Base,
 {
     pub raw: Arc<dyn winit::window::Window>,
+    #[cfg(wayland_platform)]
+    pub(crate) keyboard_layout: Option<winit_wayland::KeyboardLayout>,
     pub state: State<P>,
     pub viewport_version: u64,
     pub drag_resize_window_func: Option<
@@ -203,9 +209,17 @@ where
             dyn FnMut(
                 &dyn winit::window::Window,
                 &winit::event::WindowEvent,
-            ) -> bool,
+            ) -> super::drag_resize::Border,
         >,
     >,
+    /// Whether the pointer is on the resize border, which shows its own
+    /// cursor rather than the widgets'. A border that goes away under a
+    /// still pointer, as the window is maximized, is left at the pointer's
+    /// next motion.
+    on_resize_border: bool,
+    /// Whether the cursor shown is not the widgets' last, as after the
+    /// pointer leaves the resize border.
+    cursor_stale: bool,
     pub prev_dnd_destination_rectangles_count: usize,
     pub exit_on_close_request: bool,
     pub mouse_interaction: mouse::Interaction,
@@ -358,11 +372,19 @@ where
     }
 
     pub fn update_mouse(&mut self, interaction: mouse::Interaction) {
-        if interaction != self.mouse_interaction {
+        if self.on_resize_border {
+            // The border's cursor shows until the pointer leaves it; the
+            // widgets' is shown then.
+            self.mouse_interaction = interaction;
+            return;
+        }
+        let stale = std::mem::take(&mut self.cursor_stale);
+        if stale || interaction != self.mouse_interaction {
             if let Some(icon) = conversion::mouse_interaction(interaction) {
                 self.raw.set_cursor(icon.into());
 
-                if self.mouse_interaction == mouse::Interaction::Hidden {
+                if stale || self.mouse_interaction == mouse::Interaction::Hidden
+                {
                     self.raw.set_cursor_visible(true);
                 }
             } else {
@@ -371,6 +393,12 @@ where
 
             self.mouse_interaction = interaction;
         }
+    }
+
+    /// Notes that the pointer moved onto the resize border, or off it.
+    pub fn cross_resize_border(&mut self, on: bool) {
+        self.on_resize_border = on;
+        self.cursor_stale |= !on;
     }
 
     pub fn draw_preedit(&mut self) {

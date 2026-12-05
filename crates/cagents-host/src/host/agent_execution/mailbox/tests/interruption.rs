@@ -93,6 +93,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
         )
     };
     let courier = Handle(Arc::new(Inner {
+        claim_epoch: uuid::Uuid::new_v4(),
         update_runtime: None,
         host: Arc::downgrade(&host),
         registry: registry.clone(),

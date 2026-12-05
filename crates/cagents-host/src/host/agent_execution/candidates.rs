@@ -1,0 +1,367 @@
+//! Candidate actions that need an authenticated or hosted session.
+
+use super::{SharedHost, caller, registry};
+use crate::{
+    account::{AccountId, probe},
+    agent::Provider,
+    agent_execution::{
+        Accepted, Authority, Destination, Lineage, Origin, Placement, Spec, State, Submit, Surface,
+        Target,
+        mailbox::{Message, Outgoing, Party, To},
+    },
+    candidates::{Author, Candidate, FeedbackDelivery, SessionStatus},
+    model::{ChannelId, MessageId, TerminalId},
+};
+use std::{collections::HashMap, path::PathBuf};
+use uuid::Uuid;
+
+pub(in crate::host) fn author(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<Option<Author>, String> {
+    if authority.token().is_none() {
+        return Ok(None);
+    }
+    let (origin, session) = caller(host, authority)?;
+    let (Origin::Child { parent }, Some(session)) = (origin, session) else {
+        return Err("This action needs the authority of a session hosted on this daemon".into());
+    };
+    let transcript_item = super::transcript::latest_item(host, session).or_else(|| {
+        let handle = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chats
+            .get(&session)?
+            .handle
+            .clone();
+        let snapshot = handle.snapshot(None)?;
+        if snapshot.has_later {
+            return None;
+        }
+        snapshot.items.last().map(|item| item.id.clone())
+    });
+    let registry = registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let saved_channel = registry
+        .session_channels(&[session])?
+        .remove(&session)
+        .map(|channel| channel.id);
+    let channel = match saved_channel {
+        Some(channel) => Some(channel),
+        None => registry
+            .lineage_agent(parent)?
+            .and_then(|agent| agent.channel()),
+    };
+    Ok(Some(Author {
+        session,
+        lineage: parent,
+        channel,
+        transcript_item,
+    }))
+}
+
+pub(in crate::host) fn author_directory(
+    host: &SharedHost,
+    session: TerminalId,
+) -> Result<PathBuf, String> {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state
+        .chats
+        .get(&session)
+        .map(|record| record.session.launch.recipe.working_directory.clone())
+        .or_else(|| {
+            state
+                .terminals
+                .get(&session)
+                .map(|record| record.current_directory().to_path_buf())
+        })
+        .ok_or_else(|| "The authoring session has ended".into())
+}
+
+pub(in crate::host) fn statuses(
+    host: &SharedHost,
+    ids: impl Iterator<Item = TerminalId>,
+) -> HashMap<TerminalId, SessionStatus> {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    ids.map(|id| {
+        let status = if session_running(&state, id) {
+            SessionStatus::Running
+        } else {
+            SessionStatus::Ended
+        };
+        (id, status)
+    })
+    .collect()
+}
+
+/// The session that now runs the authoring agent: the original, or the one
+/// that resumed its conversation after a daemon restart or a reopen.
+pub(in crate::host) fn live_author(host: &SharedHost, author: &Author) -> Option<TerminalId> {
+    let succession = registry(host)
+        .ok()
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .lineage_succession(author.lineage)
+                .ok()
+        })
+        .unwrap_or_default();
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    std::iter::once(author.session)
+        .chain(succession)
+        .find(|id| session_running(&state, *id))
+}
+
+fn session_running(state: &super::HostState, id: TerminalId) -> bool {
+    state.chats.get(&id).map_or_else(
+        || {
+            state
+                .terminals
+                .get(&id)
+                .is_some_and(|record| !record.handle.is_completed())
+        },
+        |record| record.provider_running(),
+    )
+}
+
+pub(in crate::host) fn deliver_author(
+    host: &SharedHost,
+    author: &Author,
+    feedback_id: Uuid,
+    text: String,
+) -> Result<FeedbackDelivery, String> {
+    let outgoing = Outgoing {
+        to: To::Session(author.session.to_string()),
+        body: text,
+        wait_ms: None,
+    };
+    outgoing.validate()?;
+    let registry = registry(host)?;
+    let message = Message {
+        id: MessageId::from_uuid(feedback_id),
+        from: Party::user(),
+        to: Party {
+            lineage: Some(author.lineage),
+            session: Some(author.session),
+            title: None,
+        },
+        reply_to: None,
+        body: outgoing.body,
+        wait_until_ms: None,
+        state: crate::agent_execution::mailbox::State::Pending,
+        created_ms: super::now(),
+    };
+    {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if store.has_user_message(&message)? {
+            return Ok(FeedbackDelivery::Sent {
+                message: message.id,
+            });
+        }
+        let lineage = store
+            .session_lineage(author.session)?
+            .unwrap_or(Lineage(author.session));
+        if lineage != author.lineage {
+            return Err("The authoring session's lineage has changed".into());
+        }
+    }
+    if super::mailbox::refuses_for_update(host) {
+        return Err(
+            "The daemon is installing an update. Try sending feedback again when it finishes."
+                .into(),
+        );
+    }
+    let Some(session) = live_author(host, author) else {
+        return Err(
+            "The authoring session has stopped. Resume it, or send the feedback to a new session."
+                .into(),
+        );
+    };
+    let native = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .contains_key(&session);
+    let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if native {
+        // A native conversation takes the person's text as their own prompt.
+        store.post_exact_user_message(&message, session)?;
+    } else {
+        // A terminal agent reads its inbox, as with `cagents send`.
+        store.post_message(&message)?;
+    }
+    drop(store);
+    super::mailbox::wake(host);
+    Ok(FeedbackDelivery::Sent {
+        message: message.id,
+    })
+}
+
+fn feedback_key(candidate: &Candidate, feedback_id: Uuid) -> String {
+    format!("cagents-candidate-feedback:{}:{feedback_id}", candidate.id)
+}
+
+/// The user may retry after the daemon accepted a run, even if the worktree,
+/// installed providers or configured accounts have since changed.
+pub(in crate::host) fn previous_new_feedback(
+    host: &SharedHost,
+    candidate: &Candidate,
+    feedback_id: Uuid,
+    text: &str,
+    provider: Option<Provider>,
+    account: Option<&AccountId>,
+) -> Result<Option<FeedbackDelivery>, String> {
+    let registry = registry(host)?;
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let origin = Origin::User;
+    let Some(request) = store.submitted_request(&origin, &feedback_key(candidate, feedback_id))?
+    else {
+        return Ok(None);
+    };
+    if request.prompt != text
+        || !matches!(&request.destination, Destination::New(spec)
+            if spec.target.directory == candidate.worktree
+                && spec.target.repository == candidate.project
+                && spec.target.channel().is_some()
+                && provider.is_none_or(|provider| spec.provider == provider)
+                && account.is_none_or(|account| spec.account.as_ref() == Some(account)))
+    {
+        return Err("The feedback ID already identifies another agent request".into());
+    }
+    Ok(store
+        .previous_agent_acceptance(&origin, &request)?
+        .map(delivery))
+}
+
+pub(in crate::host) fn deliver_new(
+    host: &SharedHost,
+    candidate: &Candidate,
+    channel: ChannelId,
+    feedback_id: Uuid,
+    text: String,
+    provider: Option<Provider>,
+    account: Option<AccountId>,
+) -> Result<FeedbackDelivery, String> {
+    let request = Submit {
+        name: None,
+        destination: Destination::New(Spec {
+            provider: choose_provider(host, candidate, provider, account.as_ref())?,
+            account: account.clone(),
+            target: Target {
+                repository: candidate.project.clone(),
+                directory: candidate.worktree.clone(),
+                placement: Some(Placement::Channel(channel)),
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        }),
+        prompt: text,
+        idempotency_key: feedback_key(candidate, feedback_id),
+    };
+    match super::submit(host, &Authority::default(), request.clone()) {
+        Ok(accepted) => Ok(delivery(accepted)),
+        // Durable acceptance can precede a dispatch error. Keep its receipt
+        // so a retry never starts a second session for the same feedback.
+        Err(error) => previous_new_feedback(
+            host,
+            candidate,
+            feedback_id,
+            &request.prompt,
+            provider,
+            account.as_ref(),
+        )?
+        .ok_or_else(|| error.into()),
+    }
+}
+
+fn delivery(accepted: Accepted) -> FeedbackDelivery {
+    match accepted.run.state {
+        State::Failed | State::Cancelled if accepted.run.provider_key.is_none() => {
+            FeedbackDelivery::FailedToStart {
+                agent: accepted.agent.id,
+                reason: accepted
+                    .run
+                    .result
+                    .diagnostic
+                    .or_else(|| {
+                        (!accepted.run.result.text.is_empty()).then_some(accepted.run.result.text)
+                    })
+                    .unwrap_or_else(|| "The feedback session failed to start".into()),
+            }
+        }
+        _ => FeedbackDelivery::Started {
+            agent: accepted.agent.id,
+            session: accepted.agent.session.as_ref().map(|session| session.id()),
+        },
+    }
+}
+
+fn choose_provider(
+    host: &SharedHost,
+    candidate: &Candidate,
+    provider: Option<Provider>,
+    account: Option<&AccountId>,
+) -> Result<Provider, String> {
+    let account_provider = account
+        .map(|account| {
+            account.as_str().parse::<AccountId>()?;
+            let (name, _) = account
+                .as_str()
+                .split_once('/')
+                .ok_or("Invalid account ID")?;
+            Provider::ALL
+                .into_iter()
+                .find(|provider| provider.executable() == name)
+                .ok_or_else(|| "The selected account has no supported provider".to_owned())
+        })
+        .transpose()?;
+    if let Some(provider) = provider {
+        if account_provider.is_some_and(|account_provider| account_provider != provider) {
+            return Err("The selected account belongs to another provider".into());
+        }
+        return Ok(provider);
+    }
+    if let Some(provider) = account_provider {
+        return Ok(provider);
+    }
+    let author_provider = candidate.author.as_ref().and_then(|author| {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&author.session)
+            .map(|record| record.session.launch.provider)
+            .or_else(|| {
+                let record = state.terminals.get(&author.session)?;
+                record
+                    .handle
+                    .agent_activity()
+                    .map(|activity| activity.provider)
+            })
+    });
+    let settings = crate::instance::settings_path()
+        .and_then(|path| crate::settings::load(path).ok())
+        .unwrap_or_default();
+    let installed = probe::provider_installations(probe::current_search_path().as_deref());
+    // Match the order in the automation provider picker when the author
+    // does not suggest an installed provider.
+    let providers = [
+        Provider::Claude,
+        Provider::Codex,
+        Provider::Antigravity,
+        Provider::Muse,
+        Provider::Omp,
+    ];
+    author_provider
+        .into_iter()
+        .chain(providers)
+        .find(|provider| {
+            provider.has_native_chat() && settings.uses_provider(*provider) && installed[provider]
+        })
+        .ok_or_else(|| {
+            "No enabled native provider is installed. Choose a provider for the feedback session."
+                .into()
+        })
+}

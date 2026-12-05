@@ -104,8 +104,8 @@ pub fn mapped(cursor: Cursor, change: &TextChange) -> Option<Cursor> {
     })
 }
 
-/// Clipboard and chooser tickets keep admission while an owned callback can
-/// still hold a buffer. Drop tickets only carry cancellation state.
+/// Callbacks keep draft admission until their buffer is covered by a blocking
+/// worker's permit. The lease itself keeps admission while the draft waits.
 #[derive(Clone, Debug)]
 pub struct Ticket {
     pub id: uuid::Uuid,
@@ -124,12 +124,20 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0
-            .cancelled
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.0.cancel();
     }
 }
 impl Ticket {
+    pub fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Hand off buffer accounting to an admitted blocking worker.
+    pub fn release_admission(&mut self) {
+        self.permit = None;
+    }
+
     pub fn active(&self) -> bool {
         !self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -160,7 +168,7 @@ pub fn admit() -> Option<(Ticket, Lease)> {
 /// the composer's permit as soon as the draft settles or cancels the drop.
 pub fn admit_drop() -> Option<(Ticket, Lease)> {
     let (mut ticket, lease) = admit()?;
-    drop(ticket.permit.take());
+    ticket.release_admission();
     Some((ticket, lease))
 }
 

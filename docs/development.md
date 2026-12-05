@@ -859,28 +859,31 @@ found all ten held in 58 of 60 readings, with 27.8 GiB available. Six
 conditional shares now follow the host's count
 (`CAGENTS_BUILD_EXTRA_SHARES` sets how many; none where `CAGENTS_BUILD_SLOTS`
 is set, as for a lock used as a mutex). A build takes extra shares only when
-they complete what it needs. The incoming peak estimate must fit both in
-`MemAvailable` less 8 GiB and in what the build slice's `MemoryHigh`
-leaves above its builds' anonymous memory, and memory pressure (PSI "some"
-over 10 seconds) must be at most 1%. The estimate uses the maximum recent
-sampled scope peak for the same command kind and share count with 25%
-headroom, at least 2 GiB per share. Idle builds and commands with fewer
-than six recent samples reserve 4 GiB per share. Current memory readings
-already include other builds' memory. The extra
+they complete what it needs. The incoming peak estimate plus the unspent
+reservations for other admitted builds must fit in `MemAvailable` less
+8 GiB and under the build slice's `MemoryHigh`. Memory pressure (PSI "some"
+over 10 seconds) must be at most 1%. The slice credits each scope's
+`memory.current`. The host credits unreclaimable memory because
+`MemAvailable` already treats reclaimable cache as available. The estimate uses the maximum recent
+kernel `memory.peak` for the same command kind and share count with 25%
+headroom, at least 2 GiB per share. Idle builds, combined doctests and
+commands with fewer than six recent observations reserve 4 GiB per share.
+The extra
 shares overcommit the slice's `MemoryHigh`, below: where builds run in scopes,
 it throttles builds whose peaks coincide after all.
 
 The main sentinel tries background checks, bisection and tests at idle CPU
 priority with private Cargo jobs and opportunistic memory admission. On a
 busy host, these attempts can exit 124 and resume later. After two deferrals
-the pass joins the ordinary queue and uses a low positive CPU weight, so
-it can finish even when the host has no idle CPU time.
+the pass joins the ordinary queue and uses the build slice's CPU weight and
+shared jobserver while holding shares.
 Checks resume the same revision. Tests reuse completed lanes only for the
 newest checked revision, including lanes that reported a code failure.
 I/O priority hints apply only on schedulers that honor them. Tests that
-have released their shares keep reduced CPU priority. A release requesting
-`--require-tests SHA` uses normal admission and scheduling for its exact
-commit.
+have released their shares keep reduced CPU priority. Native Before builds
+use ordinary queue admission and get at most three attempts per revision.
+A release requesting `--require-tests SHA` uses normal admission and
+scheduling for its exact commit.
 
 A build with nothing to compile does not wait in that queue. When its shares
 are not free at once, a `build`, `check`, `clippy`, `--no-run` or the build
@@ -1013,9 +1016,8 @@ moved. A passing tip vouches for the commits merged before it: for one of them
 to hide a break, a later one would have to undo it. When the tip fails after a
 passing check, the sentinel bisects the first-parent commits in between for
 each lane the tip fails, checking only that lane, and comments on the issue
-the earliest commit at which each fails. It does not fetch again until it has,
-so a bisection that cannot finish, such as on a dirty checkout or a comment
-GitHub keeps refusing, holds the sentinel until it is fixed. Each tip it checks
+the earliest commit at which each fails. It does not fetch again until it has
+finished the bisection and posted its report. Each tip it checks
 gets separate `scripts/cargo-gate clippy --locked --no-default-features`
 commands. See `LANES` in `scripts/main-build-sentinel` for the package selections.
 The host and application lanes include the Git watcher, and both application
@@ -1096,9 +1098,10 @@ After the test lanes finish, the sentinel bisects any check failures and
 reports the test verdict. It then builds the three executables
 [native evidence](#native-evidence) uses and keeps them under `builds/` for the
 six newest built commits, about 0.6 GiB each. This build joins the ordinary
-queue at low CPU priority and keeps its shares until compilation finishes.
-An interrupted admission or publication is retried. Native evidence copies a cached build when
-available and builds the requested commit when needed.
+queue and uses the shared jobserver. The sentinel allows up to three build
+attempts for the current revision, including retries after interruption or
+publication failure. Native evidence copies a cached build when available
+and builds the requested commit when needed.
 
 `scripts/main-build-sentinel --repository PATH --require-tests SHA` prints a
 commit's verdict and exits 0 if its tests passed, 1 if they failed, 3 if a
@@ -1123,7 +1126,13 @@ Description=Compile cagents main after merges
 Type=oneshot
 ExecStart=/absolute/path/to/cagents/scripts/main-build-sentinel --repository /absolute/path/to/cagents
 TimeoutStartSec=infinity
+Environment=PATH=%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 ```
+
+The user manager's default `PATH` has no mise shims, and without them the
+host and daemon lanes fail in `ghostty-vt-sys`'s build script because it can't
+find Zig. Adjust the shim directory if mise keeps its data elsewhere, or set
+`Environment=ZIG=` to a Zig 0.17.1 executable instead.
 
 Put this in `~/.config/systemd/user/cagents-main-sentinel.timer`:
 
@@ -1155,8 +1164,14 @@ service also cancels its current gate command; it does not stop other builds.
 
 The detached `.worktrees/main-build-sentinel` checkout belongs to the sentinel.
 A repository lock prevents simultaneous runs from changing it during a check.
+Before switching commits, the watcher removes untracked build artifacts from
+that checkout and preserves `target/` and ignored files. A tracked change or
+an untracked file that Git cannot clean stops the checkout and names the path.
+An unexpected watcher error appears in the service journal and on a dedicated
+**Main Rust build sentinel: watcher error** issue. The watcher reports an
+identical active error once and comments when a later tick completes.
 State and full per-commit lane logs live in
-`~/.local/state/cagents-main-sentinel` (`--state` overrides it). On failure it
+`~/.local/state/cagents-main-sentinel` (`--state` overrides it). A failed check
 creates or updates one issue titled **Main Rust build sentinel: compilation
 failure**, reopens it if closed, and includes the SHA, parents, last passing SHA,
 lane statuses with their warning counts, and diagnostic tails. A later passing commit adds a recovery

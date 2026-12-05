@@ -3,8 +3,6 @@
 use super::*;
 use cagents::automations::{Definition, HistoryCursor, Request, Response};
 
-const MAX_DEFINITION_BYTES: u64 = 2 * 1024 * 1024;
-
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
     execute_with_context(command, &ServiceRequestContext::capture())
 }
@@ -462,24 +460,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
 }
 
 fn read_definition(path: &Path) -> Result<Definition, AppError> {
-    let reader: Box<dyn Read> = if standard_input(path) {
-        Box::new(io::stdin())
-    } else {
-        Box::new(std::fs::File::open(path).map_err(|e| AppError::new("automation_definition", e))?)
-    };
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_DEFINITION_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| AppError::new("automation_definition", e))?;
-    if bytes.len() as u64 > MAX_DEFINITION_BYTES {
-        return Err(AppError::new(
-            "automation_definition",
-            "The automation definition exceeds 2 MiB",
-        ));
-    }
-    let definition: Definition =
-        serde_json::from_slice(&bytes).map_err(|e| AppError::new("automation_definition", e))?;
+    let definition: Definition = read_json_definition(path, "automation_definition", "automation")?;
     definition
         .validate()
         .map_err(|e| AppError::new("automation_definition", e))?;

@@ -30,6 +30,7 @@ struct Capture {
     diagnostic: Option<String>,
     result: Option<ResultSummary>,
     waiting: bool,
+    provisional: bool,
 }
 
 impl Tracker {
@@ -92,6 +93,13 @@ impl Tracker {
         };
         let mut updates = Vec::new();
         for run in runs {
+            if let Some(capture) = self
+                .runs
+                .get_mut(&run)
+                .filter(|capture| capture.provisional)
+            {
+                capture.discard(None);
+            }
             if self.settle(run, usage.clone()).is_err() {
                 continue;
             }
@@ -110,6 +118,22 @@ impl Tracker {
         self.active = Some(run);
         self.runs.insert(run, Capture::default());
         Ok(Update::Started { provider_key: key })
+    }
+
+    pub fn set_provisional(&mut self, run: RunId, provisional: bool) -> Result<(), String> {
+        self.runs
+            .get_mut(&run)
+            .ok_or("Unknown provisional agent execution")?
+            .provisional = provisional;
+        Ok(())
+    }
+
+    pub fn discard_capture(&mut self, run: RunId, diagnostic: Option<&str>) -> Result<(), String> {
+        self.runs
+            .get_mut(&run)
+            .ok_or("Unknown agent execution capture")?
+            .discard(diagnostic);
+        Ok(())
     }
 
     pub fn observe(&mut self, run: RunId, event: &Event) {
@@ -229,6 +253,16 @@ impl Tracker {
 }
 
 impl Capture {
+    fn discard(&mut self, diagnostic: Option<&str>) {
+        *self = Self {
+            result: Some(ResultSummary {
+                diagnostic: diagnostic.map(str::to_owned),
+                ..ResultSummary::default()
+            }),
+            ..Self::default()
+        };
+    }
+
     fn put(&mut self, id: &str, text: &str, append: bool) {
         if !self.text.contains_key(id) {
             if self.text.len() >= 1024 || id.len() > 1024 {
@@ -361,6 +395,38 @@ mod tests {
             Some("The provider exited with status 3 before reporting this prompt's final result")
         );
         assert_eq!(result.text, "Partial answer");
+    }
+
+    #[test]
+    fn provider_exit_discards_a_provisional_reply_even_after_settlement() {
+        for settled in [false, true] {
+            let mut tracker = Tracker::default();
+            let run = RunId::new();
+            tracker.start(run, "provider-request".into()).unwrap();
+            tracker.set_provisional(run, true).unwrap();
+            tracker.observe(run, &text("message", "Unconfirmed reply"));
+            let usage = Usage {
+                output_tokens: 12,
+                ..Usage::default()
+            };
+            if settled {
+                tracker.settle(run, usage.clone()).unwrap();
+            }
+            let updates = tracker.ended(false, None, usage);
+            let [(_, Update::Finished { state, result })] = updates.as_slice() else {
+                panic!("expected an interrupted run, got {updates:?}");
+            };
+            assert_eq!(*state, State::Interrupted);
+            assert!(result.text.is_empty());
+            assert_eq!(result.usage, Usage::default());
+            assert!(
+                result
+                    .diagnostic
+                    .as_deref()
+                    .unwrap()
+                    .contains("provider exited")
+            );
+        }
     }
 
     #[test]

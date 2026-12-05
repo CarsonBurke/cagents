@@ -490,6 +490,7 @@ struct Remote {
     binary_codec: std::sync::OnceLock<bool>,
     /// Open inline frames for a helper built before their current format.
     frames: std::sync::OnceLock<Arc<crate::agent_execution::mailbox::Recognizer>>,
+    receipt_presentation: Mutex<Arc<binary::ReceiptPresentation>>,
     desired_observe: AtomicBool,
     notified_prompt_revision: std::sync::atomic::AtomicU64,
     input_sequence: Mutex<u64>,
@@ -825,6 +826,7 @@ impl RemoteActor {
             worker: Mutex::new(None),
             startup: Mutex::new(None),
             reread_at: Mutex::new(None),
+            receipt_presentation: Mutex::default(),
         }))
     }
     /// Complete the actual proxy's pending envelope without any external
@@ -1707,6 +1709,7 @@ impl RemoteActor {
             worker: Mutex::new(None),
             startup: Mutex::new(startup),
             reread_at: Mutex::new(None),
+            receipt_presentation: Mutex::default(),
         }));
         let watch = remote.watch()?;
         let wake = remote.0.wake.clone();
@@ -3069,12 +3072,7 @@ impl RemoteActor {
     ) {
         // Some already-running helpers advertised seal recognition after
         // receiving a legacy startup without access to recorded receipts.
-        if !self.accepts_mailbox_evidence()
-            || !has_frame_capability(
-                &self.0.identity.record,
-                crate::agent_execution::mailbox::FRAMES_CAPABILITY,
-            )
-        {
+        if !self.accepts_mailbox_evidence() {
             let _ = self.0.frames.set(recognizer);
         }
     }
@@ -5845,12 +5843,9 @@ mod frame_capability_tests {
         ));
 
         let mut current = RemoteActor::completed_failure_fixture();
-        record
-            .build
-            .as_mut()
-            .unwrap()
-            .capabilities
-            .push(EVIDENCE_CAPABILITY.into());
+        let capabilities = &mut record.build.as_mut().unwrap().capabilities;
+        capabilities.retain(|capability| capability != FRAMES_CAPABILITY);
+        capabilities.push(EVIDENCE_CAPABILITY.into());
         Arc::get_mut(&mut current.0).unwrap().identity.record = record;
         current.open_mailbox_frames(recognize);
         assert!(!current.opens_frames_for_helper());

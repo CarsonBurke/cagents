@@ -1085,7 +1085,11 @@ impl Cagents {
                 let snapshot = runtime.latest_snapshot();
                 let waiting = unaccounted(&snapshot, saved.messages);
                 if saved.stopped {
-                    runtime.restore_confirmed_queue(&snapshot, &waiting);
+                    runtime.restore_confirmed_queue(
+                        &snapshot,
+                        &waiting,
+                        RecoveredDelivery::Uncertain,
+                    );
                 } else {
                     runtime.restore_waiting(waiting);
                 }

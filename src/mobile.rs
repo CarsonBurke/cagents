@@ -1,5 +1,6 @@
 //! Phone pairing, relay configuration, and this computer's identity.
 
+pub mod commands;
 pub mod notify;
 pub mod pairing;
 

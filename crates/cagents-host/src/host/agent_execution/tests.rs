@@ -12,8 +12,9 @@ mod working_directory;
 
 use super::*;
 use crate::{
+    account::{Account, registry::Store},
     agent::Provider,
-    agent_execution::{Control, Operation, Reply, Target},
+    agent_execution::{Control, Operation, Reply, Spec, Target},
     host::state::HostState,
     model::{HostIncarnation, HostSessionId, HostSessionProof, ProjectKind},
     workspace_model::ModelEdit,
@@ -223,6 +224,9 @@ while IFS= read -r frame; do
     *'"type":"user"'*)
       n=$((n + 1))
       printf 'prompt\n' >> "$HOME/../prompts"
+      if [ -e "$HOME/../capture-user-frames" ]; then
+        printf '%s\n' "$frame" >> "$HOME/../user-frames"
+      fi
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
       case "$frame" in
@@ -315,6 +319,102 @@ while IFS= read -r frame; do
 done
 "#).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text() {
+    use crate::{
+        candidates::{Candidate, FeedbackDelivery, State as CandidateState},
+        model::ChannelId,
+    };
+
+    if isolated("candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text")
+        .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let project = root.join("project");
+    let channel = ChannelId::new();
+    let registry = registry(&host).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::CreateChannel {
+            id: channel,
+            repository: project.clone(),
+            title: "Candidate".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    let candidate = Candidate {
+        id: uuid::Uuid::new_v4(),
+        title: "Candidate".into(),
+        description: "Candidate description".into(),
+        project: project.clone(),
+        worktree: project.clone(),
+        branch: "topic".into(),
+        base_branch: "main".into(),
+        author: None,
+        created_ms: 1,
+        updated_ms: 1,
+        state: CandidateState::Open,
+        channel: Some(channel),
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    let feedback_id = uuid::Uuid::new_v4();
+    let text = format!(
+        "Candidate {}\n\nsrc/lib.rs:4\nPlease simplify this.",
+        candidate.id
+    );
+    let FeedbackDelivery::Started { agent, .. } = candidates::deliver_new(
+        &host,
+        &candidate,
+        channel,
+        feedback_id,
+        text.clone(),
+        None,
+        None,
+    )
+    .unwrap() else {
+        panic!("feedback agent was not accepted");
+    };
+    let run = registry.lock().unwrap().latest_agent_run(agent).unwrap();
+    assert_eq!(settled(&host, run.id).state, State::Succeeded);
+    let accepted = registry.lock().unwrap().agent(agent).unwrap();
+    let session = accepted.session.unwrap().id();
+    assert_eq!(accepted.spec.target.directory, project);
+    assert_eq!(accepted.spec.target.channel(), Some(channel));
+    assert_eq!(accepted.spec.provider, Provider::Claude);
+    assert_eq!(
+        accepted.spec.account,
+        Some(Account::system(Provider::Claude).id())
+    );
+    assert_eq!(
+        candidates::previous_new_feedback(&host, &candidate, feedback_id, &text, None, None)
+            .unwrap(),
+        Some(FeedbackDelivery::Started {
+            agent,
+            session: Some(session)
+        }),
+    );
+    let frames = std::fs::read_to_string(root.join("user-frames")).unwrap();
+    let frames: Vec<serde_json::Value> = frames
+        .lines()
+        .map(|frame| serde_json::from_str(frame).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["origin"]["kind"], "human");
+    assert_eq!(
+        frames[0]["message"]["content"],
+        serde_json::json!([{"type": "text", "text": text}])
+    );
+    close(&host, &Authority::default(), agent).unwrap();
 }
 
 #[test]
@@ -10068,4 +10168,263 @@ fn limiting_a_sessions_permission_mode_closes_its_browser_connections() {
     assert!(reason.contains("approvals are now limited"), "{reason}");
     assert!(limited.elapsed() < Duration::from_secs(5));
     assert!(!terminals::may_drive_browsers(&host, &authority));
+}
+
+#[test]
+fn saved_command_dispatches_its_rendered_prompt_once_without_a_window() {
+    if isolated("saved_command_dispatches_its_rendered_prompt_once_without_a_window").is_some() {
+        return;
+    }
+    use crate::commands::{
+        Accepts, Accounts, Definition, Request, Response, RunOutcome, RunRequest, Session, Variant,
+    };
+    use uuid::Uuid;
+
+    let (host, original, path) = fixture();
+    let Destination::New(spec) = original.destination else {
+        unreachable!()
+    };
+    let request = |operation| {
+        super::super::client::process_request(
+            &host,
+            1,
+            ClientRequest::Command {
+                authority: Authority::default(),
+                operation,
+            },
+        )
+        .unwrap()
+        .0
+    };
+    let command = Uuid::new_v4();
+    assert!(matches!(
+        request(Request::Create {
+            request: command,
+            definition: Definition {
+                name: "Write test marker".into(),
+                description: String::new(),
+                accepts: Accepts::Nothing,
+                prompt: "QUEUE_ORDER_{{input}}".into(),
+                input_label: Some("Marker".into()),
+                variants: vec![Variant {
+                    provider: Provider::Claude,
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                }],
+                accounts: Accounts::Auto,
+                session: Session::Foreground,
+            },
+        }),
+        ServerResponse::Command(Response::Command(saved)) if saved.revision == 1
+    ));
+    let run = RunRequest {
+        command,
+        revision: 1,
+        subject: None,
+        input: Some("31".into()),
+        project: Some(spec.target.repository),
+        agent: None,
+        idempotency_key: Uuid::new_v4(),
+        account: None,
+    };
+    let ServerResponse::Command(Response::Run(outcome)) = request(Request::Run(run.clone())) else {
+        panic!("the command did not return a receipt");
+    };
+    let RunOutcome::ContinuedInBackground(started) = *outcome else {
+        panic!("a foreground command needs to continue without a window");
+    };
+    let finished = settled(&host, started.id);
+    assert_eq!(finished.state, State::Succeeded, "{finished:?}");
+    assert_eq!(finished.result.text, "SERVICE_RESULT_1");
+    assert!(matches!(
+        request(Request::Run(run)),
+        ServerResponse::Command(Response::Run(outcome))
+            if matches!(outcome.as_ref(), RunOutcome::Replayed(replay)
+                if replay.id == started.id && replay.state == State::Succeeded)
+    ));
+    let root = path.parent().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns")).unwrap(),
+        "spawn\n"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("order")).unwrap(), "31\n");
+    assert!(
+        close(&host, &Authority::default(), started.agent)
+            .unwrap()
+            .closed
+    );
+}
+
+/// An agent's create becomes a proposal for the person to review. Only the
+/// person resolves proposals, removes commands or chooses an account, and a
+/// closed session's capability manages nothing.
+#[test]
+fn only_the_person_approves_removes_or_overrides_an_agents_saved_commands() {
+    if isolated("only_the_person_approves_removes_or_overrides_an_agents_saved_commands").is_some()
+    {
+        return;
+    }
+    use crate::commands::{
+        Accepts, Accounts, CreatedBy, Definition, ProposalState, Request, Response, RunError,
+        RunRequest, Session, Variant,
+    };
+    use uuid::Uuid;
+
+    let (host, mut original, _path) = fixture();
+    let Destination::New(spec) = &mut original.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("default".into());
+    let project = spec.target.repository.clone();
+    let parent = submit(&host, &Authority::default(), original).unwrap();
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let agent = agent_authority(&host, parent.agent.id);
+    let person = Authority::default();
+    let request = |authority: &Authority, operation| {
+        let ServerResponse::Command(response) = super::super::client::process_request(
+            &host,
+            1,
+            ClientRequest::Command {
+                authority: authority.clone(),
+                operation,
+            },
+        )
+        .unwrap()
+        .0
+        else {
+            panic!("expected a saved command reply");
+        };
+        response
+    };
+    let denied = |response: Response| {
+        assert!(
+            matches!(response, Response::Refused(RunError::PermissionDenied(_))),
+            "{response:?}"
+        );
+    };
+    let definition = |mode: Option<&str>| Definition {
+        name: "Agent proposal".into(),
+        description: String::new(),
+        accepts: Accepts::Nothing,
+        prompt: "Review {{project}}".into(),
+        input_label: None,
+        variants: vec![Variant {
+            provider: Provider::Claude,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: mode.map(str::to_owned),
+        }],
+        accounts: Accounts::Auto,
+        session: Session::Background,
+    };
+
+    // A looser mode than the agent's own is refused, not saved for approval.
+    denied(request(
+        &agent,
+        Request::Create {
+            request: Uuid::new_v4(),
+            definition: definition(Some("bypassPermissions")),
+        },
+    ));
+    let Response::Proposal(proposal) = request(
+        &agent,
+        Request::Create {
+            request: Uuid::new_v4(),
+            definition: definition(None),
+        },
+    ) else {
+        panic!("an agent's create must become a proposal");
+    };
+    assert_eq!(proposal.state, ProposalState::Pending);
+    assert_eq!(
+        proposal.definition.variants[0].permission_mode.as_deref(),
+        Some("default")
+    );
+    assert!(matches!(
+        request(&person, Request::List { after: None, limit: 10 }),
+        Response::Listed(commands) if commands.is_empty()
+    ));
+    assert!(matches!(
+        request(&agent, Request::Proposal { id: proposal.id }),
+        Response::Proposal(own) if own.id == proposal.id
+    ));
+
+    for operation in [
+        Request::ResolveProposal {
+            id: proposal.id,
+            revision: proposal.revision,
+            approved: true,
+        },
+        Request::Proposals {
+            after: None,
+            limit: 10,
+        },
+        Request::PendingRunConfirmations {
+            after: None,
+            limit: 10,
+        },
+    ] {
+        denied(request(&agent, operation));
+    }
+
+    let Response::Proposal(approved) = request(
+        &person,
+        Request::ResolveProposal {
+            id: proposal.id,
+            revision: proposal.revision,
+            approved: true,
+        },
+    ) else {
+        panic!("the person approves the proposal");
+    };
+    let ProposalState::Approved { command, revision } = approved.state else {
+        panic!("{approved:?}");
+    };
+    let Response::Command(saved) = request(&agent, Request::Show { id: command }) else {
+        panic!("an agent can read a saved command");
+    };
+    assert!(matches!(saved.created_by, CreatedBy::Agent { .. }));
+    assert_eq!(saved.definition, approved.definition);
+
+    denied(request(
+        &agent,
+        Request::Remove {
+            id: command,
+            revision,
+        },
+    ));
+    // Refused before any account is read.
+    denied(request(
+        &agent,
+        Request::Run(RunRequest {
+            command,
+            revision,
+            subject: None,
+            input: None,
+            project: Some(project),
+            agent: None,
+            idempotency_key: Uuid::new_v4(),
+            account: Some("claude/system".parse().unwrap()),
+        }),
+    ));
+
+    assert!(close(&host, &person, parent.agent.id).unwrap().closed);
+    denied(request(
+        &agent,
+        Request::List {
+            after: None,
+            limit: 10,
+        },
+    ));
+    assert!(matches!(
+        request(
+            &person,
+            Request::Remove {
+                id: command,
+                revision
+            }
+        ),
+        Response::Removed
+    ));
 }

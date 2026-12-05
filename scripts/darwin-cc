@@ -30,4 +30,9 @@ for argument in "$@"; do
     shift
     case "$argument" in --target=*) ;; *) set -- "$@" "$argument" ;; esac
 done
+# cc-rs probes the compiler version from the crate directory. With a target,
+# Zig can create an empty a.o there even though it has no input file.
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
+    set -- "$@" -o /dev/null
+fi
 exec "$zig" cc -target aarch64-macos "$@"

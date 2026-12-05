@@ -103,6 +103,19 @@ fn assert_held(window: &Window, start: Task<Message>) {
         window.app.chat_composer_text(window.card).as_deref(),
         Some("")
     );
+    // Its draft is fixed until it goes, as in any first start, so the box
+    // takes no typing that would be dropped; a send says what it waits on.
+    assert!(window.app.chat_composer_read_only(window.card));
+    let waits = match window.scope {
+        Scope::Channel(_) => "channel",
+        Scope::Worktree { .. } => "project",
+    };
+    assert_eq!(
+        window.app.chat_send_refusal(window.target),
+        Some(format!(
+            "Your first message is waiting for this {waits} to load. Send this one after it."
+        ))
+    );
 }
 
 /// The reconcile that admitted the scope started exactly one attempt, and no
@@ -218,6 +231,7 @@ fn a_refused_channel_returns_the_message_and_retry_sends_it_once_admitted() {
         window.app.chat_composer_text(window.card).as_deref(),
         Some("first message")
     );
+    assert!(!window.app.chat_composer_read_only(window.card));
     let error = window.app.chat_error(window.card).unwrap();
     assert!(error.starts_with("This channel couldn't load"), "{error}");
     assert!(!error.contains("published"), "{error}");
@@ -240,6 +254,58 @@ fn a_refused_channel_returns_the_message_and_retry_sends_it_once_admitted() {
     let pane = Pane::from_card(window.app.card_state(window.card).unwrap(), None).unwrap();
     seed_applied(&mut window, vec![pane], Vec::new());
     assert_started_once(&mut window);
+}
+
+#[test]
+fn a_refused_saved_checkout_returns_the_first_message_to_the_composer() {
+    let mut window = window();
+    let scope = window.scope.clone();
+    let Scope::Channel(channel) = scope else {
+        unreachable!("the window's scope is its channel");
+    };
+    let attempt = uuid::Uuid::new_v4();
+    window.app.workspace_model.views.clear();
+    window.app.shared_views.initialized.remove(&scope);
+    window.app.shared_views.baseline.remove(&scope);
+    window.app.shared_views.awaiting_saved_checkouts.insert(
+        scope,
+        SavedCheckoutWait::Publication {
+            attempt,
+            retry: false,
+        },
+    );
+    compose_default_chat(&mut window.app, window.target);
+    drop(window.app.reconcile_shared_views());
+    let start = send(&mut window);
+    assert_held(&window, start);
+
+    drop(
+        window
+            .app
+            .apply_workspace_model_update(ModelUpdate::SavedCheckoutRefused {
+                channel,
+                attempt,
+                error: "The saved checkout belongs to another repository".into(),
+            }),
+    );
+
+    let assert_returned_to_composer = |window: &Window| {
+        assert!(!window.app.first_send_held(window.card));
+        assert!(!window.app.chat_start_pending(window.card));
+        assert!(window.app.chat_start_attempt(window.card).is_none());
+        assert_eq!(
+            window.app.chat_composer_text(window.card).as_deref(),
+            Some("first message")
+        );
+        assert_eq!(
+            window.app.chat_error(window.card),
+            Some("Not sent: this channel isn't shared yet. The notice above says why.")
+        );
+    };
+    assert_returned_to_composer(&window);
+    // Send while the refusal is already known follows the same path.
+    assert_eq!(send(&mut window).units(), 0);
+    assert_returned_to_composer(&window);
 }
 
 #[test]

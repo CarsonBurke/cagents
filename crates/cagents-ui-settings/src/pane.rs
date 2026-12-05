@@ -6,7 +6,7 @@ use cagents::{
     instance, notifications,
     settings::{
         self, AppTheme, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
-        PullRequestOpenTarget, ShortcutBinding, ShortcutKey,
+        PullRequestOpenTarget,
     },
     terminal, version,
 };
@@ -19,16 +19,21 @@ use cagents_ui_kit::{
 };
 use cosmic::{
     Element,
-    iced::{self, Alignment, Length, keyboard},
+    iced::{self, Alignment, Length, core::keyboard::LayoutKey, keyboard},
     widget,
 };
 
-use super::form::{SettingsCategory, SettingsDraft, SettingsFeedback, SettingsField};
+use super::{
+    ConflictLayout,
+    form::{SettingsCategory, SettingsDraft, SettingsFeedback, SettingsField},
+    shortcut_conflicts::{self, DraftShortcut},
+};
 
 #[derive(Debug, Clone)]
 pub enum Action {
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
+    SelectConflictLayout(ConflictLayout),
     SettingsChanged {
         field: SettingsField,
         value: String,
@@ -221,23 +226,22 @@ fn settings_choice<'a>(
             } else {
                 iced::widget::Space::new().width(16).height(16).into()
             };
-            interaction::hover(
-                widget::button::custom(
-                    widget::row::with_children(vec![marker, design::body(choice).into()])
-                        .spacing(space::S)
-                        .align_y(Alignment::Center),
-                )
-                .name(choice)
-                .class(sidebar::sidebar_button_style(selected))
-                .selected(selected)
-                .padding([space::XS, space::S])
-                .height(design::ROW_HEIGHT)
-                .width(Length::Fill)
-                .on_press(Action::SettingsChanged {
-                    field,
-                    value: value.to_owned(),
-                }),
+            widget::button::custom(
+                widget::row::with_children(vec![marker, design::body(choice).into()])
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
             )
+            .name(choice)
+            .class(sidebar::sidebar_button_style(selected))
+            .selected(selected)
+            .padding([space::XS, space::S])
+            .height(design::ROW_HEIGHT)
+            .width(Length::Fill)
+            .on_press(Action::SettingsChanged {
+                field,
+                value: value.to_owned(),
+            })
+            .into()
         })
         .collect();
     setting_field(
@@ -304,6 +308,8 @@ pub struct SettingsContext<'a> {
     /// Refused values, by the field that refused them.
     pub invalid: &'a HashMap<SettingsField, String>,
     pub pressed_key: Option<&'a keyboard::Event>,
+    pub active_layout: Option<&'a [LayoutKey]>,
+    pub conflict_layout: ConflictLayout,
     pub device: Option<&'a str>,
     pub accounts: Vec<(agent::Provider, Vec<DefaultChoice>)>,
     /// Every provider, in the order the app lists them, and how it stands.
@@ -330,6 +336,7 @@ fn settings_category_controls<'a>(
     category: SettingsCategory,
     draft: &'a SettingsDraft,
     context: &SettingsContext<'a>,
+    conflicts_only: bool,
 ) -> Vec<Group<'a, Action>> {
     let invalid = context.invalid;
     let testing_notification = context.testing_notification;
@@ -1151,8 +1158,8 @@ fn settings_category_controls<'a>(
                     ],
                 ),
                 settings_choice(
-                    "System browser gesture",
-                    "The other gesture opens the in-app browser. Both work regardless of the default above.",
+                    "System default gesture",
+                    "Opens a link in the system browser, and a file an agent names in its default app. The other gesture opens either one in cagents. Both work regardless of the default above.",
                     SettingsField::LinkOpenGesture,
                     [
                         (
@@ -1194,7 +1201,14 @@ fn settings_category_controls<'a>(
                 ),
             ],
         )],
-        SettingsCategory::Keyboard => keyboard_groups(draft, invalid, context.pressed_key),
+        SettingsCategory::Keyboard => keyboard_groups(
+            draft,
+            invalid,
+            context.pressed_key,
+            context.conflict_layout,
+            context.active_layout,
+            conflicts_only,
+        ),
     }
 }
 
@@ -1320,6 +1334,8 @@ fn settings_layout<'a>(
     let narrow = width < RAIL_BREAKPOINT;
     let refused = |item: SettingsCategory| invalid.keys().any(|field| field.category() == item);
     let searching = !query.trim().is_empty();
+    let conflicts_only =
+        context.pressed_key.is_none() && query.trim().eq_ignore_ascii_case("conflicts");
     let gutter = if narrow {
         space::M
     } else {
@@ -1419,7 +1435,7 @@ fn settings_layout<'a>(
         .into()
     };
 
-    let categories: Vec<_> = if context.pressed_key.is_some() {
+    let categories: Vec<_> = if context.pressed_key.is_some() || conflicts_only {
         vec![SettingsCategory::Keyboard]
     } else if searching {
         SettingsCategory::ALL.to_vec()
@@ -1436,7 +1452,7 @@ fn settings_layout<'a>(
         } else {
             query
         };
-        let mut groups = settings_category_controls(category, draft, context);
+        let mut groups = settings_category_controls(category, draft, context, conflicts_only);
         // A page with one group of its own name would say it twice, once as
         // the page title and again, larger, as the section title. Its
         // description then introduces the page, under the page title.
@@ -1446,13 +1462,29 @@ fn settings_layout<'a>(
         {
             page_description = Some(group.untitled()).filter(|detail| !detail.is_empty());
         }
-        results.extend(
-            groups
-                .into_iter()
-                .filter_map(|group| group.view(category.label(), filter)),
-        );
+        results.extend(groups.into_iter().filter_map(|group| {
+            let filter = if conflicts_only && group.title() == "Keyboard shortcuts" {
+                ""
+            } else {
+                filter
+            };
+            group.view(category.label(), filter)
+        }));
     }
-    if context.pressed_key.is_some() && results.len() == 1 {
+    if conflicts_only && results.len() == 1 {
+        // With no layout to check, an empty list would read as "no conflicts".
+        let unchecked =
+            context.conflict_layout == ConflictLayout::Active && context.active_layout.is_none();
+        results.push(
+            design::body(if unchecked {
+                "Can’t read this keyboard’s layout. Choose a layout above, or use Filter by pressed key."
+            } else {
+                "No conflicts"
+            })
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
+        );
+    } else if context.pressed_key.is_some() && results.len() == 1 {
         // The filter controls remain available even when no binding matches.
         results.push(design::body("No matching shortcuts").into());
     } else if results.is_empty() {
@@ -1476,7 +1508,9 @@ fn settings_layout<'a>(
     let mut header: Vec<Element<'a, Action>> = Vec::new();
     if titled || status.is_some() {
         let title: Element<'a, Action> = if titled {
-            design::display(if searching {
+            design::display(if conflicts_only {
+                "Shortcut conflicts"
+            } else if searching {
                 "Search results"
             } else {
                 category.label()
@@ -1642,31 +1676,29 @@ fn dictation_group<'a>(
             } else {
                 iced::widget::Space::new().width(16).height(16).into()
             };
-            let choice = interaction::hover(
-                widget::button::custom(
-                    widget::row::with_children(vec![
-                        marker,
-                        widget::column::with_children(vec![
-                            design::body(model.name).into(),
-                            design::caption(format!("{} · {status}", model.languages))
-                                .class(cosmic::theme::Text::Custom(design::secondary_text))
-                                .into(),
-                        ])
-                        .into(),
+            let choice = widget::button::custom(
+                widget::row::with_children(vec![
+                    marker,
+                    widget::column::with_children(vec![
+                        design::body(model.name).into(),
+                        design::caption(format!("{} · {status}", model.languages))
+                            .class(cosmic::theme::Text::Custom(design::secondary_text))
+                            .into(),
                     ])
-                    .spacing(space::S)
-                    .align_y(Alignment::Center),
-                )
-                .name(model.name)
-                .class(sidebar::sidebar_button_style(selected))
-                .selected(selected)
-                .padding([space::XS, space::S])
-                .width(Length::Fill)
-                .on_press(Action::SettingsChanged {
-                    field: SettingsField::DictationModel,
-                    value: model.id.to_owned(),
-                }),
-            );
+                    .into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+            )
+            .name(model.name)
+            .class(sidebar::sidebar_button_style(selected))
+            .selected(selected)
+            .padding([space::XS, space::S])
+            .width(Length::Fill)
+            .on_press(Action::SettingsChanged {
+                field: SettingsField::DictationModel,
+                value: model.id.to_owned(),
+            });
             let command: Element<'a, Action> = if downloading.is_some() {
                 ui_controls::button::quiet("Cancel")
                     .on_press(Action::CancelDictationDownload)
@@ -1685,7 +1717,7 @@ fn dictation_group<'a>(
                     )
                     .into()
             };
-            widget::row::with_children(vec![choice, command])
+            widget::row::with_children(vec![choice.into(), command])
                 .spacing(space::S)
                 .align_y(Alignment::Center)
                 .into()
@@ -1783,90 +1815,13 @@ fn fixed_shortcut_matches_pressed_key(
         .any(|chord| shortcut_matches_pressed_key(chord, Some(event)))
 }
 
-struct DraftShortcut {
-    action: workspace_widget::GlobalShortcut,
-    binding: ShortcutBinding,
-    matches_pressed_key: Option<bool>,
-}
-
-/// Base and Shift characters on the standard US and French layouts. The
-/// French digit aliases also match without Shift because digit bindings use
-/// the physical number row. The pressed-key filter can check any layout
-/// directly using the event from the keyboard.
-fn shortcut_conflict_layout(a: ShortcutBinding, b: ShortcutBinding) -> Option<&'static str> {
-    if a.key == b.key || a != (ShortcutBinding { key: a.key, ..b }) {
-        return None;
-    }
-    let (ShortcutKey::Character(a_key), ShortcutKey::Character(b_key)) = (a.key, b.key) else {
-        return None;
-    };
-    let pairs_on_key = |(base, shifted)| {
-        (a_key == base && b_key == shifted) || (b_key == base && a_key == shifted)
-    };
-
-    // On macOS an Option-only chord can change the logical Shift character.
-    let shifted = a.shift && !(cfg!(target_os = "macos") && a.alt && !(a.control || a.logo));
-    if shifted
-        && "1234567890`-=[]\\;',./"
-            .chars()
-            .zip("!@#$%^&*()~_+{}|:\"<>?".chars())
-            .any(pairs_on_key)
-    {
-        return Some("on US keyboards");
-    }
-    if "1234567890"
-        .chars()
-        .zip("&é\"'(-è_çà".chars())
-        .any(pairs_on_key)
-        || shifted
-            && [('=', '+'), (',', '?'), (';', '.'), (':', '/'), ('<', '>')]
-                .into_iter()
-                .any(pairs_on_key)
-    {
-        return Some("on French AZERTY keyboards");
-    }
-    None
-}
-
-fn shortcut_collision_warning(
-    action: workspace_widget::GlobalShortcut,
-    shortcuts: &[DraftShortcut],
-) -> Option<String> {
-    let scope = workspace_widget::shortcut_descriptor(action).scope;
-    let mine = shortcuts
-        .iter()
-        .filter(|shortcut| shortcut.action == action);
-    for shortcut in mine {
-        for other in shortcuts.iter().filter(|other| other.action != action) {
-            let observed = shortcut.matches_pressed_key.is_some();
-            let location = if observed {
-                (shortcut.matches_pressed_key == Some(true)
-                    && other.matches_pressed_key == Some(true))
-                .then_some("on your keyboard")
-            } else {
-                shortcut_conflict_layout(shortcut.binding, other.binding)
-            };
-            let Some(location) = location else { continue };
-            let descriptor = workspace_widget::shortcut_descriptor(other.action);
-            if !scope.overlaps(descriptor.scope) {
-                continue;
-            }
-            let shares = if observed { "shares" } else { "can share" };
-            return Some(format!(
-                "{} {shares} a key with {} ({}) {location}.",
-                interaction::KeyChord::from(shortcut.binding),
-                descriptor.label,
-                interaction::KeyChord::from(other.binding),
-            ));
-        }
-    }
-    None
-}
-
 fn keyboard_groups<'a>(
     draft: &'a SettingsDraft,
     invalid: &'a HashMap<SettingsField, String>,
     pressed_key: Option<&keyboard::Event>,
+    preview: ConflictLayout,
+    active_layout: Option<&[LayoutKey]>,
+    conflicts_only: bool,
 ) -> Vec<Group<'a, Action>> {
     let values = draft.shortcut_values();
     let parsed: Vec<_> = values
@@ -1879,16 +1834,62 @@ fn keyboard_groups<'a>(
                     Some(DraftShortcut {
                         action,
                         binding,
-                        matches_pressed_key: pressed_key
-                            .map(|event| workspace_widget::shortcut_event_matches(binding, event)),
+                        matches_pressed_key: pressed_key.is_some_and(|event| {
+                            workspace_widget::shortcut_event_matches(binding, event)
+                        }),
                     })
                 })
         })
         .collect();
-    let mut groups = vec![settings_group("Keyboard shortcuts", "Leave blank to unbind optional actions. Required actions need at least one chord. Fixed chords belong to native surfaces.", vec![setting_field("Filter shortcuts", "", widget::row::with_children(vec![
-        widget::button::text("Filter by pressed key").on_press(Action::FilterByKey).into(),
-        widget::button::text("Conflicts").on_press(Action::SettingsSearchChanged("conflicts".into())).into(),
-    ]).spacing(space::S).into()).label_in_control()]).compact()];
+    let preview = if pressed_key.is_some() || !conflicts_only {
+        ConflictLayout::Active
+    } else {
+        preview
+    };
+    let warnings = shortcut_conflicts::warnings(&parsed, pressed_key, preview, active_layout);
+    let (filter_label, filter_action) = if conflicts_only {
+        (
+            "All shortcuts",
+            Action::SelectSettingsCategory(SettingsCategory::Keyboard),
+        )
+    } else {
+        (
+            "Conflicts",
+            Action::SelectConflictLayout(ConflictLayout::Active),
+        )
+    };
+    let filter_controls = widget::row::with_children(vec![
+        widget::button::text("Filter by pressed key")
+            .on_press(Action::FilterByKey)
+            .into(),
+        widget::button::text(filter_label)
+            .on_press(filter_action)
+            .into(),
+    ])
+    .spacing(space::S);
+    let mut controls =
+        vec![setting_field("Filter shortcuts", "", filter_controls.into()).label_in_control()];
+    // The main page and the pressed-key filter always check the active layout
+    // or the pressed key, so the picker belongs to the Conflicts view alone.
+    if conflicts_only && pressed_key.is_none() {
+        let layouts = ConflictLayout::ALL;
+        let selection = layouts.iter().position(|layout| *layout == preview);
+        controls.push(setting_field(
+            "Conflict layout",
+            "",
+            ui_controls::field::select(
+                layouts.map(ConflictLayout::label).to_vec(),
+                selection,
+                move |index| Action::SelectConflictLayout(layouts[index]),
+            )
+            .into(),
+        ));
+    }
+    let mut groups = vec![settings_group(
+        "Keyboard shortcuts",
+        "Leave blank to unbind optional actions. Required actions need at least one chord. Fixed chords belong to native surfaces.",
+        controls,
+    ).compact()];
     for group in ["Panes", "Navigation", "Chat", "Review", "Editor"] {
         let mut rows: Vec<_> = SettingsField::SHORTCUTS
             .into_iter()
@@ -1901,10 +1902,19 @@ fn keyboard_groups<'a>(
                     .expect("registered draft")
                     .1;
                 (pressed_key.is_none()
-                    || parsed.iter().any(|shortcut| {
-                        shortcut.action == action && shortcut.matches_pressed_key == Some(true)
-                    }))
-                .then(|| shortcut_input(field.label(), value, field, &parsed, invalid))
+                    || parsed
+                        .iter()
+                        .any(|shortcut| shortcut.action == action && shortcut.matches_pressed_key))
+                .then(|| {
+                    shortcut_input(
+                        field.label(),
+                        value,
+                        field,
+                        &parsed,
+                        invalid,
+                        warnings.get(&action).map(String::as_str),
+                    )
+                })
             })
             .collect();
         for fixed in settings::FIXED_SHORTCUTS
@@ -1964,6 +1974,7 @@ fn shortcut_input<'a>(
     field: SettingsField,
     parsed: &[DraftShortcut],
     invalid: &'a HashMap<SettingsField, String>,
+    warning: Option<&str>,
 ) -> Setting<'a, Action> {
     let action = field
         .shortcut_action()
@@ -2080,9 +2091,14 @@ fn shortcut_input<'a>(
             ),
             "conflicts unsaved",
         )
-    } else if let Some(warning) = shortcut_collision_warning(action, parsed) {
+    } else if let Some(warning) = warning {
         (
-            Some(design::caption(warning).class(cosmic::theme::Text::Custom(design::warning_text))),
+            Some(
+                design::caption(warning.to_owned())
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .width(Length::Fill),
+            ),
             "conflicts",
         )
     } else {
@@ -2107,26 +2123,88 @@ mod keyboard_table_tests {
     use super::*;
     use settings::AppSettings;
 
+    #[cfg(target_os = "linux")]
+    use keyboard::key::{Code, Physical};
+
+    #[cfg(target_os = "linux")]
+    fn active_key(code: Code, base: char, shifted: char) -> [LayoutKey; 1] {
+        [LayoutKey {
+            physical: Physical::Code(code),
+            base: Some(base),
+            shifted: Some(shifted),
+        }]
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
-    fn conflicts_filter_explains_same_key_bindings_on_us_and_french_layouts() {
-        for (symbol, digit, layout) in [
-            ("Ctrl+Shift+!", "Ctrl+Shift+1", "US"),
-            ("Ctrl+Shift+&", "Ctrl+Shift+1", "French AZERTY"),
-            ("Ctrl+&", "Ctrl+1", "French AZERTY"),
-        ] {
-            let mut settings = AppSettings::default();
-            settings.keyboard_shortcuts.chat_model = vec![symbol.into()];
-            settings.keyboard_shortcuts.rename_pane = vec![digit.into()];
-            let settings = settings.validate().expect("layout conflicts are advisory");
-            let warnings = shortcut_warning_text(&settings, None);
+    fn conflicts_show_who_wins_using_base_match_then_registry_order() {
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.chat_model = vec!["Ctrl+Shift+!".into()];
+        settings.keyboard_shortcuts.rename_pane = vec!["Ctrl+Shift+1".into()];
+        let settings = settings.validate().expect("layout conflicts are advisory");
+        let us = active_key(Code::Digit1, '1', '!');
+        let warnings = shortcut_warning_text(&settings, None, ConflictLayout::Active, Some(&us));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().all(|text| text ==
+            "In chat, Ctrl+Shift+1 runs Rename focused pane, so Ctrl+Shift+! can’t run Choose chat model. Change one of these shortcuts."
+        ));
+
+        let mut settings = settings;
+        settings.keyboard_shortcuts.chat_model = vec!["Ctrl+Shift+&".into()];
+        let french = active_key(Code::Digit1, '&', '1');
+        let warnings =
+            shortcut_warning_text(&settings, None, ConflictLayout::Active, Some(&french));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().all(|text| text ==
+            "In chat, Ctrl+Shift+& runs Choose chat model, so Ctrl+Shift+1 can’t run Rename focused pane. Change one of these shortcuts."
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_layouts_conflicts_appear_only_in_its_preview() {
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.rename_pane = vec!["Alt+-".into()];
+        settings.keyboard_shortcuts.focus_pane_6 = vec!["Alt+6".into()];
+        let us = active_key(Code::Digit6, '6', '^');
+        let french = active_key(Code::Digit6, '-', '6');
+
+        for layout in [Some(us.as_slice()), None] {
+            assert!(
+                shortcut_warning_text(&settings, None, ConflictLayout::Active, layout).is_empty()
+            );
+            let warnings = shortcut_warning_text(&settings, None, ConflictLayout::French, layout);
             assert_eq!(warnings.len(), 2, "{warnings:?}");
-            assert!(warnings.iter().all(|text| text.contains(layout)));
-            for peer in ["Rename focused pane", "Choose chat model"] {
-                assert!(
-                    warnings.iter().any(|text| text.contains(peer)),
-                    "{warnings:?}"
-                );
-            }
+            assert!(
+                warnings
+                    .iter()
+                    .all(|text| text.contains("On French AZERTY keyboards"))
+            );
+        }
+        let warnings =
+            shortcut_warning_text(&settings, None, ConflictLayout::Active, Some(&french));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|text| text.starts_with("Alt+- runs Rename focused pane, so Alt+6 can’t run "))
+        );
+    }
+
+    #[test]
+    fn french_preview_includes_the_latin1_base_and_shift_pairs() {
+        for (base, shifted) in [('!', '§'), (')', '°'), ('ù', '%'), ('$', '£'), ('*', 'µ')] {
+            let mut settings = AppSettings::default();
+            settings.keyboard_shortcuts.chat_model = vec![format!("Ctrl+Shift+{shifted}")];
+            settings.keyboard_shortcuts.rename_pane = vec![format!("Ctrl+Shift+{base}")];
+            let settings = settings.validate().expect("the symbols can be saved");
+            let warnings = shortcut_warning_text(&settings, None, ConflictLayout::French, None);
+            assert_eq!(warnings.len(), 2, "{base}/{shifted}: {warnings:?}");
+            assert!(
+                warnings
+                    .iter()
+                    .all(|text| text.contains("runs Rename focused pane"))
+            );
         }
     }
 
@@ -2136,17 +2214,16 @@ mod keyboard_table_tests {
         settings.keyboard_shortcuts.chat_model = vec!["Ctrl+Shift+!".into()];
         settings.keyboard_shortcuts.review_next_change = vec!["Ctrl+Shift+1".into()];
         settings.keyboard_shortcuts.rename_pane = vec!["Ctrl+1".into()];
-        assert!(shortcut_warning_text(&settings, None).is_empty());
+        assert!(shortcut_warning_text(&settings, None, ConflictLayout::Us, None).is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn pressed_key_filter_reports_observed_collisions_outside_the_known_layouts() {
-        use keyboard::key::{Code, Physical};
-
         let mut settings = AppSettings::default();
         settings.keyboard_shortcuts.chat_model = vec!["Ctrl+Shift+!".into()];
         settings.keyboard_shortcuts.rename_pane = vec!["Ctrl+Shift+8".into()];
-        assert!(shortcut_warning_text(&settings, None).is_empty());
+        assert!(shortcut_warning_text(&settings, None, ConflictLayout::Us, None).is_empty());
         settings
             .keyboard_shortcuts
             .rename_pane
@@ -2161,19 +2238,69 @@ mod keyboard_table_tests {
             text: None,
             repeat: false,
         };
-        let warnings = shortcut_warning_text(&settings, Some(&event(Code::Digit8)));
+        let warnings = shortcut_warning_text(
+            &settings,
+            Some(&event(Code::Digit8)),
+            ConflictLayout::Active,
+            None,
+        );
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(
             warnings
                 .iter()
-                .all(|text| text.contains("on your keyboard"))
+                .all(|text| text.contains("Ctrl+Shift+8 runs Rename focused pane"))
         );
-        assert!(shortcut_warning_text(&settings, Some(&event(Code::Numpad8))).is_empty());
+        assert!(
+            shortcut_warning_text(
+                &settings,
+                Some(&event(Code::Numpad8)),
+                ConflictLayout::Active,
+                None
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn empty_conflicts_keep_the_layout_picker_and_say_whether_anything_was_checked() {
+        for width in [400.0, 1000.0] {
+            for (layout, active, expected) in [
+                (ConflictLayout::Us, None, "No conflicts"),
+                (ConflictLayout::Active, Some(&[][..]), "No conflicts"),
+                (
+                    ConflictLayout::Active,
+                    None,
+                    "Can’t read this keyboard’s layout. Choose a layout above, or use Filter by pressed key.",
+                ),
+            ] {
+                let found = laid_out_in(
+                    SettingsCategory::Keyboard,
+                    width,
+                    "conflicts",
+                    layout,
+                    active,
+                );
+                let texts: Vec<_> = found.1.iter().map(|(text, _)| text.as_str()).collect();
+                assert!(texts.contains(&expected), "{layout:?}: {texts:?}");
+                assert!(texts.contains(&"Conflict layout"), "{texts:?}");
+                assert!(!texts.contains(&"No matching settings"), "{texts:?}");
+            }
+        }
+        let main_page = laid_out(SettingsCategory::Keyboard, 1000.0);
+        assert!(
+            !main_page
+                .1
+                .iter()
+                .any(|(text, _)| text == "Conflict layout"),
+            "the picker belongs to the Conflicts view"
+        );
     }
 
     fn shortcut_warning_text(
         settings: &AppSettings,
         event: Option<&keyboard::Event>,
+        preview: ConflictLayout,
+        active: Option<&[LayoutKey]>,
     ) -> Vec<String> {
         use iced::{
             Size,
@@ -2184,7 +2311,7 @@ mod keyboard_table_tests {
         let draft = SettingsDraft::from_settings(settings);
         let invalid = HashMap::new();
         let mut found = Focusables::default();
-        for group in keyboard_groups(&draft, &invalid, event) {
+        for group in keyboard_groups(&draft, &invalid, event, preview, active, true) {
             let Some(mut element) = group.view("Keyboard", "conflicts") else {
                 continue;
             };
@@ -2202,7 +2329,7 @@ mod keyboard_table_tests {
             .1
             .into_iter()
             .map(|(text, _)| text)
-            .filter(|text| text.contains("a key with"))
+            .filter(|text| text.contains(" can’t run "))
             .collect()
     }
 
@@ -2255,7 +2382,7 @@ mod keyboard_table_tests {
                     .find(|(candidate, _)| *candidate == action)
                     .unwrap()
                     .1;
-                let row = shortcut_input(field.label(), value, field, &[], &invalid);
+                let row = shortcut_input(field.label(), value, field, &[], &invalid, None);
                 let mut element = settings_group("Keyboard", "", vec![row])
                     .compact()
                     .view("Keyboard", "")
@@ -2429,6 +2556,44 @@ mod keyboard_table_tests {
         query: &str,
         device: Option<&str>,
     ) -> Focusables {
+        laid_out_full(
+            category,
+            width,
+            feedback,
+            query,
+            device,
+            ConflictLayout::Active,
+            None,
+        )
+    }
+
+    fn laid_out_in(
+        category: SettingsCategory,
+        width: f32,
+        query: &str,
+        conflict_layout: ConflictLayout,
+        active_layout: Option<&[LayoutKey]>,
+    ) -> Focusables {
+        laid_out_full(
+            category,
+            width,
+            None,
+            query,
+            None,
+            conflict_layout,
+            active_layout,
+        )
+    }
+
+    fn laid_out_full(
+        category: SettingsCategory,
+        width: f32,
+        feedback: Option<&SettingsFeedback>,
+        query: &str,
+        device: Option<&str>,
+        conflict_layout: ConflictLayout,
+        active_layout: Option<&[LayoutKey]>,
+    ) -> Focusables {
         use iced::advanced::{Layout, layout, widget::Tree};
         let renderer = ui_controls::accessibility_probe::headless_renderer();
         let draft = SettingsDraft::from_settings(&AppSettings::default());
@@ -2437,6 +2602,8 @@ mod keyboard_table_tests {
             feedback,
             invalid: &invalid,
             pressed_key: None,
+            active_layout,
+            conflict_layout,
             device,
             accounts: Vec::new(),
             providers: account::Account::REPORTED
@@ -2643,7 +2810,7 @@ mod keyboard_table_tests {
         draft.set(SettingsField::ShortcutRenamePane, "Ctrl+Tab".into());
         draft.set(SettingsField::ShortcutChatModel, "Ctrl+Tab".into());
         let invalid = HashMap::new();
-        let groups = keyboard_groups(&draft, &invalid, None);
+        let groups = keyboard_groups(&draft, &invalid, None, ConflictLayout::Active, None, false);
         let matches = groups
             .into_iter()
             .filter_map(|group| group.view("Keyboard", "Ctrl+Tab"))
@@ -2653,7 +2820,7 @@ mod keyboard_table_tests {
             "the pane action, chat action and fixed navigation row all match"
         );
         assert_eq!(
-            keyboard_groups(&draft, &invalid, None)
+            keyboard_groups(&draft, &invalid, None, ConflictLayout::Active, None, false)
                 .into_iter()
                 .filter_map(|group| group.view("Keyboard", "Ctrl+="))
                 .count(),
@@ -2662,7 +2829,7 @@ mod keyboard_table_tests {
         draft.set(SettingsField::ShortcutRenamePane, "Control + F8".into());
         draft.set(SettingsField::ShortcutChatModel, "F8 + Control".into());
         assert_eq!(
-            keyboard_groups(&draft, &invalid, None)
+            keyboard_groups(&draft, &invalid, None, ConflictLayout::Active, None, false)
                 .into_iter()
                 .filter_map(|group| group.view("Keyboard", "Ctrl+F8"))
                 .count(),
@@ -2691,10 +2858,17 @@ mod keyboard_table_tests {
             keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
         );
         assert_eq!(
-            keyboard_groups(&draft, &invalid, Some(&shifted))
-                .into_iter()
-                .filter_map(|group| group.view("Keyboard", ""))
-                .count(),
+            keyboard_groups(
+                &draft,
+                &invalid,
+                Some(&shifted),
+                ConflictLayout::Active,
+                None,
+                false
+            )
+            .into_iter()
+            .filter_map(|group| group.view("Keyboard", ""))
+            .count(),
             3,
             "filter controls and both numeric/symbol action groups are visible"
         );
@@ -2708,7 +2882,15 @@ mod keyboard_table_tests {
             keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
         );
         assert_eq!(
-            keyboard_groups(&draft, &invalid, Some(&numpad)).len(),
+            keyboard_groups(
+                &draft,
+                &invalid,
+                Some(&numpad),
+                ConflictLayout::Active,
+                None,
+                false
+            )
+            .len(),
             1,
             "a numpad digit matches neither the number-row nor symbol binding"
         );
@@ -2741,7 +2923,15 @@ mod keyboard_table_tests {
             .collect();
         assert_eq!(fixed_matches, ["Reset font size"]);
         assert_eq!(
-            keyboard_groups(&draft, &invalid, Some(&keypad_reset)).len(),
+            keyboard_groups(
+                &draft,
+                &invalid,
+                Some(&keypad_reset),
+                ConflictLayout::Active,
+                None,
+                false
+            )
+            .len(),
             2,
             "the pressed keypad filter renders its controls and the actual fixed reset row"
         );
@@ -2754,7 +2944,15 @@ mod keyboard_table_tests {
         );
         assert!(shortcut_matches_pressed_key("Ctrl+0", Some(&non_latin)));
         assert_eq!(
-            keyboard_groups(&draft, &invalid, Some(&non_latin)).len(),
+            keyboard_groups(
+                &draft,
+                &invalid,
+                Some(&non_latin),
+                ConflictLayout::Active,
+                None,
+                false
+            )
+            .len(),
             2,
             "filter controls and fixed Reset font size remain visible"
         );

@@ -100,6 +100,8 @@ pub struct State {
     /// that wait for a session still starting before asking.
     pub(super) close_in_flight: HashSet<ProjectId>,
     close_failed: HashSet<ProjectId>,
+    /// Local confirmation remains relevant through channel and session cleanup.
+    close_requested_here: HashSet<ProjectId>,
     close_cancellations: HashMap<ProjectId, CancellationToken>,
     close_registry_channels: HashMap<ProjectId, HashSet<ChannelId>>,
     pub(super) close_generation: HashMap<ProjectId, u64>,
@@ -878,6 +880,9 @@ impl Cagents {
         else {
             return Task::none();
         };
+        if confirmed_here.is_some() {
+            self.project_ui.close_requested_here.insert(project);
+        }
         let removed: HashSet<_> = removed.iter().copied().collect();
         if started {
             self.project_ui
@@ -964,9 +969,14 @@ impl Cagents {
         self.project_ui.close_started.remove(&project);
         self.project_ui.close_in_flight.remove(&project);
         self.project_ui.close_failed.remove(&project);
+        self.project_ui.close_requested_here.remove(&project);
         self.project_ui.close_generation.remove(&project);
         self.project_ui.close_registry_channels.remove(&project);
         self.project_ui.removing.remove(repository);
+    }
+
+    pub(super) fn project_cleanup_requested_here(&self, project: ProjectId) -> bool {
+        self.project_ui.close_requested_here.contains(&project)
     }
 
     pub(super) fn complete_closed_projects(&mut self) -> Task<Message> {
@@ -1221,6 +1231,7 @@ impl Cagents {
         self.project_ui.close_started.remove(&id);
         self.project_ui.close_in_flight.remove(&id);
         self.project_ui.close_failed.remove(&id);
+        self.project_ui.close_requested_here.remove(&id);
         self.project_ui.close_cancellations.remove(&id);
         self.project_ui.close_generation.remove(&id);
         self.project_ui.close_registry_channels.remove(&id);
@@ -1488,9 +1499,11 @@ impl Cagents {
                     Ok(closure) => return self.finish_closed_project(project, closure),
                     Err(error) => {
                         self.project_ui.close_failed.insert(project);
-                        self.status = Some(TransientNotice::error(format!(
-                            "Could not finish removing project: {error}"
-                        )));
+                        self.status = Some(
+                            TransientNotice::error("Could not finish removing project")
+                                .with_workspace_error(error)
+                                .answering_request_if(self.project_cleanup_requested_here(project)),
+                        );
                     }
                 }
             }
@@ -1831,6 +1844,7 @@ impl Cagents {
                 }
                 if self.project_ui.closing.contains_key(&removal.project) {
                     let retry = if self.project_ui.close_failed.remove(&removal.project) {
+                        self.project_ui.close_requested_here.insert(removal.project);
                         self.project_ui
                             .close_started
                             .insert(removal.project, Instant::now());
@@ -1967,7 +1981,7 @@ impl Cagents {
                         ProjectRemovalError::Failed(error) => {
                             self.status = Some(
                                 TransientNotice::error("Could not remove project")
-                                    .with_details(error)
+                                    .with_workspace_error(error)
                                     .answering_request(),
                             );
                         }
@@ -2118,10 +2132,13 @@ impl Cagents {
                     // A blocker names what to resolve, so it outranks Git's
                     // own account of the same refusal.
                     let reason = self.worktree_deletion_blocker(&target).unwrap_or(failure);
-                    self.status = Some(TransientNotice::error(format!(
-                        "Could not delete {}: {reason}",
-                        target.label
-                    )));
+                    self.status = Some(
+                        TransientNotice::error(format!(
+                            "Could not delete {}: {reason}",
+                            target.label
+                        ))
+                        .answering_request(),
+                    );
                     if let Some(deletion) = target
                         .worktree
                         .and_then(|id| self.project_ui.deletions.get_mut(&id))
@@ -4500,7 +4517,51 @@ pub(in crate::app) mod tests {
             );
             let notice = &app.notices.recent().next().unwrap().notice;
             assert_eq!(notice.message, "Could not remove project");
-            assert_eq!(notice.details.as_deref(), Some(reason));
+            assert_eq!(
+                notice.details.as_deref(),
+                Some(
+                    "Try again once cagents reconnects.\nthe daemon closed the connection before responding"
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn project_cleanup_transport_failure_answers_only_a_local_removal() {
+        use crate::app::tests::{DAEMON_OUTAGE, DAEMON_OUTAGE_ERROR};
+
+        removal_callback_test(|| {
+            for confirmed in [false, true] {
+                let (mut app, repository, _, _) = removal_receipt_app();
+                let project = app.sidebar_model.projects[0].id;
+                if confirmed {
+                    app.project_ui
+                        .confirmed_local_channels
+                        .insert(repository.clone(), BTreeSet::new());
+                }
+                drop(app.close_shared_project(&repository, &[]));
+                let generation = app.project_ui.close_generation[&project];
+                drop(app.handle_project_action(Action::ProjectSessionsClosed(
+                    project,
+                    generation,
+                    Err(DAEMON_OUTAGE_ERROR.into()),
+                )));
+                assert!(app.project_ui.close_failed.contains(&project));
+                let notice = app.status.take().unwrap();
+                assert_eq!(notice.replaced_by(&DAEMON_OUTAGE), !confirmed);
+
+                // A peer's failed cleanup can be retried in this window.
+                if !confirmed {
+                    drop(app.ask_project_removal(project, BTreeSet::new()));
+                    drop(app.handle_project_action(Action::ConfirmRemove));
+                    drop(app.handle_project_action(Action::ProjectSessionsClosed(
+                        project,
+                        generation,
+                        Err(DAEMON_OUTAGE_ERROR.into()),
+                    )));
+                    assert!(!app.status.take().unwrap().replaced_by(&DAEMON_OUTAGE));
+                }
+            }
         });
     }
 
@@ -5082,6 +5143,39 @@ pub(in crate::app) mod tests {
         assert!(app.project_ui.remove_dialog.is_some());
         assert!(app.project_ui.removing.is_empty());
         assert!(app.sidebar_model.project(project).is_some());
+    }
+
+    #[test]
+    fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
+        use crate::app::tests::{DAEMON_OUTAGE, DAEMON_OUTAGE_ERROR};
+
+        let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+        let linked = SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
+        let (mut app, _directory, project) =
+            deletable_app(Path::new("/repo/.git"), &linked, &primary);
+        let target = app.project_target(project, Some(linked.id)).unwrap();
+        let capture = app.capture_worktree_removal(&target);
+        app.project_ui.deletions.insert(
+            linked.id,
+            Deletion {
+                target: target.clone(),
+                started_at: Instant::now(),
+                failure: None,
+            },
+        );
+        drop(app.handle_project_action(Action::Deleted {
+            target,
+            capture,
+            result: Err(DAEMON_OUTAGE_ERROR.into()),
+        }));
+
+        let notice = app.status.take().unwrap();
+        assert!(notice.message.starts_with("Could not delete "));
+        assert!(!notice.replaced_by(&DAEMON_OUTAGE));
+        assert_eq!(
+            app.project_ui.deletions[&linked.id].failure.as_deref(),
+            Some(DAEMON_OUTAGE_ERROR)
+        );
     }
 
     #[test]

@@ -156,19 +156,30 @@ impl Content {
     /// on to name the repository an earlier `#N` was in, so the caller must
     /// parse `body` again.
     pub fn rescope(&mut self, body: &str, growing: bool) -> bool {
-        // What a growing message appends changes its scope only when it, or
-        // the words it ends, can name a repository; a finished message is
-        // read whole, which also catches a body that was not appended to.
+        // Appended Markdown delimiters can also turn an earlier number into
+        // code or link text. A finished message is always read whole.
         let scoped = std::mem::replace(&mut self.scoped, body.len());
-        if growing
-            && scoped != 0
-            && scoped <= body.len()
-            && body.is_char_boundary(scoped)
-            && !body[pull_request_links::rescan_from(body, scoped)..].contains(['#', '/'])
-        {
-            return false;
-        }
-        let scope = pull_request_links::Scope::of(body, growing);
+        let scope = if let Some(appended) = body.get(scoped..).filter(|_| growing && scoped != 0) {
+            let inside_fence = self.open_fence.clone().is_some_and(|mut fence| {
+                !appended.contains(['\r', '\0']) && !fence.advance(appended)
+            });
+            let has_reference =
+                body[pull_request_links::rescan_from(body, scoped)..].contains(['#', '/']);
+            let changes_markup = !inside_fence
+                && appended.contains(['`', '[', ']', ')', ':', '>', '~'])
+                && body.contains("#1")
+                && body.contains("#2");
+            if !has_reference && !changes_markup {
+                return false;
+            }
+            if inside_fence {
+                self.state.scope.extend_open_fence(body)
+            } else {
+                pull_request_links::Scope::of(body, true)
+            }
+        } else {
+            pull_request_links::Scope::of(body, growing)
+        };
         if *self.state.scope == scope {
             return false;
         }
@@ -1393,11 +1404,7 @@ struct State {
 }
 
 fn markdown_options() -> pulldown_cmark::Options {
-    pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
-        | pulldown_cmark::Options::ENABLE_TABLES
-        | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
-        | pulldown_cmark::Options::ENABLE_TASKLISTS
+    crate::pull_request_signals::scope::MARKDOWN_OPTIONS
 }
 
 fn read_definitions(
@@ -1531,7 +1538,7 @@ impl SpanBuffer {
                 let fragment = &text[start..run.end];
                 start = run.end;
                 if run.link.is_none() && run.attributes.code {
-                    run.link = destination(fragment);
+                    run.link = destination(fragment, true);
                     None
                 } else if run.link.is_none() && references(fragment).next().is_some() {
                     Some(index)
@@ -1547,7 +1554,7 @@ impl SpanBuffer {
                     let end = run.end;
                     let fragment = &text[start..end];
                     if run.link.is_none() && run.attributes.code {
-                        run.link = destination(fragment);
+                        run.link = destination(fragment, true);
                         linked.push(run);
                     } else if run.link.is_none() {
                         let mut copied = 0;
@@ -1717,7 +1724,7 @@ fn labelled(
                 }
                 let end = echoed(range.end, &key, run.attributes).unwrap_or(range.end);
                 let copy = Uri::from(&text[range.start..end]);
-                let label = labels.reference_label(&key, &text[end..]);
+                let label = labels.reference_label(&key, &text[range]);
                 shown.label(&label, address, run.attributes, copy);
                 from = end;
             }
@@ -2343,7 +2350,9 @@ fn parse_with<'a>(
             );
             None
         }
-        pulldown_cmark::Event::SoftBreak if !metadata => {
+        // An HTML break (including its newline entity spelling) already
+        // advanced the line. The source newline adds no visible space.
+        pulldown_cmark::Event::SoftBreak if !metadata && !spans.text.ends_with('\n') => {
             spans.push(
                 " ".into(),
                 Attributes {
@@ -2452,7 +2461,7 @@ fn linked(spans: impl Iterator<Item = Span>) -> Vec<Span> {
             ..
         } = &mut span
         {
-            *link = destination(text);
+            *link = destination(text, true);
             out.push(span);
             continue;
         }
@@ -2526,7 +2535,7 @@ fn references(text: &str) -> impl Iterator<Item = (usize, usize, Uri)> + '_ {
                 }
             }
             let reference = &inner[..end];
-            destination(reference).map(|destination| (start, start + end, destination))
+            destination(reference, false).map(|destination| (start, start + end, destination))
         })
 }
 
@@ -2567,14 +2576,64 @@ const EXTENSIONLESS_FILES: [&str; 12] = [
     "Jenkinsfile",
 ];
 
-/// What a bare reference opens: a web address, or a file at a line.
+/// Extensions a file name in a code span, with no directory or line, is
+/// taken to have. Without a directory, `config.toml` names a file while
+/// `self.state` and `runtime.session` read a field, so only extensions that
+/// name a kind of file count; a file at a line, or in a directory, needs no
+/// list.
+const FILE_EXTENSIONS: [&str; 64] = [
+    "html", "htm", "xhtml", "pdf", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico",
+    "bmp", "mp4", "webm", "mov", "mp3", "wav", "ogg", "csv", "tsv", "txt", "log", "md", "mdx",
+    "rst", "json", "jsonl", "toml", "yaml", "yml", "xml", "ini", "lock", "rs", "ts", "tsx", "js",
+    "jsx", "mjs", "cjs", "py", "ipynb", "go", "java", "kt", "swift", "rb", "php", "c", "h", "cpp",
+    "hpp", "cs", "css", "scss", "sh", "bash", "fish", "sql", "zip", "gz", "tar", "patch",
+];
+
+/// [`FILE_EXTENSIONS`] that also end a member access or a project's name, as
+/// in `console.log`, `response.json`, `mutex.lock`, `mock.patch` and
+/// `Next.js`. A bare name with one of these reads as a file only with a
+/// hyphen in its stem, which no identifier has, or as a [`KNOWN_FILE_NAMES`]
+/// entry.
+const MEMBER_EXTENSIONS: [&str; 8] = ["log", "json", "lock", "patch", "js", "ts", "c", "h"];
+
+/// Bare file names common enough to link despite a [`MEMBER_EXTENSIONS`]
+/// extension.
+const KNOWN_FILE_NAMES: [&str; 16] = [
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "jsconfig.json",
+    "composer.json",
+    "deno.json",
+    "manifest.json",
+    "Cargo.lock",
+    "Gemfile.lock",
+    "composer.lock",
+    "flake.lock",
+    "poetry.lock",
+    "yarn.lock",
+    "uv.lock",
+    "bun.lock",
+    "angular.json",
+];
+
+/// What a bare reference opens: a web address, or a file.
 ///
-/// A file position needs a line and a file name that reads as one: an
-/// extension that starts with a letter, a dotfile, or a conventional
-/// extensionless name in a directory, such as `docker/Dockerfile`. So a time
-/// such as `12:30`, `issue:42`, and an image tag such as `bitnami/redis:7`
-/// stay text.
-fn destination(reference: &str) -> Option<Uri> {
+/// A file needs a name that reads as one: an alphanumeric extension that
+/// starts with a letter, a dotfile, or a conventional extensionless name in a
+/// directory, such as `docker/Dockerfile`. It also needs one of:
+/// - a line, as in `src/lib.rs:12`, so a time such as `12:30`, `issue:42`,
+///   and an image tag such as `bitnami/redis:7` stay text;
+/// - a directory, as in `docs/report.html` or `/tmp/out.pdf`, so `and/or`
+///   and `I/O` stay text. A first directory that reads as a host, such as
+///   `localhost` or `docs.rs`, and in prose a lone capitalized one, as in
+///   `React/Next.js`, stay text;
+/// - in a code span, a [`FILE_EXTENSIONS`] extension, as in `index.html`, but
+///   see [`MEMBER_EXTENSIONS`].
+///
+/// Bare names in prose stay text, since `Node.js` names a project as often
+/// as a file.
+fn destination(reference: &str, code: bool) -> Option<Uri> {
     // A code span holding a command (`cargo test src/a.rs:3`) is not a link.
     if reference.is_empty() || reference.contains(char::is_whitespace) {
         return None;
@@ -2591,7 +2650,6 @@ fn destination(reference: &str) -> Option<Uri> {
         return None;
     }
     let (path, position) = crate::document_link::file_position(reference);
-    position?;
     // `api.example.com:5432` and `ghcr.io/org/app:2` name a host's port or an
     // image's tag, not a line of a file.
     // No host starts with a dot, and dotfiles such as `.env.local` end in one.
@@ -2603,12 +2661,45 @@ fn destination(reference: &str) -> Option<Uri> {
     {
         return None;
     }
+    if path.contains(':')
+        || path.contains([
+            '?', '#', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`', ',', '=', '|', '*',
+        ])
+    {
+        return None;
+    }
     let name = path.rsplit('/').next().unwrap_or(path);
-    let file = EXTENSIONLESS_FILES.contains(&name)
-        || name.rsplit_once('.').is_some_and(|(_, extension)| {
-            extension.starts_with(|ch: char| ch.is_ascii_alphabetic())
+    // `application/vnd.api+json` names a media type.
+    let extension = name.rsplit_once('.').filter(|(_, extension)| {
+        extension.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+    });
+    let file = EXTENSIONLESS_FILES.contains(&name) || extension.is_some();
+    let directory = !name.is_empty()
+        && path.split_once('/').is_some_and(|(first, rest)| {
+            // `localhost/index.html` and `docs.rs/serde/struct.X.html` name a
+            // page on a host; no project directory is named like one.
+            let host = first.eq_ignore_ascii_case("localhost")
+                || (first.contains('.') && !first.starts_with('.'));
+            // Prose joins two names with a slash, as in `React/Next.js` or
+            // `TypeScript/Node.js`.
+            let pairing = !code
+                && position.is_none()
+                && !rest.contains('/')
+                && first.starts_with(|ch: char| ch.is_ascii_uppercase())
+                && first.chars().all(|ch| ch.is_ascii_alphabetic());
+            !host && !pairing
         });
-    (file && !path.contains(':')).then(|| Arc::from(reference))
+    let named = code
+        && extension.is_some_and(|(stem, extension)| {
+            let extension = extension.to_ascii_lowercase();
+            stem.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && FILE_EXTENSIONS.contains(&extension.as_str())
+                && (!MEMBER_EXTENSIONS.contains(&extension.as_str())
+                    || stem.contains('-')
+                    || KNOWN_FILE_NAMES.contains(&name))
+        });
+    (file && (position.is_some() || directory || named)).then(|| Arc::from(reference))
 }
 
 #[cfg(test)]
@@ -2695,6 +2786,113 @@ mod tests {
         match content.items() {
             [Item::Paragraph(text)] => text.clone(),
             other => panic!("expected paragraph: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prose_after_a_line_leading_html_break_remains_visible() {
+        for (body, expected) in [
+            ("<BR />\nfollowing", vec!["paragraph \nfollowing"]),
+            ("<br>text\nfollowing", vec!["paragraph \ntext following"]),
+            ("one<br>\nfollowing", vec!["paragraph one\nfollowing"]),
+            ("one\n<br>\nfollowing", vec!["paragraph one \nfollowing"]),
+            ("<br>\r\n<br>\r\nfollowing", vec!["paragraph \n\nfollowing"]),
+            (
+                "## Notes\n<br>\nfollowing",
+                vec!["heading H2 Notes", "paragraph \nfollowing"],
+            ),
+            (
+                "```\ncode\n```\n<br>\nfollowing",
+                vec!["code None code\n", "paragraph \nfollowing"],
+            ),
+            (
+                "***\n<br>\nfollowing",
+                vec!["rule", "paragraph \nfollowing"],
+            ),
+            (
+                "Notes\n=====\n<br>\nfollowing",
+                vec!["heading H1 Notes", "paragraph \nfollowing"],
+            ),
+            (
+                "- a\n- <br>\n  following",
+                vec![
+                    "list None",
+                    "bullet",
+                    "paragraph a",
+                    "/bullet",
+                    "bullet",
+                    "paragraph \nfollowing",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "para\n> <br>\n> following",
+                vec!["paragraph para", "quote", "paragraph \nfollowing", "/quote"],
+            ),
+            (
+                "para\n>\t<br>\n> following",
+                vec!["paragraph para", "quote", "paragraph \nfollowing", "/quote"],
+            ),
+            (
+                "> a\n>\n> <br>\n> following",
+                vec!["quote", "paragraph a", "paragraph \nfollowing", "/quote"],
+            ),
+            (
+                "- > <br>\n  > following",
+                vec![
+                    "list None",
+                    "bullet",
+                    "quote",
+                    "paragraph \nfollowing",
+                    "/quote",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "- [x] <br>\n  following",
+                vec![
+                    "list None",
+                    "task true",
+                    "paragraph \nfollowing",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "-    ## Notes\n      <br>\n     following",
+                vec![
+                    "list None",
+                    "bullet",
+                    "heading H2 Notes",
+                    "paragraph \nfollowing",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "> - ## Notes\n>     <br>\n>   following",
+                vec![
+                    "quote",
+                    "list None",
+                    "bullet",
+                    "heading H2 Notes",
+                    "paragraph \nfollowing",
+                    "/bullet",
+                    "/list",
+                    "/quote",
+                ],
+            ),
+        ] {
+            let (super::super::markdown_source::Step::Append(source)
+            | super::super::markdown_source::Step::Restart(source)) =
+                super::super::markdown_source::Source::default().advance(body, false);
+            assert_eq!(
+                native_outline(Content::parse(&source).items()),
+                expected,
+                "{body:?}"
+            );
         }
     }
 
@@ -2911,6 +3109,60 @@ mod tests {
         assert_eq!(
             links(&content),
             pairs(&[("the docs", "https://display.example")])
+        );
+    }
+
+    /// A file an answer names opens without a line: in prose when it is in
+    /// a directory, and in a code span when its extension names a kind of
+    /// file. Fields, projects, and words with slashes stay text.
+    #[test]
+    fn files_without_a_line_are_links_where_they_read_as_files() {
+        let pairs = |list: &[&str]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|text| (text.to_string(), text.to_string()))
+                .collect()
+        };
+        let content = Content::parse(
+            "Wrote docs/report.html and /tmp/out.pdf; see ./notes.md, and/or I/O, \
+             Node.js, e.g. this, example.com/page.html and docs/ itself.",
+        );
+        assert_eq!(
+            links(&content),
+            pairs(&["docs/report.html", "/tmp/out.pdf", "./notes.md"])
+        );
+        let content = Content::parse(
+            "Open `index.html`, `Cargo.lock` or `config.toml`, not `self.state`, \
+             `runtime.session`, `.env`, `foo.bar()` or `a.b = c`.",
+        );
+        assert_eq!(
+            links(&content),
+            pairs(&["index.html", "Cargo.lock", "config.toml"])
+        );
+        // Method calls and project names end in a file extension too.
+        let content = Content::parse(
+            "Call `console.log`, `response.json`, `mutex.lock`, `mock.patch`, `$.html`, \
+             `Next.js` or `stdio.h`; open `package.json`, `build-2024.log`, \
+             `fix-links.patch` or `server.py`.",
+        );
+        assert_eq!(
+            links(&content),
+            pairs(&[
+                "package.json",
+                "build-2024.log",
+                "fix-links.patch",
+                "server.py"
+            ])
+        );
+        // Prose pairs names with a slash, and hosts and media types have
+        // directories and dots of their own.
+        let content = Content::parse(
+            "Use React/Next.js or TypeScript/Node.js with application/vnd.api+json \
+             from localhost/index.html or docs.rs/serde/struct.X.html; \
+             src/Main.java, ./React/App.tsx and Sources/App/main.swift are files.",
+        );
+        assert_eq!(
+            links(&content),
+            pairs(&["src/Main.java", "./React/App.tsx", "Sources/App/main.swift"])
         );
     }
 

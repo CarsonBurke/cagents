@@ -2098,9 +2098,24 @@ impl Cagents {
     fn chat_pane_transition(&self, card: CardId) -> ViewTransition<'_> {
         if self.waiting_workspace_chat_transition(card) {
             ViewTransition::WaitingForWorkspace
+        } else if self.first_send_held(card) {
+            // A first message waiting for its channel or project to load has
+            // begun the first start: its draft is fixed until it goes, and
+            // the message says what it waits on.
+            ViewTransition::FirstStart
         } else {
             self.chat_view_transition(card)
         }
+    }
+
+    /// Whether `card`'s composer is drawn read-only now.
+    #[cfg(test)]
+    pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
+        let transitioning = !matches!(self.chat_pane_transition(card), ViewTransition::Idle);
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime)) if runtime.composer_read_only(transitioning)
+        )
     }
 
     /// What Enter and Send say while `card`'s pane is in the middle of a
@@ -2447,6 +2462,22 @@ fn delivery_agent_name(title: &str) -> Option<&str> {
         .and_then(|name| name.strip_suffix('"'))
         .unwrap_or(name);
     (!name.trim().is_empty()).then_some(name)
+}
+
+/// The name in an agent's report headline, also used in its accessible heading.
+/// The provider's report and its copy action keep the original wording.
+fn delivery_report_name(title: &str, heading: &mut String) -> Option<String> {
+    let name = delivery_agent_name(title)?;
+    let plain = reasoning::one_line(name);
+    if plain != name && heading.starts_with(title) {
+        let start = if title.starts_with("Agent \"") && title.ends_with('"') {
+            "Agent \"".len()
+        } else {
+            "Agent ".len()
+        };
+        heading.replace_range(start..start + name.len(), &plain);
+    }
+    Some(plain.chars().take(1024).collect())
 }
 
 fn delivery_command_failed(heading: &str) -> bool {
@@ -2819,17 +2850,11 @@ impl Runtime {
     /// the first line of the task it was given, which tells apart agents of
     /// one type better than the type does. Claude and OMP report a name, then
     /// a short description, then the type; Codex reports only a nickname.
-    pub(super) fn native_child_name(agent: &chat::Subagent) -> &str {
+    pub(super) fn native_child_name_source(agent: &chat::Subagent) -> &str {
         Some(agent.kind.trim())
             .filter(|name| !name.is_empty())
-            .or_else(|| Self::native_child_task(agent))
+            .or_else(|| Self::native_child_task_source(agent))
             .unwrap_or("Subagent")
-    }
-
-    /// Whether `agent` goes by the task it was given, which its tab then
-    /// already says.
-    pub(super) fn named_by_task(agent: &chat::Subagent) -> bool {
-        Self::native_child_task(agent) == Some(Self::native_child_name(agent))
     }
 
     /// How `agent` stands now, in the words every row, tab and notice about
@@ -2952,17 +2977,26 @@ impl Runtime {
         // A child named by its task says it whole here only where its name
         // was cut.
         if let Some(task) = Self::native_child_task(agent).filter(|task| {
-            !Self::named_by_task(agent) || task.chars().nth(CHILD_LABEL_CHARS).is_some()
+            self.child_name(agent) != *task || task.chars().nth(CHILD_LABEL_CHARS).is_some()
         }) {
             identity.push_str(" · Task: ");
-            identity.push_str(&Self::short_description(task, TASK_CHARS));
+            identity.push_str(&Self::short_description(&task, TASK_CHARS));
         }
         identity
     }
 
     /// The first line of the task a child was given, which can be a whole
-    /// prompt. It describes a child's tab; it never names one.
-    pub(super) fn native_child_task(agent: &chat::Subagent) -> Option<&str> {
+    /// prompt, in plain words: it is shown on one line, where the markdown
+    /// it is written in would show its markers. It describes a child's tab,
+    /// and names one only that its provider gave no name.
+    pub(super) fn native_child_task(agent: &chat::Subagent) -> Option<Cow<'_, str>> {
+        Self::native_child_task_source(agent).map(reasoning::one_line)
+    }
+
+    /// The first line of the task a child was given, as its provider gave
+    /// it. Search reads it whole; anything shown reads
+    /// [`Self::native_child_task`].
+    pub(super) fn native_child_task_source(agent: &chat::Subagent) -> Option<&str> {
         agent
             .description
             .lines()
@@ -2970,8 +3004,16 @@ impl Runtime {
             .find(|line| !line.is_empty())
     }
 
-    pub(super) fn agent_failure_task(agent: &chat::Subagent) -> &str {
-        Self::native_child_task(agent).unwrap_or_else(|| Self::native_child_name(agent))
+    /// What a one-line notice of a failed child calls it, as its provider
+    /// gave it: its task's first line, else its name. Show it through
+    /// [`reasoning::one_line`].
+    pub(super) fn agent_failure_source(agent: &chat::Subagent) -> &str {
+        Self::native_child_task_source(agent)
+            .unwrap_or_else(|| Self::native_child_name_source(agent))
+    }
+
+    pub(super) fn agent_failure_task(agent: &chat::Subagent) -> Cow<'_, str> {
+        reasoning::one_line(Self::agent_failure_source(agent))
     }
 
     fn agent_failure_label(failed: &[&chat::Subagent]) -> String {
@@ -3015,7 +3057,7 @@ impl Runtime {
             .map(|agent| {
                 let task = Self::agent_failure_task(agent);
                 if agent.detail.trim().is_empty() {
-                    task.to_owned()
+                    task.into_owned()
                 } else {
                     format!("{task}: {}", agent.detail.trim())
                 }
@@ -3384,7 +3426,7 @@ impl Runtime {
 
     /// Send now, beside the queue's heading while the turn could take what
     /// the provider holds. It names how many go, since it sends them all.
-    fn send_now_control(&self) -> Option<Element<'_, Message>> {
+    fn send_now_control(&self, transitioning: bool) -> Option<Element<'_, Message>> {
         let count = self.send_now_count();
         // Nothing to send, or a conversation that can take nothing now
         // (disconnected, ended or read-only), offers no Send now; one asked
@@ -3413,6 +3455,10 @@ impl Runtime {
         };
         let provider = self.session.launch.provider.label();
         let tooltip: Cow<'_, str> = match self.snapshot.send_now {
+            _ if transitioning => {
+                "Wait for the conversation to finish changing before sending queued messages."
+                    .into()
+            }
             _ if self.snapshot.stopping() => {
                 format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
             }
@@ -3457,7 +3503,7 @@ impl Runtime {
                 .into()
             }
         };
-        let enabled = self.can_send_now();
+        let enabled = self.can_send_now() && !transitioning;
         let control = crate::ui_controls::button::secondary(label)
             .icon(Icon::Send)
             .id(card_control_id(self.target.card, "chat-send-now"))
@@ -4063,6 +4109,16 @@ impl Runtime {
         let child_has_activity = selected
             .is_some_and(|agent| self.closing_activity(transitioning, Some(agent)).is_some());
         if let Some(agent) = selected.filter(|_| show_transcript) {
+            // Antigravity streams a subagent's steps that need approval, and
+            // may leave out its reads, its messages and its report, so a short
+            // transcript is not a broken one.
+            if self.session.launch.provider == Provider::Antigravity {
+                transcript.push(
+                    design::caption(ANTIGRAVITY_CHILD_STEPS)
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                );
+            }
             if let Some(placeholder) = child_placeholder(agent, child_has_activity) {
                 transcript.push(transcript_body(placeholder, target));
             }
@@ -4891,7 +4947,10 @@ impl Runtime {
         // Enter does too. A list whose rows cannot be chosen, while the chat
         // is changing hands, leaves the keys to the editor.
         let mut open = None;
-        if let Some((token, rows)) = self.completion() {
+        let mut file_failure = None;
+        let completion_panel: Option<Element<'_, Message>> = if let Some((token, rows)) =
+            self.completion()
+        {
             let source = (!transitioning).then(|| {
                 Arc::new(completion::Source {
                     revision: self.revision,
@@ -4925,30 +4984,44 @@ impl Runtime {
                     completion_row(row, index == highlighted, message)
                 })
                 .collect::<Vec<_>>();
+            Some(crate::interaction::overflow_fade_y(
+                widget::scrollable(widget::column::with_children(rows).padding(
+                    design::with_vertical_rail(iced::Padding::new(COMPLETION_INSET)),
+                ))
+                .id(card_control_id(target.card, COMPLETION_LIST))
+                .on_scroll(move |viewport| {
+                    action(Action::CompletionScrolled(
+                        target,
+                        viewport.absolute_offset().y,
+                    ))
+                })
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .height(Length::Fixed(viewport)),
+                design::raised,
+            ))
+        } else {
+            file_failure = self
+                .file_suggestion_failure()
+                .filter(|_| self.file_completion_word().is_some());
+            file_failure.map(|reason| {
+                widget::container(
+                    design::caption(reason).class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .padding([space::S, step::GAP_M])
+                .into()
+            })
+        };
+        if let Some(panel) = completion_panel {
             content.push(
-                widget::container(crate::interaction::overflow_fade_y(
-                    widget::scrollable(widget::column::with_children(rows).padding(
-                        design::with_vertical_rail(iced::Padding::new(COMPLETION_INSET)),
+                widget::container(panel)
+                    .class(design::surface(
+                        Some(design::raised),
+                        [design::RADIUS_M; 4],
+                        true,
                     ))
-                    .id(card_control_id(target.card, COMPLETION_LIST))
-                    .on_scroll(move |viewport| {
-                        action(Action::CompletionScrolled(
-                            target,
-                            viewport.absolute_offset().y,
-                        ))
-                    })
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .height(Length::Fixed(viewport)),
-                    design::raised,
-                ))
-                .class(design::surface(
-                    Some(design::raised),
-                    [design::RADIUS_M; 4],
-                    true,
-                ))
-                .into(),
+                    .into(),
             );
         }
         // A skill the provider will not load reaches the agent as words; the
@@ -5219,6 +5292,14 @@ impl Runtime {
                     {
                         return Some(text_editor::Binding::Custom(action(choice)));
                     }
+                    if file_failure.is_some()
+                        && !transitioning
+                        && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::CompletionDismiss(target),
+                        )));
+                    }
                     if let Some(suggestion) = &key_suggestion
                         && matches!(completion_key(&press), Some(CompletionKey::Choose))
                     {
@@ -5400,7 +5481,7 @@ impl Runtime {
             widget::container(
                 widget::column::with_children(vec![
                     widget::column::with_children(
-                        self.queue_view()
+                        self.queue_view(transitioning)
                             .into_iter()
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())
@@ -5883,7 +5964,12 @@ impl Runtime {
             (true, false) => Some("Send now delivers queued messages without cancelling the turn."),
             (false, _) => None,
         };
-        let tooltip = if armed {
+        // A Stop on its way is not asked for twice: the control says it is
+        // under way until the provider has taken it.
+        let stopping = self.commands.stopping();
+        let tooltip = if stopping {
+            crate::interaction::RichTip::new("Stopping…")
+        } else if armed {
             crate::interaction::RichTip::new(format!(
                 "Confirm: cancel the active turn and stop {at_stake} background {subagents}"
             ))
@@ -5899,16 +5985,24 @@ impl Runtime {
         }
         .shortcut("Escape");
         let tooltip = match instead {
-            Some(instead) => tooltip.note(instead),
-            None => tooltip,
+            Some(instead) if !stopping => tooltip.note(instead),
+            _ => tooltip,
         };
         let mut control = crate::ui_controls::icon_button(Icon::Stop, tooltip)
             .id(card_control_id(target.card, "chat-stop"))
-            .on_press_maybe(available.then(|| action(Action::Interrupt(target))));
+            .on_press_maybe((available && !stopping).then(|| action(Action::Interrupt(target))));
         if armed {
             control = control
                 .selected(true)
                 .tone(crate::design::Tone::Themed(design::destructive_color));
+        }
+        // Disabled while the stop is on its way, it still says so on hover.
+        if stopping {
+            let provider = self.session.launch.provider.label();
+            return crate::interaction::disabled_tooltip(
+                control,
+                format!("{provider} is stopping this turn."),
+            );
         }
         control.into()
     }
@@ -6115,9 +6209,6 @@ impl Runtime {
             return None;
         }
         let open = self.composer_actions || self.branch_picker;
-        let available = self.composer_available(transitioning);
-        let enabled =
-            available && snapshot.ready && !snapshot.busy && snapshot.read_only_reason.is_none();
         let label = if rows.iter().any(|(row, _)| *row == ComposerRow::Attach) {
             "Attach files and more actions"
         } else {
@@ -6129,7 +6220,9 @@ impl Runtime {
             .on_press(action(Action::ComposerActions(target, !open)));
         let popup = open.then(|| {
             let content: Element<'_, Message> = if self.branch_picker {
-                let enabled = enabled && !waiting_for_workspace;
+                // Until the fork points are listed, the ones shown are the
+                // last listing's, and nothing forks while that is asked.
+                let enabled = self.can_fork(transitioning) && !waiting_for_workspace;
                 let mut choices: Vec<Element<'_, Message>> = Vec::new();
                 let codex = self.session.launch.provider == Provider::Codex;
                 choices.push(design::heading("Fork chat").into());
@@ -6412,7 +6505,7 @@ impl Runtime {
             let modes = &snapshot.capabilities.permission_modes;
             let chosen = self.chosen_permission_mode();
             let selected = modes.iter().position(|mode| Some(mode.as_str()) == chosen);
-            if transitioning || (self.session.launch.provider == Provider::Codex && snapshot.busy) {
+            if transitioning || self.permission_change_waits_for_turn() {
                 controls.push(footer_cell(design::caption(
                     selected.map_or("Permissions", |index| {
                         permission_mode_label(self.session.launch.provider, &modes[index])
@@ -8201,10 +8294,14 @@ impl Runtime {
     /// row is a glance rather than the message, so the list stays a list at
     /// a hundred entries; revising one takes it back into the composer, the
     /// one place that edits text and files.
-    fn queue_view(&self) -> Option<Element<'_, Message>> {
+    ///
+    /// While the pane is `transitioning` its entries stay listed, but nothing
+    /// in them can be pressed, as for the composer's other controls: the
+    /// conversation takes no change then.
+    fn queue_view(&self, transitioning: bool) -> Option<Element<'_, Message>> {
         let target = self.target;
         let caps = &self.snapshot.capabilities;
-        let available = !self.disconnected && !self.provider_stopped();
+        let available = !transitioning && !self.disconnected && !self.provider_stopped();
         let control = |name, label: &'static str, enabled: bool, message: Action| {
             crate::ui_controls::icon_button(name, label)
                 .compact()
@@ -8364,13 +8461,13 @@ impl Runtime {
                         control(
                             Icon::Edit,
                             "Take back to edit",
-                            !sending,
+                            !sending && !transitioning,
                             Action::TakeBackQueued(target, Some(entry.clone())),
                         ),
                         control(
                             Icon::Close,
                             "Remove from the queue",
-                            !sending,
+                            !sending && !transitioning,
                             Action::RemoveQueued(target, entry),
                         ),
                     ])
@@ -8407,7 +8504,7 @@ impl Runtime {
                 },
             ));
         }
-        header.extend(self.send_now_control());
+        header.extend(self.send_now_control(transitioning));
         Some(
             widget::container(
                 widget::column::with_children(vec![
@@ -9061,7 +9158,7 @@ impl Runtime {
             glyph,
             mark,
             detail,
-            heading,
+            mut heading,
             report,
         } = self.delivery_outcome(
             *kind,
@@ -9072,16 +9169,15 @@ impl Runtime {
             first,
             &heading,
         );
-        // Bound synchronous text shaping. The original remains in the tooltip,
-        // copy action and expanded detail; fades never introduce an ellipsis.
-        let short: String = title.chars().take(1024).collect();
         // An agent's report is told by its glyph and outcome, so its row
         // names the agent as every row of the timeline does, by weight,
         // without the "Agent" and quotes the provider's heading wraps it in.
-        // Its tooltip and accessible name keep the heading whole.
-        let headline = match report.then(|| delivery_agent_name(&short)).flatten() {
-            Some(name) => disclosure::Headline::Name(name.to_owned()),
-            None => disclosure::Headline::Text(short),
+        let headline = match report
+            .then(|| delivery_report_name(title, &mut heading))
+            .flatten()
+        {
+            Some(name) => disclosure::Headline::Name(name),
+            None => disclosure::Headline::Text(title.chars().take(1024).collect()),
         };
         let disclosure = delivery_opens(
             has_body,
@@ -9399,6 +9495,11 @@ impl Runtime {
         .into()
     }
 }
+
+/// What heads an Antigravity subagent's transcript: Antigravity reports only
+/// some of a subagent's steps, so the reader knows the rest are not lost here.
+pub(super) const ANTIGRAVITY_CHILD_STEPS: &str =
+    "Antigravity shows only some of a subagent's steps, such as those that need your approval.";
 
 /// What a subagent's transcript says in place of rows it has none of yet.
 /// Thoughts with nothing to read draw no row, so a subagent with only those

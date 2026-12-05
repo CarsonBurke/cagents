@@ -236,7 +236,7 @@ pub fn quiet_tab_with_end<'a, Message: Clone + 'a>(
     if let Some(id) = id {
         button = button.id(id);
     }
-    let tab = tooltip(crate::interaction::hover(button), description);
+    let tab = tooltip(button, description);
     match control {
         None => tab,
         // Beside the tab's button rather than inside it, so each is a
@@ -323,7 +323,7 @@ fn tab_button<'a, Message: Clone + 'a>(
     if let Some(id) = id {
         button = button.id(id);
     }
-    tooltip(crate::interaction::hover(button), name)
+    tooltip(button, name)
 }
 
 pub fn view_tab_height(compact: bool) -> f32 {

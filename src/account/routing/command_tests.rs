@@ -801,7 +801,8 @@ fn suggests_the_earliest_reset_that_clears_every_low_window_on_one_account() {
         assert_eq!(
             alternatives.next().unwrap().1,
             RoutingAlternative::Refused(&RoutingRefusal::LowAllowance {
-                window: "Monthly".into(),
+                window: ScoredWindow::Other,
+                label: "Monthly".into(),
                 remaining_basis_points: 200,
                 reset_ms: other_reset.map(|reset| absolute(reset.max(HOUR))),
             })
@@ -871,4 +872,131 @@ fn a_reset_does_not_clear_explicit_provider_denial() {
             .unwrap_or_else(|| (decision.chosen().unwrap(), None));
         assert_eq!(candidate.outcome, expected);
     }
+}
+
+#[test]
+fn captured_command_routing_preserves_the_score_and_only_records_refusals() {
+    use crate::commands::{RefusalReason, RoutingDecision, RoutingReason};
+
+    let chosen = Account::system(Provider::Claude).id();
+    let low = "claude/10000000-0000-0000-0000-000000000001"
+        .parse()
+        .unwrap();
+    let disabled = Account::system(Provider::Codex).id();
+    let unchecked = Account::system(Provider::Antigravity).id();
+    let outside = Account::system(Provider::Muse).id();
+    let fallback = Account::system(Provider::Omp).id();
+    let variants = [
+        variant(Provider::Muse),
+        CommandVariant {
+            model: Some("claude-sonnet-4-6"),
+            effort: Some("high"),
+            ..variant(Provider::Claude)
+        },
+        variant(Provider::Codex),
+        CommandVariant {
+            model: Some("gemini-2.5-pro"),
+            ..variant(Provider::Antigravity)
+        },
+        variant(Provider::Omp),
+    ];
+    let weekly = reading([window(WindowKind::Weekly, 0.23, Some(DAY))]);
+    let session = reading([window(WindowKind::Session, 0.86, Some(HOUR))]);
+    let accounts = [
+        CommandAccount {
+            runs_since_reading: 2,
+            ..account(&chosen, Provider::Claude, Some(&weekly))
+        },
+        CommandAccount {
+            runs_since_reading: 1,
+            ..account(&low, Provider::Claude, Some(&session))
+        },
+        CommandAccount {
+            enabled: false,
+            ..account(&disabled, Provider::Codex, None)
+        },
+        account(&unchecked, Provider::Antigravity, None),
+        account(&outside, Provider::Muse, None),
+        account(&fallback, Provider::Omp, None),
+    ];
+    let pinned = [
+        chosen.clone(),
+        low.clone(),
+        disabled.clone(),
+        unchecked.clone(),
+        fallback.clone(),
+    ];
+    let evaluation = route_command(&variants, &accounts, Some(&pinned), NOW);
+    let decision = RoutingDecision::from_evaluation(&evaluation).unwrap();
+    assert_eq!(decision.account, chosen);
+    assert_eq!(decision.variant_index, 1);
+    assert_eq!(decision.model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(decision.effort.as_deref(), Some("high"));
+    assert_eq!(decision.window, Some(ScoredWindow::Weekly));
+    assert_eq!(
+        decision.reason,
+        RoutingReason::PaceSurplus {
+            remaining_basis_points: 7_700,
+            window_remaining_basis_points: 1_429,
+            in_flight_debit_basis_points: 1_000,
+            reset_ms: Some(NOW + DAY * 1_000),
+        }
+    );
+    assert_eq!(
+        decision
+            .refused
+            .iter()
+            .map(|candidate| &candidate.reason)
+            .collect::<Vec<_>>(),
+        [
+            &RefusalReason::OutsidePinnedSet,
+            &RefusalReason::LowAllowance {
+                window: ScoredWindow::Session,
+                remaining_basis_points: 900,
+                reset_ms: Some(NOW + HOUR * 1_000),
+            },
+            &RefusalReason::Disabled,
+            &RefusalReason::UsageUnconfirmed {
+                gap: UsageGap::Missing
+            },
+        ]
+    );
+    assert_eq!(decision.refused[1].account.as_ref(), Some(&low));
+    let bytes = postcard::to_stdvec(&decision).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<RoutingDecision>(&bytes).unwrap(),
+        decision
+    );
+}
+
+#[test]
+fn captured_command_routing_distinguishes_missing_stale_and_incomplete_usage() {
+    use crate::commands::{RoutingDecision, RoutingReason};
+
+    let id = Account::system(Provider::Claude).id();
+    let mut stale = reading([window(WindowKind::Weekly, 0.2, Some(DAY))]);
+    stale.observed_at = 0;
+    let incomplete = reading([window(WindowKind::Other, 0.2, Some(DAY))]);
+    for (usage, gap) in [
+        (None, UsageGap::Missing),
+        (Some(&stale), UsageGap::Stale),
+        (Some(&incomplete), UsageGap::Incomplete),
+    ] {
+        let evaluation = route_command(
+            &[variant(Provider::Claude)],
+            &[account(&id, Provider::Claude, usage)],
+            None,
+            NOW,
+        );
+        let decision = RoutingDecision::from_evaluation(&evaluation).unwrap();
+        assert_eq!(decision.window, None);
+        assert_eq!(decision.reason, RoutingReason::MissingUsage { gap });
+        let bytes = postcard::to_stdvec(&decision).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<RoutingDecision>(&bytes).unwrap(),
+            decision
+        );
+    }
+    let no_route = route_command(&[variant(Provider::Claude)], &[], None, NOW);
+    assert!(RoutingDecision::from_evaluation(&no_route).is_none());
 }

@@ -61,7 +61,7 @@ pub enum WorkspaceViewportEvent {
     DragScrolled(f32),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GlobalShortcut {
     ToggleProjects,
     /// Narrows the Projects sidebar to the projects needing attention, or
@@ -159,18 +159,12 @@ impl ShortcutScope {
 
     /// Whether the actions can run with the same pane focused.
     pub fn overlaps(self, other: Self) -> bool {
-        [
-            FocusedPane::Terminal,
-            FocusedPane::Review,
-            FocusedPane::Chat,
-            FocusedPane::NoInspector,
-            FocusedPane::Browser { inspector: false },
-            FocusedPane::Browser { inspector: true },
-            FocusedPane::Other,
-            FocusedPane::None,
-        ]
-        .into_iter()
-        .any(|focused| self.applies_to(focused) && other.applies_to(focused))
+        match (self, other) {
+            (Self::Workspace | Self::OutsideTerminal | Self::Inspector, _)
+            | (_, Self::Workspace | Self::OutsideTerminal | Self::Inspector) => true,
+            (Self::Chat, Self::Chat) | (Self::Review, Self::Review) => true,
+            (Self::Chat, Self::Review) | (Self::Review, Self::Chat) => false,
+        }
     }
 }
 
@@ -1040,7 +1034,10 @@ fn shortcut_matches(
             ShortcutKey::Character(expected) if expected.is_ascii_digit() => {
                 physical_digit(physical_key) == Some(expected)
             }
-            ShortcutKey::Character(expected) => latin_key(key, physical_key) == Some(expected),
+            ShortcutKey::Character(expected) => {
+                latin_key(key, physical_key).and_then(crate::settings::normalize_shortcut_character)
+                    == Some(expected)
+            }
             ShortcutKey::ArrowLeft => matches!(
                 key.as_ref(),
                 keyboard::Key::Named(keyboard::key::Named::ArrowLeft)
@@ -1101,7 +1098,9 @@ pub fn recordable_shortcut_character(
 ) -> Option<char> {
     physical_digit(physical_key).or_else(|| {
         // A logical numpad digit cannot trigger a number-row binding.
-        latin_key(key, physical_key).filter(|character| !character.is_ascii_digit())
+        latin_key(key, physical_key)
+            .and_then(crate::settings::normalize_shortcut_character)
+            .filter(|character| !character.is_ascii_digit())
     })
 }
 
@@ -1151,6 +1150,10 @@ pub fn deferred_shortcut_taken(
         } => captured && defers_to_focused_editor(key, *physical_key, *modifiers, focused),
         _ => false,
     }
+}
+
+pub fn is_shortcut_number_row(physical_key: keyboard::key::Physical) -> bool {
+    physical_digit(physical_key).is_some()
 }
 
 fn physical_digit(physical_key: keyboard::key::Physical) -> Option<char> {
@@ -2298,7 +2301,35 @@ struct WorkspaceSurface<'a, Message> {
 #[derive(Default)]
 struct WorkspaceSurfaceState {
     initialized_scroll: Option<widget::Id>,
-    reserved_keys: HashSet<keyboard::key::Physical>,
+    reserved_keys: HashSet<ReservedKey>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum ReservedKey {
+    Physical(keyboard::key::Physical),
+    Logical(keyboard::Key, keyboard::Location),
+}
+
+impl ReservedKey {
+    fn new(
+        physical: keyboard::key::Physical,
+        key: &keyboard::Key,
+        modified_key: &keyboard::Key,
+        location: keyboard::Location,
+    ) -> Option<Self> {
+        use keyboard::key::{NativeCode, Physical};
+
+        if physical == Physical::Unidentified(NativeCode::Unidentified) {
+            let key = if *key == keyboard::Key::Unidentified {
+                modified_key
+            } else {
+                key
+            };
+            (*key != keyboard::Key::Unidentified).then(|| Self::Logical(key.clone(), location))
+        } else {
+            Some(Self::Physical(physical))
+        }
+    }
 }
 
 impl<'a, Message> WorkspaceSurface<'a, Message> {
@@ -2432,7 +2463,9 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
             Event::Keyboard(
                 press @ keyboard::Event::KeyPressed {
                     key,
+                    modified_key,
                     physical_key,
+                    location,
                     modifiers,
                     repeat,
                     ..
@@ -2440,24 +2473,30 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
             ) => {
                 let reserved = is_global_shortcut_press(press, self.shortcuts, self.focused_pane)
                     && !defers_to_focused_editor(key, *physical_key, *modifiers, self.focused_pane);
-                if *repeat {
-                    reserved || state.reserved_keys.contains(physical_key)
-                } else {
-                    // A release belongs to the press that was actually withheld.
-                    // Shift, the logical symbol and pane focus can all change in between.
-                    use keyboard::key::{NativeCode, Physical};
-                    if reserved && *physical_key != Physical::Unidentified(NativeCode::Unidentified)
-                    {
-                        state.reserved_keys.insert(*physical_key);
-                    } else {
-                        state.reserved_keys.remove(physical_key);
+                match ReservedKey::new(*physical_key, key, modified_key, *location) {
+                    // Preserve the reservation even if Shift or pane focus changed.
+                    Some(identity) if *repeat => {
+                        reserved || state.reserved_keys.contains(&identity)
                     }
-                    reserved
+                    Some(identity) => {
+                        if reserved {
+                            state.reserved_keys.insert(identity);
+                        } else {
+                            state.reserved_keys.remove(&identity);
+                        }
+                        reserved
+                    }
+                    None => reserved,
                 }
             }
-            Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
-                state.reserved_keys.remove(physical_key)
-            }
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key,
+                modified_key,
+                physical_key,
+                location,
+                ..
+            }) => ReservedKey::new(*physical_key, key, modified_key, *location)
+                .is_some_and(|identity| state.reserved_keys.remove(&identity)),
             Event::Window(window::Event::Unfocused) => {
                 state.reserved_keys.clear();
                 false

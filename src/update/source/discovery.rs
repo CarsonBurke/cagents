@@ -165,6 +165,8 @@ mod tests {
                 identity: "exact-source-hash".into(),
                 disposition: impact::Disposition::Interrupted,
                 reason: "User reviewed interruption".into(),
+                paired_input_pending: false,
+                input_only_consent: None,
                 interrupted_subagents: vec!["background-id".into()],
             }],
             blockers: Vec::new(),

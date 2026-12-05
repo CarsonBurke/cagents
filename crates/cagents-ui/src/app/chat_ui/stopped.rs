@@ -296,8 +296,11 @@ impl Runtime {
         if self.closed_elsewhere {
             return Some(CLOSED_ELSEWHERE_REFUSAL.into());
         }
-        if self.queued.is_some() {
-            return Some("Your first message is still being sent. Send this one after it.".into());
+        if let Some(queued) = &self.queued {
+            return Some(match &queued.admission {
+                Some(hold) => hold.refusal().into(),
+                None => "Your first message is still being sent. Send this one after it.".into(),
+            });
         }
         if let Some(reopen) = self.start_blocked {
             // Send is the pane's Send again once the update restore lets go

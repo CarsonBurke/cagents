@@ -630,6 +630,7 @@ impl Actor {
             {
                 return Err("Codex WebSocket write stalled for 30 seconds".into());
             }
+            self.retry_receipts();
             if self.dirty
                 && self.visible.load(Ordering::Acquire)
                 && self.last_present.elapsed() >= PRESENT_INTERVAL
@@ -653,6 +654,7 @@ impl Actor {
             } else {
                 -1
             };
+            let timeout = self.receipt_retries.poll_timeout(timeout, Instant::now());
             let command_stops = self
                 .native_holder
                 .as_ref()

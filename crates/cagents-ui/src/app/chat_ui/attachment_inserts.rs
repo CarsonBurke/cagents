@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use cagents_ui_composer::admission::{self, Admission, Cleanup, InputId, Mutation};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::*;
 
@@ -11,6 +12,33 @@ const PASTED_WITHOUT_IMAGES: &str =
     "Two attachments are already loading. Pasted the text without its images.";
 const PASTED_WITHOUT_IMAGES_SEND_AGAIN: &str =
     "Pasted text without its images. Send stopped. Send it again when ready.";
+const COPIED_IMAGES_UNAVAILABLE: &str =
+    "Pasted the text without its images. The image attachments could not be checked.";
+const CHOOSER_WORKERS_BUSY: &str =
+    "Earlier file checks are still running. Try attaching again when they finish.";
+const CLIPBOARD_WORKERS_BUSY: &str =
+    "Earlier image pastes are still loading. Try pasting again when they finish.";
+const CLIPBOARD_IMAGE_SKIPPED: &str =
+    "Pasted the text without its image. Try pasting the image again once earlier pastes finish.";
+const DROP_WORKERS_BUSY: &str =
+    "Earlier file checks are still running. Inserted the dropped paths as text.";
+
+enum SkippedImages<'a> {
+    Offered,
+    Carried(&'a [Attachment], &'static str),
+}
+
+impl SkippedImages<'_> {
+    fn notice(self, held: &[Attachment]) -> Option<&'static str> {
+        match self {
+            Self::Offered => Some(CLIPBOARD_IMAGE_SKIPPED),
+            Self::Carried(images, notice) => images
+                .iter()
+                .any(|image| !held.iter().any(|held| held.reference == image.reference))
+                .then_some(notice),
+        }
+    }
+}
 
 /// Copied images and any size their owning backend could attest, in paste
 /// order. Unknown sizes are still checked by the provider at send time.
@@ -21,13 +49,21 @@ pub struct CarriedImages {
 }
 
 impl CarriedImages {
+    fn read_on_device(images: Vec<Attachment>) -> Result<Self, String> {
+        Self::read(
+            images,
+            crate::device::is_remote(),
+            crate::device_service::request,
+        )
+    }
+
     pub(super) fn read(
         images: Vec<Attachment>,
         remote: bool,
         request: impl FnOnce(
             crate::device_service::Operation,
         ) -> Result<crate::device_service::Reply, String>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         use crate::device_service::{Operation, Reply};
 
         let references: Vec<_> = images
@@ -37,14 +73,14 @@ impl CarriedImages {
         let sizes = if references.len() != images.len() {
             Vec::new()
         } else if remote {
-            match request(Operation::ImageAssetSizes(references)) {
-                Ok(Reply::ImageAssetSizes(sizes)) if sizes.len() == images.len() => sizes,
-                _ => Vec::new(),
+            match request(Operation::ImageAssetSizes(references))? {
+                Reply::ImageAssetSizes(sizes) if sizes.len() == images.len() => sizes,
+                _ => return Err("The device did not return the requested image sizes.".into()),
             }
         } else {
-            chat::attachment_assets::sizes(&references).unwrap_or_default()
+            chat::attachment_assets::sizes(&references)?
         };
-        Self { images, sizes }
+        Ok(Self { images, sizes })
     }
 
     pub(super) fn partition(
@@ -81,7 +117,7 @@ impl From<admission::Target> for Target {
     }
 }
 
-/// A worker's permit and the exact composer phase its result may advance.
+/// Cancellation and the exact composer phase a result may advance.
 #[derive(Clone, Debug)]
 pub struct Work<Phase> {
     pub(super) input: admission::Ticket<Phase>,
@@ -98,6 +134,16 @@ impl<Phase> Work<Phase> {
             input,
             worker: self.worker.clone(),
         }
+    }
+
+    fn admit_staging(
+        &mut self,
+        lane: StagingLane,
+        busy: &str,
+    ) -> Result<OwnedSemaphorePermit, clipboard_image::StagingError> {
+        let permit = lane.try_acquire(busy)?;
+        self.worker.release_admission();
+        Ok(permit)
     }
 }
 
@@ -337,12 +383,18 @@ where
         4,
         async move |mut output: cosmic::iced::futures::channel::mpsc::Sender<Message>| {
             let (sender, receiver) = async_channel::bounded(2);
-            let work = stage(Box::new(move |received, total| {
-                let _ = sender.try_send((received, total));
-            }));
+            let work = async {
+                let message = stage(Box::new(move |received, total| {
+                    let _ = sender.try_send((received, total));
+                }))
+                .await;
+                // A timed-out worker can still hold its sender. Drain the
+                // buffered reports and deliver completion anyway.
+                receiver.close();
+                message
+            };
             let mut reports = output.clone();
-            // The worker's report ends with the worker, which ends this.
-            let forward = async move {
+            let forward = async {
                 while let Ok((received, total)) = receiver.recv().await {
                     let _ = reports
                         .send(Message::ChatUi(Action::AttachmentProgress(
@@ -362,6 +414,7 @@ fn stage_files(
     provider: Provider,
     progress: StagingProgress,
     worker: &attachment_draft::Ticket,
+    activity: &StagingActivity,
 ) -> Result<Vec<Attachment>, clipboard_image::StagingError> {
     if crate::device::is_remote()
         && let Some((path, _)) = files.iter().find(|(path, _)| !chat::is_image_path(path))
@@ -380,12 +433,14 @@ fn stage_files(
     files
         .into_iter()
         .map(|(path, _)| {
+            activity.file(&path);
             let mut file_total = 0;
             let attachment = clipboard_image::stage_file_active(
                 path,
                 max_bytes,
                 provider,
                 &mut |received, total| {
+                    activity.progress();
                     file_total = total;
                     progress(
                         done.saturating_add(received),
@@ -400,42 +455,103 @@ fn stage_files(
         .collect()
 }
 
-fn drop_workers() -> Arc<tokio::sync::Semaphore> {
-    use tokio::sync::Semaphore;
+enum StagingLane {
+    Paths,
+    Clipboard,
+}
 
-    #[cfg(not(test))]
-    {
-        static WORKERS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
-        WORKERS.get_or_init(|| Arc::new(Semaphore::new(2))).clone()
-    }
-    #[cfg(test)]
-    {
-        thread_local! {
-            static WORKERS: Arc<Semaphore> = Arc::new(Semaphore::new(2));
+impl StagingLane {
+    /// Chooser/drop work, clipboard staging and previews each get two
+    /// workers. Stalled source paths leave clipboard and previews available.
+    fn workers(self) -> Arc<Semaphore> {
+        match self {
+            Self::Paths => application_capacity!(2),
+            Self::Clipboard => application_capacity!(2),
         }
-        WORKERS.with(Arc::clone)
+    }
+
+    fn try_acquire(
+        self,
+        busy: &str,
+    ) -> Result<OwnedSemaphorePermit, clipboard_image::StagingError> {
+        self.workers()
+            .try_acquire_owned()
+            .map_err(|_| clipboard_image::StagingError::Refused(busy.into()))
     }
 }
 
-async fn run_drop_worker<T: Send + 'static>(
-    workers: Arc<tokio::sync::Semaphore>,
-    load: impl FnOnce() -> T + Send + 'static,
+struct StagingActivity(watch::Sender<Option<PathBuf>>);
+
+impl StagingActivity {
+    fn file(&self, path: &Path) {
+        self.0.send_replace(Some(path.to_owned()));
+    }
+
+    fn progress(&self) {
+        self.0.send_modify(|_| {});
+    }
+}
+
+fn staging_idle_timeout() -> Duration {
+    if crate::device::is_remote() {
+        // The first request can spend 30 seconds on the SSH handshake and
+        // another I/O budget authenticating before its own deadline starts.
+        crate::control::DEVICE_OPERATION_DEADLINE
+            + Duration::from_secs(35)
+            + crate::control::io_timeout()
+    } else {
+        Duration::from_secs(15)
+    }
+}
+
+async fn run_staging<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    ticket: &attachment_draft::Ticket,
+    idle: Duration,
+    timeout_message: &str,
+    load: impl FnOnce(
+        &attachment_draft::Ticket,
+        StagingActivity,
+    ) -> Result<T, clipboard_image::StagingError>
+    + Send
+    + 'static,
 ) -> Result<T, clipboard_image::StagingError> {
-    // A filesystem call can outlive the draft that requested it. Keep this
-    // permit until the call returns, and leave the preview workers available.
-    let permit = workers.try_acquire_owned().map_err(|_| {
-        clipboard_image::StagingError::Refused(
-            "Earlier file checks are still running. Inserted the dropped paths as text.".into(),
-        )
-    })?;
-    tokio::task::spawn_blocking(move || {
+    // Keep the sender alive here too so worker completion is only reported by
+    // the join handle, even if the worker drops its sender first.
+    let (activity, mut updates) = watch::channel(None);
+    let worker = ticket.clone();
+    let report = StagingActivity(activity.clone());
+    let mut task = tokio::task::spawn_blocking(move || {
+        // A blocking syscall can outlive the wait. Keep counting its thread
+        // and buffers and check cancellation when it returns.
         let _permit = permit;
-        load()
-    })
-    .await
-    .map_err(|error| {
-        clipboard_image::StagingError::Failed(format!("Could not load the dropped files: {error}"))
-    })
+        worker
+            .check()
+            .map_err(clipboard_image::StagingError::Refused)?;
+        load(&worker, report)
+    });
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut task => {
+                return result.map_err(|error| clipboard_image::StagingError::Failed(
+                    format!("Could not load the attachments: {error}")
+                ))?;
+            }
+            update = tokio::time::timeout(idle, updates.changed()) => {
+                if update.is_err() {
+                    ticket.cancel();
+                    task.abort();
+                    let path = updates.borrow();
+                    let message = path.as_ref().map_or_else(
+                        || timeout_message.to_owned(),
+                        |path| format!("Timed out while attaching {}. Check that the file is reachable and try again.", path.display()),
+                    );
+                    return Err(clipboard_image::StagingError::TimedOut(message));
+                }
+            }
+        }
+    }
 }
 
 impl Runtime {
@@ -652,6 +768,17 @@ impl Runtime {
 
     fn report_attachment_error(&mut self, error: clipboard_image::StagingError) {
         match error {
+            clipboard_image::StagingError::TimedOut(notice) => {
+                // A successful retry clears the timeout. A Send stopped by
+                // it still needs a new, explicit Submit.
+                let note =
+                    if self.update_standing_note(composer_note::Standing::SendAgain, SEND_AGAIN) {
+                        format!("{notice} Send it again when ready.")
+                    } else {
+                        notice
+                    };
+                self.note_attempt(note);
+            }
             clipboard_image::StagingError::Refused(notice) => {
                 if self.update_standing_note(
                     composer_note::Standing::SendAgain,
@@ -749,39 +876,46 @@ impl Cagents {
                     let Dropped::Items(items) = dropped else {
                         unreachable!("only URI lists stage dropped files");
                     };
-                    let workers = drop_workers();
+                    let permit = StagingLane::Paths.try_acquire(DROP_WORKERS_BUSY);
                     let staged = staging_task(job.input.id(), move |progress| async move {
-                        let worker = job.worker.clone();
-                        let prepared = run_drop_worker(workers, move || {
-                            let mut files = Vec::new();
-                            let mut rest = Vec::new();
-                            for item in items {
-                                worker
-                                    .check()
-                                    .map_err(clipboard_image::StagingError::Refused)?;
-                                if let Item::File(path) = &item
-                                    && candidate(path)
-                                {
-                                    if files.iter().any(|(file, _)| file == path) {
-                                        continue;
+                        let prepared = match permit {
+                            Ok(permit) => run_staging(
+                                permit,
+                                &job.worker,
+                                staging_idle_timeout(),
+                                "Timed out while checking the dropped files. Try attaching them again.",
+                                move |worker, activity| {
+                                    let mut files = Vec::new();
+                                    let mut rest = Vec::new();
+                                    for item in items {
+                                        worker.check().map_err(clipboard_image::StagingError::Refused)?;
+                                        if let Item::File(path) = &item
+                                            && candidate(path)
+                                        {
+                                            if files.iter().any(|(file, _)| file == path) {
+                                                continue;
+                                            }
+                                            if files.len() < room {
+                                                activity.file(path);
+                                                if let Some(size) = accepted_size(&rules, path) {
+                                                    files.push((path.clone(), size));
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        rest.push(item);
                                     }
-                                    if files.len() < room
-                                        && let Some(size) = accepted_size(&rules, path)
-                                    {
-                                        files.push((path.clone(), size));
-                                        continue;
-                                    }
-                                }
-                                rest.push(item);
-                            }
-                            let insertion = Dropped::Items(rest).insertion(Spelling::Plain);
-                            let result = stage_files(files, provider, progress, &worker);
-                            Ok((insertion, result))
-                        })
-                        .await
-                        .and_then(|result| result);
-                        let (insertion, result) =
-                            prepared.unwrap_or_else(|error| (fallback, Err(error)));
+                                    let insertion = Dropped::Items(rest).insertion(Spelling::Plain);
+                                    stage_files(files, provider, progress, worker, &activity)
+                                        .map(|attachments| (insertion, attachments))
+                                },
+                            ).await,
+                            Err(error) => Err(error),
+                        };
+                        let (insertion, result) = match prepared {
+                            Ok((insertion, attachments)) => (insertion, Ok(attachments)),
+                            Err(error) => (fallback, Err(error)),
+                        };
                         Message::ChatUi(Action::DropPrepared(
                             job,
                             provider,
@@ -825,7 +959,10 @@ impl Cagents {
     ) -> Task<Message> {
         let target = job.target();
         let id = job.input.id();
-        if !job.worker.active() {
+        if !self
+            .chat_runtime_mut(target)
+            .is_some_and(|runtime| runtime.attachment_inserts.admission.staging_contains(id))
+        {
             return Task::none();
         }
         let stop = if !insertion.text.is_empty()
@@ -883,7 +1020,7 @@ impl Cagents {
         }
         Task::batch([
             stop,
-            self.refresh_file_suggestions(target),
+            self.refresh_file_suggestions(target, None),
             self.resume_attachment_send(target, ready),
         ])
     }
@@ -908,14 +1045,20 @@ impl Cagents {
         else {
             unreachable!("a new editor paste is awaiting clipboard text");
         };
-        self.prepare_carried_paste(job.next(input), text, carried)
+        self.prepare_carried_paste(
+            job.next(input),
+            text,
+            carried,
+            CarriedImages::read_on_device,
+        )
     }
 
     fn prepare_carried_paste(
         &mut self,
-        job: Work<draft_input::Text>,
+        mut job: Work<draft_input::Text>,
         text: Arc<String>,
         carried: Vec<Attachment>,
+        read: impl FnOnce(Vec<Attachment>) -> Result<CarriedImages, String> + Send + 'static,
     ) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(job.target()) else {
             return Task::none();
@@ -936,24 +1079,28 @@ impl Cagents {
                     images: carried,
                     sizes: Vec::new(),
                 },
-                &[],
+                None,
             );
         }
+        let Ok(permit) = job.admit_staging(StagingLane::Clipboard, CLIPBOARD_WORKERS_BUSY) else {
+            return self.finish_text_paste(
+                job.input,
+                &text,
+                CarriedImages::default(),
+                Some(SkippedImages::Carried(&carried, COPIED_IMAGES_UNAVAILABLE)),
+            );
+        };
         cosmic::task::future(async move {
-            let worker = job.worker.clone();
-            let carried = images::run_staging(move || {
-                if worker.active() {
-                    CarriedImages::read(
-                        carried,
-                        crate::device::is_remote(),
-                        crate::device_service::request,
-                    )
-                } else {
-                    CarriedImages::default()
-                }
-            })
+            let images = carried.clone();
+            let carried = run_staging(
+                permit,
+                &job.worker,
+                staging_idle_timeout(),
+                "Timed out while checking the pasted image attachments.",
+                move |_, _| read(images).map_err(clipboard_image::StagingError::Failed),
+            )
             .await
-            .unwrap_or_default();
+            .map_err(|_| carried);
             Message::ChatUi(Action::CarriedPastePrepared(job, text, carried))
         })
     }
@@ -963,7 +1110,7 @@ impl Cagents {
         input: draft_input::Ticket<draft_input::Text>,
         text: &str,
         carried: CarriedImages,
-        skipped: &[Attachment],
+        skipped: Option<SkippedImages<'_>>,
     ) -> Task<Message> {
         let target = input.id().target().into();
         let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -982,12 +1129,7 @@ impl Cagents {
             Vec::new(),
             carried,
         );
-        if skipped.iter().any(|image| {
-            !runtime
-                .attachments
-                .iter()
-                .any(|held| held.reference == image.reference)
-        }) {
+        if let Some(notice) = skipped.and_then(|skipped| skipped.notice(&runtime.attachments)) {
             if runtime.keep_draft_after_attachment_failure(PASTED_WITHOUT_IMAGES_SEND_AGAIN)
                 || runtime.update_standing_note(
                     composer_note::Standing::SendAgain,
@@ -996,13 +1138,13 @@ impl Cagents {
             {
                 runtime.drop_attempt_note();
             } else {
-                runtime.note_attempt(PASTED_WITHOUT_IMAGES);
+                runtime.note_attempt(notice);
             }
         }
         let files = if text.is_empty() {
             Task::none()
         } else {
-            self.refresh_file_suggestions(target)
+            self.refresh_file_suggestions(target, None)
         };
         Task::batch([files, self.resume_attachment_send(target, ready)])
     }
@@ -1026,12 +1168,17 @@ impl Cagents {
             .copied_images
             .as_ref()
             .map_or_else(Vec::new, |copied| copied.carried(text).to_vec());
-        self.finish_text_paste(input, text, CarriedImages::default(), &skipped)
+        self.finish_text_paste(
+            input,
+            text,
+            CarriedImages::default(),
+            Some(SkippedImages::Carried(&skipped, PASTED_WITHOUT_IMAGES)),
+        )
     }
 
     fn stage_chat_attachments(
         &mut self,
-        job: Work<draft_input::Files>,
+        mut job: Work<draft_input::Files>,
         paths: Vec<PathBuf>,
         provider: Provider,
     ) -> Task<Message> {
@@ -1061,18 +1208,26 @@ impl Cagents {
             );
             return Task::none();
         }
-        staging_task(id, move |progress| {
-            let worker_ticket = job.worker.clone();
-            async move {
-                let result = images::run_staging(move || {
-                    worker_ticket
-                        .check()
-                        .map_err(clipboard_image::StagingError::Refused)?;
+        let permit = match job.admit_staging(StagingLane::Paths, CHOOSER_WORKERS_BUSY) {
+            Ok(permit) => permit,
+            Err(error) => {
+                runtime.fail_attachment_insert(draft_input::Receipt::Files(job.input), error);
+                return Task::none();
+            }
+        };
+        staging_task(id, move |progress| async move {
+            let result = run_staging(
+                permit,
+                &job.worker,
+                staging_idle_timeout(),
+                "Timed out while loading the selected files. Try attaching them again.",
+                move |worker, activity| {
                     let remote = crate::device::is_remote();
                     let files = paths
                         .into_iter()
                         .map(|path| {
-                            let size = if remote && worker_ticket.active() {
+                            let size = if remote && worker.active() {
+                                activity.file(&path);
                                 std::fs::metadata(&path).map_or(0, |metadata| metadata.len())
                             } else {
                                 0
@@ -1080,13 +1235,11 @@ impl Cagents {
                             (path, size)
                         })
                         .collect();
-                    stage_files(files, provider, progress, &worker_ticket)
-                })
-                .await
-                .map_err(clipboard_image::StagingError::Failed)
-                .and_then(|r| r);
-                Message::ChatUi(Action::AttachmentsPrepared(job, result))
-            }
+                    stage_files(files, provider, progress, worker, &activity)
+                },
+            )
+            .await;
+            Message::ChatUi(Action::AttachmentsPrepared(job, result))
         })
     }
 
@@ -1204,18 +1357,25 @@ impl Cagents {
                 };
                 let provider = runtime.session.launch.provider;
                 let rules = chat::AttachmentRules::for_provider(provider);
-                let refusal = if image.is_none() {
-                    None
+                let mut workers_busy = false;
+                let (refusal, permit) = if image.is_none() {
+                    (None, None)
                 } else if !runtime.accepts_draft_attachments() {
-                    Some("The current model cannot accept images.")
+                    (Some("The current model cannot accept images."), None)
                 } else if rules.max_count.is_some_and(|limit| {
                     runtime.attachments.len() + runtime.attachment_inserts.image_saves() >= limit
                 }) {
-                    Some("This chat has reached its attachment limit.")
+                    (Some("This chat has reached its attachment limit."), None)
                 } else {
-                    None
+                    match StagingLane::Clipboard.workers().try_acquire_owned() {
+                        Ok(permit) => (None, Some(permit)),
+                        Err(_) => {
+                            workers_busy = true;
+                            (Some(CLIPBOARD_WORKERS_BUSY), None)
+                        }
+                    }
                 };
-                let content = if image.is_some() && refusal.is_none() {
+                let content = if permit.is_some() {
                     draft_input::ClipboardContent::SaveImage
                 } else {
                     draft_input::ClipboardContent::ReadText
@@ -1230,35 +1390,43 @@ impl Cagents {
                         let job = job.next(input);
                         return iced::runtime::clipboard::read_result().map(move |text| {
                             cosmic::Action::App(Message::ChatUi(match (text, refusal) {
+                                (Ok(text), Some(refusal)) if workers_busy => {
+                                    Action::PasteRefused(job.clone(), refusal, text)
+                                }
                                 (Ok(None), Some(refusal)) => {
-                                    Action::PasteRefused(job.clone(), refusal)
+                                    Action::PasteRefused(job.clone(), refusal, None)
                                 }
                                 (text, _) => Action::PastedText(job.clone(), text),
                             }))
                         });
                     }
                     draft_input::ClipboardReply::SaveImage(input) => {
-                        let job = job.next(input);
-                        let Some(image) = image else {
-                            return Task::none();
+                        let mut job = job.next(input);
+                        let (Some(image), Some(permit)) = (image, permit) else {
+                            unreachable!("image staging requires an image and a worker permit");
                         };
-                        return staging_task(job.input.id(), move |progress| {
-                            let worker_ticket = job.worker.clone();
-                            async move {
-                                let result = images::run_staging(move || {
+                        job.worker.release_admission();
+                        return staging_task(job.input.id(), move |progress| async move {
+                            let result = run_staging(
+                                permit,
+                                &job.worker,
+                                staging_idle_timeout(),
+                                "Timed out while saving the pasted image. Try pasting it again.",
+                                move |worker, activity| {
                                     clipboard_image::save_active(
                                         image,
                                         rules.max_image_bytes,
                                         provider,
-                                        &mut |received, total| progress(received, total),
-                                        &worker_ticket,
+                                        &mut |received, total| {
+                                            activity.progress();
+                                            progress(received, total);
+                                        },
+                                        worker,
                                     )
-                                })
-                                .await
-                                .map_err(clipboard_image::StagingError::Failed)
-                                .and_then(|r| r);
-                                Message::ChatUi(Action::ImageSaved(job, result))
-                            }
+                                },
+                            )
+                            .await;
+                            Message::ChatUi(Action::ImageSaved(job, result))
                         });
                     }
                 }
@@ -1279,10 +1447,23 @@ impl Cagents {
                     .as_ref()
                     .map(|copied| copied.carried(&text).to_vec())
                     .unwrap_or_default();
-                return self.prepare_carried_paste(job, Arc::new(text), carried);
+                return self.prepare_carried_paste(
+                    job,
+                    Arc::new(text),
+                    carried,
+                    CarriedImages::read_on_device,
+                );
             }
             Action::CarriedPastePrepared(job, text, carried) => {
-                return self.finish_text_paste(job.input, &text, carried, &[]);
+                return match carried {
+                    Ok(carried) => self.finish_text_paste(job.input, &text, carried, None),
+                    Err(skipped) => self.finish_text_paste(
+                        job.input,
+                        &text,
+                        CarriedImages::default(),
+                        Some(SkippedImages::Carried(&skipped, COPIED_IMAGES_UNAVAILABLE)),
+                    ),
+                };
             }
             Action::PastedPlainText(input, text) => match text {
                 Ok(text) => return self.finish_plain_paste(input, text.as_deref()),
@@ -1293,7 +1474,15 @@ impl Cagents {
                     }
                 }
             },
-            Action::PasteRefused(job, refusal) => {
+            Action::PasteRefused(job, refusal, text) => {
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    return self.finish_text_paste(
+                        job.input,
+                        &text,
+                        CarriedImages::default(),
+                        Some(SkippedImages::Offered),
+                    );
+                }
                 let target = job.target();
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.fail_attachment_insert(
@@ -1658,24 +1847,244 @@ mod tests {
         panic!("the drop worker did not answer");
     }
 
-    #[test]
-    fn a_failed_drop_worker_keeps_paths_and_urls_in_the_draft() {
+    #[tokio::test(start_paused = true)]
+    async fn staging_progress_renews_the_idle_deadline() {
         let _admission = attachment_draft::test_admission();
+        let (ticket, _lease) = attachment_draft::admit().unwrap();
+        let permit = StagingLane::Clipboard
+            .try_acquire(CLIPBOARD_WORKERS_BUSY)
+            .unwrap();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (report, reporting) = std::sync::mpsc::channel();
+        let (reported, progress) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let task = run_staging(
+            permit,
+            &ticket,
+            Duration::from_secs(10),
+            "staging fixture timed out",
+            move |_, activity| {
+                entered.send(()).unwrap();
+                reporting.recv_timeout(Duration::from_secs(5)).unwrap();
+                activity.progress();
+                reported.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            },
+        );
+        tokio::pin!(task);
+        tokio::select! {
+            biased;
+            _ = &mut task => panic!("staging finished before it started"),
+            result = started => result.unwrap(),
+        }
+        tokio::time::advance(Duration::from_secs(8)).await;
+        report.send(()).unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut task => panic!("staging timed out before the first progress report"),
+            result = progress => result.unwrap(),
+        }
+        tokio::select! {
+            biased;
+            _ = &mut task => panic!("staging timed out while reporting progress"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::time::advance(Duration::from_secs(8)).await;
+        tokio::select! {
+            biased;
+            _ = &mut task => panic!("staging timed out despite recent progress"),
+            _ = tokio::task::yield_now() => {}
+        }
+        release.send(()).unwrap();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn blocked_chooser_times_out_or_cancels_without_taking_clipboard_capacity() {
+        let _admission = attachment_draft::test_admission();
+        for cancel in [false, true] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, Provider::Claude, Some("blocked-chooser"));
+            let target = chat_runtime(&app, card).target;
+            write(&mut app, card, "Keep this draft");
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            Arc::make_mut(&mut runtime.snapshot)
+                .capabilities
+                .attachments = true;
+            let choice = runtime.begin_attachment_choice().unwrap();
+            let admission::Choice::Stage(input) = runtime
+                .attachment_inserts
+                .admission
+                .chooser_answered(choice.input.clone(), true)
+            else {
+                panic!("the fixture chooser must be live");
+            };
+            let mut job = choice.next(input);
+            drop(choice);
+            let permit = job
+                .admit_staging(StagingLane::Paths, CHOOSER_WORKERS_BUSY)
+                .unwrap();
+            let other_worker = StagingLane::Paths
+                .try_acquire(CHOOSER_WORKERS_BUSY)
+                .unwrap();
+            let id = job.id();
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let staged = staging_task(id, move |progress| async move {
+                let result = run_staging(
+                    permit,
+                    &job.worker,
+                    Duration::from_millis(100),
+                    "unknown fixture path",
+                    move |worker, activity| {
+                        activity.file(Path::new("/fixture/unreachable.png"));
+                        progress(1, 2);
+                        entered.send(()).unwrap();
+                        let _ = resume.recv_timeout(Duration::from_secs(5));
+                        worker
+                            .check()
+                            .map_err(clipboard_image::StagingError::Refused)?;
+                        Ok(vec![Attachment::file("/fixture/unreachable.png")])
+                    },
+                )
+                .await;
+                Message::ChatUi(Action::AttachmentsPrepared(job, result))
+            });
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            executor.block_on(async {
+                let mut output = iced::runtime::task::into_stream(staged).unwrap();
+                // Drive tasks on this thread so their app-scoped admission
+                // pools and the fixture share the same two slots.
+                let progress = tokio::time::timeout(Duration::from_secs(5), output.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    progress,
+                    iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                        Action::AttachmentProgress(..)
+                    )))
+                ));
+                started.await.unwrap();
+
+                if cancel {
+                    app.chat_runtime_mut(target)
+                        .unwrap()
+                        .cancel_attachment_insert(id, None);
+                    let first = attachment_draft::admit().unwrap();
+                    let second = attachment_draft::admit().unwrap();
+                    drop((first, second));
+                } else {
+                    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+                    assert!(
+                        chat_runtime(&app, card)
+                            .attachment_inserts
+                            .admission
+                            .has_pending_send()
+                    );
+                }
+
+                let completion = output.next();
+                tokio::pin!(completion);
+                tokio::select! {
+                    biased;
+                    _ = &mut completion => panic!("the attachment finished before its deadline"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                tokio::time::advance(Duration::from_secs(1)).await;
+                let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                    tokio::time::timeout(Duration::from_secs(2), completion)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("a blocked progress reporter must not hold up the timeout");
+                };
+                drop(app.update(message));
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.attachment_inserts.count(), 0);
+                assert!(runtime.attachments.is_empty());
+                assert!(!runtime.attachment_inserts.admission.has_pending_send());
+                if cancel {
+                    assert!(
+                        runtime.composer_note().is_none(),
+                        "the late timeout belongs to a cancelled draft"
+                    );
+                } else {
+                    assert_eq!(runtime.composer.text(), "Keep this draft");
+                    assert!(runtime.error.is_none());
+                    assert!(
+                        runtime
+                            .composer_note()
+                            .unwrap()
+                            .contains("/fixture/unreachable.png")
+                    );
+                }
+
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                let choice = runtime.begin_attachment_choice().unwrap();
+                let task = app.handle_chat_ui(Action::Attached(
+                    choice,
+                    Ok(Some(vec!["/fixture/next.png".into()])),
+                ));
+                assert_eq!(
+                    task.units(),
+                    0,
+                    "a third path check must refuse immediately"
+                );
+                assert!(
+                    chat_runtime(&app, card)
+                        .composer_note()
+                        .unwrap()
+                        .starts_with(CHOOSER_WORKERS_BUSY)
+                );
+                let paste = app
+                    .chat_runtime_mut(target)
+                    .unwrap()
+                    .begin_clipboard_input()
+                    .unwrap();
+                let image =
+                    clipboard_image::Image::try_from((b"fixture".to_vec(), "image/png".into()))
+                        .unwrap();
+                let task = app.handle_chat_ui(Action::PastedImage(paste, Ok(Some(image))));
+                let mut output = iced::runtime::task::into_stream(task).unwrap();
+                let Some(iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::ImageSaved(..)),
+                ))) = output.next().await
+                else {
+                    panic!("a paste must reach image validation while both path workers are held");
+                };
+                drop(app.update(message));
+                assert_eq!(chat_runtime(&app, card).attachment_inserts.count(), 0);
+                release.send(()).unwrap();
+            });
+            drop(other_worker);
+        }
+    }
+
+    #[test]
+    fn busy_clipboard_workers_fall_back_to_the_native_text_read() {
+        let _admission = attachment_draft::test_admission();
+        let _workers = [
+            StagingLane::Clipboard
+                .try_acquire(CLIPBOARD_WORKERS_BUSY)
+                .unwrap(),
+            StagingLane::Clipboard
+                .try_acquire(CLIPBOARD_WORKERS_BUSY)
+                .unwrap(),
+        ];
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("drop-worker-failed"));
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("busy-clipboard"));
         let target = chat_runtime(&app, card).target;
-        Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot)
             .capabilities
             .attachments = true;
-        write(&mut app, card, "read ");
-        let task = app.handle_attachment_drop(
-            target,
-            file_drop::Payload::new(
-                "text/uri-list".into(),
-                b"file:///fixture/notes.txt\nhttps://example.invalid/source\n".to_vec(),
-            ),
-            |_, _| panic!("fixture staging worker failed"),
-        );
+        let job = runtime.begin_clipboard_input().unwrap();
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
         assert!(
             chat_runtime(&app, card)
@@ -1683,27 +2092,240 @@ mod tests {
                 .admission
                 .has_pending_send()
         );
+        let image =
+            clipboard_image::Image::try_from((b"fixture".to_vec(), "image/png".into())).unwrap();
+        let task = app.handle_chat_ui(Action::PastedImage(job, Ok(Some(image))));
         let message = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(drop_answer(task));
+            .block_on(async {
+                let mut output = iced::runtime::task::into_stream(task).unwrap();
+                let Some(iced::runtime::Action::Clipboard(
+                    iced::runtime::clipboard::Action::Read { channel, .. },
+                )) = output.next().await
+                else {
+                    panic!("paste must read text when image workers are occupied");
+                };
+                channel.send(Ok(Some("clipboard text".into()))).unwrap();
+                let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                    output.next().await
+                else {
+                    panic!("the text callback must settle the paste");
+                };
+                message
+            });
         drop(app.update(message));
         let runtime = chat_runtime(&app, card);
-        assert_eq!(
-            runtime.composer.text(),
-            "read /fixture/notes.txt https://example.invalid/source "
-        );
-        assert!(
-            runtime
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("Could not load the dropped files")
-        );
+        assert_eq!(runtime.composer.text(), "clipboard text");
+        assert_eq!(runtime.attachment_inserts.count(), 0);
         assert!(runtime.attachments.is_empty());
-        assert!(runtime.commands.is_idle());
         assert!(!runtime.attachment_inserts.admission.has_pending_send());
-        assert_eq!(runtime.composer_note(), Some(SEND_AGAIN));
+        assert!(runtime.commands.is_idle());
+        assert_eq!(
+            runtime.composer_note(),
+            Some(PASTED_WITHOUT_IMAGES_SEND_AGAIN)
+        );
+    }
+
+    #[test]
+    fn failed_carried_image_check_keeps_text_and_stops_deferred_send() {
+        let _admission = attachment_draft::test_admission();
+        chat::attachment_assets::with_test_image(|image| {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, Provider::Claude, Some("carried-timeout"));
+            let target = chat_runtime(&app, card).target;
+            let job = app.chat_runtime_mut(target).unwrap().begin_text_paste();
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+            assert!(
+                chat_runtime(&app, card)
+                    .attachment_inserts
+                    .admission
+                    .has_pending_send()
+            );
+            let text = Arc::new(format!(
+                "Compare {}",
+                image.reference.as_ref().unwrap().token()
+            ));
+            let task = app.prepare_carried_paste(job, text.clone(), vec![image], |images| {
+                CarriedImages::read(images, true, |_| Err("fixture request failed".into()))
+            });
+            let message = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut output = iced::runtime::task::into_stream(task).unwrap();
+                    let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                        output.next().await
+                    else {
+                        panic!("the carried image check did not answer");
+                    };
+                    message
+                });
+            drop(app.update(message));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), *text);
+            assert!(runtime.attachments.is_empty());
+            assert_eq!(runtime.attachment_inserts.count(), 0);
+            assert!(!runtime.attachment_inserts.admission.has_pending_send());
+            assert!(runtime.commands.is_idle());
+            assert_eq!(
+                runtime.composer_note(),
+                Some(PASTED_WITHOUT_IMAGES_SEND_AGAIN)
+            );
+        });
+    }
+
+    #[test]
+    fn a_failed_drop_worker_keeps_paths_and_urls_in_the_draft() {
+        let _admission = attachment_draft::test_admission();
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.png");
+        for (panic, error) in [
+            (true, "Could not load the attachments"),
+            (false, "Cannot open image"),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card =
+                live_chat_for_provider(&mut app, Provider::Claude, Some("drop-worker-failed"));
+            let target = chat_runtime(&app, card).target;
+            Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+                .capabilities
+                .attachments = true;
+            write(&mut app, card, "read ");
+            let task = app.handle_attachment_drop(
+                target,
+                file_drop::Payload::new(
+                    "text/uri-list".into(),
+                    format!(
+                        "{}\nhttps://example.invalid/source\n",
+                        Url::from_file_path(&missing).unwrap()
+                    )
+                    .into_bytes(),
+                ),
+                move |_, _| {
+                    assert!(!panic, "fixture staging worker failed");
+                    Some(1)
+                },
+            );
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+            assert!(
+                chat_runtime(&app, card)
+                    .attachment_inserts
+                    .admission
+                    .has_pending_send()
+            );
+            let message = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(drop_answer(task));
+            drop(app.update(message));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(
+                runtime.composer.text(),
+                format!("read {} https://example.invalid/source ", missing.display())
+            );
+            assert!(runtime.error.as_deref().unwrap().contains(error));
+            assert!(runtime.attachments.is_empty());
+            assert!(runtime.commands.is_idle());
+            assert!(!runtime.attachment_inserts.admission.has_pending_send());
+            assert_eq!(runtime.composer_note(), Some(SEND_AGAIN));
+        }
+    }
+
+    #[test]
+    fn a_stalled_drop_keeps_paths_and_releases_the_draft_before_the_worker_returns() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("drop-timeout"));
+        let target = chat_runtime(&app, card).target;
+        Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+            .capabilities
+            .attachments = true;
+        write(&mut app, card, "read ");
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let mut entered = Some(entered);
+        let task = app.handle_attachment_drop(
+            target,
+            file_drop::Payload::new(
+                "text/uri-list".into(),
+                b"file:///fixture/stalled.png\nhttps://example.invalid/source\n".to_vec(),
+            ),
+            move |_, _| {
+                entered.take().unwrap().send(()).unwrap();
+                let _ = resume.recv_timeout(Duration::from_secs(5));
+                Some(1)
+            },
+        );
+        let other_worker = StagingLane::Paths
+            .try_acquire(CHOOSER_WORKERS_BUSY)
+            .unwrap();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(
+            chat_runtime(&app, card)
+                .attachment_inserts
+                .admission
+                .has_pending_send()
+        );
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let completion = drop_answer(task);
+                tokio::pin!(completion);
+                tokio::select! {
+                    biased;
+                    _ = &mut completion => panic!("the drop finished before its deadline"),
+                    result = started => result.unwrap(),
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut completion => panic!("the drop finished while metadata was blocked"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                tokio::time::advance(staging_idle_timeout() + Duration::from_secs(1)).await;
+                let message = tokio::time::timeout(Duration::from_secs(2), completion)
+                    .await
+                    .unwrap();
+                drop(app.update(message));
+
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(
+                    runtime.composer.text(),
+                    "read /fixture/stalled.png https://example.invalid/source "
+                );
+                assert!(runtime.attachments.is_empty());
+                assert_eq!(runtime.attachment_inserts.count(), 0);
+                assert!(!runtime.attachment_inserts.admission.has_pending_send());
+                assert!(runtime.commands.is_idle());
+                assert!(runtime.error.is_none());
+                assert!(
+                    runtime
+                        .composer_note()
+                        .unwrap()
+                        .contains("/fixture/stalled.png")
+                );
+                assert!(
+                    StagingLane::Paths
+                        .try_acquire(CHOOSER_WORKERS_BUSY)
+                        .is_err()
+                );
+                assert!(
+                    app.chat_runtime_mut(target)
+                        .unwrap()
+                        .begin_clipboard_input()
+                        .is_some()
+                );
+                write(&mut app, card, "keep editing");
+                assert_eq!(chat_runtime(&app, card).composer_note(), Some(SEND_AGAIN));
+                release.send(()).unwrap();
+            });
+        drop(other_worker);
     }
 
     #[test]
@@ -1942,7 +2564,8 @@ mod tests {
                         Operation::ImageAssetSizes(vec![reference.clone()])
                     );
                     Ok(Reply::ImageAssetSizes(vec![Some(owner_size)]))
-                });
+                })
+                .unwrap();
 
                 let mut app = crate::app::tests::context_inspector_test_app(false);
                 let card = draft_chat_for_provider(&mut app, Provider::Claude);
@@ -1959,7 +2582,7 @@ mod tests {
                 drop(app.update(Message::ChatUi(Action::CarriedPastePrepared(
                     job,
                     Arc::new(token.clone()),
-                    carried,
+                    Ok(carried),
                 ))));
                 let runtime = chat_runtime(&app, card);
                 assert_eq!(runtime.composer.text(), format!("{token}{later}"));

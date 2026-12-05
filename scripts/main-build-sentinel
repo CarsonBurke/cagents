@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_warnings
 
 TITLE = "Main Rust build sentinel: compilation failure"
+WATCHER_TITLE = "Main Rust build sentinel: watcher error"
 # Each lane's selection after `clippy --locked --no-default-features --all-targets`.
 # `host` is the shared library with that feature, the daemon's native chat,
 # its terminal worker and the daemon's package, which a commit from before
@@ -44,12 +45,12 @@ TITLE = "Main Rust build sentinel: compilation failure"
 # pane's rendering leaves as the application links them, without the
 # test-support feature its tests enable.
 LANES = {
-    "cli": ["-p", "cagents", "-p", "cagents-cli", "-p", "cagents-terminal-client"],
+    "cli": ["-p", "cagents", "-p", "cagents-cli", "-p", "cagents-terminal-client", "-p", "cagents-work-client"],
     "host": ["-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt", "--features", "cagents/host"],
     "daemon": ["-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "--features", "cagents/host"],
     "ui": ["-p", "cagents", "--features", "ui"],
-    "app": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace"],
-    "browser": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace",
+    "app": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace"],
+    "browser": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace",
                 "--features", "cagents-ui/browser-protocol-fixture"],
     "dictate": ["-p", "cagents-dictate", "--features", "engine"],
     "cef": ["-p", "cagents-browser", "--features", "engine"],
@@ -99,12 +100,12 @@ LANE_MANIFESTS["transcript"] = "crates/cagents-ui-transcript/Cargo.toml"
 # lane. When an older commit owns some targets in the shared library, the lane
 # still tests them there.
 TEST_LANES = {
-    "cli": ["--no-default-features", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-terminal-client"],
+    "cli": ["--no-default-features", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-terminal-client", "-p", "cagents-work-client"],
     "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt",
              "--features", "cagents/host"],
-    "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-ui-terminal",
+    "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
            "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "--features", "cagents/ui"],
-    "browser": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-ui-terminal",
+    "browser": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
                 "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "--features", "cagents-ui/browser-protocol-fixture"],
     "editor": ["-p", "ceditor"],
     "dictate": ["--no-default-features", "-p", "cagents-dictate", "--features", "engine"],
@@ -150,6 +151,7 @@ TEST_ENVIRONMENT_IGNORED = re.compile(r"CAGENTS_TEST_|RUST_TEST_|RUSTFLAGS$|RUST
 EXCERPT_CHARACTERS = 12000
 # How many main commits keep their native-evidence executables, about 0.6 GiB each.
 BUILDS_KEPT = 6
+EVIDENCE_BUILD_ATTEMPTS = 3
 # How often the sentinel's own build directory is trimmed. The guard before
 # each of its builds keeps that build's directory out of the pruner's runs,
 # yet nearly every commit gives its lanes' crates new incremental state.
@@ -220,6 +222,10 @@ def prune_evidence(directory, state):
     protected.update(state.get(key, {}).get("sha") for key in ("background_checks", "background_tests"))
     cutoff = now - LOG_RETENTION_SECONDS
     expire_files(directory / "logs", LOG_NAME, cutoff, protected)
+    attempts = state.get("evidence_attempts", {})
+    for sha in list(attempts):
+        if sha not in protected and not (directory / "logs" / f"{sha}-evidence.log").exists():
+            del attempts[sha]
     # Published verdicts are durable release decisions. Sweep interrupted writes
     # and retry files left by older versions.
     expire_files(directory / "verdicts", TEMP_VERDICT_NAME, cutoff, protected)
@@ -267,7 +273,12 @@ def trim_build(repository, directory):
 
 
 def git(repository, *args):
-    return run("git", "-C", str(repository), *args, stdout=subprocess.PIPE).stdout.strip()
+    result = subprocess.run(["git", "-C", str(repository), *args], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr, flush=True)
+    result.check_returncode()
+    return result.stdout.strip()
 
 
 def workspace_packages(checkout):
@@ -330,7 +341,11 @@ def check_lane(command, checkout, environment, log_path, warnings_path, packages
     return status, len(warnings.own)
 
 
-def github(directory, state, *args):
+class GitHubNotificationError(RuntimeError):
+    """A report already has its own retry path."""
+
+
+def github(state_path, state, *args):
     result = subprocess.run(["gh", *args, "--repo", state["github_repository"]], text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
@@ -341,8 +356,8 @@ def github(directory, state, *args):
             resets = [entry["reset"] for entry in resources.values()
                       if entry.get("remaining") == 0]
             state["retry_after"] = max([time.time() + 120, *resets])
-            save(directory / "state.json", state)
-        raise RuntimeError(result.stderr.strip())
+            save(state_path, state)
+        raise GitHubNotificationError(result.stderr.strip())
     return result.stdout.strip()
 
 
@@ -351,13 +366,32 @@ def failed_lanes(result):
     return [lane for lane, status in result["lanes"].items() if status or warnings.get(lane)]
 
 
+def checkout_changes(checkout):
+    status = git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+    # Keep the root build cache even if a checked revision does not ignore it.
+    return [line for line in status.splitlines() if not line.startswith(("?? target/", '?? "target/'))]
+
+
 def checkout_commit(repository, sha):
     """Checks out `sha` in the sentinel's worktree and returns its path."""
     checkout = repository / ".worktrees" / "main-build-sentinel"
-    if checkout.exists():
-        if git(checkout, "status", "--porcelain"):
-            raise RuntimeError(f"sentinel checkout is dirty: {checkout}")
-        git(checkout, "checkout", "--detach", sha)
+    if checkout.exists() or checkout.is_symlink():
+        # Without its own Git marker, Git would act on the enclosing checkout.
+        if checkout.is_symlink() or not (checkout / ".git").is_file():
+            raise RuntimeError(f"not the sentinel worktree: {checkout}")
+        base = git(repository, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        identity = git(checkout, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
+        if identity.splitlines() != [str(checkout), base]:
+            raise RuntimeError(f"not the sentinel worktree: {checkout}")
+
+        dirty = checkout_changes(checkout)
+        if dirty and all(line.startswith("?? ") for line in dirty):
+            print("main-build-sentinel: cleaning untracked checkout files:\n" + "\n".join(dirty), flush=True)
+            git(checkout, "clean", "--quiet", "-fd", "-e", "/target/")
+            dirty = checkout_changes(checkout)
+        if dirty:
+            raise RuntimeError(f"sentinel checkout is dirty: {checkout}\n" + "\n".join(dirty))
+        git(checkout, "checkout", "--detach", "--no-overwrite-ignore", sha)
     else:
         git(repository, "worktree", "add", "--detach", str(checkout), sha)
     return checkout
@@ -441,7 +475,7 @@ def bisect(repository, directory, state):
         # Persisted first, so a failed call retries the comment, not the checks.
         state["retry_after"] = time.time() + 120
         save(path, state)
-        github(directory, state, "issue", "comment", str(state["issue"]), "--body",
+        github(path, state, "issue", "comment", str(state["issue"]), "--body",
                f"Bisected the {len(commits)} first-parent commits after `{search['after']}`, the "
                "last that passed. The earliest commit at which each failing lane fails:\n\n"
                + "\n".join(lines) + "\n\nA lane that broke, was fixed and broke again in this "
@@ -457,7 +491,7 @@ def report(repository, directory, state):
     pending = state["pending"]
 
     def gh(*args):
-        return github(directory, state, *args)
+        return github(directory / "state.json", state, *args)
 
     warnings = pending.get("warnings", {})
     failed = failed_lanes(pending)
@@ -526,6 +560,9 @@ def keep_main_build(repository, directory, state):
     (builds / ".lock").touch()
     checkout = repository / ".worktrees" / "main-build-sentinel"
     cached = (builds / sha).is_dir()
+    attempts = state.get("evidence_attempts", {})
+    if not cached and attempts.get(sha, 0) >= EVIDENCE_BUILD_ATTEMPTS:
+        return
     if not cached and git(checkout, "rev-parse", "HEAD") != sha:
         # A bisection may have moved the worktree to an older revision.
         checkout = checkout_commit(repository, sha)
@@ -541,10 +578,16 @@ def keep_main_build(repository, directory, state):
             # evidence request from building the same baseline.
             environment = background_environment(yielding=False)
             with (directory / "logs" / f"{sha}-evidence.log").open("w") as log:
+                attempts[sha] = attempts.get(sha, 0) + 1
+                state["evidence_attempts"] = attempts
+                save(directory / "state.json", state)
                 built = subprocess.run([str(tool), "--task", str(EVIDENCE_TASK), "build", "before", str(checkout)],
                                        cwd=checkout, env=environment, stdout=log,
                                        stderr=subprocess.STDOUT).returncode
             if built not in (0, CODE_FAILURE):
+                if attempts[sha] == EVIDENCE_BUILD_ATTEMPTS:
+                    print(f"main-build-sentinel: {sha} native-evidence build stopped with status {built}; "
+                          f"all {EVIDENCE_BUILD_ATTEMPTS} attempts used", flush=True)
                 return
             staging = builds / f".{sha}.new"
             try:
@@ -561,6 +604,7 @@ def keep_main_build(repository, directory, state):
                 print(f"main-build-sentinel: could not keep {sha}'s build: {error}", flush=True)
                 shutil.rmtree(staging, ignore_errors=True)
                 return
+    attempts.pop(sha, None)
     state["built"] = sha
     save(directory / "state.json", state)
     with (builds / ".lock").open("a") as lock:
@@ -723,11 +767,11 @@ def test_commit(repository, directory, state, sha, background=False):
                 print(f"main-build-sentinel: {sha} {lane}: test fixtures refused preexisting Git "
                       f"markers: {', '.join(markers)}", flush=True)
     # A test that leaves files in the checkout must not stop later checks.
-    changed = git(checkout, "status", "--porcelain", "--untracked-files=all")
+    changed = checkout_changes(checkout)
     if changed:
-        print(f"main-build-sentinel: {sha} tests changed the checkout; restoring it:\n{changed}", flush=True)
+        print(f"main-build-sentinel: {sha} tests changed the checkout; restoring it:\n" + "\n".join(changed), flush=True)
         git(checkout, "reset", "--quiet", "--hard")
-        git(checkout, "clean", "--quiet", "-fd")
+        git(checkout, "clean", "--quiet", "-fd", "-e", "/target/")
     verdict = {"sha": sha, "passed": all(entry["status"] == 0 for entry in lanes.values()),
                "lanes": lanes, "finished": time.time()}
     outside = [lane for lane, entry in lanes.items() if entry["status"] not in (0, CODE_FAILURE)]
@@ -800,7 +844,7 @@ def failure_excerpt(text, limit=EXCERPT_CHARACTERS):
 def report_tests(directory, state, verdict):
     """Keeps one issue on main's failing tests, as `report` does for checks."""
     def gh(*args):
-        return github(directory, state, *args)
+        return github(directory / "state.json", state, *args)
 
     sha = verdict["sha"]
     if verdict["passed"]:
@@ -974,19 +1018,96 @@ def start_prebuild():
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def report_watcher_status(directory, github_repository, error=None):
+    """Report incidents separately from lane verdicts, even if state.json is unreadable."""
+    path = directory / "watcher-issue.json"
+    try:
+        if error is None and not path.exists():
+            return
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / "lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            incident = json.loads(path.read_text()) if path.exists() else {"github_repository": github_repository}
+            if incident["github_repository"] != github_repository:
+                raise RuntimeError("watcher issue state belongs to another GitHub repository")
+            if error is not None:
+                detail = f"{type(error).__name__}: {error}"
+                if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                    detail += f"\n{error.stderr.strip()}"
+                if detail != incident.get("error"):
+                    incident.update(error=detail, reported=False)
+                    save(path, incident)
+            if not incident.get("error") or (error is not None and incident["reported"]):
+                return
+
+            now = time.time()
+            if now < incident.get("retry_after", 0):
+                return
+            # Respect an ongoing backoff from a lane report too, when readable.
+            with contextlib.suppress(OSError, ValueError):
+                state = json.loads((directory / "state.json").read_text())
+                retry_after = state.get("retry_after") if isinstance(state, dict) else None
+                if isinstance(retry_after, (int, float)) and now < retry_after:
+                    return
+            incident["retry_after"] = now + 120
+            save(path, incident)
+
+            if incident["reported"]:
+                github(path, incident, "issue", "comment", str(incident["issue"]), "--body",
+                       "The build sentinel recovered and completed a watcher tick on fw16.")
+            else:
+                detail = incident["error"][:EXCERPT_CHARACTERS].replace("```", "'''")
+                body = f"An unexpected error stopped the build sentinel on fw16.\n\n```text\n{detail}\n```"
+                if error is None:
+                    body += "\n\nThe build sentinel recovered and completed a later watcher tick."
+                if not incident.get("issue"):
+                    matches = json.loads(github(path, incident, "issue", "list", "--state", "all", "--search",
+                                                f'\"{WATCHER_TITLE}\" in:title', "--json", "number,title"))
+                    for item in matches:
+                        if item["title"] == WATCHER_TITLE:
+                            incident["issue"] = item["number"]
+                            save(path, incident)
+                            break
+                if incident.get("issue"):
+                    issue = str(incident["issue"])
+                    github(path, incident, "issue", "edit", issue, "--body", body)
+                    github(path, incident, "issue", "reopen", issue)
+                else:
+                    url = github(path, incident, "issue", "create", "--title", WATCHER_TITLE, "--body", body)
+                    incident["issue"] = int(url.rsplit("/", 1)[1])
+                incident["reported"] = True
+            if error is None:
+                del incident["error"], incident["reported"]
+            incident.pop("retry_after", None)
+            save(path, incident)
+    except Exception as notification_error:
+        print(f"main-build-sentinel: could not report watcher status: {notification_error}", file=sys.stderr)
+
+
 def tick(repository, directory, github_repository):
     # The checkout is shared even when callers select different state directories.
     worktrees = repository / ".worktrees"
-    worktrees.mkdir(exist_ok=True)
-    with (worktrees / ".main-build-sentinel.lock").open("a") as lock:
+    with contextlib.ExitStack() as locks:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
-        tick_locked(repository, directory, github_repository)
-        # Still holding the checkout, so no build of the sentinel's starts
-        # meanwhile and takes the locks of what it would trim.
-        trim_build(repository, directory)
+            worktrees.mkdir(exist_ok=True)
+            lock = locks.enter_context((worktrees / ".main-build-sentinel.lock").open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            completed = tick_locked(repository, directory, github_repository)
+            # No sentinel build can start and take the locks of what we trim.
+            trim_build(repository, directory)
+        except GitHubNotificationError:
+            raise
+        except Exception as error:
+            report_watcher_status(directory, github_repository, error)
+            raise
+        if completed:
+            report_watcher_status(directory, github_repository)
     # And on every tick, for a prebuild that waited for memory and gave up.
     start_prebuild()
 
@@ -1096,6 +1217,7 @@ def tick_locked(repository, directory, github_repository):
             report_pending_tests(directory, state)
         finally:
             keep_main_build(repository, directory, state)
+        return True
 
 
 def main():

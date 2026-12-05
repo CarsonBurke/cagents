@@ -383,7 +383,7 @@ fn scope_count(snapshot: &UsageSnapshot, reset: &UsageReset, now: Millis) -> u64
     let scopes = normalized_scopes(reset);
     account::resets::inventory_groups(&snapshot.resets, unix_seconds(now))
         .into_iter()
-        .find(|group| group.scopes == scopes && group.usable_now)
+        .find(|group| group.scopes == scopes && group.usable_now())
         .map_or(0, |group| group.count)
 }
 
@@ -1359,6 +1359,7 @@ pub(in crate::app) mod tests {
             expires_at: None,
             usable: true,
             unused_limit_hold: None,
+            restriction: None,
             claude_usage: None,
         }
     }
@@ -4312,12 +4313,12 @@ pub(in crate::app) mod tests {
         assert!(
             groups
                 .iter()
-                .any(|group| group.usable_now && group.count == 2)
+                .any(|group| group.usable_now() && group.count == 2)
         );
         assert!(
             groups
                 .iter()
-                .any(|group| !group.usable_now && group.count == 9)
+                .any(|group| !group.usable_now() && group.count == 9)
         );
         let mut state = State::default();
         state.prepare(grant, 2, None, "accounts".into());

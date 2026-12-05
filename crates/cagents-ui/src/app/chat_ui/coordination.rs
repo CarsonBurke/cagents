@@ -421,13 +421,25 @@ fn message_verb(kind: OutboundKind) -> &'static str {
 }
 
 /// Whom started agents are, as one phrase. One agent goes by its name, else
-/// its task's first line, else its type, as its tab will name it.
+/// its task's first line, else its type, as its tab will name it, in plain
+/// words.
 fn started(spawn: &Spawn) -> String {
     match spawn.agents.as_slice() {
-        [only] => [&only.name, &only.description, &only.kind]
-            .into_iter()
-            .find_map(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
-            .map_or_else(|| "an agent".to_owned(), str::to_owned),
+        [only] => [
+            only.name.trim(),
+            only.description
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or_default(),
+            only.kind.trim(),
+        ]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .map_or_else(
+            || "an agent".to_owned(),
+            |line| reasoning::one_line(line).into_owned(),
+        ),
         agents => format!("{} agents", agents.len()),
     }
 }
@@ -973,7 +985,7 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&
     } else if let [agent] = spawn.agents.as_slice()
         && !agent.kind.trim().is_empty()
     {
-        parts.push(agent.kind.trim().to_owned());
+        parts.push(reasoning::one_line(&agent.kind).into_owned());
     }
     if !spawn.provider.is_empty() {
         parts.push(spawn.provider.clone());
@@ -1711,7 +1723,7 @@ impl Runtime {
     /// or the start of what was said, and apart from the number that tells
     /// it from another of its name, which the row keeps whole.
     fn row_agent_name(&self, agent: &chat::Subagent) -> (String, String) {
-        let name = Self::short_description(Self::native_child_name(agent), ROW_NAME_CHARS);
+        let name = Self::short_description(&self.child_name(agent), ROW_NAME_CHARS);
         match self.child_ordinal(agent) {
             1 => (name, String::new()),
             ordinal => (name, format!(" {ordinal}")),
@@ -1951,11 +1963,12 @@ impl Runtime {
                 [agent] => {
                     let kind = agent.kind.trim();
                     // An agent named only by its type, numbered or not,
-                    // does not repeat it.
-                    let named_by_type = kind == label
-                        || listed.is_some_and(|agent| Self::native_child_name(agent) == kind);
+                    // does not repeat it. Names read as their words.
+                    let plain_kind = reasoning::one_line(kind);
+                    let named_by_type = plain_kind == label.as_str()
+                        || listed.is_some_and(|agent| self.child_name(agent) == plain_kind);
                     agent_type = (!kind.is_empty() && !named_by_type)
-                        .then(|| AgentType::of(self.session.launch.provider, kind));
+                        .then(|| AgentType::of(self.session.launch.provider, &plain_kind));
                     String::new()
                 }
                 agents => agents
@@ -2403,6 +2416,7 @@ impl Runtime {
                             .into_iter()
                             .map(|part| part.trim())
                             .filter(|part| !part.is_empty())
+                            .map(reasoning::one_line)
                             .collect::<Vec<_>>()
                             .join(" · ");
                         if !title.is_empty() {
@@ -2635,7 +2649,7 @@ mod identity_tests {
         };
         let chosen = row(
             &mut runtime,
-            serde_json::json!({"description": "Find callers", "prompt": "Find them.", "subagent_type": "Explore"}),
+            serde_json::json!({"description": "Find callers", "prompt": "Find them.", "subagent_type": "**Explore**"}),
             ToolStatus::Running,
         );
         assert_eq!(

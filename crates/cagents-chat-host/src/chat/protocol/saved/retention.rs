@@ -8,10 +8,12 @@ use super::{
     fs_safety, io_error, lock, lock_name, locks, private_file, publish, publish_accessed,
     read_bytes, read_source, require_owned, root, same_inode, system_relative,
 };
-use crate::{agent::claude::TranscriptPresence, chat::Launch};
+use crate::{
+    agent::claude::TranscriptPresence,
+    chat::protocol::{HostedTranscriptSessions, TranscriptPrune},
+};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::OnceCell,
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     io,
@@ -35,6 +37,25 @@ struct PassTime {
     boot: Option<(crate::model::BootId, Duration)>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ClockAnchor {
+    /// The last pass whose clock was trusted. Older daemons read only this.
+    #[serde(flatten)]
+    trusted: PassTime,
+    /// A pass that rejected a large clock change. Later passes measure from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebased: Option<PassTime>,
+    /// Records age no earlier than the most recent rejected clock change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    age_floor: Option<SystemTime>,
+}
+
+impl ClockAnchor {
+    fn baseline(&self) -> &PassTime {
+        self.rebased.as_ref().unwrap_or(&self.trusted)
+    }
+}
+
 impl PassTime {
     fn current() -> Self {
         let wall = SystemTime::now();
@@ -44,125 +65,116 @@ impl PassTime {
         Self { wall, boot }
     }
 
-    fn allows_age(&self, previous: Option<&Self>, newest_file: Option<SystemTime>) -> bool {
-        let Some(previous) = previous else {
-            return true;
+    fn inferred_boot_wall(&self) -> Option<SystemTime> {
+        self.wall.checked_sub(self.boot.as_ref()?.1)
+    }
+
+    fn age_evidence(&self, anchor: Option<&ClockAnchor>) -> AgeEvidence {
+        use AgeEvidence::{Trusted, Untrusted};
+        let Some(anchor) = anchor else {
+            return Trusted;
         };
+        let previous = anchor.baseline();
         let Ok(wall) = self.wall.duration_since(previous.wall) else {
-            // Preserve the trusted baseline so correcting this clock later
-            // does not look like a large forward jump.
-            return false;
+            return Untrusted;
         };
         if wall <= CLOCK_JUMP {
-            return true;
+            return Trusted;
         }
+        let Some(((boot, now), (previous_boot, then))) =
+            self.boot.as_ref().zip(previous.boot.as_ref())
+        else {
+            return Untrusted;
+        };
         // Elapsed time on the same boot can corroborate a long interval,
         // including suspension, independently of filesystem timestamps.
-        if let Some(((boot, now), (previous_boot, then))) =
-            self.boot.as_ref().zip(previous.boot.as_ref())
-            && boot == previous_boot
-            && let Some(uptime) = now.checked_sub(*then)
-        {
-            return wall.saturating_sub(uptime) <= CLOCK_JUMP;
-        }
-        !newest_file.is_some_and(|time| {
-            self.wall
-                .duration_since(time)
-                .is_ok_and(|age| age > CLOCK_JUMP)
-        })
-    }
-}
-
-pub(in crate::chat::protocol) fn collect(
-    hosted: impl Fn() -> Option<Vec<Launch>>,
-) -> io::Result<()> {
-    if let Some(path) = root() {
-        let claude = std::env::home_dir().map(|home| home.join(".claude"));
-        let projected = OnceCell::new();
-        prune(
-            &path,
-            PassTime::current(),
-            BUDGET,
-            claude.as_deref(),
-            || {
-                let launches = hosted()?;
-                // Only the initial roster is resolved on disk, before any
-                // session stripe is held. New Antigravity launches protect
-                // their known UUIDs and defer ambiguous legacy scopes.
-                let known = projected.get_or_init(|| {
-                    launches
-                        .iter()
-                        .filter(|launch| launch.provider == crate::agent::Provider::Antigravity)
-                        .filter_map(|launch| {
-                            let scope = super::super::acp::hosted_transcript_scope(&path, launch)?;
-                            Some((launch.clone(), scope))
-                        })
-                        .collect::<Vec<_>>()
-                });
-                Some(HostedScopes::from_launches(&launches, |launch| {
-                    known
-                        .iter()
-                        .find(|(known, _)| known == launch)
-                        .map(|(_, scope)| scope.clone())
-                }))
-            },
-        )?;
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-struct HostedScopes {
-    claude: HashSet<String>,
-    antigravity: HashSet<String>,
-    antigravity_sessions: HashSet<uuid::Uuid>,
-    antigravity_home_unknown: bool,
-}
-
-impl HostedScopes {
-    fn from_launches(
-        launches: &[Launch],
-        antigravity_scope: impl Fn(&Launch) -> Option<String>,
-    ) -> Self {
-        let mut hosted = Self::default();
-        for launch in launches {
-            let Some(session) = &launch.session_id else {
-                continue;
+        if boot == previous_boot {
+            return if now
+                .checked_sub(*then)
+                .is_some_and(|elapsed| wall.saturating_sub(elapsed) <= CLOCK_JUMP)
+            {
+                Trusted
+            } else {
+                Untrusted
             };
-            match launch.provider {
-                crate::agent::Provider::Claude => {
-                    hosted.claude.insert(session.clone());
-                }
-                crate::agent::Provider::Antigravity => {
-                    if let Ok(id) = uuid::Uuid::try_parse(session) {
-                        hosted.antigravity_sessions.insert(id);
-                    }
-                    if let Some(scope) = antigravity_scope(launch) {
-                        hosted.antigravity.insert(scope);
-                    } else {
-                        // An unavailable account cannot identify its older,
-                        // hashed records. Defer Antigravity until it is available.
-                        hosted.antigravity_home_unknown = true;
-                    }
-                }
-                _ => {}
-            }
         }
-        hosted
+        if wall.saturating_sub(*now) <= CLOCK_JUMP {
+            return Trusted;
+        }
+        // A file written in a rebased clock's frame cannot confirm the
+        // gap from it, so rebase again instead.
+        if anchor.rebased.is_some() {
+            return Untrusted;
+        }
+        match self
+            .inferred_boot_wall()
+            .and_then(|boot_wall| boot_wall.duration_since(SystemTime::UNIX_EPOCH).ok())
+        {
+            Some(boot_wall) => AgeEvidence::NeedsPreBootWrite { boot_wall },
+            None => Untrusted,
+        }
     }
 
+    /// Whether the clock moved further than a skipped pass can wait out.
+    fn moved_far_from(&self, baseline: &Self) -> bool {
+        match self.wall.duration_since(baseline.wall) {
+            Ok(forward) => forward > CLOCK_JUMP,
+            Err(backward) => backward.duration() > CLOCK_JUMP,
+        }
+    }
+}
+
+enum AgeEvidence {
+    Trusted,
+    NeedsPreBootWrite { boot_wall: Duration },
+    Untrusted,
+}
+
+impl AgeEvidence {
+    fn observe(&mut self, file: &Metadata, modified: SystemTime) {
+        // A write after a jump on this boot cannot corroborate the jump.
+        // Check ctime too so a newly published file with a backdated mtime
+        // (including our own access marker) cannot supply that evidence.
+        if let Self::NeedsPreBootWrite { boot_wall } = *self
+            && let Ok(modified) = modified.duration_since(SystemTime::UNIX_EPOCH)
+            && modified < boot_wall
+            && boot_wall - modified <= CLOCK_JUMP
+            && u64::try_from(file.ctime()).is_ok_and(|seconds| {
+                (seconds, file.ctime_nsec())
+                    < (boot_wall.as_secs(), i64::from(boot_wall.subsec_nanos()))
+            })
+        {
+            *self = Self::Trusted;
+        }
+    }
+}
+
+pub(in crate::chat::protocol) fn collect<G>(
+    hosted: impl Fn() -> Option<(HostedTranscriptSessions, G)>,
+) -> io::Result<TranscriptPrune> {
+    let Some(path) = root() else {
+        return Ok(TranscriptPrune::Complete);
+    };
+    let claude = std::env::home_dir().map(|home| home.join(".claude"));
+    prune(
+        &path,
+        PassTime::current(),
+        BUDGET,
+        claude.as_deref(),
+        hosted,
+    )
+}
+
+impl HostedTranscriptSessions {
     fn contains(&self, conversation: &Conversation) -> bool {
         match conversation.provider {
             Provider::Claude => self.claude.contains(&conversation.name),
-            Provider::Antigravity => {
-                self.antigravity.contains(&conversation.name)
-                    || conversation.scopes.iter().any(|scope| match &scope.source {
-                        Some(Source::Antigravity { session, .. }) => {
-                            self.antigravity_sessions.contains(session)
-                        }
-                        _ => self.antigravity_home_unknown,
-                    })
-            }
+            Provider::Antigravity => conversation.scopes.iter().any(|scope| match &scope.source {
+                Some(Source::Antigravity { session, .. }) => self.antigravity.contains(session),
+                // An adapter pins its hash to the account root it opened.
+                // The current path can name a different root from that one.
+                _ => self.antigravity_hosted,
+            }),
         }
     }
 }
@@ -174,11 +186,15 @@ struct Usage {
 }
 
 impl Usage {
-    fn add_entry(&mut self, metadata: &Metadata) {
-        self.add(Self {
+    fn entry(metadata: &Metadata) -> Self {
+        Self {
             bytes: metadata.len().max(metadata.blocks().saturating_mul(512)),
             entries: 1,
-        });
+        }
+    }
+
+    fn add_entry(&mut self, metadata: &Metadata) {
+        self.add(Self::entry(metadata));
     }
 
     fn add(&mut self, other: Self) {
@@ -231,36 +247,46 @@ impl Provider {
             return Unknown;
         };
         match source {
-            Source::Claude { cwd, inode, .. } => {
+            Source::Claude {
+                cwd, inode, device, ..
+            } => {
                 let presence = crate::agent::claude::transcript_presence(&home, cwd, name);
                 // An unmounted directory can leave another inode at the same
                 // path. Its files can establish presence, but not absence.
-                if presence == Missing
-                    && !home
-                        .metadata()
-                        .is_ok_and(|metadata| Some(metadata.ino()) == *inode)
-                {
+                if presence == Missing && !same_provider_root(&home, *inode, *device) {
                     Unknown
                 } else {
                     presence
                 }
             }
-            Source::Antigravity { inode, session, .. } => {
-                if !home
-                    .metadata()
-                    .is_ok_and(|metadata| metadata.ino() == *inode)
-                {
+            Source::Antigravity {
+                inode,
+                device,
+                session,
+                ..
+            } => {
+                let Ok(metadata) = home.metadata() else {
+                    return Unknown;
+                };
+                if metadata.ino() != *inode {
                     return Unknown;
                 }
                 let path = Path::new("conversations").join(format!("{session}.db"));
                 match fs_safety::metadata_beneath(&home, &path) {
                     Ok(metadata) if metadata.is_file() => Present,
-                    Err(error) if error.is_not_found() => Missing,
+                    Err(error) if error.is_not_found() && *device == Some(metadata.dev()) => {
+                        Missing
+                    }
                     _ => Unknown,
                 }
             }
         }
     }
+}
+
+fn same_provider_root(home: &Root, inode: Option<u64>, device: Option<u64>) -> bool {
+    home.metadata()
+        .is_ok_and(|metadata| Some((metadata.ino(), metadata.dev())) == inode.zip(device))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -284,9 +310,27 @@ struct Conversation {
     name: String,
     scopes: Vec<Candidate>,
     latest: SystemTime,
-    newest_file: Option<SystemTime>,
     usage: Usage,
     has_facts: bool,
+}
+
+enum Eviction {
+    Skipped,
+    Deferred,
+    Removed(Usage),
+}
+
+#[derive(Default)]
+struct Evictions {
+    conversations: u64,
+    usage: Usage,
+}
+
+impl Evictions {
+    fn add(&mut self, removed: Usage) {
+        self.conversations += 1;
+        self.usage.add(removed);
+    }
 }
 
 impl Conversation {
@@ -312,8 +356,14 @@ impl Conversation {
         evidence
     }
 
-    fn expired(&self, evidence: Evidence, now: SystemTime) -> bool {
-        let age = now.duration_since(self.latest).unwrap_or_default();
+    /// How long the conversation has gone unused, counting no earlier than `floor`.
+    fn age(&self, now: SystemTime, floor: Option<SystemTime>) -> Duration {
+        now.duration_since(floor.map_or(self.latest, |floor| self.latest.max(floor)))
+            .unwrap_or_default()
+    }
+
+    fn expired(&self, evidence: Evidence, now: SystemTime, floor: Option<SystemTime>) -> bool {
+        let age = self.age(now, floor);
         match evidence {
             _ if !self.has_facts => age >= ORPHAN_GRACE,
             Evidence::Missing => age >= ORPHAN_GRACE,
@@ -360,27 +410,28 @@ impl Conversation {
                     if private_metadata(&scope, name).is_some_and(|named| unchanged(file, &named))
                         && fs_safety::unlink_within(&scope, name).is_ok()
                     {
-                        let mut reclaimed = Usage::default();
-                        reclaimed.add_entry(file);
-                        self.usage.subtract(reclaimed);
+                        self.usage.subtract(Usage::entry(file));
                     }
                 }
             }
-            candidate.metadata = scope.metadata()?;
+            let metadata = scope.metadata()?;
+            self.usage.subtract(Usage::entry(&candidate.metadata));
+            self.usage.add_entry(&metadata);
+            candidate.metadata = metadata;
         }
         Ok(())
     }
 
-    fn evict(
+    fn evict<G>(
         &self,
         root: &Root,
         locks: &Root,
         now: SystemTime,
-        still_unhosted: impl FnOnce() -> bool,
-    ) -> io::Result<bool> {
+        hosted: impl FnOnce() -> Option<(bool, G)>,
+    ) -> io::Result<Eviction> {
         let name = lock_name(&self.name);
         let Some(_guard) = try_lock(locks, &name)? else {
-            return Ok(false);
+            return Ok(Eviction::Skipped);
         };
         // A writer can publish the other Claude kind after inventory. The
         // session lock covers even a kind whose directory did not exist yet.
@@ -390,22 +441,24 @@ impl Conversation {
                     && open_scope(root, kind, &self.name).is_ok()
             })
         {
-            return Ok(false);
+            return Ok(Eviction::Skipped);
         }
         let mut scopes = Vec::new();
         for candidate in &self.scopes {
             let (kind, scope) = match open_scope(root, candidate.kind, &self.name) {
                 Ok(opened) => opened,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Eviction::Skipped);
+                }
                 Err(error) => return Err(error),
             };
             if !unchanged(&candidate.metadata, &scope.metadata()?) {
-                return Ok(false);
+                return Ok(Eviction::Skipped);
             }
-            scopes.push((kind, scope));
+            scopes.push((kind, scope, &candidate.metadata));
         }
         let mut ready = Vec::new();
-        for (kind, scope) in scopes {
+        for (kind, scope, metadata) in scopes {
             let mut names = Vec::new();
             let mut source = None;
             let legacy_writer = fs_safety::any_entry_within(&scope, |name| {
@@ -418,32 +471,50 @@ impl Conversation {
                         return true;
                     }
                     if name == SOURCE {
-                        source = Some(name.to_owned());
+                        source = Some((name.to_owned(), Usage::entry(&file)));
                     } else {
-                        names.push(name.to_owned());
+                        names.push((name.to_owned(), Usage::entry(&file)));
                     }
                 }
                 false
             })
             .map_err(io_error)?;
             if legacy_writer {
-                return Ok(false);
+                return Ok(Eviction::Skipped);
             }
             // Keep the orphan evidence if removing a fact fails partway.
             names.extend(source);
-            ready.push((kind, scope, names));
+            ready.push((kind, scope, metadata, names));
         }
-        if !still_unhosted() {
-            return Ok(false);
+        let Some((is_hosted, roster_guard)) = hosted() else {
+            return Ok(Eviction::Deferred);
+        };
+        if is_hosted {
+            return Ok(Eviction::Skipped);
         }
-        let mut removed = 0;
+        let mut removed = Usage::default();
         let result = (|| {
-            for (kind, scope, names) in ready {
-                for name in names {
-                    fs_safety::unlink_within(&scope, &name).map_err(io_error)?;
-                    removed += 1;
+            // Keep registration excluded until its first load cannot race a
+            // deletion. Inventory, provider probes and directory cleanup all
+            // run outside the host lock.
+            for (_, scope, _, names) in &ready {
+                for (name, usage) in names {
+                    fs_safety::unlink_within(scope, name).map_err(io_error)?;
+                    removed.add(*usage);
                 }
-
+            }
+            Ok::<_, io::Error>(())
+        })();
+        drop(roster_guard);
+        if let Err(error) = result {
+            if removed.entries == 0 {
+                return Err(error);
+            }
+            tracing::warn!(entries = removed.entries, bytes = removed.bytes, %error, "Saved transcript eviction was partial");
+            return Ok(Eviction::Removed(removed));
+        }
+        for (kind, scope, inventory, _) in ready {
+            let cleanup = (|| {
                 // Remove the empty directory only if it is still the one
                 // named by its parent. Unknown children remain in place.
                 let name = Path::new(&self.name);
@@ -454,17 +525,19 @@ impl Conversation {
                 {
                     fs_safety::remove_directory_within(&kind, name.as_os_str())
                         .map_err(io_error)?;
+                    removed.add_entry(inventory);
                 }
+                Ok::<_, io::Error>(())
+            })();
+            if let Err(error) = cleanup {
+                tracing::debug!(%error, "Could not remove an empty saved transcript scope");
             }
-            Ok::<_, io::Error>(())
-        })();
-        if let Err(error) = &result
-            && removed > 0
-        {
-            tracing::warn!(removed, %error, "Saved transcript eviction was partial");
         }
-        result?;
-        Ok(true)
+        Ok(if removed.entries == 0 {
+            Eviction::Skipped
+        } else {
+            Eviction::Removed(removed)
+        })
     }
 }
 
@@ -549,6 +622,7 @@ fn inventory(
     kind: &'static str,
     conversation: &mut Conversation,
     now: SystemTime,
+    age_evidence: &mut AgeEvidence,
 ) -> io::Result<()> {
     let metadata = scope.metadata()?;
     let mut usage = Usage::default();
@@ -565,13 +639,12 @@ fn inventory(
             let is_fact = fact_name(name);
             has_facts |= is_fact;
             was_accessed |= name == ACCESSED;
-            if let Ok(modified) = file.modified() {
+            if (is_fact || name == SOURCE || name == ACCESSED)
+                && let Ok(modified) = file.modified()
+            {
+                age_evidence.observe(&file, modified);
                 let modified = modified.min(now);
-                conversation.newest_file =
-                    Some(conversation.newest_file.unwrap_or(modified).max(modified));
-                if is_fact || name == SOURCE || name == ACCESSED {
-                    latest = Some(latest.unwrap_or(modified).max(modified));
-                }
+                latest = Some(latest.unwrap_or(modified).max(modified));
             }
             if temp_name(name) && old_temp(&file, now) {
                 stale_temps.push((name.to_owned(), file));
@@ -597,12 +670,22 @@ fn inventory(
     Ok(())
 }
 
-fn last_pass(locks: &Root) -> io::Result<Option<PassTime>> {
+fn last_pass(locks: &Root) -> io::Result<Option<ClockAnchor>> {
     match read_bytes(locks, OsStr::new(LAST_PASS), 512) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn save_clock_anchor(locks: &Root, anchor: &ClockAnchor) -> io::Result<()> {
+    publish(
+        locks,
+        OsStr::new(LAST_PASS),
+        &serde_json::to_vec(anchor)?,
+        true,
+    )
+    .map(drop)
 }
 
 /// A legacy UUID has no working directory key. Check the default provider
@@ -645,22 +728,30 @@ fn default_claude_transcripts(
     present
 }
 
-fn prune(
+fn prune<G>(
     path: &Path,
     time: PassTime,
     budget: Usage,
     default_claude: Option<&Path>,
-    hosted: impl Fn() -> Option<HostedScopes>,
-) -> io::Result<()> {
+    hosted: impl Fn() -> Option<(HostedTranscriptSessions, G)>,
+) -> io::Result<TranscriptPrune> {
     let now = time.wall;
     let root = match data_root(path, false) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(TranscriptPrune::Complete);
+        }
         result => result?,
     };
     let locks = locks(&root)?;
     let Some(_guard) = try_lock(&locks, "maintenance")? else {
-        return Ok(());
+        return Ok(TranscriptPrune::Deferred);
     };
+    let Some((initial_hosted, roster_guard)) = hosted() else {
+        return Ok(TranscriptPrune::Deferred);
+    };
+    drop(roster_guard);
+    let previous = last_pass(&locks)?;
+    let mut age_evidence = time.age_evidence(previous.as_ref());
     let system = Root::open(Path::new("/"))?;
     let mut conversations = HashMap::new();
     for (kind_name, provider) in [
@@ -684,11 +775,12 @@ fn prune(
                         name: name.to_owned(),
                         scopes: Vec::new(),
                         latest: SystemTime::UNIX_EPOCH,
-                        newest_file: None,
                         usage: Usage::default(),
                         has_facts: false,
                     });
-                if let Err(error) = inventory(&scope, kind_name, conversation, now) {
+                if let Err(error) =
+                    inventory(&scope, kind_name, conversation, now, &mut age_evidence)
+                {
                     tracing::debug!(%error, "Could not inventory a saved transcript scope");
                 }
             }
@@ -697,22 +789,26 @@ fn prune(
         .map_err(io_error)?;
     }
 
-    let Some(initial_hosted) = hosted() else {
-        return Ok(());
-    };
-    let previous = last_pass(&locks)?;
-    let newest_file = conversations
-        .values()
-        .filter_map(|conversation| conversation.newest_file)
-        .max();
-    let allow_age = time.allows_age(previous.as_ref(), newest_file);
-    // Keep the last good timestamp when the clock looks wrong. Otherwise
-    // the next daily pass could validate the jump using its own new marker.
+    let allow_age = matches!(age_evidence, AgeEvidence::Trusted);
+    // A floor older than any expiry no longer protects anything.
+    let age_floor = previous
+        .as_ref()
+        .and_then(|anchor| anchor.age_floor)
+        .filter(|floor| {
+            now.duration_since(*floor)
+                .map_or(true, |age| age <= MAX_AGE)
+        });
     let stamp = if allow_age {
         now
     } else {
         tracing::warn!("Skipping age-based transcript cleanup because the clock changed");
-        previous.map_or(now, |pass| pass.wall)
+        // Stamp markers in the trusted frame: older daemons treat a recent
+        // file as evidence that a jump was real.
+        previous
+            .as_ref()
+            .expect("untrusted time requires a prior pass")
+            .trusted
+            .wall
     };
     let mut usage = Usage::default();
     for conversation in conversations.values_mut() {
@@ -727,9 +823,7 @@ fn prune(
         !conversation.scopes.is_empty()
             && !conversation.legacy()
             && !initial_hosted.contains(conversation)
-            && (under_pressure
-                || (allow_age
-                    && now.duration_since(conversation.latest).unwrap_or_default() >= ORPHAN_GRACE))
+            && (under_pressure || (allow_age && conversation.age(now, age_floor) >= ORPHAN_GRACE))
     };
     let default_present = default_claude_transcripts(
         &system,
@@ -747,20 +841,38 @@ fn prune(
             })
             .map(|conversation| conversation.name.clone()),
     );
+    let evict = |conversation: &Conversation| match conversation.evict(&root, &locks, now, || {
+        let (roster, guard) = hosted()?;
+        Some((roster.contains(conversation), guard))
+    }) {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::debug!(%error, "Could not evict a saved transcript scope");
+            Eviction::Skipped
+        }
+    };
+    let mut age = Evictions::default();
+    let mut quota = Evictions::default();
+    let mut status = TranscriptPrune::Complete;
     let mut retained = Vec::new();
     for conversation in conversations.into_values().filter(eligible) {
         let evidence = conversation.evidence(&system, default_present.contains(&conversation.name));
-        if allow_age
-            && conversation.expired(evidence, now)
-            && evict(&conversation, &root, &locks, now, &hosted)
-        {
-            usage.subtract(conversation.usage);
-            continue;
+        if allow_age && conversation.expired(evidence, now, age_floor) {
+            match evict(&conversation) {
+                Eviction::Skipped => {}
+                Eviction::Deferred => status = TranscriptPrune::Deferred,
+                Eviction::Removed(removed) => {
+                    age.add(removed);
+                    usage.subtract(removed);
+                    continue;
+                }
+            }
         }
         retained.push((evidence, conversation));
     }
 
-    if usage.exceeds(budget) {
+    // Give a deferred eviction another pass before reclaiming from a lower priority.
+    if status == TranscriptPrune::Complete && usage.exceeds(budget) {
         retained.sort_unstable_by(|(left_evidence, left), (right_evidence, right)| {
             (left_evidence, left.latest, left.provider, &left.name).cmp(&(
                 right_evidence,
@@ -773,38 +885,54 @@ fn prune(
             if !usage.exceeds(budget) {
                 break;
             }
-            if evict(&conversation, &root, &locks, now, &hosted) {
-                usage.subtract(conversation.usage);
+            match evict(&conversation) {
+                Eviction::Skipped => {}
+                Eviction::Deferred => {
+                    status = TranscriptPrune::Deferred;
+                    break;
+                }
+                Eviction::Removed(removed) => {
+                    quota.add(removed);
+                    usage.subtract(removed);
+                }
             }
         }
     }
+    if age.conversations > 0 || quota.conversations > 0 {
+        tracing::info!(
+            age_conversations = age.conversations,
+            age_entries = age.usage.entries,
+            age_bytes = age.usage.bytes,
+            quota_conversations = quota.conversations,
+            quota_entries = quota.usage.entries,
+            quota_bytes = quota.usage.bytes,
+            "pruned saved transcript records"
+        );
+    }
     if allow_age {
-        publish(
+        save_clock_anchor(
             &locks,
-            OsStr::new(LAST_PASS),
-            &serde_json::to_vec(&time)?,
-            true,
+            &ClockAnchor {
+                trusted: time,
+                rebased: None,
+                age_floor,
+            },
+        )?;
+    } else if let Some(anchor) = previous
+        && time.moved_far_from(anchor.baseline())
+    {
+        // Measure later passes from this clock, but age nothing from
+        // before it. Older daemons keep reading the trusted baseline.
+        save_clock_anchor(
+            &locks,
+            &ClockAnchor {
+                trusted: anchor.trusted,
+                rebased: Some(time),
+                age_floor: Some(now),
+            },
         )?;
     }
-    Ok(())
-}
-
-fn evict(
-    conversation: &Conversation,
-    root: &Root,
-    locks: &Root,
-    now: SystemTime,
-    hosted: &impl Fn() -> Option<HostedScopes>,
-) -> bool {
-    match conversation.evict(root, locks, now, || {
-        hosted().is_some_and(|roster| !roster.contains(conversation))
-    }) {
-        Ok(deleted) => deleted,
-        Err(error) => {
-            tracing::debug!(%error, "Could not evict a saved transcript scope");
-            false
-        }
-    }
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -817,8 +945,9 @@ pub(in crate::chat::protocol) fn collect_fixture(path: &Path, now: SystemTime) -
         },
         BUDGET,
         None,
-        || Some(HostedScopes::default()),
+        || Some((HostedTranscriptSessions::default(), ())),
     )
+    .map(drop)
 }
 
 #[cfg(test)]

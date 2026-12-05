@@ -324,6 +324,11 @@ for line in sys.stdin:
     original.0.commit_installation().unwrap();
     wait_idle(&original.0);
     let identity = original.0.identity();
+    assert!(original.0.accepts_mailbox_evidence());
+    assert!(has_frame_capability(
+        &identity.record,
+        crate::agent_execution::mailbox::FRAMES_CAPABILITY,
+    ));
     let provider = identity.record.root.clone();
     assert_provider_isolation(&provider, &forms, &db);
     // The helper must open the saved prompt before its Store splits it.

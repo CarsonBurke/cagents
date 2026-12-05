@@ -128,36 +128,54 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
 
 /// Resolve a missing permission selection for a real start, outside the host
 /// state lock. Validation and environment comparison use `launch` alone.
-pub(super) fn startup_for_chat(
+/// With `follows_choice`, a saved conversation's launch also gives way to a
+/// mode the person chose for it after it started, such as asking again after
+/// Always proceed. A live terminal's observed launch does not.
+pub(super) fn startup_following_choice(
     launch: &Launch,
     records: Option<&Records>,
     restore_confirmed: bool,
+    follows_choice: bool,
 ) -> Result<Startup, String> {
     let mut startup = (PROFILE.launch)(launch)?;
     let named_mode = startup.settings.mode.is_some() || startup.bypass;
     if named_mode && !restore_confirmed {
+        if follows_choice
+            && let Some((mode, true)) = launch
+                .session_id
+                .as_deref()
+                .and_then(|id| records?.permission_choice(id))
+        {
+            startup.bypass = mode == chat::ANTIGRAVITY_BYPASS;
+            startup.settings.mode = (!startup.bypass).then(|| PROFILE.own_mode(&mode).into());
+        }
         return Ok(startup);
     }
     // Account settings are a default for a new conversation only. A saved
     // conversation follows its own last confirmed choice, or asks if none is
     // available, even on a device that approves everything for new chats.
-    let mode = match launch.session_id.as_deref() {
-        Some(id) => Some(
-            records
-                .and_then(|records| records.permission_mode(id))
-                .unwrap_or_else(|| "default".into()),
-        ),
-        None if !named_mode => chat::antigravity_configured_bypass(&launch.recipe)
-            .then(|| chat::ANTIGRAVITY_BYPASS.to_owned()),
+    // A mode the person chose for this conversation after it started, such
+    // as switching an open chat to Always proceed, outranks the ceiling of
+    // the card's original launch; a mode only observed from the provider
+    // stays within it.
+    let (mode, chosen) = match launch.session_id.as_deref() {
+        Some(id) => records
+            .and_then(|records| records.permission_choice(id))
+            .map_or(("default".to_owned(), false), |(mode, chosen)| {
+                (mode, chosen)
+            }),
+        None if !named_mode => {
+            if !chat::antigravity_configured_bypass(&launch.recipe) {
+                startup.settings.mode = Some(PROFILE.own_mode("default").into());
+                return Ok(startup);
+            }
+            (chat::ANTIGRAVITY_BYPASS.to_owned(), false)
+        }
         None => return Ok(startup),
     };
-    if let Some(mode) = mode
-        .as_deref()
-        .or_else(|| (!named_mode).then_some("default"))
-        && (!named_mode || within_original_mode(mode, &startup))
-    {
+    if !named_mode || chosen || within_original_mode(&mode, &startup) {
         startup.bypass = mode == chat::ANTIGRAVITY_BYPASS;
-        startup.settings.mode = (!startup.bypass).then(|| PROFILE.own_mode(mode).into());
+        startup.settings.mode = (!startup.bypass).then(|| PROFILE.own_mode(&mode).into());
     }
     Ok(startup)
 }
@@ -453,7 +471,7 @@ mod tests {
             launch
         };
         let switches = |arguments: &[&str]| {
-            let startup = startup_for_chat(&at(arguments), None, false).unwrap();
+            let startup = startup_following_choice(&at(arguments), None, false, false).unwrap();
             (startup.bypass, startup.settings.mode)
         };
         assert_eq!(switches(&[]), (true, None));
@@ -467,7 +485,7 @@ mod tests {
         assert_eq!(switches(&[BYPASS_SWITCH]), (true, None));
         // The recipe's own home is the one read, not the daemon's.
         assert!(
-            !startup_for_chat(&launch_of(&[], None), None, false)
+            !startup_following_choice(&launch_of(&[], None), None, false, false)
                 .unwrap()
                 .bypass
         );

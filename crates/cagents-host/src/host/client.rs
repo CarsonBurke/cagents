@@ -39,6 +39,8 @@ mod terminal_retained_close;
 #[cfg(test)]
 mod automation_authority_tests;
 #[cfg(test)]
+mod command_tests;
+#[cfg(test)]
 mod control_admission_tests;
 #[cfg(test)]
 mod device_request_tests;
@@ -636,7 +638,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
     let _ = writer.join();
 }
 
-fn control_gate(host: &SharedHost) -> Arc<ControlGate> {
+pub(super) fn control_gate(host: &SharedHost) -> Arc<ControlGate> {
     // Never wait for admission while holding HostState: admitted operations
     // need to reacquire it after synchronous provider/PTY work.
     Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate)
@@ -731,9 +733,21 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
             false,
         ));
     }
+    const DRAINING: &str =
+        "The daemon is already shutting down. It is waiting for its session processes to exit.";
+    // The CLI qualifies this command for the selected device. Other requests
+    // can come from remote native panes that would show a local command.
+    let message = if matches!(
+        request,
+        ClientRequest::Shutdown | ClientRequest::ShutdownV1 { .. }
+    ) {
+        format!("{DRAINING} Run `cagents daemon status` to check progress.")
+    } else {
+        DRAINING.to_owned()
+    };
     Err(ProtocolError::new(
         ProtocolErrorCode::TerminalUnavailable,
-        "Ordinary daemon exit is waiting for exact original child cleanup; only inspection and explicit checked Close remain available",
+        message,
         chat_startup_request(request),
     ))
 }
@@ -1704,6 +1718,34 @@ fn process_wire_request(
         super::account_lifecycle::admit(host, &request)?;
         super::worktree_removal::admit(host, &request)
     })?;
+    if let ClientRequest::Command {
+        authority,
+        operation: crate::commands::Request::Run(run),
+    } = &request
+    {
+        use super::commands::Preparation;
+        use crate::commands::Response;
+
+        // A run may read Git remotes and ask GitHub. Keep those reads outside
+        // control admission so a slow forge cannot hold back other surfaces.
+        drop(shared);
+        let response = match super::commands::prepare(host, authority, run) {
+            Ok(Preparation::Done(response)) => response,
+            Err(error) => Response::Refused(error),
+            Ok(Preparation::Start(prepared)) => {
+                if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                    return Err(WireFailure::Abandoned);
+                }
+                let _shared = gate.shared();
+                ensure_request_open(host, &request)?;
+                ensure_startup_recovery_request(host, &request)?;
+                super::agent_execution::terminals::admit(host, client_id, &request)?;
+                super::commands::accept(host, authority, run, *prepared)
+                    .unwrap_or_else(Response::Refused)
+            }
+        };
+        return Ok((ServerResponse::Command(response).into(), Vec::new(), false));
+    }
     // Retained originals are outside the session inventory. Refuse before
     // publishing a preflight capability or requesting termination. This only
     // observes custody already published now; quarantine can publish later.
@@ -2106,6 +2148,23 @@ fn process_admitted_request(
             )?;
             Ok((ServerResponse::ProviderStatus(providers), Vec::new(), false))
         }
+        ClientRequest::Candidates { authority, request } => {
+            let candidates = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .candidates
+                .clone()
+                .ok_or_else(|| super::candidates::invalid("Candidates are unavailable"))?;
+            // Git discovery runs outside shared control admission. The service
+            // reacquires admission before any durable candidate or agent write.
+            drop(_shared);
+            let response = candidates.process(host, authority, request)?;
+            Ok((
+                ServerResponse::Candidates(Box::new(response)),
+                Vec::new(),
+                false,
+            ))
+        }
         ClientRequest::Work(request) => {
             // Admission was checked above. A board may wait on scans and
             // GitHub for its bound, which must not hold the fence that
@@ -2214,6 +2273,14 @@ fn process_admitted_request(
                 super::automations::service::process_under_control(host, authority, operation)
                     .map_err(super::automations::service::Error::into_protocol)?;
             Ok((ServerResponse::Automation(reply), Vec::new(), false))
+        }
+        ClientRequest::Command {
+            authority,
+            operation,
+        } => {
+            let response = super::commands::manage(host, &authority, operation)
+                .unwrap_or_else(crate::commands::Response::Refused);
+            Ok((ServerResponse::Command(response), Vec::new(), false))
         }
         ClientRequest::Agent {
             authority,
@@ -2548,10 +2615,7 @@ fn process_admitted_request(
                 let terminals = current
                     .sessions
                     .iter()
-                    .filter(|session| {
-                        session.wait_reason()
-                            == Some(crate::update::impact::WaitReason::TerminalInput)
-                    })
+                    .filter(|session| session.settles_terminal_input())
                     .map(|session| session.title.as_str())
                     .collect::<Vec<_>>();
                 let programs = if terminals.len() == 1 {

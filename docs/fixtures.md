@@ -802,6 +802,19 @@ Use `late-failed-result` to see a cost-cap notice after the background reply
 finishes. `late-failed-result-after-switch` delivers that failure while the new
 conversation's turn is still active.
 
+The peer's command catalog lists `wait-for-extension` as an extension
+command. Sending `/wait-for-extension` gets the acknowledgement legacy OMP
+gives, without `agentInvoked`, then an independent extension delivery and
+reply, with token usage, finish and the peer reports idle while the
+command's own result is still pending. Creating
+`home/.config/fixture-omp-release-extension` in the fixture sends that
+command's local-only `prompt_result`; remove the file before holding another.
+
+```sh
+evidence cli --json agent send AGENT /wait-for-extension
+evidence env touch '{fixture}/home/.config/fixture-omp-release-extension'
+```
+
 ```sh
 evidence cli --json agent spawn --provider omp --surface chat \
     --repository '{fixture}/project' --prompt 'Run the offline check.'
@@ -822,7 +835,7 @@ the separate option below.
 | PEER | Script | Each prompt |
 | --- | --- | --- |
 | `tool-rows` | `codex-tool-rows.py` | plays one turn of MCP, dynamic and function tools, collaboration calls, a hook prompt, image generation, a compaction, a renamed and edited file, and a diff, started then completed |
-| `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. |
+| `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. `request-limit` leaves 130 approvals pending, two more than cagents holds. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
 
@@ -978,6 +991,21 @@ account's `sessions/`, as a conversation already continued on that account
 would leave, so the daemon refuses to overwrite it before closing anything.
 The scene then removes the copies and sends again.
 
+### Two accounts' usage summaries
+
+[`tests/fixtures/account-usage-scene.sh`](../tests/fixtures/account-usage-scene.sh)
+shows how each summary of an account's usage leads: the chat footer's ring,
+the status bar's chip, and the rows of the composer's account picker and of
+the status bar's switcher. It gives two offline Codex accounts invented
+figures through the `tool-rows` peer: `first@invalid` has spent 95% of its
+5-hour window and 20% of its week, `second@invalid` 10% and 70%. Start with
+`--codex tool-rows --height 900`; a steps file runs `CAGENTS_EVIDENCE_TASK=$task
+"$tool/tests/fixtures/account-usage-scene.sh" capture WIDTH`, naming the
+session's width. It needs no seed: it links the second account, and for each
+theme in `THEMES` (default `light dark`) relaunches the app on fresh figures
+and captures the draft, the composer's picker opened with the account
+shortcut, and the switcher.
+
 ## Usage reset evidence
 
 `tests/fixtures/usage-reset-scene.sh` prepares invented Claude and Codex
@@ -1040,7 +1068,9 @@ use `mode claude limited` or `mode codex limited`. This updates the relevant
 usage windows without changing reset counts, prior claims or consume counts.
 `mode claude fable-unused` sets Fable usage to 0% and clears the Fable wall
 without changing grants, so the Fable reset has nothing to refill and is shown
-as not usable while the account reset stays available.
+as "nothing to refill yet" while the account reset stays available.
+Use `mode claude availability` to add paused, future, limit-required,
+unexplained and unknown-scope resets to the same inventory.
 Codex then fails a turn only while ordinary usage is blocked; after a fake
 reset it emits an ordinary completed assistant reply, so the native flow can
 verify that work continues. Mode changes share the service's state lock.
@@ -1846,6 +1876,40 @@ A plain start installs neither, so Antigravity and Muse are not installed.
 
 The ACP adapter's runtime test in `crates/cagents-chat-host/src/chat/runtime/tests.rs` drives it
 through a real pipe.
+
+### Recover a queued draft after a broken pipe
+
+The offline Antigravity fixture can reproduce a prompt that fails after it
+has moved from the queue into the transcript. Start it through the native
+development runner.
+
+```sh
+evidence() {
+    scripts/native-evidence --remote fw16 --task "$HOME/.local/state/cev/6501-acp-queue" "$@"
+}
+evidence build after HEAD
+evidence start after --acp --width 1500 --height 900
+evidence cli project open '{fixture}/project'
+evidence env rm -f '{fixture}/acp/agy/release-broken-pipe'
+```
+
+Start an Antigravity chat in the fixture project and send
+`Reproduce a broken ACP pipe.` Wait for `Ready for a queued follow-up.` Type
+`Review the queued draft.` and choose **Queue for the next turn**. In the
+busy Antigravity composer, Ctrl+Shift+Enter selects Queue when the main
+button offers Steer. Verify the message appears in the queue, then release
+the provider and capture the recovered draft.
+
+```sh
+evidence env touch '{fixture}/acp/agy/release-broken-pipe'
+evidence drive wait 'back in your draft' --timeout 30
+evidence shot queued-draft-recovered
+evidence stop
+```
+
+The fixture closes stdin before it sends the first turn's successful reply.
+In the resulting pane, the follow-up appears in the composer, the recovery
+banner says it was undelivered, and the transcript contains the first turn.
 
 ## Saved Codex history
 

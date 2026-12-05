@@ -475,6 +475,25 @@ fn run_host() -> (
     mpsc::Receiver<Result<(), String>>,
     JoinHandle<()>,
 ) {
+    // No daemon guard is fabricated and no inherited authority is modified.
+    run_host_with_admission(DaemonAdmission {
+        lease: None,
+        _guard: crate::instance::DaemonAdmissionGuard::acquire().unwrap(),
+        retirement_owned_by_updater: false,
+        workspace_candidate: None,
+        standby: None,
+        fixture_user: None,
+        fixture_provider_scheduler: false,
+    })
+}
+
+fn run_host_with_admission(
+    admission: DaemonAdmission,
+) -> (
+    SharedHost,
+    mpsc::Receiver<Result<(), String>>,
+    JoinHandle<()>,
+) {
     let (ready, observed) = mpsc::channel();
     READY.set(ready.clone()).unwrap();
     let now = Instant::now();
@@ -491,17 +510,6 @@ fn run_host() -> (
         }))
         .unwrap_or_else(|_| panic!("startup observer already registered"));
     crate::fixture_startup::register(observe_startup);
-    // A real private launch fence/HostLease is acquired; no daemon guard is
-    // fabricated and no process-wide authority marker is removed or changed.
-    let admission = DaemonAdmission {
-        lease: None,
-        _guard: crate::instance::DaemonAdmissionGuard::acquire().unwrap(),
-        retirement_owned_by_updater: false,
-        workspace_candidate: None,
-        standby: None,
-        fixture_user: None,
-        fixture_provider_scheduler: false,
-    };
     let (complete, completion) = mpsc::channel();
     let thread = thread::spawn(move || {
         let result = run(admission).map_err(|e| e.to_string());

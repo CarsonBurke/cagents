@@ -461,6 +461,7 @@ fn channel_move_fixture_with_kind(kind: Option<CardKind>) -> (Cagents, ChannelId
         // or pretend that an actual terminal attachment succeeded.
         assert!(app.terminal_start_in_flight(pane.id));
         drop(app.update(Message::TerminalStarted {
+            intent: TerminalStartIntent::Background,
             card: pane.id,
             terminal: session.id,
             result: Err("fixture terminal attach was intentionally not executed".into()),
@@ -480,9 +481,8 @@ fn peer_project_close_resumes_after_channel_transfer_settles() {
     enum Reply {
         Committed,
         Refused,
-        ScopeRefused,
     }
-    for reply in [Reply::Committed, Reply::Refused, Reply::ScopeRefused] {
+    for reply in [Reply::Committed, Reply::Refused] {
         let (mut app, source, destination, pane) = channel_move_fixture();
         let project = app.durable.channels[0].project_id;
         let repository = app.workspace_model.projects[0].repository.clone();
@@ -530,8 +530,7 @@ fn peer_project_close_resumes_after_channel_transfer_settles() {
                 removed_views = removals(&moved);
                 commit_view_edit(before, &moved, request, EditEffects::default())
             }
-            Reply::Refused => ModelUpdate::PaneTransferFailed { operation, error },
-            Reply::ScopeRefused => ModelUpdate::ViewRefused {
+            Reply::Refused => ModelUpdate::ViewRefused {
                 scope: scope.clone(),
                 operation,
                 error,
@@ -765,6 +764,7 @@ fn refused_channel_move_keeps_metadata_edits_in_the_original_scope() {
     app.workspace_model_tx = tx;
     drop(app.move_pane_to_channel(pane.id, destination));
     let ModelEdit::ChangeView {
+        scope,
         operation: transfer,
         ..
     } = rx.try_recv().unwrap()
@@ -775,12 +775,11 @@ fn refused_channel_move_keeps_metadata_edits_in_the_original_scope() {
     let pending = app.shared_views.pending.clone();
     assert!(pending.len() >= 3);
     while rx.try_recv().is_ok() {}
-    drop(
-        app.apply_workspace_model_update(ModelUpdate::PaneTransferFailed {
-            operation: transfer,
-            error: "destination removed".into(),
-        }),
-    );
+    drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+        scope,
+        operation: transfer,
+        error: "destination removed".into(),
+    }));
     assert_moving_metadata(&app, &expected);
     assert_eq!(app.shared_views.pending, pending);
     assert!(
@@ -1809,7 +1808,10 @@ fn channel_move_rejects_other_projects_and_reports_host_refusal_without_rehoming
     );
     let notice = &app.notices.recent().next().unwrap().notice;
     assert_eq!(notice.message, "Could not move pane");
-    assert_eq!(notice.details.as_deref(), Some(reason));
+    assert_eq!(
+        notice.details.as_deref(),
+        Some("Try again once cagents reconnects.\nTimed out waiting for the daemon response")
+    );
     assert!(
         app.durable
             .channels
@@ -7312,6 +7314,7 @@ fn same_card_session_replacement_retires_old_attention_without_reading_its_notic
     // Neither a delayed old attachment failure nor its still-unread
     // journal snapshot can assign old-session news to the replacement.
     drop(app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Background,
         card: original.id,
         terminal: old_session.id,
         result: Err("old attachment failed after session replacement".into()),
@@ -7331,6 +7334,7 @@ fn same_card_session_replacement_retires_old_attention_without_reading_its_notic
     assert_eq!(app.sidebar_state.card_activity(original.id), Some(waiting));
     assert!(app.sidebar_state.has_card_update(original.id));
     drop(app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Background,
         card: original.id,
         terminal: replacement_session.id,
         result: Err("replacement attachment unavailable".into()),
@@ -7698,7 +7702,7 @@ fn restored_pending_terminal_waits_for_registry_then_rehydrates() {
     app.terminal_starts.lock().unwrap().clear();
     app.shared_views.attached.insert(id);
     app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
-    drop(app.start_terminal(id, session, true, false));
+    drop(app.start_terminal(id, session, true, TerminalStartIntent::Background));
     assert!(app.terminal_starts.lock().unwrap().is_empty());
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hydrating { epoch: 1 });
@@ -7879,7 +7883,7 @@ fn unopened_terminal_never_runs_its_recipe_when_the_registry_is_unavailable() {
     let CardKind::Terminal(session) = app.card_state(id).unwrap().kind.clone() else {
         panic!("a terminal card");
     };
-    drop(app.start_terminal(id, session, true, false));
+    drop(app.start_terminal(id, session, true, TerminalStartIntent::Background));
     assert_eq!(
         app.terminal_starts.lock().unwrap().get(&id),
         Some(&1),
@@ -7911,7 +7915,7 @@ fn terminal_that_cannot_restore_as_saved_only_attaches_when_the_registry_is_unav
     assert!(app.saved_terminal_current(id).is_none());
     assert!(app.shared_views.attached.contains(&id));
     assert!(app.terminal_start_held(id, false));
-    drop(app.start_terminal(id, session, true, false));
+    drop(app.start_terminal(id, session, true, TerminalStartIntent::Background));
     assert!(
         app.terminal_starts
             .lock()
@@ -8061,7 +8065,7 @@ fn explicit_terminal_creation_is_durable_and_waits_for_reservation() {
     let CardKind::Terminal(session) = pane.kind.clone() else {
         panic!()
     };
-    drop(app.start_terminal(id, session, true, false));
+    drop(app.start_terminal(id, session, true, TerminalStartIntent::Background));
     assert!(app.terminal_starts.lock().unwrap().is_empty());
     app.workspace_model.identity = uuid::Uuid::new_v4();
     app.shared_views.initialized.insert(Scope::Channel(a));
@@ -8877,6 +8881,7 @@ fn channel_move_waits_for_actual_terminal_start_completion() {
     assert_lifecycle_refuses_moves(&mut app, &rx, source, destination, pane.id);
     drop(attach);
     drop(app.update(Message::TerminalStarted {
+        intent: TerminalStartIntent::Background,
         card: pane.id,
         terminal: session.id,
         result: Err("fixture holds the real terminal attach".into()),

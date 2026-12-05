@@ -1,6 +1,8 @@
 //! Automatic subscription routing uses provider-reported quota, never credentials.
 use std::{collections::BTreeMap, fmt};
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     AccountId, UsageSnapshot, UsageStatus, UsageWindow, WindowKind, claude, codex, omp, schedule,
 };
@@ -83,31 +85,34 @@ impl RoutingScore {
     }
 }
 
-/// Ranked periods, in ascending precedence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Weekly and session periods can be scored. A nonstandard allowance can
+/// refuse a run but does not contribute a pace score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ScoredWindow {
+    Other,
     Session,
     Weekly,
 }
 
 impl ScoredWindow {
-    fn from_kind(kind: WindowKind) -> Option<Self> {
+    fn from_kind(kind: WindowKind) -> Self {
         match kind {
-            WindowKind::Session => Some(Self::Session),
-            WindowKind::Weekly => Some(Self::Weekly),
-            WindowKind::Scoped | WindowKind::Other => None,
+            WindowKind::Session => Self::Session,
+            WindowKind::Weekly => Self::Weekly,
+            WindowKind::Scoped | WindowKind::Other => Self::Other,
         }
     }
 
-    fn nominal_span_secs(self) -> u64 {
+    fn nominal_span_secs(self) -> Option<u64> {
         match self {
-            Self::Session => FIVE_HOURS,
-            Self::Weekly => SEVEN_DAYS,
+            Self::Session => Some(FIVE_HOURS),
+            Self::Weekly => Some(SEVEN_DAYS),
+            Self::Other => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UsageGap {
     Missing,
     Stale,
@@ -124,7 +129,9 @@ pub enum RoutingRefusal {
     PermissionDenied,
     AccountUnavailable,
     LowAllowance {
-        window: String,
+        window: ScoredWindow,
+        label: String,
+        /// Allowance left after subtracting the in-flight debit.
         remaining_basis_points: u16,
         /// Unix milliseconds when all known low allowances have reset.
         reset_ms: Option<u64>,
@@ -307,7 +314,7 @@ fn command_basis(
     let mut stale = false;
     let mut expired_limit = false;
     let mut incomplete = false;
-    let mut low: Option<(&str, u16, Option<u64>)> = None;
+    let mut low: Option<(ScoredWindow, &str, u16, Option<u64>)> = None;
     for window in &snapshot.windows {
         let Some(kind) = command_window_kind(variant, pool_group, window) else {
             continue;
@@ -324,32 +331,33 @@ fn command_basis(
             continue;
         }
         let scored_window = ScoredWindow::from_kind(kind);
+        let nominal_span = scored_window.nominal_span_secs();
         let reported = (window.left() * f32::from(FULL_ALLOWANCE)).round() as u16;
-        let debit = if scored_window.is_some() { debit } else { 0 };
+        let debit = if nominal_span.is_some() { debit } else { 0 };
         let remaining = reported.saturating_sub(debit);
         if remaining < MIN_REMAINING {
             low = Some(match low {
-                None => (&window.label, remaining, reset_ms),
-                Some((label, left, prior_reset)) => {
+                None => (scored_window, &window.label, remaining, reset_ms),
+                Some((kind, label, left, prior_reset)) => {
                     let latest_reset = prior_reset.zip(reset_ms).map(|(a, b)| a.max(b));
                     if remaining < left {
-                        (&window.label, remaining, latest_reset)
+                        (scored_window, &window.label, remaining, latest_reset)
                     } else {
-                        (label, left, latest_reset)
+                        (kind, label, left, latest_reset)
                     }
                 }
             });
-        } else if let Some(kind) = scored_window {
+        } else if let Some(nominal_span) = nominal_span {
             let span = window
                 .span_secs
                 .filter(|span| *span > 0)
-                .unwrap_or(kind.nominal_span_secs());
+                .unwrap_or(nominal_span);
             let window_remaining_basis_points = reset_ms.map_or(FULL_ALLOWANCE, |at| {
                 let fraction = ((at - now) as f64 / (span as f64 * 1_000.0)).min(1.0);
                 (fraction * f64::from(FULL_ALLOWANCE)).round() as u16
             });
             let candidate = RoutingScore {
-                window: kind,
+                window: scored_window,
                 remaining_basis_points: reported,
                 window_remaining_basis_points,
                 in_flight_debit_basis_points: debit,
@@ -365,9 +373,10 @@ fn command_basis(
         }
     }
 
-    if let Some((window, remaining_basis_points, reset_ms)) = low {
+    if let Some((window, label, remaining_basis_points, reset_ms)) = low {
         return Err(RoutingRefusal::LowAllowance {
-            window: window.to_owned(),
+            window,
+            label: label.to_owned(),
             remaining_basis_points,
             reset_ms,
         });
@@ -533,11 +542,11 @@ impl fmt::Display for RoutingRefusal {
             Self::PermissionDenied => f.write_str("Permission denied"),
             Self::AccountUnavailable => f.write_str("Account unavailable"),
             Self::LowAllowance {
-                window,
+                label,
                 remaining_basis_points,
                 ..
             } => {
-                write!(f, "{}% left in {window}", remaining_basis_points / 100)
+                write!(f, "{}% left in {label}", remaining_basis_points / 100)
             }
         }
     }
@@ -570,6 +579,7 @@ impl fmt::Display for RoutingEvaluation {
                 let period = match score.window {
                     ScoredWindow::Weekly => "weekly",
                     ScoredWindow::Session => "session",
+                    ScoredWindow::Other => "provider",
                 };
                 let estimate = if score.in_flight_debit_basis_points > 0 {
                     "about "
@@ -613,16 +623,25 @@ pub(super) fn offers(
     model: &str,
     effort: Option<&str>,
 ) -> bool {
-    // A literal model ID may end with the name of a reasoning level.
-    // The ACP adapter checks the literal ID before trying a combined one.
-    let levels = models.get(model).or_else(|| {
-        models.iter().find_map(|(base, levels)| {
-            crate::chat::acp_levels::split(model, levels, |name| name == base).map(|_| levels)
-        })
-    });
-    levels.is_some_and(|levels| {
+    offered_levels(models, model).is_some_and(|levels| {
         effort.is_none_or(|effort| levels.iter().any(|level| level == effort))
     })
+}
+
+fn offered_levels<'a>(
+    models: &'a BTreeMap<String, Vec<String>>,
+    model: &str,
+) -> Option<&'a [String]> {
+    // A literal model ID may end with the name of a reasoning level.
+    // The ACP adapter checks the literal ID before trying a combined one.
+    models
+        .get(model)
+        .or_else(|| {
+            models.iter().find_map(|(base, levels)| {
+                crate::chat::acp_levels::split(model, levels, |name| name == base).map(|_| levels)
+            })
+        })
+        .map(Vec::as_slice)
 }
 
 /// Persisted with a native launch. Its absence pins legacy and explicitly
@@ -660,6 +679,78 @@ pub fn needs_alternate_for(account: &super::Account, snapshot: &UsageSnapshot, n
                     )
                     .as_str(),
                 ))
+}
+
+/// A definite blocker for an already selected account. An absent or stale
+/// observation leaves the original launch path responsible for checking it.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionBlock {
+    LoginNeeded,
+    Exhausted { reset_ms: Option<u64> },
+    ModelNotOffered,
+}
+
+#[cfg(feature = "host")]
+pub fn admission_block(
+    account: &super::Account,
+    reading: &super::cache::RoutingEntry,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Option<AdmissionBlock> {
+    let snapshot = &reading.entry.snapshot;
+    if snapshot.status != UsageStatus::Limited && needs_alternate_for(account, snapshot, now) {
+        return Some(AdmissionBlock::LoginNeeded);
+    }
+    if account.provider == crate::agent::Provider::Antigravity {
+        // Its Limited status can describe a pool that this model doesn't use.
+        let model = model?;
+        let quota = reading
+            .antigravity_quota(account)
+            .filter(|_| report_is_current(snapshot, now))?;
+        // A probe can observe the model without observing its reasoning levels.
+        if !quota.models.is_empty()
+            && offered_levels(&quota.models, model).is_none_or(|levels| {
+                !levels.is_empty()
+                    && reasoning_effort
+                        .is_some_and(|effort| !levels.iter().any(|level| level == effort))
+            })
+        {
+            return Some(AdmissionBlock::ModelNotOffered);
+        }
+        let pool = AntigravityPool::for_model(model)?;
+        return (pool.remaining(snapshot, now) == Some(0.0)).then(|| {
+            let windows = pool.windows(snapshot).into_iter().flatten();
+            AdmissionBlock::Exhausted {
+                reset_ms: resets_after_exhaustion(windows, now),
+            }
+        });
+    }
+    exhausted(snapshot, now).then(|| {
+        let windows = snapshot
+            .windows
+            .iter()
+            .filter(|window| window.kind != WindowKind::Scoped);
+        AdmissionBlock::Exhausted {
+            reset_ms: resets_after_exhaustion(windows, now),
+        }
+    })
+}
+
+#[cfg(feature = "host")]
+fn resets_after_exhaustion<'a>(
+    windows: impl Iterator<Item = &'a super::UsageWindow>,
+    now: u64,
+) -> Option<u64> {
+    // All exhausted windows of this account or model must reset. A window
+    // with no known reset prevents advertising an exact recovery time.
+    windows
+        .filter(|window| window.used >= 1.0 && !window_reset_ms(window).is_some_and(|at| at <= now))
+        .try_fold(0, |last, window| {
+            window_reset_ms(window).map(|at| last.max(at))
+        })
+        .filter(|reset_ms| *reset_ms != 0)
 }
 
 /// Only positive, current provider evidence can authorize an alternate login.
@@ -816,14 +907,9 @@ impl AntigravityPool {
         if !report_is_current(snapshot, now) {
             return None;
         }
-        let group = self.group(snapshot)?;
         let mut remaining: f32 = 1.0;
         let mut complete = true;
-        for window in snapshot
-            .windows
-            .iter()
-            .filter(|window| Self::bucket(window).is_some_and(|(name, _)| name == group))
-        {
+        for window in self.windows(snapshot)? {
             if window_reset_ms(window).is_some_and(|reset| reset <= now)
                 || !(0.0..=1.0).contains(&window.used)
             {
@@ -838,6 +924,20 @@ impl AntigravityPool {
             remaining = remaining.min(window.left());
         }
         complete.then_some(remaining)
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    fn windows(
+        self,
+        snapshot: &UsageSnapshot,
+    ) -> Option<impl Iterator<Item = &super::UsageWindow>> {
+        let group = self.group(snapshot)?;
+        Some(
+            snapshot
+                .windows
+                .iter()
+                .filter(move |window| Self::bucket(window).is_some_and(|(name, _)| name == group)),
+        )
     }
 
     fn bucket(window: &super::UsageWindow) -> Option<(&str, &str)> {
@@ -1190,7 +1290,11 @@ mod tests {
                     .map(|&model| crate::chat::Model {
                         id: model.into(),
                         label: model.into(),
-                        reasoning: vec!["high".into()],
+                        reasoning: if model == "gemini-flash" {
+                            Vec::new()
+                        } else {
+                            vec!["high".into()]
+                        },
                     })
                     .collect(),
                 observed_at: entry.snapshot.observed_at,
@@ -1250,6 +1354,39 @@ mod tests {
             preferred,
             "quota alone cannot authorize a model missing from that account's list"
         );
+        #[cfg(feature = "host")]
+        {
+            let entries = cache.load_for_routing(now);
+            let blocked = |account: &Account, model| {
+                admission_block(
+                    account,
+                    &entries[&account.cache_key().unwrap()],
+                    now,
+                    Some(model),
+                    None,
+                )
+            };
+            assert_eq!(
+                blocked(&alternate, "claude-sonnet"),
+                Some(AdmissionBlock::ModelNotOffered)
+            );
+            assert_eq!(blocked(&preferred, "gemini-flash"), None);
+            assert_eq!(
+                admission_block(
+                    &preferred,
+                    &entries[&preferred.cache_key().unwrap()],
+                    now,
+                    Some("gemini-flash"),
+                    Some("high")
+                ),
+                None,
+                "an offered model may have unknown reasoning levels",
+            );
+            assert_eq!(
+                blocked(&preferred, "claude-sonnet"),
+                Some(AdmissionBlock::Exhausted { reset_ms: None })
+            );
+        }
         publish(&alternate, alternative.clone(), true, &known);
         // The preferred weekly limit still binds after its five-hour reset.
         // The alternate's unrelated Gemini reset does not block Claude.

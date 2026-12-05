@@ -36,8 +36,12 @@ impl Fact for Question {
 }
 
 fn prune(path: &Path, now: SystemTime, budget: Usage) -> io::Result<()> {
-    super::prune(path, wall(now), budget, None, || {
-        Some(HostedScopes::default())
+    prune_at(path, wall(now), budget).map(drop)
+}
+
+fn prune_at(path: &Path, time: PassTime, budget: Usage) -> io::Result<TranscriptPrune> {
+    super::prune(path, time, budget, None, || {
+        Some((HostedTranscriptSessions::default(), ()))
     })
 }
 
@@ -138,7 +142,7 @@ fn default_claude_projects_keep_legacy_facts_after_their_grace_period() {
     stamp_access(&orphan, old);
 
     super::prune(data.path(), wall(now), BUDGET, Some(&config), || {
-        Some(HostedScopes::default())
+        Some((HostedTranscriptSessions::default(), ()))
     })
     .unwrap();
     assert!(blocked.exists());
@@ -146,7 +150,7 @@ fn default_claude_projects_keep_legacy_facts_after_their_grace_period() {
 }
 
 #[test]
-fn a_persistent_forward_jump_defers_age_and_preserves_the_clock_anchor() {
+fn a_persistent_forward_jump_rebases_without_aging_older_records() {
     let data = tempfile::tempdir().unwrap();
     let now = SystemTime::now();
     let old = legacy(data.path(), QUESTIONS, QUESTION, "old", now);
@@ -162,10 +166,11 @@ fn a_persistent_forward_jump_defers_age_and_preserves_the_clock_anchor() {
     let future = now + MAX_AGE + CLOCK_JUMP;
 
     prune(data.path(), future, BUDGET).unwrap();
-    prune(data.path(), future + ORPHAN_GRACE, BUDGET).unwrap();
-    assert!(old.exists() && upgrading.exists());
     let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
-    assert_eq!(last_pass(&locks).unwrap().unwrap().wall, now);
+    let anchor = last_pass(&locks).unwrap().unwrap();
+    assert_eq!(anchor.trusted.wall, now);
+    assert_eq!(anchor.rebased.map(|pass| pass.wall), Some(future));
+    assert_eq!(anchor.age_floor, Some(future));
     assert_eq!(
         fs::metadata(upgrading.parent().unwrap().join(ACCESSED))
             .unwrap()
@@ -173,6 +178,109 @@ fn a_persistent_forward_jump_defers_age_and_preserves_the_clock_anchor() {
             .unwrap(),
         now
     );
+
+    prune(data.path(), future + ORPHAN_GRACE, BUDGET).unwrap();
+    assert!(old.exists() && upgrading.exists());
+    let anchor = last_pass(&locks).unwrap().unwrap();
+    assert_eq!(anchor.trusted.wall, future + ORPHAN_GRACE);
+    assert!(anchor.rebased.is_none());
+    assert_eq!(anchor.age_floor, Some(future));
+}
+
+#[test]
+fn age_cleanup_resumes_after_a_long_power_off_without_pre_boot_writes() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let off = now - MAX_AGE - 2 * CLOCK_JUMP;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", off - MAX_AGE);
+    stamp_access(&old, off - MAX_AGE);
+    stamp_pass(
+        data.path(),
+        &PassTime {
+            wall: off,
+            boot: Some((crate::model::BootId::from("previous"), ORPHAN_GRACE)),
+        },
+    );
+    let back = off + 2 * CLOCK_JUMP;
+    let boot = crate::model::BootId::from("current");
+    let pass = |elapsed: Duration| PassTime {
+        wall: back + elapsed,
+        boot: Some((boot.clone(), ORPHAN_GRACE + elapsed)),
+    };
+
+    // Nothing corroborates the gap, so age cleanup restarts from this pass.
+    prune_at(data.path(), pass(Duration::ZERO), BUDGET).unwrap();
+    prune_at(data.path(), pass(ORPHAN_GRACE), BUDGET).unwrap();
+    assert!(old.exists());
+    prune_at(data.path(), pass(MAX_AGE), BUDGET).unwrap();
+    assert!(!old.exists());
+}
+
+#[test]
+fn a_pre_boot_write_does_not_confirm_a_gap_from_a_rebased_clock() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    // A clock that ran far behind rebased the anchor and dated a record.
+    let behind = now - 2 * CLOCK_JUMP - MAX_AGE;
+    let dated = legacy(data.path(), QUESTIONS, QUESTION, "dated", behind);
+    stamp_access(&dated, behind);
+    let pre_boot = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "pre boot", now);
+    stamp_access(&pre_boot, now);
+    let later = now + ORPHAN_GRACE;
+    let root = data_root(data.path(), false).unwrap();
+    let locks = locks(&root).unwrap();
+    let boot = |name: &str| Some((crate::model::BootId::from(name), ORPHAN_GRACE / 2));
+    save_clock_anchor(
+        &locks,
+        &ClockAnchor {
+            trusted: PassTime {
+                wall: now - 2 * ORPHAN_GRACE,
+                boot: boot("trusted"),
+            },
+            rebased: Some(PassTime {
+                wall: behind,
+                boot: boot("behind"),
+            }),
+            age_floor: Some(behind),
+        },
+    )
+    .unwrap();
+
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: later,
+            boot: boot("corrected"),
+        },
+        BUDGET,
+    )
+    .unwrap();
+    assert!(dated.exists());
+    let anchor = last_pass(&locks).unwrap().unwrap();
+    assert_eq!(anchor.rebased.map(|pass| pass.wall), Some(later));
+    assert_eq!(anchor.age_floor, Some(later));
+}
+
+#[test]
+fn a_clock_anchor_stays_readable_by_older_daemons() {
+    let boot = crate::model::BootId::from("8c5f0a5e-0f6c-4a59-9d3e-7e2c4b1f9a01");
+    let time = |wall| PassTime {
+        wall,
+        boot: Some((
+            boot.clone(),
+            Duration::new(u64::from(u32::MAX), 999_999_999),
+        )),
+    };
+    let now = SystemTime::now();
+    let bytes = serde_json::to_vec(&ClockAnchor {
+        trusted: time(now),
+        rebased: Some(time(now + MAX_AGE)),
+        age_floor: Some(now + MAX_AGE),
+    })
+    .unwrap();
+    assert!(bytes.len() < 512, "{} bytes", bytes.len());
+    let older: PassTime = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(older.wall, now);
 }
 
 #[test]
@@ -190,21 +298,192 @@ fn time_elapsed_on_the_same_boot_confirms_a_long_gap_between_passes() {
         wall: now + MAX_AGE,
         boot: Some((boot.clone(), 2 * ORPHAN_GRACE)),
     };
-    assert!(!jumped.allows_age(Some(&previous), Some(jumped.wall)));
-    assert!(!wall(now - MAX_AGE).allows_age(Some(&previous), Some(now)));
-    stamp_pass(data.path(), &previous);
-    super::prune(
+    let anchor = ClockAnchor {
+        trusted: previous,
+        rebased: None,
+        age_floor: None,
+    };
+    assert!(matches!(
+        jumped.age_evidence(Some(&anchor)),
+        AgeEvidence::Untrusted
+    ));
+    assert!(matches!(
+        wall(now - MAX_AGE).age_evidence(Some(&anchor)),
+        AgeEvidence::Untrusted
+    ));
+    stamp_pass(data.path(), &anchor.trusted);
+    prune_at(
         data.path(),
         PassTime {
             wall: now + MAX_AGE,
             boot: Some((boot, ORPHAN_GRACE + MAX_AGE)),
         },
         BUDGET,
-        None,
-        || Some(HostedScopes::default()),
     )
     .unwrap();
     assert!(!old.exists());
+}
+
+#[test]
+fn a_post_boot_write_does_not_validate_a_forward_jump() {
+    let data = tempfile::tempdir().unwrap();
+    let before = SystemTime::now();
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", before);
+    stamp_access(&old, before);
+    stamp_pass(
+        data.path(),
+        &PassTime {
+            wall: before,
+            boot: Some((crate::model::BootId::from("previous"), ORPHAN_GRACE)),
+        },
+    );
+    let jumped = before + MAX_AGE + CLOCK_JUMP;
+    let fresh = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "new", jumped);
+    stamp_access(&fresh, jumped);
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: jumped,
+            boot: Some((crate::model::BootId::from("current"), ORPHAN_GRACE)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+
+    assert!(old.exists() && fresh.exists());
+    let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
+    assert_eq!(last_pass(&locks).unwrap().unwrap().trusted.wall, before);
+}
+
+#[test]
+fn records_from_before_a_rejected_clock_jump_age_only_from_the_jump() {
+    let data = tempfile::tempdir().unwrap();
+    let jumped = SystemTime::now();
+    let trusted = jumped - MAX_AGE - CLOCK_JUMP;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", trusted);
+    stamp_access(&old, trusted);
+    stamp_pass(
+        data.path(),
+        &PassTime {
+            wall: trusted,
+            boot: Some((crate::model::BootId::from("trusted"), ORPHAN_GRACE)),
+        },
+    );
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: jumped,
+            boot: Some((crate::model::BootId::from("jumped"), ORPHAN_GRACE / 2)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+
+    let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
+    let bytes = read_bytes(&locks, OsStr::new(LAST_PASS), 512).unwrap();
+    let downgrade: PassTime = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(downgrade.wall, trusted);
+    assert_eq!(last_pass(&locks).unwrap().unwrap().age_floor, Some(jumped));
+    let recent = legacy(
+        data.path(),
+        QUESTIONS,
+        SECOND_QUESTION,
+        "written after jump",
+        jumped,
+    );
+    stamp_access(&recent, jumped);
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: jumped + ORPHAN_GRACE,
+            boot: Some((crate::model::BootId::from("rebooted"), ORPHAN_GRACE / 2)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+    assert!(old.exists() && recent.exists());
+    assert_eq!(
+        last_pass(&locks).unwrap().unwrap().trusted.wall,
+        jumped + ORPHAN_GRACE
+    );
+
+    // Correcting the clock back rebases again rather than aging from the jump.
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: trusted + ORPHAN_GRACE,
+            boot: Some((crate::model::BootId::from("rebooted"), ORPHAN_GRACE)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+    assert!(old.exists() && recent.exists());
+    let anchor = last_pass(&locks).unwrap().unwrap();
+    assert_eq!(anchor.trusted.wall, jumped + ORPHAN_GRACE);
+    assert_eq!(anchor.age_floor, Some(trusted + ORPHAN_GRACE));
+}
+
+#[test]
+fn a_fresh_pre_boot_file_allows_age_cleanup_after_a_long_gap() {
+    let data = tempfile::tempdir().unwrap();
+    let recent = SystemTime::now();
+    let before = recent - MAX_AGE;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", before);
+    stamp_access(&old, before);
+    let pre_boot = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "pre boot", recent);
+    stamp_access(&pre_boot, recent);
+    let now = recent + ORPHAN_GRACE;
+    let post_boot = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "post boot", now);
+    stamp_pass(
+        data.path(),
+        &PassTime {
+            wall: before,
+            boot: Some((crate::model::BootId::from("previous"), ORPHAN_GRACE)),
+        },
+    );
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: now,
+            boot: Some((crate::model::BootId::from("current"), ORPHAN_GRACE / 2)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+
+    assert!(!old.exists());
+    assert!(pre_boot.exists() && post_boot.exists());
+    let locks = locks(&data_root(data.path(), false).unwrap()).unwrap();
+    assert_eq!(last_pass(&locks).unwrap().unwrap().trusted.wall, now);
+}
+
+#[test]
+fn a_backdated_access_marker_written_on_this_boot_is_not_clock_evidence() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let before = now - MAX_AGE - ORPHAN_GRACE;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", before);
+    stamp_access(&old, before);
+    let renewed = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "old", before);
+    stamp_access(&renewed, now - 2 * ORPHAN_GRACE);
+    stamp_pass(
+        data.path(),
+        &PassTime {
+            wall: before,
+            boot: Some((crate::model::BootId::from("previous"), ORPHAN_GRACE)),
+        },
+    );
+    prune_at(
+        data.path(),
+        PassTime {
+            wall: now,
+            boot: Some((crate::model::BootId::from("current"), ORPHAN_GRACE)),
+        },
+        BUDGET,
+    )
+    .unwrap();
+
+    assert!(old.exists());
 }
 
 #[test]
@@ -234,6 +513,7 @@ fn missing_backing_sessions_expire_after_grace_and_linked_locations_are_ambiguou
         Some(&Source::Antigravity {
             home: home.clone(),
             inode: fs::metadata(&home).unwrap().ino(),
+            device: Some(fs::metadata(&home).unwrap().dev()),
             session: uuid::Uuid::try_parse(AGY).unwrap(),
         }),
     )
@@ -356,7 +636,9 @@ fn quota_prefers_provider_evidence_before_age() {
         b"history",
         now,
     );
-    let inode = fs::metadata(&home).unwrap().ino();
+    let metadata = fs::metadata(&home).unwrap();
+    let inode = metadata.ino();
+    let device = Some(metadata.dev());
     let present = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     let unknown = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     let missing = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
@@ -366,6 +648,7 @@ fn quota_prefers_provider_evidence_before_age() {
             Source::Antigravity {
                 home: home.clone(),
                 inode,
+                device,
                 session: present_id,
             },
             30,
@@ -375,6 +658,7 @@ fn quota_prefers_provider_evidence_before_age() {
             Source::Antigravity {
                 home: home.join("unavailable"),
                 inode,
+                device,
                 session: missing_id,
             },
             20,
@@ -384,6 +668,7 @@ fn quota_prefers_provider_evidence_before_age() {
             Source::Antigravity {
                 home: home.clone(),
                 inode,
+                device,
                 session: missing_id,
             },
             0,
@@ -461,17 +746,124 @@ fn a_reopen_after_inventory_is_seen_under_the_eviction_lock() {
 
     super::prune(data.path(), wall(now), Usage::default(), None, || {
         if !checked.replace(true) {
-            return Some(HostedScopes::default());
+            return Some((HostedTranscriptSessions::default(), ()));
         }
         assert!(try_lock(&locks, &lock_name(CLAUDE)).unwrap().is_none());
-        Some(HostedScopes {
-            claude: HashSet::from([CLAUDE.into()]),
-            ..HostedScopes::default()
-        })
+        Some((
+            HostedTranscriptSessions {
+                claude: HashSet::from([CLAUDE.into()]),
+                ..HostedTranscriptSessions::default()
+            },
+            (),
+        ))
     })
     .unwrap();
 
     assert!(blocked.exists());
+}
+
+#[test]
+fn eviction_keeps_registration_excluded_until_the_facts_are_gone() {
+    struct Registration<'a>(Option<&'a Path>);
+    impl Drop for Registration<'_> {
+        fn drop(&mut self) {
+            if let Some(fact) = self.0 {
+                assert!(!fact.exists());
+            }
+        }
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let blocked = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "blocked", now);
+    stamp_access(&blocked, now);
+    let checked = Cell::new(false);
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        assert!(blocked.exists());
+        let fact = checked.replace(true).then_some(blocked.as_path());
+        Some((HostedTranscriptSessions::default(), Registration(fact)))
+    })
+    .unwrap();
+
+    assert!(!blocked.exists());
+}
+
+#[test]
+fn a_busy_roster_defers_collection_at_either_check() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let blocked = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "blocked", now);
+    stamp_access(&blocked, now);
+    for initial_available in [false, true] {
+        let available = Cell::new(initial_available);
+        let status = super::prune(data.path(), wall(now), Usage::default(), None, || {
+            available
+                .replace(false)
+                .then_some((HostedTranscriptSessions::default(), ()))
+        })
+        .unwrap();
+        assert_eq!(status, TranscriptPrune::Deferred);
+        assert!(blocked.exists());
+    }
+    assert_eq!(
+        prune_at(data.path(), wall(now), Usage::default()).unwrap(),
+        TranscriptPrune::Complete
+    );
+    assert!(!blocked.exists());
+}
+
+#[test]
+fn quota_retries_a_deferred_candidate_before_deleting_newer_facts() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let old_time = now - ORPHAN_GRACE / 2;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", old_time);
+    stamp_access(&old, old_time);
+    let new = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "new", now);
+    stamp_access(&new, now);
+    let checks = Cell::new(0);
+    let budget = Usage {
+        bytes: u64::MAX,
+        entries: 3,
+    };
+    let result = super::prune(data.path(), wall(now), budget, None, || {
+        let step = checks.get();
+        checks.set(step + 1);
+        (step != 1).then_some((HostedTranscriptSessions::default(), ()))
+    })
+    .unwrap();
+
+    assert_eq!(result, TranscriptPrune::Deferred);
+    assert!(old.exists() && new.exists());
+    prune(data.path(), now, budget).unwrap();
+    assert!(!old.exists() && new.exists());
+}
+
+#[test]
+fn another_pass_holding_the_maintenance_lock_defers_collection() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data_root(data.path(), false).unwrap();
+    let locks = locks(&root).unwrap();
+    let guard = try_lock(&locks, "maintenance").unwrap().unwrap();
+    let now = SystemTime::now();
+    assert_eq!(
+        super::prune(
+            data.path(),
+            wall(now),
+            BUDGET,
+            None,
+            || -> Option<(HostedTranscriptSessions, ())> {
+                panic!("no roster needed while collection is busy")
+            },
+        )
+        .unwrap(),
+        TranscriptPrune::Deferred
+    );
+    drop(guard);
+    assert_eq!(
+        prune_at(data.path(), wall(now), BUDGET).unwrap(),
+        TranscriptPrune::Complete
+    );
 }
 
 #[test]
@@ -491,19 +883,35 @@ fn collection_skips_locked_conversations_and_revalidates_its_snapshot() {
         name: CLAUDE.into(),
         scopes: Vec::new(),
         latest: SystemTime::UNIX_EPOCH,
-        newest_file: None,
         usage: Usage::default(),
         has_facts: false,
     };
     let (_, scope) = open_scope(&root, BLOCKED_CALLS, CLAUDE).unwrap();
-    inventory(&scope, BLOCKED_CALLS, &mut candidate, now).unwrap();
+    inventory(
+        &scope,
+        BLOCKED_CALLS,
+        &mut candidate,
+        now,
+        &mut AgeEvidence::Trusted,
+    )
+    .unwrap();
     let stop = legacy(data.path(), STOP_MARKERS, CLAUDE, "stop", now);
-    assert!(!candidate.evict(&root, &locks, now, || true).unwrap());
+    assert!(matches!(
+        candidate
+            .evict(&root, &locks, now, || Some((false, ())))
+            .unwrap(),
+        Eviction::Skipped
+    ));
     assert!(blocked.exists() && stop.exists());
 
     fs::remove_dir_all(stop.parent().unwrap()).unwrap();
     let new = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "new block", now);
-    assert!(!candidate.evict(&root, &locks, now, || true).unwrap());
+    assert!(matches!(
+        candidate
+            .evict(&root, &locks, now, || Some((false, ())))
+            .unwrap(),
+        Eviction::Skipped
+    ));
     assert!(blocked.exists() && new.exists());
 }
 
@@ -513,11 +921,14 @@ fn antigravity_replacement_home_does_not_prove_the_original_session_is_missing()
     let provider = tempfile::tempdir().unwrap();
     let home = provider.path().join("antigravity-cli");
     fs::create_dir(&home).unwrap();
-    let inode = fs::metadata(&home).unwrap().ino();
+    let metadata = fs::metadata(&home).unwrap();
+    let inode = metadata.ino();
+    let device = Some(metadata.dev());
     let session = uuid::Uuid::try_parse(AGY).unwrap();
     let source = Source::Antigravity {
         home: home.clone(),
         inode,
+        device,
         session,
     };
     saved::save(
@@ -546,49 +957,116 @@ fn antigravity_replacement_home_does_not_prove_the_original_session_is_missing()
 }
 
 #[test]
+fn an_inode_without_a_matching_device_cannot_prove_absence() {
+    let provider = tempfile::tempdir().unwrap();
+    let system = Root::open(Path::new("/")).unwrap();
+    let home = provider.path();
+    let metadata = fs::metadata(home).unwrap();
+    let session = uuid::Uuid::try_parse(AGY).unwrap();
+    for device in [None, Some(metadata.dev() ^ 1), Some(metadata.dev())] {
+        let claude = Source::Claude {
+            config: home.into(),
+            cwd: "/my/project".into(),
+            inode: Some(metadata.ino()),
+            device,
+        };
+        let antigravity = Source::Antigravity {
+            home: home.into(),
+            inode: metadata.ino(),
+            device,
+            session,
+        };
+        for (provider, scope, source, path) in [
+            (
+                Provider::Claude,
+                CLAUDE,
+                claude,
+                transcript_file(home, "-my-project"),
+            ),
+            (
+                Provider::Antigravity,
+                QUESTION,
+                antigravity,
+                home.join("conversations").join(format!("{session}.db")),
+            ),
+        ] {
+            // With no device, this round trip uses the legacy source format.
+            let source = serde_json::from_slice(&serde_json::to_vec(&source).unwrap()).unwrap();
+            private(&path, b"history", SystemTime::now());
+            assert_eq!(
+                provider.source_presence(&system, scope, &source),
+                TranscriptPresence::Present
+            );
+            fs::remove_file(path).unwrap();
+            let expected = if device == Some(metadata.dev()) {
+                TranscriptPresence::Missing
+            } else {
+                TranscriptPresence::Unknown
+            };
+            assert_eq!(provider.source_presence(&system, scope, &source), expected);
+        }
+    }
+}
+
+#[test]
 fn age_and_quota_skip_hosted_conversations_for_both_providers() {
+    use crate::agent::Provider as AgentProvider;
+
     let data = tempfile::tempdir().unwrap();
     let provider_home = tempfile::tempdir().unwrap();
-    let antigravity = Launch {
-        provider: crate::agent::Provider::Antigravity,
-        recipe: crate::model::LaunchRecipe {
-            program: "agy".into(),
-            arguments: Vec::new(),
-            working_directory: provider_home.path().to_owned(),
-            environment: [("HOME".into(), provider_home.path().to_str().unwrap().into())].into(),
-            unset_environment: Default::default(),
-        },
-        session_id: Some(AGY.into()),
-        draft_model: None,
-    };
-    fs::create_dir_all(provider_home.path().join(".gemini/antigravity-cli")).unwrap();
-    let agy_scope =
-        crate::chat::protocol::acp::hosted_transcript_scope(data.path(), &antigravity).unwrap();
-    let claude = Launch {
-        provider: crate::agent::Provider::Claude,
-        session_id: Some(CLAUDE.into()),
-        ..antigravity.clone()
-    };
     let now = SystemTime::now();
     let old = now - MAX_AGE;
     let blocked = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "blocked", old);
     let stop = legacy(data.path(), STOP_MARKERS, CLAUDE, "stop", old);
-    let question = legacy(data.path(), QUESTIONS, &agy_scope, "answer", old);
-    let closed = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "closed", now);
+    let metadata = fs::metadata(provider_home.path()).unwrap();
+    for (scope, session) in [(QUESTION, AGY), (SECOND_QUESTION, CLAUDE)] {
+        saved::save(
+            data.path(),
+            scope,
+            &Question("answer".into()),
+            Some(&Source::Antigravity {
+                home: provider_home.path().into(),
+                inode: metadata.ino(),
+                device: Some(metadata.dev()),
+                session: uuid::Uuid::try_parse(session).unwrap(),
+            }),
+        )
+        .unwrap();
+    }
+    let question = data.path().join(QUESTIONS).join(QUESTION);
+    let closed = data.path().join(QUESTIONS).join(SECOND_QUESTION);
     stamp_access(&blocked, old);
     stamp_access(&stop, old);
-    stamp_access(&question, old);
-    stamp_access(&closed, now);
-    let launches = [claude, antigravity];
     super::prune(data.path(), wall(now), Usage::default(), None, || {
-        Some(HostedScopes::from_launches(&launches, |launch| {
-            crate::chat::protocol::acp::hosted_transcript_scope(data.path(), launch)
-        }))
+        let mut roster = HostedTranscriptSessions::default();
+        roster.include(AgentProvider::Claude, Some(CLAUDE));
+        roster.include(AgentProvider::Antigravity, Some(AGY));
+        Some((roster, ()))
     })
     .unwrap();
 
     assert!(blocked.exists() && stop.exists() && question.exists());
     assert!(!closed.exists());
+}
+
+#[test]
+fn antigravity_reopen_cannot_lose_a_source_less_scope_to_a_stale_home_hash() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let question = legacy(data.path(), QUESTIONS, QUESTION, "answer", now);
+    stamp_access(&question, now);
+    let inventoried = Cell::new(false);
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        let mut roster = HostedTranscriptSessions::default();
+        if inventoried.replace(true) {
+            roster.include(crate::agent::Provider::Antigravity, Some(AGY));
+        }
+        Some((roster, ()))
+    })
+    .unwrap();
+    assert!(question.exists());
+    prune(data.path(), now, Usage::default()).unwrap();
+    assert!(!question.exists());
 }
 
 #[derive(Serialize, Deserialize)]
@@ -631,11 +1109,17 @@ fn a_concurrent_save_defers_eviction_and_invalidates_the_old_inventory() {
         name: QUESTION.into(),
         scopes: Vec::new(),
         latest: SystemTime::UNIX_EPOCH,
-        newest_file: None,
         usage: Usage::default(),
         has_facts: false,
     };
-    inventory(&scope, QUESTIONS, &mut candidate, now).unwrap();
+    inventory(
+        &scope,
+        QUESTIONS,
+        &mut candidate,
+        now,
+        &mut AgeEvidence::Trusted,
+    )
+    .unwrap();
 
     std::thread::scope(|thread| {
         let (locked, lock_observed) = mpsc::channel();
@@ -655,12 +1139,17 @@ fn a_concurrent_save_defers_eviction_and_invalidates_the_old_inventory() {
         lock_observed
             .recv_timeout(crate::test_timing::EVENTUALLY)
             .unwrap();
-        let during_write = candidate.evict(&root, &locks, now, || true);
+        let during_write = candidate.evict(&root, &locks, now, || Some((false, ())));
         proceed.send(()).unwrap();
         writer.join().unwrap().unwrap();
-        assert!(!during_write.unwrap());
+        assert!(matches!(during_write.unwrap(), Eviction::Skipped));
     });
-    assert!(!candidate.evict(&root, &locks, now, || true).unwrap());
+    assert!(matches!(
+        candidate
+            .evict(&root, &locks, now, || Some((false, ())))
+            .unwrap(),
+        Eviction::Skipped
+    ));
     assert!(old.exists());
     assert_eq!(
         saved::find::<Question>(data.path(), QUESTION, "new").unwrap(),

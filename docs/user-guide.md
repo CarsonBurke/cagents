@@ -1456,7 +1456,11 @@ advertised models and slash commands, compaction
 when advertised, and permission modes; Codex controls depend on the session's
 advertised capabilities, and image attachments need an image-capable model;
 Antigravity offers the models, thinking levels and modes its session lists,
-with approvals, stop, and image attachments when it accepts images.
+with approvals, stop, and image attachments when it accepts images. It also
+offers Always proceed, which Antigravity takes only when it starts: choosing
+it, or leaving it for a mode that asks, restarts Antigravity on the same
+conversation once any running turn ends, and the chat keeps that choice when
+it is reopened.
 Unsupported controls are not offered, and are never imitated with terminal
 keystrokes.
 Usage and cost come from provider reports.

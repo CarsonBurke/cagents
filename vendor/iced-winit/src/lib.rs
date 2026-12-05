@@ -1508,8 +1508,12 @@ async fn run_instance<P>(
                 };
                 // Initiates a drag resize window state when found.
                 if let Some(func) = window.drag_resize_window_func.as_mut() {
-                    if func(window.raw.as_ref(), &event) {
-                        continue;
+                    match func(window.raw.as_ref(), &event) {
+                        drag_resize::Border::Consumed => continue,
+                        drag_resize::Border::Crossed(on) => {
+                            window.cross_resize_border(on);
+                        }
+                        drag_resize::Border::Pass => {}
                     }
                 }
                 match event {
@@ -1538,6 +1542,40 @@ async fn run_instance<P>(
                     ));
                 } else {
                     window.state.update(&program, window.raw.as_ref(), &event);
+
+                    #[cfg(wayland_platform)]
+                    if matches!(
+                        event,
+                        winit::event::WindowEvent::Focused(_)
+                            | winit::event::WindowEvent::ModifiersChanged(_)
+                    ) {
+                        use winit_wayland::WindowExtWayland;
+
+                        let layout = window.raw.keyboard_layout();
+                        let changed = match (&window.keyboard_layout, &layout) {
+                            (Some(old), Some(new)) => !std::sync::Arc::ptr_eq(old, new),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        if changed {
+                            let mapped = layout.as_ref().map(|keys| {
+                                keys.iter()
+                                    .map(|&(physical, base, shifted)| core::keyboard::LayoutKey {
+                                        physical: conversion::physical_key(physical),
+                                        base,
+                                        shifted,
+                                    })
+                                    .collect()
+                            });
+                            window.keyboard_layout = layout;
+                            events.push((
+                                Some(id),
+                                core::Event::Window(core::window::Event::KeyboardLayoutChanged(
+                                    mapped,
+                                )),
+                            ));
+                        }
+                    }
 
                     if let Some(event) = conversion::window_event(
                         event,

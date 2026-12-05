@@ -13205,17 +13205,15 @@ fn diff_fold_row<'a>(
         );
     }
     let expand_all = crate::interaction::tooltip(
-        crate::interaction::hover(
-            widget::button::custom(
-                widget::row::with_children(label)
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-            )
-            .name(format!("Show all {count} unchanged lines"))
-            .class(crate::ui_controls::control_style(false, None))
-            .padding([space::XXS, space::S])
-            .on_press_maybe(action(FoldExpansion::All)),
-        ),
+        widget::button::custom(
+            widget::row::with_children(label)
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .name(format!("Show all {count} unchanged lines"))
+        .class(crate::ui_controls::control_style(false, None))
+        .padding([space::XXS, space::S])
+        .on_press_maybe(action(FoldExpansion::All)),
         format!("Show all {count} lines"),
     );
     widget::container(

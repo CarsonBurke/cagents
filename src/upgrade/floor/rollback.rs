@@ -3,8 +3,6 @@
 use super::*;
 use std::collections::{BTreeSet, HashMap};
 
-const ROLLBACK_DIRECTORY: &str = "rollback-history";
-
 /// Preserve captured pages before a downgrade, while the daemon is stopped
 /// and store maintenance has exclusive access to this installation's state.
 pub fn preserve_for_downgrade() -> Result<(), String> {
@@ -99,8 +97,19 @@ fn restore_record(
     if !history.chats.is_empty() {
         let mut current = read_matching(root, Path::new(&name), &history.source)?
             .unwrap_or_else(|| Record::new(history.source.clone(), Vec::new(), Vec::new()));
+        for saved in std::mem::take(&mut history.exited_queues) {
+            if current
+                .read_queue_companion(root, &saved.current)?
+                .is_none()
+                && history
+                    .read_queue_companion(root, &saved.current)?
+                    .is_none()
+            {
+                history.exited_queues.push(saved);
+            }
+        }
         if add_missing_history(&mut current, history) {
-            write_history(&current, root)?;
+            current.write_with(root, |record| encode_history(record))?;
         }
     }
     // Publish and sync the restored ledger before releasing its backup.
@@ -108,13 +117,17 @@ fn restore_record(
 }
 
 fn write_history(record: &Record, root: &crate::fs_safety::Root) -> Result<(), String> {
+    record.write_encoded_to(root, &encode_history(record)?)
+}
+
+fn encode_history(record: &Record) -> Result<Vec<u8>, String> {
     // These pages already fit when captured. If an older writer added enough
     // same-source evidence to overflow a merge, keep both copies intact.
     let bytes = serde_json::to_vec(record).map_err(|error| error.to_string())?;
     if bytes.len() as u64 > LIMIT {
         return Err("Protected stopped update history exceeds its durable limit".into());
     }
-    record.write_encoded_to(root, &bytes)
+    Ok(bytes)
 }
 
 fn read_matching(
@@ -156,7 +169,12 @@ fn add_missing_history(current: &mut Record, mut history: Record) -> bool {
         .chats
         .iter()
         .filter(|chat| {
-            (!pages.contains(&chat.id) || missing_queues.contains(&chat.id))
+            (!pages.contains(&chat.id)
+                || missing_queues.contains(&chat.id)
+                || history
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.id == chat.id && !current.aliases.contains(alias)))
                 && present
                     .get(&chat.id)
                     .is_none_or(|current| *current == *chat)
@@ -217,13 +235,15 @@ mod tests {
         alias.launch.session_id = None;
         mixed.aliases.push(alias.clone());
         mixed.snapshots = vec![page(&closed), page(&open), page(&unclaimed)];
-        mixed.aliases.push(open.clone());
+        let mut open_alias = open.clone();
+        open_alias.launch.session_id = None;
+        mixed.aliases.push(open_alias.clone());
         let held = ExitedQueue {
             messages: vec![QueuedMessage::new("held".into(), "Survive rollback".into())],
             account_scope: None,
             confirmed_session: open.launch.session_id.clone(),
         };
-        assert!(mixed.retain_exited_queue(&open, held.clone()));
+        assert!(mixed.retain_exited_queue(&open_alias, held.clone()));
         mixed.write_to(&root).unwrap();
         let mut single = Record::new(
             closed_only.proof.clone().unwrap(),
@@ -235,13 +255,23 @@ mod tests {
         single.write_to(&root).unwrap();
 
         preserve_at(directory).unwrap();
+        let backup_directory = directory.join(ROLLBACK_DIRECTORY);
+        let backup_root = open_directory(&backup_directory).unwrap().unwrap();
+        let mut backup = read_source_record(&backup_root, &mixed.source)
+            .unwrap()
+            .unwrap();
+        let mut older_queue = held.clone();
+        older_queue.messages[0].id = "earlier".into();
+        assert!(backup.retain_exited_queue(&open_alias, older_queue));
+        write_history(&backup, &backup_root).unwrap();
+
         // The shipped collector only receives the open allocations. It can
         // rewrite a mixed record or unlink a whole record with closed chats.
         let open_claims = BTreeSet::from([open.id, terminal]);
-        prune_at(directory, &open_claims, |_| false).unwrap();
+        prune_at(directory, || Ok(open_claims.clone()), |_| false).unwrap();
         let mixed_path = directory.join(mixed.file_name().unwrap());
         let mut old_writer = read_record(&root, &mixed_path, true).unwrap();
-        old_writer.exited_queues.clear();
+        old_writer.aliases.clear();
         old_writer.write_to(&root).unwrap();
         let ledger = load_at(directory).unwrap();
         assert!(ledger.source(closed.id).is_none());
@@ -269,7 +299,7 @@ mod tests {
         assert_eq!(
             read_record(&root, &mixed_path, true)
                 .unwrap()
-                .exited_queue(&open)
+                .exited_queue(&root, &open_alias)
                 .unwrap(),
             Some(held)
         );
@@ -286,7 +316,7 @@ mod tests {
             0
         );
 
-        prune_at(directory, &open_claims, |_| false).unwrap();
+        prune_at(directory, || Ok(open_claims.clone()), |_| false).unwrap();
         restore_at(directory, claims).unwrap();
         let ledger = load_at(directory).unwrap();
         assert!(ledger.source(closed.id).is_none());

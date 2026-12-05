@@ -8,11 +8,12 @@ use super::{
 };
 use crate::account::LiveReport;
 use crate::agent::ActivityState;
+use crate::agent_execution::mailbox::{ReceiptLookup, Recognizer as MailboxRecognizer};
 use crate::daemon::owned_children::DetachedWork;
 #[cfg(any(test, feature = "test-support"))]
 pub use std::sync::atomic::AtomicUsize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     io::{Read, Write},
     os::{
         fd::AsRawFd,
@@ -117,6 +118,9 @@ const STARTUP_LIMIT: Duration = Duration::from_secs(300);
 // Pipe EOF may precede the kernel's child-exit publication. Do not turn that
 // short interval into an uncertain provider owner, or wait for a live writer.
 pub(super) const PROTOCOL_EXIT_GRACE: Duration = Duration::from_millis(100);
+/// How long a provider whose input closed for a restart may take to exit on
+/// its own, saving its conversation, before it is stopped.
+const RESTART_EXIT_GRACE: Duration = Duration::from_secs(2);
 const PRESENT_INTERVAL: Duration = Duration::from_millis(50);
 /// Frames parsed per poll iteration: bounded so a provider flood cannot starve
 /// the stdin writer or queued UI commands.
@@ -634,8 +638,9 @@ struct Inner {
     native_exit_pending: Arc<AtomicBool>,
     history_only: bool,
     provider_process: Arc<Mutex<Option<crate::daemon::holder_registry::Process>>>,
-    delegation_restriction: Option<&'static str>,
-    antigravity_startup_policy: Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
+    /// The running process's launch policy. A restart in a new permission
+    /// mode replaces it; see [`Adapter::take_restart`].
+    provider_policy: Arc<Mutex<ProviderPolicy>>,
     stopped_antigravity_policy:
         Arc<Mutex<Option<super::protocol::acp::antigravity::StartupPermissionPolicy>>>,
     /// Milliseconds a launched server spent blocked behind another process's
@@ -645,6 +650,23 @@ struct Inner {
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(test), allow(dead_code))]
     idle_frame_buffer_capacity: Arc<AtomicUsize>,
+}
+
+/// What a running provider process was launched to allow.
+#[derive(Clone, Default)]
+pub(super) struct ProviderPolicy {
+    pub(super) delegation_restriction: Option<&'static str>,
+    pub(super) antigravity_startup:
+        Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
+}
+
+impl ProviderPolicy {
+    fn of(adapter: &dyn Adapter) -> Self {
+        Self {
+            delegation_restriction: adapter.delegation_restriction(),
+            antigravity_startup: adapter.antigravity_startup_policy(),
+        }
+    }
 }
 
 enum NativeOwnership {
@@ -861,7 +883,7 @@ impl LocalHandle {
         mut spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
-        store: Store,
+        mut store: Store,
         session_id: Option<String>,
         ownership: Option<NativeOwnership>,
         launch_account_scope: Option<crate::account::scope::LaunchAccountScope>,
@@ -1008,7 +1030,10 @@ impl LocalHandle {
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let stopped_antigravity_policy = Arc::new(Mutex::new(None));
+        let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref())));
         let cache_reader = store.reader();
+        let mut receipt_retries = ReceiptRetries::default();
+        receipt_retries.defer(std::mem::take(&mut store.startup_receipt_retries));
         let store = Arc::new(Mutex::new(store));
         let agent_addresses = AgentAddresses::default();
         let prompt_cache = PromptCache::default();
@@ -1065,8 +1090,7 @@ impl LocalHandle {
             native_exit_pending: native_exit_pending.clone(),
             history_only: matches!(spec.transport, TransportSpec::History),
             provider_process: provider_process.clone(),
-            delegation_restriction: adapter.delegation_restriction(),
-            antigravity_startup_policy: adapter.antigravity_startup_policy(),
+            provider_policy: provider_policy.clone(),
             stopped_antigravity_policy: stopped_antigravity_policy.clone(),
             startup_lock_wait: startup_lock_wait.clone(),
             launch_account_scope: captured_scope,
@@ -1085,6 +1109,7 @@ impl LocalHandle {
             .spawn(move || {
                 let _owned_socket = owned_socket;
                 let mut actor = Actor {
+                    restart: None,
                     launch_context: spec.execution.clone(),
                     launch_account_scope,
                     working_directory: spec.working_directory.clone(),
@@ -1107,6 +1132,8 @@ impl LocalHandle {
                     courier_steerable,
                     compaction_receipts,
                     tracked_compaction: None,
+                    messages: spec.messages.clone(),
+                    receipt_retries,
                     store,
                     visible,
                     observe_next,
@@ -1165,6 +1192,8 @@ impl LocalHandle {
                             let _ = started.send(Err("Provider startup was cancelled".to_string()));
                             return Ok(());
                         }
+                        // A restart in a new permission mode spawns again.
+                        let respawn_wake = scope_wake.as_ref().and_then(|wake| wake.try_clone().ok());
                         let child = if actor.native_holder.is_some() {
                             Ok(None)
                         } else {
@@ -1194,7 +1223,25 @@ impl LocalHandle {
                                 await_history_release(&spec.working_directory);
                                 actor.run_history(initial)
                             }
-                            TransportSpec::JsonLines => actor.run(initial),
+                            TransportSpec::JsonLines => {
+                                let mut spec = spec.clone();
+                                let mut initial = initial;
+                                loop {
+                                    actor.run(initial)?;
+                                    let Some(restart) = actor.restart.take() else {
+                                        break Ok(());
+                                    };
+                                    initial = actor.restart_provider(
+                                        &mut spec,
+                                        restart,
+                                        respawn_wake
+                                            .as_ref()
+                                            .and_then(|wake| wake.try_clone().ok()),
+                                        &provider_process,
+                                        &provider_policy,
+                                    )?;
+                                }
+                            }
                             TransportSpec::UnixWebSocket {
                                 socket,
                                 device,
@@ -1401,10 +1448,7 @@ impl LocalHandle {
                 // notification lets a reader fetch it. A detached or
                 // unproved process might still consume its own queue.
                 if had_provider && direct_closed && native_closed && !preserve_holder {
-                    *exited_recovery_queue
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) =
-                        actor.adapter.recovery_queue().map(Arc::from);
+                    actor.recover_exited_queue(&exited_recovery_queue);
                 }
                 if let Some(reply) = actor.courier_reply.take() {
                     let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
@@ -1431,6 +1475,8 @@ impl LocalHandle {
                     });
                     let _ = reply.send(outcome);
                 }
+                // A provider can exit before the normal retry deadline.
+                actor.finish_receipt_retries();
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
                 });
@@ -2810,9 +2856,8 @@ fn preflight_inner(
         store.follow();
     }
     store.file_cwd = Some(spec.working_directory.clone());
-    store.recognize_messages(spec.messages.clone());
     let mut metadata = Vec::new();
-    for event in initial.events.drain(..) {
+    for mut event in initial.events.drain(..) {
         if let Event::Error {
             message,
             fatal: true,
@@ -2820,6 +2865,8 @@ fn preflight_inner(
         {
             return Err(SetupError::Invalid(message.clone()));
         }
+        let lookup = recognize_event(spec.messages.as_deref(), &mut event);
+        store.startup_receipt_retries.extend(lookup.pending);
         metadata.extend(store.apply_for_start(event)?);
     }
     let mut count = ByteCounter(0);
@@ -3357,7 +3404,12 @@ struct QueuedWrite {
     bytes: Vec<u8>,
     /// See [`Adapter::expendable_write`].
     expendable: bool,
-    queued_turn_prompt: bool,
+    queued_turn: Option<QueuedPromptWrite>,
+}
+
+struct QueuedPromptWrite {
+    request: u64,
+    item_ids: Vec<String>,
 }
 
 /// How long a closed provider's output is read for after it exits, for
@@ -3390,6 +3442,9 @@ fn limit_to_buffered_pipe_bytes(
 }
 
 struct Actor {
+    /// A restart the adapter asked for, which ends [`Actor::run`] for the
+    /// worker to carry out; see [`Adapter::take_restart`].
+    restart: Option<super::protocol::ProviderRestart>,
     launch_account_scope: Option<crate::account::scope::LaunchAccountScope>,
     launch_context: Option<Arc<super::protocol::ExecutionContext>>,
     working_directory: std::path::PathBuf,
@@ -3414,6 +3469,8 @@ struct Actor {
     courier_steerable: Arc<AtomicBool>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     tracked_compaction: Option<uuid::Uuid>,
+    messages: Option<Arc<MailboxRecognizer>>,
+    receipt_retries: ReceiptRetries,
     store: Arc<Mutex<Store>>,
     visible: Arc<AtomicBool>,
     observe_next: Arc<AtomicBool>,
@@ -3749,10 +3806,85 @@ fn accepts_courier_steer(state: &Snapshot) -> bool {
         && state.capabilities.steer
 }
 
+fn recognize_prompts<'a>(
+    messages: Option<&MailboxRecognizer>,
+    items: impl Iterator<Item = &'a mut super::Item>,
+) -> ReceiptLookup {
+    let items =
+        items.filter_map(|item| (!crate::chat::recognize_internal_prompt(item)).then_some(item));
+    if let Some(messages) = messages {
+        messages.recognize_history(items)
+    } else {
+        items.for_each(drop);
+        ReceiptLookup::default()
+    }
+}
+
+fn recognize_event(messages: Option<&MailboxRecognizer>, event: &mut Event) -> ReceiptLookup {
+    match event {
+        Event::Item(item) => recognize_prompts(messages, std::iter::once(item)),
+        Event::History { items, .. } | Event::LatestHistory { items, .. } => {
+            recognize_prompts(messages, items.iter_mut())
+        }
+        _ => ReceiptLookup::default(),
+    }
+}
+
+#[derive(Clone)]
+struct ReceiptRetries {
+    pending: HashSet<String>,
+    at: Option<Instant>,
+    delay: Duration,
+}
+
+impl Default for ReceiptRetries {
+    fn default() -> Self {
+        Self {
+            pending: HashSet::new(),
+            at: None,
+            delay: Self::INTERVAL,
+        }
+    }
+}
+
+impl ReceiptRetries {
+    const INTERVAL: Duration = Duration::from_secs(1);
+    const MAX_INTERVAL: Duration = Duration::from_secs(32);
+
+    fn defer(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.pending.extend(ids);
+        if !self.pending.is_empty() {
+            self.at
+                .get_or_insert_with(|| Instant::now() + Self::INTERVAL);
+        }
+    }
+
+    fn observe_lookup(&mut self, lookup: ReceiptLookup, now: Instant) {
+        self.defer(lookup.pending);
+        if lookup.succeeded && !self.pending.is_empty() {
+            self.delay = Self::INTERVAL;
+            self.at = Some(now);
+        }
+    }
+
+    fn poll_timeout(&self, timeout: i32, now: Instant) -> i32 {
+        Actor::poll_timeout_at(timeout, self.at, now)
+    }
+
+    fn reschedule(&mut self, now: Instant, stalled: bool) {
+        self.delay = if stalled && !self.pending.is_empty() {
+            (self.delay * 2).min(Self::MAX_INTERVAL)
+        } else {
+            Self::INTERVAL
+        };
+        self.at = (!self.pending.is_empty()).then(|| now + self.delay);
+    }
+}
+
 impl Actor {
-    fn poll_timeout_at(timeout: i32, deadline: Option<Instant>) -> i32 {
+    fn poll_timeout_at(timeout: i32, deadline: Option<Instant>, now: Instant) -> i32 {
         let Some(at) = deadline else { return timeout };
-        let delay = at.saturating_duration_since(Instant::now());
+        let delay = at.saturating_duration_since(now);
         let millis = delay.as_nanos().div_ceil(1_000_000);
         let retry = i32::try_from(millis).unwrap_or(i32::MAX);
         if timeout < 0 {
@@ -3762,14 +3894,127 @@ impl Actor {
         }
     }
 
+    fn retry_receipts(&mut self) {
+        if self
+            .receipt_retries
+            .at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            let stalled = !self.retry_receipt_batch();
+            self.receipt_retries.reschedule(Instant::now(), stalled);
+        }
+    }
+
+    fn finish_receipt_retries(&mut self) {
+        // Try each pending batch while the cache and receipts are readable.
+        // A locked database must cost at most one wait during shutdown.
+        while !self.receipt_retries.pending.is_empty() {
+            if !self.retry_receipt_batch() {
+                break;
+            }
+        }
+    }
+
+    /// Whether the batch finished without a read or write failure.
+    fn retry_receipt_batch(&mut self) -> bool {
+        match self.retry_receipts_inner() {
+            Ok(complete) => complete,
+            Err(error) => {
+                tracing::debug!(%error, "could not update courier prompts in the transcript cache");
+                false
+            }
+        }
+    }
+
+    fn retry_receipts_inner(&mut self) -> Result<bool, String> {
+        let Some(messages) = &self.messages else {
+            self.receipt_retries.pending.clear();
+            return Ok(true);
+        };
+        let reader = self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reader();
+        let mut checked = Vec::new();
+        let mut items = match reader.receipt_candidates(&self.receipt_retries.pending, &mut checked)
+        {
+            Ok(items) => items,
+            // A busy or unavailable cache may recover; keep the batch for
+            // the backoff. Only an invalid cache drops it.
+            Err(error @ (store::StoreError::Contended(_) | store::StoreError::Unavailable(_))) => {
+                return Err(error.into());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot read courier prompts in transcript cache");
+                let settled = {
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let pending = state.notification_preview.pending_receipt().is_some();
+                    if pending {
+                        Arc::make_mut(&mut state.notification_preview).settle_receipt(None);
+                    }
+                    pending
+                };
+                if settled {
+                    // Watchers must stop showing the awaiting label.
+                    self.touch();
+                    self.publish_activity();
+                }
+                self.receipt_retries.pending.clear();
+                return Ok(true);
+            }
+        };
+        let lookup = messages.recognize_history(&mut items);
+        // Only the actor commits provider items. The transcript may move
+        // while receipts are checked, but the cached rows keep their IDs.
+        let store = self.store.clone();
+        let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut changed = false;
+        let result = items
+            .into_iter()
+            .filter(|item| matches!(item.content, ItemContent::Delivery { .. }))
+            .try_for_each(|item| {
+                changed |= store.replace_recognized_receipt(item)?;
+                Ok::<_, String>(())
+            });
+        if result.is_ok() {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(id) = state.notification_preview.pending_receipt()
+                && checked.iter().any(|checked| checked == id)
+                && !lookup.pending.iter().any(|pending| pending == id)
+            {
+                let delivery = store.recognized_receipt_content(id);
+                Arc::make_mut(&mut state.notification_preview).settle_receipt(delivery.as_ref());
+                changed = true;
+            }
+        }
+        if changed {
+            // The replacement must enter the window at its new generation.
+            self.touch();
+        }
+        drop(store);
+        if changed {
+            self.publish_activity();
+        }
+        result?;
+        for id in checked {
+            self.receipt_retries.pending.remove(&id);
+        }
+        let complete = lookup.pending.is_empty();
+        self.receipt_retries.pending.extend(lookup.pending);
+        Ok(complete)
+    }
+
     fn metadata_poll(&self, timeout: i32) -> ([libc::pollfd; 2], i32) {
+        let now = Instant::now();
         let wake = self.adapter.metadata_wake().unwrap_or_default();
         let watches = wake.watches.map(|watch| libc::pollfd {
             fd: watch.map_or(-1, |fd| fd.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
         });
-        (watches, Self::poll_timeout_at(timeout, wake.retry_at))
+        let timeout = self.receipt_retries.poll_timeout(timeout, now);
+        (watches, Self::poll_timeout_at(timeout, wake.retry_at, now))
     }
 
     fn refresh_metadata(&mut self, changed: bool) -> Result<(), String> {
@@ -3797,6 +4042,7 @@ impl Actor {
             if !self.pending.is_empty() {
                 return Err("History reader attempted a provider write".into());
             }
+            self.retry_receipts();
             if self.dirty && self.visible.load(Ordering::Acquire) {
                 self.dirty = false;
                 (self.notify)(Update::Presentation);
@@ -3828,6 +4074,64 @@ impl Actor {
         }
         Ok(())
     }
+    /// Replaces the provider process with one launched for `restart`'s mode,
+    /// which resumes the same conversation. The handle, transcript and
+    /// subscribers stay; only the process and its adapter are new.
+    fn restart_provider(
+        &mut self,
+        spec: &mut ProcessSpec,
+        restart: super::protocol::ProviderRestart,
+        wake: Option<UnixStream>,
+        provider_process: &Mutex<Option<crate::daemon::holder_registry::Process>>,
+        provider_policy: &Mutex<ProviderPolicy>,
+    ) -> Result<Step, String> {
+        let mut arguments = spec.arguments.clone();
+        let applied = restart.apply(&mut arguments);
+        let super::protocol::ProviderRestart {
+            adapter, initial, ..
+        } = restart;
+        // The new adapter holds the conversation's queue from here, so a
+        // failure below leaves it for the exited actor's recovery.
+        self.adapter = adapter;
+        applied?;
+        // The old process stops before a new one opens the same
+        // conversation: its input has closed, so it may finish writing the
+        // conversation first. A guard that cannot prove it stopped stays
+        // here, so the actor's teardown reports it.
+        if let Some(child) = self.child.as_mut() {
+            child
+                .observe_exit_within(RESTART_EXIT_GRACE)
+                .and_then(|_| child.terminate())
+                .map_err(|error| {
+                    format!(
+                        "The provider could not be stopped to change its permission mode: {error}"
+                    )
+                })?;
+        }
+        self.stdout_reserve = None;
+        spec.arguments = arguments;
+        self.output.clear();
+        self.scanned = 0;
+        self.pending.clear();
+        self.offset = 0;
+        self.queued = 0;
+        self.stderr.clear();
+        self.first_frame = false;
+        self.output_read = false;
+        self.write_started = None;
+        self.started = Instant::now();
+        let child = spawn_provider(spec, &self.stop, wake, self.adapter.needs_private_temp())?
+            .ok_or("Provider process unavailable")?;
+        *provider_process.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+            crate::daemon::holder_registry::Process::read(child.child.id() as i32)
+                .map_err(|error| error.to_string())?,
+        );
+        self.child = Some(child);
+        *provider_policy.lock().unwrap_or_else(|p| p.into_inner()) =
+            ProviderPolicy::of(self.adapter.as_ref());
+        Ok(initial)
+    }
+
     fn run(&mut self, initial: Step) -> Result<(), String> {
         let child = self.child.as_mut().ok_or("Provider process unavailable")?;
         let exit_fd = child.identity.exit_readiness().as_raw_fd();
@@ -4044,6 +4348,33 @@ impl Actor {
             if !frames_ready {
                 self.refresh_metadata(std::mem::take(&mut metadata_changed))?;
             }
+            // A permission mode the process can only take at launch restarts
+            // it, once nothing is in flight to it or from it.
+            if !frames_ready
+                && !provider_exited
+                && closing.is_none()
+                && stdin_closed.is_none()
+                && self.pending.is_empty()
+                && self.output.is_empty()
+                && !self.stop.load(Ordering::Acquire)
+                && let Some(restart) = self.adapter.take_restart()
+            {
+                match restart {
+                    Ok(restart) => {
+                        self.restart = Some(restart);
+                        return Ok(());
+                    }
+                    // The process stays in its mode; what was queued behind
+                    // the turn the change waited on goes now.
+                    Err(message) => self.provider_step(Step {
+                        events: vec![Event::Error {
+                            message,
+                            fatal: false,
+                        }],
+                        ..Step::default()
+                    })?,
+                }
+            }
             // Only a genuinely incomplete line is on the framing deadline.
             if provider_exited || frames_ready || self.output.is_empty() {
                 partial_started = None;
@@ -4152,6 +4483,7 @@ impl Actor {
             {
                 self.step(step)?;
             }
+            self.retry_receipts();
             if self.dirty
                 && self.visible.load(Ordering::Acquire)
                 && self.last_present.elapsed() >= PRESENT_INTERVAL
@@ -4179,7 +4511,11 @@ impl Actor {
                 -1
             };
             let ([first, second], poll_timeout) = self.metadata_poll(timeout);
-            let poll_timeout = Self::poll_timeout_at(poll_timeout, self.adapter.outcome_deadline());
+            let poll_timeout = Self::poll_timeout_at(
+                poll_timeout,
+                self.adapter.outcome_deadline(),
+                Instant::now(),
+            );
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
@@ -4283,8 +4619,8 @@ impl Actor {
                         self.offset += n;
                         self.queued -= n;
                         if self.offset == write.bytes.len() {
-                            if write.queued_turn_prompt {
-                                self.adapter.queued_turn_written();
+                            if let Some(prompt) = &write.queued_turn {
+                                self.adapter.queued_turn_written(prompt.request);
                             }
                             self.pending.pop_front();
                             self.offset = 0;
@@ -5169,6 +5505,7 @@ impl Actor {
             suppress_current_notification: false,
             detached_turn_content: None,
             execution_without_usage: None,
+            execution_capture: None,
         } = step
         else {
             return Err("Unexpected provider effects in an ACP queued turn".into());
@@ -5177,9 +5514,12 @@ impl Actor {
             .iter()
             .enumerate()
             .filter(|(_, frame)| frame["method"] == "session/prompt");
-        let Some((prompt, _)) = prompts.next() else {
+        let Some((prompt, frame)) = prompts.next() else {
             return Err("Missing prompt write for the ACP queued turn".into());
         };
+        let request = frame["id"]
+            .as_u64()
+            .ok_or("Missing prompt request ID for the ACP queued turn")?;
         if prompts.next().is_some() {
             return Err("Multiple prompt writes for the ACP queued turn".into());
         }
@@ -5189,23 +5529,27 @@ impl Actor {
         let applied = self
             .stage_writes(writes)
             .and_then(|()| self.publish_queued_turn(events));
-        if let Err(error) = applied {
-            // The actor has not reached the transport. Drop the entire
-            // successor suffix and retain its exact input for recovery.
-            self.pending.truncate(pending_len);
-            self.queued = queued;
-            self.write_started = write_started;
-            return Err(error);
-        }
+        let item_ids = match applied {
+            Ok(item_ids) => item_ids,
+            Err(error) => {
+                // The actor has not reached the transport. Drop the entire
+                // successor suffix and retain its exact input for recovery.
+                self.pending.truncate(pending_len);
+                self.queued = queued;
+                self.write_started = write_started;
+                return Err(error);
+            }
+        };
         // The prompt can be between older control writes and optional title
         // requests. Only its final byte discharges the recovery receipt.
         let write = &mut self.pending[pending_len + prompt];
         debug_assert!(!write.expendable);
-        write.queued_turn_prompt = true;
+        write.queued_turn = Some(QueuedPromptWrite { request, item_ids });
         Ok(())
     }
 
-    fn publish_queued_turn(&mut self, events: Vec<Event>) -> Result<(), String> {
+    fn publish_queued_turn(&mut self, mut events: Vec<Event>) -> Result<Vec<String>, String> {
+        self.recognize_live_items(&mut events);
         let store = self.store.clone();
         let state = self.state.clone();
         let mut preview = state
@@ -5214,10 +5558,11 @@ impl Actor {
             .notification_preview
             .as_ref()
             .clone();
-        let (name_changed, error_changed) = {
+        let (name_changed, error_changed, item_ids) = {
             let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
-            let (queue, events) =
-                store.apply_queued_turn(events, |event| preview.observe(event))?;
+            let (queue, events, item_ids) = store.apply_queued_turn(events, |event| {
+                super::notification::observe(&mut preview, event, &self.receipt_retries.pending);
+            })?;
             // Readers acquire Store before state. Publish the queue and the
             // successor's turn boundary with the committed transcript.
             let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -5231,11 +5576,51 @@ impl Actor {
                 name_changed |= self.project_resident_event(&mut state, event, true);
             }
             self.resident_dirty |= self.retained_observer.is_some();
-            (name_changed, self.account_projection(&mut state))
+            (name_changed, self.account_projection(&mut state), item_ids)
         };
         self.notify_projection(name_changed, error_changed);
         self.publish_activity();
-        Ok(())
+        Ok(item_ids)
+    }
+
+    fn recover_exited_queue(&mut self, recovery: &Mutex<Option<Arc<[super::QueuedMessage]>>>) {
+        let queue = self.adapter.recovery_queue().map(Arc::from);
+        let ids: Vec<_> = self
+            .pending
+            .iter_mut()
+            .filter_map(|write| write.queued_turn.take())
+            .flat_map(|prompt| prompt.item_ids)
+            .collect();
+        let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        // Publish the recovery receipt under the same Store lock used by
+        // snapshot readers. Completed frames have already been popped from
+        // the write queue, leaving only the row IDs of incomplete frames.
+        let removal = if ids.is_empty() {
+            Ok(())
+        } else {
+            store.apply(Event::ItemsRemoved { ids }).map(|_| ())
+        };
+        *recovery.lock().unwrap_or_else(|p| p.into_inner()) = queue;
+        drop(store);
+        if let Err(error) = removal {
+            tracing::warn!(%error, "undelivered queued rows could not be removed");
+            let warning =
+                "The transcript may still show queued messages that did not reach the agent.";
+            let message = self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .error
+                .as_ref()
+                .map_or_else(
+                    || warning.to_owned(),
+                    |cause| format!("{warning}\n\n{cause}"),
+                );
+            self.apply(Event::Error {
+                message,
+                fatal: false,
+            });
+        }
     }
 
     fn stage_writes(&mut self, writes: Vec<serde_json::Value>) -> Result<(), String> {
@@ -5276,13 +5661,39 @@ impl Actor {
             self.pending.push_back(QueuedWrite {
                 bytes,
                 expendable,
-                queued_turn_prompt: false,
+                queued_turn: None,
             });
             if self.write_started.is_none() {
                 self.write_started = Some(Instant::now());
             }
         }
         Ok(())
+    }
+
+    fn recognize_live_items(&mut self, events: &mut [Event]) {
+        let items = events.iter_mut().filter_map(|event| match event {
+            Event::Item(item) if item.role == super::Role::User => Some(item),
+            _ => None,
+        });
+        let lookup = recognize_prompts(self.messages.as_deref(), items);
+        self.receipt_retries.observe_lookup(lookup, Instant::now());
+    }
+
+    fn settle_execution(
+        &mut self,
+        run: crate::model::RunId,
+        without_usage: Option<crate::model::RunId>,
+    ) -> Result<(), String> {
+        let usage = if without_usage == Some(run) {
+            Default::default()
+        } else {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .usage
+                .clone()
+        };
+        self.execution.settle(run, usage)
     }
 
     /// Applies one frame. `confirmed` is the conversation identity the
@@ -5296,34 +5707,71 @@ impl Actor {
         // preview to the notifications this frame sends, reads it as the
         // transcript shows it: a prompt cagents or another agent sent is
         // theirs, never the person's words.
-        let mut user_items = step.events.iter_mut().filter_map(|event| match event {
-            Event::Item(item) if item.role == super::Role::User => Some(item),
-            _ => None,
-        });
-        if let Some(first) = user_items.next() {
-            let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-            std::iter::once(first)
-                .chain(user_items)
-                .for_each(|item| store.recognize(item));
-        }
+        self.recognize_live_items(&mut step.events);
         if let Some(outcome) = step.compaction {
             self.settle_compaction(outcome);
         }
         let suppress_current_notification = step.suppress_current_notification;
-        if !suppress_current_notification && let Some(preview) = &step.notification_preview {
-            let mut preview = preview.clone();
+        if !suppress_current_notification && let Some(mut preview) = step.notification_preview {
+            let mut pending = None;
             preview.open_frames(|item| {
-                self.store
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .recognize(item)
+                if crate::chat::recognize_internal_prompt(item) || self.messages.is_none() {
+                    return;
+                }
+                // Codex can transfer a preview from a frame already committed
+                // to the transcript. Use its classification, including a
+                // completed retry, without reading the receipt database again.
+                let live = step.events.iter().find_map(|event| match event {
+                    Event::Item(live) if live.id == item.id && live.role == item.role => Some(live),
+                    _ => None,
+                });
+                let delivery = match live.map(|live| &live.content) {
+                    Some(ItemContent::Delivery {
+                        kind,
+                        from,
+                        sender,
+                        summary,
+                        ..
+                    }) => Some(ItemContent::Delivery {
+                        kind: *kind,
+                        from: from.clone(),
+                        sender: sender.clone(),
+                        summary: summary.clone(),
+                        body: String::new(),
+                    }),
+                    Some(_) => None,
+                    None => self
+                        .store
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .recognized_receipt_content(&item.id),
+                };
+                if let Some(delivery) = delivery {
+                    item.content = delivery;
+                } else if self.receipt_retries.pending.contains(&item.id)
+                    && crate::agent_execution::mailbox::may_need_receipt(item)
+                {
+                    pending = Some(item.clone());
+                }
             });
+            if let Some(item) = pending {
+                preview.defer_receipt(&item);
+            }
             self.state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .notification_preview = Arc::new(preview);
         }
         self.stage_writes(step.writes)?;
+        use super::protocol::ExecutionCapture;
+        let provisional = matches!(step.execution_capture, Some(ExecutionCapture::Provisional));
+        match step.execution_capture {
+            Some(ExecutionCapture::Confirm(run)) => self.execution.set_provisional(run, false)?,
+            Some(ExecutionCapture::Discard { run, diagnostic }) => {
+                self.execution.discard_capture(run, diagnostic)?;
+            }
+            Some(ExecutionCapture::Provisional) | None => {}
+        }
         let execution_scope = step.events.iter().find_map(|event| match event {
             Event::Execution {
                 run,
@@ -5332,6 +5780,7 @@ impl Actor {
             _ => None,
         });
         let mut execution_events = Vec::new();
+        let mut interrupted_executions = HashSet::new();
         let mut addresses = Vec::new();
         let mut frame_contents = if !suppress_current_notification
             && step
@@ -5343,7 +5792,7 @@ impl Actor {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 super::notification::FrameContext::capture(&state)
             };
-            frame_context.project(&step.events)
+            frame_context.project(&step.events, &self.receipt_retries.pending)
         } else {
             Default::default()
         };
@@ -5351,7 +5800,9 @@ impl Actor {
         // Stop further Store writes, then report the original error after
         // this bounded frame's semantic proof has been published.
         let mut frame_error = None;
-        if let Some(append) = step.history_append {
+        if let Some(mut append) = step.history_append {
+            let lookup = recognize_prompts(self.messages.as_deref(), append.items.iter_mut());
+            self.receipt_retries.observe_lookup(lookup, Instant::now());
             let result = self
                 .store
                 .lock()
@@ -5369,7 +5820,7 @@ impl Actor {
                 Err(error) => frame_error = Some(error),
             }
         }
-        for event in step.events {
+        for mut event in step.events {
             if suppress_current_notification
                 && let Event::TurnFinished {
                     key: Some(key),
@@ -5403,6 +5854,9 @@ impl Actor {
                 match event {
                     ProviderEvent::Started { key } => {
                         let update = self.execution.start(run, key)?;
+                        if provisional {
+                            self.execution.set_provisional(run, true)?;
+                        }
                         (self.notify)(Update::Execution { run, update });
                     }
                     ProviderEvent::Finished {
@@ -5410,14 +5864,9 @@ impl Actor {
                     } => {
                         // Capture the old conversation's usage before a
                         // following Reset or Session can replace it.
-                        let usage = self
-                            .state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .usage
-                            .clone();
-                        self.execution.settle(run, usage)?;
+                        self.settle_execution(run, step.execution_without_usage)?;
                         let update = self.execution.finish(run, Kind::Interrupted)?;
+                        interrupted_executions.insert(run);
                         (self.notify)(Update::Execution { run, update });
                     }
                     event => execution_events.push((run, event)),
@@ -5490,7 +5939,11 @@ impl Actor {
                 )
             {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                Arc::make_mut(&mut state.notification_preview).observe(&event);
+                super::notification::observe(
+                    Arc::make_mut(&mut state.notification_preview),
+                    &event,
+                    &self.receipt_retries.pending,
+                );
             }
             // Only clone semantic metadata, never transcript/tool bodies.
             let authority = matches!(
@@ -5506,6 +5959,10 @@ impl Actor {
             let events = if frame_error.is_some() {
                 None
             } else {
+                if matches!(event, Event::History { .. } | Event::LatestHistory { .. }) {
+                    let lookup = recognize_event(self.messages.as_deref(), &mut event);
+                    self.receipt_retries.observe_lookup(lookup, Instant::now());
+                }
                 match self
                     .store
                     .lock()
@@ -5591,16 +6048,10 @@ impl Actor {
         for (run, event) in execution_events {
             match event {
                 crate::agent_execution::ProviderEvent::Settled => {
-                    let usage = if step.execution_without_usage == Some(run) {
-                        Default::default()
-                    } else {
-                        self.state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .usage
-                            .clone()
-                    };
-                    self.execution.settle(run, usage)?;
+                    // An inline interruption already froze and published this run.
+                    if !interrupted_executions.contains(&run) {
+                        self.settle_execution(run, step.execution_without_usage)?;
+                    }
                 }
                 crate::agent_execution::ProviderEvent::Finished { outcome } => {
                     let update = self.execution.finish(run, outcome)?;

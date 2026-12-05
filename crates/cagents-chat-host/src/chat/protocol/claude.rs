@@ -59,6 +59,7 @@ const MAX_DOCUMENT: u64 = ATTACHMENTS.max_file_bytes.unwrap();
 const MAX_PAYLOAD: usize = 30 * 1024 * 1024;
 const HISTORY_PAGE: u64 = 4 * 1024 * 1024;
 const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
+const IDLE_RESULT_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How much of each recorded background task's summary a restored history
@@ -1139,6 +1140,12 @@ struct Claude {
     /// The published start of the current result-delimited turn. Busy may
     /// stay true between turns while background permission decisions remain.
     turn_start: TurnStart,
+    /// The command that owns this result, even after the start is confirmed.
+    turn_prompt: Option<String>,
+    /// An idle observation can race an input crossing the transport or a
+    /// result arriving. Give either event time to resolve the ambiguity.
+    idle_result_deadline: Option<Instant>,
+    retired_prompts: VecDeque<String>,
     root_message_starts: VecDeque<[u8; 32]>,
     root_results: VecDeque<[u8; 32]>,
     deferred_attention: HashMap<u64, DeferredAttention>,
@@ -1724,40 +1731,112 @@ impl Claude {
         } else {
             Kind::Failed
         };
-        let run = self.execution.take();
-        if let Some(run) = run {
-            RunActivity::Scope.publish(run, &mut step.events);
-        }
-        if outcome == Kind::Failed {
+        let reason = (outcome == Kind::Failed).then(|| {
             let error = &frame["error"];
-            let message = error
+            error
                 .as_str()
                 .or_else(|| error["message"].as_str())
                 .filter(|message| !message.trim().is_empty())
                 .map_or_else(
                     || format!("Claude {state} the message before it started"),
                     str::to_owned,
-                );
+                )
+        });
+        self.finish_without_result(id, outcome, reason, format!("Claude command {state}"), step);
+    }
+
+    fn finish_without_result(
+        &mut self,
+        id: &str,
+        outcome: crate::notifications::Kind,
+        reason: Option<String>,
+        detail: String,
+        step: &mut Step,
+    ) {
+        use crate::notifications::Kind;
+
+        let run = self.execution.take();
+        if let Some(run) = run {
+            RunActivity::Scope.publish(run, &mut step.events);
+            if !self.turn_start.is_confirmed() {
+                step.execution_without_usage = Some(run);
+            }
+        }
+        if let Some(message) = reason {
             step.events.push(Event::Error {
                 message,
                 fatal: false,
             });
         }
         TurnBoundary::Settled.publish(&mut step.events);
-        if let Some(run) = run {
+        if let Some(run) = run
+            && outcome != Kind::Interrupted
+        {
             RunActivity::Settled.publish(run, &mut step.events);
         }
         publish_turn_outcome(Some(format!("claude:{id}")), outcome, run, step);
         self.clear_between_turn_interrupts();
         self.advance_attention_generation();
+        self.activity.end_turn();
         self.turn_carriers = Default::default();
         self.activity.set_compacting(false);
         self.awaiting_courier = self.courier_held();
         self.status(
             !self.pending.is_empty() || self.awaiting_courier,
-            format!("Claude command {state}"),
+            detail,
             step,
         );
+    }
+
+    fn can_recover_idle_prompt(&self) -> bool {
+        self.turn_prompt.is_some()
+            && self.pending.is_empty()
+            && !self.awaiting_courier
+            && !self.courier_held()
+            && self.hand_over.is_none()
+            && !self.activity.is_compacting()
+    }
+
+    fn retire_turn_submission(&mut self, step: &mut Step) {
+        let Some(id) = self.turn_prompt.as_deref() else {
+            return;
+        };
+        self.submissions.remove(id);
+        let previous_len = self.queued.len();
+        self.queued.retain(|queued| queued.id != id);
+        if self.queued.len() != previous_len {
+            step.events.push(Event::QueueChanged(self.queued.clone()));
+        }
+    }
+
+    fn expire_idle_prompt(&mut self) -> Option<Step> {
+        if !self.can_recover_idle_prompt() {
+            return None;
+        }
+        let id = self.turn_prompt.clone()?;
+        let mut step = Step::default();
+        self.retire_turn_submission(&mut step);
+        self.send_now_request = None;
+        self.set_send_now(None, &mut step);
+        if self
+            .tracked_compaction
+            .as_ref()
+            .is_some_and(|compact| compact.prompt == id)
+        {
+            self.tracked_compaction = None;
+            step.compaction = Some(crate::agent_execution::CompactionOutcome::Unconfirmed(
+                "Claude went idle without confirming compaction".into(),
+            ));
+        }
+        self.streams.stop("");
+        self.finish_without_result(
+            &id,
+            crate::notifications::Kind::Interrupted,
+            Some("Claude went idle without reporting how the message ended.".into()),
+            "Claude is idle".into(),
+            &mut step,
+        );
+        Some(step)
     }
 
     /// Whether a main-turn result is how the turn made way for the person's
@@ -1916,6 +1995,7 @@ impl Claude {
     }
 
     fn start_turn(&mut self, step: &mut Step) {
+        self.idle_result_deadline = None;
         self.ended_interrupted = false;
         if self.turn_start.begin() {
             if self.courier_gap_stop_generation.take() == Some(self.attention_generation) {
@@ -1943,6 +2023,24 @@ impl Claude {
     fn advance_attention_generation(&mut self) {
         self.attention_generation = self.attention_generation.wrapping_add(1);
         self.turn_start.reset();
+        self.idle_result_deadline = None;
+        if let Some(prompt) = self.turn_prompt.take() {
+            self.retired_prompts.push_back(prompt);
+            if self.retired_prompts.len() > chat::QueuedMessage::LIMIT {
+                self.retired_prompts.pop_front();
+            }
+        }
+    }
+
+    fn matches_turn_command(&self, frame: &Value) -> bool {
+        frame["command_uuid"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .is_none_or(|id| {
+                self.turn_prompt
+                    .as_deref()
+                    .map_or(self.hand_over.is_none(), |prompt| prompt == id)
+            })
     }
 
     /// Recognize a repeated terminal carrier before it can settle a newer turn.
@@ -1966,7 +2064,7 @@ impl Claude {
     fn confirm_root_message(&mut self, frame: &Value, id: &str, step: &mut Step) {
         use sha2::{Digest, Sha256};
 
-        if frame["isReplay"] == true {
+        if frame["isReplay"] == true || !self.matches_turn_command(frame) {
             return;
         }
         let id: [u8; 32] = Sha256::digest(id.as_bytes()).into();
@@ -2037,6 +2135,9 @@ impl Claude {
             .is_some_and(|parent| !parent.is_empty())
         {
             return;
+        }
+        if frame["status"].is_string() && self.matches_turn_command(frame) {
+            self.idle_result_deadline = None;
         }
         match frame["status"].as_str() {
             Some("compacting") => {
@@ -2565,6 +2666,7 @@ impl Claude {
         if !self.activity.is_busy() && mode == PromptMode::Send {
             self.start_turn(&mut step);
             self.turn_carriers.observe(&id);
+            self.turn_prompt = Some(id.clone());
             self.turn_start.submit(id);
             self.status(true, WORKING, &mut step);
         }
@@ -5293,9 +5395,16 @@ impl Adapter for Claude {
         self.deferred_attention
             .values()
             .map(|ended| ended.deadline)
+            .chain(self.idle_result_deadline)
             .min()
     }
     fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
+        if self.idle_result_deadline.is_some_and(|at| at <= now) {
+            self.idle_result_deadline = None;
+            if let Some(step) = self.expire_idle_prompt() {
+                return Some(step);
+            }
+        }
         let (&generation, _) = self
             .deferred_attention
             .iter()
@@ -6143,7 +6252,28 @@ impl Claude {
                 return Err("Claude emitted a different session ID; refusing to join a different conversation".into());
             }
         }
-        if kind == "result" && !child && !self.new_root_result(frame["uuid"].as_str()) {
+        // A command can resume emitting after it went idle. Its explicitly
+        // tagged activity cannot reopen the turn or take over a newer one.
+        let reports_activity = match kind {
+            "assistant" | "stream_event" | "command_lifecycle" | "tool_progress" | "result" => true,
+            "system" => matches!(
+                string(&frame, "subtype"),
+                "session_state_changed" | "status" | "compact_boundary"
+            ),
+            _ => false,
+        };
+        if !child
+            && reports_activity
+            && frame["command_uuid"]
+                .as_str()
+                .is_some_and(|id| self.retired_prompts.iter().any(|retired| retired == id))
+        {
+            return Ok(step);
+        }
+        if kind == "result"
+            && !child
+            && (!self.matches_turn_command(&frame) || !self.new_root_result(frame["uuid"].as_str()))
+        {
             return Ok(step);
         }
         if frame["parent_tool_use_id"].is_null() {
@@ -6151,7 +6281,8 @@ impl Claude {
         }
         if let Some(run) = self.execution
             && matches!(kind, "assistant" | "stream_event" | "result")
-            && frame["parent_tool_use_id"].is_null()
+            && !child
+            && self.matches_turn_command(&frame)
         {
             RunActivity::Scope.publish(run, &mut step.events);
         }
@@ -6184,7 +6315,11 @@ impl Claude {
                 self.stop_requests
                     .retain(|stop| stop.generation != generation);
                 self.courier_gap_stop_generation = None;
+                // A local /clear can change the conversation before its own
+                // result arrives. Keep that command's exact result authority.
+                let prompt = self.turn_prompt.take();
                 self.advance_attention_generation();
+                self.turn_prompt = prompt;
                 self.activity.end_turn();
                 self.root_message_starts.clear();
                 self.root_results.clear();
@@ -6621,6 +6756,9 @@ impl Claude {
                 {
                     return Ok(step);
                 }
+                if !child && frame["isReplay"] != true && self.matches_turn_command(&frame) {
+                    self.idle_result_deadline = None;
+                }
                 let event_start = step.events.len();
                 self.stream(&frame, &mut step)?;
                 if let Some(parent) = frame["parent_tool_use_id"]
@@ -6737,6 +6875,7 @@ impl Claude {
                     )));
                 }
                 self.turn_visible_content = false;
+                self.retire_turn_submission(&mut step);
                 // The turn made way for messages the person asked to send now.
                 // How it ended is that request's doing, not a failure or a
                 // stop of theirs, and the turn it made way for carries on
@@ -6989,11 +7128,16 @@ impl Claude {
             }
             "command_lifecycle" => {
                 // UUID-tagged user messages receive these transport lifecycle
-                // notifications. Only result settles a turn and its decisions.
+                // notifications. A submitted command can be refused here.
                 let state = required(&frame, "state")?;
                 if let Some(id) = frame["command_uuid"].as_str() {
                     // Claude Code 2.1.325 also refuses a command outright.
                     let dropped = matches!(state, "cancelled" | "discarded" | "refused");
+                    if matches!(state, "queued" | "started")
+                        && self.turn_prompt.as_deref() == Some(id)
+                    {
+                        self.idle_result_deadline = None;
+                    }
                     if dropped
                         && self
                             .tracked_compaction
@@ -7038,14 +7182,28 @@ impl Claude {
                         {
                             self.courier_steer = Some(Ok(()));
                         }
-                        if state == "started" && self.submissions.contains_key(id) {
+                        if state == "started"
+                            && (self.submissions.contains_key(id)
+                                || self.turn_prompt.as_deref() == Some(id))
+                        {
                             self.awaiting_courier = false;
                             // Claude Code starts what it holds in order, so
                             // one it let go of before this is not coming.
                             self.submissions
                                 .retain(|other, submission| other == id || !submission.released);
+                            if self.turn_prompt.is_none()
+                                && (!self.turn_start.is_confirmed() || self.hand_over.is_some())
+                            {
+                                self.turn_prompt = Some(id.into());
+                            }
                             self.hand_over = None;
-                            self.confirm_turn_start(&mut step);
+                            if self
+                                .turn_prompt
+                                .as_deref()
+                                .is_none_or(|prompt| prompt == id)
+                            {
+                                self.confirm_turn_start(&mut step);
+                            }
                             self.turn_carriers.observe(id);
                             self.status(true, WORKING, &mut step);
                         }
@@ -7089,6 +7247,9 @@ impl Claude {
                     .push(self.progress(format!("Claude command {}", required(&frame, "state")?)));
             }
             "tool_progress" => {
+                if !child && self.matches_turn_command(&frame) {
+                    self.idle_result_deadline = None;
+                }
                 step.events.push(self.progress(format!(
                     "{} running ({} seconds)",
                     string(&frame, "tool_name"),
@@ -9643,15 +9804,22 @@ impl Claude {
                 if frame["parent_tool_use_id"]
                     .as_str()
                     .is_some_and(|parent| !parent.is_empty())
-                    || (state == "idle"
-                        && (self.turn_start.needs_result()
-                            || self.execution.is_some()
-                            || self.awaiting_courier
-                            || self.hand_over.is_some()
-                            || !self.pending.is_empty()))
+                    || !self.matches_turn_command(frame)
                 {
-                    // A child has its own work. An idle observation cannot
-                    // retire the parent's input, result or decision custody.
+                    return Ok(());
+                }
+                if state == "idle"
+                    && (self.turn_start.needs_result()
+                        || self.turn_prompt.is_some()
+                        || self.execution.is_some()
+                        || self.awaiting_courier
+                        || self.hand_over.is_some()
+                        || !self.pending.is_empty())
+                {
+                    if self.can_recover_idle_prompt() {
+                        self.idle_result_deadline
+                            .get_or_insert_with(|| Instant::now() + IDLE_RESULT_GRACE);
+                    }
                     return Ok(());
                 }
                 step.events.push(Event::Waiting(state == "requires_action"));

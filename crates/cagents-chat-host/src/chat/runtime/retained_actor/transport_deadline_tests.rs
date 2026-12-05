@@ -111,6 +111,195 @@ fn a_transcript_read_survives_a_connection_the_live_helper_broke_off() {
 }
 
 #[test]
+fn a_contended_legacy_delta_is_repaired_for_each_reader_without_a_new_generation() {
+    use crate::agent_execution::mailbox::{DeliveredFrames, FramedPrompt, Message, Party, State};
+    use crate::chat::presentation::{ItemChange, Presentation};
+    use crate::terminal_ipc::ServerResponse;
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("actor");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let (actor, notifications) = binary_reader(socket);
+    let chat_id = actor.0.source.id;
+    let path = directory.path().join("receipts.sqlite3");
+    File::create(&path).unwrap();
+    let receipts = DeliveredFrames::open(&path, Duration::from_secs(1)).unwrap();
+    let seal = Seal::new([4; 32]);
+    let message = Message {
+        id: crate::model::MessageId::new(),
+        from: Party::user(),
+        to: Party::user(),
+        reply_to: None,
+        body: "Release approved.".into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: 0,
+    };
+    let later = Message {
+        id: crate::model::MessageId::new(),
+        body: "Deploy finished.".into(),
+        ..message.clone()
+    };
+    let framed = FramedPrompt::batch([&message], 0);
+    let framed_later = FramedPrompt::batch([&later], 0);
+    for framed in [&framed, &framed_later] {
+        receipts
+            .record(chat_id, &framed.evidence(&seal, chat_id))
+            .unwrap();
+    }
+    let recognizer = Arc::new(receipts.recognizer(&seal, vec![chat_id]));
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let echo = |id: &str, text: String| chat::Item {
+        id: id.into(),
+        role: chat::Role::User,
+        content: chat::ItemContent::Text {
+            text,
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: None,
+        at: None,
+    };
+    let item = echo("courier-echo", framed.text);
+    let later_item = echo("courier-echo-later", framed_later.text);
+    let proxy = actor.clone();
+    let helper = thread::spawn(move || {
+        for after in [Some(1), Some(2), None, None, Some(4)] {
+            let (socket, _) = crate::descriptor::accept(&listener).unwrap();
+            let request: Invocation =
+                deadline_io::receive_until(&socket, Instant::now() + TIMEOUT).unwrap();
+            assert_eq!(request.method, "presentation_binary");
+            assert_eq!(request.args[2], json!(after));
+            if after == Some(1) {
+                // Workspace authority can return while a transcript read is
+                // already underway on an adopted helper.
+                proxy.open_mailbox_frames(recognizer.clone());
+            }
+            let response = match after {
+                Some(1) => ServerResponse::ChatUpdate {
+                    chat_id,
+                    update: Presentation {
+                        base_generation: 1,
+                        file_changes_unchanged: true,
+                        metadata: Snapshot {
+                            generation: 2,
+                            ..Default::default()
+                        },
+                        order: vec![item.id.clone()],
+                        changes: vec![ItemChange::Replace(item.clone())],
+                        children: Vec::new(),
+                    },
+                },
+                // A later prompt arrives while the first waits out its retry.
+                Some(2) => ServerResponse::ChatUpdate {
+                    chat_id,
+                    update: Presentation {
+                        base_generation: 2,
+                        file_changes_unchanged: true,
+                        metadata: Snapshot {
+                            generation: 3,
+                            ..Default::default()
+                        },
+                        order: vec![item.id.clone(), later_item.id.clone()],
+                        changes: vec![
+                            ItemChange::Replace(item.clone()),
+                            ItemChange::Replace(later_item.clone()),
+                        ],
+                        children: Vec::new(),
+                    },
+                },
+                None => ServerResponse::ChatSnapshot {
+                    chat_id,
+                    snapshot: Some(Snapshot {
+                        generation: 3,
+                        items: vec![Arc::new(item.clone()), Arc::new(later_item.clone())],
+                        ..Default::default()
+                    }),
+                },
+                _ => ServerResponse::ChatSnapshot {
+                    chat_id,
+                    snapshot: None,
+                },
+            };
+            deadline_io::send_binary_until(
+                &socket,
+                &Ok::<_, String>(Box::new(response)),
+                Instant::now() + TIMEOUT,
+            )
+            .unwrap();
+        }
+    });
+    let read = |after| {
+        actor
+            .presentation_wire(chat_id, after)
+            .unwrap()
+            .decode()
+            .unwrap()
+    };
+    let ServerResponse::ChatUpdate { update, .. } = read(Some(1)) else {
+        panic!("expected the unclassified delta while the receipts are locked");
+    };
+    let raw = update
+        .apply(&Snapshot {
+            generation: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        raw.items[0].content,
+        chat::ItemContent::Text { .. }
+    ));
+    writer.execute_batch("ROLLBACK").unwrap();
+    // During the cooldown the waiting prompt stays as it was, but a new one
+    // is looked up at once rather than shown raw until the retry.
+    let ServerResponse::ChatUpdate { update, .. } = read(Some(2)) else {
+        panic!("expected the delta during the cooldown");
+    };
+    let cooled = update.apply(&raw).unwrap();
+    assert!(matches!(
+        cooled.items[0].content,
+        chat::ItemContent::Text { .. }
+    ));
+    assert!(matches!(&cooled.items[1].content,
+        chat::ItemContent::Delivery { body, .. } if body == "Deploy finished."));
+    let due = actor
+        .0
+        .reread_at
+        .lock()
+        .unwrap()
+        .expect("receipt retry was scheduled");
+    assert!(
+        due <= Instant::now(),
+        "a successful lookup left a retry on cooldown"
+    );
+    actor.ask_for_due_reread();
+    assert!(matches!(notifications.try_recv(), Ok(Update::Presentation)));
+
+    for after in [cooled.generation, 1] {
+        let ServerResponse::ChatSnapshot {
+            snapshot: Some(repaired),
+            ..
+        } = read(Some(after))
+        else {
+            panic!("expected the full repaired snapshot");
+        };
+        assert_eq!(repaired.generation, cooled.generation);
+        assert!(matches!(&repaired.items[0].content,
+            chat::ItemContent::Delivery { body, .. } if body == "Release approved."));
+        assert!(matches!(&repaired.items[1].content,
+            chat::ItemContent::Delivery { body, .. } if body == "Deploy finished."));
+    }
+    assert!(matches!(
+        read(Some(4)),
+        ServerResponse::ChatSnapshot { snapshot: None, .. }
+    ));
+    assert_eq!(*actor.0.reread_at.lock().unwrap(), None);
+    helper.join().unwrap();
+}
+
+#[test]
 fn a_transcript_read_the_live_helper_never_answers_asks_the_reader_to_read_again() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("actor");

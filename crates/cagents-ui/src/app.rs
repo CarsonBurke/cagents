@@ -191,7 +191,7 @@ use crate::{
         CreateWorktreeRequest, DiffBasis, HistoryRequest, HistoryRevision, MutationOutcome,
         PathSelection, PushOutcome, PushRequest, RepoPath, RepositoryId, RepositoryInfo,
         RepositoryReply, RepositoryRequest, RepositoryService, RepositorySnapshot, SnapshotRead,
-        StageRequest, StatusSnapshot, UnstageRequest, WorktreeCreationOutcome, WorktreeRecord,
+        StageRequest, StatusSnapshot, UnstageRequest, WorktreeRecord,
     },
     repository_widget::{self, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime},
     session::{
@@ -277,6 +277,13 @@ pub struct BrowserFactoryBinding {
 enum TerminalStartMode {
     Attach(HostSessionProof),
     Spawn(LaunchRecipe),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalStartIntent {
+    Background,
+    Open,
+    Retry,
 }
 
 #[derive(Debug, Clone)]
@@ -381,6 +388,8 @@ enum NoticeKey {
     ClipboardRead,
     /// A job whose update could not be verified.
     UpdateVerification(String),
+    /// Deleting this channel, which stopped short.
+    ChannelDelete(crate::model::ChannelId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -725,9 +734,22 @@ impl TransientNotice {
     }
 
     /// Keeps the notice when the daemon's health banner is showing.
-    fn answering_request(mut self) -> Self {
-        self.answers_request = true;
+    fn answering_request(self) -> Self {
+        self.answering_request_if(true)
+    }
+
+    fn answering_request_if(mut self, requested: bool) -> Self {
+        self.answers_request = requested;
         self
+    }
+
+    fn with_workspace_error(self, error: String) -> Self {
+        let details = if crate::daemon_health::is_transport_failure(&error) {
+            format!("Try again once cagents reconnects.\n{error}")
+        } else {
+            error
+        };
+        self.with_details(details)
     }
 
     /// Whether the daemon's health banner, showing `health`, says all this
@@ -3429,6 +3451,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         // keystroke aimed at the dialog must not edit a setting behind it.
         | Message::SelectSettingsCategory(_)
         | Message::SettingsSearchChanged(_)
+        | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
@@ -3559,6 +3582,7 @@ fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::CancelDialog
                 | Message::SelectSettingsCategory(_)
                 | Message::SettingsSearchChanged(_)
+                | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
@@ -3690,10 +3714,7 @@ fn completion_navigates(message: &Message) -> bool {
                 ..
             }
             | Message::PrWorktreeCreated { .. }
-            | Message::WorktreeCreated {
-                result: Ok(WorktreeCreationOutcome::Created { .. }),
-                ..
-            }
+            | Message::WorktreeCreated { .. }
             | Message::PullRequestCreated {
                 result: Ok(PullRequestCreationOutcome::Created { .. }),
                 ..
@@ -3807,6 +3828,7 @@ pub enum Message {
     SavedTerminal(saved_terminal::Action),
     TerminalStarted {
         card: CardId,
+        intent: TerminalStartIntent,
         terminal: TerminalId,
         result: Result<StartedTerminal, String>,
     },
@@ -4101,6 +4123,9 @@ pub enum Message {
     PreviewLocalFile(CardId),
     OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
+    /// A file link opened in its system application: the file's name, and
+    /// what the opener reported.
+    SystemFileOpened(String, Result<(), String>),
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
     ExternalUrlOpened(Result<(), String>),
@@ -4198,12 +4223,14 @@ pub enum Message {
     PrWorktreeCreated {
         origin: pr_checkout_ui::PrCheckoutOrigin,
         repository: PathBuf,
-        outcome: WorktreeCreationOutcome,
+        worktree: WorktreeRecord,
+        warnings: Vec<crate::process::ProcessFailure>,
     },
     WorktreeCreated {
         project_id: ProjectId,
         repository: PathBuf,
-        result: Result<WorktreeCreationOutcome, String>,
+        worktree: WorktreeRecord,
+        warnings: Vec<crate::process::ProcessFailure>,
     },
     PullRequestBaseChanged(String),
     PullRequestHeadChanged(String),
@@ -4252,6 +4279,8 @@ pub enum Message {
     ContextInspector(InspectorAction),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
+    SelectConflictLayout(cagents_ui_settings::ConflictLayout),
+    KeyboardLayoutChanged(window::Id, Option<iced::core::keyboard::Layout>),
     SettingsChanged {
         field: SettingsField,
         value: String,
@@ -5166,6 +5195,8 @@ pub struct Cagents {
     context_sections: context_sections::Sections,
     settings_category: SettingsCategory,
     settings_search: String,
+    shortcut_conflict_layout: cagents_ui_settings::ConflictLayout,
+    keyboard_layout: Option<iced::core::keyboard::Layout>,
     tab_history: crate::tab_history::TabHistory<CardId>,
     workspace_history: crate::tab_history::TabHistory<WorkspaceDestination>,
     workspace_cycle_modifiers: keyboard::Modifiers,
@@ -5772,8 +5803,9 @@ impl Cagents {
         card: CardId,
         session: TerminalSession,
         visible: bool,
-        explicit_retry: bool,
+        intent: TerminalStartIntent,
     ) -> Task<Message> {
+        let explicit_retry = intent == TerminalStartIntent::Retry;
         if self.terminal_start_held(card, explicit_retry) {
             return Task::none();
         }
@@ -5816,6 +5848,7 @@ impl Cagents {
         ) {
             return cosmic::task::message(Message::TerminalStarted {
                 card,
+                intent,
                 terminal,
                 result: Err(SHARED_TERMINAL_DISCONNECTED.into()),
             });
@@ -5824,6 +5857,7 @@ impl Cagents {
             let Some(capture) = self.capture_shared_terminal_retry(card, terminal) else {
                 return cosmic::task::message(Message::TerminalStarted {
                     card,
+                    intent,
                     terminal,
                     result: Err(SHARED_TERMINAL_DISCONNECTED.into()),
                 });
@@ -5887,6 +5921,7 @@ impl Cagents {
             .and_then(|result| result);
             Message::TerminalStarted {
                 card,
+                intent,
                 terminal,
                 result,
             }
@@ -6029,10 +6064,11 @@ impl Cagents {
     fn terminal_started(
         &mut self,
         card: CardId,
+        intent: TerminalStartIntent,
         terminal: TerminalId,
         result: Result<StartedTerminal, String>,
     ) -> Task<Message> {
-        let started = self.terminal_started_for_operation(card, terminal, result, true);
+        let started = self.terminal_started_for_operation(card, terminal, result, Some(intent));
         // A refill writes the same WAL. Wait until attachment has settled so
         // the open that crosses the low watermark cannot queue behind it.
         Task::batch([started, self.refill_terminal_ids()])
@@ -6043,10 +6079,10 @@ impl Cagents {
         card: CardId,
         terminal: TerminalId,
         result: Result<StartedTerminal, String>,
-        current_operation: bool,
+        intent: Option<TerminalStartIntent>,
     ) -> Task<Message> {
         tracing::debug!(target: "cagents::pane_open", stage = "started", ?card, ok = result.is_ok());
-        let accept = current_operation && can_accept_terminal_start(
+        let accept = intent.is_some() && can_accept_terminal_start(
             self.durable.cards.iter().find(|state| state.id == card),
             self.lifecycle.state(card).is_some(),
             matches!(self.cards.get(&card), Some(CardRuntime::Loading)),
@@ -6071,6 +6107,7 @@ impl Cagents {
             // is free to decide about it.
             return self.finish_terminal_start(card);
         }
+        let requested = intent != Some(TerminalStartIntent::Background);
         self.startup_gate.initial_panes.settled(card, terminal);
         // A card still hibernated when its start lands is a restored agent
         // attached only for its row.
@@ -6201,7 +6238,7 @@ impl Cagents {
             Err(error) if self.terminal_never_started(card) => {
                 // Nothing ran, so there is nothing to restore or reconnect:
                 // the pane says the terminal didn't open, and why (#4400).
-                self.fail_terminal_creation(card, &error);
+                self.fail_terminal_creation(card, &error, requested);
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             Err(error) => {
@@ -6209,7 +6246,8 @@ impl Cagents {
                 let notice = self.missing_terminal_notice(card);
                 self.status = Some(
                     TransientNotice::error(notice.unwrap_or(error))
-                        .with_key(NoticeKey::TerminalStart(card)),
+                        .with_key(NoticeKey::TerminalStart(card))
+                        .answering_request_if(requested),
                 );
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
@@ -6501,14 +6539,18 @@ impl Cagents {
             Exposure::Visible,
             Residency::Hydrating { epoch: 1 },
         );
-        if self.shared_views.creating_default {
+        let intent = if self.shared_views.creating_default {
             self.shared_views.defaults.insert(card_id, session.clone());
-        } else if session.continuity.live_proof().is_none() {
-            self.reserve_terminal_creation(card_id);
-        }
+            TerminalStartIntent::Background
+        } else {
+            if session.continuity.live_proof().is_none() {
+                self.reserve_terminal_creation(card_id);
+            }
+            TerminalStartIntent::Open
+        };
         self.persist();
         Task::batch([
-            self.start_terminal(card_id, session, true, false),
+            self.start_terminal(card_id, session, true, intent),
             self.apply_viewport(update, true, DurableChange::None),
         ])
     }
@@ -6693,7 +6735,7 @@ impl Cagents {
         let start = match card.kind {
             CardKind::Terminal(session) => {
                 self.cards.insert(id, CardRuntime::Loading);
-                self.start_terminal(id, session, true, false)
+                self.start_terminal(id, session, true, TerminalStartIntent::Open)
             }
             CardKind::Chat(session) => self.open_chat(id, session, crate::chat::Intent::Start),
             #[cfg(feature = "integrated-browser")]
@@ -7635,16 +7677,29 @@ impl Cagents {
     }
 
     fn open_clicked_link(&mut self, url: Url) -> Task<Message> {
-        // Ctrl+click on Linux, Command+click on macOS.
-        let gesture =
-            self.keyboard_modifiers
-                .command()
-                .then_some(if self.keyboard_modifiers.shift() {
-                    LinkOpenGesture::ControlShiftClick
-                } else {
-                    LinkOpenGesture::ControlClick
-                });
+        let gesture = self.clicked_link_gesture();
+        // A file opens with its system application on the same gesture that
+        // sends a web link to the system browser.
+        if url.scheme() == "file"
+            && gesture == Some(self.settings.link_open_gesture)
+            && !crate::device::is_remote()
+            && let Ok(path) = url.to_file_path()
+        {
+            return self.open_file_in_system(path);
+        }
         self.open_link_in(url, self.settings.link_destination(gesture))
+    }
+
+    /// The link gesture held with a click: Ctrl on Linux, Command on macOS,
+    /// with or without Shift.
+    fn clicked_link_gesture(&self) -> Option<LinkOpenGesture> {
+        self.keyboard_modifiers
+            .command()
+            .then_some(if self.keyboard_modifiers.shift() {
+                LinkOpenGesture::ControlShiftClick
+            } else {
+                LinkOpenGesture::ControlClick
+            })
     }
 
     #[cfg(feature = "integrated-browser")]
@@ -8239,7 +8294,12 @@ impl Cagents {
             .insert(session.id, session.clone());
         self.unsaved_chat_returns.insert(session.id, card);
         let commit = self.commit_terminal_handoffs();
-        let attach = self.start_terminal(card, session, exposure == Exposure::Visible, false);
+        let attach = self.start_terminal(
+            card,
+            session,
+            exposure == Exposure::Visible,
+            TerminalStartIntent::Background,
+        );
         Task::batch([commit, attach])
     }
 
@@ -9386,7 +9446,7 @@ impl Cagents {
     }
     /// Shows that a new terminal didn't open, with `reason`, in its pane. Its
     /// start never ran, so there is no surface to retire.
-    pub(super) fn fail_terminal_creation(&mut self, card: CardId, reason: &str) {
+    pub(super) fn fail_terminal_creation(&mut self, card: CardId, reason: &str, requested: bool) {
         // A sign-in's busy callback port keeps the fixed explanation the
         // sign-in recovery recognizes.
         let login_busy = matches!(
@@ -9402,7 +9462,8 @@ impl Cagents {
                 self.notice_pane_name(card).as_deref(),
             ))
             .with_details(reason.to_owned())
-            .with_key(NoticeKey::TerminalStart(card)),
+            .with_key(NoticeKey::TerminalStart(card))
+            .answering_request_if(requested),
         );
     }
 
@@ -9576,12 +9637,14 @@ impl Cagents {
         {
             return task;
         }
-        if self.failed_card_retry_waits_for_workspace(card)
-            || (self.workspace_write_held()
-                && self
-                    .card_state(card)
-                    .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_))))
+        if self
+            .card_state(card)
+            .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_)))
+            && self.refuse_workspace_write()
         {
+            return Task::none();
+        }
+        if self.failed_card_retry_waits_for_workspace(card) {
             self.status = Some(TransientNotice::warning(chat_ui::WAITING_FOR_WORKSPACE));
             return Task::none();
         }
@@ -9709,7 +9772,12 @@ impl Cagents {
                 self.startup_gate.initial_panes.explicit_action(card);
                 self.terminal_recovery_attempts.remove(&session.id);
                 self.cards.insert(card, CardRuntime::Loading);
-                let task = self.start_terminal(card, session, exposure == Exposure::Visible, true);
+                let task = self.start_terminal(
+                    card,
+                    session,
+                    exposure == Exposure::Visible,
+                    TerminalStartIntent::Retry,
+                );
                 if let Some(details) = retry_details {
                     self.track_terminal_retry(card, details, task)
                 } else {
@@ -11151,7 +11219,7 @@ impl Cagents {
                             card,
                             session,
                             visible.contains(&card),
-                            false,
+                            TerminalStartIntent::Background,
                         ));
                         continue;
                     }
@@ -11595,7 +11663,7 @@ impl Cagents {
             return (
                 Task::batch([
                     title_save,
-                    self.start_terminal(card, session, visible, false),
+                    self.start_terminal(card, session, visible, TerminalStartIntent::Background),
                 ]),
                 Projection::Full,
             );
@@ -17053,6 +17121,8 @@ impl Application for Cagents {
                 }),
             settings_category: SettingsCategory::Appearance,
             settings_search: String::new(),
+            shortcut_conflict_layout: cagents_ui_settings::ConflictLayout::Active,
+            keyboard_layout: None,
             tab_history: crate::tab_history::TabHistory::default(),
             workspace_history,
             workspace_cycle_modifiers: keyboard::Modifiers::empty(),
@@ -17294,6 +17364,9 @@ impl Application for Cagents {
                     event,
                     captured: matches!(status, event::Status::Captured),
                 }),
+                iced::Event::Window(window::Event::KeyboardLayoutChanged(layout)) => {
+                    Some(Message::KeyboardLayoutChanged(event_window, layout))
+                }
                 iced::Event::Window(window::Event::Rescaled(scale_factor)) => Some(
                     Message::WindowScaleFactorChanged(event_window, scale_factor),
                 ),
@@ -17721,7 +17794,10 @@ impl Application for Cagents {
         // Every press in the window, so that a popover dismissed by a press
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
-        let surface = crate::interaction::notes_input(crate::performance::ui_trace::root(surface));
+        let surface = crate::interaction::window_input(
+            crate::performance::ui_trace::root(surface),
+            self.core.keyboard_nav() && !self.modal_is_open(),
+        );
         #[cfg(feature = "latency-harness")]
         return latency_ui::instrument(
             surface,
@@ -18187,9 +18263,10 @@ impl Cagents {
             }
             Message::TerminalStarted {
                 card,
+                intent,
                 terminal,
                 result,
-            } => self.terminal_started(card, terminal, result),
+            } => self.terminal_started(card, intent, terminal, result),
             Message::RetainedTerminalAttached {
                 card,
                 terminal,
@@ -18201,7 +18278,7 @@ impl Cagents {
                 result,
             } => {
                 match result {
-                    Ok(Some(started)) => self.terminal_started(card, terminal, Ok(started)),
+                    Ok(Some(started)) => self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(started)),
                     // Nobody is looking at this card, so its failure is not
                     // shown here. Opening it starts the terminal again and
                     // reports whatever still stands in the way; a startup gate
@@ -18943,6 +19020,7 @@ impl Cagents {
                         into.confirm_terminal_close = settings.confirm_terminal_close;
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
+                        into.chat_permission_modes = settings.chat_permission_modes.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
                     };
                     if let Some(saved) = lane.as_mut() {
@@ -19518,6 +19596,15 @@ impl Cagents {
                 operation,
                 result,
             } => self.browser_factory_probed(generation, operation, result),
+            Message::KeyboardLayoutChanged(window, layout) => {
+                if self.core.main_window_id() == Some(window) && self.keyboard_layout != layout {
+                    // Settings can remain visible while another pane has focus.
+                    self.keyboard_layout = layout;
+                } else {
+                    projection = Projection::Unchanged;
+                }
+                Task::none()
+            }
             Message::WindowScaleFactorChanged(window, scale_factor) => {
                 if self.core.main_window_id() == Some(window)
                     && scale_factor.is_finite()
@@ -19647,6 +19734,14 @@ impl Cagents {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::error(format!(
                         "could not open link in the system browser: {error}"
+                    )));
+                }
+                Task::none()
+            }
+            Message::SystemFileOpened(name, result) => {
+                if let Err(error) = result {
+                    self.status = Some(TransientNotice::error(format!(
+                        "Couldn't open {name} in its default app: {error}"
                     )));
                 }
                 Task::none()
@@ -19913,96 +20008,71 @@ impl Cagents {
             Message::PrWorktreeCreated {
                 origin,
                 repository,
-                outcome,
+                worktree,
+                warnings,
             } => {
                 if !self.pr_creation_origin_is_current(&origin) {
                     self.status = Some(TransientNotice::warning(format!(
                         "The PR checkout was created after its owning review changed. Its journal result is retained; inspect {} before opening.",
-                        match &outcome {
-                            WorktreeCreationOutcome::Created { worktree, .. } =>
-                                worktree.path.display().to_string(),
-                            _ => crate::workspace_model::primary_checkout(&repository)
-                                .display()
-                                .to_string(),
-                        }
+                        worktree.path.display()
                     )));
                     return Task::none();
                 }
                 self.dispatch(Message::WorktreeCreated {
                     project_id: origin.project,
                     repository,
-                    result: Ok(outcome),
+                    worktree,
+                    warnings,
                 })
             }
             Message::WorktreeCreated {
                 project_id,
                 repository,
-                result,
-            } => match result {
-                Ok(WorktreeCreationOutcome::Created { worktree, warnings }) => {
-                    if let Some(session) = &self.session {
-                        session.save_worktrees([WorktreeState {
-                            id: worktree.id,
-                            project_id,
-                            generation: 0,
-                            path: worktree.path.clone(),
-                            branch: worktree.branch.as_deref().map(|branch| {
-                                branch
-                                    .strip_prefix("refs/heads/")
-                                    .unwrap_or(branch)
-                                    .to_owned()
-                            }),
-                            existence: Existence::Open,
-                        }]);
-                    }
-                    self.status = Some(worktree_operations::created_worktree_notice(
-                        &worktree.path,
-                        &warnings,
-                    ));
-                    if let Some(project) = self
-                        .sidebar_model
-                        .projects
-                        .iter_mut()
-                        .find(|project| project.id == project_id)
-                    {
-                        project
-                            .worktrees
-                            .push(SidebarWorktree::from_repository(&worktree, None));
-                    }
-                    // The new row, its channel and that channel's first pane
-                    // are projected after this update.
-                    let terminal = if self.workspace_write_held() {
-                        self.notices.record(TransientNotice::warning(chat_ui::WAITING_FOR_WORKSPACE));
-                        Task::none()
-                    } else {
-                        self.open_checkout(worktree.path, true, DurableChange::Content).1
-                    };
-                    Task::batch([
-                        terminal,
-                        self.repository_load_task(repository, Some(project_id), false),
-                    ])
+                worktree,
+                warnings,
+            } => {
+                if let Some(session) = &self.session {
+                    session.save_worktrees([WorktreeState {
+                        id: worktree.id,
+                        project_id,
+                        generation: 0,
+                        path: worktree.path.clone(),
+                        branch: worktree.branch.as_deref().map(|branch| {
+                            branch
+                                .strip_prefix("refs/heads/")
+                                .unwrap_or(branch)
+                                .to_owned()
+                        }),
+                        existence: Existence::Open,
+                    }]);
                 }
-                Ok(WorktreeCreationOutcome::NotCreated { failure }) => {
-                    self.status = Some(
-                        TransientNotice::warning(format!("Could not create the worktree: {failure}"))
-                            .answering_request(),
-                    );
+                self.status = Some(worktree_operations::created_worktree_notice(
+                    &worktree.path,
+                    &warnings,
+                ));
+                if let Some(project) = self
+                    .sidebar_model
+                    .projects
+                    .iter_mut()
+                    .find(|project| project.id == project_id)
+                {
+                    project
+                        .worktrees
+                        .push(SidebarWorktree::from_repository(&worktree, None));
+                }
+                // The new row, its channel and that channel's first pane
+                // are projected after this update.
+                let terminal = if self.workspace_write_held() {
+                    self.notices.record(TransientNotice::warning(chat_ui::WAITING_FOR_WORKSPACE));
                     Task::none()
-                }
-                Ok(WorktreeCreationOutcome::OutcomeUnknown { failure, .. }) => {
-                    self.status = Some(
-                        TransientNotice::warning(format!(
-                            "The worktree creation outcome is unknown. Refresh the project before trying again. {failure}"
-                        ))
-                        .answering_request(),
-                    );
-                    Task::none()
-                }
-                Err(error) => {
-                    self.status = Some(TransientNotice::error(error).answering_request());
-                    Task::none()
-                }
-            },
+                } else {
+                    self.open_checkout(worktree.path, true, DurableChange::Content).1
+                };
+                Task::batch([
+                    terminal,
+                    self.repository_load_task(repository, Some(project_id), false),
+                ])
+            }
             Message::PullRequestBaseChanged(value) => {
                 if let Some(dialog) = &mut self.pull_request_dialog {
                     dialog.base = value;
@@ -20263,12 +20333,21 @@ impl Cagents {
             Message::SelectSettingsCategory(category) => {
                 self.palette.clear_pressed_key_filter();
                 self.settings_search.clear();
+                self.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_category = category;
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
+                self.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_search = query;
+                crate::settings_widgets::reveal_content_start()
+            }
+            Message::SelectConflictLayout(layout) => {
+                self.palette.clear_pressed_key_filter();
+                self.settings_category = SettingsCategory::Keyboard;
+                self.shortcut_conflict_layout = layout;
+                self.settings_search = "conflicts".into();
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),

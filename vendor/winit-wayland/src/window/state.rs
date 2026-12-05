@@ -66,6 +66,8 @@ pub struct WindowState {
     /// The last received configure.
     pub last_configure: Option<WindowConfigure>,
 
+    pub(crate) keyboard_layout: Option<crate::KeyboardLayout>,
+
     /// The pointers observed on the window.
     pub pointers: Vec<Weak<ThemedPointer<WinitPointerData>>>,
 
@@ -111,6 +113,9 @@ pub struct WindowState {
 
     /// The state of the compositor to create WlRegions.
     compositor: Arc<CompositorState>,
+
+    /// The subcompositor used if the window needs client-side decorations.
+    subcompositor: Option<Arc<SubcompositorState>>,
 
     /// The current cursor grabbing mode.
     cursor_grab_mode: GrabState,
@@ -206,6 +211,7 @@ impl WindowState {
             blur: None,
             blur_manager: winit_state.blur_manager.clone(),
             compositor,
+            subcompositor: winit_state.subcompositor_state.clone(),
             handle,
             csd_fails: false,
             cursor_grab_mode: GrabState::new(),
@@ -220,6 +226,7 @@ impl WindowState {
             has_pending_move: None,
             text_input_state: None,
             last_configure: None,
+            keyboard_layout: None,
             max_surface_size: None,
             min_surface_size: MIN_WINDOW_SIZE,
             pointer_constraints,
@@ -279,12 +286,41 @@ impl WindowState {
         }
     }
 
-    pub fn configure(
-        &mut self,
-        configure: WindowConfigure,
-        shm: &Shm,
-        subcompositor: &Option<Arc<SubcompositorState>>,
-    ) -> bool {
+    fn ensure_decoration_frame(&mut self, state: XdgWindowState) {
+        // Creating an Adwaita frame can block on the desktop settings portal.
+        // Windows that draw their own chrome may never need one.
+        let Some(subcompositor) = self
+            .subcompositor
+            .as_ref()
+            .filter(|_| self.decorate && self.frame.is_none() && !self.csd_fails)
+        else {
+            return;
+        };
+        match WinitFrame::new(
+            &self.window,
+            &Shm::from(self.shm.clone()),
+            #[cfg(feature = "sctk-adwaita")]
+            self.compositor.clone(),
+            subcompositor.clone(),
+            self.queue_handle.clone(),
+            #[cfg(feature = "sctk-adwaita")]
+            create_sctk_adwaita_config(self.theme),
+        ) {
+            Ok(mut frame) => {
+                frame.set_title(&self.title);
+                frame.set_scaling_factor(self.scale_factor);
+                frame.set_resizable(self.resizable);
+                frame.update_state(state);
+                self.frame = Some(frame);
+            },
+            Err(err) => {
+                warn!("Failed to create client side decorations frame: {err}");
+                self.csd_fails = true;
+            },
+        }
+    }
+
+    pub fn configure(&mut self, configure: WindowConfigure) -> bool {
         // NOTE: when using fractional scaling or wl_compositor@v6 the scaling
         // should be delivered before the first configure, thus apply it to
         // properly scale the physical sizes provided by the users.
@@ -293,36 +329,9 @@ impl WindowState {
             self.stateless_size = self.size;
         }
 
-        if let Some(subcompositor) = subcompositor.as_ref().filter(|_| {
-            configure.decoration_mode == DecorationMode::Client
-                && self.frame.is_none()
-                && !self.csd_fails
-        }) {
-            match WinitFrame::new(
-                &self.window,
-                shm,
-                #[cfg(feature = "sctk-adwaita")]
-                self.compositor.clone(),
-                subcompositor.clone(),
-                self.queue_handle.clone(),
-                #[cfg(feature = "sctk-adwaita")]
-                create_sctk_adwaita_config(self.theme),
-            ) {
-                Ok(mut frame) => {
-                    frame.set_title(&self.title);
-                    frame.set_scaling_factor(self.scale_factor);
-                    // Hide the frame if we were asked to not decorate.
-                    frame.set_hidden(!self.decorate);
-                    self.frame = Some(frame);
-                },
-                Err(err) => {
-                    warn!("Failed to create client side decorations frame: {err}");
-                    self.csd_fails = true;
-                },
-            }
-        } else if configure.decoration_mode == DecorationMode::Server {
-            // Drop the frame for server side decorations to save resources.
-            self.frame = None;
+        match configure.decoration_mode {
+            DecorationMode::Client => self.ensure_decoration_frame(configure.state),
+            DecorationMode::Server => self.frame = None,
         }
 
         let stateless = Self::is_stateless(&configure);
@@ -571,18 +580,12 @@ impl WindowState {
     }
 
     #[inline]
-    pub fn is_decorated(&mut self) -> bool {
-        let csd = self
+    pub fn is_decorated(&self) -> bool {
+        let client = self
             .last_configure
             .as_ref()
-            .map(|configure| configure.decoration_mode == DecorationMode::Client)
-            .unwrap_or(false);
-        if let Some(frame) = csd.then_some(self.frame.as_ref()).flatten() {
-            !frame.is_hidden()
-        } else {
-            // Server side decorations.
-            true
-        }
+            .is_some_and(|configure| configure.decoration_mode == DecorationMode::Client);
+        !client || self.frame.as_ref().is_some_and(|frame| !frame.is_hidden())
     }
 
     /// Get the outer size of the window.
@@ -972,9 +975,10 @@ impl WindowState {
 
         self.decorate = decorate;
 
-        match self.last_configure.as_ref().map(|configure| configure.decoration_mode) {
+        let current_mode = self.last_configure.as_ref().map(|configure| configure.decoration_mode);
+        match current_mode {
             Some(DecorationMode::Server) if !self.decorate => {
-                // To disable decorations we should request client and hide the frame.
+                // Request client mode so the compositor leaves decoration to us.
                 self.window.request_decoration_mode(Some(DecorationMode::Client))
             },
             _ if self.decorate && self.prefer_csd => {
@@ -984,6 +988,13 @@ impl WindowState {
             _ => (),
         }
 
+        if let Some(configure) = self
+            .last_configure
+            .as_ref()
+            .filter(|configure| configure.decoration_mode == DecorationMode::Client)
+        {
+            self.ensure_decoration_frame(configure.state);
+        }
         if let Some(frame) = self.frame.as_mut() {
             frame.set_hidden(!decorate);
             // Force the resize.

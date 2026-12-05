@@ -17,6 +17,8 @@ leaves out; a copy holding that line holds the whole original. The prompt
 `full-child-history` fills its live buffer before sending the saved transcript.
 `late-child-end` sends a saved reply before the live end of that same reply.
 `hold-for-update` keeps a turn active until the client aborts it.
+`refuse-while-working` starts an extension turn before refusing the prompt.
+`/legacy-reservation` acknowledges an extension command without starting a turn.
 `yield-before-result` emits a background reply before the original prompt result.
 `late-failed-result` fails that prompt while the background reply succeeds.
 `late-failed-result-after-switch` moves the background reply to a new conversation.
@@ -25,6 +27,14 @@ that arrives after its detached worker has finished.
 `same-timestamp` delivers two queued user messages in the same millisecond.
 `fixture-omp-same-timestamp` in the fixture home config includes that turn in
 the saved history.
+`/wait-for-extension`, which the command catalog lists as an extension
+command, is acknowledged as legacy OMP does, without `agentInvoked`. An
+independent extension delivery and its reply, with token usage, then finish
+and the peer reports idle, while the command's own result stays pending until
+`.config/fixture-omp-release-extension` exists in the fixture home. The peer
+then sends the matching local-only `prompt_result`.
+`/offline-custom`, `/offline-mcp` and the unadvertised `/offline-late-mcp`
+each finish an independent turn while a legacy slash result stays pending.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
 new one.
 
@@ -35,6 +45,7 @@ marked fixture home. It writes nothing.
 import json
 from base64 import b64encode
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -60,6 +71,9 @@ HISTORY_CHILD = "history-worker"
 HISTORY_TASK = "Read the offline records."
 ROSTER_CHILD = "roster-worker"
 ROSTER_TASK = "Check the saved records."
+EXTENSION_COMMAND = "wait-for-extension"
+EXTENSION_RELEASE = ".config/fixture-omp-release-extension"
+ASYNC_COMMANDS = {"offline-custom": "custom", "offline-mcp": "mcp_prompt"}
 
 
 def diagnostic(size):
@@ -102,8 +116,11 @@ def same_timestamp_messages(timestamp):
 
 
 class Peer:
-    def __init__(self, session, large_history, stale_roster, saved_same_timestamp):
+    def __init__(self, session, large_history, stale_roster, saved_same_timestamp, home):
         self.session = session
+        self.home = home
+        self.output = threading.RLock()
+        self.extension_thread = None
         self.large_history = large_history
         self.stale_roster = stale_roster and not large_history
         self.roster_sent = False
@@ -112,9 +129,12 @@ class Peer:
         self.retry_status = None
         self.delay_child_history = False
         self.held_turn = None
-        self.yielded_prompt = False
+        self.modern = False
+        self.prompt_id = None
         self.switched_prompt = None
         self.switched = False
+        self.input_tokens = 0
+        self.output_tokens = 0
         self.history = [
             message("user", 1, "Start both offline workers."),
             message("assistant", 2, "Both workers failed. Their diagnostics are in their tabs."),
@@ -131,24 +151,26 @@ class Peer:
             self.history.append(message("assistant", self.clock + 1, "The queued messages were delivered."))
 
     def send(self, frame):
-        encoded = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
-        if self.large_history and frame.get("command") == "get_messages_page":
-            body = encoded.encode()
-            if len(body) + 1 > RPC_FRAME_BYTES:
-                self.chunk_id += 1
-                count = (len(body) + RPC_CHUNK_BYTES - 1) // RPC_CHUNK_BYTES
-                for index, offset in enumerate(range(0, len(body), RPC_CHUNK_BYTES)):
-                    self.send({
-                        "type": "rpc_chunk",
-                        "chunkId": f"rpc-{self.chunk_id}",
-                        "index": index,
-                        "count": count,
-                        "byteLength": len(body),
-                        "data": b64encode(body[offset:offset + RPC_CHUNK_BYTES]).decode(),
-                    })
-                return
-        sys.stdout.write(encoded + "\n")
-        sys.stdout.flush()
+        with self.output:
+            # A late receipt must wait until an entire chunk sequence is sent.
+            encoded = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+            if self.large_history and frame.get("command") == "get_messages_page":
+                body = encoded.encode()
+                if len(body) + 1 > RPC_FRAME_BYTES:
+                    self.chunk_id += 1
+                    count = (len(body) + RPC_CHUNK_BYTES - 1) // RPC_CHUNK_BYTES
+                    for index, offset in enumerate(range(0, len(body), RPC_CHUNK_BYTES)):
+                        self.send({
+                            "type": "rpc_chunk",
+                            "chunkId": f"rpc-{self.chunk_id}",
+                            "index": index,
+                            "count": count,
+                            "byteLength": len(body),
+                            "data": b64encode(body[offset:offset + RPC_CHUNK_BYTES]).decode(),
+                        })
+                    return
+            sys.stdout.write(encoded + "\n")
+            sys.stdout.flush()
 
     def answer(self, request, data=None, error=None):
         frame = {"type": "response", "id": request.get("id"), "command": request.get("type")}
@@ -175,7 +197,7 @@ class Peer:
         }
         if self.switched:
             state["sessionName"] = "OMP switched conversation"
-        if self.yielded_prompt:
+        if self.modern:
             state["isSettled"] = self.held_turn is None
         return state
 
@@ -204,11 +226,26 @@ class Peer:
         if self.held_turn is not None:
             self.answer(request, error="A fixture turn is already active.")
             return
-        self.yielded_prompt = False
-        self.answer(request)
-        self.clock += 2
         prompt = str(request.get("message", ""))
-        user = message("user", self.clock - 1, prompt)
+        if prompt.strip() == f"/{EXTENSION_COMMAND}":
+            self.extension_command(request)
+            return
+        refuse = prompt == "refuse-while-working"
+        self.prompt_id = None if refuse else request.get("id")
+        if not refuse:
+            self.answer(request)
+        if prompt == "/legacy-reservation":
+            # An older peer accepted an extension command but never ran a turn.
+            return
+        self.clock += 2
+        command = prompt.partition(" ")[0]
+        independent = command == "/offline-late-mcp" or (
+            command.startswith("/") and command[1:] in ASYNC_COMMANDS
+        )
+        if independent:
+            self.prompt_id = None
+            prompt = "An extension delivered an independent prompt."
+        user = message("user", self.clock - 1, "Run the extension's check." if refuse else prompt)
         self.history.append(user)
         self.send({"type": "agent_start"})
         self.send({"type": "message_start", "message": user})
@@ -222,8 +259,14 @@ class Peer:
             reply = message("assistant", self.clock + 1, "The queued messages were delivered.")
             self.finish(user, reply, queued=queued)
             return
-        if prompt == "hold-for-update":
+        if refuse or prompt == "hold-for-update":
             self.held_turn = user
+            if refuse:
+                reason = "Another turn is already running."
+                self.answer(request, error=reason)
+                self.answer(request)
+                self.send({"type": "prompt_result", "id": request["id"], "status": "error",
+                           "agentInvoked": False, "error": {"message": reason}})
             return
         if prompt in {"yield-before-result", "late-failed-result", "late-failed-result-after-switch"}:
             self.yield_before_result(request, user, prompt)
@@ -239,8 +282,46 @@ class Peer:
         if announce_retry:
             self.retry_status = "running"
             self.delay_child_history = prompt == "full-child-history"
-        reply = message("assistant", self.clock, "The offline fixture has nothing more to run.")
+        if independent:
+            reply = message("assistant", self.clock, "This reply belongs to the independent turn.")
+            reply["usage"] = {"input": 31, "output": 17}
+            self.input_tokens += 31
+            self.output_tokens += 17
+        else:
+            reply = message("assistant", self.clock, "The offline fixture has nothing more to run.")
         self.finish(user, reply, announce_retry=announce_retry)
+
+    def extension_command(self, request):
+        """Hold an extension command's result past an independent turn."""
+        if self.extension_thread is not None and self.extension_thread.is_alive():
+            self.answer(request, error="A fixture extension command is already pending.")
+            return
+        # Legacy OMP acknowledges a prompt without saying whether it reached
+        # the agent, and an extension consumes its own slash command.
+        self.answer(request)
+        self.clock += 2
+        delivery = {"role": "custom", "customType": "extension-delivery", "display": True,
+                    "timestamp": self.clock - 1,
+                    "content": "The offline extension delivered a background check."}
+        reply = message("assistant", self.clock,
+                        "The background check passed; nothing needs changing.")
+        reply["usage"] = {"input": 31, "output": 17, "cost": {"total": 0.001}}
+        self.history += [delivery, reply]
+        self.send({"type": "agent_start"})
+        for item in (delivery, reply):
+            self.send({"type": "message_start", "message": item})
+            self.send({"type": "message_end", "message": item})
+        self.send({"type": "agent_end", "isTerminal": True, "messages": [delivery, reply]})
+        self.extension_thread = threading.Thread(
+            target=self.release_extension, args=(request.get("id"),), daemon=True,
+        )
+        self.extension_thread.start()
+
+    def release_extension(self, request):
+        release = self.home / EXTENSION_RELEASE
+        while not release.exists():
+            time.sleep(0.5)
+        self.send({"type": "prompt_result", "id": request, "agentInvoked": False})
 
     def emit_reply(self, reply):
         self.history.append(reply)
@@ -248,7 +329,7 @@ class Peer:
         self.send({"type": "message_end", "message": reply})
 
     def yield_before_result(self, request, user, scenario):
-        self.yielded_prompt = True
+        self.modern = True
         reply = message("assistant", self.clock, "The requested review is complete.")
         reply["usage"] = {"input": 11, "output": 3}
         self.emit_reply(reply)
@@ -264,6 +345,8 @@ class Peer:
         self.background_reply(request, user if scenario == "yield-before-result" else None)
 
     def background_reply(self, request, hold, *, switched=False):
+        if self.prompt_id == request["id"]:
+            self.prompt_id = None
         self.send({"type": "agent_start"})
         self.clock += 1
         text = "The background file scan is still working." if hold else "The background file scan finished."
@@ -290,6 +373,11 @@ class Peer:
         if announce_retry:
             self.send({"type": "subagent_lifecycle", "payload": self.retry_worker()})
         self.send({"type": "agent_end", "isTerminal": True, "messages": [user, *queued, reply]})
+        prompt_id, self.prompt_id = self.prompt_id, None
+        if self.modern and prompt_id is not None:
+            status = "aborted" if reply.get("stopReason") == "aborted" else "completed"
+            self.send({"type": "prompt_result", "id": prompt_id,
+                       "status": status, "agentInvoked": True, "sessionSettled": True})
 
     def abort(self, request):
         self.answer(request)
@@ -392,9 +480,12 @@ class Peer:
         elif kind == "get_available_models":
             self.answer(request, {"models": [self.state()["model"]]})
         elif kind == "get_available_commands":
-            self.answer(request, {"commands": []})
+            self.answer(request, {"commands": [{
+                "name": EXTENSION_COMMAND, "source": "extension",
+                "description": "Wait for the offline extension's result",
+            }, *({"name": name, "source": source} for name, source in ASYNC_COMMANDS.items())]})
         elif kind == "get_session_stats":
-            self.answer(request, {"tokens": {"input": 0, "output": 0}})
+            self.answer(request, {"tokens": {"input": self.input_tokens, "output": self.output_tokens}})
         elif kind == "get_messages_page":
             self.history_page(request)
             # History is requested only after the app accepts the new session.
@@ -461,7 +552,7 @@ def main(arguments):
     config = home / ".config"
     peer = Peer(session, (config / "fixture-omp-large-history").is_file(),
                 (config / "fixture-omp-stale-roster").is_file(),
-                (config / "fixture-omp-same-timestamp").is_file())
+                (config / "fixture-omp-same-timestamp").is_file(), home)
     peer.send({"type": "ready"})
     for line in sys.stdin:
         line = line.strip()

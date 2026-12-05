@@ -374,6 +374,90 @@ fn reopened_shared_window_qualifies_offscreen_terminals_without_opening_them() {
     assert_eq!(app.startup_pane_check(), Ok(true));
 }
 
+#[test]
+fn a_refused_checkout_leaves_other_saved_terminals_free_to_qualify() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("project/.git");
+    let foreign_checkout = directory.path().join("foreign");
+    std::fs::create_dir_all(&repository).unwrap();
+    std::fs::create_dir_all(foreign_checkout.join(".git")).unwrap();
+
+    let mut window = reopened_window(false);
+    let refused = ChannelId::new();
+    let refused_scope = Scope::Channel(refused);
+    let project = window.app.durable.channels[0].project_id;
+    window.app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "Fixture".into(),
+        repository.clone(),
+        Vec::new(),
+        Vec::new(),
+    ));
+    Arc::make_mut(&mut window.app.durable)
+        .channels
+        .push(ProjectChannel {
+            id: refused,
+            project_id: project,
+            title: "Unavailable checkout".into(),
+            title_source: Default::default(),
+            ordinal: 3,
+            shared: true,
+            cards: Vec::new(),
+            focused: None,
+            checkout: Some(foreign_checkout),
+        });
+
+    let hidden_scope = Scope::Channel(window.hidden);
+    let mut hidden_view = View::empty(hidden_scope.clone());
+    hidden_view.panes = vec![Pane::from_card(&window.cached, None).unwrap()];
+    let mut replacement = WorkspaceModel {
+        identity: uuid::Uuid::new_v4(),
+        sequence: 1,
+        channels: [window.active, window.hidden]
+            .into_iter()
+            .map(|id| crate::workspace_model::ModelChannel {
+                id,
+                repository: repository.clone(),
+                title: "view".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                checkout: None,
+            })
+            .collect(),
+        projects: vec![crate::workspace_model::ModelProject {
+            repository,
+            name: "Fixture".into(),
+            kind: Default::default(),
+            ordinal: 1,
+        }],
+        views: vec![View::empty(Scope::Channel(window.active)), hidden_view],
+        ..Default::default()
+    };
+    let (publisher, requests) = test_model_channel();
+    window.app.workspace_model_tx = publisher;
+    drop(
+        window
+            .app
+            .apply_workspace_model_update(test_server::connected(replacement.clone())),
+    );
+    let mut seeds = queued_seed_requests(&requests);
+    assert!(!seeds.contains_key(&refused_scope));
+    for scope in [Scope::Channel(window.active), hidden_scope] {
+        if seeds.contains_key(&scope) {
+            let receipt = seed_reply(&mut replacement, &mut seeds, scope);
+            drop(window.app.apply_workspace_model_update(receipt));
+        }
+    }
+    assert!(window.app.shared_views_ready_for_startup());
+
+    run_gate(&mut window, directory.path(), false);
+    assert_hibernated_attachment(&window.app, window.cached.id);
+    assert_eq!(window.app.startup_pane_check(), Ok(true));
+    assert!(!window.app.shared_views.initialized.contains(&refused_scope));
+    assert!(!queued_seed_requests(&requests).contains_key(&refused_scope));
+}
+
 /// The relaunched windows' outcome: an offscreen attach that ended detached
 /// left its pane loading with nothing retrying it, so the gate waited until
 /// someone opened the pane or its budget ran out.
@@ -745,7 +829,7 @@ fn terminal_dispatch_during_reopening_allows_only_existing_owners() {
     let card = saved.id;
     observe_reopening(&mut app);
 
-    let retry = app.start_terminal(card, session.clone(), true, true);
+    let retry = app.start_terminal(card, session.clone(), true, TerminalStartIntent::Retry);
     assert!(iced::runtime::task::into_stream(retry).is_none());
 
     let mut view = View::empty(channel);
@@ -753,12 +837,12 @@ fn terminal_dispatch_during_reopening_allows_only_existing_owners() {
     reservation.pending_terminal_start = true;
     view.panes.push(reservation);
     app.workspace_model.views.push(view);
-    let create = app.start_terminal(card, session.clone(), true, false);
+    let create = app.start_terminal(card, session.clone(), true, TerminalStartIntent::Background);
     assert!(iced::runtime::task::into_stream(create).is_none());
     assert!(!app.terminal_start_in_flight(card));
 
     app.workspace_model.views.last_mut().unwrap().panes[0].pending_terminal_start = false;
-    let attach = app.start_terminal(card, session, true, false);
+    let attach = app.start_terminal(card, session, true, TerminalStartIntent::Background);
     assert!(iced::runtime::task::into_stream(attach).is_some());
     assert!(app.terminal_start_in_flight(card));
 }

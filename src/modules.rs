@@ -32,8 +32,10 @@ pub mod agent;
 pub mod agent_execution;
 pub mod automations;
 pub mod browser_agent;
+pub mod candidates;
 pub mod chat;
 pub mod close_proof;
+pub mod commands;
 pub mod companion;
 pub mod control;
 #[doc(hidden)]

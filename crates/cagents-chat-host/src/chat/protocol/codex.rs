@@ -14,7 +14,10 @@ use crate::chat::{
 };
 use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
+};
 
 mod images;
 pub mod rollout;
@@ -510,6 +513,7 @@ fn create_inner(
             next_id: 0,
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
+            request_limit_notified: false,
             active_items: BTreeMap::new(),
             output_streams: BTreeMap::new(),
             output_windows: BTreeMap::new(),
@@ -570,10 +574,12 @@ fn create_inner(
             materialized: launch.session_id.is_some(),
             execution: None,
             children: BTreeMap::new(),
+            deleted_children: VecDeque::new(),
+            unconfirmed_child_deletions: VecDeque::new(),
+            child_lineage: BTreeMap::new(),
             child_names: BTreeMap::new(),
             branch_points: Vec::new(),
             is_child: false,
-            child_deleted: false,
             child_failure: None,
             child_buffer: BTreeMap::new(),
             waiting_child_resumes: BTreeMap::new(),
@@ -771,6 +777,8 @@ enum Pending {
         child: String,
         original_id: Value,
     },
+    /// Consume the reply to an RPC already sent for a deleted child.
+    RetiredChild,
     /// A page of the conversation's subagent threads: how many earlier
     /// pages listed, and the nested children they listed before the parent
     /// child that a later page may list. A page of a listing an attachment
@@ -782,7 +790,7 @@ enum Pending {
     },
     /// Interrupting one child's turn, which leaves the parent and the other
     /// children running.
-    StopChild,
+    StopChild(String),
     Prediction,
     Fork,
 }
@@ -896,6 +904,7 @@ struct Codex {
     next_id: u64,
     pending: BTreeMap<String, Pending>,
     requests: BTreeMap<String, PendingRequest>,
+    request_limit_notified: bool,
     active_items: BTreeMap<String, Item>,
     /// What is held of each running command's output between deltas: the
     /// start of an escape sequence the next delta finishes. An entry exists
@@ -989,14 +998,21 @@ struct Codex {
     materialized: bool,
     execution: Option<Execution>,
     children: BTreeMap<String, Box<Codex>>,
+    /// Recently deleted child IDs, oldest first. Their transcripts remain
+    /// in the roster, while this connection refuses late requests by ID.
+    deleted_children: VecDeque<String>,
+    /// A deletion can precede the listing that establishes ownership. Keep
+    /// these IDs separately so foreign deletions cannot displace known ones.
+    unconfirmed_child_deletions: VecDeque<String>,
+    /// Owned child IDs and their first known parent, including children
+    /// without a live parser or a nickname.
+    child_lineage: BTreeMap<String, ChildLineage>,
     /// Where the nickname shown for each child was learned, by child ID. It
     /// outlives a child's parser, which a crowded conversation can evict and
     /// readmit.
     child_names: BTreeMap<String, ChildName>,
     branch_points: Vec<chat::BranchPoint>,
     is_child: bool,
-    /// A deleted child stays in the roster, but can no longer ask for input.
-    child_deleted: bool,
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,
@@ -1032,6 +1048,12 @@ struct ChildFrameBuffer {
     encoded_bytes: usize,
 }
 
+#[derive(Default)]
+struct ChildLineage {
+    parent: Option<String>,
+    deleted: bool,
+}
+
 impl ChildFrameBuffer {
     fn encoded_bytes_after(&self, frame: &Value) -> Option<usize> {
         if self.frames.len() >= MAX_CHILD_HYDRATION_FRAMES {
@@ -1060,6 +1082,10 @@ enum ChildName {
 
 /// The most children a conversation keeps live: subscribed, read and routed.
 const MAX_LIVE_CHILDREN: usize = 32;
+
+const MAX_CHILD_ID_BYTES: usize = 256;
+const MAX_DELETED_CHILDREN: usize = 256;
+const MAX_CHILD_LINEAGE: usize = 1024;
 
 /// How many subagent threads one listing publishes, across its pages. The
 /// listing is newest first, so the newest children are the ones read and
@@ -1125,6 +1151,10 @@ impl Codex {
         if !self.is_child {
             self.activity.continue_turn();
         }
+    }
+
+    fn adopted_parent_turn(&self) -> bool {
+        !self.is_child && matches!(self.turn_boundary, NamedTurnBoundary::Adopted { .. })
     }
 
     fn publish_released_start(&self, step: &mut Step) {
@@ -1396,9 +1426,22 @@ impl Codex {
         load: bool,
         step: &mut Step,
     ) -> Result<bool, String> {
-        if self.is_child || id.is_empty() || id.len() > 256 || self.thread.as_deref() == Some(id) {
+        if self.is_child
+            || !valid_child_id(id)
+            || self.thread.as_deref() == Some(id)
+            || self.is_deleted_child(id)
+            || !self.remember_child_parent(id, parent_thread(metadata), step)
+        {
             return Ok(false);
         }
+        let parent = self
+            .child_lineage
+            .get(id)
+            .and_then(|known| known.parent.as_deref())
+            .or_else(|| {
+                parent_thread(metadata).filter(|parent| *parent != id && valid_child_id(parent))
+            })
+            .map(str::to_owned);
         let discovered = !self.children.contains_key(id);
         let status = agent_status(&metadata["status"]);
         let only_listed_running =
@@ -1414,7 +1457,7 @@ impl Codex {
                 // Codex reads a nested child only through its loaded parent,
                 // so the child's ancestors never make room for it.
                 let mut ancestors = std::collections::BTreeSet::new();
-                let mut ancestor = parent_thread(metadata);
+                let mut ancestor = parent.as_deref();
                 while let Some(parent) = ancestor
                     && ancestors.len() < MAX_LIVE_CHILDREN
                     && ancestors.insert(parent)
@@ -1473,7 +1516,7 @@ impl Codex {
             child.cwd = self.cwd.clone();
             child.expected_home = self.expected_home.clone();
             child.is_child = true;
-            child.parent_child = parent_thread(metadata).map(str::to_owned);
+            child.parent_child = parent;
             let previous = self.listed_unloaded.remove(id);
             let awaiting_observation =
                 only_listed_running || (previous == Some(true) && status.is_none());
@@ -1489,7 +1532,11 @@ impl Codex {
             // Codex resumes a nested child only through its loaded parent and
             // refuses it while that parent's own read is still outstanding,
             // as it is when one listing discovers both.
-            match parent_thread(metadata).filter(|parent| self.child_resume_pending(parent)) {
+            match self.children[id]
+                .parent_child
+                .as_deref()
+                .filter(|parent| self.child_resume_pending(parent))
+            {
                 Some(parent) => self
                     .waiting_child_resumes
                     .entry(parent.into())
@@ -1498,7 +1545,6 @@ impl Codex {
                 None => self.resume_child(id, step)?,
             }
         }
-        self.remember_child_parent(id, parent_thread(metadata), step);
         let model = metadata["model"]
             .as_str()
             .filter(|model| !model.is_empty())
@@ -1589,23 +1635,60 @@ impl Codex {
             Pending::ChildResume(id.into()),
         )
     }
-    fn remember_child_parent(&mut self, id: &str, parent: Option<&str>, step: &mut Step) {
-        let Some(child) = self.children.get_mut(id) else {
-            return;
-        };
-        if let Some(parent) = parent.filter(|parent| *parent != id) {
+    fn is_deleted_child(&self, id: &str) -> bool {
+        self.child_lineage
+            .get(id)
+            .is_some_and(|known| known.deleted)
+            || self.deleted_children.iter().any(|deleted| deleted == id)
+    }
+
+    fn remember_deletion(ids: &mut VecDeque<String>, id: &str) {
+        if let Some(index) = ids.iter().position(|previous| previous == id) {
+            ids.remove(index);
+        } else if ids.len() == MAX_DELETED_CHILDREN {
+            ids.pop_front();
+        }
+        ids.push_back(id.into());
+    }
+
+    /// Metadata can establish a child's lineage after an ancestor is gone.
+    fn remember_child_parent(&mut self, id: &str, parent: Option<&str>, step: &mut Step) -> bool {
+        let parent = parent.filter(|parent| *parent != id && valid_child_id(parent));
+        if self.child_lineage.len() < MAX_CHILD_LINEAGE || self.child_lineage.contains_key(id) {
+            let known = self.child_lineage.entry(id.into()).or_default();
+            if known.parent.is_none() {
+                known.parent = parent.map(str::to_owned);
+            }
+        }
+        let parent = self
+            .child_lineage
+            .get(id)
+            .and_then(|known| known.parent.as_deref())
+            .or(parent);
+        if let Some(parent) = parent
+            && let Some(child) = self.children.get_mut(id)
+        {
             child.parent_child.get_or_insert_with(|| parent.into());
         }
-        if self
+        let parent = self
             .children
             .get(id)
-            .filter(|child| !child.child_deleted)
             .and_then(|child| child.parent_child.as_deref())
-            .and_then(|parent| self.children.get(parent))
-            .is_some_and(|parent| parent.child_deleted)
-        {
-            self.clear_child_requests(id, true, step);
+            .or(parent);
+        let observed_deletion = self
+            .unconfirmed_child_deletions
+            .iter()
+            .position(|deleted| deleted == id);
+        if let Some(index) = observed_deletion {
+            self.unconfirmed_child_deletions.remove(index);
+            self.retire_child_tree(id, "thread/deleted", step);
+            return false;
         }
+        if parent.is_some_and(|parent| self.is_deleted_child(parent)) {
+            self.retire_child_tree(id, "thread/closed", step);
+            return false;
+        }
+        true
     }
     /// Request a page of the conversation's subagent threads.
     fn list_children(
@@ -1777,8 +1860,28 @@ impl Codex {
     // Child parsers share a server connection, so their local RPC IDs must
     // never escape into the parent's ID space. Keep the original correlation
     // inside the child and allocate every wire request through the parent.
-    fn child_step(&mut self, id: &str, mut content: Step, step: &mut Step) -> Result<(), String> {
-        if content.events.iter().any(|event| {
+    fn child_step(&mut self, id: &str, content: Step, step: &mut Step) -> Result<(), String> {
+        self.publish_child_events(id, content.events, step);
+        for frame in content.writes {
+            if let (Some(method), Some(original_id)) = (frame["method"].as_str(), frame.get("id")) {
+                self.call(
+                    step,
+                    method,
+                    frame["params"].clone(),
+                    Pending::ChildRpc {
+                        child: id.into(),
+                        original_id: original_id.clone(),
+                    },
+                )?;
+            } else {
+                step.writes.push(frame);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_child_events(&mut self, id: &str, mut events: Vec<Event>, step: &mut Step) {
+        if events.iter().any(|event| {
             matches!(
                 event,
                 Event::Status { .. }
@@ -1805,28 +1908,12 @@ impl Codex {
         // provider-marked failure. Genuine provider errors already carry
         // their provenance from the notification decoder. Preserve other
         // diagnostics as plain notices without changing lifecycle state.
-        for event in &mut content.events {
+        for event in &mut events {
             if let Event::Error { message, .. } = event {
                 *event = session_notice(std::mem::take(message));
             }
         }
-        step.events.extend(chat::child_events(id, content.events));
-        for frame in content.writes {
-            if let (Some(method), Some(original_id)) = (frame["method"].as_str(), frame.get("id")) {
-                self.call(
-                    step,
-                    method,
-                    frame["params"].clone(),
-                    Pending::ChildRpc {
-                        child: id.into(),
-                        original_id: original_id.clone(),
-                    },
-                )?;
-            } else {
-                step.writes.push(frame);
-            }
-        }
-        Ok(())
+        step.events.extend(chat::child_events(id, events));
     }
     fn remove_unloaded_notice(&mut self, id: &str, step: &mut Step) {
         if self.subagent_detail != chat::UNLOADED_CHILD_RUNNING
@@ -2636,39 +2723,159 @@ impl Codex {
         }
         named
     }
+    fn disconnect_thread(&mut self, method: &str, scoped: bool, step: &mut Step) {
+        // Close revokes current notification ownership. Pending exact
+        // managed outcomes may still settle independently at their ACK.
+        self.notification_revision = self.notification_revision.wrapping_add(1);
+        self.turn_boundary.retire();
+        self.history_turn = None;
+        if self.held_stop == HeldStop::Waiting {
+            self.held_stop = HeldStop::Dropped;
+        }
+        self.ready = false;
+        self.attached = false;
+        self.subagent_waiting = false;
+        self.subagent_detail = "Agent disconnected".into();
+        step.events.push(Event::Ready(false));
+        let interrupted = self.activity.is_busy();
+        self.activity.end_turn();
+        self.activity.set_reserved(false);
+        self.compaction_starting = false;
+        if scoped
+            && self
+                .tracked_compaction
+                .take()
+                .is_some_and(|compaction| compaction.report)
+        {
+            step.compaction = Some(crate::agent_execution::CompactionOutcome::Failed(
+                "Codex closed the thread before confirming compaction".into(),
+            ));
+        }
+        self.subagent_status = Some(
+            self.subagent_status
+                .filter(|status| *status != ToolStatus::Running)
+                .unwrap_or(ToolStatus::Stopped),
+        );
+        self.lifecycle_revision = self.lifecycle_revision.saturating_add(1);
+        self.invalidate(step);
+        if !self.is_child {
+            step.events.push(Event::Error {
+                message: format!("Codex {method}; reconnect explicitly"),
+                fatal: true,
+            });
+        } else if interrupted {
+            // Codex also closes a child's thread once its work is
+            // done; only a close that cut work short is news, and the
+            // child has no reconnect of its own to point at.
+            step.events.push(session_notice(
+                if method == "thread/deleted" {
+                    "Codex removed this agent before it finished"
+                } else {
+                    "Codex closed this agent before it finished"
+                }
+                .into(),
+            ));
+        }
+    }
+
     fn invalidate(&mut self, step: &mut Step) {
         for id in std::mem::take(&mut self.requests).into_keys() {
             step.events.push(Event::RequestResolved { id });
         }
     }
-    fn clear_child_requests(&mut self, id: &str, deleted: bool, step: &mut Step) {
-        let mut threads = std::collections::BTreeSet::from([id.to_owned()]);
-        if deleted {
-            // All live children share this map, including nested ones.
-            loop {
-                let descendants: Vec<_> = self
-                    .children
-                    .iter()
-                    .filter(|(id, child)| {
-                        !threads.contains(id.as_str())
-                            && child
-                                .parent_child
-                                .as_deref()
-                                .is_some_and(|id| threads.contains(id))
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                if descendants.is_empty() {
-                    break;
+    fn retire_child_tree(&mut self, root: &str, method: &str, step: &mut Step) {
+        let threads = {
+            // Include catalog-only descendants and live children beyond the
+            // lineage cache. A visited set also handles cyclic metadata.
+            let mut descendants = BTreeMap::<&str, Vec<&str>>::new();
+            for (id, known) in &self.child_lineage {
+                if let Some(parent) = known.parent.as_deref() {
+                    descendants.entry(parent).or_default().push(id);
                 }
-                threads.extend(descendants);
+            }
+            for (id, child) in &self.children {
+                if let Some(parent) = child.parent_child.as_deref()
+                    && !self.child_lineage.contains_key(id)
+                {
+                    descendants.entry(parent).or_default().push(id);
+                }
+            }
+            let mut threads = BTreeSet::new();
+            let mut visit = vec![root];
+            while let Some(id) = visit.pop() {
+                if threads.insert(id.to_owned())
+                    && let Some(children) = descendants.get(id)
+                {
+                    visit.extend(children);
+                }
+            }
+            threads
+        };
+        self.clear_child_requests(|thread| threads.contains(thread), step);
+        self.waiting_child_resumes.retain(|parent, waiting| {
+            waiting.retain(|id| !threads.contains(id));
+            !threads.contains(parent) && !waiting.is_empty()
+        });
+        for pending in self.pending.values_mut() {
+            match pending {
+                Pending::ChildResume(child)
+                | Pending::ChildRpc { child, .. }
+                | Pending::StopChild(child)
+                    if threads.contains(child) =>
+                {
+                    *pending = Pending::RetiredChild;
+                }
+                _ => {}
             }
         }
+        for id in threads {
+            let last_seen_running = self.listed_unloaded.remove(&id) == Some(true);
+            let buffered = self.child_buffer.remove(&id).unwrap_or_default();
+            if let Some(child) = self.children.get_mut(&id) {
+                // Preserve activity received before the deletion, even if
+                // history hydration had not caught up. Its follow-up RPCs
+                // have no thread left to read.
+                let mut content = Step::default();
+                for frame in buffered.frames {
+                    match child.receive_frame(frame) {
+                        Ok(observed) => content.events.extend(observed.events),
+                        Err(error) => {
+                            tracing::debug!(%error, "Could not replay deleted Codex child's activity")
+                        }
+                    }
+                }
+                let method = if id == root { method } else { "thread/closed" };
+                child.disconnect_thread(method, true, &mut content);
+                self.publish_child_events(&id, content.events, step);
+                self.children.remove(&id);
+            } else if last_seen_running {
+                step.events.push(Event::Subagent {
+                    id: id.clone(),
+                    status: Some(ToolStatus::Stopped),
+                    waiting: Some(false),
+                    detail: Some(chat::UNLOADED_CHILD.into()),
+                    kind: String::new(),
+                    description: String::new(),
+                    background: None,
+                    model: None,
+                });
+            }
+            if id != root && !self.is_deleted_child(&id) {
+                Self::remember_deletion(&mut self.deleted_children, &id);
+            }
+            if let Some(known) = self.child_lineage.get_mut(&id) {
+                known.deleted = true;
+            }
+        }
+        Self::remember_deletion(&mut self.deleted_children, root);
+    }
+
+    fn clear_child_requests(&mut self, matches_thread: impl Fn(&str) -> bool, step: &mut Step) {
         // The parent owns all routed requests, even during child hydration.
         self.requests.retain(|id, request| {
             if request.frame["params"]["threadId"]
                 .as_str()
-                .is_some_and(|thread| threads.contains(thread))
+                .is_some_and(&matches_thread)
             {
                 step.events.push(Event::RequestResolved { id: id.clone() });
                 false
@@ -2676,32 +2883,41 @@ impl Codex {
                 true
             }
         });
-        if deleted {
-            for id in threads {
-                if let Some(child) = self.children.get_mut(&id) {
-                    child.child_deleted = true;
-                }
-            }
-        }
     }
     fn request(&mut self, frame: Value, step: &mut Step) -> Result<(), String> {
         let id = rpc_id(&frame["id"])?;
         let method = string(&frame, "method")?;
         let params = &frame["params"];
         let thread = params["threadId"].as_str();
-        let child = thread
-            .and_then(|id| self.children.get(id))
-            .is_some_and(|child| !child.child_deleted);
-        if !child && (thread.is_none() || thread != self.thread.as_deref()) {
-            // A shared connection may see non-thread-scoped auth requests. Never
-            // answer another thread's approval or manufacture authentication.
-            step.events.push(Event::Error { message: format!("Codex request {method} is not scoped to this thread and cannot be answered here"), fatal: false });
+        if thread.is_some_and(|id| self.is_deleted_child(id)) {
+            step.writes.push(json!({"id":frame["id"],"error":{
+                "code":-32602,"message":"This Codex subagent is no longer available"
+            }}));
             return Ok(());
         }
-        if self.requests.len() >= MAX_PENDING && !self.requests.contains_key(&id) {
+        let child = thread.is_some_and(|id| self.children.contains_key(id));
+        if !child && (thread.is_none() || thread != self.thread.as_deref()) {
+            // A scoped request can belong to another conversation or a
+            // retired child whose ID aged out. Neither is this turn's error.
+            if thread.is_some() {
+                tracing::debug!(method, "Ignoring a request for an unowned Codex thread");
+            } else {
+                // Non-thread-scoped auth requests still need a diagnostic.
+                step.events.push(Event::Error { message: format!("Codex request {method} is not scoped to this thread and cannot be answered here"), fatal: false });
+            }
+            return Ok(());
+        }
+        if self.requests.len() < MAX_PENDING {
+            self.request_limit_notified = false;
+        } else if !self.requests.contains_key(&id) {
             step.writes.push(json!({"id":frame["id"],"error":{
                 "code":SERVER_OVERLOADED,"message":"Too many pending Codex requests"
             }}));
+            if !std::mem::replace(&mut self.request_limit_notified, true) {
+                step.events.push(session_notice(
+                    "Codex couldn’t show a new request because too many are pending.".into(),
+                ));
+            }
             return Ok(());
         }
         let mut actions = BTreeMap::new();
@@ -3193,7 +3409,7 @@ impl Adapter for Codex {
             Command::StopSubagent { id } => {
                 let child = self.children.get(&id).ok_or("This Codex subagent is no longer followed")?;
                 match child.turn().map(str::to_owned) {
-                    Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":id,"turnId":turn}), Pending::StopChild)?,
+                    Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":id,"turnId":turn}), Pending::StopChild(id))?,
                     // Working, but Codex hasn't named the turn a stop must target.
                     None if child.activity.is_busy() || child.starting_turn()
                         || child.subagent_detail == chat::UNLOADED_CHILD_RUNNING
@@ -3410,6 +3626,9 @@ impl Codex {
                 .pending
                 .remove(&id)
                 .ok_or("Codex response has an unknown request ID")?;
+            if matches!(pending, Pending::RetiredChild) {
+                return Ok(step);
+            }
             if let Pending::ChildRpc {
                 child: id,
                 original_id,
@@ -3608,7 +3827,7 @@ impl Codex {
                 let fatal = matches!(pending, Pending::Initialize | Pending::Attach { .. });
                 let message = format!(
                     "{}: {}",
-                    if matches!(pending, Pending::StopChild) {
+                    if matches!(pending, Pending::StopChild(_)) {
                         "Codex could not stop the subagent"
                     } else {
                         "Codex RPC error"
@@ -4282,14 +4501,36 @@ impl Codex {
                                 continue;
                             };
                             let unloaded = self.listed_unloaded.contains_key(parent);
+                            let parent_deleted = self.is_deleted_child(parent);
                             if self.thread.as_deref() != Some(parent)
                                 && !self.children.contains_key(parent)
                                 && !unloaded
+                                && !parent_deleted
                             {
                                 deferred.push(thread);
                                 continue;
                             }
-                            if let Some(id) = thread["id"].as_str() {
+                            if let Some(id) = thread["id"].as_str()
+                                && valid_child_id(id)
+                                && self.thread.as_deref() != Some(id)
+                                && !self.is_deleted_child(id)
+                            {
+                                if parent_deleted
+                                    || self
+                                        .unconfirmed_child_deletions
+                                        .iter()
+                                        .any(|deleted| deleted == id)
+                                {
+                                    self.discover_child_as(
+                                        id,
+                                        thread,
+                                        ChildName::Listed,
+                                        false,
+                                        false,
+                                        &mut step,
+                                    )?;
+                                    continue;
+                                }
                                 // Newest first, so the live children are the
                                 // newest: one past them is published unread,
                                 // rather than evicting a newer one, unless it
@@ -4316,6 +4557,7 @@ impl Codex {
                                     )?;
                                 }
                                 if !self.children.contains_key(id)
+                                    && !self.is_deleted_child(id)
                                     && (self.listed_unloaded.contains_key(id)
                                         || self.listed_unloaded.len() < MAX_CHILD_NAMES)
                                 {
@@ -4357,16 +4599,18 @@ impl Codex {
                     }
                 }
                 Pending::ChildResume(id) => {
-                    self.resume_waiting_children(&id, &mut step)?;
                     let exact = result["thread"]["id"].as_str() == Some(id.as_str());
                     if exact {
-                        self.remember_child_parent(
+                        if !self.remember_child_parent(
                             &id,
                             parent_thread(&result["thread"]),
                             &mut step,
-                        );
+                        ) {
+                            return Ok(step);
+                        }
                         self.read_child_name(&id, &result["thread"], &mut step);
                     }
+                    self.resume_waiting_children(&id, &mut step)?;
                     // Overflow abandons only hydration, retaining live content.
                     if !self.child_buffer.contains_key(&id) {
                         return Ok(step);
@@ -4453,9 +4697,11 @@ impl Codex {
                         });
                     }
                 }
-                Pending::ChildRpc { .. } => unreachable!("child responses routed above"),
+                Pending::ChildRpc { .. } | Pending::RetiredChild => {
+                    unreachable!("child responses handled above")
+                }
                 // The child's own turn completion reports how it ended.
-                Pending::StopChild | Pending::Prediction => {}
+                Pending::StopChild(_) | Pending::Prediction => {}
                 Pending::SideQuestion { id, .. } => {
                     let answer = match result["text"].as_str().map(str::trim) {
                         Some(text) if !text.is_empty() => chat::SideAnswer::answered(id, text),
@@ -4507,7 +4753,9 @@ impl Codex {
             let metadata = &params["thread"];
             let parent = parent_thread(metadata);
             if parent.is_some_and(|id| {
-                self.thread.as_deref() == Some(id) || self.children.contains_key(id)
+                self.thread.as_deref() == Some(id)
+                    || self.children.contains_key(id)
+                    || self.is_deleted_child(id)
             }) && let Some(id) = thread
             {
                 self.discover_child(id, metadata, &mut step)?;
@@ -4518,8 +4766,32 @@ impl Codex {
             }
         }
         if let Some(id) = thread.filter(|id| Some(*id) != self.thread.as_deref()) {
-            if matches!(method, "thread/closed" | "thread/deleted") {
-                self.clear_child_requests(id, method == "thread/deleted", &mut step);
+            if method == "thread/deleted" {
+                // The app-server is shared. A deletion alone does not
+                // establish that a thread belongs to this conversation.
+                if valid_child_id(id) && !self.is_deleted_child(id) {
+                    if self.children.contains_key(id)
+                        || self.listed_unloaded.contains_key(id)
+                        || self.child_names.contains_key(id)
+                        || self.child_lineage.contains_key(id)
+                        || self
+                            .children
+                            .values()
+                            .any(|child| child.parent_child.as_deref() == Some(id))
+                        || self
+                            .child_lineage
+                            .values()
+                            .any(|known| known.parent.as_deref() == Some(id))
+                    {
+                        self.retire_child_tree(id, method, &mut step);
+                    } else {
+                        Self::remember_deletion(&mut self.unconfirmed_child_deletions, id);
+                    }
+                }
+                return Ok(step);
+            }
+            if method == "thread/closed" {
+                self.clear_child_requests(|thread| thread == id, &mut step);
             }
             if self.children.contains_key(id) {
                 if method == "serverRequest/resolved" {
@@ -4575,9 +4847,11 @@ impl Codex {
                         self.child_step(id, content, &mut step)?;
                     }
                 }
-                let id = id.to_owned();
-                let content = self.children.get_mut(&id).unwrap().receive(frame)?;
-                self.child_step(&id, content, &mut step)?;
+                if let Some(child) = self.children.get_mut(id) {
+                    let id = id.to_owned();
+                    let content = child.receive(frame)?;
+                    self.child_step(&id, content, &mut step)?;
+                }
             }
             return Ok(step);
         }
@@ -4855,7 +5129,9 @@ impl Codex {
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
-                        TurnBoundary::Settled.publish(&mut step.events);
+                        if !self.adopted_parent_turn() || self.activity.turn_is_busy() {
+                            TurnBoundary::Settled.publish(&mut step.events);
+                        }
                     }
                     self.lifecycle_revision = self.lifecycle_revision.saturating_add(1);
                     if method == "turn/completed" {
@@ -5201,58 +5477,7 @@ impl Codex {
                 step.events.push(Event::Usage(reading));
             }
             "thread/closed" | "thread/deleted" => {
-                // Close revokes current notification ownership. Pending exact
-                // managed outcomes may still settle independently at their ACK.
-                self.notification_revision = self.notification_revision.wrapping_add(1);
-                self.turn_boundary.retire();
-                self.history_turn = None;
-                if self.held_stop == HeldStop::Waiting {
-                    self.held_stop = HeldStop::Dropped;
-                }
-                self.ready = false;
-                self.attached = false;
-                self.subagent_waiting = false;
-                self.subagent_detail = "Agent disconnected".into();
-                step.events.push(Event::Ready(false));
-                let interrupted = self.activity.is_busy();
-                self.activity.end_turn();
-                self.activity.set_reserved(false);
-                self.compaction_starting = false;
-                if thread.is_some()
-                    && self
-                        .tracked_compaction
-                        .take()
-                        .is_some_and(|compaction| compaction.report)
-                {
-                    step.compaction = Some(crate::agent_execution::CompactionOutcome::Failed(
-                        "Codex closed the thread before confirming compaction".into(),
-                    ));
-                }
-                self.subagent_status = Some(
-                    self.subagent_status
-                        .filter(|status| *status != ToolStatus::Running)
-                        .unwrap_or(ToolStatus::Stopped),
-                );
-                self.lifecycle_revision = self.lifecycle_revision.saturating_add(1);
-                self.invalidate(&mut step);
-                if !self.is_child {
-                    step.events.push(Event::Error {
-                        message: format!("Codex {method}; reconnect explicitly"),
-                        fatal: true,
-                    });
-                } else if interrupted {
-                    // Codex also closes a child's thread once its work is
-                    // done; only a close that cut work short is news, and the
-                    // child has no reconnect of its own to point at.
-                    step.events.push(session_notice(
-                        if method == "thread/deleted" {
-                            "Codex removed this agent before it finished"
-                        } else {
-                            "Codex closed this agent before it finished"
-                        }
-                        .into(),
-                    ));
-                }
+                self.disconnect_thread(method, thread.is_some(), &mut step);
             }
             "error" => {
                 let message = params["error"]["message"]
@@ -5401,9 +5626,12 @@ impl Codex {
         {
             return false;
         }
-        // Scalar status has no turn identity. An idle sample cannot release
-        // admission or clear a wait while exact parent evidence is outstanding.
-        if !self.is_child && self.turn_boundary.current().is_some() && kind == Some("idle") {
+        // Scalar status has no turn identity and cannot retire a live start.
+        let adopted = self.adopted_parent_turn();
+        if !self.is_child
+            && matches!(self.turn_boundary, NamedTurnBoundary::Started(_))
+            && kind == Some("idle")
+        {
             return false;
         }
         let lost_parent = !self.is_child && matches!(kind, Some("notLoaded" | "systemError"));
@@ -5418,6 +5646,10 @@ impl Codex {
         }
         self.lifecycle_revision = self.lifecycle_revision.saturating_add(1);
         let active = kind == Some("active");
+        if active && adopted && !self.activity.turn_is_busy() {
+            // Work observed after idle can belong to a different turn.
+            self.turn_boundary.retire();
+        }
         if lost_parent {
             self.notification_revision = self.notification_revision.wrapping_add(1);
             if let Some(turn) = self.turn_boundary.current() {
@@ -5426,7 +5658,9 @@ impl Codex {
                 }
                 self.turn_diffs.remove(turn);
                 self.turn_boundary.retire();
-                TurnBoundary::Settled.publish(&mut step.events);
+                if !adopted || self.activity.turn_is_busy() {
+                    TurnBoundary::Settled.publish(&mut step.events);
+                }
                 self.stop_active_items(step);
             }
             // Thread loss ends activity. An unanswered local start and an
@@ -5434,6 +5668,15 @@ impl Codex {
             self.activity.end_turn();
             self.suggestion_turn = None;
             self.prediction_turn = None;
+        } else if adopted && kind == Some("idle") {
+            if self.activity.turn_is_busy() {
+                // Release admission while retaining the attached turn's ID
+                // for its exact completion, until newer work takes over.
+                self.activity.end_turn();
+                self.model_turn_settled = true;
+                TurnBoundary::Settled.publish(&mut step.events);
+                self.stop_active_items(step);
+            }
         } else {
             self.observe_scalar_busy(active);
         }
@@ -5508,6 +5751,10 @@ fn parent_thread(metadata: &Value) -> Option<&str> {
     metadata["parentThreadId"]
         .as_str()
         .or_else(|| metadata["source"]["subAgent"]["thread_spawn"]["parent_thread_id"].as_str())
+}
+
+fn valid_child_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_CHILD_ID_BYTES
 }
 
 /// The task a child was given, as its agent path names it.

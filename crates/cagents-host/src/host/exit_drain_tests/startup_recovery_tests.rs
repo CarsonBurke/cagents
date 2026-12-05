@@ -313,6 +313,29 @@ fn same_original(host: &SharedHost, original: &Original) -> crate::terminal::Ter
     handle
 }
 
+fn carry_back_to_holder(
+    host: &SharedHost,
+    id: TerminalId,
+    handle: &crate::terminal::TerminalHandle,
+) {
+    let holders = crate::terminal::holder::directory().unwrap();
+    // Carry marks this worker complete. Keep it attached until we remove its
+    // record so listener maintenance cannot reserve it for retirement in between.
+    host.lock().unwrap().attach(0, id).unwrap();
+    handle
+        .carry(crate::terminal::holder::socket(&holders, id))
+        .unwrap();
+    let (_record, retirement) = host
+        .lock()
+        .unwrap()
+        .retire_terminal_if_current(id, handle)
+        .expect("the carried worker must still be installed");
+    assert!(
+        retirement.is_none(),
+        "carry setup raced automatic retirement"
+    );
+}
+
 fn inspect_and_refuse_mutation(rpc: &mut Rpc, original: &Original, root: &Path) {
     let id = original.session.id;
     assert!(matches!(rpc.request(ClientRequest::List).unwrap(),
@@ -615,17 +638,7 @@ fn final_foreign_worker_completion_wakes_exit_after_other_recovery_owner_checked
     // Detach this same actor through the real carry protocol, then exercise a
     // second actual orphan restoration with the registry connection now broken.
     // All setup/adoption finishes BEFORE ordinary exit closes new admission.
-    let holders = crate::terminal::holder::directory().unwrap();
-    before_recovery
-        .carry(crate::terminal::holder::socket(
-            &holders,
-            originals[1].session.id,
-        ))
-        .unwrap();
-    host.lock()
-        .unwrap()
-        .retire_terminal(originals[1].session.id)
-        .unwrap();
+    carry_back_to_holder(&host, originals[1].session.id, &before_recovery);
     let fault = AuthoritySchemaFault::inject();
     assert!(state::restore_orphaned_holders(&host).is_err());
     let retained = same_original(&host, &originals[1]);
@@ -707,17 +720,8 @@ fn completed_failed_startup_metadata_waits_for_exact_host_close_before_retiremen
     let paths = RuntimePaths::discover().unwrap();
     let (host, completed, running) = run_host();
     let first = same_original(&host, original);
+    carry_back_to_holder(&host, original.session.id, &first);
     let holders = crate::terminal::holder::directory().unwrap();
-    first
-        .carry(crate::terminal::holder::socket(
-            &holders,
-            original.session.id,
-        ))
-        .unwrap();
-    host.lock()
-        .unwrap()
-        .retire_terminal(original.session.id)
-        .unwrap();
     let current_proof = host.lock().unwrap().proof().clone();
     let (authenticated, _) = crate::terminal::inspect_holder(
         &crate::terminal::holder::socket(&holders, original.session.id),
@@ -729,6 +733,7 @@ fn completed_failed_startup_metadata_waits_for_exact_host_close_before_retiremen
     let failure = state::restore_orphaned_holders(&host).unwrap_err();
     assert!(failure.contains("original ownership"));
     let retained = same_original(&host, original);
+    assert!(!retained.same_worker(&first));
     assert!(retained.startup_unresolved());
     assert!(host.lock().unwrap().startup_blocks_shutdown());
     let retained_source = host.lock().unwrap().terminals[&original.session.id]
@@ -790,6 +795,7 @@ fn completed_failed_startup_metadata_waits_for_exact_host_close_before_retiremen
     let registry = {
         let mut state = host.lock().unwrap();
         assert!(!state.recovery_owns_work());
+        assert!(state.startup_custody_contains(original.session.id));
         assert!(state.startup_blocks_shutdown());
         assert!(state.terminal_retirements.is_empty());
         state.detach(0, original.session.id).unwrap();

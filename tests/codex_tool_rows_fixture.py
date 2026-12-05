@@ -625,6 +625,24 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.publish(scenario, replies[pause + 1:], scenario.playback(replies))
             self.assertEqual(scenario.latest["status"], "completed")
 
+    def test_adopted_idle_attachment_has_no_exact_completion_receipt(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            Path(home, "fixture-adopted-idle").touch()
+            scenario = PEER["Scenario"]()
+            thread = "cde198c4-60ea-41d3-bc7e-589b13e9af6f"
+            PEER["write_rollout"](home, thread, home)
+            replies = scenario.request({"id": 1, "method": "thread/resume", "params": {
+                "threadId": thread}}, home)
+            attached, idle = self.publish(scenario, replies)
+            self.assertEqual(attached["result"]["thread"]["id"], thread)
+            self.assertEqual(attached["result"]["thread"]["status"], {"type": "active"})
+            turn, = attached["result"]["initialTurnsPage"]["data"]
+            self.assertEqual(turn["status"], "inProgress")
+            self.assertEqual(idle, {"method": "thread/status/changed", "params": {
+                "threadId": thread, "status": {"type": "idle"}}})
+            self.assertEqual(scenario.latest["status"], "completed")
+
     def test_a_held_turn_start_answers_after_its_delay_and_accepts_a_steer_once_known(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
             Path(home, ".cagents-fixture-root").touch()

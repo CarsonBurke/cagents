@@ -351,6 +351,7 @@ pub fn open_agent_refusal(
             "An open agent still uses this terminal, so the pane was kept. Close the agent first by running `cagents agent close {}` in a terminal outside Cagents, then close the pane again.",
             agent.id
         ),
+        Origin::Browser => "An open browser command still uses this terminal, so the pane was kept.".into(),
         Origin::Child { .. } | Origin::Automation { .. } => "An open agent started by another session or automation still uses this terminal, so the pane was kept. Only what started it can close it. Close this pane again after that.".into(),
     }
 }

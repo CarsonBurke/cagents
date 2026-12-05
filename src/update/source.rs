@@ -1198,6 +1198,14 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
         267,
         "the intermediate protocol from #6330 has no release qualified for live update",
     ),
+    (
+        270,
+        "the intermediate protocol from #6451 has no release qualified for live update",
+    ),
+    (
+        271,
+        "the intermediate protocol from #6423 has no release qualified for live update",
+    ),
 ];
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1819,6 +1827,91 @@ mod prepare_receipt_tests {
                 queue_ids: ids
             }]
         );
+    }
+
+    #[test]
+    fn retaining_the_closed_queue_acknowledges_only_a_successful_stopped_pane_save() {
+        for fail_save in [true, false] {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let mut session = retired_queue_session();
+            session.native_continuity = Default::default();
+            let mut record = crate::upgrade::floor::Record::new(
+                session.proof.clone().unwrap(),
+                vec![session.clone()],
+                Vec::new(),
+            );
+            record
+                .acknowledge_snapshot(&session, Default::default())
+                .unwrap();
+            record
+                .save_with_page_fallbacks_at(directory.path(), &[])
+                .unwrap();
+            let messages = vec![crate::chat::QueuedMessage::new(
+                "held".into(),
+                "Keep this draft".into(),
+            )];
+            let bytes = postcard::to_allocvec(&crate::chat::ExitedQueue {
+                messages,
+                confirmed_session: session.launch.session_id.clone(),
+                account_scope: None,
+            })
+            .unwrap();
+            let mut source = leased_source(
+                vec![
+                    queue_reply(
+                        &session,
+                        Some(crate::terminal_ipc::ExitedQueuePage {
+                            receipt: uuid::Uuid::new_v4(),
+                            total: bytes.len().try_into().unwrap(),
+                            offset: 0,
+                            bytes,
+                        }),
+                    ),
+                    ServerMessage::Response {
+                        response: ServerResponse::Accepted,
+                    },
+                ],
+                None,
+            );
+            if fail_save {
+                let ledger = fs::read_dir(directory.path())
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                // Keep the ledger writable, but make the atomic queue rename fail.
+                fs::create_dir(ledger.with_extension(format!("{}.queue", session.id))).unwrap();
+            }
+            let mut attempted = false;
+            super::super::floor::retain_closed_queue(
+                &session,
+                &mut source.client,
+                record,
+                &mut super::super::resume_census::Capture::new(),
+                |record| {
+                    attempted = true;
+                    assert!(record.snapshots.is_empty());
+                    let result = record
+                        .save_with_page_fallbacks_at(directory.path(), &[])
+                        .map_err(invalid);
+                    assert_eq!(result.is_err(), fail_save);
+                    result
+                },
+            );
+            assert!(attempted);
+            let mut expected = vec![ClientRequest::ChatReadExitedQueue {
+                source: session.clone(),
+                execution: None,
+            }];
+            if !fail_save {
+                expected.push(ClientRequest::ChatCommitExitedQueue {
+                    source: session,
+                    queue_ids: vec!["held".into()],
+                });
+            }
+            assert_eq!(source.finish(), expected);
+        }
     }
 
     #[test]

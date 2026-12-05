@@ -39,6 +39,8 @@ const BUNDLED: &[&str] = &[
     "3db35d58e69af96255e56f847f14d1f6b11fb8e556c4598c5b39fe2545fcd77f",
     // #5823: a page taken from an agent warns until it loads anew.
     "d5a7304406f9bb5bb569c3be50298ea502f22033b0ff44297dba0d8a2dcf3625",
+    // #6416: saved commands run only at the user's request.
+    "832a0edf850ae484f75062c052e7ae52b1581b86f8c4289cd76b2eed089e75a6",
 ];
 
 /// Recognized copies of the retired cagents-agents skill, used only for cleanup.

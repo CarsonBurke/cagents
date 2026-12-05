@@ -1,4 +1,7 @@
 mod acp_queue_custody;
+mod antigravity_bypass_restart;
+#[cfg(target_os = "linux")]
+mod courier_receipts;
 mod login_recovery;
 
 #[test]
@@ -687,6 +690,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 suppress_current_notification: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
+                execution_capture: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -710,6 +714,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 suppress_current_notification: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
+                execution_capture: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -3628,6 +3633,7 @@ impl Adapter for Echo {
             suppress_current_notification: false,
             detached_turn_content: None,
             execution_without_usage: None,
+            execution_capture: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -3644,6 +3650,7 @@ impl Adapter for Echo {
             suppress_current_notification: false,
             detached_turn_content: None,
             execution_without_usage: None,
+            execution_capture: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -3657,6 +3664,7 @@ impl Adapter for Echo {
             suppress_current_notification: false,
             detached_turn_content: None,
             execution_without_usage: None,
+            execution_capture: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -4424,6 +4432,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 suppress_current_notification: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
+                execution_capture: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4440,6 +4449,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 suppress_current_notification: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
+                execution_capture: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4600,6 +4610,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 suppress_current_notification: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
+                execution_capture: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4621,6 +4632,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 suppress_current_notification: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
+                execution_capture: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4735,6 +4747,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 suppress_current_notification: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
+                execution_capture: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4752,6 +4765,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 suppress_current_notification: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
+                execution_capture: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4922,6 +4936,7 @@ impl Adapter for WebSocketFixture {
                 suppress_current_notification: false,
                 detached_turn_content: None,
                 execution_without_usage: None,
+                execution_capture: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -7464,12 +7479,24 @@ fn an_active_runs_stop_keeps_its_identity_at_adapter_dispatch() {
 
 #[test]
 fn a_conversation_reset_preserves_the_interrupted_runs_usage() {
+    interrupted_run_on_reset(false, 7);
+}
+
+#[test]
+fn an_interrupted_run_that_never_owned_the_turn_has_no_usage() {
+    interrupted_run_on_reset(true, 0);
+}
+
+fn interrupted_run_on_reset(without_usage: bool, expected_output_tokens: u64) {
     use crate::agent_execution::{State, Update as ExecutionUpdate};
     use crate::chat::Usage;
     use crate::chat::activity::RunActivity;
     use crate::model::RunId;
 
-    struct Switching(Option<RunId>);
+    struct Switching {
+        run: Option<RunId>,
+        without_usage: bool,
+    }
 
     impl Adapter for Switching {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -7480,7 +7507,7 @@ fn a_conversation_reset_preserves_the_interrupted_runs_usage() {
         }
 
         fn command_for_run(&mut self, run: RunId, _: Command) -> Result<Step, String> {
-            self.0 = Some(run);
+            self.run = Some(run);
             Ok(Step {
                 events: vec![
                     RunActivity::Started { key: "old".into() }.event(run),
@@ -7497,9 +7524,11 @@ fn a_conversation_reset_preserves_the_interrupted_runs_usage() {
             if !matches!(command, Command::Refresh) {
                 return Err("This fixture expects a refresh".into());
             }
-            let run = self.0.take().ok_or("The fixture has no active run")?;
+            let run = self.run.take().ok_or("The fixture has no active run")?;
             Ok(Step {
+                execution_without_usage: self.without_usage.then_some(run),
                 events: vec![
+                    RunActivity::Settled.event(run),
                     RunActivity::Interrupted.event(run),
                     Event::Reset {
                         reason: "Conversation changed".into(),
@@ -7532,7 +7561,10 @@ fn a_conversation_reset_preserves_the_interrupted_runs_usage() {
         unset_environment: Default::default(),
     });
     let (send, receive) = crossbeam_channel::bounded(1);
-    let mut adapter = Switching(None);
+    let mut adapter = Switching {
+        run: None,
+        without_usage,
+    };
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start(
@@ -7568,7 +7600,7 @@ fn a_conversation_reset_preserves_the_interrupted_runs_usage() {
     handle.command(Command::Refresh).unwrap();
     assert_eq!(
         receive.recv_timeout(Duration::from_secs(2)).unwrap(),
-        (run, State::Interrupted, 7)
+        (run, State::Interrupted, expected_output_tokens)
     );
     let snapshot = handle.snapshot(None).unwrap();
     assert!(snapshot.ready);

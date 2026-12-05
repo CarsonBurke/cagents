@@ -21,12 +21,22 @@ use std::collections::BTreeMap;
 // Preserve SQLite's primary error class before its diagnostic becomes text.
 // Busy snapshots and shared-cache locks have extended codes in these classes.
 fn store_error(error: rusqlite::Error) -> AcceptanceError {
-    match error.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
-            AcceptanceError::StoreBusy(error.to_string())
-        }
-        _ => AcceptanceError::Invalid(error.to_string()),
+    if store_busy(&error) {
+        AcceptanceError::StoreBusy(error.to_string())
+    } else {
+        AcceptanceError::Invalid(error.to_string())
     }
+}
+
+fn store_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+fn row_constraint(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
 }
 
 pub(crate) use crate::agent_execution::MESSAGE_RUN_KEY;
@@ -102,7 +112,8 @@ const ELIGIBLE_PENDING: &str = "m.state = 'pending'
 fn prepare_delivery_claim(db: &Connection) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
     db.prepare_cached(&format!(
         "UPDATE messages AS m SET state = 'delivered', delivered_session = :session,
-             settled_ms = :now, delivery_claim = :claim WHERE m.id = :id AND {ELIGIBLE_PENDING}"
+             settled_ms = :now, delivery_claim = :claim WHERE m.id = :id AND {ELIGIBLE_PENDING}
+             AND (m.exact_recipient IS NULL OR m.exact_recipient = :session)"
     ))
 }
 
@@ -110,7 +121,18 @@ fn prepare_delivery_claim(db: &Connection) -> rusqlite::Result<rusqlite::CachedS
 pub(crate) struct ConversationClaim {
     pub(crate) ids: Vec<MessageId>,
     pub(crate) session: TerminalId,
-    token: uuid::Uuid,
+    token: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ClaimOutcome {
+    KeepDelivered,
+    ReturnPending,
+}
+
+pub(crate) struct DeliveryHead {
+    pub(crate) message: Message,
+    pub(crate) exact: Option<TerminalId>,
 }
 
 /// Whether a message to `agent`'s conversation waits to be delivered. A
@@ -127,7 +149,8 @@ pub(super) fn messages_wait_for_agent(
                  ON m.recipient_lineage = coalesce(
                      (SELECT lineage FROM session_lineages WHERE session_id = a.session_id),
                      a.session_id)
-             WHERE a.id = :agent AND {ELIGIBLE_PENDING} AND NOT {RETURNED})"
+             WHERE a.id = :agent AND m.exact_recipient IS NULL
+                 AND {ELIGIBLE_PENDING} AND NOT {RETURNED})"
         ),
         rusqlite::named_params! {":agent": agent.to_string(), ":now": now as i64},
         |row| row.get(0),
@@ -143,7 +166,8 @@ fn earlier_message_waits(db: &Connection, id: MessageId, now: u64) -> Result<boo
             "SELECT EXISTS(SELECT 1 FROM messages later JOIN messages m
                  ON m.recipient_lineage = later.recipient_lineage
                  AND (m.created_ms, m.rowid) < (later.created_ms, later.rowid)
-             WHERE later.id = :id AND {ELIGIBLE_PENDING} AND NOT {RETURNED})"
+             WHERE later.id = :id AND m.exact_recipient IS NULL
+                 AND {ELIGIBLE_PENDING} AND NOT {RETURNED})"
         ),
         rusqlite::named_params! {":id": id.to_string(), ":now": now as i64},
         |row| row.get(0),
@@ -251,7 +275,7 @@ const ELIGIBLE_ATTENTION: &str =
     "SELECT p.recipient_lineage AS lineage, MAX(p.rowid) AS message_rowid
     FROM messages p INDEXED BY messages_pending LEFT JOIN messages asked ON asked.id = p.reply_to
     WHERE p.state = 'pending' AND p.recipient_lineage IS NOT NULL
-      AND (asked.wait_until_ms IS NULL OR asked.wait_until_ms <= ?1)
+      AND p.exact_recipient IS NULL AND (asked.wait_until_ms IS NULL OR asked.wait_until_ms <= ?1)
     GROUP BY p.recipient_lineage";
 
 fn attention_heads(
@@ -339,6 +363,7 @@ const INBOX_MESSAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
 fn select_messages(
     db: &Connection,
     recipient: Option<Lineage>,
+    session: Option<TerminalId>,
     query: &Inbox,
 ) -> Result<Vec<Message>, AcceptanceError> {
     let recent = query.all && query.replies_to.is_none();
@@ -356,6 +381,7 @@ fn select_messages(
     let mut statement = db
         .prepare_cached(&format!(
             "SELECT {COLUMNS} FROM messages WHERE recipient_lineage IS ?1 {filter}
+             AND (exact_recipient IS NULL OR exact_recipient = ?4)
              ORDER BY created_ms {order}, rowid {order} LIMIT ?3"
         ))
         .map_err(store_error)?;
@@ -364,7 +390,8 @@ fn select_messages(
             params![
                 Recipient(recipient),
                 query.replies_to.map(|id| id.to_string()),
-                limit
+                limit,
+                session.map(|id| id.to_string()),
             ],
             message,
         )
@@ -394,6 +421,32 @@ fn select_messages(
     Ok(messages)
 }
 
+/// Whether this user message was already posted under its stable ID. The
+/// courier may since have moved it to the session that resumed its
+/// recipient's conversation.
+fn has_user_message(db: &Connection, message: &Message) -> Result<bool, AcceptanceError> {
+    use rusqlite::OptionalExtension;
+    let existing = db
+        .query_row(
+            "SELECT recipient_lineage IS ?2
+                 AND sender_lineage IS NULL AND body = ?3
+             FROM messages WHERE id = ?1",
+            params![
+                message.id.to_string(),
+                Recipient(message.to.lineage),
+                message.body,
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(store_error)?;
+    match existing {
+        Some(false) => Err("This feedback ID already belongs to another message".into()),
+        Some(true) => Ok(true),
+        None => Ok(false),
+    }
+}
+
 impl Registry {
     pub(crate) fn open_delivered_frames(&self) -> Result<DeliveredFrames, String> {
         let path = std::path::absolute(self.path.with_extension("mailbox-frames.sqlite3"))
@@ -420,18 +473,45 @@ impl Registry {
     /// so each sender has its own allowance there and one cannot use up
     /// everyone's.
     pub(crate) fn post_message(&mut self, message: &Message) -> Result<(), AcceptanceError> {
+        self.post_routed_message(message, None)
+    }
+
+    /// The current daemon alone can hand this raw user message to its exact
+    /// session. The stable ID also lets the candidate retry after a crash.
+    pub(crate) fn post_exact_user_message(
+        &mut self,
+        message: &Message,
+        session: TerminalId,
+    ) -> Result<(), AcceptanceError> {
+        self.post_routed_message(message, Some(session))
+    }
+
+    pub(crate) fn has_user_message(&self, message: &Message) -> Result<bool, AcceptanceError> {
+        has_user_message(&self.db, message)
+    }
+
+    fn post_routed_message(
+        &mut self,
+        message: &Message,
+        exact_recipient: Option<TerminalId>,
+    ) -> Result<(), AcceptanceError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
+        if exact_recipient.is_some() && has_user_message(&tx, message)? {
+            return Ok(());
+        }
         let pending: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM messages
                  WHERE recipient_lineage IS ?1 AND state = 'pending'
-                   AND (?1 IS NOT NULL OR sender_lineage IS ?2)",
+                   AND (?1 IS NOT NULL OR sender_lineage IS ?2)
+                   AND (exact_recipient IS NULL OR exact_recipient = ?3)",
                 params![
                     Recipient(message.to.lineage),
-                    Recipient(message.from.lineage)
+                    Recipient(message.from.lineage),
+                    exact_recipient.map(|id| id.to_string()),
                 ],
                 |row| row.get(0),
             )
@@ -451,8 +531,8 @@ impl Registry {
         super::pause(super::Pause::MailboxRead);
         tx.execute(
             "INSERT INTO messages(id, sender_lineage, sender_session, sender_title,
-                 recipient_lineage, reply_to, body, wait_until_ms, state, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
+                 recipient_lineage, reply_to, body, wait_until_ms, state, created_ms, exact_recipient)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10)",
             params![
                 message.id.to_string(),
                 Recipient(message.from.lineage),
@@ -463,10 +543,13 @@ impl Registry {
                 message.body,
                 message.wait_until_ms.map(|ms| ms as i64),
                 message.created_ms as i64,
+                exact_recipient.map(|id| id.to_string()),
             ],
         )
         .map_err(store_error)?;
-        if let Some(lineage) = message.to.lineage {
+        if let Some(lineage) = message.to.lineage
+            && exact_recipient.is_none()
+        {
             tx.execute(
                 "INSERT INTO mailbox_attention_heads(lineage,message)
                 SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM messages asked
@@ -493,7 +576,8 @@ impl Registry {
             .db
             .prepare_cached(
                 "SELECT DISTINCT recipient_lineage FROM messages INDEXED BY messages_pending
-                 WHERE state = 'pending' AND recipient_lineage IS NOT NULL",
+                 WHERE state = 'pending' AND recipient_lineage IS NOT NULL
+                   AND exact_recipient IS NULL",
             )
             .map_err(|e| e.to_string())?;
         query
@@ -507,6 +591,75 @@ impl Registry {
                 ))
             })
             .collect()
+    }
+
+    /// Moves pending exact-session messages whose session no longer runs to
+    /// the live session of the same lineage, which resumed that conversation
+    /// after a restart or reopen. A lineage has one live member at a time.
+    /// Messages with no live successor keep waiting for their session.
+    pub(crate) fn retarget_exact_messages(
+        &mut self,
+        live: &BTreeMap<TerminalId, Lineage>,
+    ) -> Result<(), String> {
+        let stranded = {
+            let mut query = self
+                .db
+                .prepare_cached(
+                    "SELECT DISTINCT recipient_lineage, exact_recipient FROM messages
+                     INDEXED BY messages_pending
+                     WHERE state = 'pending' AND exact_recipient IS NOT NULL",
+                )
+                .map_err(|error| error.to_string())?;
+            query
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                .map_err(|error| error.to_string())?
+        };
+        for (lineage, exact) in stranded {
+            if exact
+                .parse::<TerminalId>()
+                .is_ok_and(|exact| live.contains_key(&exact))
+            {
+                continue;
+            }
+            let Some(successor) = live
+                .iter()
+                .find(|(_, member)| member.to_string() == lineage)
+                .map(|(session, _)| *session)
+            else {
+                continue;
+            };
+            self.db
+                .execute(
+                    "UPDATE messages SET exact_recipient = ?3
+                     WHERE state = 'pending' AND recipient_lineage = ?1 AND exact_recipient = ?2",
+                    params![lineage, exact, successor.to_string()],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Protect a live author with feedback waiting, without reserving
+    /// capacity for other sessions of its lineage.
+    pub(crate) fn exact_feedback_waits(
+        &self,
+        lineage: Lineage,
+        session: TerminalId,
+    ) -> Result<bool, String> {
+        self.db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM messages
+                 WHERE state = 'pending' AND recipient_lineage = ?1 AND exact_recipient = ?2)",
+            )
+            .and_then(|mut query| {
+                query.query_row(params![lineage.to_string(), session.to_string()], |row| {
+                    row.get(0)
+                })
+            })
+            .map_err(|error| error.to_string())
     }
 
     /// Admit newly eligible pending arrivals under the caller's existing
@@ -544,9 +697,19 @@ impl Registry {
     }
 
     /// The message `recipient` received whose ID begins with `handle`.
+    #[cfg(test)]
     pub(crate) fn received_message(
         &self,
         recipient: Option<Lineage>,
+        handle: &str,
+    ) -> Result<Message, AcceptanceError> {
+        self.received_session_message(recipient, None, handle)
+    }
+
+    pub(crate) fn received_session_message(
+        &self,
+        recipient: Option<Lineage>,
+        session: Option<TerminalId>,
         handle: &str,
     ) -> Result<Message, AcceptanceError> {
         let handle = handle.to_ascii_lowercase();
@@ -558,11 +721,19 @@ impl Registry {
             .prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM messages
                  WHERE recipient_lineage IS ?1 AND substr(id, 1, length(?2)) = ?2
+                   AND (exact_recipient IS NULL OR exact_recipient = ?3)
                  LIMIT 2"
             ))
             .map_err(store_error)?;
         let found: Vec<Message> = statement
-            .query_map(params![Recipient(recipient), handle], message)
+            .query_map(
+                params![
+                    Recipient(recipient),
+                    handle,
+                    session.map(|id| id.to_string())
+                ],
+                message,
+            )
             .and_then(Iterator::collect)
             .map_err(store_error)?;
         match <[Message; 1]>::try_from(found) {
@@ -580,17 +751,29 @@ impl Registry {
     /// next reply held for a waiting asker is released. One at a time: the
     /// next waits for the turn this one starts to finish. A message to the
     /// user is never delivered: the user reads it.
+    #[cfg(test)]
     pub(crate) fn deliverable_messages(
         &self,
         now: u64,
     ) -> Result<(Vec<Message>, Option<u64>), String> {
+        let (messages, released) = self.delivery_heads(now)?;
+        Ok((
+            messages.into_iter().map(|head| head.message).collect(),
+            released,
+        ))
+    }
+
+    pub(crate) fn delivery_heads(
+        &self,
+        now: u64,
+    ) -> Result<(Vec<DeliveryHead>, Option<u64>), String> {
         let mut statement = self
             .db
             .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM messages WHERE rowid IN (
+                "SELECT {COLUMNS}, exact_recipient FROM messages WHERE rowid IN (
                      SELECT message_rowid FROM (
                          SELECT m.rowid AS message_rowid, row_number() OVER (
-                             PARTITION BY m.recipient_lineage, {RETURNED}
+                             PARTITION BY m.recipient_lineage, m.exact_recipient, {RETURNED}
                              ORDER BY m.created_ms, m.rowid
                          ) AS position
                          FROM messages m INDEXED BY messages_pending
@@ -603,7 +786,24 @@ impl Registry {
             ))
             .map_err(|error| error.to_string())?;
         let messages = statement
-            .query_map([now as i64], message)
+            .query_map([now as i64], |row| {
+                let exact = row
+                    .get::<_, Option<String>>(11)?
+                    .map(|id| {
+                        id.parse::<TerminalId>().map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                11,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Ok(DeliveryHead {
+                    message: message(row)?,
+                    exact,
+                })
+            })
             .and_then(Iterator::collect)
             .map_err(|error| error.to_string())?;
         let released: Option<i64> = self
@@ -635,7 +835,8 @@ impl Registry {
                              ON m.recipient_lineage = coalesce(
                                  (SELECT lineage FROM session_lineages WHERE session_id = a.session_id),
                                  a.session_id)
-                         WHERE a.id = :agent AND {ELIGIBLE_PENDING} AND NOT {RETURNED}
+                         WHERE a.id = :agent AND m.exact_recipient IS NULL
+                             AND {ELIGIBLE_PENDING} AND NOT {RETURNED}
                          ORDER BY m.created_ms, m.rowid LIMIT 1)"
                 ),
                 rusqlite::named_params! {":agent": agent.to_string(), ":now": now as i64},
@@ -654,7 +855,12 @@ impl Registry {
         session: TerminalId,
         now: u64,
     ) -> Result<bool, String> {
-        Ok(!self.deliver_messages(&[id], session, now)?.ids.is_empty())
+        let claim = self.deliver_messages(&[id], session, now, uuid::Uuid::new_v4())?;
+        if claim.ids.is_empty() {
+            return Ok(false);
+        }
+        self.settle_conversation_claim(&claim, ClaimOutcome::KeepDelivered)?;
+        Ok(true)
     }
 
     /// Every pending message `lineage` may now receive, oldest first: what
@@ -670,7 +876,8 @@ impl Registry {
             .db
             .prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM messages m
-                 WHERE m.recipient_lineage = :lineage AND {ELIGIBLE_PENDING}
+                 WHERE m.recipient_lineage = :lineage AND m.exact_recipient IS NULL
+                     AND {ELIGIBLE_PENDING}
                  ORDER BY m.created_ms, m.rowid LIMIT :limit"
             ))
             .map_err(|error| error.to_string())?;
@@ -694,8 +901,13 @@ impl Registry {
         ids: &[MessageId],
         session: TerminalId,
         now: u64,
+        courier: uuid::Uuid,
     ) -> Result<ConversationClaim, String> {
-        let token = uuid::Uuid::new_v4();
+        // A courier's identity followed by the hand-over's identity. Legacy
+        // tokens were a single UUID, even for acknowledged deliveries.
+        let mut token = [0; 32];
+        token[..16].copy_from_slice(courier.as_bytes());
+        token[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -708,7 +920,7 @@ impl Registry {
                 if update
                     .execute(rusqlite::named_params! {
                         ":id": id.to_string(), ":session": session, ":now": now as i64,
-                        ":claim": token.as_bytes().as_slice(),
+                    ":claim": token.as_slice(),
                     })
                     .map_err(|error| error.to_string())?
                     == 1
@@ -725,31 +937,108 @@ impl Registry {
         })
     }
 
-    /// Returns a refused claim to its queue. An inbox receipt or a newer
-    /// hand-over has already superseded the claim and takes precedence.
-    pub(crate) fn release_conversation_claim(
+    /// Settles this hand-over alone. An inbox receipt or a newer hand-over
+    /// may have superseded it while the conversation was answering.
+    pub(crate) fn settle_conversation_claim(
         &mut self,
         claim: &ConversationClaim,
+        outcome: ClaimOutcome,
     ) -> Result<(), AcceptanceError> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(store_error)?;
-        {
-            let mut update = tx
-                .prepare_cached(
-                    "UPDATE messages SET state = 'pending', delivered_session = NULL,
-                         settled_ms = NULL, delivery_claim = NULL
-                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2",
-                )
-                .map_err(store_error)?;
-            for id in &claim.ids {
-                update
-                    .execute(params![id.to_string(), claim.token.as_bytes().as_slice()])
-                    .map_err(store_error)?;
+        self.try_claim_write(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut failed_row = None;
+            {
+                let sql = match outcome {
+                    ClaimOutcome::KeepDelivered => {
+                        "UPDATE messages SET delivery_claim = NULL
+                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2"
+                    }
+                    ClaimOutcome::ReturnPending => {
+                        "UPDATE messages SET state = 'pending',
+                         delivered_session = NULL, settled_ms = NULL, delivery_claim = NULL
+                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2"
+                    }
+                };
+                let mut update = tx.prepare_cached(sql)?;
+                for id in &claim.ids {
+                    match update.execute(params![id.to_string(), claim.token.as_slice()]) {
+                        Ok(_) => {}
+                        // Keep valid rows settled even when one message keeps
+                        // failing. Retrying the claim only touches rows that
+                        // still carry its token.
+                        Err(error) if row_constraint(&error) && !tx.is_autocommit() => {
+                            failed_row.get_or_insert(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
             }
-        }
-        tx.commit().map_err(store_error)
+            tx.commit()?;
+            failed_row.map_or(Ok(()), Err)
+        })
+    }
+
+    /// Recover hand-overs whose answers were never durably settled by a
+    /// previous courier. Legacy tokens cannot tell those apart from settled
+    /// deliveries. The current courier may claim messages during recovery.
+    /// Exact-session feedback has no provider-side frame to reconcile after
+    /// interruption. Keep an ambiguous receipt settled so the person does
+    /// not give that session the same instruction twice.
+    pub(crate) fn recover_conversation_claims(
+        &mut self,
+        courier: uuid::Uuid,
+    ) -> Result<(), AcceptanceError> {
+        const ORPHANED: &str = "state = 'delivered' AND typeof(delivery_claim) = 'blob'
+             AND length(delivery_claim) = 32 AND substr(delivery_claim, 1, 16) <> ?1";
+        const RESET: &str = "UPDATE messages SET delivery_claim = NULL,
+             state = CASE WHEN exact_recipient IS NULL THEN 'pending' ELSE state END,
+             delivered_session = CASE WHEN exact_recipient IS NOT NULL THEN delivered_session END,
+             settled_ms = CASE WHEN exact_recipient IS NOT NULL THEN settled_ms END";
+        let epoch = courier.as_bytes().as_slice();
+        self.try_claim_write(|db| {
+            match db.execute(&format!("{RESET} WHERE {ORPHANED}"), [epoch]) {
+                Ok(_) => return Ok(()),
+                Err(error) if row_constraint(&error) => {}
+                Err(error) => return Err(error),
+            }
+
+            // A row-specific write error must leave the other old claims
+            // recoverable. Recheck the predicate for every individual write.
+            let rows = db
+                .prepare(&format!("SELECT rowid FROM messages WHERE {ORPHANED}"))?
+                .query_map([epoch], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut reset = db.prepare(&format!("{RESET} WHERE {ORPHANED} AND rowid = ?2"))?;
+            let mut failure = None;
+            for rowid in rows {
+                match reset.execute(params![epoch, rowid]) {
+                    Ok(_) => {}
+                    Err(error) if row_constraint(&error) => {
+                        failure.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        })
+    }
+
+    /// A conversation has already answered. Queue a retry on contention so
+    /// the registry and the sender need not wait out the normal busy timeout.
+    fn try_claim_write(
+        &mut self,
+        write: impl FnOnce(&mut Connection) -> rusqlite::Result<()>,
+    ) -> Result<(), AcceptanceError> {
+        use std::time::Duration;
+
+        let timeout = self
+            .db
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .map_err(store_error)?;
+        self.db.busy_timeout(Duration::ZERO).map_err(store_error)?;
+        let result = write(&mut self.db);
+        let restored = self.db.busy_timeout(Duration::from_millis(timeout));
+        result.and(restored).map_err(store_error)
     }
 
     /// Settles a pending message as given to its recipient agent and accepts
@@ -803,12 +1092,22 @@ impl Registry {
 
     /// Returns bodies without changing delivery state. A reply that cannot
     /// reach its client therefore leaves the messages available to retry.
+    #[cfg(test)]
     pub(crate) fn peek_messages(
         &self,
         recipient: Option<Lineage>,
         query: &Inbox,
     ) -> Result<Vec<Message>, AcceptanceError> {
-        select_messages(&self.db, recipient, query)
+        self.peek_session_messages(recipient, None, query)
+    }
+
+    pub(crate) fn peek_session_messages(
+        &self,
+        recipient: Option<Lineage>,
+        session: Option<TerminalId>,
+        query: &Inbox,
+    ) -> Result<Vec<Message>, AcceptanceError> {
+        select_messages(&self.db, recipient, session, query)
     }
 
     /// Atomically validates the whole receipt against its recipient before
@@ -827,11 +1126,19 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
         for id in &receipt.ids {
-            let foreign: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND recipient_lineage IS NOT ?2)",
-                params![id.to_string(), Recipient(recipient)],
-                |row| row.get(0),
-            ).map_err(store_error)?;
+            let foreign: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND
+                     (recipient_lineage IS NOT ?2 OR
+                      (exact_recipient IS NOT NULL AND exact_recipient IS NOT ?3)))",
+                    params![
+                        id.to_string(),
+                        Recipient(recipient),
+                        session.map(|id| id.to_string())
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(store_error)?;
             if foreign {
                 return Err("A mailbox receipt may acknowledge only the caller's messages".into());
             }
@@ -868,7 +1175,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
-        let mut messages = select_messages(&tx, recipient, query)?;
+        let mut messages = select_messages(&tx, recipient, session, query)?;
         #[cfg(test)]
         super::pause(super::Pause::MailboxRead);
         for message in &mut messages {
@@ -930,6 +1237,123 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_feedback_stays_bound_to_its_session_through_claim_recovery_and_downgrade() {
+        let (mut store, _directory) = registry();
+        let exact = TerminalId::new();
+        let successor = TerminalId::new();
+        let lineage = Lineage(TerminalId::new());
+        let feedback = message(Party::user(), party(lineage), 1);
+        let ordinary = message(Party::user(), party(lineage), 2);
+        store.post_exact_user_message(&feedback, exact).unwrap();
+        store.post_exact_user_message(&feedback, exact).unwrap();
+        store.post_message(&ordinary).unwrap();
+        let query = Inbox {
+            all: false,
+            replies_to: None,
+        };
+        let ids = |session| {
+            store
+                .peek_session_messages(Some(lineage), Some(session), &query)
+                .unwrap()
+                .into_iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(exact), [feedback.id, ordinary.id]);
+        assert_eq!(ids(successor), [ordinary.id]);
+        assert!(
+            store
+                .deliver_messages(&[feedback.id], successor, 3, uuid::Uuid::new_v4())
+                .unwrap()
+                .ids
+                .is_empty()
+        );
+        assert!(store.exact_feedback_waits(lineage, exact).unwrap());
+        assert!(!store.exact_feedback_waits(lineage, successor).unwrap());
+        assert!(
+            store
+                .acknowledge_messages(
+                    Some(lineage),
+                    Some(successor),
+                    &Receipt {
+                        ids: vec![feedback.id]
+                    },
+                    3,
+                )
+                .is_err()
+        );
+        let claim = store
+            .deliver_messages(&[feedback.id, ordinary.id], exact, 4, uuid::Uuid::new_v4())
+            .unwrap();
+        assert_eq!(claim.ids, [feedback.id, ordinary.id]);
+        store
+            .recover_conversation_claims(uuid::Uuid::new_v4())
+            .unwrap();
+        let delivered = store.message(feedback.id).unwrap().unwrap();
+        assert_eq!(delivered.state, State::Delivered);
+        assert_eq!(delivered.to.session, Some(exact));
+        assert_eq!(
+            store.message(ordinary.id).unwrap().unwrap().state,
+            State::Pending
+        );
+        store
+            .settle_conversation_claim(&claim, ClaimOutcome::ReturnPending)
+            .unwrap();
+        assert_eq!(
+            store.message(feedback.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        let path = store.path().to_path_buf();
+        drop(store);
+        assert_eq!(Registry::downgrade_at(&path, 44).unwrap(), Some(45));
+        let store = Registry::at(&path).unwrap();
+        assert!(store.message(feedback.id).unwrap().is_none());
+        assert!(store.message(ordinary.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn exact_feedback_follows_only_a_live_session_of_its_lineage() {
+        let (mut store, _directory) = registry();
+        let exact = TerminalId::new();
+        let resumed = TerminalId::new();
+        let lineage = Lineage(TerminalId::new());
+        let feedback = message(Party::user(), party(lineage), 1);
+        store.post_exact_user_message(&feedback, exact).unwrap();
+        let exact_for = |store: &Registry| -> Option<String> {
+            store
+                .db
+                .query_row(
+                    "SELECT exact_recipient FROM messages WHERE id = ?1",
+                    [feedback.id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        // A live original keeps it, and another lineage's session never takes it.
+        for live in [
+            BTreeMap::from([(exact, lineage), (resumed, lineage)]),
+            BTreeMap::from([(resumed, Lineage(resumed))]),
+            BTreeMap::new(),
+        ] {
+            store.retarget_exact_messages(&live).unwrap();
+            assert_eq!(exact_for(&store), Some(exact.to_string()));
+        }
+        store
+            .retarget_exact_messages(&BTreeMap::from([(resumed, lineage)]))
+            .unwrap();
+        assert_eq!(exact_for(&store), Some(resumed.to_string()));
+        assert!(store.exact_feedback_waits(lineage, resumed).unwrap());
+        // The retry recognizes the moved message instead of posting a copy.
+        assert!(store.has_user_message(&feedback).unwrap());
+        store.post_exact_user_message(&feedback, exact).unwrap();
+        assert_eq!(exact_for(&store), Some(resumed.to_string()));
+        let claim = store
+            .deliver_messages(&[feedback.id], resumed, 2, uuid::Uuid::new_v4())
+            .unwrap();
+        assert_eq!(claim.ids, [feedback.id]);
+    }
 
     fn registry() -> (Registry, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
@@ -1880,19 +2304,24 @@ mod tests {
         let session = TerminalId::new();
         assert!(registry.deliver_message(second.id, session, 11).unwrap());
         let ids = [first.id, second.id, third.id];
-        let claim = registry.deliver_messages(&ids, session, 12).unwrap();
+        let courier = uuid::Uuid::new_v4();
+        let claim = registry
+            .deliver_messages(&ids, session, 12, courier)
+            .unwrap();
         assert_eq!(claim.ids, [first.id, third.id]);
         assert!(waiting(&registry, 13).is_empty());
         assert!(
             registry
-                .deliver_messages(&ids, session, 14)
+                .deliver_messages(&ids, session, 14, courier)
                 .unwrap()
                 .ids
                 .is_empty()
         );
 
         // Refused, only the messages this hand-over claimed wait again.
-        registry.release_conversation_claim(&claim).unwrap();
+        registry
+            .settle_conversation_claim(&claim, ClaimOutcome::ReturnPending)
+            .unwrap();
         assert_eq!(waiting(&registry, 16), [first.id, third.id]);
         assert_eq!(
             registry.message(first.id).unwrap().unwrap().to.session,
@@ -1901,12 +2330,145 @@ mod tests {
 
         // A retried release may arrive after a newer hand-over to the same
         // session, even one with the same timestamp.
-        let newer = registry.deliver_messages(&ids, session, 12).unwrap();
+        let newer = registry
+            .deliver_messages(&ids, session, 12, courier)
+            .unwrap();
         assert_eq!(newer.ids, claim.ids);
-        registry.release_conversation_claim(&claim).unwrap();
+        registry
+            .settle_conversation_claim(&claim, ClaimOutcome::ReturnPending)
+            .unwrap();
         assert!(waiting(&registry, 17).is_empty());
-        registry.release_conversation_claim(&newer).unwrap();
+        registry
+            .settle_conversation_claim(&claim, ClaimOutcome::KeepDelivered)
+            .unwrap();
+        registry
+            .settle_conversation_claim(&newer, ClaimOutcome::ReturnPending)
+            .unwrap();
         assert_eq!(waiting(&registry, 18), [first.id, third.id]);
+    }
+
+    #[test]
+    fn a_failed_claim_row_does_not_hold_other_messages_in_the_same_prompt() {
+        for (outcome, settled) in [
+            (ClaimOutcome::KeepDelivered, State::Delivered),
+            (ClaimOutcome::ReturnPending, State::Pending),
+        ] {
+            let (mut registry, _directory) = registry();
+            let session = TerminalId::new();
+            let recipient = party(Lineage(session));
+            let blocked = message(Party::user(), recipient.clone(), 1);
+            let sibling = message(Party::user(), recipient, 2);
+            for entry in [&blocked, &sibling] {
+                registry.post_message(entry).unwrap();
+            }
+            let courier = uuid::Uuid::new_v4();
+            let claim = registry
+                .deliver_messages(&[blocked.id, sibling.id], session, 3, courier)
+                .unwrap();
+            registry
+                .db
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fail_settlement BEFORE UPDATE OF delivery_claim ON messages
+                     WHEN OLD.id = '{}' AND NEW.delivery_claim IS NULL
+                     BEGIN SELECT RAISE(ABORT, 'fixture blocked settlement'); END;",
+                    blocked.id,
+                ))
+                .unwrap();
+
+            assert!(registry.settle_conversation_claim(&claim, outcome).is_err());
+            let stored_claim = |registry: &Registry, id: MessageId| {
+                registry
+                    .db
+                    .query_row(
+                        "SELECT delivery_claim FROM messages WHERE id = ?1",
+                        [id.to_string()],
+                        |row| row.get::<_, Option<Vec<u8>>>(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(
+                stored_claim(&registry, blocked.id),
+                Some(claim.token.to_vec())
+            );
+            assert_eq!(stored_claim(&registry, sibling.id), None);
+            assert_eq!(
+                registry.message(sibling.id).unwrap().unwrap().state,
+                settled
+            );
+
+            registry
+                .db
+                .execute_batch("DROP TRIGGER fail_settlement")
+                .unwrap();
+            registry.settle_conversation_claim(&claim, outcome).unwrap();
+            assert_eq!(stored_claim(&registry, blocked.id), None);
+            assert_eq!(
+                registry.message(blocked.id).unwrap().unwrap().state,
+                settled
+            );
+        }
+    }
+
+    #[test]
+    fn recovering_old_claims_isolates_a_failed_row_and_preserves_live_claims() {
+        let (mut registry, _directory) = registry();
+        let session = TerminalId::new();
+        let recipient = party(Lineage(session));
+        let blocked = message(Party::user(), recipient.clone(), 1);
+        let recoverable = message(Party::user(), recipient.clone(), 2);
+        let live = message(Party::user(), recipient, 3);
+        for entry in [&blocked, &recoverable, &live] {
+            registry.post_message(entry).unwrap();
+        }
+        registry
+            .deliver_messages(
+                &[blocked.id, recoverable.id],
+                session,
+                4,
+                uuid::Uuid::new_v4(),
+            )
+            .unwrap();
+        let courier = uuid::Uuid::new_v4();
+        registry
+            .deliver_messages(&[live.id], session, 4, courier)
+            .unwrap();
+        registry
+            .db
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_recovery BEFORE UPDATE OF state ON messages
+             WHEN OLD.id = '{}' AND NEW.state = 'pending'
+             BEGIN SELECT RAISE(ABORT, 'fixture blocked recovery'); END;",
+                blocked.id,
+            ))
+            .unwrap();
+
+        assert!(registry.recover_conversation_claims(courier).is_err());
+        assert_eq!(
+            registry.message(blocked.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(
+            registry.message(recoverable.id).unwrap().unwrap().state,
+            State::Pending
+        );
+        assert_eq!(
+            registry.message(live.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+
+        registry
+            .db
+            .execute_batch("DROP TRIGGER fail_recovery")
+            .unwrap();
+        registry.recover_conversation_claims(courier).unwrap();
+        assert_eq!(
+            registry.message(blocked.id).unwrap().unwrap().state,
+            State::Pending
+        );
+        assert_eq!(
+            registry.message(live.id).unwrap().unwrap().state,
+            State::Delivered
+        );
     }
 
     #[test]

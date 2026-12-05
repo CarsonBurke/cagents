@@ -24,13 +24,16 @@
 //!
 //! An agent also names pull requests by number, as `#20` or
 //! `acme/tools#20`, the way GitHub's own text does. Such a reference, a whole
-//! token in a message's prose, reads as the same label once the window knows
-//! a pull request by that number in the chat's repository, or in the one it
-//! names, and opens it. Issues and pull requests share their numbers, so a
-//! known pull request is the only thing the reference can mean. One the
-//! window does not know stays as written, with no glyph and no link: it may
-//! be an issue. A reference in code, or in a link's own words, is the
-//! author's literal text. Copy gives back the reference as written.
+//! token in a message's prose, opens a pull request the window knows by that
+//! number in the chat's repository, or in the one it names, and shows its
+//! state glyph, but keeps its words: the number is part of the author's
+//! sentence, as on GitHub, and the title is in its tip. Issues and pull
+//! requests share their numbers, so a known pull request is the only thing
+//! the reference can mean. One the window does not know stays as written,
+//! with no glyph and no link: it may be an issue. A reference in code, or in
+//! a link's own words, is the author's literal text, and so is a count: a
+//! bare `#1` and `#2`, and the `#3` … that follow them, number the message's
+//! own points (see [`Scope::counts`]). Copy gives back the reference as written.
 //!
 //! A bare `#20` means the chat's repository's only while nothing the agent
 //! wrote points elsewhere. Providers say nothing about which repository a
@@ -39,8 +42,8 @@
 //! calls and their output named. Where that points to one other repository,
 //! the reference reads as that repository's pull request, named in full; where
 //! it points to several, or to one whose pull request the window does not
-//! know, it stays as written. Another pull request's title would be worse
-//! than none. A message with no such evidence still reads its numbers in the
+//! know, it stays as written. No link is better than another pull
+//! request's. A message with no such evidence still reads its numbers in the
 //! chat's repository, even when the agent meant another.
 //!
 //! The labels are an input to a chat's Markdown, like the syntax theme. Each
@@ -62,6 +65,7 @@ use crate::work::ConversationPullRequests;
 use crate::work::PullRequestState;
 use cosmic::iced;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     sync::{Arc, Weak},
@@ -959,7 +963,8 @@ impl Labels {
     }
 
     /// The pull request `reference` means in a message of `scope`. A
-    /// reference that names its repository means it there. A bare `#N`
+    /// reference that names its repository means it there. A bare `#N` the
+    /// message counts its points with means none. Any other bare `#N`
     /// means the chat's repository's unless what the agent wrote points
     /// elsewhere: the message, then the conversation, naming that number in
     /// one repository, which is then meant, or in several, when none can be
@@ -968,12 +973,15 @@ impl Labels {
     /// request. A message that names numbers in, or runs `gh`
     /// against, other repositories but not this number leaves it ambiguous.
     /// `None` leaves the reference as written, which is better than another
-    /// pull request's title.
+    /// pull request.
     fn meant(&self, reference: &Reference, scope: &Scope) -> Option<Id> {
         if reference.repository.is_some() {
             return self.id(reference);
         }
         let number = reference.number;
+        if scope.counts(number) {
+            return None;
+        }
         let qualified = |repository: &Qualifier| {
             self.id(&Reference {
                 repository: Some(repository.clone()),
@@ -1033,32 +1041,36 @@ impl Labels {
     /// `acme/tools#20 …` from another repository, or the reference alone
     /// while its title is unknown.
     pub fn label(&self, key: &PullRequestKey) -> Label {
-        self.label_titled(key, true)
+        self.label_for(key, None)
     }
 
-    /// How a reference to `key` by number reads, when `following` is what
-    /// the sentence says after it: the reference alone, without the title,
-    /// when the author already wrote the title there, as in `#20: Retry
-    /// stalled daemon handshakes`, so it does not read twice.
-    pub(crate) fn reference_label(&self, key: &PullRequestKey, following: &str) -> Label {
-        let titled = self
-            .fact(&Id::of(key))
-            .is_none_or(|fact| !continues_with(following, fact.title));
-        self.label_titled(key, titled)
+    /// Keep the written reference and show its title in the tip. Add the
+    /// repository name when a bare reference resolves outside the chat's.
+    pub(crate) fn reference_label(&self, key: &PullRequestKey, written: &str) -> Label {
+        self.label_for(key, Some(written))
     }
 
-    fn label_titled(&self, key: &PullRequestKey, titled: bool) -> Label {
+    fn reference_text<'a>(&self, key: &PullRequestKey, written: &'a str) -> Cow<'a, str> {
+        if written.starts_with('#') && self.repository.as_ref() != Some(&Id::of(key).repository) {
+            Cow::Owned(qualified_number(key))
+        } else {
+            Cow::Borrowed(written)
+        }
+    }
+
+    fn label_for(&self, key: &PullRequestKey, reference: Option<&str>) -> Label {
         let id = Id::of(key);
-        let mut text = if self.repository.as_ref() == Some(&id.repository) {
+        let number = if self.repository.as_ref() == Some(&id.repository) {
             format!("#{}", key.number)
         } else {
-            format!(
-                "{}/{}#{}",
-                key.repository.owner, key.repository.name, key.number
-            )
+            qualified_number(key)
         };
         let fact = self.fact(&id);
-        let mut summary = text.clone();
+        let mut text = reference
+            .filter(|written| !written.starts_with('#'))
+            .unwrap_or(&number)
+            .to_owned();
+        let mut summary = number;
         if let Some(title) = fact.map(|fact| fact.title.split_whitespace().collect::<Vec<_>>())
             && !title.is_empty()
         {
@@ -1067,7 +1079,7 @@ impl Labels {
         }
         let mut rest = String::new();
         if let Some(title) = fact
-            .filter(|_| titled)
+            .filter(|_| reference.is_none())
             .map(|fact| shortened(fact.title, TITLE_CHARACTERS))
             .filter(|title| !title.is_empty())
         {
@@ -1087,35 +1099,11 @@ impl Labels {
     }
 }
 
-/// Whether `following`, past the punctuation that sets a title apart, starts
-/// with `title`'s first words, compared without case: three of them, or all
-/// of a shorter title.
-fn continues_with(following: &str, title: &str) -> bool {
-    let words = |text: &str| {
-        text.split_whitespace()
-            .map(|word| {
-                word.trim_matches(|ch: char| !ch.is_alphanumeric())
-                    .to_lowercase()
-            })
-            .filter(|word| !word.is_empty())
-            .take(3)
-            .collect::<Vec<_>>()
-    };
-    let title = words(title);
-    if title.is_empty() {
-        return false;
-    }
-    // A title is set apart by a colon, a dash, brackets or quotes; a
-    // sentence that only continues does not repeat it.
-    let following = following.trim_start_matches(|ch: char| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                ':' | '-' | '–' | '—' | '(' | '[' | '"' | '“' | '\'' | '‘' | '*' | '_'
-            )
-    });
-    let following = words(following);
-    following.len() >= title.len() && following[..title.len()] == title[..]
+fn qualified_number(key: &PullRequestKey) -> String {
+    format!(
+        "{}/{}#{}",
+        key.repository.owner, key.repository.name, key.number
+    )
 }
 
 /// `text` with a [`WORD_JOINER`] wherever a line could otherwise break inside
@@ -1228,8 +1216,8 @@ fn source_echo(
 
 /// `text` as Find should read it: each address of a pull request, and each
 /// reference to one the window knows, as the label it shows, so a search for
-/// a title or `#20` reaches a message whose source only holds the address or
-/// the number. `None` when nothing in `text` is relabelled.
+/// a title or `#20` reaches a message whose source only holds the address.
+/// `None` when nothing in `text` reads otherwise than written.
 pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
     if !text.contains("/pull/") && (labels.knows_none() || !text.contains('#')) {
         return None;
@@ -1257,8 +1245,9 @@ pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
                     None => read.push_str(&text[at..range.start]),
                 }
                 let end = source_echo(text, range.end, &key, labels, &scope).unwrap_or(range.end);
-                read.push_str(&labels.reference_label(&key, &text[end..]).text);
-                relabelled = true;
+                let label = labels.reference_text(&key, &text[range.clone()]);
+                relabelled |= label.as_ref() != &text[range.start..end];
+                read.push_str(&label);
                 at = end;
             } else {
                 read.push_str(&text[at..=found]);
@@ -2426,10 +2415,8 @@ mod tests {
         let plain = text.plain();
         assert_eq!(
             &*plain,
-            "Fixed by \u{2007}\u{2007}#20\u{a0}Retry stalled daemon handshakes, \
-             see (\u{2007}\u{2007}#21\u{a0}Trim sidebar row padding) and \
-             \u{2007}\u{2007}#9\u{a0}Cache worktree status between scans; \
-             #30 and #99 are issues."
+            "Fixed by \u{2007}\u{2007}#20, see (\u{2007}\u{2007}#21) and \
+             \u{2007}\u{2007}Acme/\u{2060}Widgets#9; #30 and #99 are issues."
         );
         let style = crate::design::markdown_settings(
             &cosmic::Theme::dark(),
@@ -2444,13 +2431,10 @@ mod tests {
                 .map(|span| span.text.as_ref())
                 .collect::<String>()
         };
-        assert_eq!(
-            linked(OPEN),
-            "\u{2007}\u{2007}#20\u{a0}Retry stalled daemon handshakes"
-        );
+        assert_eq!(linked(OPEN), "\u{2007}\u{2007}#20");
         assert_eq!(
             linked("https://github.com/acme/widgets/pull/9"),
-            "\u{2007}\u{2007}#9\u{a0}Cache worktree status between scans"
+            "\u{2007}\u{2007}Acme/\u{2060}Widgets#9"
         );
         // Neither unknown number is a link: it may be an issue.
         assert!(spans.iter().all(|span| {
@@ -2476,18 +2460,18 @@ mod tests {
         // Copy gives back what the agent wrote, whole even when only part of
         // a label is selected.
         assert_eq!(copied(&text, 0..plain.len()), REFERENCES);
-        let within = plain.find("stalled").unwrap();
-        assert_eq!(copied(&text, within..within + 3), "#20");
-        let within = plain.find("worktree status").unwrap();
-        assert_eq!(copied(&text, within..within + 3), "Acme/Widgets#9");
+        let within = plain.find("#20").unwrap();
+        assert_eq!(copied(&text, within + 1..within + 2), "#20");
+        let within = plain.find("#9").unwrap();
+        assert_eq!(copied(&text, within + 1..within + 2), "Acme/Widgets#9");
     }
 
     #[test]
-    fn a_reference_to_the_chats_own_repository_reads_by_number() {
+    fn a_qualified_reference_to_the_chats_own_repository_keeps_its_spelling() {
         let text = paragraph("Landed as Acme/Widgets#21.");
         assert_eq!(
             &*text.plain(),
-            "Landed as \u{2007}\u{2007}#21\u{a0}Trim sidebar row padding."
+            "Landed as \u{2007}\u{2007}Acme/\u{2060}Widgets#21."
         );
         assert_eq!(
             copied(&text, 0..text.plain().len()),
@@ -2525,20 +2509,20 @@ mod tests {
         text.plain().to_string()
     }
 
-    const OWN_20: &str = "\u{2007}\u{2007}#20\u{a0}Retry stalled daemon handshakes";
+    const OWN_20: &str = "\u{2007}\u{2007}#20";
 
     #[test]
     fn a_bare_number_in_a_message_only_about_its_own_repository_reads_there() {
-        const OWN_21: &str = "\u{2007}\u{2007}#21\u{a0}Trim sidebar row padding";
+        const OWN_21: &str = "\u{2007}\u{2007}#21";
         for (source, after) in [
             ("Fixed by #20.", ".".to_owned()),
             (
                 "Fixed by #20, after Acme/Widgets#21.",
-                format!(", after {OWN_21}."),
+                ", after \u{2007}\u{2007}Acme/\u{2060}Widgets#21.".to_owned(),
             ),
             (
                 "Fixed by #20, after https://github.com/acme/widgets/pull/21.",
-                format!(", after {OWN_21}."),
+                format!(", after {OWN_21}\u{a0}Trim sidebar row padding."),
             ),
             // Neither a page of another repository nor another tool's `-R`
             // says anything of a number.
@@ -2571,8 +2555,7 @@ mod tests {
             let plain = shown(source, with_elsewhere(Some(Some("Drop the author filter"))));
             assert!(
                 plain.ends_with(
-                    "started it, and \u{2007}\u{2007}octo/\u{2060}stats#20\u{a0}Drop the \
-                     author filter still says so."
+                    "started it, and \u{2007}\u{2007}octo/\u{2060}stats#20 still says so."
                 ),
                 "{source}: {plain}"
             );
@@ -2621,7 +2604,7 @@ mod tests {
         );
         assert_eq!(
             plain,
-            "As \u{2007}\u{2007}octo/\u{2060}stats#20\u{a0}Drop the author filter's own caveats say."
+            "As \u{2007}\u{2007}octo/\u{2060}stats#20's own caveats say."
         );
         // Named there but not read from GitHub, it stays as written.
         assert_eq!(
@@ -2631,7 +2614,7 @@ mod tests {
         // A number it named only in the chat's own repository reads there.
         assert_eq!(
             shown("As #21 says.", with_elsewhere(Some(None))),
-            "As \u{2007}\u{2007}#21\u{a0}Trim sidebar row padding says."
+            "As \u{2007}\u{2007}#21 says."
         );
         // A pull request of the chat's own that the conversation worked on is
         // as likely meant as the other repository's, so neither is shown.
@@ -2668,7 +2651,7 @@ mod tests {
                 "Ran `gh api repos/octo/stats/commits`; #20 says so.",
                 with_elsewhere(Some(Some("Drop the author filter")))
             )
-            .contains("octo/\u{2060}stats#20\u{a0}Drop the author filter")
+            .contains("\u{2007}\u{2007}octo/\u{2060}stats#20 says")
         );
         // What the message itself names comes first.
         assert_eq!(
@@ -2676,7 +2659,7 @@ mod tests {
                 "Acme/Widgets#20 is it: #20 retries.",
                 with_elsewhere(Some(Some("Drop the author filter")))
             ),
-            format!("{OWN_20} is it: {OWN_20} retries.")
+            format!("\u{2007}\u{2007}Acme/\u{2060}Widgets#20 is it: {OWN_20} retries.")
         );
     }
 
@@ -2757,7 +2740,7 @@ mod tests {
         }
     }
 
-    const THERE_20: &str = "As \u{2007}\u{2007}octo/\u{2060}stats#20\u{a0}Twenty in stats says.";
+    const THERE_20: &str = "As \u{2007}\u{2007}octo/\u{2060}stats#20 says.";
 
     fn shown_20(tooled: &Tooled) -> String {
         shown("As #20 says.", tooled_on_the_board(tooled))
@@ -3077,6 +3060,24 @@ mod tests {
     }
 
     #[test]
+    fn streaming_in_an_open_fence_keeps_the_count_and_reads_repository_hints() {
+        let mut body = String::from("Root cause #1.\n\n```sh\n");
+        let mut content = super::super::markdown::Content::parse_labelled(&body, Arc::default());
+        assert!(!content.rescope(&body, true));
+
+        let inside = "#2 is a comment\n# octo/stats#20 is the upstream PR\n";
+        body.push_str(inside);
+        assert!(!content.rescope(&body, true));
+        assert_eq!(content.scope().counted, 0);
+        assert_eq!(content.scope().numbering(20).count(), 1);
+        content.push_str(inside);
+
+        body.push_str("```\n\nRoot cause #2.");
+        assert!(!content.rescope(&body, true));
+        assert_eq!(content.scope().counted, 2);
+    }
+
+    #[test]
     fn a_bare_number_relabels_when_what_it_may_mean_elsewhere_changes() {
         let bare = Named::Reference(Reference {
             repository: None,
@@ -3100,7 +3101,7 @@ mod tests {
         // Find reads it as shown.
         assert_eq!(
             rendition("As #20 says.", &known_there).as_deref(),
-            Some("As octo/\u{2060}stats#20\u{a0}Drop the author filter says.")
+            Some("As octo/stats#20 says.")
         );
         assert_eq!(
             rendition("octo/stats#5, then #20.", &unnamed).as_deref(),
@@ -3109,56 +3110,138 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_followed_by_its_title_does_not_repeat_it() {
-        for (source, shown) in [
-            (
-                "#20: Retry stalled daemon handshakes, landed.",
-                "\u{2007}\u{2007}#20: Retry stalled daemon handshakes, landed.",
-            ),
-            (
-                "See #20 (retry stalled daemon handshakes).",
-                "See \u{2007}\u{2007}#20 (retry stalled daemon handshakes).",
-            ),
-            (
-                "#21 — Trim sidebar row padding",
-                "\u{2007}\u{2007}#21 — Trim sidebar row padding",
-            ),
+    fn a_reference_keeps_the_authors_words_and_tips_its_title() {
+        for source in [
+            "#20: Retry stalled daemon handshakes, landed.",
+            "See #20 (retry stalled daemon handshakes).",
+            "#20 retries now.",
+            "**Root cause #20 (offline coverage):** it drops rows.",
         ] {
             let text = paragraph(source);
-            assert_eq!(&*text.plain(), shown, "{source}");
-            let inlines = text.inlines().unwrap();
-            // The tip still names it in full.
-            assert!(
-                inlines
-                    .tip(inlines.glyphs[0].0)
-                    .unwrap()
-                    .contains(" · https://")
+            let plain = text.plain();
+            assert!(!plain.contains('\u{a0}'), "{source}: {plain:?}");
+            assert_eq!(
+                plain.matches("Retry stalled").count(),
+                source.matches("Retry stalled").count()
             );
-            assert_eq!(copied(&text, 0..text.plain().len()), source);
-            assert_eq!(rendition(source, &fixture()).as_deref(), Some(source));
+            let inlines = text.inlines().unwrap();
+            // The tip names it in full.
+            assert_eq!(
+                &**inlines.tip(inlines.glyphs[0].0).unwrap(),
+                format!("#20 Retry stalled daemon handshakes\nOpen · {OPEN}")
+            );
+            assert_eq!(copied(&text, 0..plain.len()), source.replace("**", ""));
         }
-        // Words that only start like the title are the sentence's own.
-        let text = paragraph("#20 retries now.");
-        assert!(
-            text.plain().contains("#20\u{a0}Retry stalled"),
-            "{:?}",
-            text.plain()
+    }
+
+    #[test]
+    fn a_count_of_the_messages_own_points_stays_as_written() {
+        let mut list = fixture_list();
+        for number in 1..=3 {
+            list.pull_requests.push(row(
+                "acme",
+                "widgets",
+                number,
+                Some(("Early work", PullRequestState::Merged, false)),
+            ));
+        }
+        let labels = || fixture::of(&list);
+        // The `#1`, `#2`, `#3` that number a reply's points, wherever its
+        // paragraphs put them, name none of the repository's first pull
+        // requests; a number past the count, or one in a repository, still does.
+        let source = "**Root cause #2 (calibration):** mixing drops it.\n\n\
+            **Root cause #1 (coverage bias):** see #20 and acme/widgets#21.\n\n\
+            **Root cause #3 (swap guard):** fine.";
+        let content = super::super::markdown::Content::parse_labelled(source, Arc::new(labels()));
+        let paragraphs = content
+            .items()
+            .iter()
+            .map(|item| match item {
+                super::super::markdown::Item::Paragraph(text) => text.plain().to_string(),
+                _ => panic!("paragraphs"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paragraphs,
+            [
+                "Root cause #2 (calibration): mixing drops it.",
+                "Root cause #1 (coverage bias): see \u{2007}\u{2007}#20 and \u{2007}\u{2007}acme/\u{2060}widgets#21.",
+                "Root cause #3 (swap guard): fine.",
+            ]
         );
+        assert_eq!(rendition(source, &labels()), None);
+        // A `#2` with no `#1` before it in the count is a pull request.
+        assert_eq!(
+            &*shown("Fixed by #2 and #3.", labels()),
+            "Fixed by \u{2007}\u{2007}#2 and \u{2007}\u{2007}#3."
+        );
+        // A rank is a count's start.
+        assert_eq!(
+            &*shown("The #1 risk is #2.", labels()),
+            "The #1 risk is #2."
+        );
+        // A `#1` alone may be the first pull request.
+        assert_eq!(
+            &*shown("Merged #1, then #3.", labels()),
+            "Merged \u{2007}\u{2007}#1, then \u{2007}\u{2007}#3."
+        );
+        // A number the message names with its address is that pull request.
+        assert_eq!(
+            &*shown(
+                "Root cause #1 and #2 (https://github.com/acme/widgets/pull/2).",
+                labels()
+            ),
+            "Root cause #1 and \u{2007}\u{2007}#2."
+        );
+        // While a reply streams, a `#2` that may yet grow counts already.
+        assert_eq!(Scope::of("Root cause #1, then #2", true).counted, 2);
+        assert_eq!(Scope::of("Root cause #1, then #23", true).counted, 0);
+        assert_eq!(
+            &*shown("Merged PRs #1 and #2; use `#3` as a placeholder.", labels()),
+            "Merged PRs \u{2007}\u{2007}#1 and \u{2007}\u{2007}#2; use #3 as a placeholder."
+        );
+        assert_eq!(
+            &*shown("See #1; format this as `#2`.", labels()),
+            "See \u{2007}\u{2007}#1; format this as #2."
+        );
+        assert_eq!(
+            &*shown("See #1 and [step #2](https://example.com).", labels()),
+            "See \u{2007}\u{2007}#1 and step #2."
+        );
+        let start = "See #1.\n\nUse `#2 as a placeholder in this example";
+        let mut content =
+            super::super::markdown::Content::parse_labelled(start, Arc::new(labels()));
+        assert!(!content.rescope(start, true));
+        assert!(content.rescope(&format!("{start}`."), true));
     }
 
     #[test]
     fn a_pull_request_named_twice_in_a_row_reads_once() {
-        let label = fixture().label(&key(OPEN)).text;
-        for (before, twice, after) in [
-            ("I opened PR ", format!("#20 ({OPEN})"), " for review."),
-            ("See ", format!("{OPEN} (#20)"), "."),
-            ("See ", format!("acme/widgets#20 ({OPEN})"), "."),
+        // The first naming says how the label reads.
+        let titled = fixture().label(&key(OPEN)).text;
+        for (before, twice, after, label) in [
+            (
+                "I opened PR ",
+                format!("#20 ({OPEN})"),
+                " for review.",
+                "#20",
+            ),
+            ("See ", format!("{OPEN} (#20)"), ".", &*titled),
+            (
+                "See ",
+                format!("acme/widgets#20 ({OPEN})"),
+                ".",
+                "acme/widgets#20",
+            ),
         ] {
             let source = format!("{before}{twice}{after}");
             let text = paragraph(&source);
             assert_eq!(
                 &*text.plain(),
-                format!("{before}{GLYPH_SPACE}{label}{after}"),
+                format!(
+                    "{before}{GLYPH_SPACE}{}{after}",
+                    label.replace('/', "/\u{2060}")
+                ),
                 "{source}"
             );
             assert_eq!(copied(&text, 0..text.plain().len()), source);
@@ -3195,7 +3278,7 @@ mod tests {
     #[test]
     fn a_pull_request_named_again_past_a_wrapped_line_reads_once() {
         let source = format!("See #20\n({OPEN}).");
-        let label = fixture().label(&key(OPEN)).text;
+        let label = "#20";
         assert_eq!(
             &*paragraph(&source).plain(),
             format!("See {GLYPH_SPACE}{label}.")
@@ -3216,7 +3299,7 @@ mod tests {
             panic!("one heading");
         };
         assert!(
-            text.plain().contains("#20\u{a0}Retry"),
+            text.plain().ends_with("\u{2007}\u{2007}#20"),
             "{:?}",
             text.plain()
         );
@@ -3236,10 +3319,10 @@ mod tests {
         };
         assert_eq!(
             &*cell.plain(),
-            "\u{2007}\u{2007}#20\u{a0}Retry stalled daemon handshakes, with 6 brokers in beta."
+            "\u{2007}\u{2007}#20, with 6 brokers in beta."
         );
         let text = paragraph("Merged in **#21**.");
-        assert!(text.plain().contains("#21\u{a0}Trim"), "{:?}", text.plain());
+        assert_eq!(&*text.plain(), "Merged in \u{2007}\u{2007}#21.");
     }
 
     #[test]
@@ -3358,38 +3441,24 @@ mod tests {
     }
 
     #[test]
-    fn find_reads_a_known_reference_as_its_label() {
+    fn find_keeps_references_as_written_and_matches_expanded_addresses() {
         let labels = fixture();
-        assert_eq!(
-            rendition(REFERENCES, &labels).as_deref(),
-            Some(
-                "Fixed by #20\u{a0}Retry stalled daemon handshakes, see \
-                 (#21\u{a0}Trim sidebar row padding) and \
-                 #9\u{a0}Cache worktree status between scans; #30 and #99 are issues."
-            )
-        );
-        // Emphasis delimiters are not part of the words beside it.
-        assert_eq!(
-            rendition("Merged in **#21**.", &labels).as_deref(),
-            Some("Merged in **#21\u{a0}Trim sidebar row padding**.")
-        );
         for source in [
+            REFERENCES,
+            "Merged in **acme/widgets#21**.",
             "Run `git log --grep #20`.",
             "Not #20abc or abc#20.",
             "Unknown #30.",
             "## Heading",
+            "See [PR #20](https://example.com/notes).",
+            "See \\#20 and acme/widgets#21.",
         ] {
             assert_eq!(rendition(source, &labels), None, "{source}");
         }
         assert_eq!(rendition("Fixed by #20.", &Labels::default()), None);
-        // A link's own words show as written; an escaped `#` does not.
         assert_eq!(
-            rendition("See [PR #20](https://example.com/notes).", &labels),
-            None
-        );
-        assert_eq!(
-            rendition("See \\#20.", &labels).as_deref(),
-            Some("See \\#20\u{a0}Retry stalled daemon handshakes.")
+            rendition(OPEN, &labels).as_deref(),
+            Some("#20\u{a0}Retry stalled daemon handshakes")
         );
         // An `owner/repo` holding an `h`, which an address would start with.
         let mut list = fixture_list();
@@ -3399,9 +3468,6 @@ mod tests {
             3,
             Some(("Hub sync", PullRequestState::Open, false)),
         ));
-        assert_eq!(
-            rendition("See hashi/hub#3.", &fixture::of(&list)).as_deref(),
-            Some("See hashi/\u{2060}hub#3\u{a0}Hub sync.")
-        );
+        assert_eq!(rendition("See hashi/hub#3.", &fixture::of(&list)), None);
     }
 }

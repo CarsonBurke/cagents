@@ -166,7 +166,7 @@ fn owes_nothing(
         .session_lineage(id)
         .map_err(owed)?
         .unwrap_or(crate::agent_execution::Lineage(id));
-    if waiting.contains(&lineage) {
+    if waiting.contains(&lineage) || registry.exact_feedback_waits(lineage, id).map_err(owed)? {
         return Err(());
     }
     let Some(agent) = registry.agent_for_session(id).map_err(owed)? else {
@@ -290,6 +290,7 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
 pub(super) struct Reservation {
     host: SharedHost,
     source: Session,
+    transcript_handoff: bool,
 }
 
 impl Reservation {
@@ -308,6 +309,7 @@ impl Reservation {
         Ok(Self {
             host: host.clone(),
             source: source.clone(),
+            transcript_handoff: false,
         })
     }
 
@@ -498,10 +500,19 @@ impl Reservation {
             require_available(&state)?;
         }
         state.chat_spawning.insert(source.id, source.clone());
+        let transcript_handoff = terminal_proof.is_some()
+            && matches!(
+                source.launch.provider,
+                Provider::Claude | Provider::Antigravity
+            );
+        if transcript_handoff {
+            state.transcript_handoffs += 1;
+        }
         state.inventory_changed();
         Ok(Some(Self {
             host: host.clone(),
             source: source.clone(),
+            transcript_handoff,
         }))
     }
 
@@ -528,11 +539,15 @@ impl Reservation {
         }
         state.chat_spawning.insert(source.id, source.clone());
         if let Some(admission) = admission {
+            if std::mem::take(&mut admission.transcript_handoff) {
+                state.transcript_handoffs -= 1;
+            }
             admission.source = source.clone();
         } else {
             *admission = Some(Self {
                 host: host.clone(),
                 source: source.clone(),
+                transcript_handoff: false,
             });
         }
         Ok(())
@@ -542,6 +557,9 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut state = self.host.lock().unwrap_or_else(|p| p.into_inner());
+        if self.transcript_handoff {
+            state.transcript_handoffs -= 1;
+        }
         if state
             .chat_close_reservations
             .get(&self.source.id)
@@ -1623,6 +1641,53 @@ mod tests {
     }
 
     #[test]
+    fn update_reviews_a_live_terminal_under_a_history_readers_id() {
+        use crate::model::{LaunchRecipe, TerminalContinuity, TerminalSession};
+        use crate::update::impact::{Policy, SessionKind};
+
+        let host = host();
+        let (directory, source, reader) = history_reader(&host, false);
+        let launch = LaunchRecipe {
+            program: "/bin/sleep".into(),
+            arguments: vec!["60".into()],
+            working_directory: directory.path().into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        crate::host::state::spawn_terminal(
+            &host,
+            71,
+            TerminalSession {
+                id: source.id,
+                launch: launch.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe: launch,
+                    last_exit: None,
+                },
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let terminal = host.lock().unwrap().terminals[&source.id].handle.clone();
+        let review = host
+            .lock()
+            .unwrap()
+            .upgrade_impact(Policy::Interrupt)
+            .unwrap();
+        assert!(!terminal.is_completed());
+        terminal.shutdown().unwrap();
+        reader.close().unwrap();
+        assert_eq!(review.sessions.len(), 1, "{:?}", review.sessions);
+        assert_eq!(review.sessions[0].id, source.id);
+        assert_eq!(review.sessions[0].kind, SessionKind::Terminal);
+    }
+
+    #[test]
     fn pending_recovery_rejects_close_without_stopping_retained_actor() {
         let host = host();
         let (_directory, source, handle) = history_reader(&host, false);
@@ -2137,6 +2202,26 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         );
         process_inner(host, 73, ClientRequest::ChatDetach { chat_id: source.id }).unwrap();
         (directory, source, handle)
+    }
+
+    #[test]
+    fn update_review_blocks_a_pending_return_after_the_provider_stops() {
+        use crate::update::impact::{Disposition, Policy, SessionCause};
+
+        let host = host();
+        let (_directory, source, handle) = completed_writer(&host);
+        assert!(!handle.owns_work());
+        let mut state = host.lock().unwrap();
+        // The replacement failed after the provider closed. The original
+        // record still owns the pending handoff and its retry.
+        state.chats.get_mut(&source.id).unwrap().returning_terminal = true;
+        let review = state.upgrade_impact(Policy::Interrupt).unwrap();
+        assert!(review.blocked());
+        assert_eq!(review.sessions.len(), 1, "{:?}", review.sessions);
+        let chat = &review.sessions[0];
+        assert_eq!(chat.id, source.id);
+        assert_eq!(chat.disposition, Disposition::Blocked);
+        assert_eq!(chat.reason, SessionCause::ReturningToTerminal);
     }
 
     #[test]

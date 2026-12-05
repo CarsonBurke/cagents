@@ -1,5 +1,6 @@
 use super::*;
 use crate::work_ui::{Action, BoardVersion, Effect, Watch};
+use cagents_work_client as work_client;
 use cosmic::iced::futures::SinkExt;
 
 pub(super) mod transport;
@@ -62,7 +63,7 @@ impl Cagents {
             }
             Effect::Refresh(operation) => control(
                 transport::Purpose::Read,
-                |client| client.refresh_work_board(),
+                work_client::refresh_work_board,
                 move |result| Action::Refreshed(operation, result),
             ),
             Effect::Pin {
@@ -73,7 +74,7 @@ impl Cagents {
             } => control(
                 transport::Purpose::Mutation,
                 move |client| {
-                    let revision = client.pin_work_card_exact(project, item, column)?;
+                    let revision = work_client::pin_work_card(client, project, item, column)?;
                     Ok(BoardVersion {
                         daemon: Arc::new(client.proof().clone()),
                         revision,
@@ -239,7 +240,8 @@ fn watch(
         return Ok(());
     }
     let daemon = Arc::new(client.proof().clone());
-    let (mut revision, board) = client.watch_work().map_err(|error| error.to_string())?;
+    let (mut revision, board) =
+        work_client::watch_work(&mut client).map_err(|error| error.to_string())?;
     sender
         .send_blocking(Watch::Board {
             version: BoardVersion {
@@ -251,8 +253,7 @@ fn watch(
         })
         .map_err(|_| "the Work pane closed".to_owned())?;
     loop {
-        let (next, board) = client
-            .next_work_board(revision)
+        let (next, board) = work_client::next_work_board(&mut client, revision)
             .map_err(|error| error.to_string())?;
         revision = next;
         sender

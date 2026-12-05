@@ -241,6 +241,12 @@ fn recolor(
 /// component's fill.
 #[cfg(feature = "ui")]
 const COMPONENT_HOVER_SHARE: f32 = 0.1;
+/// How many hover steps a selected component sits off its fill. COSMIC
+/// gives selected the hover's own color, so in a menu the toolkit draws the
+/// item under the pointer looked chosen; the shell's controls keep selected
+/// at twice hover's step, and the toolkit's follow them.
+#[cfg(feature = "ui")]
+const COMPONENT_SELECTED_STEPS: f32 = 2.0;
 /// How far COSMIC moves a component's pressed state off its fill.
 #[cfg(feature = "ui")]
 const COMPONENT_PRESSED_SHARE: f32 = 0.2;
@@ -252,7 +258,8 @@ const COMPONENT_PRESSED_SHARE: f32 = 0.2;
 /// states landed on the fill itself: a hovered menu item or a selected row
 /// on a popover looked like the rest. Where a component's states lean away
 /// from its ink, or do not move off an opaque fill at all, they are moved
-/// toward the ink instead, by COSMIC's own shares. A dark theme's lean
+/// toward the ink instead, by COSMIC's own shares. Selected then moves a
+/// step past hover in every theme, as the shell's controls do. A dark theme's lean
 /// toward it and are kept, as are a translucent container's states that do
 /// not move, which COSMIC makes with clear overlays; a theme with nothing to
 /// change is returned as it came.
@@ -287,6 +294,16 @@ fn component_states_toward_ink(theme: cosmic::cosmic_theme::Theme) -> cosmic::co
             base.alpha,
         )
     }
+    /// `steps` of the step from `base` to `to`, past `to` when above one.
+    fn beyond(base: Srgba, to: Srgba, steps: f32) -> Srgba {
+        let step = |from: f32, to: f32| (from + (to - from) * steps).clamp(0.0, 1.0);
+        Srgba::new(
+            step(base.red, to.red),
+            step(base.green, to.green),
+            step(base.blue, to.blue),
+            to.alpha,
+        )
+    }
     // The containers are private to cosmic_theme; their serialized form is
     // the only way to set them, as the theme fade in `interaction` does. The
     // theme's colors serialize as hex, so a theme that changes comes back
@@ -312,12 +329,18 @@ fn component_states_toward_ink(theme: cosmic::cosmic_theme::Theme) -> cosmic::co
         let (base, ink) = (component.base, component.on);
         let lean = lean(base, component.hover, ink);
         let translucent = key.starts_with("transparent_");
-        if lean > 0.0 || (translucent && lean == 0.0) {
+        if translucent && lean == 0.0 {
             continue;
         }
-        component.hover = toward(base, ink, COMPONENT_HOVER_SHARE);
-        component.selected = component.hover;
-        component.pressed = toward(base, ink, COMPONENT_PRESSED_SHARE);
+        if lean <= 0.0 {
+            component.hover = toward(base, ink, COMPONENT_HOVER_SHARE);
+            component.pressed = toward(base, ink, COMPONENT_PRESSED_SHARE);
+        }
+        let selected = beyond(base, component.hover, COMPONENT_SELECTED_STEPS);
+        if selected == component.selected && lean > 0.0 {
+            continue;
+        }
+        component.selected = selected;
         if let Ok(value) = serde_json::to_value(&component) {
             serialized[key]["component"] = value;
             changed = true;
@@ -1390,8 +1413,8 @@ fn parse_key(token: &str) -> Option<ShownKey> {
     } else {
         let mut characters = token.chars();
         match (characters.next(), characters.next()) {
-            (Some(character), None) if character.is_ascii_graphic() => {
-                ShortcutKey::Character(character.to_ascii_lowercase())
+            (Some(character), None) => {
+                ShortcutKey::Character(normalize_shortcut_character(character)?)
             }
             _ => return None,
         }
@@ -1486,7 +1509,9 @@ impl ShownKey {
     pub fn name(self, platform: ShortcutPlatform) -> &'static str {
         let mac = platform == ShortcutPlatform::MacOs;
         match self {
-            Self::Bound(ShortcutKey::Character(character)) => character_name(character),
+            Self::Bound(ShortcutKey::Character(character)) => {
+                character_name(character).unwrap_or("?")
+            }
             Self::Bound(ShortcutKey::ArrowLeft) => "←",
             Self::Bound(ShortcutKey::ArrowRight) => "→",
             Self::Bound(ShortcutKey::ArrowUp) => "↑",
@@ -1517,14 +1542,33 @@ const FUNCTION_KEYS: [&str; 12] = [
     "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
 ];
 
-/// A printable ASCII key as its key cap prints it: letters in capitals.
-fn character_name(character: char) -> &'static str {
-    const PRINTABLE: &str =
-        "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`{|}~";
-    let character = character.to_ascii_uppercase();
-    PRINTABLE
-        .find(character)
-        .map_or("?", |index| &PRINTABLE[index..index + character.len_utf8()])
+// The printable characters used by the standard US and French AZERTY
+// layouts. Keep recording, matching and key-cap labels in the same grammar.
+const SHORTCUT_CHARACTERS: &str =
+    "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`{|}~ÀÇÈÉÙ§°£µ²";
+
+/// The canonical character stored in a binding, if it can be bound.
+pub fn normalize_shortcut_character(character: char) -> Option<char> {
+    if character.is_ascii_graphic() {
+        return Some(character.to_ascii_lowercase());
+    }
+    let cap = character_name(character)?;
+    cap.chars().next()?.to_lowercase().next()
+}
+
+/// A printable key as its key cap prints it: letters in capitals.
+fn character_name(character: char) -> Option<&'static str> {
+    // Some symbols (such as µ) have an uppercase letter in Unicode.
+    let index = SHORTCUT_CHARACTERS.find(character).or_else(|| {
+        let mut upper = character.to_uppercase();
+        let first = upper.next()?;
+        upper
+            .next()
+            .is_none()
+            .then(|| SHORTCUT_CHARACTERS.find(first))?
+    })?;
+    let tail = &SHORTCUT_CHARACTERS[index..];
+    tail.get(..tail.chars().next()?.len_utf8())
 }
 
 /// Canonical keys for searching bindings accepted with aliases, whitespace or
@@ -1541,7 +1585,9 @@ pub fn shortcut_search_keywords(value: &str) -> String {
             parts.push(match binding.key {
                 ShortcutKey::Character(',') => "Comma".into(),
                 ShortcutKey::Character('+') => "Plus".into(),
-                ShortcutKey::Character(character) => character.to_ascii_uppercase().to_string(),
+                ShortcutKey::Character(character) => {
+                    character_name(character).unwrap_or("?").into()
+                }
                 ShortcutKey::ArrowLeft => "Left".into(),
                 ShortcutKey::ArrowRight => "Right".into(),
                 ShortcutKey::ArrowUp => "Up".into(),
@@ -2145,6 +2191,15 @@ pub struct AppSettings {
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub providers: BTreeMap<String, bool>,
+    /// The permission mode last chosen in a conversation of each provider,
+    /// by [`Provider::executable`] key, which its new conversations start
+    /// in. Read through [`AppSettings::chat_permission_mode`]. A table, like
+    /// `providers`, so windows that each choose for a different provider
+    /// merge by key, and a newer build's providers survive an older one.
+    ///
+    /// [`Provider::executable`]: crate::agent::Provider::executable
+    #[serde(default)]
+    pub chat_permission_modes: BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -2153,6 +2208,7 @@ impl Default for AppSettings {
             notifications: crate::notifications::Preferences::default(),
             confirmations: BTreeMap::new(),
             providers: BTreeMap::new(),
+            chat_permission_modes: BTreeMap::new(),
             schema_version: SETTINGS_SCHEMA_VERSION,
             palette_recents: Vec::new(),
             max_hot_cards: 6,
@@ -3062,6 +3118,29 @@ impl AppSettings {
             self.providers
                 .insert(provider.executable().to_owned(), false);
         }
+    }
+
+    /// The permission mode last chosen in a conversation of `provider`,
+    /// which a new one starts in where the provider still offers it.
+    pub fn chat_permission_mode(&self, provider: crate::agent::Provider) -> Option<&str> {
+        self.chat_permission_modes
+            .get(provider.executable())
+            .map(String::as_str)
+    }
+
+    /// Records `mode` as chosen for `provider`; whether that changed what
+    /// was recorded.
+    pub fn set_chat_permission_mode(
+        &mut self,
+        provider: crate::agent::Provider,
+        mode: &str,
+    ) -> bool {
+        if self.chat_permission_mode(provider) == Some(mode) {
+            return false;
+        }
+        self.chat_permission_modes
+            .insert(provider.executable().to_owned(), mode.to_owned());
+        true
     }
 
     /// Sets how every project shows its checkouts. Hiding them remembers the
@@ -4538,6 +4617,26 @@ mod tests {
         .into_iter()
     }
 
+    #[test]
+    fn azerty_shortcut_symbols_round_trip_through_labels_and_search() {
+        for (input, canonical, cap) in [
+            ('Ù', 'ù', "Ù"),
+            ('é', 'é', "É"),
+            ('§', '§', "§"),
+            ('°', '°', "°"),
+            ('£', '£', "£"),
+            ('µ', 'µ', "µ"),
+        ] {
+            let input = format!("Ctrl+Shift+{input}");
+            let binding = parse_shortcut(&input).unwrap();
+            assert_eq!(binding.key, ShortcutKey::Character(canonical));
+            let label = ShownChord::from(binding).label(ShortcutPlatform::Linux);
+            assert_eq!(label, format!("Ctrl+Shift+{cap}"));
+            assert_eq!(parse_shortcut(&label), Ok(binding));
+            assert!(shortcut_search_keywords(&input).ends_with(cap));
+        }
+    }
+
     /// Attention is yellow in the stock themes, amber on a light one, seen on
     /// every surface, legible as text and never mistakable for the
     /// destructive red failures keep to themselves.
@@ -4641,12 +4740,88 @@ mod tests {
     }
 
     /// A theme whose component states already lean toward the ink, as
-    /// COSMIC's dark theme's do, comes back exactly as it was.
+    /// COSMIC's dark theme's do, keeps its hover and pressed states; only
+    /// selected, which COSMIC gives the hover's color, moves a step on.
     #[cfg(feature = "ui")]
     #[test]
     fn component_states_that_lean_toward_the_ink_are_kept() {
+        use cosmic::cosmic_theme::palette::Srgba;
+        // The theme comes back through its serialized form, whose hex
+        // colors round each channel to a 255th.
+        let same = |a: Srgba, b: Srgba| {
+            [
+                (a.red, b.red),
+                (a.green, b.green),
+                (a.blue, b.blue),
+                (a.alpha, b.alpha),
+            ]
+            .iter()
+            .all(|(a, b)| (a - b).abs() <= 0.5 / 255.0 + f32::EPSILON)
+        };
         let dark = cosmic::cosmic_theme::Theme::dark_default();
-        assert_eq!(component_states_toward_ink(dark.clone()), dark);
+        let kept = component_states_toward_ink(dark.clone());
+        for (before, after) in [
+            (dark.background(false), kept.background(false)),
+            (dark.primary(false), kept.primary(false)),
+        ] {
+            let (before, after) = (&before.component, &after.component);
+            assert!(
+                same(after.hover, before.hover),
+                "{:?} -> {:?}",
+                before.hover,
+                after.hover
+            );
+            assert!(
+                same(after.pressed, before.pressed),
+                "{:?} -> {:?}",
+                before.pressed,
+                after.pressed
+            );
+            assert!(!same(after.selected, after.hover));
+        }
+    }
+
+    /// In every theme, a selected component stands further off its fill than
+    /// a hovered one, so a menu's chosen item and the item under the pointer
+    /// never look alike.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_selected_component_stands_further_off_its_fill_than_a_hovered_one() {
+        let distance = |from: cosmic::cosmic_theme::palette::Srgba,
+                        to: cosmic::cosmic_theme::palette::Srgba| {
+            (to.red - from.red).abs() + (to.green - from.green).abs() + (to.blue - from.blue).abs()
+        };
+        use cosmic::cosmic_theme::Theme;
+        let desktop = [
+            ("COSMIC dark", Theme::dark_default()),
+            ("COSMIC light", Theme::light_default()),
+            (
+                "COSMIC high-contrast dark",
+                Theme::high_contrast_dark_default(),
+            ),
+            (
+                "COSMIC high-contrast light",
+                Theme::high_contrast_light_default(),
+            ),
+        ];
+        let system = cosmic::Theme::dark();
+        let app = AppTheme::ALL
+            .into_iter()
+            .map(|theme| (theme.label(), theme.resolve(&system).cosmic().clone()));
+        for (name, theme) in desktop.into_iter().chain(app) {
+            let theme = component_states_toward_ink(theme);
+            for container in [theme.background(false), theme.primary(false)] {
+                let component = &container.component;
+                let (hovered, selected) = (
+                    distance(component.base, component.hover),
+                    distance(component.base, component.selected),
+                );
+                assert!(
+                    hovered > 0.0 && selected > hovered * 1.5,
+                    "{name}: hovered {hovered}, selected {selected}"
+                );
+            }
+        }
     }
 
     /// An opaque component whose states sit on its fill, as a desktop theme
@@ -8170,6 +8345,50 @@ new_thread = "Alt+Shift+G"
         assert!(saved.uses_provider(Provider::Muse));
         assert!(!saved.uses_provider(Provider::Antigravity));
         assert!(!saved.providers.contains_key(Provider::Muse.executable()));
+    }
+
+    #[test]
+    fn chosen_permission_modes_survive_a_save_and_merge_per_provider() {
+        use crate::agent::Provider;
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut base = AppSettings::default();
+        assert_eq!(base.chat_permission_mode(Provider::Claude), None);
+        base.chat_permission_modes
+            .insert("future_agent".into(), "careful".into());
+        save(&path, &base).unwrap();
+
+        // Two windows each choose for a different provider from the same base.
+        let mut claude = base.clone();
+        assert!(claude.set_chat_permission_mode(Provider::Claude, "bypassPermissions"));
+        assert!(!claude.set_chat_permission_mode(Provider::Claude, "bypassPermissions"));
+        save_merged(&path, &base, &claude).unwrap();
+        let mut codex = base.clone();
+        codex.set_chat_permission_mode(Provider::Codex, "readOnly");
+        save_merged(&path, &base, &codex).unwrap();
+        let saved = load(&path).unwrap();
+        assert_eq!(
+            saved.chat_permission_mode(Provider::Claude),
+            Some("bypassPermissions")
+        );
+        assert_eq!(
+            saved.chat_permission_mode(Provider::Codex),
+            Some("readOnly")
+        );
+        assert_eq!(saved.chat_permission_mode(Provider::Muse), None);
+        assert_eq!(
+            saved
+                .chat_permission_modes
+                .get("future_agent")
+                .map(String::as_str),
+            Some("careful")
+        );
+
+        // A settings file from before the table reads as no choice.
+        let mut legacy: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        legacy.remove("chat_permission_modes");
+        fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
+        assert!(load(&path).unwrap().chat_permission_modes.is_empty());
     }
 
     #[test]

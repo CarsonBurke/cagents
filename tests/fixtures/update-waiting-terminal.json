@@ -2,7 +2,7 @@
   "id": "fixture-update-review",
   "version": "9.8.7",
   "phase": "WaitingForIdle",
-  "message": "1 turn still finishing and 1 terminal still delivering input: Build terminal · demo, gemini-lead · Release checks",
+  "message": "1 conversation still finishing and 1 terminal still delivering input: Build terminal · demo, gemini-lead · Release checks",
   "log_path": "/fixture/update.log",
   "confirmation": {
     "nonce": "fixture-review-nonce",

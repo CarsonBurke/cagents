@@ -25,6 +25,18 @@ impl Hold {
             Scope::Worktree { .. } => "Waiting for this project to load…",
         }
     }
+
+    /// What Enter and Send say about another message meanwhile.
+    pub(super) fn refusal(&self) -> &'static str {
+        match self.scope {
+            Scope::Channel(_) => {
+                "Your first message is waiting for this channel to load. Send this one after it."
+            }
+            Scope::Worktree { .. } => {
+                "Your first message is waiting for this project to load. Send this one after it."
+            }
+        }
+    }
 }
 
 fn refusal(scope: &Scope) -> &'static str {
@@ -70,6 +82,16 @@ impl Cagents {
     /// Returns a first message to its composer because the registry refused
     /// its scope. Nothing was started for it.
     pub(super) fn refuse_first_send(&mut self, target: Target, scope: &Scope) -> Task<Message> {
+        if self
+            .shared_views
+            .refused_saved_checkouts
+            .contains_key(scope)
+        {
+            return self.unhold_first_send(
+                target,
+                "Not sent: this channel isn't shared yet. The notice above says why.",
+            );
+        }
         self.chat_ui.admission_holds.remove(&target.card);
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();

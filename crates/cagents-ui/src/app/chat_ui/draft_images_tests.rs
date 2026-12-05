@@ -1030,11 +1030,12 @@ fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once
         drop(task);
         let carried = attachment_inserts::CarriedImages::read(vec![image.clone()], false, |_| {
             panic!("the local fixture must use its own receipts")
-        });
+        })
+        .unwrap();
         drop(app.handle_chat_ui(Action::CarriedPastePrepared(
             ticket,
             Arc::new(reference.clone()),
-            carried,
+            Ok(carried),
         )));
         let runtime = app.chat_runtime_mut(other).unwrap();
         assert_eq!(runtime.composer.text(), reference);
