@@ -435,7 +435,9 @@ fn publish_peer_fresh(app: &mut Cagents, card: CardId) -> chat::Session {
     let CardKind::Chat(source) = app.workspace_model.views[0].panes[0].kind.clone() else {
         panic!("the shared pane holds a chat");
     };
-    let fresh = source.fresh_start().expect("a named conversation can start fresh");
+    let fresh = source
+        .fresh_start()
+        .expect("a named conversation can start fresh");
     assert_eq!(fresh.id, source.id);
     let mut view = app.workspace_model.views[0].clone();
     view.revision += 1;

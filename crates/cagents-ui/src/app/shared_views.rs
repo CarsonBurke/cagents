@@ -5300,11 +5300,12 @@ impl Cagents {
                     if (*saved != pane.kind || replaced) && !resuming {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
-                        let same_session = !replaced && match (&*saved, &pane.kind) {
-                            (CardKind::Terminal(a), CardKind::Terminal(b)) => a.id == b.id,
-                            (CardKind::Chat(a), CardKind::Chat(b)) => a.id == b.id,
-                            (a, b) => a == b,
-                        };
+                        let same_session = !replaced
+                            && match (&*saved, &pane.kind) {
+                                (CardKind::Terminal(a), CardKind::Terminal(b)) => a.id == b.id,
+                                (CardKind::Chat(a), CardKind::Chat(b)) => a.id == b.id,
+                                (a, b) => a == b,
+                            };
                         if !keeps_reopening
                             && let (CardKind::Chat(saved), CardKind::Chat(canonical)) =
                                 (&*saved, &pane.kind)
