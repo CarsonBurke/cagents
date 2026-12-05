@@ -614,7 +614,21 @@ impl Labels {
                     .iter()
                     .find(|(_, holds, details)| *holds && field(details))
             };
-            let checks = current(&|details| details.checks.is_some());
+            // A project's poll knows only the checks' verdict. Counts from an
+            // older read that reach the same verdict still describe them.
+            let checks = current(&|details| details.checks.is_some()).map(|freshest| {
+                let Some(Checks::Verdict(verdict)) = &freshest.2.checks else {
+                    return freshest;
+                };
+                current(&|details| {
+                    matches!(
+                        &details.checks,
+                        Some(counted @ Checks::Counted { .. })
+                            if counted.outcome() == Some(*verdict)
+                    )
+                })
+                .unwrap_or(freshest)
+            });
             let review = current(&|details| details.review.is_some());
             let merges = current(&|details| details.merges_cleanly.is_some());
             card.status = Status {
@@ -800,6 +814,46 @@ mod tests {
         assert_eq!(card.state, Some(WorktreePullRequestState::Merged));
         assert!(card.status.is_empty());
         assert!(card.size.is_some(), "its size still reads");
+    }
+
+    #[test]
+    fn a_fresher_verdict_keeps_the_counts_that_reach_it() {
+        let acme = repository("acme", "widgets");
+        let key = pull_request(ADDRESS).unwrap();
+        let mut inspected = Inspected::default();
+        inspected.accept(CONVERSATION, &listed(PullRequestState::Open, 1_500), 1_500);
+        let card_polled_as = |checks| {
+            let mut project = project();
+            project.replace_pull_requests(vec![SidebarPullRequest {
+                checks,
+                ..polled_row(project.id)
+            }]);
+            let mut board = Board::default();
+            board.refresh(&[project], |_| Some(&acme), |_| Some(2_000), 2_500);
+            board
+                .labels(None, &inspected, &Tooled::default(), true)
+                .card(&key)
+        };
+
+        // The poll agrees the checks fail: the counts and the failing check
+        // still read, as old as the conversation's read of them.
+        let card = card_polled_as(CheckStatus::Failing);
+        let Some(Checks::Counted { counts, failing }) = &card.status.checks else {
+            panic!("counted checks, not {:?}", card.status.checks);
+        };
+        assert_eq!((counts.passed, counts.failed), (4, 1));
+        assert_eq!(
+            failing.as_ref().map(|check| check.name.as_str()),
+            Some("lint")
+        );
+        assert_eq!(card.read_at, Some(1_500));
+
+        // The poll has since seen them pass: the counts no longer hold.
+        let card = card_polled_as(CheckStatus::Passing);
+        assert_eq!(
+            card.status.checks,
+            Some(Checks::Verdict(CheckOutcome::Passing))
+        );
     }
 
     #[test]
