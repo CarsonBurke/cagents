@@ -603,9 +603,8 @@ class ReleaseActions(unittest.TestCase):
     def test_macos_packages_the_exact_source_and_version_for_tags_and_dispatch(self):
         packager = self.repo / "scripts/package-macos"
         self.tool(packager, "#!/bin/sh\n"
-                  'test ! -e .git && test "$#" = 4 && test "$1" = --dmg && test "$2" = --discard-build-output \\\n'
-                  '    && test "$3" = --output || exit 9\n'
-                  'printf "%s\n" "$VERSION" "$SOURCE_DATE_EPOCH" "$4"\n')
+                  'test ! -e .git && test "$#" = 3 && test "$1" = --dmg && test "$2" = --output || exit 9\n'
+                  'printf "%s\n" "$VERSION" "$SOURCE_DATE_EPOCH" "$3"\n')
         sha = self.release_commit(VERSION, "actions")
         packager.write_text("#!/bin/sh\nexit 9\n")
         step = "Build and inspect the Apple Silicon package and disk image"

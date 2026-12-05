@@ -93,9 +93,12 @@ os.execv("/usr/bin/tar", ("tar", *forward))
 ''', "/usr/bin/python3")
         executable(tools / "hdiutil", '''set -eu
 [ "$1" = create ] && [ "$2" = -srcfolder ] && [ "$4" = -volname ] && [ "$5" = Cagents ]
-[ "$6" = -format ] && [ "$7" = UDZO ]
+[ "$6" = -size ] && [ "$8" = -format ] && [ "$9" = UDZO ]
+size=${7%k}
+case $size in ''|*[!0-9]*) exit 1 ;; esac
+[ "$size" -ge $(( $(du -sk "$3" | cut -f1) + 65536 )) ]
 cp -R "$3" "$FIXTURE_IMAGE"
-/usr/bin/tar -cf "$8" -C "$3" .
+/usr/bin/tar -cf "${10}" -C "$3" .
 ''')
         for name in ("cagents", "cagents-ui", "cagentsd", "cagents-dictate"):
             executable(root / "bin" / name, f'''case "$*" in
