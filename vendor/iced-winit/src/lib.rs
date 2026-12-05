@@ -182,6 +182,10 @@ where
     }
     struct Runner<Message: 'static, F> {
         instance: std::pin::Pin<Box<F>>,
+        /// Whether `instance` has completed: an `async fn` must not be
+        /// polled again, and events can still arrive between its end and
+        /// the event loop's.
+        finished: bool,
         context: task::Context<'static>,
         id: Option<String>,
         boot: Option<BootConfig>,
@@ -211,6 +215,7 @@ where
 
     let runner = Runner {
         instance,
+        finished: false,
         context,
         boot: Some(BootConfig {
             sender: boot_sender,
@@ -384,7 +389,7 @@ where
             event_loop: &dyn winit::event_loop::ActiveEventLoop,
             event: Option<Event<Message>>,
         ) {
-            if event_loop.exiting() {
+            if self.finished || event_loop.exiting() {
                 return;
             }
 
@@ -659,6 +664,7 @@ where
                         }
                     },
                     task::Poll::Ready(_) => {
+                        self.finished = true;
                         event_loop.exit();
                         break;
                     }
