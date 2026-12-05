@@ -207,7 +207,7 @@ pub(super) fn creation_failure(reason: &str, login_busy: bool) -> Failure {
             code: "terminal_directory_missing",
             message: format!(
                 "The terminal’s folder is missing: {}.",
-                bounded_path_text(path)
+                bounded_path(Path::new(path))
             ),
             guidance: Some(
                 "Restore the folder and choose Retry, or close this pane and open a terminal in another folder.",

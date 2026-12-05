@@ -654,8 +654,7 @@ mod tests {
         }
     }
 
-    /// `~/` names the home folder, not a folder of that name in the
-    /// conversation's working directory.
+    /// In a device window `~/` names the device's home, never this computer's.
     #[test]
     fn a_home_relative_link_in_a_device_window_names_the_devices_home() {
         let device = Path::new("/home/device-user");
@@ -675,6 +674,8 @@ mod tests {
         );
     }
 
+    /// `~/` names the home folder, not a folder of that name in the
+    /// conversation's working directory.
     #[tokio::test]
     async fn a_home_relative_chat_file_opens_from_the_home_folder() {
         use super::super::chat_ui::{Action, Target};
