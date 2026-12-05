@@ -420,33 +420,20 @@ type NativeEditor = <cosmic::Renderer as text::Renderer>::Editor;
 
 /// Each fragment ends at one native line boundary. Recorded boundaries can
 /// intentionally separate CR and LF that a fresh parser would pair together.
-fn paste_fragments<'a>(
-    text: &'a str,
-    breaks: Option<&'a [usize]>,
-) -> impl Iterator<Item = &'a str> {
-    use cosmic::iced::advanced::graphics::text::cosmic_text;
-    let mut parsed = cosmic_text::LineIter::new(text);
-    let mut recorded = breaks
-        .unwrap_or_default()
+fn recorded_fragments<'a>(text: &'a str, breaks: &'a [usize]) -> impl Iterator<Item = &'a str> {
+    let mut previous = 0;
+    breaks
         .iter()
         .copied()
-        .chain([text.len()]);
-    let mut previous = 0;
-    std::iter::from_fn(move || {
-        if breaks.is_none() {
-            return parsed
-                .next()
-                .map(|(range, ending)| &text[range.start..range.end + ending.as_str().len()]);
-        }
-        loop {
-            let end = recorded.next()?;
-            if end > previous {
-                let fragment = &text[previous..end];
-                previous = end;
-                return Some(fragment);
+        .chain([text.len()])
+        .filter_map(move |end| {
+            if end <= previous {
+                return None;
             }
-        }
-    })
+            let fragment = &text[previous..end];
+            previous = end;
+            Some(fragment)
+        })
 }
 
 fn append_fragment(editor: &mut NativeEditor, text: &str, ending: &str) {
@@ -1274,15 +1261,6 @@ where
     }
 
     fn perform_native(&mut self, mut action: Action) {
-        match &action {
-            Action::Edit(Edit::Paste(text)) if self.try_splice(text, None) => return,
-            Action::Edit(Edit::Delete | Edit::Backspace)
-                if self.cursor().selection.is_some() && self.try_splice("", None) =>
-            {
-                return;
-            }
-            _ => {}
-        }
         let internal = self.0.get_mut();
         internal.pending_scroll = None;
         if let Action::Scroll { lines } = action
@@ -1350,15 +1328,15 @@ where
         self.0.borrow().snapshot.clone()
     }
 
-    /// Native multiline insertion and removal shift row vectors repeatedly.
-    /// Bound those operations; large splices rebuild from native fragments in
-    /// one pass, while an append near EOF can keep its existing styled prefix.
-    fn try_splice(&mut self, replacement: &str, breaks: Option<&[usize]>) -> bool {
-        const MAX_NATIVE_ROWS: usize = 128;
+    /// Replay a large edit whose recorded line boundaries need separate
+    /// native pastes. Rebuild once to avoid shifting a long suffix per
+    /// fragment. Near the end, retain the existing styled prefix.
+    fn try_splice_recorded(&mut self, replacement: &str, breaks: &[usize]) -> bool {
+        const MAX_DIRECT_REPLAY_ROWS: usize = 128;
         const MAX_STREAMED_TAIL: usize = 32;
         let cursor = self.cursor();
         let anchor = cursor.selection.unwrap_or(cursor.position);
-        let inserted_rows = paste_fragments(replacement, breaks)
+        let inserted_rows = recorded_fragments(replacement, breaks)
             .filter(|fragment| {
                 fragment
                     .as_bytes()
@@ -1366,8 +1344,8 @@ where
                     .is_some_and(|byte| matches!(byte, b'\r' | b'\n'))
             })
             .count();
-        if inserted_rows <= MAX_NATIVE_ROWS
-            && cursor.position.line.abs_diff(anchor.line) <= MAX_NATIVE_ROWS
+        if inserted_rows <= MAX_DIRECT_REPLAY_ROWS
+            && cursor.position.line.abs_diff(anchor.line) <= MAX_DIRECT_REPLAY_ROWS
         {
             return false;
         }
@@ -1384,19 +1362,12 @@ where
         let internal = self.0.get_mut();
         internal.pending_scroll = None;
         internal.reveal_horizontal = true;
-        if end.line - start.line <= MAX_NATIVE_ROWS
+        if end.line - start.line <= MAX_DIRECT_REPLAY_ROWS
             && count.saturating_sub(end.line + 1) <= MAX_STREAMED_TAIL
             && end.column == internal.editor.buffer().lines[end.line].text().len()
         {
-            let mut fragments = paste_fragments(replacement, breaks).peekable();
-            if fragments.peek().is_none() {
-                internal
-                    .editor
-                    .perform(Action::Edit(Edit::Paste(Arc::new(String::new()))));
-            } else {
-                for fragment in fragments {
-                    append_fragment(&mut internal.editor, fragment, "");
-                }
+            for fragment in recorded_fragments(replacement, breaks) {
+                append_fragment(&mut internal.editor, fragment, "");
             }
             mark_changed_from(&mut internal.editor, start);
             return true;
@@ -1414,7 +1385,7 @@ where
             append_fragment(&mut editor, line.text(), line.ending().as_str());
         }
         append_fragment(&mut editor, &lines[start.line].text()[..start.column], "");
-        for fragment in paste_fragments(replacement, breaks) {
+        for fragment in recorded_fragments(replacement, breaks) {
             append_fragment(&mut editor, fragment, "");
         }
         let caret = editor.cursor();
@@ -1776,22 +1747,12 @@ where
                 return;
             }
             let window = self.snapshot_edit_window();
-            if self.try_splice(replacement, Some(breaks)) {
+            if self.try_splice_recorded(replacement, breaks) {
                 self.refresh_snapshot(window);
                 return;
             }
-            let mut previous = 0;
-            for end in breaks
-                .iter()
-                .copied()
-                .chain(std::iter::once(replacement.len()))
-            {
-                if end > previous {
-                    self.perform(Action::Edit(Edit::Paste(Arc::new(
-                        replacement[previous..end].to_owned(),
-                    ))));
-                }
-                previous = end;
+            for fragment in recorded_fragments(replacement, breaks) {
+                self.perform(Action::Edit(Edit::Paste(Arc::new(fragment.to_owned()))));
             }
         } else if !empty {
             self.perform(Action::Edit(Edit::Delete));
@@ -3733,7 +3694,7 @@ mod tests {
     }
 
     #[test]
-    fn large_splices_preserve_native_lines_endings_and_caret() {
+    fn large_edits_preserve_native_line_endings_and_caret() {
         let source = "α token\r\nβ token\n\rγ token\rδ token\n".repeat(100) + "EOF";
         let replacement = "é inserted\r\n漢\n\r".repeat(100);
         for (first, last) in [(0, 400), (20, 300), (250, 400), (400, 400), (100, 100)] {
@@ -3771,13 +3732,14 @@ mod tests {
                         "{first}..{last}, reverse={reverse}, {edit:?}"
                     );
                     assert_eq!(content.cursor(), native.cursor());
+                    assert_eq!(content.text_snapshot().text().as_ref(), content.text());
                 }
             }
         }
     }
 
     #[test]
-    fn large_splices_normalize_word_and_line_selection_over_mixed_endings() {
+    fn large_pastes_normalize_word_and_line_selection_over_mixed_endings() {
         let source = "α token\r\nβ token\n\rγ token\rδ token\n".repeat(100);
         for selection in [Action::SelectWord, Action::SelectLine] {
             let mut content: Content = Content::with_text(&source);
@@ -3859,6 +3821,33 @@ mod tests {
         assert_eq!(content.cursor(), native.cursor());
     }
 
+    fn replay_separate_line_endings(content: &mut Content, start: usize, end: usize) {
+        // The saved text pairs these bytes as LFCR, but the native lines
+        // originally ended separately.
+        let fragments = ["new words\n", "\r"].repeat(100);
+        let text = fragments.concat();
+        let mut offset = 0;
+        let breaks: Vec<_> = fragments
+            .iter()
+            .map(|fragment| {
+                offset += fragment.len();
+                offset
+            })
+            .collect();
+        content.replace_range_with_breaks(
+            Position {
+                line: start,
+                column: 0,
+            },
+            Position {
+                line: end,
+                column: 0,
+            },
+            &text,
+            &breaks,
+        );
+    }
+
     #[test]
     fn rebuilt_buffer_retains_first_viewport_through_queued_edits() {
         let source = "row\n".repeat(600);
@@ -3877,17 +3866,7 @@ mod tests {
         let before = content.scroll_position();
         content.0.get_mut().layout = None; // exercise edits queued before a first configured layout
         for end in [400, 300] {
-            content.set_cursor(Cursor {
-                position: Position {
-                    line: end,
-                    column: 0,
-                },
-                selection: Some(Position {
-                    line: 100,
-                    column: 0,
-                }),
-            });
-            content.perform(Action::Edit(Edit::Paste(Arc::new("new\n".repeat(200)))));
+            replay_separate_line_endings(&mut content, 100, end);
             assert_eq!(content.0.borrow().pending_edit_scroll, Some(before));
         }
         content.move_to(Cursor {
@@ -3916,7 +3895,7 @@ mod tests {
     }
 
     #[test]
-    fn rebuilt_buffer_queued_scroll_matches_native_before_and_after_layout() {
+    fn large_paste_keeps_scroll_before_and_after_layout() {
         let source = "row\n".repeat(600);
         for queued in [false, true] {
             let mut content: Content = Content::with_text(&source);
@@ -3975,17 +3954,8 @@ mod tests {
     fn rebuilt_buffer_explicit_restore_wins_over_queued_scroll() {
         let mut content: Content = Content::with_text(&"row\n".repeat(600));
         layout_content(&mut content, 500.0, 240.0);
-        content.set_cursor(Cursor {
-            position: Position {
-                line: 400,
-                column: 0,
-            },
-            selection: Some(Position {
-                line: 100,
-                column: 0,
-            }),
-        });
-        content.perform(Action::Edit(Edit::Paste(Arc::new("new\n".repeat(200)))));
+        content.0.get_mut().layout = None;
+        replay_separate_line_endings(&mut content, 100, 400);
         content.perform(Action::Scroll { lines: 50 });
         let restored = ScrollPosition {
             line: 20,
@@ -4002,32 +3972,40 @@ mod tests {
     }
 
     #[test]
-    fn large_paste_before_a_long_eof_suffix_rebuilds_once() {
-        let source = "é".repeat(50_000);
+    fn large_plain_edits_keep_the_existing_highlighter() {
+        let source = format!("prefix{}suffix", "row\n".repeat(600));
         let mut content: Content = Content::with_text(&source);
-        let mut native = NativeEditor::with_text(&source);
-        let cursor = Cursor {
-            position: Position { line: 0, column: 2 },
-            selection: None,
+        content
+            .0
+            .get_mut()
+            .finish_layout(&mut highlighter::PlainText::new(&()));
+        let start = Position {
+            line: 400,
+            column: 1,
         };
-        content.move_to(cursor);
-        native.move_to(cursor);
-        let edit = Edit::Paste(Arc::new("new\n".repeat(200)));
-        content.perform(Action::Edit(edit.clone()));
-        native.perform(Action::Edit(edit));
-        assert!(
-            content.0.borrow().pending_edit_scroll.is_some(),
-            "a long carried suffix must use the one-pass rebuild"
-        );
-        assert_eq!(
-            native_state(&content.0.borrow().editor),
-            native_state(&native)
-        );
-        assert_eq!(content.cursor(), native.cursor());
+        let paste = "new words\r\n".repeat(200);
+        content.set_cursor(Cursor {
+            position: start,
+            selection: None,
+        });
+        content.perform(Action::Edit(Edit::Paste(Arc::new(paste))));
+        assert!(!content.0.borrow().reset_highlighter);
+
+        let pasted_end = content.cursor().position;
+        assert_eq!(pasted_end.line, 600);
+        content.set_cursor(Cursor {
+            position: pasted_end,
+            selection: Some(start),
+        });
+        content.perform(Action::Edit(Edit::Delete));
+        assert!(!content.0.borrow().reset_highlighter);
+        assert_eq!(content.cursor().position, start);
+        assert_eq!(content.text(), source);
+        assert_eq!(content.text_snapshot().text().as_ref(), source);
     }
 
     #[test]
-    fn rebuilt_editor_queued_pointer_and_page_actions_match_native() {
+    fn large_paste_keeps_pointer_and_page_actions() {
         for action in [
             Action::Click(Point::new(24.0, 40.0)),
             Action::Drag(Point::new(40.0, 80.0)),
@@ -4095,19 +4073,7 @@ mod tests {
     fn rebuilt_editor_keeps_a_word_selection_made_before_layout() {
         let mut content: Content = Content::with_text(&"row words\n".repeat(600));
         layout_content(&mut content, 500.0, 240.0);
-        content.set_cursor(Cursor {
-            position: Position {
-                line: 400,
-                column: 0,
-            },
-            selection: Some(Position {
-                line: 100,
-                column: 0,
-            }),
-        });
-        content.perform(Action::Edit(Edit::Paste(Arc::new(
-            "new words\n".repeat(200),
-        ))));
+        replay_separate_line_endings(&mut content, 100, 400);
         content.move_to(Cursor {
             position: Position {
                 line: 110,
@@ -4123,22 +4089,10 @@ mod tests {
     }
 
     #[test]
-    fn first_layout_after_a_large_splice_keeps_word_and_line_selection_modes() {
+    fn first_layout_after_recorded_replay_keeps_word_and_line_selection_modes() {
         for selection in [Action::SelectWord, Action::SelectLine] {
             let mut content: Content = Content::with_text(&"row words\n".repeat(600));
-            content.set_cursor(Cursor {
-                position: Position {
-                    line: 400,
-                    column: 0,
-                },
-                selection: Some(Position {
-                    line: 100,
-                    column: 0,
-                }),
-            });
-            content.perform(Action::Edit(Edit::Paste(Arc::new(
-                "new words\n".repeat(200),
-            ))));
+            replay_separate_line_endings(&mut content, 100, 400);
             content.move_to(Cursor {
                 position: Position {
                     line: 110,
