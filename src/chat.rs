@@ -3626,6 +3626,10 @@ pub struct ReviewedAnswer {
     /// note says. The provider's own reading must agree.
     pub declines: bool,
     pub note: Item,
+    /// When the reviewer stops waiting for this answer, in milliseconds since
+    /// the epoch. An actor that takes it up later refuses it, so an answer
+    /// whose sender gave up never lands after the reviewer is turned off.
+    pub expires_at_ms: u64,
 }
 
 /// Why a [`ReviewedAnswer`] was refused: its request is no longer pending
@@ -3638,6 +3642,9 @@ pub const REVIEW_LASTING: &str = "Only the person can give a lasting permission"
 /// other way from [`ReviewedAnswer::declines`], so its note would mislabel
 /// it.
 pub const REVIEW_DECLINES_OTHERWISE: &str = "The provider reads this answer the other way";
+/// Why a [`ReviewedAnswer`] was refused: it reached the session after its
+/// sender stopped waiting for it.
+pub const REVIEW_LATE: &str = "The reviewer's answer reached the session too late";
 
 impl ReviewedAnswer {
     /// Whether the answer, if any, answers `expected` and nothing else.

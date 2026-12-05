@@ -4824,7 +4824,12 @@ impl Actor {
                         answer,
                         declines,
                         note,
+                        expires_at_ms,
                     } = *review;
+                    if crate::chat::now_ms().is_none_or(|now| now >= expires_at_ms) {
+                        let _ = refuse(crate::chat::REVIEW_LATE.into());
+                        continue;
+                    }
                     // Checked here, in the order the actor takes answers, so
                     // an answer the person gave first always wins.
                     let pending = self

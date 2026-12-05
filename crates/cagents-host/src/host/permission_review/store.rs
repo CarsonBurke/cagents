@@ -28,6 +28,10 @@ pub(super) struct Config {
     /// Each is closed when it can be, so none is left running.
     #[serde(default)]
     pub(super) retiring: Vec<AgentId>,
+    /// Counts the times it was turned on, so the service can tell it was
+    /// turned off and on again between two looks.
+    #[serde(default)]
+    pub(super) enabled_generation: u64,
 }
 
 impl Default for Config {
@@ -39,6 +43,7 @@ impl Default for Config {
             ttl_ms: DEFAULT_TTL_MS,
             reviewer: None,
             retiring: Vec::new(),
+            enabled_generation: 0,
         }
     }
 }
@@ -216,6 +221,12 @@ impl Store {
         at_ms: u64,
     ) -> Result<(), String> {
         let record = serde_json::to_string(request).map_err(|error| error.to_string())?;
+        // The ledger renews what is still shown, so older entries are of
+        // prompts long gone.
+        let oldest = at_ms.saturating_sub(SETTLED_RETENTION_MS) as i64;
+        self.db
+            .execute("DELETE FROM settled WHERE at_ms <= ?1", [oldest])
+            .map_err(|error| error.to_string())?;
         self.db
             .execute(
                 "INSERT OR REPLACE INTO settled(session, request_id, at_ms, record)

@@ -6438,6 +6438,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         expected,
         declines: false,
         note: note(&decision(reason)),
+        expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
     };
     let notes = |snapshot: &Snapshot| {
         snapshot
@@ -6485,6 +6486,13 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
     assert!(matches!(
         handle.answer_reviewed(mislabeled),
         Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_DECLINES_OTHERWISE
+    ));
+    // One its sender stopped waiting for is refused, whoever is asked.
+    let mut late = review(request.clone(), "late");
+    late.expires_at_ms = 1;
+    assert!(matches!(
+        handle.answer_reviewed(late),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_LATE
     ));
     let snapshot = handle.snapshot(None).unwrap();
     assert_eq!(snapshot.requests, std::slice::from_ref(&request));

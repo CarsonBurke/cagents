@@ -16,10 +16,9 @@ pub(super) type Key = (TerminalId, String);
 /// A turn starts only for prompts with at least this long left to answer.
 pub(super) const LEAST_TIME_TO_DECIDE_MS: u64 = 20_000;
 
-/// How long a prompt the reviewer is done with stays settled. One that
-/// still waits after this is left for the person all the same: it is never
-/// taken up again before then, and nobody leaves a prompt that long and then
-/// expects it to be answered for them.
+/// How long a prompt the reviewer is done with is remembered once no session
+/// shows it, in case it reappears, as across a handover or a restart. One
+/// still shown is remembered for as long as it waits.
 pub(super) const SETTLED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone)]
@@ -98,15 +97,25 @@ impl Ledger {
         };
         let pending: BTreeMap<Key, chat::Request> = pending.into_iter().map(keyed).collect();
         let withheld: BTreeMap<Key, chat::Request> = withheld.into_iter().map(keyed).collect();
-        self.settled
-            .retain(|_, (_, at_ms)| now_ms.saturating_sub(*at_ms) < SETTLED_RETENTION_MS);
         let mut newly_settled = Vec::new();
         // A provider may reuse an ID for a later request, as a restarted
         // adapter can; that is a new prompt, so only the same request stays
-        // what it was.
+        // what it was. One still shown stays settled however long it waits;
+        // only one gone is forgotten, after a while.
         let shown = |key: &Key| pending.get(key).or_else(|| withheld.get(key));
         self.settled
-            .retain(|key, (request, _)| shown(key).is_none_or(|current| current == request));
+            .retain(|key, (request, at_ms)| match shown(key) {
+                Some(current) if current == request => {
+                    // Kept fresh in the store too, which forgets by age.
+                    if now_ms.saturating_sub(*at_ms) >= SETTLED_RETENTION_MS / 2 {
+                        *at_ms = now_ms;
+                        newly_settled.push((key.clone(), request.clone()));
+                    }
+                    true
+                }
+                Some(_) => false,
+                None => now_ms.saturating_sub(*at_ms) < SETTLED_RETENTION_MS,
+            });
         self.prompts.retain(|key, tracked| match shown(key) {
             Some(current) => *current == tracked.request,
             None => true,
@@ -220,7 +229,8 @@ impl Ledger {
         })
     }
 
-    fn is_current(&self, key: &Key, request: &chat::Request) -> bool {
+    /// Whether `request` still waits, unchanged, on the current turn.
+    pub(super) fn is_current(&self, key: &Key, request: &chat::Request) -> bool {
         self.prompts.get(key).is_some_and(|tracked| {
             tracked.present && tracked.reviewing && tracked.request == *request
         })
@@ -278,7 +288,8 @@ pub(super) struct Observed {
     /// Prompts whose answer window closed while they still waited.
     pub(super) expired: Vec<(Key, chat::Request)>,
     /// Every prompt this look settled, those expired included, for the
-    /// store to keep.
+    /// store to keep, and those it still keeps settled that the store
+    /// should keep longer.
     pub(super) settled: Vec<(Key, chat::Request)>,
 }
 

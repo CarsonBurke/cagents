@@ -202,12 +202,33 @@ fn a_session_the_reviewer_is_off_for_keeps_its_prompts_when_turned_back_on() {
 }
 
 #[test]
-fn settled_prompts_are_forgotten_after_a_day() {
+fn a_settled_prompt_stays_the_persons_while_it_waits_and_is_forgotten_once_gone() {
     let session = TerminalId::new();
+    let prompt = request("r1", "a");
     let mut ledger = Ledger::default();
-    ledger.settle_all([(session, request("r1", "a"))], 0);
-    ledger.observe(none(), none(), SETTLED_RETENTION_MS);
+    ledger.settle_all([(session, prompt.clone())], 0);
+    // Left open for days, it is still never taken up, and the store is
+    // told to keep it.
+    let later = SETTLED_RETENTION_MS * 3;
+    let observed = ledger.observe([(session, prompt.clone())], none(), later);
+    assert_eq!(
+        observed.settled,
+        vec![((session, "r1".into()), prompt.clone())]
+    );
+    assert!(observed.expired.is_empty());
+    assert!(ledger.due(later).is_empty());
+    assert!(!ledger.is_active());
+    // Once gone, it is forgotten a while after it was last seen waiting.
+    ledger.observe(none(), none(), later + SETTLED_RETENTION_MS - 1);
+    assert_eq!(ledger.settled.len(), 1);
+    ledger.observe(none(), none(), later + SETTLED_RETENTION_MS);
     assert!(ledger.settled.is_empty());
+    let mut recent = Ledger::default();
+    recent.settle_all([(session, prompt)], 0);
+    recent.observe(none(), none(), SETTLED_RETENTION_MS - 1);
+    assert_eq!(recent.settled.len(), 1, "kept in case it reappears");
+    recent.observe(none(), none(), SETTLED_RETENTION_MS);
+    assert!(recent.settled.is_empty());
 }
 
 #[test]

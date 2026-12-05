@@ -51,6 +51,8 @@ const ACTIVE_RECHECK: Duration = Duration::from_secs(1);
 /// How often it looks while on with nothing in flight, in case a prompt
 /// arrived without a wake.
 const IDLE_RECHECK: Duration = Duration::from_secs(15);
+/// How long a session's actor has to take up an answer before refusing it.
+const ANSWER_DELIVERY_MS: u64 = 5_000;
 /// How long a provider that failed to run a reviewer is passed over.
 const PROVIDER_FAILURE_BACKOFF_MS: u64 = 10 * 60 * 1000;
 
@@ -180,9 +182,11 @@ struct Inner {
 #[derive(Default)]
 struct Work {
     ledger: Ledger,
-    /// Whether it watched the sessions at its last look. A look that finds
-    /// it newly on settles what already waits, which stays the person's.
-    armed: bool,
+    /// Which turning-on it watched the sessions for at its last look, as
+    /// [`Config::enabled_generation`]. A look that finds it newly on, even
+    /// if it was off only between two looks, settles what already waits,
+    /// which stays the person's.
+    armed: Option<u64>,
     /// Providers that could not run a reviewer, until when they are passed
     /// over for another.
     failed_providers: BTreeMap<Provider, u64>,
@@ -236,7 +240,12 @@ impl Handle {
             Request::Status => {}
             Request::SetEnabled { enabled } => {
                 self.store()
-                    .update_config(|config| config.enabled = enabled)
+                    .update_config(|config| {
+                        if enabled && !config.enabled {
+                            config.enabled_generation = config.enabled_generation.wrapping_add(1);
+                        }
+                        config.enabled = enabled;
+                    })
                     .map_err(invalid)?;
                 self.0.enabled.store(enabled, Ordering::Release);
             }
@@ -354,15 +363,21 @@ impl Handle {
             .clone();
         // Never wait behind shutdown's writer, which may be joining this
         // thread.
+        // Off, it has only reviewers to close, which can wait.
+        let retry = if self.0.enabled.load(Ordering::Acquire) {
+            Duration::from_millis(250)
+        } else {
+            IDLE_RECHECK
+        };
         let Some(_control) = control.try_shared() else {
-            return Ok(Some(Duration::from_millis(250)));
+            return Ok(Some(retry));
         };
         // A confirmed update takes no new work, and answering a prompt gives
         // its session work.
         if super::client::ensure_control_open(host).is_err()
             || agent_execution::mailbox::refuses_for_update(host)
         {
-            return Ok(Some(Duration::from_millis(250)));
+            return Ok(Some(retry));
         }
         self.tick(host)
     }
@@ -377,11 +392,8 @@ impl Handle {
         self.0.enabled.store(config.enabled, Ordering::Release);
         let mut work = self.0.work.lock().unwrap_or_else(|p| p.into_inner());
         if !config.enabled {
-            if work.armed {
-                work.armed = false;
-                if let Some(turn) = work.ledger.clear() {
-                    self.withdraw(&turn, now);
-                }
+            if work.armed.take().is_some() {
+                self.withdraw(&mut work, now);
             }
             // Off, it keeps no reviewer, even one kept from before a restart.
             if let Some(reviewer) = config.reviewer {
@@ -391,11 +403,16 @@ impl Handle {
             return Ok(retiring.then_some(IDLE_RECHECK));
         }
         let (pending, withheld) = scan(host, &registry, &opt_outs)?;
-        if !work.armed {
+        if work.armed != Some(config.enabled_generation) {
+            // Turned off and on again since the last look: what it was
+            // deciding then is withdrawn, as if this look had seen it off.
+            if work.armed.is_some() {
+                self.withdraw(&mut work, now);
+            }
             // Whatever already waits when it is turned on, or when the
             // daemon starts, is the person's: the reviewer only answers
             // prompts that arrive while it watches.
-            work.armed = true;
+            work.armed = Some(config.enabled_generation);
             let settled = work
                 .ledger
                 .settle_all(pending.into_iter().chain(withheld), now);
@@ -421,7 +438,19 @@ impl Handle {
             let run = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .agent_run(turn.run)?;
+                .agent_run(turn.run);
+            let run = match run {
+                Ok(run) => run,
+                Err(error) => {
+                    // Its run can't be read, so its answer never will be:
+                    // give the turn up rather than wait on it forever.
+                    tracing::warn!(%error, "the Permission reviewer lost its turn");
+                    work.ledger.end_turn();
+                    self.abandon(&mut work, &turn, now);
+                    self.retire(host, &registry, turn.agent);
+                    return Ok(Some(ACTIVE_RECHECK));
+                }
+            };
             if run.state.is_terminal() {
                 work.ledger.end_turn();
                 self.finish(host, &registry, &mut work, &turn, &run, now);
@@ -493,8 +522,8 @@ impl Handle {
         due: Vec<(Key, chat::Request)>,
         now: u64,
     ) -> Result<Option<Turn>, String> {
-        // A session that closed since it was looked at drops out alone; its
-        // prompt goes with it.
+        // A prompt that can't be described, as when its session closed since
+        // it was looked at, drops out alone and is not taken up again.
         let described: Vec<((Key, chat::Request), review::PromptContext)> = due
             .into_iter()
             .filter_map(|(key, request)| {
@@ -503,6 +532,9 @@ impl Handle {
                     Ok(context) => Some(((key, request), context)),
                     Err(error) => {
                         tracing::debug!(%error, session = %key.0, "a prompt is no longer reviewable");
+                        if work.ledger.settle(&key, &request, now) {
+                            self.keep_settled(&[(key, request)], now);
+                        }
                         None
                     }
                 }
@@ -562,12 +594,17 @@ impl Handle {
         let agent = accepted.agent.id;
         let run = accepted.run.id;
         if reused.is_none() {
-            self.store().update_config(|config| {
+            let kept = self.store().update_config(|config| {
                 config.reviewer = Some(review::Reviewer {
                     agent,
                     last_decision_ms: now,
                 })
-            })?;
+            });
+            if let Err(error) = kept {
+                // A reviewer it can't remember would never be closed.
+                self.retire(host, registry, agent);
+                return Err(error);
+            }
         }
         if let Err(error) = agent_execution::dispatch_accepted(host, accepted) {
             // Leave no reviewer behind with a turn for prompts it will never
@@ -660,7 +697,9 @@ impl Handle {
             tracing::warn!(%error, "the Permission reviewer gave no usable answer");
             // A reviewer that failed is not reused; a provider that could
             // not run one is passed over for a while.
-            if run.state != State::Succeeded {
+            // One interrupted, as when the person closed it, says nothing
+            // of the provider.
+            if run.state == State::Failed {
                 let provider = registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -757,31 +796,56 @@ impl Handle {
         if !still_on {
             return withdrawn(key, expected, decision.reviewer, decision.at_ms);
         }
-        let review = |decision: &Decision| chat::ReviewedAnswer {
-            expected: expected.clone(),
-            answer: answer.clone(),
-            declines: decision.outcome == Outcome::Denied,
-            note: review::note(decision),
+        let Some(sent) = chat::now_ms() else {
+            return failed(
+                key,
+                expected,
+                "The system clock is outside the supported range",
+                decision.reviewer,
+                decision.at_ms,
+            );
         };
-        let mut result = answer_session(host, key.0, review(&decision));
-        if matches!(&result, Err(chat::runtime::Rejection::Refused(reason))
-            if reason == chat::REVIEW_DECLINES_OTHERWISE)
-        {
-            // The provider's reading of its own option names it.
-            decision.outcome = match decision.outcome {
-                Outcome::Denied => match expected.kind {
-                    chat::RequestKind::Approval | chat::RequestKind::Plan => Outcome::Approved,
-                    chat::RequestKind::Question | chat::RequestKind::Consent => Outcome::Answered,
-                },
-                _ => Outcome::Denied,
-            };
-            result = answer_session(host, key.0, review(&decision));
-        }
+        let result = answer_session(
+            host,
+            key.0,
+            chat::ReviewedAnswer {
+                expected: expected.clone(),
+                answer,
+                declines: decision.outcome == Outcome::Denied,
+                note: review::note(&decision),
+                // Well inside the wait for the session's reply, so an answer
+                // it gives up on is refused rather than applied after the
+                // store's lock is released.
+                expires_at_ms: sent + ANSWER_DELIVERY_MS,
+            },
+        );
         drop(store);
         match result {
             Ok(()) => decision,
             Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_SUPERSEDED => {
                 superseded(key, expected, decision.reviewer, decision.at_ms)
+            }
+            Err(chat::runtime::Rejection::Refused(reason))
+                if reason == chat::REVIEW_DECLINES_OTHERWISE =>
+            {
+                // Its reason argues for the other answer, so neither is
+                // given in its name.
+                failed(
+                    key,
+                    expected,
+                    "Its answer would do the opposite of what it decided",
+                    decision.reviewer,
+                    decision.at_ms,
+                )
+            }
+            Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_LATE => {
+                failed(
+                    key,
+                    expected,
+                    "The session didn't take the answer in time",
+                    decision.reviewer,
+                    decision.at_ms,
+                )
             }
             Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_LASTING => {
                 failed(
@@ -820,12 +884,27 @@ impl Handle {
         }
     }
 
-    /// Records that a turn in flight when the reviewer was turned off
-    /// answered nothing.
-    fn withdraw(&self, turn: &Turn, now: u64) {
+    /// Forgets what it was deciding, as when it is turned off, and records
+    /// that a turn in flight answered nothing.
+    fn withdraw(&self, work: &mut Work, now: u64) {
+        let Some(turn) = work.ledger.turn().cloned() else {
+            work.ledger.clear();
+            return;
+        };
         for (_, key, expected) in &turn.prompts {
-            self.record(&withdrawn(key, expected, Some(turn.agent), now));
+            let decision = if work.ledger.is_current(key, expected) {
+                withdrawn(key, expected, Some(turn.agent), now)
+            } else {
+                // The person, or its window, settled it first; that was
+                // recorded when it happened, or is the person's own answer.
+                if work.ledger.claim(key, expected, now) == Claim::Expired {
+                    continue;
+                }
+                superseded(key, expected, Some(turn.agent), now)
+            };
+            self.record(&decision);
         }
+        work.ledger.clear();
     }
 
     fn record(&self, decision: &Decision) {
