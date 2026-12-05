@@ -1833,6 +1833,10 @@ fn task_reports_hide_short_and_huge_bodies_without_losing_outcome_or_exact_copy(
         ),
     ] {
         let heading = format!("Agent \"{long_name}\"{outcome}");
+        // The row reads the name as one line of words, which drops the
+        // space the repeated name ends in; Copy keeps the heading as sent.
+        let name = long_name.trim();
+        let shown_heading = format!("Agent \"{name}\"{outcome}");
         if outcome == " failed" {
             assert!(
                 body.len() >= 2 * 1024 * 1024,
@@ -1856,7 +1860,9 @@ fn task_reports_hide_short_and_huge_bodies_without_losing_outcome_or_exact_copy(
         assert!(
             surface
                 .accessible
-                .contains(&format!("Show delivery details: {heading}"))
+                .contains(&format!("Show delivery details: {shown_heading}")),
+            "{:?}",
+            surface.accessible
         );
         // A closed report is a line of the timeline, like a closed step: its
         // message actions come with its detail, and their Copy publishes the
@@ -1871,7 +1877,7 @@ fn task_reports_hide_short_and_huge_bodies_without_losing_outcome_or_exact_copy(
             surface
                 .text
                 .iter()
-                .filter(|text| text.as_str() == long_name)
+                .filter(|text| text.as_str() == name)
                 .count(),
             1,
             "the single-line name keeps its source for overflow fading"

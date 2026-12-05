@@ -2049,6 +2049,17 @@ fn a_number_the_window_comes_to_know_relabels_only_the_messages_naming_it() {
         };
         text.plain()
     };
+    // What hovering the message's only link says.
+    let tip = |runtime: &Runtime, id: &str| {
+        let markdown::Item::Paragraph(text) = &runtime.cache[id].markdown.items()[0] else {
+            panic!("a paragraph");
+        };
+        let inlines = text.inlines().expect("a labelled reference");
+        let [(_, tip)] = &*inlines.tips else {
+            panic!("one link: {:?}", inlines.tips);
+        };
+        tip.clone()
+    };
     // Before the chat's repository is known, no number names anything.
     assert_eq!(&*shown(&runtime, "known"), "Fixed by #20.");
     let other_revision = runtime.cache["other"].revision;
@@ -2060,11 +2071,10 @@ fn a_number_the_window_comes_to_know_relabels_only_the_messages_naming_it() {
     assert!(!runtime.cache["other"].preparing);
     drain_fixture(&mut runtime);
     retirement_barrier();
-    assert!(
-        shown(&runtime, "known").contains("#20\u{a0}Retry stalled"),
-        "{:?}",
-        shown(&runtime, "known")
-    );
+    // A known reference keeps the author's words behind its state glyph's
+    // room, and names its pull request in its tip.
+    assert_eq!(&*shown(&runtime, "known"), "Fixed by \u{2007}\u{2007}#20.");
+    assert!(tip(&runtime, "known").starts_with("#20 Retry stalled"));
     assert_eq!(&*shown(&runtime, "later"), "Tracked in #99.");
     // A poll that comes to know #99 relabels the message that mentioned
     // it while it was unknown, and no other.
@@ -2080,11 +2090,11 @@ fn a_number_the_window_comes_to_know_relabels_only_the_messages_naming_it() {
     assert!(!runtime.cache["other"].preparing);
     drain_fixture(&mut runtime);
     retirement_barrier();
-    assert!(
-        shown(&runtime, "later").contains("#99\u{a0}Count brokers"),
-        "{:?}",
-        shown(&runtime, "later")
+    assert_eq!(
+        &*shown(&runtime, "later"),
+        "Tracked in \u{2007}\u{2007}#99."
     );
+    assert!(tip(&runtime, "later").starts_with("#99 Count brokers\n"));
     assert_eq!(runtime.cache["other"].revision, other_revision);
     runtime.show(false);
     retirement_barrier();
