@@ -47,6 +47,7 @@ pub(crate) fn reads_stdin(argv: &[String]) -> bool {
         } => prompt.reads_stdin(),
         TopCommand::Linear(linear) => linear.reads_stdin(),
         TopCommand::Automation { command } => command.reads_stdin(),
+        TopCommand::Command { command } => command.reads_stdin(),
         _ => false,
     }
 }

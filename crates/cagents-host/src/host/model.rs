@@ -41,7 +41,9 @@ pub(super) mod browser_owners;
 #[cfg(test)]
 mod channel_replay_tests;
 mod channel_retirement;
+pub(super) mod command_runs;
 mod command_schema;
+mod commands;
 pub(super) use automations::{Claimed, SlotRetry};
 pub(super) mod console_relaunch;
 mod execution;
@@ -80,7 +82,14 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 45;
+const SCHEMA_VERSION: u32 = 46;
+#[cfg(test)]
+const COMMAND_RUNTIME_TABLES: &[&str] = &[
+    "command_project_defaults",
+    "command_edit_receipts",
+    "command_runs",
+    "command_run_receipts",
+];
 const BROWSER_OWNERS_SCHEMA: u32 = 39;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -1610,6 +1619,11 @@ fn migrate_through(
         tx.execute_batch("ALTER TABLE messages ADD COLUMN exact_recipient TEXT;")
             .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(45)?;
+    }
+    if version < 46 && target >= 46 {
+        commands::migrate(tx)?;
+        command_runs::migrate(tx)?;
+        schema::migration_checkpoint(46)?;
     }
     Ok(())
 }

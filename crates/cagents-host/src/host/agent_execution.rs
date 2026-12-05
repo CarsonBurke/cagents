@@ -7,10 +7,9 @@ use super::{
     state::{ClientId, HostState, SharedHost},
 };
 use crate::{
-    account::{Account, home::Homes, registry::Store},
     agent_execution::{
-        Accepted, Agent, Authority, Destination, HostedSession, Origin, Run, Spec, Start, State,
-        Submit, Surface, Update,
+        Accepted, Agent, Authority, Destination, HostedSession, Origin, Run, Start, State, Submit,
+        Surface, Update,
     },
     chat::{self, Command, PromptMode},
     model::{AgentId, RunId, TerminalId},
@@ -22,7 +21,11 @@ use std::{
 };
 
 pub(super) mod account_info;
+pub(super) mod account_selection;
 pub(super) mod candidates;
+pub(super) use account_selection::selected_account;
+mod commands;
+pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
 pub(super) use directory::{live_sessions, named};
 pub(super) mod mailbox;
@@ -173,73 +176,6 @@ pub(super) fn caller_ceiling(
             Ok(Ceiling::launched(recipe))
         }
     }).transpose()
-}
-
-pub(super) fn selected_account(spec: &Spec) -> Result<Account, String> {
-    let store = Store::installation().ok_or("Account registry is unavailable")?;
-    let accounts = store.load().map_err(|e| e.to_string())?;
-    if accounts.is_newer() {
-        return Err("Account registry needs a newer cagents version".into());
-    }
-    let homes = Homes::installation();
-    match &spec.account {
-        // OMP manages its own logins and therefore has no system row in the
-        // Accounts UI. Its normal launch is still a concrete system selection,
-        // including after acceptance has frozen that choice into the spec.
-        Some(id) if *id == Account::system(spec.provider).id() => {
-            Ok(Account::system(spec.provider))
-        }
-        Some(id) => accounts
-            .accounts(homes.as_ref())
-            .into_iter()
-            .find(|account| account.provider == spec.provider && account.id() == *id)
-            .ok_or_else(|| {
-                // A home a lost account list no longer names is not removed:
-                // the daemon restores it if its provider confirms the login.
-                let restorable = id
-                    .as_str()
-                    .split_once('/')
-                    .and_then(|(_, key)| uuid::Uuid::parse_str(key).ok())
-                    .zip(homes.as_ref())
-                    .is_some_and(|(key, homes)| homes.is_restorable(&accounts, spec.provider, key));
-                if restorable {
-                    "The selected provider account isn't in the account list, but its files are still on this device. cagents restores it if its provider still reports a sign-in to it, so try again shortly; otherwise choose another account.".into()
-                } else {
-                    "The selected provider account was removed".into()
-                }
-            }),
-        None => {
-            let preferred = accounts.project_default_account(
-                &spec.target.repository,
-                spec.provider,
-                homes.as_ref(),
-            );
-            if !accounts.automatic(spec.provider)
-                || accounts
-                    .project_choice(&spec.target.repository, spec.provider)
-                    .is_some()
-            {
-                return Ok(preferred);
-            }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-                .min(u64::MAX as u128) as u64;
-            let entries = crate::account::cache::Cache::installation()
-                .map(|cache| cache.load_for_routing(now))
-                .unwrap_or_default();
-            Ok(crate::account::routing::select_cached(
-                &accounts,
-                homes.as_ref(),
-                preferred,
-                &entries,
-                now,
-                spec.model.as_deref(),
-                spec.reasoning_effort.as_deref(),
-            ))
-        }
-    }
 }
 
 pub(super) fn submit(
@@ -1527,6 +1463,25 @@ fn dispatch(
         // Live interactive work may survive removal; each scheduled prompt
         // still requires its explicitly selected account to be registered.
         selected_account(&accepted.agent.spec).map_err(before)?;
+    }
+    if request
+        .idempotency_key
+        .starts_with(super::model::command_runs::COMMAND_RUN_KEY)
+        && matches!(request.destination, Destination::Existing(_))
+    {
+        let ceilings = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .command_existing_ceilings(accepted.run.id)
+            .map_err(before)?;
+        if let Some(ceilings) = ceilings {
+            super::commands::check_recipient_mode(
+                &ceilings,
+                accepted.agent.spec.provider,
+                handle.permission_mode().as_deref(),
+            )
+            .map_err(before)?;
+        }
     }
     // Once command submission begins an absent acknowledgement is ambiguous.
     // Only the adapter's exact correlated result may declare success.

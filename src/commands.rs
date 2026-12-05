@@ -24,6 +24,9 @@ use crate::{
     model::{AgentId, RunId},
 };
 
+mod template;
+pub use template::UntrustedContext;
+
 pub const MAX_INPUT_BYTES: usize = 4 * 1024;
 pub const MAX_PAGE: usize = 100;
 pub const MAX_CAUSE_CHAIN: usize = 16;

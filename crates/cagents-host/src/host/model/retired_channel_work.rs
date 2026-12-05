@@ -311,7 +311,7 @@ mod tests {
     /// works in the main checkout. Schema 32 adds automation attention
     /// resolution, schema 33 lineage predecessors, schema 34 project order,
     /// schema 35 chat-pane successions, schema 39 agent browser panes and
-    /// schema 42 local draft provenance, and schema 44 command definitions.
+    /// schema 42 local draft provenance, and schemas 44 and 46 saved commands.
     /// Schema 43 adds a nullable courier claim to each message.
     fn rows_without_checkouts(db: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
         let mut rows = rows(db);
@@ -336,6 +336,7 @@ mod tests {
         ]
         .into_iter()
         .chain(super::super::command_schema::TABLE_NAMES)
+        .chain(super::super::COMMAND_RUNTIME_TABLES.iter().copied())
         {
             assert_eq!(rows.remove(table), Some(Vec::new()), "{table}");
         }

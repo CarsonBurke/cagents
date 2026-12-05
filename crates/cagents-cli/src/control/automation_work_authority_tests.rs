@@ -4,6 +4,7 @@ use super::*;
 use cagents::{
     automations::Request as AutomationRequest,
     candidates::Request as CandidateRequest,
+    commands::Request as CommandRequest,
     model::{BootId, HostIncarnation, HostSessionId},
     terminal::ipc::ProtocolError,
     work::{Board, Column, Request as WorkRequest, Response as WorkResponse, Scope},
@@ -19,7 +20,7 @@ const ROLE: &str = "CAGENTS_TEST_AUTOMATION_WORK_ROLE";
 const ROOT: &str = "CAGENTS_TEST_AUTOMATION_WORK_ROOT";
 const SSH_MARKER: &str = "CAGENTS_TEST_AUTOMATION_WORK_SSH_MARKER";
 const TOKEN: &str = "synthetic-automation-work-original-scope";
-const REFUSAL: &str = "Private automation/Work business request refused";
+const REFUSAL: &str = "Private business request refused";
 
 fn proof() -> HostSessionProof {
     HostSessionProof {
@@ -51,13 +52,15 @@ fn next(peer: &mut UnixStream) -> ClientEnvelope {
 #[derive(Debug, Clone, Copy)]
 enum Business {
     Proposal,
+    Command,
     Pin,
     List,
     CreateCandidate,
 }
 
-const BUSINESSES: [Business; 4] = [
+const BUSINESSES: [Business; 5] = [
     Business::Proposal,
+    Business::Command,
     Business::Pin,
     Business::List,
     Business::CreateCandidate,
@@ -155,6 +158,9 @@ impl Peer {
                 Business::Proposal => assert!(matches!(&request.request,
                     ClientRequest::Automation { authority: actual, operation: AutomationRequest::Proposal { id } }
                         if actual == &authority && *id == proposal)),
+                Business::Command => assert!(matches!(&request.request,
+                    ClientRequest::Command { authority: actual, operation: CommandRequest::Show { id } }
+                        if actual == &authority && *id == proposal)),
                 Business::Pin => assert!(matches!(&request.request,
                     ClientRequest::Work(WorkRequest::Pin { scope: Scope::Project(actual), item, column: Some(Column::Active) })
                         if actual == &project && item == "topic")),
@@ -226,6 +232,9 @@ fn arguments(business: Business, proposal: uuid::Uuid, project: &Path) -> Vec<Os
             "proposal".into(),
             proposal.to_string().into(),
         ]),
+        Business::Command => {
+            arguments.extend(["command".into(), "show".into(), proposal.to_string().into()])
+        }
         Business::Pin => arguments.extend([
             "work".into(),
             "pin".into(),
@@ -277,7 +286,10 @@ fn exercise_local(role: &str) {
             result,
             match business {
                 Business::List => ExitCode::SUCCESS,
-                Business::Proposal | Business::Pin | Business::CreateCandidate => ExitCode::FAILURE,
+                Business::Proposal
+                | Business::Command
+                | Business::Pin
+                | Business::CreateCandidate => ExitCode::FAILURE,
             }
         );
         peer.finished();

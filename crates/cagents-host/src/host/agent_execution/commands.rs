@@ -1,0 +1,108 @@
+//! Admit saved command prompts through the ordinary agent execution registry
+//! and let its dispatcher and courier own delivery.
+
+use super::*;
+use crate::{
+    commands::{AccountReset, RunError, RunOutcome},
+    host::model::{
+        EARLIER_MESSAGES,
+        command_runs::{Prepared, SubmissionError},
+    },
+};
+
+pub(in crate::host) fn submit_command(
+    host: &SharedHost,
+    origin: &Origin,
+    request: Submit,
+    command: &Prepared<'_>,
+) -> Result<RunOutcome, RunError> {
+    request
+        .validate_client()
+        .map_err(RunError::InvalidRequest)?;
+    if mailbox::refuses_for_update(host)
+        || (matches!(request.destination, Destination::New(_)) && mailbox::defers_for_update(host))
+    {
+        return Err(RunError::Unavailable(NEW_WORK_HELD.into()));
+    }
+    let registry = registry(host).map_err(RunError::Unavailable)?;
+    let (agent, directory, recorded) = match &request.destination {
+        Destination::Existing(id) => {
+            if let Some(reset_ms) = usage_limit(host, &registry, *id)
+                .map_err(RunError::Unavailable)?
+                .and_then(|limit| limit.resets_at)
+                .and_then(|seconds| u64::try_from(seconds).ok())
+                .map(|seconds| seconds.saturating_mul(1000))
+                .filter(|reset| *reset > now())
+            {
+                return Err(RunError::NoEligibleAccount {
+                    earliest: command.routing.map(|route| AccountReset {
+                        provider: route.provider,
+                        account: route.account.clone(),
+                        reset_ms,
+                    }),
+                });
+            }
+            (Some(*id), None, None)
+        }
+        Destination::New(spec) => {
+            let projects = registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .projects()
+                .map_err(RunError::Unavailable)?;
+            let directory = working_directory::admit(
+                &spec.target.directory,
+                &spec.target.repository,
+                &projects,
+            )
+            .map_err(RunError::InvalidRequest)?;
+            super::super::worktree_removal::ensure_outside_directory(host, &directory)
+                .map_err(|error| RunError::Unavailable(error.message))?;
+            let identity =
+                working_directory::identity(&directory).map_err(RunError::Unavailable)?;
+            (None, Some(directory), Some(identity))
+        }
+    };
+
+    let mut attempts = 0;
+    let accepted = loop {
+        if let Some(agent) = agent {
+            mailbox::hand_earlier(host, &registry, origin, agent, false)
+                .map_err(|error| RunError::Unavailable(error.to_string()))?;
+        }
+        let result = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .submit_command_agent(origin, &request, None, recorded, command, now());
+        match result {
+            Err(SubmissionError::Execution(crate::agent_execution::AcceptanceError::Invalid(
+                message,
+            ))) if message == EARLIER_MESSAGES && attempts < 3 => {
+                attempts += 1;
+            }
+            Err(SubmissionError::Run(error)) => return Err(error),
+            Err(SubmissionError::Execution(error)) => {
+                return Err(RunError::Unavailable(error.to_string()));
+            }
+            Ok(accepted) => break accepted,
+        }
+    };
+    if let Some(receipt) = accepted.accepted {
+        // Existing prompts keep their place in the courier queue. A new agent
+        // retains the exact directory from admission through its first start.
+        announce(host, &registry);
+        if let Some(directory) = directory
+            && let Err(error) = dispatch_accepted_in_directory(host, receipt, directory)
+        {
+            tracing::warn!(%error, "cannot dispatch accepted command");
+        }
+    }
+    Ok(accepted.outcome)
+}
+
+pub(in crate::host) fn command_recipient_mode(host: &SharedHost, agent: &Agent) -> Option<String> {
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        return None;
+    };
+    live_chat(host, session)?.permission_mode()
+}

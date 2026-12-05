@@ -1,0 +1,572 @@
+//! Saved command management and two-phase run admission. Project and forge reads
+//! run outside control admission; acceptance rechecks the command and caller.
+
+use crate::{
+    agent_execution::{self as execution, Authority, Destination, Origin, Submit},
+    commands::{
+        Change, Definition, ProposalState, Request, Response, RunError, RunOutcome, RunRequest,
+        Session,
+    },
+    github_identity::GitHubRepoKey,
+    host::{
+        agent_execution,
+        model::{AuthorityError, Registry, command_runs},
+        state::SharedHost,
+    },
+    terminal_ipc::ServerMessage,
+};
+
+mod accounts;
+mod context;
+
+pub(super) fn manage(
+    host: &SharedHost,
+    authority: &Authority,
+    operation: Request,
+) -> Result<Response, RunError> {
+    let (origin, session) = caller(host, authority)?;
+    let owner = match origin {
+        Origin::User => None,
+        Origin::Child { parent } => Some(parent),
+        Origin::Browser | Origin::Automation { .. } => {
+            return Err(RunError::PermissionDenied(
+                "Saved commands are managed from cagents or an agent session".into(),
+            ));
+        }
+    };
+    let registry = agent_execution::registry(host).map_err(RunError::Unavailable)?;
+    if let (Some(owner), Some((id, change, definition))) = (
+        owner,
+        match &operation {
+            Request::Create {
+                request,
+                definition,
+            } => Some((*request, Change::Create, definition)),
+            Request::Edit {
+                request,
+                id,
+                revision,
+                definition,
+            } => Some((
+                *request,
+                Change::Edit {
+                    command: *id,
+                    revision: *revision,
+                },
+                definition,
+            )),
+            _ => None,
+        },
+    ) {
+        let ceiling = agent_execution::caller_ceiling(host, authority)
+            .map_err(RunError::PermissionDenied)?
+            .ok_or_else(|| {
+                RunError::PermissionDenied(
+                    "This agent's permission limit could not be confirmed".into(),
+                )
+            })?;
+        let name = {
+            let stored = registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lineage_agent(owner)
+                .map_err(RunError::Unavailable)?;
+            stored
+                .and_then(|agent| agent.name)
+                .or_else(|| {
+                    let session = session?;
+                    let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state
+                        .chats
+                        .get(&session)
+                        .and_then(|chat| chat.handle.title())
+                        .or_else(|| {
+                            state
+                                .terminals
+                                .get(&session)
+                                .and_then(|terminal| terminal.conversation_title())
+                                .map(str::to_owned)
+                        })
+                })
+                .and_then(|name| crate::names::normalize_card_name(&name))
+                .unwrap_or_else(|| "Agent conversation".into())
+        };
+        let proposal = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .propose_command(
+                id,
+                owner,
+                name,
+                change,
+                definition.clone(),
+                &ceiling,
+                agent_execution::now(),
+            )?;
+        notify(host, ServerMessage::CommandProposalsChanged);
+        return Ok(Response::Proposal(Box::new(proposal)));
+    }
+    let mut registry = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut commands_changed = matches!(
+        &operation,
+        Request::Create { .. } | Request::Edit { .. } | Request::Remove { .. }
+    );
+    let proposals_changed = matches!(&operation, Request::ResolveProposal { .. });
+    let response = match operation {
+        Request::List { after, limit } => registry.commands(after, limit).map(Response::Listed),
+        Request::Show { id } => registry
+            .command(id)
+            .map(|command| Response::Command(Box::new(command))),
+        Request::Find { name } => registry
+            .command_named(&name)
+            .map(|command| Response::Command(Box::new(command))),
+        Request::Create {
+            request,
+            definition,
+        } if owner.is_none() => registry
+            .create_command(request, definition)
+            .map(|command| Response::Command(Box::new(command))),
+        Request::Edit {
+            request,
+            id,
+            revision,
+            definition,
+        } if owner.is_none() => registry
+            .edit_command(request, id, revision, definition)
+            .map(|command| Response::Command(Box::new(command))),
+        Request::Remove { id, revision } if owner.is_none() => {
+            registry.remove_command(id, revision)?;
+            Ok(Response::Removed)
+        }
+        Request::History {
+            command,
+            before,
+            limit,
+        } => registry
+            .command_run_history(&origin, command, before, limit)
+            .map(Response::History),
+        Request::ShowRun { id } => registry
+            .command_run(&origin, id)
+            .map(|run| Response::RunStatus(Box::new(run))),
+        Request::Proposals { after, limit } if owner.is_none() => registry
+            .pending_command_proposals(after, limit)
+            .map(Response::Proposals),
+        Request::Proposal { id } => registry
+            .command_proposal(id, owner)?
+            .map(|proposal| Response::Proposal(Box::new(proposal)))
+            .ok_or_else(|| RunError::InvalidRequest("The command proposal is unavailable".into())),
+        Request::ResolveProposal {
+            id,
+            revision,
+            approved,
+        } if owner.is_none() => {
+            let proposal = registry.resolve_command_proposal(id, revision, approved)?;
+            commands_changed = matches!(proposal.state, ProposalState::Approved { .. });
+            Ok(Response::Proposal(Box::new(proposal)))
+        }
+        Request::PendingRunConfirmations { .. } if owner.is_none() => {
+            Ok(Response::RunConfirmations(Vec::new()))
+        }
+        // Browser intake owns the pending confirmation records and cannot be
+        // impersonated by an ordinary command request.
+        Request::ConfirmRun { .. } if owner.is_none() => Err(RunError::InvalidRequest(
+            "This command run is not awaiting confirmation".into(),
+        )),
+        _ => Err(denied()),
+    }?;
+    drop(registry);
+    if commands_changed {
+        notify(host, ServerMessage::CommandsChanged);
+    }
+    if proposals_changed {
+        notify(host, ServerMessage::CommandProposalsChanged);
+    }
+    Ok(response)
+}
+
+fn notify(host: &SharedHost, message: ServerMessage) {
+    host.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .notify_window_watchers(message);
+}
+
+fn denied() -> RunError {
+    RunError::PermissionDenied(
+        "Only the user can review command proposals, or approve, reject or remove saved commands"
+            .into(),
+    )
+}
+
+fn caller(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<(Origin, Option<crate::model::TerminalId>), RunError> {
+    agent_execution::checked_caller(host, authority).map_err(|error| match error {
+        AuthorityError::Denied(message) => RunError::PermissionDenied(message),
+        AuthorityError::Failed(message) => RunError::Unavailable(message),
+    })
+}
+
+pub(super) enum Preparation {
+    Done(Response),
+    Start(Box<Prepared>),
+}
+
+pub(super) struct Prepared {
+    origin: Origin,
+    definition: Definition,
+    target: context::Target,
+    prompt: String,
+    remembered: Option<GitHubRepoKey>,
+}
+
+/// Authenticate before touching forge state. The same request key can be
+/// answered entirely from SQLite, including after its command is edited.
+pub(super) fn prepare(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &RunRequest,
+) -> Result<Preparation, RunError> {
+    if request.idempotency_key.is_nil() {
+        return Err(RunError::InvalidRequest(
+            "A command run needs a request ID".into(),
+        ));
+    }
+    let (origin, _) = caller(host, authority)?;
+    if request.account.is_some() {
+        if !matches!(origin, Origin::User) {
+            return Err(RunError::PermissionDenied(
+                "Only the user can run on a selected account anyway".into(),
+            ));
+        }
+        if request.agent.is_some() {
+            return Err(RunError::InvalidRequest(
+                "An existing agent keeps its account".into(),
+            ));
+        }
+    }
+    let registry = agent_execution::registry(host).map_err(RunError::Unavailable)?;
+    let (definition, projects, existing_project) = {
+        let store = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(outcome) = store.replay_command_run(&origin, request)? {
+            return Ok(Preparation::Done(Response::Run(Box::new(outcome))));
+        }
+        let command = store.command(request.command)?;
+        if command.revision != request.revision {
+            return Err(RunError::CommandChanged {
+                current_revision: command.revision,
+            });
+        }
+        command
+            .definition
+            .validate_run_input(request.subject.as_ref(), request.input.as_deref())
+            .map_err(RunError::InvalidRequest)?;
+        let existing_project = request
+            .agent
+            .map(|id| existing(&store, &origin, id).map(|agent| agent.spec.target.repository))
+            .transpose()?;
+        let projects = store.projects().map_err(RunError::Unavailable)?;
+        (command.definition, projects, existing_project)
+    };
+
+    let target = context::resolve(
+        &projects,
+        request,
+        existing_project.as_deref(),
+        definition.uses_repository(),
+        |repo| {
+            registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .command_project_default(repo)
+        },
+    )?;
+    let project = &target.project.repository;
+    if caller(host, authority)?.0 != origin {
+        return Err(RunError::PermissionDenied(
+            "The command caller changed while resolving its project".into(),
+        ));
+    }
+    if let Some(outcome) = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .in_progress_command_run(&origin, request, project, target.subject.as_ref())?
+    {
+        return Ok(Preparation::Done(Response::Run(Box::new(outcome))));
+    }
+
+    let context = target.subject.as_ref().map(context::fetch).transpose()?;
+    let prompt = definition
+        .render_prompt(
+            target.subject.as_ref(),
+            target.repository.as_ref(),
+            crate::workspace_model::primary_checkout(project),
+            request.input.as_deref(),
+            context.as_ref(),
+        )
+        .map_err(RunError::InvalidRequest)?;
+    let remembered = (target.remember && matches!(origin, Origin::User))
+        .then(|| target.repository.clone())
+        .flatten();
+    Ok(Preparation::Start(Box::new(Prepared {
+        origin,
+        definition,
+        target,
+        prompt,
+        remembered,
+    })))
+}
+
+fn existing(
+    store: &Registry,
+    origin: &Origin,
+    agent: crate::model::AgentId,
+) -> Result<execution::Agent, RunError> {
+    store
+        .validate_agent_follow_up(origin, agent, None)
+        .map_err(RunError::PermissionDenied)?;
+    store.agent(agent).map_err(RunError::Unavailable)
+}
+
+pub(super) fn accept(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &RunRequest,
+    prepared: Prepared,
+) -> Result<Response, RunError> {
+    let Prepared {
+        origin,
+        definition,
+        target,
+        prompt,
+        remembered,
+    } = prepared;
+    if caller(host, authority)?.0 != origin {
+        return Err(RunError::PermissionDenied(
+            "The command caller changed while reading its context".into(),
+        ));
+    }
+    let registry = agent_execution::registry(host).map_err(RunError::Unavailable)?;
+    let project = &target.project.repository;
+    {
+        let mut store = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(outcome) =
+            store.in_progress_command_run(&origin, request, project, target.subject.as_ref())?
+        {
+            return Ok(Response::Run(Box::new(outcome)));
+        }
+        store.require_current_command(request.command, request.revision)?;
+        if !store
+            .project_is_open(project)
+            .map_err(RunError::Unavailable)?
+        {
+            return Err(RunError::ProjectClosed {
+                project: project.clone(),
+            });
+        }
+    }
+    let ceiling =
+        agent_execution::caller_ceiling(host, authority).map_err(RunError::PermissionDenied)?;
+    let mut existing_ceilings = Vec::new();
+    let (destination, routing) = if let Some(id) = request.agent {
+        let agent = existing(
+            &registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &origin,
+            id,
+        )?;
+        let (route, constraints) =
+            existing_destination(host, &definition, &agent, ceiling.as_ref())?;
+        existing_ceilings = constraints;
+        (Destination::Existing(id), route)
+    } else {
+        let directory = crate::workspace_model::primary_checkout(project).to_path_buf();
+        let (spec, route) = accounts::select(
+            &definition,
+            &execution::Target {
+                repository: project.clone(),
+                directory,
+                placement: None,
+            },
+            ceiling.as_ref(),
+            request.account.as_ref(),
+        )?;
+        (Destination::New(spec), Some(route))
+    };
+    let foreground = host
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .command_window_open();
+    let (session, continued_in_background) = session_for(definition.session, foreground);
+    let run = command_runs::Prepared {
+        request,
+        project,
+        subject: target.subject.as_ref(),
+        session,
+        routing: routing.as_ref(),
+        continued_in_background,
+        remember_project: remembered.as_ref(),
+        existing_ceilings: &existing_ceilings,
+    };
+    let outcome = agent_execution::submit_command(
+        host,
+        &origin,
+        Submit {
+            name: None,
+            destination,
+            prompt,
+            idempotency_key: request.idempotency_key.to_string(),
+        },
+        &run,
+    )?;
+    if matches!(
+        outcome,
+        RunOutcome::Started(_) | RunOutcome::ContinuedInBackground(_)
+    ) {
+        notify(host, ServerMessage::CommandsChanged);
+    }
+    Ok(Response::Run(Box::new(outcome)))
+}
+
+fn session_for(session: Session, window_open: bool) -> (Session, bool) {
+    match (session, window_open) {
+        (Session::Foreground, false) => (Session::Background, true),
+        _ => (session, false),
+    }
+}
+
+use execution::permission::{Ceiling, StatedCeiling};
+
+fn existing_destination(
+    host: &SharedHost,
+    definition: &Definition,
+    agent: &execution::Agent,
+    caller_ceiling: Option<&Ceiling>,
+) -> Result<(Option<crate::commands::RoutingDecision>, Vec<StatedCeiling>), RunError> {
+    use crate::commands::{Accounts, RoutingDecision, RoutingReason};
+
+    let spec = &agent.spec;
+    if let Accounts::Pinned(pinned) = &definition.accounts
+        && !spec
+            .account
+            .as_ref()
+            .is_some_and(|account| pinned.contains(account))
+    {
+        return Err(RunError::NoEligibleAccount { earliest: None });
+    }
+    // A named conversation keeps its settings. Variant order still determines
+    // which permission limit to use for that provider.
+    let (variant_index, variant) = definition
+        .variants
+        .iter()
+        .enumerate()
+        .find(|(_, variant)| variant.provider == spec.provider)
+        .ok_or_else(|| {
+            RunError::InvalidRequest(
+                "The existing agent's provider is not allowed by this command".into(),
+            )
+        })?;
+
+    let mut constraints: Vec<_> = caller_ceiling
+        .iter()
+        .map(|ceiling| ceiling.stated())
+        .collect();
+    if let Some(mode) = &variant.permission_mode {
+        constraints.push(StatedCeiling {
+            provider: Some(variant.provider),
+            // A Codex approval policy can omit its sandbox. The existing
+            // conversation retains its sandbox and must fit the caller's cap.
+            mode: Some(
+                if variant.provider == crate::agent::Provider::Codex && !mode.contains('/') {
+                    format!("{mode}/danger-full-access")
+                } else {
+                    mode.clone()
+                },
+            ),
+        });
+    }
+    if !constraints.is_empty() {
+        let confirmed = agent_execution::command_recipient_mode(host, agent).ok_or_else(|| {
+            RunError::PermissionDenied(
+                "The existing agent's live permission mode could not be confirmed".into(),
+            )
+        })?;
+        check_recipient_mode(&constraints, spec.provider, Some(&confirmed))
+            .map_err(RunError::PermissionDenied)?;
+    }
+
+    let route = spec.account.as_ref().map(|account| RoutingDecision {
+        provider: spec.provider,
+        account: account.clone(),
+        model: spec.model.clone(),
+        reason: RoutingReason::SelectedAccount,
+        effort: spec.reasoning_effort.clone(),
+        variant_index: variant_index as u32,
+        window: None,
+        refused: Vec::new(),
+    });
+    Ok((route, constraints))
+}
+
+pub(super) fn check_recipient_mode(
+    ceilings: &[StatedCeiling],
+    provider: crate::agent::Provider,
+    confirmed: Option<&str>,
+) -> Result<(), String> {
+    if ceilings.is_empty() {
+        return Ok(());
+    }
+    let recipient = Ceiling::confirmed(provider, confirmed).stated();
+    let mode = recipient
+        .mode
+        .as_deref()
+        .ok_or("The existing agent's live permission mode could not be confirmed")?;
+    for ceiling in ceilings {
+        Ceiling::from_stated(ceiling)?.child(provider, Some(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::Provider;
+
+    #[test]
+    fn a_closed_window_turns_foreground_into_background() {
+        assert_eq!(
+            session_for(Session::Foreground, false),
+            (Session::Background, true)
+        );
+        assert_eq!(
+            session_for(Session::Foreground, true),
+            (Session::Foreground, false)
+        );
+        assert_eq!(
+            session_for(Session::Background, false),
+            (Session::Background, false)
+        );
+        assert_eq!(
+            session_for(Session::Background, true),
+            (Session::Background, false)
+        );
+    }
+
+    #[test]
+    fn an_existing_agent_must_fit_both_live_permission_ceilings() {
+        let ceilings = [
+            Ceiling::confirmed(Provider::Codex, Some("readOnly")).stated(),
+            Ceiling::confirmed(Provider::Claude, Some("acceptEdits")).stated(),
+        ];
+        assert!(check_recipient_mode(&ceilings, Provider::Claude, Some("plan")).is_ok());
+        assert!(check_recipient_mode(&ceilings, Provider::Claude, Some("acceptEdits")).is_err());
+        assert!(check_recipient_mode(&ceilings, Provider::Claude, None).is_err());
+    }
+}

@@ -437,13 +437,15 @@ impl Ceiling {
     }
 
     /// How this session's mode reads in a refusal.
-    fn describe(&self) -> String {
+    fn describe(&self, agent: &str) -> String {
         match (self.mode, &self.reported) {
-            (Some(mode), _) => format!("This agent runs in {} mode", mode.name()),
-            (None, Some(reported)) => format!(
-                "This agent runs in {reported}, so it counts as asking for approval"
+            (Some(mode), _) => format!("{agent} runs in {} mode", mode.name()),
+            (None, Some(reported)) => {
+                format!("{agent} runs in {reported}, so it counts as asking for approval")
+            }
+            (None, None) => format!(
+                "{agent}'s own permission mode isn't confirmed, so it counts as asking for approval"
             ),
-            (None, None) => "This agent's own permission mode isn't confirmed, so it counts as asking for approval".into(),
         }
     }
 
@@ -452,7 +454,7 @@ impl Ceiling {
     pub fn approval_refusal(&self) -> String {
         format!(
             "{}, {} it can't approve its child's tool requests. Ask the person to answer it in the child's pane in cagents; the child stays yours.",
-            self.describe(),
+            self.describe("This agent"),
             if self.mode.is_some() { "so" } else { "and" },
         )
     }
@@ -480,7 +482,7 @@ impl Ceiling {
         };
         format!(
             "{}, {} it can't approve its child's plan with `{}{mode}`. {instead} Or ask the person to answer it in the child's pane in cagents; the child stays yours.",
-            self.describe(),
+            self.describe("This agent"),
             if self.mode.is_some() { "so" } else { "and" },
             crate::chat::PLAN_APPROVAL,
         )
@@ -497,7 +499,6 @@ impl Ceiling {
     /// pinned mode's no looser than accepting edits: a policy named alone asks
     /// for that policy, not for leaving the sandbox.
     pub fn child(&self, provider: Provider, requested: Option<&str>) -> Result<String, String> {
-        let own = self.mode.filter(|_| self.provider == Some(provider));
         let Some(requested) = requested else {
             return self.omitted(provider).map(Mode::name);
         };
@@ -510,14 +511,7 @@ impl Ceiling {
         let mode = match provider {
             Provider::Codex => {
                 let (approval, sandbox) = codex(requested).ok_or_else(unrankable)?;
-                let sandbox = match (sandbox, own) {
-                    (Some(sandbox), _) => sandbox,
-                    (None, Some(Mode::Codex(_, own))) => own,
-                    (None, _) => match self.pin(provider, Tier::AutoEdit)? {
-                        Mode::Codex(_, sandbox) => sandbox,
-                        _ => unreachable!("a Codex pin is a Codex mode"),
-                    },
-                };
+                let sandbox = sandbox.unwrap_or_else(|| self.codex_child_sandbox());
                 Mode::Codex(approval, sandbox)
             }
             _ => Mode::parse(provider, requested).ok_or_else(unrankable)?,
@@ -548,7 +542,7 @@ impl Ceiling {
             };
             return Err(format!(
                 "{}, {} it can't start {article} {child}child in {}.{instead} Only a person can start it in that mode.",
-                self.describe(),
+                self.describe("This agent"),
                 if self.mode.is_some() { "so" } else { "and" },
                 if provider == Provider::Codex {
                     mode.name()
@@ -561,6 +555,69 @@ impl Ceiling {
             Provider::Codex => mode.name(),
             _ => requested.into(),
         })
+    }
+
+    fn codex_child_sandbox(&self) -> Sandbox {
+        match self.mode {
+            Some(Mode::Codex(_, sandbox)) => sandbox,
+            _ if self.tier() == Tier::ReadOnly => Sandbox::ReadOnly,
+            _ => Sandbox::WorkspaceWrite,
+        }
+    }
+
+    /// Bind a launch to both the requesting agent and the original creator of
+    /// a saved command. An approval-only Codex request uses the stricter of
+    /// their default sandboxes. For an omitted mode, try either agent's default
+    /// before looking for the most permissive mode both admit.
+    #[cfg(feature = "host")]
+    pub fn child_within_both(
+        &self,
+        creator: &Self,
+        provider: Provider,
+        requested: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(requested) = requested {
+            let mode = if provider == Provider::Codex
+                && let Some((approval, None)) = codex(requested)
+            {
+                let sandbox = self
+                    .codex_child_sandbox()
+                    .min(creator.codex_child_sandbox());
+                self.child(provider, Some(&Mode::Codex(approval, sandbox).name()))?
+            } else {
+                self.child(provider, Some(requested))?
+            };
+            let ranked = Mode::parse(provider, &mode).expect("a validated child mode is rankable");
+            if creator.admits(provider, ranked) {
+                return Ok(mode);
+            }
+            return Err(format!(
+                "{}. This command cannot use {} mode {mode} within its creator's permission ceiling.",
+                creator.describe("The command's creator"),
+                provider.label(),
+            ));
+        }
+        let candidate = self.omitted(provider)?;
+        if creator.admits(provider, candidate) {
+            return Ok(candidate.name());
+        }
+        if let Ok(candidate) = creator.omitted(provider)
+            && self.admits(provider, candidate)
+        {
+            return Ok(candidate.name());
+        }
+        Mode::strictest(provider)
+            .into_iter()
+            .rev()
+            .find(|mode| self.admits(provider, *mode) && creator.admits(provider, *mode))
+            .map(Mode::name)
+            .ok_or_else(|| {
+                format!(
+                    "{}. {} has no mode within both agents' permission ceilings.",
+                    creator.describe("The command's creator"),
+                    provider.label()
+                )
+            })
     }
 
     /// The mode a child of `provider` gets when its mode is omitted: this
@@ -597,7 +654,7 @@ impl Ceiling {
             .ok_or_else(|| {
                 format!(
                     "{}, and {} has no mode that strict, so it can't start one.",
-                    self.describe(),
+                    self.describe("This agent"),
                     provider.label(),
                 )
             })
@@ -1156,6 +1213,50 @@ mod tests {
         // Never leaving the sandbox does not make a read-only one writable.
         assert!(child(&codex("readOnly"), "never").is_err());
         assert!(child(&codex("yolo"), "never/danger-full-access").is_ok());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_saved_command_refusal_names_its_creator() {
+        let requester = Ceiling::confirmed(Provider::Claude, Some("acceptEdits"));
+        let creator = Ceiling::confirmed(Provider::Claude, Some("plan"));
+        assert_eq!(
+            requester.child_within_both(&creator, Provider::Claude, Some("acceptEdits")),
+            Err("The command's creator runs in plan mode. This command cannot use Claude Code mode acceptEdits within its creator's permission ceiling.".into())
+        );
+        assert_eq!(
+            requester
+                .child_within_both(&creator, Provider::Claude, None)
+                .as_deref(),
+            Ok("plan")
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn an_approval_only_codex_command_uses_the_stricter_default_sandbox() {
+        let requester = Ceiling::confirmed(Provider::Codex, Some("yolo"));
+        let creator = Ceiling::confirmed(Provider::Codex, Some("readOnly"));
+        for (requester, creator) in [(&requester, &creator), (&creator, &requester)] {
+            assert_eq!(
+                requester
+                    .child_within_both(creator, Provider::Codex, Some("on-request"))
+                    .as_deref(),
+                Ok("on-request/read-only")
+            );
+        }
+        assert_eq!(
+            requester.child_within_both(
+                &creator,
+                Provider::Codex,
+                Some("on-request/workspace-write")
+            ),
+            Err("The command's creator runs in on-request/read-only mode. This command cannot use Codex mode on-request/workspace-write within its creator's permission ceiling.".into())
+        );
+        assert_eq!(
+            requester.child_within_both(&creator, Provider::Codex, Some("never")),
+            Err("The command's creator runs in on-request/read-only mode. This command cannot use Codex mode never/read-only within its creator's permission ceiling.".into())
+        );
     }
 
     #[test]

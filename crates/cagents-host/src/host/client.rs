@@ -39,6 +39,8 @@ mod terminal_retained_close;
 #[cfg(test)]
 mod automation_authority_tests;
 #[cfg(test)]
+mod command_tests;
+#[cfg(test)]
 mod control_admission_tests;
 #[cfg(test)]
 mod device_request_tests;
@@ -1716,6 +1718,34 @@ fn process_wire_request(
         super::account_lifecycle::admit(host, &request)?;
         super::worktree_removal::admit(host, &request)
     })?;
+    if let ClientRequest::Command {
+        authority,
+        operation: crate::commands::Request::Run(run),
+    } = &request
+    {
+        use super::commands::Preparation;
+        use crate::commands::Response;
+
+        // A run may read Git remotes and ask GitHub. Keep those reads outside
+        // control admission so a slow forge cannot hold back other surfaces.
+        drop(shared);
+        let response = match super::commands::prepare(host, authority, run) {
+            Ok(Preparation::Done(response)) => response,
+            Err(error) => Response::Refused(error),
+            Ok(Preparation::Start(prepared)) => {
+                if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                    return Err(WireFailure::Abandoned);
+                }
+                let _shared = gate.shared();
+                ensure_request_open(host, &request)?;
+                ensure_startup_recovery_request(host, &request)?;
+                super::agent_execution::terminals::admit(host, client_id, &request)?;
+                super::commands::accept(host, authority, run, *prepared)
+                    .unwrap_or_else(Response::Refused)
+            }
+        };
+        return Ok((ServerResponse::Command(response).into(), Vec::new(), false));
+    }
     // Retained originals are outside the session inventory. Refuse before
     // publishing a preflight capability or requesting termination. This only
     // observes custody already published now; quarantine can publish later.
@@ -2244,13 +2274,14 @@ fn process_admitted_request(
                     .map_err(super::automations::service::Error::into_protocol)?;
             Ok((ServerResponse::Automation(reply), Vec::new(), false))
         }
-        ClientRequest::Command { .. } => Ok((
-            ServerResponse::Command(crate::commands::Response::Refused(
-                crate::commands::RunError::Unsupported,
-            )),
-            Vec::new(),
-            false,
-        )),
+        ClientRequest::Command {
+            authority,
+            operation,
+        } => {
+            let response = super::commands::manage(host, &authority, operation)
+                .unwrap_or_else(crate::commands::Response::Refused);
+            Ok((ServerResponse::Command(response), Vec::new(), false))
+        }
         ClientRequest::Agent {
             authority,
             operation,

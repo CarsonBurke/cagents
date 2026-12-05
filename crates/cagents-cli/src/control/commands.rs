@@ -1,0 +1,718 @@
+//! CLI for daemon-owned saved commands. The daemon decides caller authority,
+//! proposal consent, target placement and whether a run was already accepted.
+
+use super::*;
+use cagents::agent_execution::mailbox::Message;
+use cagents::commands::{
+    Accepts, Change, Command, CreatedBy, HistoryCursor, ProposalState, Request, Response, Run,
+    RunError, RunOutcome, RunRequest, Subject, SubjectKind,
+};
+use uuid::Uuid;
+
+trait Transport {
+    fn send(&mut self, request: Request, deadline: Option<Instant>) -> Result<Response, AppError>;
+
+    fn read_wait_mail(&mut self, deadline: Instant) -> Result<Vec<Message>, AppError>;
+}
+
+struct Connection<'a> {
+    client: Option<ControlClient>,
+    context: &'a ServiceRequestContext,
+}
+
+impl Connection<'_> {
+    fn client(&mut self) -> Result<&mut ControlClient, AppError> {
+        if self.client.is_none() {
+            self.client = Some(self.context.connect()?);
+        }
+        Ok(self.client.as_mut().expect("connected above"))
+    }
+}
+
+impl Transport for Connection<'_> {
+    fn send(&mut self, request: Request, deadline: Option<Instant>) -> Result<Response, AppError> {
+        let authority = self.context.authority.clone();
+        self.client()?
+            .command_before(authority, request, deadline)
+            .map_err(request_error)
+    }
+
+    fn read_wait_mail(&mut self, deadline: Instant) -> Result<Vec<Message>, AppError> {
+        if !self.context.scoped() {
+            return Ok(Vec::new());
+        }
+        let authority = self.context.authority.clone();
+        super::agents::read_wait_mail(self.client()?, &authority, deadline).map_err(request_error)
+    }
+}
+
+fn request_error(error: ControlError) -> AppError {
+    if is_timeout_error(&error) {
+        AppError::new("timeout", error)
+    } else {
+        protocol_error(error)
+    }
+}
+
+pub(super) fn execute(
+    command: CommandCommand,
+    context: &ServiceRequestContext,
+) -> Result<CommandOutput, AppError> {
+    execute_with(
+        command,
+        |path| absolute_working_directory(path).map_err(|error| AppError::new("project", error)),
+        &mut Connection {
+            client: None,
+            context,
+        },
+    )
+}
+
+fn execute_with(
+    command: CommandCommand,
+    project_path: impl FnOnce(Option<PathBuf>) -> Result<PathBuf, AppError>,
+    transport: &mut impl Transport,
+) -> Result<CommandOutput, AppError> {
+    let (name, request, page_limit) = match command {
+        CommandCommand::List { after, limit } => {
+            ("command.list", Request::List { after, limit }, Some(limit))
+        }
+        CommandCommand::Show { command } => {
+            let details = command_details(&command, transport)?;
+            return output("command.show", Response::Command(details), None);
+        }
+        CommandCommand::Create {
+            definition,
+            request_id,
+        } => {
+            let request = request_id.unwrap_or_else(Uuid::new_v4);
+            (
+                "command.create",
+                Request::Create {
+                    request,
+                    definition: read_json_definition(&definition, "command_definition", "command")?,
+                },
+                None,
+            )
+        }
+        CommandCommand::Edit {
+            command,
+            revision,
+            definition,
+            request_id,
+        } => {
+            let request = request_id.unwrap_or_else(Uuid::new_v4);
+            let definition = read_json_definition(&definition, "command_definition", "command")?;
+            (
+                "command.edit",
+                Request::Edit {
+                    request,
+                    id: command_id(&command, transport)?,
+                    revision,
+                    definition,
+                },
+                None,
+            )
+        }
+        CommandCommand::Remove { command, revision } => (
+            "command.remove",
+            Request::Remove {
+                id: command_id(&command, transport)?,
+                revision,
+            },
+            None,
+        ),
+        CommandCommand::History {
+            command,
+            before_ms,
+            before_run,
+            limit,
+        } => (
+            "command.history",
+            Request::History {
+                command: command_id(&command, transport)?,
+                before: before_ms
+                    .zip(before_run)
+                    .map(|(accepted_ms, run)| HistoryCursor { accepted_ms, run }),
+                limit,
+            },
+            Some(limit),
+        ),
+        CommandCommand::Proposals { id: Some(id), .. } => {
+            ("command.proposals", Request::Proposal { id }, None)
+        }
+        CommandCommand::Proposals {
+            id: None,
+            after,
+            limit,
+        } => (
+            "command.proposals",
+            Request::Proposals { after, limit },
+            Some(limit),
+        ),
+        CommandCommand::Approve { id, revision } => (
+            "command.approve",
+            Request::ResolveProposal {
+                id,
+                revision,
+                approved: true,
+            },
+            None,
+        ),
+        CommandCommand::Reject { id, revision } => (
+            "command.reject",
+            Request::ResolveProposal {
+                id,
+                revision,
+                approved: false,
+            },
+            None,
+        ),
+        CommandCommand::Run {
+            command,
+            revision,
+            pr,
+            issue,
+            input,
+            project,
+            agent,
+            account,
+            idempotency_key,
+            wait,
+        } => {
+            let subject = pr
+                .map(|value| (SubjectKind::PullRequest, value))
+                .or_else(|| issue.map(|value| (SubjectKind::Issue, value)))
+                .map(|(kind, value)| Subject::parse(kind, &value))
+                .transpose()
+                .map_err(|error| AppError::new("command_subject", error))?;
+            if input
+                .as_ref()
+                .is_some_and(|input| input.len() > cagents::commands::MAX_INPUT_BYTES)
+            {
+                return Err(AppError::new("command_input", "Input exceeds 4 KiB"));
+            }
+            let has_repo = subject
+                .as_ref()
+                .is_some_and(|subject| subject.repository.is_some());
+            let project = if project.is_some() || (agent.is_none() && !has_repo) {
+                Some(project_path(project)?)
+            } else {
+                None
+            };
+            let (command, revision) = match (Uuid::parse_str(&command), revision) {
+                (Ok(id), Some(revision)) => (id, revision),
+                _ => {
+                    let details = command_details(&command, transport)?;
+                    (details.id, revision.unwrap_or(details.revision))
+                }
+            };
+            let request = RunRequest {
+                command,
+                revision,
+                subject,
+                input,
+                project,
+                agent,
+                idempotency_key: idempotency_key.unwrap_or_else(Uuid::new_v4),
+                account,
+            };
+            return run(request, wait, transport);
+        }
+    };
+    let retry = match &request {
+        Request::Create { request, .. } => Some((*request, None)),
+        Request::Edit {
+            request,
+            id,
+            revision,
+            ..
+        } => Some((*request, Some((*id, *revision)))),
+        _ => None,
+    };
+    let response = transport.send(request, None).map_err(|error| {
+        let Some((key, edit)) = retry else { return error };
+        let (hint, details) = match edit {
+            Some((id, revision)) => (
+                format!(
+                    "Retry with {} command edit {id} --revision {revision} --request-id {key} and the same definition",
+                    format::program(),
+                ),
+                json!({"request_id": key, "command": id, "revision": revision}),
+            ),
+            None => (
+                format!("Retry the same request with --request-id {key}"),
+                json!({"request_id": key}),
+            ),
+        };
+        retry_error(error, &hint, details)
+    })?;
+    output(name, response, page_limit)
+}
+
+fn command_id(reference: &str, transport: &mut impl Transport) -> Result<Uuid, AppError> {
+    match Uuid::parse_str(reference) {
+        Ok(id) => Ok(id),
+        Err(_) => Ok(command_details(reference, transport)?.id),
+    }
+}
+
+fn command_details(
+    reference: &str,
+    transport: &mut impl Transport,
+) -> Result<Box<Command>, AppError> {
+    let id = Uuid::parse_str(reference);
+    let by_name = id.is_err();
+    let request = match id {
+        Ok(id) => Request::Show { id },
+        Err(_) => Request::Find {
+            name: reference.to_owned(),
+        },
+    };
+    let response = transport.send(request, None)?;
+    if by_name
+        && matches!(
+            &response,
+            Response::Refused(RunError::CommandUnavailable { command }) if command.is_nil()
+        )
+    {
+        return Err(AppError {
+            kind: "command_unavailable",
+            message: format!("Command {reference:?} is unavailable"),
+            details: Some(json!({ "name": reference })),
+        });
+    }
+    let Response::Command(command) = checked(response)? else {
+        return Err(unexpected("the saved command"));
+    };
+    Ok(command)
+}
+
+fn output(
+    name: &'static str,
+    response: Response,
+    page_limit: Option<u32>,
+) -> Result<CommandOutput, AppError> {
+    let (data, human) = render(checked(response)?, page_limit)?;
+    Ok(CommandOutput {
+        command: name,
+        data,
+        human,
+    })
+}
+
+fn unexpected(expected: &str) -> AppError {
+    AppError::new("protocol", format!("The daemon did not return {expected}"))
+}
+
+fn checked(response: Response) -> Result<Response, AppError> {
+    match response {
+        Response::Refused(error) => Err(refusal(error)),
+        response => Ok(response),
+    }
+}
+
+fn refusal(error: RunError) -> AppError {
+    let mut message = error.to_string();
+    let kind = match &error {
+        RunError::Unsupported => "command_unsupported",
+        RunError::InvalidRequest(_) => "invalid_request",
+        RunError::CommandUnavailable { .. } => "command_unavailable",
+        RunError::CommandNameTaken { .. } => "command_name_taken",
+        RunError::CommandChanged { .. } => "command_changed",
+        RunError::UnknownRepository { .. } => "unknown_repository",
+        RunError::AmbiguousRepository { projects, .. } => {
+            message.push_str("\nPass one of these paths to --project:");
+            for path in projects {
+                let checkout = cagents::workspace_model::primary_checkout(path);
+                message.push_str(&format!(
+                    "\n  {}",
+                    format::plain(&checkout.to_string_lossy())
+                ));
+            }
+            "ambiguous_repository"
+        }
+        RunError::ProjectClosed { .. } => "project_closed",
+        RunError::NoFocusedProject => "no_focused_project",
+        RunError::NoEligibleAccount { earliest } => {
+            if let Some(reset) = earliest {
+                message.push_str(&format!(" ({})", reset.account));
+            }
+            "no_eligible_account"
+        }
+        RunError::LoginNeeded { .. } => "login_needed",
+        RunError::ModelNotOffered { .. } => "model_not_offered",
+        RunError::ContextUnavailable(_) => "context_unavailable",
+        RunError::PermissionDenied(_) => "permission_denied",
+        RunError::IdempotencyConflict => "idempotency_conflict",
+        RunError::Unavailable(_) => "unavailable",
+    };
+    AppError {
+        kind,
+        message,
+        details: Some(json!(error)),
+    }
+}
+
+fn run_retry_hint(command: Uuid, revision: u64, key: Uuid, project: Option<&Path>) -> String {
+    let project_arg = project.map_or_else(String::new, |path| {
+        format!(" --project {}", format::shell_word(&path.to_string_lossy()))
+    });
+    format!(
+        "Retry with {} command run {command} --revision {revision} --idempotency-key {key}{project_arg} and the same run options",
+        format::program()
+    )
+}
+
+fn retry_error(mut error: AppError, hint: &str, fields: Value) -> AppError {
+    if !matches!(error.kind, "connection" | "timeout") {
+        return error;
+    }
+    error.message.push_str(&format!(". {hint}"));
+    let mut details = match error.details.take() {
+        Some(Value::Object(details)) => details,
+        _ => serde_json::Map::new(),
+    };
+    details.extend(
+        fields
+            .as_object()
+            .expect("retry fields are an object")
+            .clone(),
+    );
+    error.details = Some(Value::Object(details));
+    error
+}
+
+fn run(
+    request: RunRequest,
+    wait: cagents::control::grammar::agents::WaitArgs,
+    transport: &mut impl Transport,
+) -> Result<CommandOutput, AppError> {
+    let key = request.idempotency_key;
+    let revision = request.revision;
+    let command = request.command;
+    let project = request.project.clone();
+    let retry_hint = || run_retry_hint(command, revision, key, project.as_deref());
+    let response = transport
+        .send(Request::Run(request), None)
+        .map_err(|error| {
+            let mut fields =
+                json!({"command": command, "revision": revision, "idempotency_key": key});
+            if let Some(project) = &project {
+                fields["project"] = json!(project.to_string_lossy());
+            }
+            retry_error(error, &retry_hint(), fields)
+        })?;
+    let Response::Run(receipt) = checked(response)? else {
+        return Err(unexpected("a command run"));
+    };
+    let needs_confirmation = matches!(&*receipt, RunOutcome::AwaitingConfirmation(_));
+    let (disposition, confirmation, summary) = match *receipt {
+        RunOutcome::Started(run) => ("started", "Accepted", run),
+        RunOutcome::AlreadyRunning(run) => ("already_running", "Already running", run),
+        RunOutcome::Replayed(run) => ("replayed", "Already accepted", run),
+        RunOutcome::AwaitingConfirmation(run) => {
+            ("awaiting_confirmation", "Confirm the run in cagents", run)
+        }
+        RunOutcome::ContinuedInBackground(run) => (
+            "continued_in_background",
+            "Accepted in the background because cagents has no open window",
+            run,
+        ),
+    };
+    let mut human = if needs_confirmation {
+        format!("{confirmation}. Run {}", summary.id)
+    } else {
+        format!(
+            "{confirmation}. Run {} · agent {}",
+            summary.id, summary.agent
+        )
+    };
+    let mut data = json!({
+        "run": summary,
+        "disposition": disposition,
+        "idempotency_key": key,
+    });
+    if wait.wait && needs_confirmation {
+        data["ended_by"] = json!("confirmation");
+        data["outcome"] = json!(WaitOutcome::Waiting);
+    } else if wait.wait {
+        let id = summary.id;
+        let deadline = Instant::now() + Duration::from_secs_f64(wait.timeout);
+        let waited = wait_for_run(id, deadline, transport).map_err(|mut error| {
+            error
+                .message
+                .push_str(&format!(". Run {id} was accepted. {}", retry_hint()));
+            error.details = Some(json!({
+                "run": id,
+                "command": command,
+                "revision": revision,
+                "idempotency_key": key,
+                "refusal": error.details,
+            }));
+            if let (Some(project), Some(details)) = (&project, &mut error.details) {
+                details["project"] = json!(project.to_string_lossy());
+            }
+            error
+        })?;
+        if let Some(run) = waited.run {
+            let execution = &run.execution;
+            data["run"] = json!(run.summary);
+            data["execution"] = json!(execution);
+            human.push_str(&format!(
+                "\n{}",
+                super::agents::state_label(execution.state)
+            ));
+            if let Some(diagnostic) = &execution.result.diagnostic {
+                human.push_str(&format!("\n{}", format::daemon_diagnostic(diagnostic)));
+            }
+            if !execution.result.text.is_empty() {
+                human.push('\n');
+                human.push_str(&execution.result.text);
+            }
+            if waited.messages.is_empty() {
+                data["ended_by"] = json!("runs");
+                data["outcome"] = json!(super::agents::run_outcome(execution.state));
+            } else {
+                data["ended_by"] = json!("messages");
+                data["outcome"] = json!(WaitOutcome::Waiting);
+                data["messages"] = json!(waited.messages);
+                human.push_str(&super::agents::arrived_lines(&waited.messages));
+                human.push('\n');
+                human.push_str(&format::hint(&[super::messages::reply_step(
+                    &format::program(),
+                    &waited.messages,
+                )]));
+            }
+        } else {
+            data["ended_by"] = json!("timeout");
+            data["outcome"] = json!(WaitOutcome::TimedOut);
+            human.push_str("\nTimed out waiting. The run can continue.");
+        }
+    }
+    Ok(CommandOutput {
+        command: "command.run",
+        data,
+        human,
+    })
+}
+
+#[derive(Default)]
+struct Waited {
+    run: Option<Box<Run>>,
+    messages: Vec<Message>,
+}
+
+fn wait_for_run(
+    id: cagents::model::RunId,
+    deadline: Instant,
+    transport: &mut impl Transport,
+) -> Result<Waited, AppError> {
+    let mut read_mail = true;
+    while Instant::now() < deadline {
+        let io_deadline = Instant::now() + io_timeout();
+        let response = match transport.send(Request::ShowRun { id }, Some(deadline)) {
+            Ok(response) => checked(response)?,
+            Err(error) if error.kind == "timeout" && deadline <= io_deadline => {
+                return Ok(Waited::default());
+            }
+            Err(error) => return Err(error),
+        };
+        let Response::RunStatus(run) = response else {
+            return Err(unexpected("the command run status"));
+        };
+        if run.summary.id != id || run.execution.id != id {
+            return Err(unexpected("the requested command run"));
+        }
+        if run.execution.state.wait_ready() {
+            return Ok(Waited {
+                run: Some(run),
+                messages: Vec::new(),
+            });
+        }
+        if read_mail {
+            match transport.read_wait_mail(deadline) {
+                Ok(messages) if !messages.is_empty() => {
+                    return Ok(Waited {
+                        run: Some(run),
+                        messages,
+                    });
+                }
+                Ok(_) => {}
+                Err(error) if error.kind == "timeout" => return Ok(Waited::default()),
+                Err(error) => {
+                    tracing::debug!(error = %error.message, "cannot read messages while waiting");
+                    read_mail = false;
+                }
+            }
+        }
+        thread::sleep(
+            Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    Ok(Waited::default())
+}
+
+fn render(response: Response, limit: Option<u32>) -> Result<(Value, String), AppError> {
+    let full = |count| limit.is_some_and(|limit| count == limit as usize);
+    Ok(match response {
+        Response::Listed(commands) => {
+            let mut human = format::table(
+                ["COMMAND", "REVISION", "NAME", "ACCEPTS"],
+                commands
+                    .iter()
+                    .map(|command| {
+                        [
+                            command.id.to_string(),
+                            command.revision.to_string(),
+                            command.name.clone(),
+                            match command.accepts {
+                                Accepts::Nothing => "No context",
+                                Accepts::PullRequest => "Pull request",
+                                Accepts::Issue => "Issue",
+                            }
+                            .into(),
+                        ]
+                    })
+                    .collect(),
+                "No saved commands",
+            );
+            let next = commands
+                .last()
+                .filter(|_| full(commands.len()))
+                .map(|command| command.id);
+            if let Some(id) = next {
+                human.push_str(&format!("\nContinue with --after {id}"));
+            }
+            (json!({ "commands": commands, "next": next }), human)
+        }
+        Response::Command(command) => {
+            let creator = match &command.created_by {
+                CreatedBy::User => "the user".to_owned(),
+                CreatedBy::Agent { lineage, name } => match format::shown(name) {
+                    Some(name) => format!("{name} ({lineage})"),
+                    None => lineage.to_string(),
+                },
+            };
+            (
+                json!({ "command": command }),
+                format!(
+                    "{} · revision {}\nCreated by {creator}\n{}",
+                    command.id,
+                    command.revision,
+                    json_definition(&command.definition)?,
+                ),
+            )
+        }
+        Response::Removed => (
+            json!({ "removed": true }),
+            "Command removed. Its runs remain in history.".into(),
+        ),
+        Response::History(history) => {
+            let mut human = format::table(
+                ["RUN", "REVISION", "STATE", "PROJECT", "INPUT"],
+                history
+                    .iter()
+                    .map(|run| {
+                        [
+                            run.id.to_string(),
+                            run.provenance.revision.to_string(),
+                            super::agents::state_label(run.state).into(),
+                            run.project.display().to_string(),
+                            run.input.clone().unwrap_or_default(),
+                        ]
+                    })
+                    .collect(),
+                "No command runs",
+            );
+            let next = history
+                .last()
+                .filter(|_| full(history.len()))
+                .map(|last| HistoryCursor {
+                    accepted_ms: last.accepted_ms,
+                    run: last.id,
+                });
+            if let Some(cursor) = next {
+                human.push_str(&format!(
+                    "\nContinue with --before-ms {} --before-run {}",
+                    cursor.accepted_ms, cursor.run,
+                ));
+            }
+            (json!({ "runs": history, "next": next }), human)
+        }
+        Response::Proposals(proposals) => {
+            let mut human = format::table(
+                ["PROPOSAL", "REVISION", "NAME", "STATE"],
+                proposals
+                    .iter()
+                    .map(|proposal| {
+                        [
+                            proposal.id.to_string(),
+                            proposal.revision.to_string(),
+                            proposal.name.clone(),
+                            proposal_state(proposal.state).into(),
+                        ]
+                    })
+                    .collect(),
+                "No pending proposals",
+            );
+            let next = proposals
+                .last()
+                .filter(|_| full(proposals.len()))
+                .map(|proposal| proposal.id);
+            if let Some(id) = next {
+                human.push_str(&format!("\nContinue with --after {id}"));
+            }
+            (json!({ "proposals": proposals, "next": next }), human)
+        }
+        Response::Proposal(proposal) => {
+            let change = match proposal.change {
+                Change::Create => "Create a command".to_owned(),
+                Change::Edit { command, revision } => {
+                    format!("Edit command {command} at revision {revision}")
+                }
+            };
+            let state = match proposal.state {
+                ProposalState::Approved { command, revision } => {
+                    format!("Approved command {command} at revision {revision}")
+                }
+                state => proposal_state(state).into(),
+            };
+            let effective = json_definition(&proposal.definition)?;
+            let definitions = if proposal.requested == proposal.definition {
+                effective
+            } else {
+                format!(
+                    "Requested definition\n{}\nDefinition with permission limits\n{effective}",
+                    json_definition(&proposal.requested)?,
+                )
+            };
+            (
+                json!({ "proposal": proposal }),
+                format!(
+                    "{} · revision {} · {state}\n{change}\nSubmitted {}\n{definitions}",
+                    proposal.id,
+                    proposal.revision,
+                    format::relative_time(proposal.created_ms, super::sessions::now_ms()),
+                ),
+            )
+        }
+        _ => return Err(unexpected("the command operation's result")),
+    })
+}
+
+fn proposal_state(state: ProposalState) -> &'static str {
+    match state {
+        ProposalState::Pending => "Awaiting user approval",
+        ProposalState::Approved { .. } => "Approved",
+        ProposalState::Rejected => "Rejected",
+    }
+}
+
+fn json_definition(definition: &cagents::commands::Definition) -> Result<String, AppError> {
+    serde_json::to_string_pretty(definition)
+        .map_err(|error| AppError::new("command_definition", error))
+}
+
+#[cfg(test)]
+mod tests;
