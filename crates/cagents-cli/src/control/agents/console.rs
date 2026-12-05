@@ -1,7 +1,9 @@
-use crate::control::{AppError, CommandOutput, format::daemon_diagnostic, protocol_error};
+use crate::control::{
+    AppError, CommandOutput, connect_control_socket, format::daemon_diagnostic, protocol_error,
+};
 use cagents::{
     agent_execution::{Authority, ConsoleCommand, Operation, Reply, Run, State},
-    control::{ControlClient, ControlError, connect_control_socket},
+    control::{ControlClient, ControlError},
     model::{AgentId, HostSessionProof},
     terminal,
 };
