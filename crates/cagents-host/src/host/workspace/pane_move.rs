@@ -1,4 +1,6 @@
-//! Moves one pane into a channel of its project for a person or an agent.
+//! Moves one pane into a channel of any open project for a person or an
+//! agent. The pane keeps working in its own checkout: only where it is shown
+//! changes, so the conversation, its provider and its working directory stay.
 //!
 //! The shared model owns placement, and every window applies a committed
 //! transfer as it applies another window's: the card keeps its conversation,
@@ -133,31 +135,48 @@ fn attempt(
                 .ok_or_else(|| refused("The pane's project is no longer open, so it can't move"))?,
             Found::Unshown { repository, .. } => repository.as_path(),
         };
-        let (target, suggest_new) = match destination {
-            PaneDestination::Channel(id) => (*id, true),
-            PaneDestination::NewChannel { id, .. } => (*id, false),
+        let target = match destination {
+            PaneDestination::Channel(id)
+            | PaneDestination::NewChannel { id, .. }
+            | PaneDestination::NewChannelInProject { id, .. } => *id,
         };
         let channel = match (model.channel(target), destination) {
             (Some(channel), _) => channel,
-            (None, PaneDestination::NewChannel { id, title }) if !tried_creation => {
-                *made = make_channel(host, origin, *id, title, repository)?;
+            (
+                None,
+                PaneDestination::NewChannel { id, title }
+                | PaneDestination::NewChannelInProject { id, title, .. },
+            ) if !tried_creation => {
+                let project = match destination {
+                    PaneDestination::NewChannelInProject { repository, .. } => {
+                        open_project(&model, repository)?
+                    }
+                    _ => repository,
+                };
+                if project != repository && !found.pane().kind.moves_across_projects() {
+                    return Err(refused(
+                        "This pane shows its project's files, so it stays in that project's channels",
+                    ));
+                }
+                *made = make_channel(host, origin, *id, title, project)?;
                 tried_creation = true;
                 // Read again, so the new channel is checked as any other is.
                 continue;
             }
-            (None, PaneDestination::NewChannel { .. }) => {
+            (
+                None,
+                PaneDestination::NewChannel { .. } | PaneDestination::NewChannelInProject { .. },
+            ) => {
                 return Err(refused(
                     "The channel made for this pane closed before the pane moved; run the move again",
                 ));
             }
             (None, PaneDestination::Channel(id)) => {
                 return Err(refused(format!(
-                    "No open channel {id}. List this project's channels with `cagents channel list --repository {}`, or make one with `--new TITLE`",
-                    repository.display()
+                    "No open channel {id}. List the channels with `cagents channel list`, or make one with `--new TITLE` (in another project with `--project PATH`)"
                 )));
             }
         };
-        same_project(channel, repository, suggest_new)?;
         let to = Scope::Channel(target);
         let opened = matches!(found, Found::Unshown { .. });
         let opening = match &found.pane().kind {
@@ -675,58 +694,36 @@ fn project<'a>(model: &'a WorkspaceModel, scope: &'a Scope) -> Option<&'a Path> 
     }
 }
 
-fn same_project(
-    channel: &ModelChannel,
-    pane: &Path,
-    suggest_new: bool,
-) -> Result<(), ProtocolError> {
-    if channel.repository == pane {
-        return Ok(());
-    }
-    let title = if channel.title.is_empty() {
-        "New channel"
-    } else {
-        &channel.title
-    };
-    let instead = if suggest_new {
-        "; `--new TITLE` makes a channel there"
-    } else {
-        ""
-    };
-    Err(refused(format!(
-        "Channel \"{title}\" is in {}, and this pane works in {}. A pane moves only between channels of its own project{instead}",
-        crate::workspace_model::primary_checkout(&channel.repository).display(),
-        crate::workspace_model::primary_checkout(pane).display()
-    )))
-}
-
 fn refused(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// #5703: both projects are keyed by their common Git directory, and the
-    /// refusal names each by its folder.
-    #[test]
-    fn a_refusal_names_both_projects_by_their_folders() {
-        let channel = ModelChannel {
-            id: ChannelId::new(),
-            repository: "/src/elsewhere/.git".into(),
-            title: "Foreign".into(),
-            title_source: Default::default(),
-            ordinal: 1,
-            checkout: None,
-        };
-        let message = same_project(&channel, Path::new("/src/project/.git"), false)
-            .unwrap_err()
-            .message;
-        assert!(
-            message.contains("is in /src/elsewhere, and this pane works in /src/project."),
-            "{message}"
-        );
-        assert!(!message.contains(".git"), "{message}");
+/// The open project `repository` names, by its key or any folder in it, as
+/// `channel spawn --repository` takes it.
+fn open_project<'a>(
+    model: &'a WorkspaceModel,
+    repository: &Path,
+) -> Result<&'a Path, ProtocolError> {
+    if let Some(project) = model
+        .projects
+        .iter()
+        .find(|project| project.repository == repository)
+    {
+        return Ok(&project.repository);
     }
+    crate::project_location::place(repository, model)
+        .project
+        .and_then(|found| {
+            model
+                .projects
+                .iter()
+                .find(|project| project.repository == found)
+        })
+        .map(|project| project.repository.as_path())
+        .ok_or_else(|| {
+            refused(format!(
+                "No open project contains {}. Open it with `cagents project open PATH` first",
+                repository.display()
+            ))
+        })
 }

@@ -2191,9 +2191,14 @@ impl Cagents {
     }
 
     /// The branch the conversation works on; its channel and project are
-    /// already named in the tabs and sidebar.
-    fn chat_place(&self, directory: &Path) -> Place {
+    /// already named in the tabs and sidebar. A pane shown in another
+    /// project's channel also names the project it works in.
+    fn chat_place(&self, card: CardId, directory: &Path) -> Place {
         Place {
+            works_in: self
+                .card_chrome
+                .get(&card)
+                .and_then(|chrome| chrome.works_in.clone()),
             branch: self
                 .sidebar_model
                 .projects
@@ -2218,7 +2223,7 @@ impl Cagents {
                 runtime.pending_admission_view(trailing_clearance, self.pending_pane(card))
             }
             Some(CardRuntime::Chat(runtime)) => {
-                let place = self.chat_place(&runtime.session.launch.recipe.working_directory);
+                let place = self.chat_place(card, &runtime.session.launch.recipe.working_directory);
                 let accounts = self.chat_accounts(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
@@ -2404,6 +2409,8 @@ fn names_same_pane(title: &str, shown: &str) -> bool {
 /// The worktree a conversation runs in.
 struct Place {
     branch: Option<String>,
+    /// "Works in api · main", for a pane shown in another project's channel.
+    works_in: Option<String>,
 }
 
 /// How much of a command an agent waits on its caption names. The caption
@@ -5522,7 +5529,25 @@ impl Runtime {
         // the trailing group with usage at every footer width.
         let fit = FooterFit::for_width(content_width);
         let mut status: Vec<Element<'_, Message>> = Vec::new();
-        if fit == FooterFit::Wide
+        // Where a pane shown in another project's channel works, at every
+        // width: it says which files the conversation edits.
+        if let Some(works_in) = &place.works_in {
+            status.push(crate::interaction::tooltip_above(
+                footer_cell(
+                    widget::row::with_children(vec![
+                        crate::ui_controls::passive_icon(Icon::Folder.handle(), 12),
+                        crate::ui_controls::FadeText::caption(works_in.clone())
+                            .limit(FOOTER_LABEL)
+                            .into(),
+                    ])
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
+                ),
+                format!(
+                    "{works_in}\nShown in this channel; its files and branch stay where it works"
+                ),
+            ));
+        } else if fit == FooterFit::Wide
             && let Some(branch) = &place.branch
         {
             status.push(bounded(

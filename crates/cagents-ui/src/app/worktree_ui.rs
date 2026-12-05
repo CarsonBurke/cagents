@@ -526,10 +526,24 @@ impl WorktreePathIndex {
 
     /// The project whose root or worktree holds `directory`.
     pub(super) fn project_of(&self, directory: &Path) -> Option<ProjectId> {
+        self.row_of(directory).map(|(project, _)| project)
+    }
+
+    /// The row, a project folder's or a worktree's, nearest above
+    /// `directory`.
+    pub(super) fn row_of(&self, directory: &Path) -> Option<(ProjectId, WorktreeId)> {
         directory
             .ancestors()
-            .find_map(|ancestor| self.first_row.get(ancestor))
-            .map(|(project, _)| *project)
+            .find_map(|ancestor| self.first_row(ancestor))
+    }
+
+    /// The project and listed checkout, a project folder or a worktree,
+    /// nearest above `directory`.
+    pub(super) fn checkout_of<'a>(&self, directory: &'a Path) -> Option<(ProjectId, &'a Path)> {
+        directory.ancestors().find_map(|ancestor| {
+            self.first_row(ancestor)
+                .map(|(project, _)| (project, ancestor))
+        })
     }
 
     /// Every worktree row at `path`.
@@ -1477,6 +1491,61 @@ impl Cagents {
             return None;
         }
         self.unchanneled_card_worktree(card)
+    }
+
+    /// Where a session pane shown in `channel` works, when that is another
+    /// project than the channel's, as "Works in api · main": a pane moved to
+    /// another project's channel keeps its checkout (#6630). A checkout no
+    /// listed project holds, such as one whose project has since closed, is
+    /// named by its path once the channel's project has listed its own rows,
+    /// so a list still loading never marks a pane that works at home. `None`
+    /// for a pane working in the channel's own project.
+    pub(super) fn pane_works_elsewhere(
+        &self,
+        card: &CardState,
+        channel: &crate::model::ProjectChannel,
+    ) -> Option<String> {
+        let directory = match &card.kind {
+            CardKind::Terminal(session) => &session.launch.working_directory,
+            CardKind::Chat(session) => &session.launch.recipe.working_directory,
+            _ => return None,
+        };
+        let found = directory.ancestors().find_map(|at| {
+            self.worktree_paths
+                .first_row(at)
+                .map(|(project, row)| (at, project, row))
+        });
+        let Some((at, project, row)) = found else {
+            let home = self.sidebar_model.project(channel.project_id)?;
+            let outside = home.unreachable.is_none()
+                && !home.worktrees.is_empty()
+                && !home
+                    .worktrees
+                    .iter()
+                    .any(|worktree| directory.starts_with(&worktree.path));
+            return outside
+                .then(|| format!("Works in {}", crate::ui_controls::display_path(directory)));
+        };
+        // A checkout two projects list is at home in either.
+        if project == channel.project_id
+            || self
+                .worktree_paths
+                .rows(at)
+                .iter()
+                .any(|(listed, _)| *listed == channel.project_id)
+        {
+            return None;
+        }
+        let project = self.sidebar_model.project(project)?;
+        let place = project
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.id == row)
+            .and_then(|worktree| worktree.branch.clone());
+        Some(match place {
+            Some(branch) => format!("Works in {} · {branch}", project.name),
+            None => format!("Works in {}", project.name),
+        })
     }
 
     /// `card_worktree` for a card the caller already knows is in no channel.

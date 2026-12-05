@@ -239,15 +239,17 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
         assert!(message.contains("belongs to another session"), "{message}");
         assert_eq!(placed(target), Some(Scope::Channel(home)));
     }
-    // Never into another project.
-    let message = refused(
-        move_as(AGENT, None, PaneDestination::Channel(foreign)),
-        ProtocolErrorCode::InvalidRequest,
-    );
-    assert!(
-        message.contains("only between channels of its own project"),
-        "{message}"
-    );
+    // #6630: into another project's channel too, still working in its own
+    // checkout, then back again from there.
+    let away = move_as(AGENT, None, PaneDestination::Channel(foreign)).unwrap();
+    assert_eq!(away.from, Scope::Channel(other));
+    assert_eq!(away.channel.repository, elsewhere);
+    assert_eq!(placed(own.id), Some(Scope::Channel(foreign)));
+    let CardKind::Terminal(working) = &away.pane.kind else {
+        panic!("the agent's pane is its terminal");
+    };
+    assert_eq!(working.launch.working_directory, project);
+    move_as(AGENT, None, PaneDestination::Channel(other)).unwrap();
     assert_eq!(placed(own.id), Some(Scope::Channel(other)));
     // A session with no saved pane is told what to do instead.
     let message = refused(
@@ -319,6 +321,41 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
     move_as(USER, Some(page.id), PaneDestination::Channel(other)).unwrap();
     move_as(USER, Some(own.id), PaneDestination::Channel(home)).unwrap();
     assert_eq!(placed(own.id), Some(Scope::Channel(home)));
+
+    // A new channel in a named project: by a folder inside it, as
+    // `channel move --new TITLE --project PATH` sends it.
+    let inside = elsewhere.join("docs");
+    std::fs::create_dir_all(&inside).unwrap();
+    let there = ChannelId::new();
+    let created = move_as(
+        USER,
+        Some(page.id),
+        PaneDestination::NewChannelInProject {
+            id: there,
+            title: "Docs".into(),
+            repository: inside,
+        },
+    )
+    .unwrap();
+    assert!(created.created);
+    assert_eq!(created.channel.repository, elsewhere);
+    assert_eq!(placed(page.id), Some(Scope::Channel(there)));
+    let unopened = ChannelId::new();
+    let message = refused(
+        move_as(
+            USER,
+            Some(page.id),
+            PaneDestination::NewChannelInProject {
+                id: unopened,
+                title: "Nowhere".into(),
+                repository: root.join("closed-project"),
+            },
+        ),
+        ProtocolErrorCode::InvalidRequest,
+    );
+    assert!(message.contains("No open project contains"), "{message}");
+    assert!(model().channel(unopened).is_none());
+    move_as(USER, Some(page.id), PaneDestination::Channel(other)).unwrap();
 
     // A pane in the project's own checkout moves into its channels too.
     let checkout = Scope::Worktree {
@@ -647,14 +684,6 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
             checkout: None,
         });
     }
-
-    // Not into another project's channel.
-    let message = refusal(plain, foreign);
-    assert!(
-        message.contains("only between channels of its own project"),
-        "{message}"
-    );
-    assert!(showing(plain).is_empty());
 
     // A window saves the same conversation first. Cleanup may retire the
     // empty destination only if the window has left its metadata alone.
@@ -989,4 +1018,21 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         message.contains("No saved pane or live session"),
         "{message}"
     );
+
+    // #6630: its saved pane moves on into another project's channel, and
+    // the conversation keeps working where it did.
+    let working = host.lock().unwrap().chats[&plain]
+        .current_session()
+        .launch
+        .recipe
+        .working_directory;
+    let away = move_to(plain, foreign).unwrap();
+    assert_eq!(away.channel.repository, elsewhere);
+    let [(scope, pane)] = showing(plain).try_into().unwrap();
+    assert_eq!(scope, Scope::Channel(foreign));
+    let CardKind::Chat(session) = &pane.kind else {
+        panic!("the conversation's pane is a chat");
+    };
+    assert_eq!(session.launch.recipe.working_directory, working);
+    assert!(!host.lock().unwrap().chats[&plain].handle.is_completed());
 }

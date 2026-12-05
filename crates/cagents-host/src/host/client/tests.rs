@@ -4647,7 +4647,6 @@ fn transfer_requests_refuse_invalid_membership_without_acknowledging_or_mutating
     };
     let directory = tempfile::tempdir().unwrap();
     let repository = directory.path().join("project");
-    let other = directory.path().join("other");
     let host = Arc::new(crate::host::state::HostLock::new(
         super::super::state::HostState::new(HostSessionProof {
             host_session_id: HostSessionId::new("transfer-session"),
@@ -4663,23 +4662,18 @@ fn transfer_requests_refuse_invalid_membership_without_acknowledging_or_mutating
         state.register_client(1);
     }
     let edit = |edit| process_request(&host, 1, ClientRequest::EditWorkspaceModel { edit });
-    for path in [&repository, &other] {
-        std::fs::create_dir(path).unwrap();
-        edit(ModelEdit::OpenProject {
-            repository: path.clone(),
-            name: "project".into(),
-            kind: Default::default(),
-        })
-        .unwrap();
-    }
+    std::fs::create_dir(&repository).unwrap();
+    edit(ModelEdit::OpenProject {
+        repository: repository.clone(),
+        name: "project".into(),
+        kind: Default::default(),
+    })
+    .unwrap();
     let source = ChannelId::new();
     let destination = ChannelId::new();
-    let foreign = ChannelId::new();
-    for (id, repository) in [
-        (source, repository.clone()),
-        (destination, repository),
-        (foreign, other),
-    ] {
+    // Another project's channel is a valid destination for a page (#6630);
+    // the registry's tests cover what stays in its project.
+    for (id, repository) in [(source, repository.clone()), (destination, repository)] {
         edit(ModelEdit::CreateChannel {
             id,
             repository,
@@ -4727,7 +4721,6 @@ fn transfer_requests_refuse_invalid_membership_without_acknowledging_or_mutating
         (Scope::Channel(ChannelId::new()), pane.id, destination),
         (Scope::Channel(source), pane.id, ChannelId::new()),
         (Scope::Channel(source), CardId::new(), destination),
-        (Scope::Channel(source), pane.id, foreign),
         (Scope::Channel(source), CardId::new(), source),
     ] {
         let error = edit(ModelEdit::ChangeView {

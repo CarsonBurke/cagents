@@ -235,6 +235,15 @@ impl CardKind {
             Self::Settings | Self::Accounts | Self::Automations | Self::Work
         )
     }
+
+    /// Whether the card may be shown in another project's channel than the
+    /// one it belongs to (#6630). A session keeps working in its own
+    /// checkout, which its pane names, and a page belongs to no project; a
+    /// repository or pull request view is of its project's files and work,
+    /// so it stays among that project's channels.
+    pub fn moves_across_projects(&self) -> bool {
+        matches!(self, Self::Terminal(_) | Self::Chat(_) | Self::Browser(_))
+    }
 }
 
 /// An argv-based launch recipe. `program` is never interpreted by a shell and

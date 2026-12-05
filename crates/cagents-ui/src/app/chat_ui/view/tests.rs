@@ -23,7 +23,10 @@ pub(super) fn view_with<'a>(
         shortcuts,
         width,
         0.0,
-        Place { branch: None },
+        Place {
+            branch: None,
+            works_in: None,
+        },
         true,
         None,
         vec![],
@@ -848,7 +851,10 @@ fn saved_history_composer_offers_attachment_in_its_actions_without_enabling_send
             &shortcuts,
             600.0,
             0.0,
-            Place { branch: None },
+            Place {
+                branch: None,
+                works_in: None,
+            },
             true,
             None,
             vec![],
@@ -6306,6 +6312,7 @@ fn lay_out_on(
         0.0,
         Place {
             branch: branch.map(Into::into),
+            works_in: None,
         },
         true,
         accounts,

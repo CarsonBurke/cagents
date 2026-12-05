@@ -15,6 +15,33 @@ fn session_id(pane: &Pane) -> Option<TerminalId> {
     }
 }
 
+/// The directory a session pane works in.
+fn working_directory(pane: &Pane) -> Option<&std::path::Path> {
+    match &pane.kind {
+        CardKind::Chat(session) => Some(&session.launch.recipe.working_directory),
+        CardKind::Terminal(session) => Some(&session.launch.working_directory),
+        _ => None,
+    }
+}
+
+/// Whether `directory`, which exists on this computer, is outside the
+/// project keyed by `repository`: in none of its checkouts or folders. A
+/// directory this computer can't read, as on another device, says nothing.
+fn works_outside(directory: &std::path::Path, repository: &std::path::Path) -> bool {
+    directory.is_dir()
+        && cagents::project_location::place_among(
+            directory,
+            &[cagents::workspace_model::ModelProject {
+                repository: repository.to_path_buf(),
+                name: String::new(),
+                kind: Default::default(),
+                ordinal: 0,
+            }],
+        )
+        .project
+        .is_none()
+}
+
 fn current_agent_pane(agent: &cagents::agent_execution::Agent, pane: &Pane) -> bool {
     use cagents::agent_execution::HostedSession;
     if pane.id != CardId::from_uuid(agent.id.as_uuid()) {
@@ -130,12 +157,28 @@ pub(super) fn move_pane(
         }
         None => None,
     };
-    let moved = client.move_pane(pane, to).map_err(refusal)?;
+    let moved = client.move_pane(pane, to).map_err(|error| match error {
+        ControlError::UnsupportedVersion { .. } => AppError::new(
+            "unsupported",
+            "The running daemon is older than this command and can't make a channel in another project. Restart cagents to update it, or move the pane with `--to CHANNEL`",
+        ),
+        error => refusal(error),
+    })?;
     let placement = Scope::Channel(moved.channel.id);
-    let human = match session_id(&moved.pane).filter(|_| moved.opened) {
+    // Where the pane keeps working, when that is another project than the
+    // channel's: the move changes only where it is shown.
+    let works_in = working_directory(&moved.pane)
+        .filter(|directory| works_outside(directory, &moved.channel.repository));
+    let mut human = match session_id(&moved.pane).filter(|_| moved.opened) {
         Some(session) => opened_line(&moved, session),
         None => moved_line(&moved, pane.is_none()),
     };
+    if let Some(directory) = &works_in {
+        human.push_str(&format!(
+            " It keeps working in {}.",
+            super::format::location(directory, None)
+        ));
+    }
     let unchanged = moved.from == placement;
     Ok(CommandOutput {
         command: "channel.move",
@@ -148,6 +191,7 @@ pub(super) fn move_pane(
             "moved": !unchanged,
             "opened": moved.opened,
             "sequence": moved.sequence,
+            "works_in": works_in,
         }),
         human,
     })
@@ -375,7 +419,7 @@ mod tests {
             ])
             .unwrap();
             assert!(
-                matches!(cli.command, TopCommand::Channel { command: ChannelCommand::Move { target: Some(asked), to: Some(destination), new: None } } if asked == target && destination == to)
+                matches!(cli.command, TopCommand::Channel { command: ChannelCommand::Move { target: Some(asked), to: Some(destination), new: None, project: None } } if asked == target && destination == to)
             );
             assert_eq!(find_pane(&model, &target).unwrap().1, &pane);
         }
@@ -398,9 +442,43 @@ mod tests {
         assert!(matches!(
             own.command,
             TopCommand::Channel {
-                command: ChannelCommand::Move { target: None, to: None, new: Some(title) }
+                command: ChannelCommand::Move { target: None, to: None, new: Some(title), project: None }
             } if title == "Auth refactor"
         ));
+        // #6630: a new channel in another project; `--repository` as
+        // `channel spawn` names it. A project names where `--new` goes, so
+        // it means nothing beside `--to`.
+        for flag in ["--project", "--repository"] {
+            let elsewhere = Cli::try_parse_from([
+                "cagents",
+                "channel",
+                "move",
+                "worker",
+                "--new",
+                "Docs",
+                flag,
+                "/src/docs",
+            ])
+            .unwrap();
+            assert!(matches!(
+                elsewhere.command,
+                TopCommand::Channel {
+                    command: ChannelCommand::Move { new: Some(title), project: Some(project), .. }
+                } if title == "Docs" && project == std::path::Path::new("/src/docs")
+            ));
+        }
+        assert!(
+            Cli::try_parse_from([
+                "cagents",
+                "channel",
+                "move",
+                "--to",
+                &to.to_string(),
+                "--project",
+                "/src/docs"
+            ])
+            .is_err()
+        );
         assert_eq!(find_pane(&model, "absent").unwrap_err().kind, "not_found");
         let mut ambiguous = model.clone();
         let mut other = ambiguous.agents[0].clone();
