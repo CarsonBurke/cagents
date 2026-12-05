@@ -536,11 +536,10 @@ Whether or not the switch is on, the fixture's `curl` always fails and Git
 reaches only local paths, so a step cannot download a file or clone over https;
 copy what it needs from the host's disk instead.
 
-Without `--portal`, a link the app opens, such as a Work card's pull request,
-goes to the fixture's `xdg-open`. It appends the link to
-`$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls` and succeeds, so a click on a
-card neither starts the host's browser nor reaches github.com, and a step can
-check what was opened.
+Web links the app hands to the desktop, such as a Work card's pull request,
+reach the fixture's `xdg-open` through the desktop portal or the app's
+fallback. The recorder appends the link to
+`$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls`, where a step can check it.
 
 Avatars never come from the network. Put an
 image at `$CAGENTS_EVIDENCE_FIXTURE/avatars/OWNER.image`, PNG, JPEG, GIF or
