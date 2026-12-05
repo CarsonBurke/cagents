@@ -22,6 +22,7 @@ use cagents::*;
 use cagents_window_store as persistence;
 
 pub mod automation_ui;
+pub mod candidates_ui;
 pub mod capability;
 pub mod code_fence;
 pub mod command_ui;

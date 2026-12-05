@@ -16,8 +16,9 @@ impl Cagents {
                 && card.existence.is_open()
                 && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
         });
-        // The checkouts come from the window's own project model.
-        if !self.refresh_ui.focused || !visible || self.work_ui.shows_worktrees() {
+        // The checkouts come from the window's own project model, and the
+        // candidates from reads of their own.
+        if !self.refresh_ui.focused || !visible || self.work_ui.shows_other() {
             return Subscription::none();
         }
         let watch = Subscription::run_with(self.work_ui.pane(), watch_board).map(Message::WorkUi);
@@ -31,7 +32,11 @@ impl Cagents {
     pub(super) fn open_work(&mut self, worktrees: bool) -> Task<Message> {
         self.work_ui.show(worktrees);
         self.fold_worktrees_filter(true);
-        self.open_utility_card(CardKind::Work)
+        let opened = self.open_utility_card(CardKind::Work);
+        if !worktrees {
+            return opened;
+        }
+        Task::batch([opened, self.candidates_shown()])
     }
 
     /// Folds the checkouts' empty filter where its field went away without
@@ -49,11 +54,24 @@ impl Cagents {
             self.work_ui
                 .show_pull_requests(&self.pull_request_observations);
         }
+        let shown = self.work_ui.layout();
         let effect = self.work_ui.update(action);
         self.fold_worktrees_filter(false);
-        let Some(effect) = effect else {
-            return Task::none();
+        // The candidates are read as they or the checkouts, which link to
+        // them, come on screen; the poll keeps them fresh after.
+        let candidates = if shown != self.work_ui.layout() && self.work_ui.shows_other() {
+            self.candidates_shown()
+        } else {
+            Task::none()
         };
+        let Some(effect) = effect else {
+            return candidates;
+        };
+        let effect = self.work_effect(effect);
+        Task::batch([candidates, effect])
+    }
+
+    fn work_effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
             Effect::Focus(control) => {
                 iced::widget::operation::focus(control).map(cosmic::Action::App)

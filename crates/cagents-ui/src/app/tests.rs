@@ -4499,6 +4499,7 @@ fn pull_request_test_dialog() -> PullRequestDialog {
         body: "A carefully authored description.\n\nWith details for reviewers.".into(),
         draft: true,
         retry_confirmation: None,
+        candidate: None,
     }
 }
 
@@ -6174,6 +6175,7 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         body: String::new().into(),
         draft: false,
         retry_confirmation: None,
+        candidate: None,
     });
     assert_eq!(
         app.nested_modal_focus_target().unwrap().to_string(),
@@ -12358,6 +12360,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         permission_reviewer: crate::permission_review_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
+        candidates_ui: crate::candidates_ui::State::default(),
         automation_approval: automation_approval::State::default(),
         active_workspace: None,
         worktree_focus: HashMap::new(),

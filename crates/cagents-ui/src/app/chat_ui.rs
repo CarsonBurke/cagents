@@ -16627,6 +16627,32 @@ impl Cagents {
         }
     }
 
+    /// Scrolls `session`'s open conversation to the transcript item `item`,
+    /// when its loaded window holds that item; whether it did.
+    pub(super) fn reveal_transcript_item(
+        &mut self,
+        session: TerminalId,
+        item: &str,
+    ) -> Option<Task<Message>> {
+        let (target, index) = self.cards.values().find_map(|runtime| {
+            let CardRuntime::Chat(runtime) = runtime else {
+                return None;
+            };
+            if runtime.session.id != session {
+                return None;
+            }
+            let offset = runtime.window_items().position(|row| {
+                let id = runtime.snapshot.items[row].id.as_str();
+                chat::TranscriptPart::parse(id).map_or(id, |part| part.item) == item
+            })?;
+            Some((
+                runtime.target,
+                runtime.snapshot.history.before + u64::try_from(offset).ok()?,
+            ))
+        })?;
+        Some(self.seek_history(target, index, Some(0.0)))
+    }
+
     /// Moves the transcript window to the conversation's item at `index`,
     /// unless that is where it is already being moved.
     fn seek_history(&mut self, target: Target, index: u64, landing: Option<f32>) -> Task<Message> {

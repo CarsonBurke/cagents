@@ -820,7 +820,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
 fn popover_surface_style(theme: &cosmic::Theme) -> widget::container::Style {
     let component = &theme.current_container().component;
     widget::container::Style {
-        background: Some(iced::Background::Color(component.base.into())),
+        background: Some(iced::Background::Color(design::floating_fill(theme))),
         text_color: Some(component.on.into()),
         icon_color: Some(component.on.into()),
         border: iced::Border {

@@ -7,6 +7,7 @@ mod branch_ui;
 mod browser_import_ui;
 #[cfg(feature = "integrated-browser")]
 mod browser_menu;
+mod candidates_pane;
 mod card_index;
 #[cfg(test)]
 mod channel_open_workload;
@@ -3010,6 +3011,8 @@ pub struct PullRequestDialog {
     draft: bool,
     /// An uncertain remote outcome requires reconciliation before another create.
     retry_confirmation: Option<bool>,
+    /// The candidate this pull request is opened from, which becomes it.
+    candidate: Option<crate::candidates::CandidateId>,
 }
 
 impl PullRequestDialog {
@@ -3437,6 +3440,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::PreviewLocalFile(_)
         | Message::OpenTerminalOutput(_)
         | Message::NewBrowser
+        | Message::OpenCandidates
         | Message::RetryCard(_)
         | Message::FocusAdjacent(_)
         | Message::FocusProjectSearch
@@ -3484,6 +3488,17 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         // must refuse. A menu still closes: a dialog that opened over it
         // hides it, and it must not come back when the dialog goes.
         Message::WorktreesUi(action) => !action.closes_menu(),
+        // Its answers and menu closes land under a dialog; what the user
+        // starts from it waits for the dialog to go.
+        Message::CandidatesUi(action) => {
+            !action.closes_menu()
+                && !action.is_reply()
+                && !matches!(
+                    action,
+                    crate::candidates_ui::Action::Refresh
+                        | crate::candidates_ui::Action::RefreshPage
+                )
+        }
         Message::UpdateUi(update_ui::Action::Apply) => true,
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
@@ -4352,6 +4367,9 @@ pub enum Message {
     /// A new reading of this window's device's load.
     DeviceLoad(device_load_ui::DeviceLoad),
     WorktreesUi(crate::worktrees_ui::Action),
+    CandidatesUi(crate::candidates_ui::Action),
+    /// Show the Work pane's candidates, from the window's header.
+    OpenCandidates,
     AutomationApproval(automation_approval::Action),
     /// The shell's light or dark mode changed, so a rendered document page no
     /// longer matches the surface it sits on.
@@ -5099,6 +5117,7 @@ pub struct Cagents {
     permission_reviewer: crate::permission_review_ui::State,
     work_ui: crate::work_ui::State,
     worktrees_ui: crate::worktrees_ui::State,
+    candidates_ui: crate::candidates_ui::State,
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
     pull_request_inspector: pull_request_ui::State,
@@ -8815,6 +8834,7 @@ impl Cagents {
         }
         projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
         projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
+        projection_stage!("candidates_pane", self.refresh_candidates_pane());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus
         // must not show the last binding for a frame.
@@ -9324,6 +9344,9 @@ impl Cagents {
         // The Work pane is named for the view it shows.
         if card.kind == CardKind::Work && self.work_ui.shows_worktrees() {
             return "Worktrees";
+        }
+        if card.kind == CardKind::Work && self.work_ui.shows_candidates() {
+            return "Candidates";
         }
         // So is the Automations pane while it shows Commands.
         if card.kind == CardKind::Automations && self.commands.shown() {
@@ -10587,6 +10610,17 @@ impl Cagents {
         }
         if !captured && let Some(task) = self.chat_scroll_key(&event) {
             return (task, Projection::Full);
+        }
+        // The candidates list walks with j and k and opens with Enter; a
+        // page goes back with Escape and writes feedback with c.
+        if !captured
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && matches!(self.cards.get(&card), Some(CardRuntime::Work))
+            && self.work_ui.shows_candidates()
+            && let Some(action) = self.candidates_ui.key(&event)
+        {
+            return (self.update_candidates_ui(action), Projection::Full);
         }
         if is_save_press(&event)
             && let Some(card) = self.workspace.focused()
@@ -12475,6 +12509,10 @@ impl Cagents {
                     &self.settings.keyboard_shortcuts,
                 )
                 .map(Message::WorktreesUi),
+            Some(CardRuntime::Work) if self.work_ui.shows_candidates() => self
+                .candidates_ui
+                .view(self.modal_is_open(), &self.settings.keyboard_shortcuts)
+                .map(Message::CandidatesUi),
             Some(CardRuntime::Work) => self
                 .work_ui
                 .view(&self.settings.keyboard_shortcuts)
@@ -17082,6 +17120,7 @@ impl Application for Cagents {
             permission_reviewer: crate::permission_review_ui::State::default(),
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
+            candidates_ui: crate::candidates_ui::State::default(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()
                 .with_user_titles(
@@ -17365,6 +17404,7 @@ impl Application for Cagents {
             part!("account", self.account_subscription()),
             part!("automation", self.automation_subscription()),
             part!("work", self.work_subscription()),
+            part!("candidates", self.candidates_subscription()),
             part!("device load", self.device_load_subscription()),
             part!(
                 "conversation pull request",
@@ -20286,7 +20326,11 @@ impl Cagents {
                     self.status = Some(TransientNotice::success(format!(
                         "Created pull request {url}"
                     )));
-                    self.open_link(url)
+                    let promoted = match dialog.candidate {
+                        Some(candidate) => self.promote_candidate(candidate, url.to_string()),
+                        None => Task::none(),
+                    };
+                    Task::batch([promoted, self.open_link(url)])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
                     self.status = Some(TransientNotice::error(failure.to_string()));
@@ -20537,6 +20581,8 @@ impl Cagents {
             }
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
+            Message::CandidatesUi(action) => self.update_candidates_ui(action),
+            Message::OpenCandidates => self.open_candidates(None),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
                 if !self.git_watch_changed() && !self.update_tail_may_close_or_commit() {

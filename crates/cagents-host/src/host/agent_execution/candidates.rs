@@ -154,10 +154,17 @@ pub(in crate::host) fn deliver_author(
     };
     {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if store.has_user_message(&message)? {
-            return Ok(FeedbackDelivery::Sent {
-                message: message.id,
-            });
+        if let Some(posted) = store.message(message.id)? {
+            return if posted.from.lineage.is_none()
+                && posted.to.lineage == message.to.lineage
+                && same_feedback(&posted.body, &message.body)
+            {
+                Ok(FeedbackDelivery::Sent {
+                    message: message.id,
+                })
+            } else {
+                Err("This feedback ID already belongs to another message".into())
+            };
         }
         let lineage = store
             .session_lineage(author.session)?
@@ -198,6 +205,18 @@ pub(in crate::host) fn deliver_author(
     })
 }
 
+/// Whether a retry's text is the feedback already delivered under its ID.
+/// The first paragraph names the candidate, whose title may have been
+/// edited between the attempts; the feedback ID, which the store binds to
+/// this candidate and feedback, already identifies the rest.
+fn same_feedback(delivered: &str, retried: &str) -> bool {
+    fn body(text: &str) -> Option<&str> {
+        text.split_once("\n\n").map(|(_, body)| body)
+    }
+    delivered == retried
+        || body(delivered).is_some_and(|delivered| body(retried) == Some(delivered))
+}
+
 fn feedback_key(candidate: &Candidate, feedback_id: Uuid) -> String {
     format!("cagents-candidate-feedback:{}:{feedback_id}", candidate.id)
 }
@@ -219,7 +238,7 @@ pub(in crate::host) fn previous_new_feedback(
     else {
         return Ok(None);
     };
-    if request.prompt != text
+    if !same_feedback(&request.prompt, text)
         || !matches!(&request.destination, Destination::New(spec)
             if spec.target.directory == candidate.worktree
                 && spec.target.repository == candidate.project
@@ -364,4 +383,24 @@ fn choose_provider(
             "No enabled native provider is installed. Choose a provider for the feedback session."
                 .into()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_feedback;
+
+    #[test]
+    fn a_retry_is_the_same_feedback_under_a_renamed_title_but_not_with_other_text() {
+        let sent = "Feedback on candidate \"Old\" (c)\n\nAdd a test";
+        assert!(same_feedback(sent, sent));
+        assert!(same_feedback(
+            sent,
+            "Feedback on candidate \"New\" (c)\n\nAdd a test"
+        ));
+        assert!(!same_feedback(
+            sent,
+            "Feedback on candidate \"Old\" (c)\n\nAdd two tests"
+        ));
+        assert!(!same_feedback("Add a test", "Add two tests"));
+    }
 }

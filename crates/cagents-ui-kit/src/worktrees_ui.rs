@@ -21,8 +21,11 @@ use cosmic::{
 
 use crate::{
     agent::Provider,
+    candidates::{Candidate, CandidateId},
+    candidates_ui::{PullRequestPicker, pull_request_filter_picker},
     design::{self, Tone, space},
     model::{CardId, ProjectId, ProjectKind, WorktreeId},
+    settings::PullRequestFilter,
     sidebar::{
         AttentionState, ProjectCommand, RowDeletion, SidebarAction, SidebarEditor, SidebarProject,
         SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow, WorktreePullRequestState,
@@ -39,6 +42,8 @@ use crate::{
 pub const FILTER_TOGGLE_ID: &str = "worktrees.filter.toggle";
 /// The filter's field, while it is open.
 pub const FILTER_ID: &str = "worktrees.filter";
+/// The pull request filter's menu button.
+pub const PULL_REQUESTS_CONTROL_ID: &str = "worktrees.pull-requests";
 const FILTER: SearchIds = SearchIds {
     button: FILTER_TOGGLE_ID,
     field: FILTER_ID,
@@ -125,13 +130,22 @@ pub enum Action {
     Sidebar(SidebarAction),
     /// Goes to an open pane, in whichever channel holds it.
     FocusPane(CardId),
+    /// Opens or closes the pull request filter's menu.
+    PullRequestMenu(bool),
+    /// Lists only the checkouts with, or without, a pull request.
+    PullRequests(PullRequestFilter),
+    /// Opens the page of the candidate filed from a checkout.
+    OpenCandidate(CandidateId),
 }
 
 impl Action {
     /// Whether this only closes the open menu, which nothing ever needs to
     /// refuse.
     pub fn closes_menu(&self) -> bool {
-        matches!(self, Self::Menu(None) | Self::Dismiss(_))
+        matches!(
+            self,
+            Self::Menu(None) | Self::Dismiss(_) | Self::PullRequestMenu(false)
+        )
     }
 }
 
@@ -146,6 +160,9 @@ pub enum Effect {
     Layout(Layout),
     Sidebar(SidebarAction),
     FocusPane(CardId),
+    /// Remember the pull request filter, which the Candidates view shares.
+    SavePullRequestFilter(PullRequestFilter),
+    OpenCandidate(CandidateId),
 }
 
 /// One line of the list, by position in the project model and by identity,
@@ -210,8 +227,13 @@ pub struct State {
     /// than from the row's actions control.
     menu_from_row: bool,
     entries: Vec<Entry>,
-    /// The projects revision and query the entries were listed from.
-    listed: Option<(u64, String)>,
+    /// The projects revision, query and pull request filter the entries
+    /// were listed from.
+    listed: Option<(u64, String, PullRequestFilter)>,
+    pull_requests: PullRequestFilter,
+    pull_request_menu: bool,
+    /// The open candidate filed from each checkout, by its path.
+    candidates: HashMap<std::path::PathBuf, std::sync::Arc<Candidate>>,
     agents: Agents,
     /// The checkout each listed pane works in, for finding the current one.
     homes: HashMap<CardId, (ProjectId, WorktreeId)>,
@@ -244,6 +266,7 @@ impl State {
     pub fn reset(&mut self) {
         self.filter = SearchToggle::default();
         self.menu = None;
+        self.pull_request_menu = false;
         self.entries.clear();
         self.listed = None;
         self.agents.clear();
@@ -252,15 +275,13 @@ impl State {
 
     /// Lists the rows again if the projects or the query changed since.
     pub fn refresh(&mut self, revision: u64, projects: &[SidebarProject]) {
-        if self
-            .listed
-            .as_ref()
-            .is_some_and(|(listed, query)| *listed == revision && *query == self.filter.query())
-        {
+        if self.listed.as_ref().is_some_and(|(listed, query, filter)| {
+            *listed == revision && *query == self.filter.query() && *filter == self.pull_requests
+        }) {
             return;
         }
-        self.entries = list(projects, self.filter.query());
-        self.listed = Some((revision, self.filter.query().to_owned()));
+        self.entries = list(projects, self.filter.query(), self.pull_requests);
+        self.listed = Some((revision, self.filter.query().to_owned(), self.pull_requests));
         if self.menu.is_some_and(|menu| !self.lists(menu)) {
             self.menu = None;
         }
@@ -276,6 +297,23 @@ impl State {
                 agent.title = title;
             }
         }
+    }
+
+    /// The persisted pull request filter, as the settings hold it.
+    pub fn set_pull_request_filter(&mut self, filter: PullRequestFilter) {
+        self.pull_requests = filter;
+    }
+
+    pub fn pull_request_filter(&self) -> PullRequestFilter {
+        self.pull_requests
+    }
+
+    /// The open candidates filed from checkouts, which their rows link to.
+    pub fn set_candidates(
+        &mut self,
+        candidates: HashMap<std::path::PathBuf, std::sync::Arc<Candidate>>,
+    ) {
+        self.candidates = candidates;
     }
 
     /// Replaces who works in each checkout, when it changed.
@@ -355,6 +393,23 @@ impl State {
                 Some(Effect::Sidebar(action))
             }
             Action::FocusPane(card) => Some(Effect::FocusPane(card)),
+            Action::PullRequestMenu(open) => {
+                self.pull_request_menu = open;
+                if open {
+                    self.menu = None;
+                }
+                None
+            }
+            Action::PullRequests(filter) => {
+                self.pull_request_menu = false;
+                // Listed again by the next projection, which follows this
+                // update.
+                (self.pull_requests != filter).then(|| {
+                    self.pull_requests = filter;
+                    Effect::SavePullRequestFilter(filter)
+                })
+            }
+            Action::OpenCandidate(id) => Some(Effect::OpenCandidate(id)),
         }
     }
 
@@ -387,7 +442,11 @@ impl State {
 /// creations under way, then its other checkouts, newest first. A query keeps
 /// the checkouts and creations it finds, best match first, and every line of a
 /// project whose name it finds.
-fn list(projects: &[SidebarProject], query: &str) -> Vec<Entry> {
+///
+/// `pull_requests` keeps only the checkouts with, or without, a pull request.
+/// A project's main checkout stays whichever it chose: it is where the project
+/// is opened, not work to triage.
+fn list(projects: &[SidebarProject], query: &str, pull_requests: PullRequestFilter) -> Vec<Entry> {
     /// Where a line sits among its project's lines of the same rank.
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Slot {
@@ -416,6 +475,9 @@ fn list(projects: &[SidebarProject], query: &str) -> Vec<Entry> {
             } else {
                 Slot::Worktree
             };
+            if slot == Slot::Worktree && !pull_requests.admits(row.pull_request().is_some()) {
+                continue;
+            }
             let entry = Entry::Worktree {
                 project,
                 id,
@@ -563,9 +625,22 @@ impl<'a> View<'a> {
             self.shortcuts,
             Action::Filter,
         );
+        let pull_requests = pull_request_filter_picker(
+            PULL_REQUESTS_CONTROL_ID,
+            self.state.pull_requests,
+            self.state.pull_request_menu,
+            self.modal_open,
+            "Candidates are filtered the same way",
+            PullRequestPicker {
+                toggle: Action::PullRequestMenu,
+                choose: Action::PullRequests,
+                dismiss: Action::Dismiss,
+            },
+        );
         let toolbar = widget::row::with_children(vec![
             design::title("Worktrees").into(),
             filter,
+            pull_requests,
             crate::work_ui::layout_switch(Layout::Worktrees).map(|action| match action {
                 crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
                 // The switch sends nothing else.
@@ -1150,6 +1225,9 @@ impl<'a> View<'a> {
                 .width(Length::Fill)
                 .into(),
         ];
+        if let Some(candidate) = self.state.candidates.get(&worktree.path) {
+            second.push(self.candidate(candidate));
+        }
         match deletion {
             Some(RowDeletion::Deleting) => second.push(
                 design::caption("Deleting…")
@@ -1327,6 +1405,31 @@ impl<'a> View<'a> {
             }
         }
         facts
+    }
+
+    /// The candidate filed from the checkout; pressing it opens its page.
+    fn candidate(&self, candidate: &'a Candidate) -> Element<'a, Action> {
+        let (icon, color, state) = crate::candidates_ui::state_look(&candidate.state);
+        let button = widget::button::custom(
+            widget::row::with_children(vec![
+                widget::icon(icon.handle())
+                    .size(design::COMPACT_ICON_SIZE)
+                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+                        widget::svg::Style {
+                            color: Some(color(theme)),
+                        }
+                    })))
+                    .into(),
+                crate::ui_controls::FadeText::caption("Candidate").into(),
+            ])
+            .spacing(space::XXS)
+            .align_y(Alignment::Center),
+        )
+        .name(format!("Open candidate {}", candidate.title))
+        .class(crate::ui_controls::control_style(false, None))
+        .padding([space::XXS, space::XS])
+        .on_press_maybe(self.gated(Action::OpenCandidate(candidate.id)));
+        crate::interaction::tooltip(button, format!("{state} candidate: {}", candidate.title))
     }
 
     /// A pane working in the checkout: its mark and title, and the channel
@@ -1749,6 +1852,66 @@ mod tests {
         state.reset();
         assert!(!state.filter_shown());
         assert!(state.filter.query().is_empty());
+    }
+
+    #[test]
+    fn the_pull_request_filter_keeps_the_main_checkout_and_the_matching_others() {
+        let mut projects = vec![project(
+            "tools",
+            vec![
+                worktree("/src/tools", "main", 0),
+                worktree("/src/tools-a", "fix-a", 1),
+                worktree("/src/tools-b", "feat-index", 2),
+            ],
+        )];
+        // The project keeps its own rows; the pull request is read onto one.
+        projects[0]
+            .worktrees
+            .iter_mut()
+            .find(|row| row.path == std::path::Path::new("/src/tools-a"))
+            .unwrap()
+            .set_pull_request(crate::sidebar::SidebarPullRequest {
+                number: 7,
+                title: "Fix a".into(),
+                url: "https://github.com/acme/tools/pull/7".parse().unwrap(),
+                head_ref: "fix-a".into(),
+                head_repository: None,
+                author: None,
+                draft: false,
+                checks: crate::sidebar::CheckStatus::Unknown,
+                state: None,
+                needs_review: false,
+                review_requested_again: false,
+                head_oid: None,
+                reader: None,
+            });
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        assert_eq!(
+            worktree_labels(&state, &projects),
+            ["# tools", "main", "feat-index", "fix-a"]
+        );
+        assert!(matches!(
+            state.update(Action::PullRequests(PullRequestFilter::With)),
+            Some(Effect::SavePullRequestFilter(PullRequestFilter::With))
+        ));
+        state.refresh(1, &projects);
+        assert_eq!(
+            worktree_labels(&state, &projects),
+            ["# tools", "main", "fix-a"]
+        );
+        state.set_pull_request_filter(PullRequestFilter::Without);
+        state.refresh(1, &projects);
+        assert_eq!(
+            worktree_labels(&state, &projects),
+            ["# tools", "main", "feat-index"]
+        );
+        // Choosing the filter it has saves nothing.
+        assert!(
+            state
+                .update(Action::PullRequests(PullRequestFilter::Without))
+                .is_none()
+        );
     }
 
     #[test]

@@ -4,15 +4,15 @@
     "date": "2026-12-05",
     "headline": "Messages reach agents in the middle of a turn, updates no longer cost an agent its work, and agents can open browser panes of their own.",
     "new": [
-      "A message sent with cagents send to a busy Claude, Codex or Antigravity chat goes into the turn it's working on, instead of waiting until the chat is idle.",
+      "Messages from cagents send reach a busy Claude, Codex or Antigravity chat mid-turn, and updates install without waiting for agents to go idle.",
       "When Claude finishes planning in a chat, read the plan and approve it in the mode you want, or send it back with what should change.",
-      "Updates install without waiting for every agent to go idle: running turns pause and carry on afterward, and anything you send in the meantime goes out once, in order.",
       "Agents can open browser panes beside their own and, on Linux, click and type in them. A label shows which agent has a page, and you can take it over at any time.",
-      "Add and sign in to several Antigravity accounts, and choose one for each chat."
+      "Save prompts as commands and run them from the palette with Ctrl+P (Cmd+P on macOS). A command runs on the current project, worktree or pull request and asks for anything it's missing.",
+      "Add several Antigravity accounts, choose one for each chat, and switch an open chat to and from Always proceed."
     ],
     "fixed": [
-      "Claude chats show a summary of each thought, not only how long Claude thought.",
-      "In the light theme, the selected option and the menu item under the pointer stand out.",
+      "New chats start in the permission mode you last chose for that provider instead of going back to the default.",
+      "Chats no longer stay stuck on Responding after a turn ends, and text after an HTML line break in a reply no longer disappears.",
       "Windows connected to another computer keep reading its projects instead of failing with connection errors, and reconnect by themselves after a brief drop.",
       "Typing in a very long draft, and opening a conversation at a large code block, no longer lag."
     ]

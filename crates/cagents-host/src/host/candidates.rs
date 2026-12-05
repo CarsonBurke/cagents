@@ -75,10 +75,19 @@ impl Handle {
             } => {
                 check_page(before, limit).map_err(invalid)?;
                 let project = project.map(project_key).transpose().map_err(invalid)?;
-                let mut page = self
-                    .store()
-                    .list(project.as_deref(), before, limit.into())
-                    .map_err(invalid)?;
+                let read = || {
+                    self.store()
+                        .list(project.as_deref(), before, limit.into())
+                        .map_err(invalid)
+                };
+                let mut page = read()?;
+                // New commits mark a candidate updated in the list, not only
+                // once its timeline is read. The list keeps its order, so
+                // each page observes its own candidates and is read again
+                // only when one moved.
+                if self.observe_listed(host, &page.candidates) {
+                    page = read()?;
+                }
                 project_status(host, &mut page.candidates);
                 return Ok(Response::List(page));
             }
@@ -424,6 +433,44 @@ impl Handle {
         self.store().candidate(id).map_err(invalid)
     }
 
+    /// Records the new commits of the open candidates listed whose branch
+    /// or base moved, reading each project's tips in one Git call. Whether
+    /// any moved.
+    fn observe_listed(&self, host: &SharedHost, candidates: &[Candidate]) -> bool {
+        let mut by_project: HashMap<&Path, Vec<&Candidate>> = HashMap::new();
+        for candidate in candidates {
+            if matches!(candidate.state, State::Open | State::Queued { .. }) {
+                by_project
+                    .entry(&candidate.project)
+                    .or_default()
+                    .push(candidate);
+            }
+        }
+        let mut moved = false;
+        for (project, candidates) in by_project {
+            let branches: Vec<(&str, &str)> = candidates
+                .iter()
+                .map(|candidate| (candidate.branch.as_str(), candidate.base_branch.as_str()))
+                .collect();
+            let tips = match git::tips(project, &branches) {
+                Ok(tips) => tips,
+                Err(error) => {
+                    tracing::debug!(project = %project.display(), %error, "could not read candidate tips");
+                    continue;
+                }
+            };
+            for (candidate, tips) in candidates.into_iter().zip(tips) {
+                // A branch that no longer resolves keeps its recorded history.
+                let Some(tips) = tips else { continue };
+                if self.store().branch_tips(candidate.id).ok().flatten() != Some(tips) {
+                    self.observe(host, candidate);
+                    moved = true;
+                }
+            }
+        }
+        moved
+    }
+
     fn observe(&self, host: &SharedHost, candidate: &Candidate) {
         let result = (|| {
             let prior = self.store().branch_tips(candidate.id)?;
@@ -463,8 +510,8 @@ impl Handle {
         if feedback_id.is_nil() {
             return Err("Use a nonempty feedback ID".into());
         }
-        let text = feedback_text(id, &feedback)?;
         let candidate = self.store().candidate(id)?;
+        let text = feedback_text(&candidate, &feedback)?;
         let event = self.store().begin_feedback(
             id,
             feedback_id,
@@ -810,8 +857,14 @@ fn validate_pr(pr: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn feedback_text(id: CandidateId, feedback: &Feedback) -> Result<String, String> {
-    let mut text = format!("Candidate {id}\n\n");
+/// The message feedback is delivered as. Its first line names the
+/// candidate by title as well as ID, as a new session's provider may title
+/// the conversation from it.
+fn feedback_text(candidate: &Candidate, feedback: &Feedback) -> Result<String, String> {
+    let mut text = format!(
+        "Feedback on candidate \"{}\" ({})\n\n",
+        candidate.title, candidate.id
+    );
     match feedback {
         Feedback::Comment(comment) => {
             validate_text(comment, true)?;

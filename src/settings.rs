@@ -1799,6 +1799,40 @@ pub enum WorktreeSort {
     Alphabetical,
 }
 
+/// Which work the Worktrees and Candidates views list by its pull request:
+/// all of it, only what already has one, or only what has none yet, the
+/// work still to triage. Both views share the choice, and it outlives the
+/// window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestFilter {
+    #[default]
+    Any,
+    With,
+    Without,
+}
+
+impl PullRequestFilter {
+    pub const ALL: [Self; 3] = [Self::Any, Self::With, Self::Without];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "With or without a pull request",
+            Self::With => "With a pull request",
+            Self::Without => "Without a pull request",
+        }
+    }
+
+    /// Whether work that has a pull request (`has`) is listed.
+    pub const fn admits(self, has: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::With => has,
+            Self::Without => !has,
+        }
+    }
+}
+
 /// How a project's checkouts appear beside its channels: the repository's
 /// root checkout and its linked worktrees. Hidden draws none of them; each
 /// pane open in one gets a row of its own instead.
@@ -2142,6 +2176,10 @@ pub struct AppSettings {
     /// daemon reads it from this file too; see `crate::work::stale_after_days`.
     #[serde(default = "default_work_stale_after_days")]
     pub work_stale_after_days: u16,
+    /// Whether the Worktrees and Candidates views list work by whether it
+    /// has a pull request.
+    #[serde(default)]
+    pub work_pull_request_filter: PullRequestFilter,
     /// The revision of the built-in shortcut defaults `keyboard_shortcuts`
     /// has been brought up to; see [`SHORTCUT_DEFAULTS_REVISION`]. A file
     /// without it is read as revision 1, and loading records the revision it
@@ -2279,6 +2317,7 @@ impl Default for AppSettings {
             update_providers_automatically: default_check_for_updates(),
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
             work_stale_after_days: default_work_stale_after_days(),
+            work_pull_request_filter: PullRequestFilter::Any,
             shortcut_defaults_revision: SHORTCUT_DEFAULTS_REVISION,
             preference_defaults_revision: PREFERENCE_DEFAULTS_REVISION,
             lsp_idle_timeout_seconds: default_lsp_idle_timeout(),
