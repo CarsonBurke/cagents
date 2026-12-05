@@ -20626,14 +20626,14 @@ impl Cagents {
             Message::AccountUi(action) => self.update_account_ui(action),
             Message::ResumeConversation(action) => {
                 // The picker's search, its scope, the row under the pointer
-                // and how many rows it lists are its own: the pointer
+                // and how far its list is scrolled are its own: the pointer
                 // crossing rows must not rebuild every card's chrome.
                 if matches!(
                     action,
                     resume_ui::Action::Query(_)
                         | resume_ui::Action::Reach(_)
                         | resume_ui::Action::Point(..)
-                        | resume_ui::Action::More
+                        | resume_ui::Action::Scrolled { .. }
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -21104,6 +21104,7 @@ impl Cagents {
         projection_stage!("notification_presence", self.sync_notification_presence());
         let keyboard = self.settle_owed_keyboard();
         let preview = self.settle_workspace_switcher_preview();
+        self.settle_resume_preview();
         // Showing a cold chat can classify a current rejection synchronously,
         // including disconnected metadata with no future client wake. Only
         // mounted visible chats are inspected by this bounded handoff.

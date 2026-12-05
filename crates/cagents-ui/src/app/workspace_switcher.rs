@@ -33,7 +33,7 @@ const DETAIL_MIN_WIDTH: f32 = 300.0;
 const PANEL_MAX_WIDTH: f32 = 880.0;
 const PANEL_MAX_HEIGHT: f32 = 720.0;
 const PANEL_MIN_HEIGHT: f32 = 3.0 * ROW_HEIGHT + FOOTER_HEIGHT + 2.0 * LIST_PADDING;
-const FOOTER_HEIGHT: f32 = 40.0;
+pub(super) const FOOTER_HEIGHT: f32 = 40.0;
 /// The scrim left showing above and below the panel.
 const WINDOW_MARGIN: f32 = 2.0 * design::HEADER_HEIGHT;
 const TERMINAL_PREVIEW_FONT: f32 = 11.0;
@@ -123,7 +123,7 @@ impl Geometry {
         let height = if detail {
             available
         } else {
-            (rows_height(rows) + 2.0 * LIST_PADDING + FOOTER_HEIGHT).min(available)
+            (ROWS.content(rows) + FOOTER_HEIGHT).min(available)
         };
         Self {
             width,
@@ -134,21 +134,13 @@ impl Geometry {
     }
 }
 
-fn rows_height(rows: usize) -> f32 {
-    rows as f32 * (ROW_HEIGHT + ROW_GAP) - ROW_GAP.min(rows as f32 * ROW_GAP)
-}
-
-/// The rows worth building for a list of `count` scrolled to `scroll` in a
-/// view `view` tall: those in view, and a view's worth either side, so the
-/// rows a wheel turn brings in are there before the offset it reports.
-fn built_rows(scroll: f32, view: f32, count: usize) -> std::ops::Range<usize> {
-    let pitch = ROW_HEIGHT + ROW_GAP;
-    let top = scroll - LIST_PADDING - view;
-    let bottom = scroll - LIST_PADDING + 2.0 * view;
-    let first = (top / pitch).floor().max(0.0) as usize;
-    let end = ((bottom / pitch).ceil().max(0.0) as usize).min(count);
-    first.min(end)..end
-}
+/// The list's rows, which have one height so the list can be scrolled to a
+/// row by its index and builds only the rows in and near view.
+const ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
+    height: ROW_HEIGHT,
+    gap: ROW_GAP,
+    padding: LIST_PADDING,
+};
 
 /// `over` painted on `under`, for a fade that must end in the exact colour
 /// behind it.
@@ -163,7 +155,7 @@ fn composite(under: iced::Color, over: iced::Color) -> iced::Color {
 }
 
 /// The panel's background, which the scrolled list and the footer fade into.
-fn panel_color(theme: &Theme) -> iced::Color {
+pub(super) fn panel_color(theme: &Theme) -> iced::Color {
     theme.current_container().component.base.into()
 }
 
@@ -179,7 +171,7 @@ fn row_color(theme: &Theme, selected: bool) -> iced::Color {
 }
 
 /// A hairline between the panel's parts.
-fn rule<'a>(width: Length, height: Length) -> Element<'a, Message> {
+pub(super) fn rule<'a>(width: Length, height: Length) -> Element<'a, Message> {
     widget::container(iced::widget::Space::new())
         .width(width)
         .height(height)
@@ -190,6 +182,35 @@ fn rule<'a>(width: Length, height: Length) -> Element<'a, Message> {
             }
         }))
         .into()
+}
+
+/// A panel's footer, [`FOOTER_HEIGHT`] tall under a hairline: its key hints,
+/// fading where they run out of room, and any `trailing` control, such as a
+/// button, at its end. The resume picker's panel shares it.
+pub(super) fn panel_footer<'a>(
+    hints: Element<'a, Message>,
+    trailing: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut row = vec![
+        widget::container(crate::interaction::fade_overflow(hints, panel_color))
+            .width(Length::Fill)
+            .into(),
+    ];
+    row.extend(trailing);
+    widget::column::with_children(vec![
+        rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
+        widget::container(
+            widget::row::with_children(row)
+                .spacing(space::M)
+                .align_y(Alignment::Center),
+        )
+        .padding([0.0, space::M])
+        .height(FOOTER_HEIGHT - design::BORDER_WIDTH)
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .into(),
+    ])
+    .into()
 }
 
 /// A key as the footer and the rows draw it: its name in a hairline box, on
@@ -457,11 +478,10 @@ impl Cagents {
         // The selected row stays clear of a fading edge, unless it is the
         // first or last row, where nothing is hidden and nothing fades.
         let reveal = crate::interaction::OVERFLOW_FADE;
-        let top = LIST_PADDING + index as f32 * (ROW_HEIGHT + ROW_GAP);
+        let top = ROWS.top(index);
         let bottom = top + ROW_HEIGHT + reveal;
         let list = self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING;
-        let content =
-            rows_height(self.chrome_ui.workspace_switcher_rows.len()) + 2.0 * LIST_PADDING;
+        let content = ROWS.content(self.chrome_ui.workspace_switcher_rows.len());
         let scroll = &mut self.chrome_ui.workspace_switcher_scroll;
         *scroll = scroll
             .max(bottom - list)
@@ -484,7 +504,7 @@ impl Cagents {
     /// Whether row `index` lies wholly inside the list's scrolled view.
     #[cfg(test)]
     pub(super) fn workspace_switcher_shows_row(&self, index: usize) -> bool {
-        let top = LIST_PADDING + index as f32 * (ROW_HEIGHT + ROW_GAP);
+        let top = ROWS.top(index);
         let scroll = self.chrome_ui.workspace_switcher_scroll;
         let view = self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING;
         top >= scroll && top + ROW_HEIGHT <= scroll + view
@@ -495,11 +515,10 @@ impl Cagents {
     #[cfg(test)]
     pub(super) fn workspace_switcher_row_clear_of_fades(&self, index: usize) -> bool {
         let fade = |hidden: f32| hidden.clamp(0.0, crate::interaction::OVERFLOW_FADE);
-        let top = LIST_PADDING + index as f32 * (ROW_HEIGHT + ROW_GAP);
+        let top = ROWS.top(index);
         let scroll = self.chrome_ui.workspace_switcher_scroll;
         let view = self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING;
-        let content =
-            rows_height(self.chrome_ui.workspace_switcher_rows.len()) + 2.0 * LIST_PADDING;
+        let content = ROWS.content(self.chrome_ui.workspace_switcher_rows.len());
         top - scroll >= fade(scroll)
             && scroll + view - (top + ROW_HEIGHT) >= fade(content - scroll - view)
     }
@@ -923,51 +942,31 @@ impl Cagents {
         let geometry = self.workspace_switcher_geometry();
         let active = self.active_workspace_destination();
         let all = &self.chrome_ui.workspace_switcher_rows;
-        let built = built_rows(
+        let rows = ROWS.column(
             self.chrome_ui.workspace_switcher_scroll,
             geometry.list_height + 2.0 * LIST_PADDING,
             all.len(),
+            |index| {
+                let row = &all[index];
+                self.workspace_switcher_row(index, row, row.destination == selected, since)
+            },
         );
-        // The rows out of reach keep their room, so the list scrolls as far
-        // and the built rows sit where they would.
-        let room = |rows: usize| -> Element<'_, Message> {
-            iced::widget::Space::new().height(rows_height(rows)).into()
-        };
-        let mut rows = Vec::with_capacity(built.len() + 2);
-        if built.start > 0 {
-            rows.push(room(built.start));
-        }
-        rows.extend(all[built.clone()].iter().enumerate().map(|(offset, row)| {
-            self.workspace_switcher_row(
-                built.start + offset,
-                row,
-                row.destination == selected,
-                since,
-            )
-        }));
-        if built.end < all.len() {
-            rows.push(room(all.len() - built.end));
-        }
         // Rows passing an edge fade into the panel. The rail stays clear of
         // the rows, so the fade, which leaves the rail at full strength,
         // covers every row it reaches.
         let list = crate::interaction::overflow_fade_y(
-            widget::scrollable(
-                widget::column::with_children(rows)
-                    .spacing(ROW_GAP)
-                    .padding(design::with_vertical_rail(iced::Padding::new(LIST_PADDING))),
-            )
-            .id(widget::Id::new(SCROLL_ID))
-            .direction(iced::widget::scrollable::Direction::Vertical(
-                design::scrollbar(),
-            ))
-            .class(cosmic::style::iced::Scrollable::Minimal)
-            // Where the wheel left it, so the next step scrolls from there.
-            .on_scroll(move |viewport| Message::WorkspaceSwitcherScrolled {
-                since,
-                offset: viewport.absolute_offset().y,
-            })
-            .height(Length::Fill),
+            widget::scrollable(rows)
+                .id(widget::Id::new(SCROLL_ID))
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .class(cosmic::style::iced::Scrollable::Minimal)
+                // Where the wheel left it, so the next step scrolls from there.
+                .on_scroll(move |viewport| Message::WorkspaceSwitcherScrolled {
+                    since,
+                    offset: viewport.absolute_offset().y,
+                })
+                .height(Length::Fill),
             panel_color,
         );
         let list = widget::container(list)
@@ -988,8 +987,8 @@ impl Cagents {
         } else {
             list.into()
         };
-        let footer = widget::container(crate::interaction::fade_overflow(
-            // "1–9" and "Release" name no single chord; they show as written.
+        // "1–9" and "Release" name no single chord; they show as written.
+        let footer = panel_footer(
             crate::interaction::key_hints([
                 (&["Tab"][..], "next"),
                 (&["Shift+Tab"][..], "previous"),
@@ -997,17 +996,12 @@ impl Cagents {
                 (&["Release"][..], "open"),
                 (&["Escape"][..], "cancel"),
             ]),
-            panel_color,
-        ))
-        .padding([0.0, space::M])
-        .height(FOOTER_HEIGHT - design::BORDER_WIDTH)
-        .width(Length::Fill)
-        .align_y(Alignment::Center);
+            None,
+        );
         let panel = widget::container(
             widget::column::with_children(vec![
                 widget::container(body).height(Length::Fill).into(),
-                rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
-                footer.into(),
+                footer,
             ])
             .width(Length::Fixed(geometry.width))
             .height(Length::Fixed(geometry.height)),
@@ -1418,10 +1412,7 @@ mod tests {
         assert!(!narrow.detail);
         assert_eq!(narrow.width, 560.0 - 2.0 * space::XL);
         // Without a preview, a short list is as tall as its rows.
-        assert_eq!(
-            narrow.height,
-            rows_height(3) + 2.0 * LIST_PADDING + FOOTER_HEIGHT
-        );
+        assert_eq!(narrow.height, ROWS.content(3) + FOOTER_HEIGHT);
         let tiny = Geometry::new(iced::Size::new(300.0, 200.0), 40);
         assert!(tiny.height <= 200.0);
     }
@@ -1488,33 +1479,6 @@ mod tests {
         );
         assert!(geometry.detail);
         assert!(app.workspace_switcher_shows_row(1));
-    }
-
-    #[test]
-    fn only_the_rows_in_and_near_view_are_built() {
-        let pitch = ROW_HEIGHT + ROW_GAP;
-        let view = 10.0 * pitch;
-        // At the top, the view and the one beneath it.
-        assert_eq!(built_rows(0.0, view, 200), 0..20);
-        // A short list is built whole.
-        assert_eq!(built_rows(0.0, view, 6), 0..6);
-        // Scrolled down, a view's worth either side.
-        let built = built_rows(50.0 * pitch, view, 200);
-        assert!(built.start <= 40 && built.start >= 39, "{built:?}");
-        assert!(built.end >= 70 && built.end <= 71, "{built:?}");
-        // At the end, nothing past the last row.
-        let built = built_rows(190.0 * pitch, view, 200);
-        assert_eq!(built.end, 200);
-        assert!(built.start < 190 - 9);
-        // The rows left out keep their room: the spacers and the built rows
-        // are as tall as every row together.
-        let built = built_rows(50.0 * pitch, view, 200);
-        let spaced = rows_height(built.start)
-            + ROW_GAP
-            + rows_height(built.len())
-            + ROW_GAP
-            + rows_height(200 - built.end);
-        assert_eq!(spaced, rows_height(200));
     }
 
     #[test]

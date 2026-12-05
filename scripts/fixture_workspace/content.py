@@ -72,6 +72,14 @@ REPLIES = [
     "assigned one back.",
     "The leak is a listener registered on every reconnect and never removed. It's now removed "
     "on drop, and a test counts listeners across ten reconnects.",
+    # Replies set in Markdown, as agents usually write them, so a view that
+    # shows a reply can be seen rendering it rather than printing its marks.
+    "**Root cause:** the cache key ignored the tenant, so two tenants could read each other's "
+    "totals.\n\n- Keyed the cache by `(tenant, period)`\n- Added `invoice_totals_isolated` as a "
+    "regression test\n- Left the eviction policy alone\n\nThe suite passes. Want me to open a PR?",
+    "Here's what changed:\n\n1. `apply_limit` now takes the lock **before** reading the window\n"
+    "2. The retry path reuses the permit it already holds\n3. A test counts permits across ten "
+    "retries\n\nNothing else moved, and the benchmark is unchanged.",
 ]
 
 THOUGHTS = [

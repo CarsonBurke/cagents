@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 mod catalog;
 mod scan;
+mod view;
 pub(super) use scan::{HEAD_BYTES, first_prompt};
 
 /// Why a device window can't resume a conversation, naming the device.
@@ -35,16 +36,6 @@ pub(super) fn available() -> bool {
 /// appear at once, and between later listings.
 const FIRST_BATCH: usize = 64;
 const BATCH: usize = 512;
-/// Rows listed at a time; more are listed on request.
-const PAGE: usize = 100;
-/// A row holds two lines: what the conversation is, and where and when.
-const ROW_HEIGHT: f32 = 54.0;
-const ROW_SPACING: f32 = 2.0;
-/// The picker's widest, and the width at which a preview of the chosen
-/// conversation fits beside the list.
-const DIALOG_WIDTH: f32 = 1080.0;
-const PREVIEW_WIDTH: f32 = 360.0;
-const PREVIEW_FITS: f32 = 820.0;
 /// Rows Page Up and Page Down move the selection by.
 const PAGE_STEP: usize = 8;
 /// A conversation written to this recently may still be running elsewhere.
@@ -106,9 +97,14 @@ pub(super) struct State {
     attempts: u64,
     queue_queries: HashMap<CardId, u64>,
     pub(super) error: Option<String>,
-    limit: usize,
+    /// How far the list is scrolled, and how tall its view is, as it last
+    /// reported them, which decide the rows it builds.
+    scroll: f32,
+    viewport: f32,
     /// The row the reader chose. With no choice, highlight the best match.
     selected: Option<usize>,
+    /// The chosen conversation's last reply, parsed for its preview.
+    preview: Option<view::Preview>,
     /// What earlier openings read, so reopening reads only what changed.
     cache: Arc<catalog::Cache>,
     indexer: Option<iced::task::Handle>,
@@ -463,11 +459,15 @@ pub enum Action {
     Query(String),
     /// Lists conversations from this far beyond where the picker was opened.
     Reach(Reach),
+    /// The list was scrolled to `offset` in a view `viewport` tall.
+    Scrolled {
+        offset: f32,
+        viewport: f32,
+    },
     Indexed(u64, Progress),
     /// What an agent answered when asked for its conversations.
     Listed(Box<Listened>),
     Resume(CardId),
-    More,
     Submit,
     /// The pointer entered the row at this position among the matches, which
     /// becomes the selection.
@@ -974,11 +974,16 @@ impl iced::advanced::widget::Operation<Message> for RevealSelection {
         translation: iced::Vector,
         state: &mut dyn iced::advanced::widget::operation::Scrollable,
     ) {
-        if id != Some(&widget::Id::new("conversation-resume.results")) {
+        if id != Some(&view::results_id()) {
             return;
         }
-        let y =
-            resume_selection_offset(self.selected, bounds.height, content.height, translation.y);
+        let y = crate::interaction::selection_offset(
+            view::ROWS.top(self.selected),
+            view::ROWS.height,
+            bounds.height,
+            content.height,
+            translation.y,
+        );
         state.scroll_to(
             iced::advanced::widget::operation::scrollable::AbsoluteOffset {
                 x: None,
@@ -986,10 +991,6 @@ impl iced::advanced::widget::Operation<Message> for RevealSelection {
             },
         );
     }
-}
-fn resume_selection_offset(selected: usize, viewport: f32, content: f32, current: f32) -> f32 {
-    let top = selected as f32 * (ROW_HEIGHT + ROW_SPACING);
-    crate::interaction::selection_offset(top, ROW_HEIGHT, viewport, content, current)
 }
 
 impl Cagents {
@@ -1027,15 +1028,9 @@ impl Cagents {
             Named::PageUp => selected.saturating_sub(PAGE_STEP),
             _ => return None,
         };
-        // Moving past the last row listed lists more, as "Show more" does,
-        // which the keyboard cannot reach while the picker owns Tab.
-        if target >= state.limit {
-            state.limit = (target + 1).next_multiple_of(PAGE);
-        }
         state.selected = state
             .visible
             .len()
-            .min(state.limit)
             .checked_sub(1)
             .map(|last| target.min(last));
         Some(self.reveal_resume_selection())
@@ -1059,11 +1054,17 @@ impl Cagents {
         self.update_resume(Action::Reach(reaches[next]))
     }
 
-    fn reveal_resume_selection(&self) -> Task<Message> {
-        iced::advanced::widget::operate(RevealSelection {
-            selected: self.resume_ui.selected_index(),
-        })
-        .map(cosmic::Action::App)
+    /// Scrolls the list just far enough to show the selection. The offset
+    /// it will report is taken at once, so the frame drawn before it
+    /// reports builds the rows it scrolls to.
+    fn reveal_resume_selection(&mut self) -> Task<Message> {
+        let state = &mut self.resume_ui;
+        let selected = state.selected_index();
+        if state.viewport > 0.0 {
+            state.scroll =
+                view::ROWS.reveal(selected, state.viewport, state.visible.len(), state.scroll);
+        }
+        iced::advanced::widget::operate(RevealSelection { selected }).map(cosmic::Action::App)
     }
 
     /// Where `directory` is, as the picker narrows to it: its project, and
@@ -1236,7 +1237,7 @@ impl Cagents {
         state.asked_from = None;
         state.error = None;
         state.indexing = Some((0, 0));
-        state.limit = PAGE;
+        state.scroll = 0.0;
         state.selected = None;
         let generation = state.generation;
         let cache = state.cache.clone();
@@ -1416,8 +1417,9 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::More => {
-                self.resume_ui.limit += PAGE;
+            Action::Scrolled { offset, viewport } => {
+                self.resume_ui.scroll = offset;
+                self.resume_ui.viewport = viewport;
                 Task::none()
             }
             Action::Indexed(generation, progress) => {
@@ -1920,10 +1922,6 @@ impl Cagents {
                     visible_rows().position(|row| row.identity.as_ref() == Some(identity))
                 })
         });
-        // Newer rows landing above it never page the selection out of view.
-        state.limit = state
-            .limit
-            .max((state.selected_index() + 1).next_multiple_of(PAGE));
     }
 
     /// The agents being asked for their conversations, named for the header.
@@ -1966,7 +1964,7 @@ impl Cagents {
     /// Lists the rows the query and scope admit, from the first.
     fn refilter_resume(&mut self) {
         let state = &mut self.resume_ui;
-        state.limit = PAGE;
+        state.scroll = 0.0;
         state.selected = None;
         let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
         state.visible = visible;
@@ -3118,6 +3116,7 @@ impl Cagents {
         state.rows = Vec::new();
         state.visible = Vec::new();
         state.selected = None;
+        state.preview = None;
         state.seeds = Arc::from([]);
         state.seed_accounts = Vec::new();
     }
@@ -3139,491 +3138,6 @@ impl Cagents {
             self.status = Some(TransientNotice::error(error));
         }
     }
-
-    pub(super) fn resume_dialog(&self) -> Option<Element<'_, Message>> {
-        if !self.resume_ui.open {
-            return None;
-        }
-        let body = crate::ui_controls::responsive(move |size| {
-            dialog_ui::surface(self.resume_body(size.width >= PREVIEW_FITS), DIALOG_WIDTH)
-        });
-        Some(dialog_ui::overlay(
-            widget::container(body)
-                .width(Length::Fill)
-                .max_width(DIALOG_WIDTH)
-                .height(Length::Fill)
-                .max_height(680.0)
-                .into(),
-            Some(Message::ResumeConversation(Action::Close)),
-            1.0,
-        ))
-    }
-
-    /// The picker's contents: the search, where it looks, the matches and,
-    /// when there is room, the chosen one's preview beside them.
-    fn resume_body(&self, wide: bool) -> Element<'_, Message> {
-        let state = &self.resume_ui;
-        let chosen = state.selected_row();
-        let now = chat::now_ms().map_or(0, |now| now as i64);
-        let progress = match (state.indexing, self.resume_asking()) {
-            (Some((_, 0)), _) => "Looking for conversations…".to_owned(),
-            (Some((read, total)), _) => format!("Reading {read} of {total} transcripts…"),
-            (None, Some(agents)) => format!("Asking {agents}…"),
-            (None, None) => match state.visible.len() {
-                1 => "1 conversation".to_owned(),
-                count => format!("{count} conversations"),
-            },
-        };
-        let header = widget::row::with_children(vec![
-            design::title("Resume conversation")
-                .width(Length::Fill)
-                .into(),
-            design::caption(progress).into(),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(space::S);
-        let search = crate::ui_controls::field::search(
-            "Search titles, prompts, replies, branches…",
-            &state.query,
-        )
-        .id(focus_id())
-        .on_input(|query| Message::ResumeConversation(Action::Query(query)))
-        .on_submit_maybe(
-            chosen
-                .is_some_and(|row| self.resume_row_admitted(row))
-                .then_some(|_| Message::ResumeConversation(Action::Submit)),
-        );
-        let mut content = widget::column::with_children(vec![header.into(), search.into()])
-            .spacing(space::M)
-            .height(Length::Fill);
-        if let Some(scope) = &state.scope {
-            content = content.push(resume_reaches(scope, &state.counts));
-        }
-        for unlisted in self.resume_unlisted() {
-            content = content.push(
-                design::caption(unlisted).class(cosmic::theme::Text::Custom(design::warning_text)),
-            );
-        }
-        let list = self.resume_list(now);
-        content = content.push(if wide {
-            let preview: Element<'_, Message> = match chosen {
-                Some(row) => self.resume_preview(row, now),
-                None => iced::widget::Space::new().into(),
-            };
-            Element::from(
-                widget::row::with_children(vec![
-                    list,
-                    widget::container(crate::interaction::overflow_fade_y(
-                        widget::scrollable(
-                            widget::container(preview)
-                                .padding(design::with_vertical_rail(Padding::ZERO))
-                                .width(Length::Fill),
-                        )
-                        .direction(
-                            iced::widget::scrollable::Direction::Vertical(design::scrollbar()),
-                        ),
-                        design::dialog_base,
-                    ))
-                    .width(Length::Fixed(PREVIEW_WIDTH))
-                    .height(Length::Fill)
-                    .into(),
-                ])
-                .spacing(space::L)
-                .height(Length::Fill),
-            )
-        } else {
-            // Without room beside the list, the last exchange shows under it.
-            let mut column = widget::column::with_children(vec![list]).spacing(space::S);
-            if let Some(exchange) = chosen.and_then(resume_exchange) {
-                column = column.push(exchange);
-            }
-            column.height(Length::Fill).into()
-        });
-        let status: Element<'_, Message> = if let Some(reason) = self.workspace_write_hold_reason()
-        {
-            design::caption(reason).into()
-        } else if let Some(error) = &state.error {
-            design::caption(error.as_str())
-                .class(cosmic::theme::Text::Custom(design::destructive_text))
-                .into()
-        } else if state.loading {
-            design::caption("Opening the conversation…").into()
-        } else {
-            crate::interaction::key_hints([
-                (&["Up", "Down"][..], "choose"),
-                (&["Enter"][..], "resume"),
-                (&["Tab"][..], "where to look"),
-                (&["Escape"][..], "close"),
-            ])
-        };
-        content
-            .push(
-                widget::row::with_children(vec![
-                    widget::container(status).width(Length::Fill).into(),
-                    crate::ui_controls::button::secondary("Cancel")
-                        .id(widget::Id::new("conversation-resume.cancel"))
-                        .on_press(Message::ResumeConversation(Action::Close))
-                        .into(),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(space::M),
-            )
-            .into()
-    }
-
-    fn resume_list(&self, now: i64) -> Element<'_, Message> {
-        let state = &self.resume_ui;
-        let mut rows: Vec<Element<'_, Message>> = Vec::new();
-        for (index, row) in state
-            .visible
-            .iter()
-            .take(state.limit)
-            .map(|&index| &state.rows[index])
-            .enumerate()
-        {
-            let line =
-                |text: String| crate::ui_controls::FadeText::caption(text).width(Length::Fill);
-            let mut title: Vec<Element<'_, Message>> = vec![
-                crate::ui_controls::FadeText::heading(&row.title)
-                    .width(Length::Fill)
-                    .into(),
-            ];
-            if row.open {
-                title.push(design::caption("Open").into());
-            } else if state.missing.contains(&row.directory) {
-                title.push(
-                    design::caption("Folder missing")
-                        .class(cosmic::theme::Text::Custom(design::warning_text))
-                        .into(),
-                );
-            } else if row.held {
-                title.push(
-                    design::caption("Open elsewhere")
-                        .class(cosmic::theme::Text::Custom(design::warning_text))
-                        .into(),
-                );
-            }
-            // An agent need not say when a conversation was last active.
-            if row.updated_at_unix_ms > 0 {
-                title.push(design::caption(age(now, row.updated_at_unix_ms)).into());
-            }
-            let contents = widget::column::with_children(vec![
-                widget::row::with_children(title)
-                    .align_y(Alignment::Center)
-                    .spacing(space::S)
-                    .into(),
-                line(resume_details(row)).into(),
-            ])
-            .spacing(space::XXS);
-            let button = widget::button::custom(contents)
-                .name(format!("Resume {}", row.title))
-                .width(Length::Fill)
-                .height(Length::Fixed(ROW_HEIGHT))
-                .class(cosmic::theme::Button::ListItem([8.0; 4]))
-                .selected(index == state.selected_index())
-                .on_press_maybe(
-                    self.resume_row_admitted(row)
-                        .then_some(Message::ResumeConversation(Action::Resume(row.card))),
-                );
-            // Pointing at a row selects it, so the preview always describes
-            // the highlighted row. A row does not hear the pointer leave the
-            // list, so a pointer-only preview could outlive the pointer.
-            rows.push(
-                iced::widget::mouse_area(button)
-                    .on_enter(Message::ResumeConversation(Action::Point(index, row.card)))
-                    .into(),
-            );
-        }
-        if state.visible.len() > state.limit {
-            rows.push(
-                crate::ui_controls::button::secondary("Show more conversations")
-                    .on_press(Message::ResumeConversation(Action::More))
-                    .into(),
-            );
-        }
-        if rows.is_empty() {
-            rows.push(self.resume_empty());
-        }
-        crate::interaction::overflow_fade_y(
-            widget::scrollable(
-                widget::column::with_children(rows)
-                    .spacing(ROW_SPACING)
-                    .padding(design::with_vertical_rail(Padding::ZERO)),
-            )
-            .direction(iced::widget::scrollable::Direction::Vertical(
-                design::scrollbar(),
-            ))
-            .id(widget::Id::new("conversation-resume.results"))
-            .width(Length::Fill)
-            .height(Length::Fill),
-            design::dialog_base,
-        )
-    }
-
-    /// Why nothing is listed, and where else to look.
-    fn resume_empty(&self) -> Element<'_, Message> {
-        let state = &self.resume_ui;
-        // The nearest place, in the order Tab visits them, that has matches.
-        let elsewhere = state.scope.as_ref().and_then(|scope| {
-            let order: Vec<Reach> = scope.reaches().collect();
-            let at = order.iter().position(|reach| *reach == scope.reach)?;
-            (1..order.len()).find_map(|presses| {
-                let reach = order[(at + presses) % order.len()];
-                let count = state.counts[reach.index()];
-                (count > 0).then(|| {
-                    let place = match reach {
-                        Reach::Everywhere => "other projects".to_owned(),
-                        reach => scope.label(reach),
-                    };
-                    (place, count, presses)
-                })
-            })
-        });
-        let here = state.scope.as_ref().map(|scope| scope.label(scope.reach));
-        let mut lines = vec![if state.rows.is_empty()
-            && (state.indexing.is_some() || !state.asking.is_empty())
-        {
-            "Looking for conversations…".to_owned()
-        } else if state.rows.is_empty() {
-            "No conversations yet. Conversations with your agents appear here once they have started.".to_owned()
-        } else if !state.query.trim().is_empty() {
-            format!("No conversations match “{}”.", state.query.trim())
-        } else if let Some(here) = here {
-            format!("No conversations in {here} yet.")
-        } else {
-            "No conversations yet.".to_owned()
-        }];
-        if let Some((place, count, presses)) = elsewhere {
-            lines.push(format!(
-                "{} in {place}. Press Tab{} to look there.",
-                match count {
-                    1 => "1 conversation".to_owned(),
-                    count => format!("{count} conversations"),
-                },
-                if presses == 1 { "" } else { " twice" }
-            ));
-        }
-        widget::column::with_children(
-            lines
-                .into_iter()
-                .map(|line| design::body(line).into())
-                .collect::<Vec<_>>(),
-        )
-        .spacing(space::XS)
-        .padding(space::M)
-        .into()
-    }
-
-    /// The chosen conversation: what it is, where and when it ran, and how
-    /// it last went.
-    fn resume_preview<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
-        let state = &self.resume_ui;
-        let summary = row.summary.as_deref();
-        let mut column = widget::column::with_children(vec![
-            crate::ui_controls::FadeText::heading(&row.title)
-                .lines(3)
-                .into(),
-        ])
-        .spacing(space::XS)
-        .width(Length::Fill);
-        let mut identity = vec![row.provider.label().to_owned()];
-        identity.extend(row.model().map(str::to_owned));
-        if !row.account.is_empty() {
-            identity.push(row.account.clone());
-        }
-        column = column.push(design::caption(identity.join(" · ")));
-        column = column.push(design::caption(row.place.clone()));
-        let when = age(now, row.updated_at_unix_ms);
-        let when = match when.as_str() {
-            "Just now" => "just now".to_owned(),
-            "Yesterday" => "yesterday".to_owned(),
-            _ => when,
-        };
-        let mut activity = Vec::new();
-        if row.updated_at_unix_ms > 0 {
-            activity.push(format!("Last active {when}"));
-        }
-        if let Some(summary) = summary {
-            activity.push(messages(summary.messages()));
-        }
-        activity.extend(row.bytes.map(chat::approximate_size));
-        if !activity.is_empty() {
-            column = column.push(design::caption(activity.join(" · ")));
-        }
-        if row.open {
-            column = column.push(design::caption("Already open. Resuming switches to it."));
-        } else if let Some(text) = resume_warning(row, now, state.missing.contains(&row.directory))
-        {
-            column = column.push(
-                design::caption(text).class(cosmic::theme::Text::Custom(design::warning_text)),
-            );
-        }
-        let section = |label: &'static str, text: &'a str, lines: usize| {
-            let (text, limit) = scan::shown_excerpt(text);
-            widget::column::with_children(vec![
-                design::caption(label).into(),
-                crate::ui_controls::fade_text(text)
-                    .lines(lines)
-                    .limit(limit)
-                    .into(),
-            ])
-            .spacing(space::XXS)
-        };
-        match summary {
-            Some(summary) => {
-                let first = summary.first_prompt.as_deref();
-                let last = summary.last_prompt.as_deref();
-                if let Some(first) = first.filter(|first| Some(*first) != last) {
-                    column = column.push(section("First asked", first, 3));
-                }
-                if let Some(last) = last {
-                    column = column.push(section("Last asked", last, 4));
-                }
-                if let Some(reply) = summary.last_reply.as_deref() {
-                    column = column.push(section("Last reply", reply, 8));
-                }
-            }
-            None if row.provider.speaks_acp() => {
-                column = column.push(design::caption(format!(
-                    "{} keeps this conversation's messages. Resuming loads them.",
-                    row.provider.label()
-                )));
-            }
-            None if state.indexing.is_some() => {
-                column = column.push(design::caption("Reading its transcript…"));
-            }
-            None => {
-                column = column.push(design::caption(
-                    "Its transcript was not found, so only its saved details are shown.",
-                ));
-            }
-        }
-        column = column.push(design::caption(row.directory.display().to_string()));
-        column.spacing(space::M).into()
-    }
-}
-
-/// What may stop a conversation that is not open here from resuming as
-/// the reader expects: its folder is gone, or it may be running elsewhere.
-fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<String> {
-    if missing {
-        return Some(if row.provider == Provider::Claude {
-            "Its folder no longer exists, so it opens read-only. Restore the folder to continue it."
-                .to_owned()
-        } else {
-            "Its folder no longer exists. Restore the folder to resume it.".to_owned()
-        });
-    }
-    if row.provider.speaks_acp() {
-        // Its agent's lock says whether it runs elsewhere, so recent
-        // activity alone does not.
-        return row.held.then(|| {
-            format!(
-                "{} has it open in another window or terminal now.",
-                row.provider.label()
-            )
-        });
-    }
-    (now - row.updated_at_unix_ms < RECENT_MS).then(|| {
-        "Active moments ago. It may still be running in another window or terminal.".to_owned()
-    })
-}
-
-/// A row's second line: who answered, where, and how much was said.
-fn resume_details(row: &Row) -> String {
-    let mut details = vec![row.provider.label().to_owned()];
-    details.extend(row.model().map(str::to_owned));
-    details.push(row.place.clone());
-    if let Some(summary) = &row.summary {
-        details.push(messages(summary.messages()));
-    }
-    details.extend(row.bytes.map(chat::approximate_size));
-    details.join(" · ")
-}
-
-/// The last exchange, in a line each, for a picker too narrow for a preview.
-fn resume_exchange(row: &Row) -> Option<Element<'_, Message>> {
-    let summary = row.summary.as_deref()?;
-    let line = |label: &str, text: &str| -> Element<'static, Message> {
-        crate::ui_controls::FadeText::caption(format!("{label}: {text}"))
-            .width(Length::Fill)
-            .into()
-    };
-    let lines = [
-        summary
-            .last_prompt
-            .as_deref()
-            .map(|text| line("Asked", text)),
-        summary
-            .last_reply
-            .as_deref()
-            .map(|text| line("Replied", text)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<Element<'_, Message>>>();
-    (!lines.is_empty()).then(|| {
-        widget::column::with_children(lines)
-            .spacing(space::XXS)
-            .into()
-    })
-}
-
-/// Where the picker looks, with how many conversations each place holds.
-fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<'a, Message> {
-    crate::ui_controls::segmented_controls(
-        scope
-            .reaches()
-            .map(|reach| {
-                let count = counts[reach.index()].to_string();
-                // As a scan finds conversations, the counts climb; each
-                // segment keeps room for three digits, so the others don't
-                // shuffle along the bar while it does.
-                let room = "0".repeat(count.len().max(3));
-                let counted = |count: String| -> Element<'a, Message> {
-                    widget::row::with_children(vec![
-                        design::body(scope.label(reach)).into(),
-                        crate::ui_controls::count_badge(count, Default::default()),
-                    ])
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center)
-                    .into()
-                };
-                // The sidebar's icons: its worktree glyph for a worktree, a
-                // folder for a project.
-                let icon = match reach {
-                    Reach::Worktree => Some(crate::ui_controls::Icon::Worktree),
-                    Reach::Project => Some(crate::ui_controls::Icon::Folder),
-                    Reach::Everywhere => None,
-                };
-                let mut contents: Vec<Element<'_, Message>> = Vec::new();
-                if let Some(icon) = icon {
-                    contents.push(crate::ui_controls::passive_icon(
-                        icon,
-                        design::COMPACT_ICON_SIZE + 2,
-                    ));
-                }
-                contents.push(crate::ui_controls::reserved(
-                    counted(count),
-                    [counted(room)],
-                    iced::alignment::Horizontal::Left,
-                ));
-                widget::button::custom(
-                    widget::row::with_children(contents)
-                        .spacing(space::XXS)
-                        .align_y(Alignment::Center),
-                )
-                .name(format!("Show conversations from {}", scope.label(reach)))
-                .padding([space::XXS, space::S])
-                .class(crate::ui_controls::control_style(
-                    reach == scope.reach,
-                    None,
-                ))
-                .on_press(Message::ResumeConversation(Action::Reach(reach)))
-                .into()
-            })
-            .collect(),
-    )
 }
 
 /// Indices of the rows matching `query` within `scope`.
@@ -3680,6 +3194,7 @@ fn resume_matches(rows: &[Row], query: &str, scope: Option<&Scope>) -> (Vec<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use view::{resume_reaches, resume_warning};
 
     /// As a scan finds conversations, the counts climb, and the segments
     /// keep their place rather than shuffling along the bar.
@@ -4526,7 +4041,6 @@ mod tests {
         }
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.resume_ui.open = true;
-        app.resume_ui.limit = PAGE;
         for _ in 0..20 {
             app.resume_ui.rows.push(Row::saved(
                 saved(std::path::Path::new("/fixture")),
@@ -4541,6 +4055,7 @@ mod tests {
             iced::Size::new(1100.0, 600.0),
             iced::Size::new(880.0, 480.0),
         ] {
+            (app.window_width, app.window_height) = (size.width, size.height);
             let mut element = app.resume_dialog().unwrap();
             let mut tree = Tree::new(element.as_widget());
             let node = element.as_widget_mut().layout(
@@ -4569,14 +4084,130 @@ mod tests {
         }
     }
 
+    /// The panel's height is worked out before it is laid out, from the
+    /// header's expected height: that must be the height it is laid out at,
+    /// or the list would start lower or higher than the panel allowed for.
+    #[test]
+    fn the_header_is_as_tall_as_the_panel_allows_for() {
+        use iced::advanced::{
+            layout,
+            widget::{Operation, Tree, operation},
+        };
+        struct List(Option<iced::Rectangle>);
+        impl Operation for List {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn scrollable(
+                &mut self,
+                id: Option<&widget::Id>,
+                bounds: iced::Rectangle,
+                _: iced::Rectangle,
+                _: iced::Vector,
+                _: &mut dyn operation::Scrollable,
+            ) {
+                if id == Some(&view::results_id()) {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.resume_ui.open = true;
+        let root = PathBuf::from("/fixture");
+        app.resume_ui.scope = Some(Scope {
+            reach: Reach::Project,
+            project: "fixture".into(),
+            roots: vec![root.clone()],
+            worktree: Some(WorktreeScope {
+                label: "feature".into(),
+                roots: vec![root.join(".worktrees/feature")],
+                nested: Vec::new(),
+            }),
+        });
+        for _ in 0..40 {
+            app.resume_ui
+                .rows
+                .push(Row::saved(saved(&root), "Fixture".into(), "fixture".into()));
+        }
+        app.resume_ui.visible = (0..40).collect();
+        let size = iced::Size::new(1_600.0, 1_000.0);
+        (app.window_width, app.window_height) = (size.width, size.height);
+        let renderer = crate::app::tests::headless_renderer();
+        let header = |app: &Cagents| {
+            let mut element = app.resume_dialog().unwrap();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, size),
+            );
+            let mut list = List(None);
+            element.as_widget_mut().operate(
+                &mut tree,
+                iced::advanced::Layout::new(&node),
+                &renderer,
+                &mut list,
+            );
+            list.0.expect("the list is mounted").y - (size.height - 720.0) / 2.0
+        };
+        let with_places = header(&app);
+        app.resume_ui.scope = None;
+        let without = header(&app);
+        assert_eq!(
+            (with_places, without),
+            (view::header_height(true), view::header_height(false)),
+            "the header's height, with and without the places to look"
+        );
+    }
+
     #[test]
     fn resume_selection_uses_the_actual_viewport_and_preserves_visible_rows() {
-        // Rows are 54 px apart by 2: the fourth ends at 222, and is revealed
-        // with the 24 px fade beneath it.
-        assert_eq!(resume_selection_offset(3, 160.0, 1040.0, 0.0), 86.0);
-        assert_eq!(resume_selection_offset(3, 420.0, 1040.0, 0.0), 0.0);
-        assert_eq!(resume_selection_offset(0, 160.0, 1040.0, 248.0), 0.0);
-        assert_eq!(resume_selection_offset(9, 160.0, 1040.0, 248.0), 422.0);
+        // Rows are 52 px with 2 px between, inside 4 px: the fourth ends at
+        // 4 + 3 * 54 + 52 = 218, and is revealed with the 24 px fade beneath.
+        let reveal = |selected, view, current| view::ROWS.reveal(selected, view, 20, current);
+        assert_eq!(reveal(3, 160.0, 0.0), 218.0 + 24.0 - 160.0);
+        assert_eq!(reveal(3, 420.0, 0.0), 0.0);
+        assert_eq!(reveal(0, 160.0, 248.0), 0.0);
+        // The last row sits flush with the end: nothing fades past it.
+        assert_eq!(reveal(19, 160.0, 248.0), view::ROWS.content(20) - 160.0);
+    }
+
+    /// The keyboard reveals the row it moves to in the frame it moves, from
+    /// the view the list last reported, so the rows it scrolls to are built.
+    #[test]
+    fn the_keyboard_scrolls_the_list_it_builds_to_the_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.resume_ui.open = true;
+        let generation = app.resume_ui.generation;
+        list(
+            &mut app,
+            generation,
+            (0..600).map(|_| saved(directory.path())).collect(),
+        );
+        let viewport = 400.0;
+        drop(app.update_resume(Action::Scrolled {
+            offset: 0.0,
+            viewport,
+        }));
+        for _ in 0..40 {
+            press(&mut app, keyboard::key::Named::PageDown);
+        }
+        let selected = app.resume_ui.selected_index();
+        assert_eq!(selected, 320);
+        let scroll = app.resume_ui.scroll;
+        let top = view::ROWS.top(selected);
+        assert!(
+            top >= scroll && top + view::ROWS.height <= scroll + viewport,
+            "row {selected} at {top} is outside {scroll}..{}",
+            scroll + viewport
+        );
+        let built = view::ROWS.built(scroll, viewport, 600);
+        assert!(built.contains(&selected), "{built:?}");
+        assert!(built.len() < 40, "only the rows near view: {built:?}");
+        // A new search starts from the top again.
+        drop(app.update_resume(Action::Query(String::new())));
+        assert_eq!(app.resume_ui.scroll, 0.0);
     }
 
     #[test]
@@ -5688,7 +5319,6 @@ mod tests {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.resume_ui.open = true;
         app.resume_ui.generation = 2;
-        app.resume_ui.limit = PAGE;
         list(&mut app, 1, vec![saved(directory.path())]);
         assert!(app.resume_ui.rows.is_empty());
         list(&mut app, 2, vec![saved(directory.path())]);
@@ -5715,7 +5345,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.resume_ui.open = true;
-        app.resume_ui.limit = PAGE;
         let generation = app.resume_ui.generation;
         let older = saved(directory.path());
         let _ = app.update_resume(Action::Indexed(
@@ -5754,16 +5383,17 @@ mod tests {
         let _ = app.update_resume(Action::Indexed(
             generation,
             Progress::Found {
-                conversations: (4..4 + PAGE as i64).map(found).collect(),
+                conversations: (4..104).map(found).collect(),
                 titles: Vec::new(),
                 matched: Vec::new(),
                 read: 1,
             },
         ));
         assert_eq!(selected(&app), older.card);
-        assert!(
-            (PAGE..app.resume_ui.limit).contains(&app.resume_ui.selected_index()),
-            "a page of newer rows leaves it listed"
+        assert_eq!(
+            app.resume_ui.selected_index(),
+            102,
+            "it moves down past the hundred newer rows"
         );
     }
 
@@ -5781,47 +5411,37 @@ mod tests {
         });
     }
 
-    /// "Show more" is a button the keyboard cannot reach while the picker
-    /// owns Tab, so moving past the last row listed lists more.
+    /// Every match is in the one list: the keyboard walks past what a
+    /// screen holds without asking for more, and stops at the last.
     #[test]
-    fn the_keyboard_reaches_past_the_first_page() {
+    fn the_keyboard_reaches_every_row() {
         use keyboard::key::Named;
         let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.resume_ui.open = true;
-        app.resume_ui.limit = PAGE;
         let generation = app.resume_ui.generation;
         list(
             &mut app,
             generation,
-            (0..PAGE + 20).map(|_| saved(directory.path())).collect(),
+            (0..120).map(|_| saved(directory.path())).collect(),
         );
-        assert_eq!(app.resume_ui.visible.len(), PAGE + 20);
-        assert_eq!(app.resume_ui.limit, PAGE);
-        for _ in 0..PAGE / PAGE_STEP {
+        assert_eq!(app.resume_ui.visible.len(), 120);
+        for _ in 0..12 {
             press(&mut app, Named::PageDown);
         }
-        assert_eq!(app.resume_ui.selected_index(), PAGE / PAGE_STEP * PAGE_STEP);
-        while app.resume_ui.selected_index() < PAGE - 1 {
+        assert_eq!(app.resume_ui.selected_index(), 12 * PAGE_STEP);
+        while app.resume_ui.selected_index() < 110 {
             press(&mut app, Named::ArrowDown);
         }
-        press(&mut app, Named::ArrowDown);
-        assert_eq!(
-            app.resume_ui.selected_index(),
-            PAGE,
-            "the next page is listed"
-        );
-        assert!(app.resume_ui.limit > PAGE);
         for _ in 0..10 {
             press(&mut app, Named::PageDown);
         }
-        assert_eq!(
-            app.resume_ui.selected_index(),
-            PAGE + 19,
-            "and stops at the last"
-        );
+        assert_eq!(app.resume_ui.selected_index(), 119, "and stops at the last");
         press(&mut app, Named::PageUp);
-        assert_eq!(app.resume_ui.selected_index(), PAGE + 19 - PAGE_STEP);
+        assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+        press(&mut app, Named::ArrowDown);
+        press(&mut app, Named::ArrowUp);
+        assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
     }
 
     /// `/resume` lists conversations to go to, so the one it was typed in,
@@ -5831,7 +5451,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.resume_ui.open = true;
-        app.resume_ui.limit = PAGE;
         let generation = app.resume_ui.generation;
         let here = SavedConversation {
             open: true,
@@ -6183,7 +5802,6 @@ mod tests {
     fn reopen(app: &mut Cagents) -> u64 {
         let state = &mut app.resume_ui;
         state.open = true;
-        state.limit = PAGE;
         state.generation += 1;
         state.rows.clear();
         state.visible.clear();
@@ -6579,7 +6197,6 @@ mod tests {
         use cosmic::iced::{Event, Point, Size, mouse};
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.resume_ui.open = true;
-        app.resume_ui.limit = PAGE;
         for index in 0..20 {
             let mut entry = saved(std::path::Path::new("/fixture"));
             entry.title = format!("Row {index}");

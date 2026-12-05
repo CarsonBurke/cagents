@@ -26,7 +26,7 @@ pub use hover_hold::hover_region;
 mod context_menu;
 mod keyed_list;
 mod list_navigation;
-pub use list_navigation::{reveal_list_selection, selection_offset};
+pub use list_navigation::{UniformRows, reveal_list_selection, selection_offset};
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
 mod keycap;

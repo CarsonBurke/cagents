@@ -207,6 +207,26 @@ pub(super) fn overlay<'a>(
     dismiss: Option<Message>,
     progress: f32,
 ) -> Element<'a, Message> {
+    overlay_placed(surface, dismiss, progress, None)
+}
+
+/// A dialog whose top edge stays `top` below the window's, centered across
+/// it, for one whose height follows what it lists: growing or shrinking, it
+/// moves only its bottom edge, so the field the reader types in stays put.
+pub(super) fn overlay_from_top<'a>(
+    surface: Element<'a, Message>,
+    dismiss: Option<Message>,
+    top: f32,
+) -> Element<'a, Message> {
+    overlay_placed(surface, dismiss, 1.0, Some(top))
+}
+
+fn overlay_placed<'a>(
+    surface: Element<'a, Message>,
+    dismiss: Option<Message>,
+    progress: f32,
+    top: Option<f32>,
+) -> Element<'a, Message> {
     let progress = progress.clamp(0.0, 1.0);
     let background = widget::container(iced::widget::Space::new())
         .class(cosmic::theme::Container::custom(move |theme| {
@@ -224,16 +244,24 @@ pub(super) fn overlay<'a>(
         backdrop = backdrop.on_press(message);
     }
     let backdrop = crate::interaction::opaque(backdrop);
-    let centered = widget::container(crate::interaction::fade(
+    let placed = widget::container(crate::interaction::fade(
         crate::interaction::opaque(surface),
         progress,
-    ))
-    .center(Length::Fill)
-    .padding(space::L)
+    ));
+    let placed = match top {
+        None => placed.center(Length::Fill).padding(space::L),
+        Some(top) => placed
+            .center_x(Length::Fill)
+            .align_y(Alignment::Start)
+            .padding(Padding {
+                top,
+                ..Padding::new(space::L)
+            }),
+    }
     .width(Length::Fill)
     .height(Length::Fill)
     .into();
-    crate::interaction::layer(backdrop, centered)
+    crate::interaction::layer(backdrop, placed)
 }
 
 #[cfg(test)]
