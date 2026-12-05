@@ -1452,6 +1452,38 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_continues_across_a_forced_cut_after_an_unclosed_pre_tag() {
+        let opener = "```rust\n<pre>\n";
+        let code = "let tag = \"<br>\";\n";
+        let tail = format!("{code}```\n\nAfter the fence.\n");
+        let message = format!(
+            "{opener}{}\n{tail}",
+            "x".repeat(page::ROW_BYTES - opener.len() - 1)
+        );
+        // Only the start of a reply too large to hydrate is loaded.
+        let raw = snapshot(
+            parts("answer", &message, 0..4),
+            Some(source(READ_BYTES + message.len())),
+        );
+        let mut state = State::default();
+        let projected = state.project(raw);
+        assert_eq!(projected.items.len(), 2);
+        let layout = state.layout();
+        assert_eq!(layout.continuations.get(&1), Some(&Seam::Forced));
+        let continuation = body(&projected.items[1]);
+        assert_eq!(continuation, tail);
+
+        let fenced = layout.fences[&1].add_opener(continuation);
+        let (markdown_source::Step::Append(source) | markdown_source::Step::Restart(source)) =
+            markdown_source::Source::default().advance(&fenced, false);
+        assert!(matches!(
+            markdown::Content::parse(&source).items(),
+            [markdown::Item::CodeBlock { code: text, language: Some(language), .. }, markdown::Item::Paragraph(prose)]
+                if text.as_ref() == code && language == "rust" && prose.plain().as_ref() == "After the fence."
+        ));
+    }
+
+    #[test]
     fn a_paged_answer_keeps_split_sentences_together_and_reuses_interior_rows() {
         let separator = "\r\n \t\r\n";
         let sentence = "Final report line 089224: every check passed 🦀.";
