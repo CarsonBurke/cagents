@@ -209,7 +209,15 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                if !action.background() {
+                // The accounts and models an editor offers are read as it
+                // opens, not on every keystroke in it.
+                if matches!(
+                    action,
+                    crate::command_ui::Action::New
+                        | crate::command_ui::Action::Edit
+                        | crate::command_ui::Action::Select(_)
+                        | crate::command_ui::Action::SelectProposal(_)
+                ) {
                     self.refresh_command_choices();
                 }
                 let effect = self.commands.pane.update(action);

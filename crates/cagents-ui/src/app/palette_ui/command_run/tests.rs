@@ -244,8 +244,60 @@ fn no_eligible_account_offers_the_first_to_free_up() {
         &[],
     );
     assert!(detail.is_some());
-    assert!(matches!(&options[0].1, Action::RunAnyway(id) if *id == account));
-    assert!(!options[0].0.contains("claude/system"), "{}", options[0].0);
+    // Enter takes the first: the accounts, never running past a limit.
+    assert!(matches!(&options[0].1, Action::OpenAccounts));
+    let (label, _) = options
+        .iter()
+        .find(|(_, action)| matches!(action, Action::RunAnyway(id) if *id == account))
+        .expect("running on the first to free up is offered");
+    assert!(!label.contains("claude/system"), "{label}");
+}
+
+#[test]
+fn a_stale_reread_does_not_start_a_later_run() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(tidy.id));
+    finish(
+        &mut app,
+        Response::Refused(RunError::CommandChanged {
+            current_revision: 2,
+        }),
+    );
+    // The list still has revision 1, so it reads the command again.
+    let _ = app.update_command_run(Action::RunUpdated(2));
+    assert!(matches!(flow(&app).stage, Stage::Running));
+    let earlier = flow(&app).last.as_ref().unwrap().idempotency_key;
+
+    // The reader goes back and runs it afresh before the read answers.
+    let _ = app.update_command_run(Action::Back);
+    let _ = app.update_command_run(Action::Choose(tidy.id));
+    let current = flow(&app).last.as_ref().unwrap().idempotency_key;
+    assert_ne!(earlier, current);
+    let _ = app.update_command_run(Action::Reread {
+        key: earlier,
+        result: Arc::new(Err("late".into())),
+    });
+    assert!(matches!(flow(&app).stage, Stage::Running), "ignored");
+    assert_eq!(flow(&app).last.as_ref().unwrap().idempotency_key, current);
+
+    let _ = app.update_command_run(Action::Reread {
+        key: current,
+        result: Arc::new(Err("The daemon stopped".into())),
+    });
+    assert!(matches!(flow(&app).stage, Stage::Failed(_)));
+}
+
+#[test]
+fn done_closes_the_palette() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(tidy.id));
+    let _ = app.update_command_run(Action::Done);
+    assert!(app.palette.command_run.is_none());
+    assert!(app.palette.query.is_none());
 }
 
 #[test]

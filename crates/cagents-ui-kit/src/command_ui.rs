@@ -411,8 +411,9 @@ pub struct State {
     open: Open,
     history: History,
     draft: Option<Draft>,
-    /// Whether leaving the draft asks first, since it has changes.
-    discarding: bool,
+    /// Where the reader asked to go from a changed draft, held while the
+    /// pane asks whether to discard it, and taken there on Discard.
+    discarding: Option<Box<Action>>,
     removing: bool,
     show_instructions: bool,
     pending: Option<(u64, Pending)>,
@@ -522,6 +523,43 @@ impl State {
         )
     }
 
+    /// Asks before `action` leaves a changed draft: the question, focused on
+    /// Keep editing, and `action` held for Discard to carry out.
+    fn ask_before_leaving(&mut self, action: &Action) -> Option<Option<Effect>> {
+        if !self.draft.as_ref().is_some_and(Draft::dirty) {
+            return None;
+        }
+        self.discarding = Some(Box::new(action.clone()));
+        Some(Some(Effect::Focus(keep_editing_id())))
+    }
+
+    /// Whether the window's close waits for this pane: a save in flight, or
+    /// a changed draft to save or discard.
+    pub fn draft_close_blocker(&self) -> Option<&'static str> {
+        if self.draft.is_some() && matches!(self.pending, Some((_, Pending::Save))) {
+            Some("Wait for the command save to finish.")
+        } else if self.draft.as_ref().is_some_and(Draft::dirty) {
+            Some("The command has unsaved changes. Save your changes or discard them.")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the draft can be dropped now: it isn't being saved.
+    pub fn can_discard_draft(&self) -> bool {
+        self.draft.is_some() && !matches!(self.pending, Some((_, Pending::Save)))
+    }
+
+    /// Drops the draft so the window can close.
+    pub fn discard_draft_before_close(&mut self) -> bool {
+        if !self.can_discard_draft() {
+            return false;
+        }
+        self.draft = None;
+        self.discarding = None;
+        true
+    }
+
     /// Opens a command's page, as the palette's Edit does.
     pub fn select(&mut self, id: Uuid) -> Option<Effect> {
         self.update(Action::Select(id))
@@ -546,9 +584,8 @@ impl State {
             Action::Leave(leave) => Some(Effect::Leave(leave)),
             Action::Reload => Some(Effect::Reload),
             Action::Browse => {
-                if self.draft.as_ref().is_some_and(Draft::dirty) {
-                    self.discarding = true;
-                    return None;
+                if let Some(ask) = self.ask_before_leaving(&action) {
+                    return ask;
                 }
                 self.draft = None;
                 self.open = Open::Nothing;
@@ -556,9 +593,8 @@ impl State {
                 None
             }
             Action::Select(id) => {
-                if self.draft.as_ref().is_some_and(Draft::dirty) {
-                    self.discarding = true;
-                    return None;
+                if let Some(ask) = self.ask_before_leaving(&action) {
+                    return ask;
                 }
                 self.draft = None;
                 self.removing = false;
@@ -568,9 +604,8 @@ impl State {
                 self.request(Pending::Show, Request::Show { id })
             }
             Action::SelectProposal(id) => {
-                if self.draft.as_ref().is_some_and(Draft::dirty) {
-                    self.discarding = true;
-                    return None;
+                if let Some(ask) = self.ask_before_leaving(&action) {
+                    return ask;
                 }
                 self.draft = None;
                 self.removing = false;
@@ -578,9 +613,8 @@ impl State {
                 self.request(Pending::Proposal, Request::Proposal { id })
             }
             Action::New => {
-                if self.draft.as_ref().is_some_and(Draft::dirty) {
-                    self.discarding = true;
-                    return None;
+                if let Some(ask) = self.ask_before_leaving(&action) {
+                    return ask;
                 }
                 self.draft = Some(Draft::new(None, &self.turned_off));
                 self.removing = false;
@@ -595,21 +629,21 @@ impl State {
                 Some(Effect::Focus(name_id()))
             }
             Action::CancelEdit => {
-                if self.draft.as_ref().is_some_and(Draft::dirty) {
-                    self.discarding = true;
-                } else {
-                    self.draft = None;
+                if let Some(ask) = self.ask_before_leaving(&action) {
+                    return ask;
                 }
+                self.draft = None;
                 None
             }
             Action::KeepDraft => {
-                self.discarding = false;
+                self.discarding = None;
                 Some(Effect::Focus(name_id()))
             }
             Action::DiscardDraft => {
-                self.discarding = false;
                 self.draft = None;
-                None
+                // Then where the reader was going.
+                let next = self.discarding.take()?;
+                self.update(*next)
             }
             Action::Save => {
                 let draft = self.draft.as_mut()?;
@@ -927,6 +961,9 @@ pub fn name_id() -> widget::Id {
 fn remove_id() -> widget::Id {
     widget::Id::new("commands.remove")
 }
+fn keep_editing_id() -> widget::Id {
+    widget::Id::new("commands.discard.keep")
+}
 fn remove_cancel_id() -> widget::Id {
     widget::Id::new("commands.remove.cancel")
 }
@@ -1154,14 +1191,17 @@ impl State {
         } else {
             self.list()
         };
-        widget::column::with_children(vec![
-            self.header(size.width),
-            crate::design::horizontal_rule(),
-            body,
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        let mut column = widget::column::with_capacity(5)
+            .push(self.header(size.width))
+            .push(crate::design::horizontal_rule());
+        if let Some(bar) = self.discard_bar() {
+            column = column.push(bar).push(crate::design::horizontal_rule());
+        }
+        column
+            .push(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn list(&self) -> Element<'_, Action> {
@@ -1798,32 +1838,46 @@ impl State {
         ])
         .spacing(space::L)
         .width(Length::Fill);
-        column = column.push(if self.discarding {
-            widget::row::with_children(vec![
-                crate::design::body("Discard your changes to this command?")
-                    .width(Length::Fill)
-                    .into(),
-                crate::ui_controls::button::secondary("Keep editing")
-                    .on_press(Action::KeepDraft)
-                    .into(),
-                crate::ui_controls::button::destructive("Discard")
-                    .on_press(Action::DiscardDraft)
-                    .into(),
-            ])
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-        } else {
+        let asking = self.discarding.is_some();
+        column = column.push(
             widget::row::with_children(vec![
                 crate::ui_controls::button::secondary("Cancel")
-                    .on_press_maybe((!busy).then_some(Action::CancelEdit))
+                    .on_press_maybe((!busy && !asking).then_some(Action::CancelEdit))
                     .into(),
                 crate::ui_controls::button::primary("Save command")
-                    .on_press_maybe((!busy).then_some(Action::Save))
+                    .on_press_maybe((!busy && !asking).then_some(Action::Save))
                     .into(),
             ])
-            .spacing(space::S)
-        });
+            .spacing(space::S),
+        );
         column.into()
+    }
+
+    /// The question a changed draft asks before it is left, pinned above the
+    /// editor so it shows wherever the editor is scrolled.
+    fn discard_bar(&self) -> Option<Element<'_, Action>> {
+        self.discarding.as_ref()?;
+        Some(
+            widget::container(
+                widget::row::with_children(vec![
+                    crate::design::body("Discard your changes to this command?")
+                        .width(Length::Fill)
+                        .into(),
+                    crate::ui_controls::button::secondary("Keep editing")
+                        .id(keep_editing_id())
+                        .on_press(Action::KeepDraft)
+                        .into(),
+                    crate::ui_controls::button::destructive("Discard")
+                        .on_press(Action::DiscardDraft)
+                        .into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+            )
+            .padding([space::S, space::M])
+            .width(Length::Fill)
+            .into(),
+        )
     }
 }
 

@@ -179,14 +179,40 @@ fn leaving_a_changed_draft_asks_first_and_an_unchanged_one_does_not() {
     state.start_new();
     type_name(&mut state, "Half written");
     assert!(state.has_draft());
-    state.update(Action::Select(Uuid::from_u128(3)));
-    assert!(state.discarding);
+    let asked = state.update(Action::Select(Uuid::from_u128(3)));
+    assert!(state.discarding.is_some());
     assert!(state.draft.is_some());
+    assert!(
+        matches!(asked, Some(Effect::Focus(id)) if id == keep_editing_id()),
+        "the question takes focus, wherever the editor is scrolled"
+    );
+    assert!(state.discard_bar().is_some());
     state.update(Action::KeepDraft);
-    assert!(!state.discarding);
+    assert!(state.discarding.is_none());
     state.update(Action::CancelEdit);
     state.update(Action::DiscardDraft);
     assert!(state.draft.is_none());
+
+    // Discard goes where the reader asked to go.
+    state.start_new();
+    type_name(&mut state, "Half written");
+    state.update(Action::Select(Uuid::from_u128(3)));
+    let Request::Show { id } = sent(state.update(Action::DiscardDraft)) else {
+        panic!("Discard opens the command asked for");
+    };
+    assert_eq!(id, Uuid::from_u128(3));
+    assert!(state.draft.is_none() && state.discarding.is_none());
+}
+
+#[test]
+fn a_changed_draft_holds_the_window_close_until_saved_or_discarded() {
+    let mut state = State::default();
+    state.start_new();
+    assert!(state.draft_close_blocker().is_none(), "nothing typed yet");
+    type_name(&mut state, "Half written");
+    assert!(state.draft_close_blocker().is_some());
+    assert!(state.discard_draft_before_close());
+    assert!(state.draft_close_blocker().is_none());
 }
 
 #[test]

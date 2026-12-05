@@ -46,8 +46,15 @@ pub enum Action {
     EditCommand(Uuid),
     /// Runs the command as it is now, after it changed.
     RunUpdated(u64),
-    /// The changed command, read to run it as it is now.
-    Reread(Arc<Result<Response, String>>),
+    /// The changed command, read to run it as it is now, for the run whose
+    /// request had `key`: a reply for an earlier run, or for one gone back
+    /// from, is ignored.
+    Reread {
+        key: Uuid,
+        result: Arc<Result<Response, String>>,
+    },
+    /// Closes the palette on a run that started.
+    Done,
     /// Sends the same request again, which runs it at most once.
     Retry,
     OpenAgent(AgentId),
@@ -269,7 +276,9 @@ fn refusal(
     let back = || ("Back".to_owned(), Action::Back);
     match error {
         RunError::NoEligibleAccount { earliest } => {
-            let mut options = Vec::new();
+            // Running past an account's limit is a choice to make, not what
+            // Enter does: the accounts come first.
+            let mut options = vec![("Accounts".to_owned(), Action::OpenAccounts)];
             let detail = earliest.as_ref().map(|reset| {
                 let label = account_label(accounts, &reset.account);
                 options.push((
@@ -285,7 +294,6 @@ fn refusal(
                     reset.provider.label()
                 )
             });
-            options.push(("Accounts".into(), Action::OpenAccounts));
             options.push(back());
             (
                 "None of its accounts has usage to spare right now.".into(),
@@ -595,18 +603,26 @@ impl Cagents {
                     return self.run_updated(current);
                 }
                 // What it takes may have changed with it: read it first.
+                let Some(key) = flow.last.as_ref().map(|last| last.idempotency_key) else {
+                    return Task::none();
+                };
                 flow.stage = Stage::Running;
-                send(Request::Show { id }).map(|result| {
+                send(Request::Show { id }).map(move |result| {
                     cosmic::Action::App(Message::Palette(super::Action::SavedCommand(
-                        Action::Reread(Arc::new(result)),
+                        Action::Reread {
+                            key,
+                            result: Arc::new(result),
+                        },
                     )))
                 })
             }
-            Action::Reread(result) => {
+            Action::Reread { key, result } => {
                 let Some(flow) = &mut self.palette.command_run else {
                     return Task::none();
                 };
-                if !matches!(flow.stage, Stage::Running) || flow.last.is_none() {
+                if !matches!(flow.stage, Stage::Running)
+                    || flow.last.as_ref().map(|last| last.idempotency_key) != Some(key)
+                {
                     return Task::none();
                 }
                 match &*result {
@@ -636,6 +652,10 @@ impl Cagents {
                     .map(cosmic::Action::App)
             }
             Action::Finished { key, result } => self.finish_command_run(key, &result),
+            Action::Done => {
+                self.close_command_palette();
+                Task::none()
+            }
             Action::OpenProject => {
                 self.close_command_palette();
                 self.dispatch(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
@@ -969,10 +989,10 @@ impl Cagents {
                 let mut buttons = Vec::new();
                 match Self::open_action(outcome) {
                     Some(open) => {
-                        buttons.push(secondary("Done".into(), Action::Back));
+                        buttons.push(secondary("Done".into(), Action::Done));
                         buttons.push(primary("Open agent".into(), Some(open)));
                     }
-                    None => buttons.push(primary("Done".into(), Some(Action::Back))),
+                    None => buttons.push(primary("Done".into(), Some(Action::Done))),
                 }
                 column.push(widget::row::with_children(buttons).spacing(space::S).into());
                 crate::interaction::key_hints([
