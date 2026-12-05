@@ -4361,11 +4361,22 @@ impl ClientHandle {
     /// describes, so that sending it again after an unknown outcome cannot
     /// deliver it twice.
     pub fn send_once(&self, command: Command, key: super::DeliveryKey) -> Result<(), String> {
-        self.request(ClientRequest::ChatDeliver {
+        self.try_send_once(command, key)
+            .map_err(|failure| failure.message)
+    }
+
+    /// Asks for keyed delivery and preserves the daemon's recovery advice.
+    pub fn try_send_once(
+        &self,
+        command: Command,
+        key: super::DeliveryKey,
+    ) -> Result<(), StartFailure> {
+        self.request_response(ClientRequest::ChatDeliver {
             chat_id: self.inner.id,
             command,
             delivery: key,
         })
+        .map(|_| ())
     }
     pub fn known_append(&self, previous: &Arc<super::Item>, current: &Arc<super::Item>) -> bool {
         self.inner
