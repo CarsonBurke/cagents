@@ -972,6 +972,9 @@ impl Cagents {
         let Some(path) = self.channel_directory(id) else {
             return Task::none();
         };
+        if change == DurableChange::Navigation || self.durable.active_channel != Some(id) {
+            self.cancel_device_project_entry();
+        }
         let channel = self
             .durable
             .channels
@@ -1699,6 +1702,13 @@ impl Cagents {
             )));
             return (false, Task::none());
         }
+        let was_channel = self.durable.active_channel.is_some();
+        if change == DurableChange::Navigation
+            || was_channel
+            || self.active_workspace.as_ref() != Some(&path)
+        {
+            self.cancel_device_project_entry();
+        }
         let roots = self
             .known_worktree_roots
             .iter()
@@ -1720,7 +1730,6 @@ impl Cagents {
                 && matches!(&card.kind, CardKind::Terminal(_) | CardKind::Chat(_))
                 && in_selected_worktree(card)
         });
-        let was_channel = self.durable.active_channel.is_some();
         if self.active_workspace.as_ref() == Some(&path)
             && !was_channel
             && self.workspace.order().eq(self

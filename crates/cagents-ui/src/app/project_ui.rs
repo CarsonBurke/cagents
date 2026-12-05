@@ -866,6 +866,7 @@ impl Cagents {
         if self.project_ui.is_reopening(repository) {
             return Task::none();
         }
+        self.cancel_device_project_entry_for(repository);
         self.project_ui.removing.remove(repository);
         self.project_ui.remove_requests.remove(repository);
         self.shared_repository_retries.remove(repository);
