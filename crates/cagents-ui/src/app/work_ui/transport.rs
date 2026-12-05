@@ -39,6 +39,12 @@ impl Context {
         self.authority.token().is_some()
     }
 
+    /// The captured caller, for a request that carries its authority in its
+    /// envelope, as candidates' do.
+    pub(in crate::app) fn authority(&self) -> Authority {
+        self.authority.clone()
+    }
+
     pub(in crate::app) fn connect(
         &self,
         may_start: bool,

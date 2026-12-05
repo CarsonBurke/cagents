@@ -568,6 +568,7 @@ impl Cagents {
                     body: String::new().into(),
                     draft: false,
                     retry_confirmation: None,
+                    candidate: None,
                 });
                 iced::widget::operation::focus(pull_request_dialog_focus_id())
                     .map(cosmic::Action::App)

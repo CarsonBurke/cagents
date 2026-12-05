@@ -24,9 +24,9 @@ pub mod termination;
 #[cfg(feature = "latency-harness")]
 pub use cagents_ui_kit::latency_fixture;
 pub use cagents_ui_kit::{
-    automation_ui, capability, code_fence, command_ui, dialog_ui, dictation, diff_view,
-    document_render, editor, editor_search, external_editor, file_drop, file_icon, file_manager,
-    inspector, interaction, lifecycle, lsp, operation_recovery, pdf_viewer,
+    automation_ui, candidates_ui, capability, code_fence, command_ui, dialog_ui, dictation,
+    diff_view, document_render, editor, editor_search, external_editor, file_drop, file_icon,
+    file_manager, inspector, interaction, lifecycle, lsp, operation_recovery, pdf_viewer,
     pull_request_observations, pull_request_review, question, reorder, repository_widget,
     settings_widgets, shortcut_hints, sidebar, startup_window, tab_history, tab_strip, ui_controls,
     ui_memory, window_system, work_ui, workspace, workspace_widget, worktrees_ui,

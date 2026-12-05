@@ -785,6 +785,7 @@ pub(super) fn view<'a>(
     with_note: bool,
     openable: &dyn Fn(&Path) -> bool,
     reviewable: &dyn Fn(&GitHubRepoKey, u64) -> bool,
+    candidate: &dyn Fn(&Path) -> Option<CandidateLink>,
 ) -> Element<'a, Action> {
     let mut children = Vec::with_capacity(work.len() + 2);
     let list = state.list.as_deref();
@@ -804,6 +805,7 @@ pub(super) fn view<'a>(
                 details,
                 openable,
                 review,
+                item.worktree().and_then(candidate),
             ),
         ));
         if details && let Some(details) = item.pull_request().and_then(chosen_details) {
@@ -1169,8 +1171,14 @@ fn work_row<'a>(
     details: bool,
     openable: &dyn Fn(&Path) -> bool,
     review: bool,
+    candidate: Option<CandidateLink>,
 ) -> Element<'a, Action> {
-    let parts = row_parts(list, work, openable);
+    let mut parts = row_parts(list, work, openable);
+    // A candidate filed from the row's worktree is marked at rest and
+    // opened from the row's hover actions or its menu.
+    if let Some(candidate) = &candidate {
+        parts.marks.push(candidate.mark());
+    }
     let described = parts.described(work, marked, details);
     let RowParts {
         glyph,
@@ -1228,8 +1236,18 @@ fn work_row<'a>(
         Some((row.number, review.then(|| open(row)).flatten(), browser))
     });
     let region = crate::ui_controls::hover_reveal::Region::new();
+    let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(3);
+    if let Some(candidate) = &candidate {
+        actions.push(
+            crate::ui_controls::icon_button(
+                Icon::DraftPullRequest,
+                format!("Open candidate {}", candidate.title),
+            )
+            .on_press(Action::OpenCandidate(candidate.id))
+            .into(),
+        );
+    }
     if let Some((number, reviewing, browser)) = opens {
-        let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(2);
         if let Some(reviewing) = reviewing {
             actions.push(
                 crate::ui_controls::icon_button(Icon::PullRequest, open_label(number, true))
@@ -1242,6 +1260,9 @@ fn work_row<'a>(
                 .on_press(Action::OpenInBrowser(browser))
                 .into(),
         );
+    }
+    let revealing = !actions.is_empty();
+    if revealing {
         row = row.hover_actions(
             widget::row::with_children(actions)
                 .spacing(space::XXS)
@@ -1260,12 +1281,12 @@ fn work_row<'a>(
         ));
     }
     let row: Element<'a, Action> = row.into();
-    let row = if work.pull_request().is_some() {
+    let row = if revealing {
         crate::ui_controls::hover_reveal::region(row, &region)
     } else {
         row
     };
-    let menu = menu_entries(card, work, review);
+    let menu = menu_entries(card, work, review, candidate.map(|candidate| candidate.id));
     crate::interaction::context_menu_lazy(row, move || {
         let mut entries = Vec::with_capacity(menu.len() + 1);
         for entry in &menu {
@@ -1293,6 +1314,38 @@ fn open_label(number: u64, review: bool) -> String {
         format!("Review #{number}")
     } else {
         format!("Open #{number} in browser")
+    }
+}
+
+/// The candidate filed from a row's worktree, as the row marks and opens it.
+#[derive(Debug, Clone)]
+pub(crate) struct CandidateLink {
+    pub id: crate::candidates::CandidateId,
+    pub title: String,
+    state: crate::candidates::State,
+}
+
+impl CandidateLink {
+    pub(crate) fn of(candidate: &crate::candidates::Candidate) -> Self {
+        Self {
+            id: candidate.id,
+            title: candidate.title.clone(),
+            state: candidate.state.clone(),
+        }
+    }
+
+    /// Its state's glyph, in its state's colour, and what it says.
+    fn mark<'a>(&self) -> (Element<'a, Action>, String) {
+        let (icon, color, state) = crate::candidates_ui::state_look(&self.state);
+        let glyph = widget::icon(icon.handle())
+            .size(design::COMPACT_ICON_SIZE)
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+                widget::svg::Style {
+                    color: Some(color(theme)),
+                }
+            })));
+        let said = format!("{state} candidate: {}", self.title);
+        (crate::interaction::tooltip(glyph, said.clone()), said)
     }
 }
 
@@ -1326,18 +1379,31 @@ impl widget::menu::Action for MenuAction<'_> {
     }
 }
 
-/// What right-clicking a Work row offers: opening and linking its pull
-/// request, then showing, copying and opening its worktree. Only what the
-/// row has is offered: no worktree entries for a pull request checked out
-/// nowhere here, and no branch to copy from a detached head.
-fn menu_entries(card: CardId, work: Work<'_>, review: bool) -> Vec<MenuEntry> {
+/// What right-clicking a Work row offers: opening the candidate filed from
+/// its worktree, opening and linking its pull request, then showing, copying
+/// and opening its worktree. Only what the row has is offered: no worktree
+/// entries for a pull request checked out nowhere here, and no branch to copy
+/// from a detached head.
+fn menu_entries(
+    card: CardId,
+    work: Work<'_>,
+    review: bool,
+    candidate: Option<crate::candidates::CandidateId>,
+) -> Vec<MenuEntry> {
     let item = |label, icon, action| MenuEntry {
         label,
         icon,
         action,
         divided: false,
     };
-    let mut entries = Vec::with_capacity(7);
+    let mut entries = Vec::with_capacity(8);
+    if let Some(id) = candidate {
+        entries.push(item(
+            "Open candidate",
+            Icon::DraftPullRequest,
+            Action::OpenCandidate(id),
+        ));
+    }
     if let Some(row) = work.pull_request() {
         if review && let Some(opening) = open(row) {
             entries.push(item("Review pull request", Icon::PullRequest, opening));
@@ -2145,6 +2211,7 @@ mod tests {
                 false,
                 &|_| true,
                 &|_, _| false,
+                &|_| None,
             )
         };
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -2257,6 +2324,7 @@ mod tests {
                 false,
                 &|_| true,
                 &|_, _| true,
+                &|_| None,
             );
             let mut tree = Tree::new(&element);
             let node = element.as_widget_mut().layout(
@@ -2403,6 +2471,7 @@ mod tests {
                 true,
                 &|_| true,
                 &|_, _| false,
+                &|_| None,
             );
             let mut tree = Tree::new(&element);
             let node = element.as_widget_mut().layout(
@@ -2886,7 +2955,7 @@ mod tests {
             row: &pull_request,
             worktree: Some(&checked_out),
         };
-        let entries = menu_entries(card, work, true);
+        let entries = menu_entries(card, work, true, None);
         assert_eq!(
             labels(&entries),
             [
@@ -2936,15 +3005,32 @@ mod tests {
             worktree: None,
         };
         assert_eq!(
-            labels(&menu_entries(card, elsewhere, false)),
+            labels(&menu_entries(card, elsewhere, false, None)),
             ["Open in browser", "Copy link"]
         );
         // A worktree on a detached head has no branch to copy.
         let mut detached = worktree("/repo/notes", None);
         detached.branch = None;
         assert_eq!(
-            labels(&menu_entries(card, Work::Worktree(&detached), false)),
+            labels(&menu_entries(card, Work::Worktree(&detached), false, None)),
             ["Show changes", "Copy path", "Open folder"]
         );
+        // A candidate filed from the worktree is opened first.
+        let candidate = uuid::Uuid::new_v4();
+        let entries = menu_entries(card, Work::Worktree(&detached), false, Some(candidate));
+        assert_eq!(
+            labels(&entries),
+            [
+                "Open candidate",
+                "—",
+                "Show changes",
+                "Copy path",
+                "Open folder"
+            ]
+        );
+        assert!(matches!(
+            entries[0].action,
+            Action::OpenCandidate(id) if id == candidate
+        ));
     }
 }

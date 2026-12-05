@@ -55,6 +55,10 @@ word:
               long live turn (FAKE_ACP_LONG_STEPS rounds, default 160)
   /compact    answers as a compaction command
 
+A line "File candidate: TITLE", after the prompt's first, runs `cagents
+candidates create` in the session's directory, so the candidate's author is
+this session at this turn; the lines after it are the description.
+
 Anything else is answered with a short thought and a streamed reply.
 
 The exact prompt "Reproduce a broken ACP pipe." waits for "release-broken-pipe"
@@ -164,6 +168,7 @@ from pathlib import Path
 import queue
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -215,6 +220,9 @@ PROBE_DATA = AGY_DATA if APP_DATA != "antigravity-cli" else None
 # The tokens Antigravity reports in each prompt's reply.
 USAGE = {"totalTokens": 30, "inputTokens": 20, "outputTokens": 10}
 BROKEN_PIPE_PROMPT = [{"type": "text", "text": "Reproduce a broken ACP pipe."}]
+# A prompt with a line beginning so files the session's work as a candidate:
+# the rest of that line is its title, and the lines after it the description.
+CANDIDATE_PROMPT = "\nFile candidate:"
 BROKEN_PIPE_RELEASE = "release-broken-pipe"
 BROKEN_PIPE_HOLD_EXIT = "hold-broken-pipe-exit"
 BROKEN_PIPE_WAIT_SECONDS = 180
@@ -877,6 +885,8 @@ class Agent:
             if not self.prompt_pipe_closed.wait(BROKEN_PIPE_WAIT_SECONDS):
                 return fail(id, -32000, "The broken-pipe fixture was not released")
             after = self.leave_broken_pipe
+        elif CANDIDATE_PROMPT in text:
+            stop = self.file_candidate(session, text.split(CANDIDATE_PROMPT, 1)[1])
         elif text.strip().startswith("/compact"):
             self.say(session, "Compacted the conversation.")
         elif "thoughts" in words:
@@ -1048,6 +1058,42 @@ class Agent:
         plan[1]["status"] = "completed"
         session.update({"sessionUpdate": "plan", "entries": plan})
         self.say(session, "Listed the files and updated notes.md.")
+        return "end_turn"
+
+    def file_candidate(self, session, request):
+        """Edits a file, then files the work in the session's directory as a
+        candidate with the cagents CLI on the fixture's PATH, as an agent
+        would, under the session's own authority. The request's first line
+        is its title and the rest its description."""
+        title, _, description = request.strip().partition("\n")
+        title = title.strip() or "Fixture candidate"
+        # The work it files: an edit in its checkout, which lists the checkout
+        # as this conversation's work. The file is left as it is.
+        edit = "call-" + uuid.uuid4().hex[:8]
+        path = os.path.join(session.cwd, "src", "cache.rs")
+        session.update({"sessionUpdate": "tool_call", "toolCallId": edit, "title": "Edit src/cache.rs",
+                        "kind": "edit", "status": "in_progress",
+                        "locations": [{"path": path, "line": 1}]})
+        session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit, "status": "completed",
+                        "content": [{"type": "diff", "path": path, "oldText": "pub fn key(path: &str)\n",
+                                     "newText": "pub fn key(path: &str, locale: &str)\n"}]})
+        command = ["cagents", "candidates", "create", title, "--base-branch", "main",
+                   "--description", description.strip() or title]
+        call = "call-" + uuid.uuid4().hex[:8]
+        session.update({"sessionUpdate": "tool_call", "toolCallId": call, "title": " ".join(command[:3]),
+                        "kind": "execute", "status": "in_progress",
+                        "rawInput": {"command": " ".join(command[:3]) + f" {title!r}",
+                                     "cwd": session.cwd}})
+        try:
+            ran = subprocess.run(command, cwd=session.cwd, capture_output=True, text=True, timeout=60)
+            status, output = ("completed" if ran.returncode == 0 else "failed"), (ran.stdout + ran.stderr).strip()
+        except (OSError, subprocess.SubprocessError) as error:
+            status, output = "failed", str(error)
+        session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                        "status": status, "rawOutput": {"exitCode": 0 if status == "completed" else 1},
+                        "content": [{"type": "content", "content": {"type": "text", "text": output}}]})
+        self.say(session, "I filed this work as a candidate for your review." if status == "completed"
+                 else "I could not file the candidate.")
         return "end_turn"
 
     def work(self, session):

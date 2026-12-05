@@ -212,6 +212,28 @@ pub const TOOLBAR_GROUP_SPACING: f32 = TOOLBAR_INSET;
 /// hold, so the control after it does not move as the count changes.
 pub const STEPPER_LABEL_WIDTH: f32 = GRID_UNIT * 12.0;
 
+/// The fill of a surface that floats above the workbench: the container's
+/// component colour laid over the window's background. COSMIC's component
+/// colours are translucent, made to tint the container they sit on, so used
+/// as they are a popover shows the text beneath it through itself.
+pub fn floating_fill(theme: &Theme) -> Color {
+    let top: Color = theme.current_container().component.base.into();
+    let bottom: Color = theme.cosmic().background(false).base.into();
+    let alpha = top.a + bottom.a * (1.0 - top.a);
+    if alpha <= f32::EPSILON {
+        return bottom;
+    }
+    let mix = |top_channel: f32, bottom_channel: f32| {
+        (top_channel * top.a + bottom_channel * bottom.a * (1.0 - top.a)) / alpha
+    };
+    Color {
+        r: mix(top.r, bottom.r),
+        g: mix(top.g, bottom.g),
+        b: mix(top.b, bottom.b),
+        a: alpha,
+    }
+}
+
 /// The surface of anything that floats above the workbench: a popover, a
 /// menu, a tooltip.
 ///
@@ -223,7 +245,7 @@ pub fn elevated() -> cosmic::theme::Container<'static> {
     cosmic::theme::Container::custom(|theme| {
         let component = &theme.current_container().component;
         widget::container::Style {
-            background: Some(iced::Background::Color(component.base.into())),
+            background: Some(iced::Background::Color(floating_fill(theme))),
             text_color: Some(component.on.into()),
             icon_color: Some(component.on.into()),
             border: iced::Border {

@@ -1883,6 +1883,8 @@ impl Cagents {
                     let open = crate::ui_controls::search_toggle::Event::Open;
                     return if self.work_ui.shows_worktrees() {
                         self.update_worktrees_ui(crate::worktrees_ui::Action::Filter(open))
+                    } else if self.work_ui.shows_candidates() {
+                        self.update_candidates_ui(crate::candidates_ui::Action::Filter(open))
                     } else {
                         self.update_work_ui(crate::work_ui::Action::Filter(open))
                     };

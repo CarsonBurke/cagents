@@ -224,6 +224,46 @@ pub(super) fn observe(
     )
 }
 
+/// The branch and base tips of each `(branch, base_branch)` in `project`,
+/// read in one Git call, so a list of candidates can tell which moved
+/// without a call per candidate. A pair whose branch or base no longer
+/// resolves has none.
+pub(super) fn tips(
+    project: &Path,
+    branches: &[(&str, &str)],
+) -> Result<Vec<Option<(String, String)>>, String> {
+    tips_with(&RepositoryService::system("git"), project, branches)
+}
+
+fn tips_with<E: ProcessExecutor>(
+    git: &RepositoryService<E>,
+    project: &Path,
+    branches: &[(&str, &str)],
+) -> Result<Vec<Option<(String, String)>>, String> {
+    let heads: Vec<OsString> = branches
+        .iter()
+        .map(|(branch, _)| {
+            let mut head = OsString::from(HEADS);
+            head.push(branch_name(branch));
+            head
+        })
+        .collect();
+    let references = heads
+        .iter()
+        .map(OsString::as_os_str)
+        .chain(branches.iter().map(|(_, base)| OsStr::new(*base)));
+    let tips = ref_tips(git, project, references)?;
+    Ok(heads
+        .iter()
+        .zip(branches)
+        .map(|(head, (_, base))| {
+            let head = tips.get(head.as_os_str())?;
+            let base = tips.get(OsStr::new(*base))?;
+            Some((head.as_str().to_owned(), base.as_str().to_owned()))
+        })
+        .collect())
+}
+
 fn observe_with<E: ProcessExecutor>(
     git: &RepositoryService<E>,
     project: &Path,
@@ -396,6 +436,37 @@ mod tests {
         let observation = observe(Some((&observation.head, &observation.base))).unwrap();
         assert!(observation.commits.is_empty());
         assert_eq!(observation.head, observation.base);
+    }
+
+    #[test]
+    fn reads_many_branches_tips_at_once_and_none_for_a_missing_one() {
+        let directory = crate::fixture_tempdir().unwrap();
+        let root = directory.path();
+        init(root);
+        let base = String::from_utf8(git_output(root, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim_end()
+            .to_owned();
+        git(root, &["switch", "-c", "topic"]);
+        let topic = commit(root, "topic");
+        git(root, &["switch", "-c", "other", "main"]);
+        let other = commit(root, "other");
+        // Candidates name the project by its common Git directory.
+        let read = tips_with(
+            &service(),
+            &root.join(".git"),
+            &[
+                ("topic", "refs/heads/main"),
+                ("gone", "refs/heads/main"),
+                ("other", "refs/heads/main"),
+                ("topic", "refs/heads/gone"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            read,
+            [Some((topic, base.clone())), None, Some((other, base)), None]
+        );
     }
 
     #[test]

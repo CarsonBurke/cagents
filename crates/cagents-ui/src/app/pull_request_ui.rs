@@ -36,6 +36,8 @@ pub enum Action {
     Copy { text: String, notice: String },
     /// Open a row's worktree in the file manager.
     OpenFolder(PathBuf),
+    /// Open the page of the candidate filed from a row's worktree.
+    OpenCandidate(crate::candidates::CandidateId),
 }
 
 impl Action {
@@ -221,7 +223,9 @@ impl Cagents {
                     self.label_chat_pull_request_links(conversation);
                 }
                 self.place_inspected_work();
-                Task::none()
+                // Its Work rows link to the candidates filed from their
+                // worktrees.
+                self.freshen_candidates()
             }
             Action::Choose { card, key } => self.show_work(card, key, true),
             Action::ShowChanges { card, key } => {
@@ -247,6 +251,7 @@ impl Cagents {
             Action::OpenFolder(path) => {
                 project_ui::launch_task(PathBuf::from("xdg-open"), path, false)
             }
+            Action::OpenCandidate(id) => self.open_candidates(Some(id)),
             Action::OpenCheck(url) | Action::OpenInBrowser(url) => self.open_clicked_link(url),
             Action::Open {
                 repository,
@@ -609,6 +614,11 @@ impl Cagents {
             listed != mentions,
             &openable,
             &|repository, number| self.reviewable_project(repository, number).is_some(),
+            &|path| {
+                self.candidates_ui
+                    .by_worktree(path)
+                    .map(conversation::CandidateLink::of)
+            },
         );
         // The list scrolls between the section's header and the rule below
         // it, on the inspector's fill.
