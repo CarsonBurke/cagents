@@ -2074,7 +2074,7 @@ fn a_number_the_window_comes_to_know_relabels_only_the_messages_naming_it() {
     // A known reference keeps the author's words behind its state glyph's
     // room, and names its pull request in its tip.
     assert_eq!(&*shown(&runtime, "known"), "Fixed by \u{2007}\u{2007}#20.");
-    assert!(tip(&runtime, "known").starts_with("#20 Retry stalled"));
+    assert!(tip(&runtime, "known").text().starts_with("#20 Retry stalled"));
     assert_eq!(&*shown(&runtime, "later"), "Tracked in #99.");
     // A poll that comes to know #99 relabels the message that mentioned
     // it while it was unknown, and no other.
@@ -2094,7 +2094,7 @@ fn a_number_the_window_comes_to_know_relabels_only_the_messages_naming_it() {
         &*shown(&runtime, "later"),
         "Tracked in \u{2007}\u{2007}#99."
     );
-    assert!(tip(&runtime, "later").starts_with("#99 Count brokers\n"));
+    assert!(tip(&runtime, "later").text().starts_with("#99 Count brokers\n"));
     assert_eq!(runtime.cache["other"].revision, other_revision);
     runtime.show(false);
     retirement_barrier();
