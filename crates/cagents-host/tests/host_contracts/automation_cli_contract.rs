@@ -43,23 +43,6 @@ impl PrivateHostFixture {
         Self::with_soft_limit(None)
     }
 
-    fn data_directory(&self) -> std::path::PathBuf {
-        #[cfg(target_os = "linux")]
-        {
-            self.root
-                .path()
-                .join("data")
-                .join(cagents::instance::STORAGE_NAME)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            self.root
-                .path()
-                .join("home/Library/Application Support")
-                .join(format!("dev.cagents.{}", cagents::instance::STORAGE_NAME))
-        }
-    }
-
     fn with_soft_limit(soft_limit: Option<libc::rlim_t>) -> Self {
         Self::with_soft_limit_and_branch(soft_limit, "main")
     }

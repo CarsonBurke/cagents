@@ -119,8 +119,11 @@ pub(super) fn direct_completion_actor(
 }
 
 #[test]
-fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
-    use crate::chat::{failure::delivery::DELIVERY_NOT_SENT, runtime::Deliveries};
+fn a_keyed_send_admits_no_work_when_its_ledger_or_registry_is_unavailable() {
+    use crate::chat::{
+        failure::delivery::{DELIVERY_HISTORY_UNAVAILABLE, DELIVERY_NOT_SENT},
+        runtime::Deliveries,
+    };
     use std::sync::Mutex;
 
     let directory = tempfile::tempdir().unwrap();
@@ -155,7 +158,10 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
             None,
         )
     };
-    assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
+    assert_eq!(
+        send().unwrap_err(),
+        retryable_unavailable(DELIVERY_HISTORY_UNAVAILABLE)
+    );
     assert!(host.lock().unwrap().idle_adoptions[&chat].is_idle());
 
     {

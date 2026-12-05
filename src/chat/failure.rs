@@ -748,7 +748,10 @@ delivery_outcomes! {
     /// A delivery whose acknowledgement was lost before it could be saved.
     unknown send LOST_DELIVERY_OUTCOME: "The outcome of this message could not be confirmed.",
         "It may have gone through. Check the conversation before sending it again.";
-    /// The outcome of work already admitted could not be recorded.
+    /// The daemon could not open delivery history to check this key, or
+    /// could not record the outcome after admission. Only the open failure
+    /// is marked retryable. A client that just minted the key then knows
+    /// the message was not sent.
     unknown send DELIVERY_HISTORY_UNAVAILABLE: "Message delivery history is unavailable.",
         "Check the conversation before sending this message again.";
     /// The daemon could not check or reserve the key before sending the message.

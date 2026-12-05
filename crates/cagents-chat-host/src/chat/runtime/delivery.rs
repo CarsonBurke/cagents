@@ -2,8 +2,7 @@
 //! Record each key before admitting work, then save the acknowledgement before
 //! returning it to the sender. A crash can leave a reservation without an
 //! acknowledgement. That key can never prove that its work was refused.
-//! If the file is unavailable, the daemon can still remember keys in memory
-//! until it can open the file again.
+//! The daemon waits for this history to be readable before admitting keyed work.
 
 use super::Rejection;
 use crate::{
@@ -19,6 +18,7 @@ use crate::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     collections::{HashMap, hash_map::Entry},
+    fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -68,6 +68,7 @@ impl Deliveries {
         Ledger::at(path).map(Self::new)
     }
 
+    /// A fresh ledger for tests with no delivery history to recover.
     pub fn in_memory() -> Result<Self, String> {
         let db = Connection::open_in_memory().map_err(|error| error.to_string())?;
         initialize(&db).map_err(|error| error.to_string())?;
@@ -79,20 +80,6 @@ impl Deliveries {
             ledger: Mutex::new(ledger),
             pending: Mutex::new(HashMap::new()),
         }
-    }
-
-    pub fn restore_persistence(&self) -> Result<(), String> {
-        self.restore_at(&ledger_path()?)
-    }
-
-    fn restore_at(&self, path: &Path) -> Result<(), String> {
-        // Opening a file that is still unavailable must leave the fallback
-        // free to serve sends. Only the final copy and switch need its guard.
-        let mut disk = Ledger::at(path)?;
-        let mut current = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
-        disk.import(&current).map_err(|error| error.to_string())?;
-        *current = disk;
-        Ok(())
     }
 
     /// Reuse a pending or settled delivery for this chat. Only a refusal
@@ -149,8 +136,7 @@ impl Deliveries {
         let retry = earlier.is_some();
         let outcome = match earlier {
             Some(Ok(Err(Rejection::Refused(_)))) | None => {
-                // A refusal lets us reuse an unsettled reservation. A disk
-                // ledger restored since then might already know this key.
+                // A refusal lets us reuse an unsettled reservation.
                 if let Some(result) = self.reserve(key, retry) {
                     return result;
                 }
@@ -243,9 +229,9 @@ impl Deliveries {
             .save_outcome(key, &result);
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         match saved {
-            Ok(prior) => {
+            Ok(()) => {
                 pending.remove(&key);
-                prior.unwrap_or(result)
+                result
             }
             Err(error) => {
                 // Retry on the next request. The reservation prevents replay.
@@ -294,6 +280,85 @@ enum Reservation {
     Full,
 }
 
+const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    sidecar.into()
+}
+
+fn open_database(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
+        crate::secure_file::sqlite_path(path),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(Duration::ZERO)?;
+    Ok(db)
+}
+
+/// Carry forward keys without interpreting newer outcomes. The newer
+/// schema must still expose chat lineage, delivery key, and insertion order
+/// as `chat`, `key`, and `ordinal`. An incompatible projection stays paused.
+fn archive_newer_ledger(
+    path: &Path,
+    db: Connection,
+    version: u32,
+) -> Result<Connection, Box<dyn std::error::Error>> {
+    let directory = path.parent().expect("ledger directory");
+    let replacement = tempfile::NamedTempFile::new_in(directory)?;
+    {
+        let mut read = db.prepare("SELECT chat, key FROM chat_deliveries ORDER BY ordinal")?;
+        let mut rows = read.query([])?;
+        let mut compatible = open_database(replacement.path())?;
+        initialize(&compatible)?;
+        let tx = compatible.transaction()?;
+        {
+            let mut write = tx.prepare(
+                "INSERT INTO chat_deliveries(chat, key, settled, error) VALUES (?1, ?2, 1, ?3)",
+            )?;
+            while let Some(row) = rows.next()? {
+                let key = Key(
+                    row.get_ref(0)?.as_str()?.parse()?,
+                    row.get_ref(1)?.as_str()?.parse()?,
+                );
+                let (chat, delivery) = key.sql();
+                write.execute(params![chat, delivery, LOST_DELIVERY_OUTCOME])?;
+            }
+        }
+        tx.commit()?;
+        compatible.close().map_err(|(_, error)| error)?;
+    }
+    replacement.as_file().sync_all()?;
+
+    let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    db.close().map_err(|(_, error)| error)?;
+    if busy != 0 {
+        return Err(io::Error::other("the newer delivery ledger is still in use").into());
+    }
+    for suffix in SIDECAR_SUFFIXES {
+        if sidecar_path(path, suffix).try_exists()? {
+            return Err(io::Error::other("the newer delivery ledger still has a journal").into());
+        }
+    }
+
+    // Preserve the archive before replacing the live file. A crash can
+    // leave an extra archive, but cannot leave a missing live history.
+    let archive = directory.join(format!(
+        "chat-deliveries.unsupported-v{version}-{}.sqlite3",
+        uuid::Uuid::new_v4(),
+    ));
+    fs::hard_link(path, &archive)?;
+    let parent = fs::File::open(directory)?;
+    parent.sync_all()?;
+    replacement.persist(path)?;
+    parent.sync_all()?;
+    tracing::warn!(version, archive = %archive.display(), "archived newer message delivery history");
+    Ok(open_database(path)?)
+}
+
 impl Ledger {
     fn at(path: &Path) -> Result<Self, String> {
         crate::secure_file::prepare_private_directory(path.parent().expect("ledger directory"))
@@ -305,33 +370,27 @@ impl Ledger {
             libc::LOCK_EX | libc::LOCK_NB,
         )
         .map_err(|error| error.to_string())?;
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut sidecar = path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            crate::secure_file::migrate_existing_private_file(Path::new(&sidecar))
+        for suffix in SIDECAR_SUFFIXES {
+            crate::secure_file::migrate_existing_private_file(&sidecar_path(path, suffix))
                 .map_err(|error| error.to_string())?;
         }
         drop(
             crate::secure_file::open_private_append_file(path)
                 .map_err(|error| error.to_string())?,
         );
-        let db = Connection::open_with_flags(
-            crate::secure_file::sqlite_path(path),
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|error| error.to_string())?;
-        db.busy_timeout(Duration::ZERO)
-            .map_err(|error| error.to_string())?;
+        let db = open_database(path).map_err(|error| error.to_string())?;
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| error.to_string())?;
-        if version > SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported message delivery ledger schema {version}"
-            ));
-        }
+        let db = if version > SCHEMA_VERSION {
+            archive_newer_ledger(path, db, version).map_err(|error| {
+                format!(
+                    "cannot archive unsupported message delivery ledger schema {version}: {error}"
+                )
+            })?
+        } else {
+            db
+        };
         let mode: String = db
             .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
             .map_err(|error| error.to_string())?;
@@ -358,52 +417,6 @@ impl Ledger {
             db,
             _lock: Some(lock),
         })
-    }
-
-    fn import(&mut self, fallback: &Self) -> rusqlite::Result<()> {
-        let mut read = fallback
-            .db
-            .prepare("SELECT chat, key, settled, error FROM chat_deliveries ORDER BY ordinal")?;
-        let tx = self.db.transaction()?;
-        {
-            let mut write = tx.prepare(
-                "INSERT INTO chat_deliveries(chat, key, settled, error) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(chat, key) DO UPDATE SET ordinal=excluded.ordinal, error=CASE
-                     WHEN excluded.settled=1 AND excluded.error IS NULL THEN NULL
-                     ELSE chat_deliveries.error END",
-            )?;
-            // A key used during the outage may already have a disk outcome.
-            // A later uncertain send cannot erase that history.
-            let mut rows = read.query([])?;
-            while let Some(row) = rows.next()? {
-                write.execute(params![
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ])?;
-            }
-        }
-        // Apply the normal bounds to the combined history, keeping every
-        // outstanding reservation ahead of settled rows when pruning.
-        tx.execute(
-            "DELETE FROM chat_deliveries WHERE ordinal IN (
-                SELECT ordinal FROM (
-                    SELECT ordinal, row_number() OVER (
-                        PARTITION BY chat ORDER BY settled, ordinal DESC
-                    ) AS position FROM chat_deliveries
-                ) WHERE position > ?1
-             )",
-            [KEPT_PER_CHAT],
-        )?;
-        tx.execute(
-            "DELETE FROM chat_deliveries WHERE ordinal IN (
-                SELECT ordinal FROM chat_deliveries
-                ORDER BY settled, ordinal DESC LIMIT -1 OFFSET ?1
-             )",
-            [KEPT_TOTAL],
-        )?;
-        tx.commit()
     }
 
     fn reserve(&mut self, key: Key, retry: bool) -> rusqlite::Result<Reservation> {
@@ -463,39 +476,27 @@ impl Ledger {
         Ok(Reservation::New)
     }
 
-    fn save_outcome(&self, key: Key, result: &Outcome) -> rusqlite::Result<Option<Outcome>> {
+    fn save_outcome(&self, key: Key, result: &Outcome) -> rusqlite::Result<()> {
         let (chat, delivery) = key.sql();
         let error = match result {
             Ok(()) => None,
             Err(Rejection::Unacknowledged(error)) => {
                 Some(&error[..error.floor_char_boundary(MAX_ERROR_BYTES)])
             }
-            Err(Rejection::Refused(_)) => None,
+            Err(Rejection::Refused(_)) => {
+                self.db.execute(
+                    "DELETE FROM chat_deliveries WHERE chat=?1 AND key=?2 AND settled=0",
+                    params![chat, delivery],
+                )?;
+                return Ok(());
+            }
         };
-        let updated = if matches!(result, Err(Rejection::Refused(_))) {
-            self.db.execute(
-                "DELETE FROM chat_deliveries WHERE chat=?1 AND key=?2 AND settled=0",
-                params![chat, delivery],
-            )?
-        } else {
-            self.db.execute(
-                "UPDATE chat_deliveries SET settled=1, error=?3 WHERE chat=?1 AND key=?2
-                   AND (settled=0 OR (error IS NOT NULL AND ?3 IS NULL))",
-                params![chat, delivery, error],
-            )?
-        };
-        // A settled row from disk outranks a fallback refusal or uncertainty.
-        if updated > 0 {
-            return Ok(None);
-        }
-        self.db
-            .query_row(
-                "SELECT error FROM chat_deliveries WHERE chat=?1 AND key=?2 AND settled=1",
-                params![chat, delivery],
-                |row| row.get(0),
-            )
-            .optional()
-            .map(|error| error.map(stored_outcome))
+        self.db.execute(
+            "UPDATE chat_deliveries SET settled=1, error=?3
+               WHERE chat=?1 AND key=?2 AND settled=0",
+            params![chat, delivery, error],
+        )?;
+        Ok(())
     }
 }
 
@@ -749,108 +750,102 @@ mod tests {
     }
 
     #[test]
-    fn restoration_preserves_disk_history_and_deliveries_made_in_memory() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("deliveries.sqlite3");
-        let disk = Deliveries::at(&path).unwrap();
-        let chat = TerminalId::new();
-        let on_disk = DeliveryKey::new_v4();
-        let in_memory = DeliveryKey::new_v4();
-        let in_flight = DeliveryKey::new_v4();
-        let (acknowledge, admit) = admitted();
-        acknowledge.send(Ok(())).unwrap();
-        assert_eq!(disk.deliver(chat, on_disk, WAIT, unknown, admit), Ok(()));
-
-        let fallback = Deliveries::in_memory().unwrap();
-        assert!(
-            fallback.restore_at(&path).is_err(),
-            "the disk ledger is busy"
-        );
-        let (acknowledge, admit) = admitted();
-        acknowledge.send(Ok(())).unwrap();
-        assert_eq!(
-            fallback.deliver(chat, in_memory, WAIT, unknown, admit),
-            Ok(())
-        );
-        let (late, admit) = admitted();
-        assert_eq!(
-            fallback.deliver(chat, in_flight, Duration::ZERO, unknown, admit),
-            Err(unknown()),
-        );
-        drop(disk);
-        fallback.restore_at(&path).unwrap();
-        let do_not_send = || panic!("the delivery already reached the provider");
-        assert_eq!(
-            fallback.deliver(chat, in_flight, Duration::ZERO, unknown, do_not_send),
-            Err(unknown()),
-        );
-        late.send(Ok(())).unwrap();
-        assert_eq!(
-            fallback.deliver(chat, in_flight, WAIT, unknown, do_not_send),
-            Ok(())
-        );
-        drop(fallback);
-
-        let reopened = Deliveries::at(&path).unwrap();
-        for key in [on_disk, in_memory, in_flight] {
-            assert_eq!(
-                reopened.deliver(chat, key, WAIT, unknown, do_not_send),
-                Ok(())
-            );
-        }
-    }
-
-    #[test]
-    fn a_late_fallback_refusal_cannot_erase_an_earlier_disk_receipt() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("deliveries.sqlite3");
-        let disk = Deliveries::at(&path).unwrap();
-        let chat = TerminalId::new();
-        let key = DeliveryKey::new_v4();
-        let (acknowledge, admit) = admitted();
-        acknowledge.send(Ok(())).unwrap();
-        assert_eq!(disk.deliver(chat, key, WAIT, unknown, admit), Ok(()));
-        drop(disk);
-
-        let fallback = Deliveries::in_memory().unwrap();
-        let (late, admit) = admitted();
-        assert_eq!(
-            fallback.deliver(chat, key, Duration::ZERO, unknown, admit),
-            Err(unknown()),
-        );
-        fallback.restore_at(&path).unwrap();
-        late.send(Err(Rejection::Refused("busy".into()))).unwrap();
-        assert_eq!(
-            fallback.deliver(chat, key, WAIT, unknown, || panic!("disk receipt was lost")),
-            Ok(()),
-        );
-    }
-
-    #[test]
     fn disk_ledger_uses_versioned_schema_and_wal_with_normal_sync() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("deliveries.sqlite3");
         let deliveries = Deliveries::at(&path).unwrap();
-        {
-            let ledger = deliveries.ledger.lock().unwrap();
-            let db = &ledger.db;
-            let mode: String = db
-                .pragma_query_value(None, "journal_mode", |row| row.get(0))
-                .unwrap();
-            let sync: i64 = db
-                .pragma_query_value(None, "synchronous", |row| row.get(0))
-                .unwrap();
-            let version: u32 = db
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .unwrap();
-            assert_eq!((mode.as_str(), sync, version), ("wal", 1, SCHEMA_VERSION));
-            db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
-                .unwrap();
-        }
-        drop(deliveries);
-        assert!(Deliveries::at(&path).is_err());
-        let db = Connection::open(&path).unwrap();
+        let ledger = deliveries.ledger.lock().unwrap();
+        let db = &ledger.db;
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let sync: i64 = db
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
         let version: u32 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!((mode.as_str(), sync, version), ("wal", 1, SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn downgrade_archives_the_newer_ledger_and_keeps_keys_from_its_wal() {
+        use rusqlite::config::DbConfig;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("chat-deliveries.sqlite3");
+        let chat = TerminalId::new();
+        let key = DeliveryKey::new_v4();
+        {
+            let deliveries = Deliveries::at(&path).unwrap();
+            {
+                let ledger = deliveries.ledger.lock().unwrap();
+                let db = &ledger.db;
+                db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                    .unwrap();
+                db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+                db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                    .unwrap();
+            }
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(deliveries.deliver(chat, key, WAIT, unknown, admit), Ok(()));
+        }
+        assert!(sidecar_path(&path, "-wal").metadata().unwrap().len() > 0);
+
+        let compatible = Deliveries::at(&path).unwrap();
+        let archive = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("chat-deliveries.unsupported-v")
+            })
+            .unwrap();
+        let archived = open_database(&archive).unwrap();
+        let version: u32 = archived
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION + 1);
+        let archived_key: String = archived
+            .query_row("SELECT key FROM chat_deliveries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(archived_key, key.to_string());
+
+        let (acknowledge, admit) = admitted();
+        acknowledge.send(Ok(())).unwrap();
+        assert_eq!(
+            compatible.deliver(chat, DeliveryKey::new_v4(), WAIT, unknown, admit),
+            Ok(())
+        );
+        drop(compatible);
+        let reopened = Deliveries::at(&path).unwrap();
+        assert_eq!(
+            reopened.deliver(chat, key, WAIT, unknown, || panic!("archived key replayed")),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
+        );
+    }
+
+    #[test]
+    fn a_newer_ledger_that_cannot_supply_keys_stays_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("chat-deliveries.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE new_delivery_history (id TEXT)")
+            .unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(db);
+
+        assert!(matches!(
+            Deliveries::at(&path),
+            Err(error) if error.contains("cannot archive unsupported message delivery ledger")
+        ));
+        let version: u32 = open_database(&path)
+            .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION + 1);
